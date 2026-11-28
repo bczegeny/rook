@@ -1,0 +1,59 @@
+# Rook default model recommendations (updated via Rook releases).
+# Override any key in ~/.config/rook/models.toml without losing updates to other keys.
+# To disable an installed provider without removing its CLI, add:
+#   [providers.codex]
+#   available = false
+
+[families]
+opus   = { provider = "claudeAgent", id = "claude-opus-5-5",   spoken = "Opus 5.5" }
+fable  = { provider = "claudeAgent", id = "claude-fable-5-2",  spoken = "Fable 5.2",  note = "expensive; use sparingly for big-picture planning" }
+sonnet = { provider = "claudeAgent", id = "claude-sonnet-5-5", spoken = "Sonnet 5.5" }
+haiku  = { provider = "claudeAgent", id = "claude-haiku-5-5",  spoken = "Haiku 5.5" }
+sol    = { provider = "codex",       id = "gpt-6.2-sol",       spoken = "Sol 6.2" }
+astra  = { provider = "codex",       id = "gpt-6.2-astra",     spoken = "Astra 6.2",  note = "expensive; used for planning review, pre-PR review, and Codex-only 3D" }
+terra  = { provider = "codex",       id = "gpt-6.1-terra",     spoken = "Terra 6.1" }
+luna   = { provider = "codex",       id = "gpt-6-luna",        spoken = "Luna 6",     max_effort = "max" }
+neon   = { provider = "antigravity", id = "gemini-4-neon",     spoken = "Neon",       max_effort = "xhigh" }
+
+[providers]
+claudeAgent = { option = "effort",          cli = "claude", herdr = "claude" }
+codex       = { option = "reasoningEffort", cli = "codex",  herdr = "codex" }
+antigravity = { option = "thought_level",   cli = "agy",    herdr = "agy" }
+
+[roles]
+# Bread-and-butter do-it-all: UI/frontend, taste, implementation, agentic architecture, subagent orchestration
+build             = ["opus:high", "neon:high", "sol:high"]
+design_ui         = ["opus:high", "neon:high", "sol:high"]
+design_3d         = ["opus:high", "neon:high", "astra:high"]
+
+# Writing (warmer, friendlier prose) and machine learning
+writing           = ["neon:high", "opus:high", "sol:high"]
+ml                = ["neon:high", "opus:high", "sol:high"]
+
+# Deterministic backend work NOT attached to AI/agent behavior
+backend           = ["sol:high", "opus:high", "neon:high"]
+
+# Quick post-work regression & anti-sabotage check (differs from builder when possible)
+checker           = ["neon:high", "sol:high", "terra:high", "opus:high"]
+
+# Pre-PR independent review (differs from builder when possible)
+pr_review         = ["opus:high", "neon:high", "astra:high", "sol:high"]
+
+# Big-picture planning consensus loop (plan_review differs from plan_lead when possible)
+plan_lead         = ["fable:high", "astra:high", "opus:high", "neon:high"]
+plan_review       = ["astra:high", "neon:high", "opus:high", "sol:high"]
+
+# Optional zoomed-out coordinator when orchestrating BOTH Opus and Neon together
+orchestrate_mixed = ["fable:high", "opus:high", "neon:high"]
+
+# Standing starter threads
+lead              = ["opus:high", "neon:high", "sol:high"]
+architect         = ["neon:high", "opus:high", "astra:high"]
+designer          = ["opus:high", "neon:high", "astra:high"]
+
+# Bulk small fixes, big sweeps, cheap general & technical research (Gemini-only stays neon:medium)
+bulk              = ["terra:high", "sonnet:high", "neon:medium"]
+research          = ["terra:high", "sonnet:high", "neon:medium"]
+
+# Huge, long-running, multi-angle broad research swarms
+research_swarm    = ["luna:max", "terra:high", "sonnet:high", "neon:medium"]

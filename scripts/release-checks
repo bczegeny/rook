@@ -114,6 +114,7 @@ run relay-memory "$SYS_PY" desktop/relay.py --check-memory
 run relay-shared-memory "$SYS_PY" desktop/relay.py --check-shared-memory
 run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
 run relay-verify "$PY" desktop/relay.py --check-verify
+run models "$SYS_PY" desktop/models.py --check
 run work "$SYS_PY" desktop/work.py
 run watch "$SYS_PY" desktop/watch.py
 run mailbox "$SYS_PY" desktop/mailbox.py

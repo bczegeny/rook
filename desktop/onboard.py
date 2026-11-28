@@ -1,6 +1,7 @@
 """Rook's onboarding commands: the voice audition, the scan, the apply, one shared setup for the coding agents, and
 Everystate for a build thread. relay.py imports this module only when one of those commands runs, so the commands the
 assistant runs all day do not compile it."""
+import contextlib
 from datetime import datetime
 import json
 import os
@@ -14,6 +15,7 @@ import time
 
 import desk
 import memory
+import models
 import relay  # When relay.py runs as the main script, it registers itself as relay first: this is the same module.
 import settings
 from relay import ask_rook, projects_folder_in_force
@@ -52,10 +54,11 @@ CODE_FOLDERS = ("Code", "code", "Projects", "projects", "src", "dev", "Developer
 # follows the shape of that tool's real answer: T3 Code's project list (title and folder), relay.py herdr agents
 # (name, kind, state, folder), and relay.py pi sessions (folder). The projects are invented.
 AGENT_NAMES = {"claude": "Claude Code", "antigravity": "Antigravity", "codex": "Codex", "pi": "Pi"}
+CATALOG = models.load()  # The one model catalog: Rook's own agent, the build thread and the starters read it.
 # The model and effort onboarding recommends for Rook's own agent, and its spoken name (the owner, 2026-11-26).
-RECOMMENDED = {"claude": ("claude-opus-5-5", "medium", "Claude Opus 5.5"),
-               "antigravity": ("gemini-4-neon", "medium", "Gemini 4 Neon"),
-               "codex": ("gpt-6.2-sol", "high", "Sol 6.2")}
+RECOMMENDED = {agent: (CATALOG["families"][family]["id"], effort, CATALOG["families"][family]["spoken"])
+               for agent, (family, effort) in {"claude": ("opus", "medium"), "antigravity": ("neon", "medium"),
+                                               "codex": ("sol", "high")}.items()}
 TIDY_AGENTS = ("claude", "antigravity", "codex", "pi")  # memory.py's nightly tidy runs with these (relay.py dream).
 STAND_INS = {
     "t3": ["T3 Code: installed and running. Its projects, with their folders:",
@@ -98,13 +101,14 @@ BUILD_BRIEF = ("You are Rook's build thread, set up during onboarding. Rook is {
                "restart Rook safely with {python} {root}/desktop/relay.py restart, which waits for a quiet moment."
                "{subagents} Reply with one line that you are ready.")
 BUILDER_TITLE = "Rook builder"
-# The T3 Code providers a build thread can start on, and each one's effort option (delegate skill, models.md).
-EFFORT_OPTIONS = {"claudeAgent": "effort", "codex": "reasoningEffort", "antigravity": "thought_level"}
+# The T3 Code providers a build thread can start on, and each one's effort option, from the catalog.
+EFFORT_OPTIONS = {name: row["option"] for name, row in CATALOG["providers"].items()}
 # The build thread onboarding recommends for each installed agent (its command, the --builder value, the spoken model,
 # and the preferences file's family word), always at high effort, with subagents on the same model (the owner, 2026-11-26).
-BUILDERS = {"claude": ("claude", "claudeAgent:claude-opus-5-5:high", "Claude Opus 5.5", "newest Opus"),
-            "antigravity": ("agy", "antigravity:gemini-4-neon:high", "Gemini 4 Neon", "newest Neon"),
-            "codex": ("codex", "codex:gpt-6.2-sol:high", "Sol 6.2", "newest Sol")}
+BUILDERS = {agent: (CATALOG["providers"][row["provider"]]["cli"], f"{row['provider']}:{row['id']}:high", row["spoken"],
+                    f"newest {family.capitalize()}")
+            for agent, family in {"claude": "opus", "antigravity": "neon", "codex": "sol"}.items()
+            for row in [CATALOG["families"][family]]}
 PREFERENCES = CONFIG.with_name("model-preferences.md")  # The person's model choices; rook:delegate reads it.
 PREFERENCES_SECTION = "## Build thread from setup"
 PREFERENCES_TEMPLATE = ("# Rook's model preferences\n\nYour choices for the threads Rook starts in T3 Code. Rook reads this "
@@ -112,7 +116,12 @@ PREFERENCES_TEMPLATE = ("# Rook's model preferences\n\nYour choices for the thre
                         "voice.\n\n")
 BUILDER_STARTING = CONFIG.with_name("builder-starting")  # Written before a build thread start, removed once it is known.
 STARTING_STALE = 600  # Seconds after which a start that left no thread in T3 Code counts as failed.
-T3_WAIT = 75  # Seconds a build thread start may take, so the apply stays under the 120 s shell limit.
+T3_WAIT = 75  # Seconds every thread start of one apply may take together, so it stays under the 120 s shell limit.
+STARTERS = ROOK_ROOT / "templates/starters"  # Rook's standing starter briefs. The owner's own, by the same id, win.
+OWN_STARTERS = CONFIG.with_name("starters")
+STARTER_TITLES = {"lead": "{project}", "architect": "Architect: {project}", "designer": "Designer: {project}"}
+STARTER_ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+STARTER_USAGE = "Usage: relay.py starter list | starter new ID --project FOLDER [--orchestrator t3|herdr] [--dry-run]"
 
 
 class StepFailed(Exception):
@@ -484,10 +493,11 @@ def build_thread_line(t3=True):
         return "Build thread: it needs T3 Code, which is not here. Ask nothing, and give --builder skip."
     picks = [agent for agent in ("claude", "antigravity") if agent in have] or have
     if len(picks) > 1:
+        (_, opus, opus_said, _), (_, neon, neon_said, _) = BUILDERS["claude"], BUILDERS["antigravity"]
         return ("Build thread: Claude Code and Antigravity are both here. Say: \"You have Claude Code and Antigravity, "
-                f"so it's your call: Claude Opus 5.5 or Gemini 4 Neon, both at high effort. {helpers}\" Ask: \"Which "
-                "would you like?\" Opus: give --builder claudeAgent:claude-opus-5-5:high --subagents claude-opus-5-5. "
-                "Neon: give --builder antigravity:gemini-4-neon:high --subagents gemini-4-neon.")
+                f"so it's your call: {opus_said} or {neon_said}, both at high effort. {helpers}\" Ask: \"Which "
+                f"would you like?\" Opus: give --builder {opus} --subagents {opus.split(':')[1]}. "
+                f"Neon: give --builder {neon} --subagents {neon.split(':')[1]}.")
     _, builder, spoken, _ = BUILDERS[picks[0]]
     return (f"Build thread: Say: \"I'd run it on {spoken} at high effort, with {spoken} helpers at high too. {helpers}\" "
             f"Ask: \"Sound good?\" On yes, give --builder {builder} --subagents {builder.split(':')[1]}.")
@@ -511,6 +521,232 @@ def write_build_preferences(parts, subagents):
         text = text[:start] + section + ("\n" + text[end + 1:] if end >= 0 else "")
     atomic_write_text(PREFERENCES, text)
     return f"Saved the build thread choice in {PREFERENCES}."
+
+
+def starter_ids():
+    """Every starter's id, Rook's own and the owner's, lead first."""
+    found = {p.stem for d in (STARTERS, OWN_STARTERS) if d.is_dir() for p in d.glob("*.md") if STARTER_ID.fullmatch(p.stem)}
+    return sorted(found, key=lambda sid: (sid != "lead", sid))
+
+
+def starter_title(sid, folder):
+    """A starter's thread title, by which T3 Code also tells whether it exists."""
+    return STARTER_TITLES.get(sid, sid.capitalize() + ": {project}").replace("{project}", Path(folder).name)
+
+
+def starter_pick(sid, have):
+    """The model a starter starts on: its own role's pick, else the build role's. Raise ValueError when none runs here."""
+    return models.lookup(CATALOG, sid if sid in CATALOG["roles"] else "build", have)
+
+
+def starter_brief(sid, folder, have):
+    """A starter's brief: the owner's template or Rook's, with its project and folder put in plainly, so a stray brace in
+    an edited template stays as it is, then the owner tokens filled, then the model routing block."""
+    own = OWN_STARTERS / f"{sid}.md"
+    text = (own if own.is_file() else STARTERS / f"{sid}.md").read_text()
+    text = settings.render(text.replace("{project}", Path(folder).name).replace("{folder}", folder))
+    return text.rstrip() + "\n\n" + models.render_brief_block(CATALOG, have) + "\n"
+
+
+def starter_folder(path, saved, projects=None, exists=True):
+    """A starter's project folder as an absolute path, or exit. The home folder, the projects folder and any folder that
+    holds either are refused: a T3 project there takes over the thread lists of every project inside it."""
+    folder = os.path.abspath(os.path.expanduser(path))
+    roots = (Path.home(), Path(os.path.expanduser(projects or projects_folder_in_force(saved)[0])))
+    if any(root.resolve().is_relative_to(Path(folder).resolve()) for root in roots):
+        sys.exit(f"{folder} holds the home folder or the projects folder, so a starter there would take over the threads "
+                 "of every project inside it. Give one project's own folder.")
+    if exists and not os.path.isdir(folder):
+        sys.exit(f"{folder} is not a folder. Give a project's folder.")
+    return folder
+
+
+def left(deadline, most=20):
+    """Seconds one call may take: at most most, and never past the apply's shared deadline."""
+    return max(0, min(most, deadline - time.monotonic()))
+
+
+def t3_launch(folder, title, chosen, brief):
+    """Begin a t3 thread start in folder on a pick, and hand it its brief at once, so several starts run side by side."""
+    proc = subprocess.Popen(["t3", "thread", "start", folder, "-", "--json", "--title", title, "--provider",
+                             chosen["provider"], "--model", chosen["id"], "--option", f"{chosen['option']}={chosen['effort']}"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with contextlib.suppress(BrokenPipeError):  # A start that stopped early says why in its answer.
+        proc.stdin.write(brief)
+        proc.stdin.close()
+    return proc
+
+
+def t3_started(proc, deadline):
+    """The thread id a t3 thread start printed. A start with no answer by deadline is stopped, and
+    subprocess.TimeoutExpired goes up. A refusal raises StepFailed."""
+    try:
+        out, error = proc.communicate(timeout=left(deadline, T3_WAIT))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    thread = json.loads(out).get("threadId") if proc.returncode == 0 else None
+    if not thread:
+        raise StepFailed("T3 Code refused it: " + ((error or out).strip()[:160] or "no reason given"))
+    return thread
+
+
+def t3_starters(sids, folder, deadline, have):
+    """Add folder to T3 Code, then begin a start for each starter whose title its threads lack. Return the lines for
+    the ones that exist, and (id, title, process) for each start begun. Raise StepFailed when T3 Code cannot list them."""
+    subprocess.run(["t3", "project", "add", folder], capture_output=True, text=True,
+                   timeout=left(deadline))  # Already there is fine.
+    listed = subprocess.run(["t3", "thread", "list", "--project", folder, "--json"], capture_output=True, text=True,
+                            timeout=left(deadline))
+    if listed.returncode != 0:  # Without the list, a start could make a second thread.
+        raise StepFailed("T3 Code could not list its threads, so I could not check for one started earlier")
+    titles = {t.get("title"): t.get("threadId") for t in json.loads(listed.stdout)}
+    lines, begun = [], []
+    for sid in sids:
+        title = starter_title(sid, folder)
+        if title in titles:
+            lines.append(f"The {sid} starter thread {titles[title]} already exists, so I started no other.")
+        else:
+            begun.append((sid, title, t3_launch(folder, title, starter_pick(sid, have), starter_brief(sid, folder, have))))
+    return lines, begun
+
+
+def starter_started(sid, title, folder, proc, deadline):
+    """The line for a starter start begun with t3_launch, once T3 Code answers."""
+    try:
+        thread = t3_started(proc, deadline)
+    except subprocess.TimeoutExpired:
+        raise StepFailed(f"T3 Code did not answer in time. It may still start: run relay.py starter new {sid} --project "
+                         f"{folder} in a few minutes, and it starts no second one") from None
+    return f"Started the {sid} starter thread {thread}, titled \"{title}\", in T3 Code."
+
+
+def herdr_starters(sids, folder, deadline, have):
+    """Start each starter in Herdr, one at a time in the order given, through relay.py herdr start, so its send guard
+    and its trust question handling apply. An agent that exists stays; one whose brief never went gets it through
+    relay.py herdr send. With less time left than one Herdr start may take, stop. Return the lines done and not done."""
+    import herdr
+    try:
+        agents = {a.get("name") for a in herdr.call(None, "agent", "list", timeout=left(deadline)).get("agents") or ()}
+    except herdr.Failed as error:
+        return [], [f"I could not start the starter agents, because Herdr did not answer: {str(error).rstrip('.')}."]
+    done, missed = [], []
+    for at, sid in enumerate(sids):
+        if deadline - time.monotonic() < herdr.START_SECONDS:
+            missed.append(f"I had no time left to start {', '.join(sids[at:])}. Start each later with relay.py starter "
+                          f"new ID --project {folder} --orchestrator herdr.")
+            break
+        name = herdr.free_name(f"{sid}-{Path(folder).name}", ())
+        if name in agents and herdr.last_send(None, name):
+            done.append(f"The Herdr agent {name} already exists, so I started no other.")
+            continue
+        chosen = starter_pick(sid, have)
+        argv = (["herdr", "send", name, "-"] if name in agents else
+                ["herdr", "start", folder, "--kind", chosen["herdr"], "--model", chosen["id"], "--effort", chosen["effort"],
+                 "--name", name, "-"])
+        try:
+            ran = subprocess.run([sys.executable, str(SCRIPT), *argv], input=starter_brief(sid, folder, have),
+                                 capture_output=True, text=True, timeout=left(deadline, T3_WAIT))
+        except subprocess.TimeoutExpired:
+            missed.append(f"I could not start the {sid} starter, because Herdr did not answer in time.")
+            continue
+        words = " ".join((ran.stdout + ran.stderr).split())
+        (done if ran.returncode == 0 else missed).append(words if ran.returncode == 0 else
+                                                         f"I could not start the {sid} starter: {words}")
+    return done, missed
+
+
+def research_project(deadline):
+    """Make the research project with relay.py project new research. One that exists already counts as made."""
+    ran = subprocess.run([sys.executable, str(SCRIPT), "project", "new", "research"], capture_output=True, text=True,
+                         timeout=left(deadline, T3_WAIT))
+    words = ran.stdout.split()
+    if ran.returncode or words[:1] not in (["created"], ["exists"]):
+        raise StepFailed((ran.stderr or ran.stdout).strip().rstrip(".") or "relay.py project new gave no answer")
+    return (f"Made the research project at {words[-1]}." if words[0] == "created" else
+            f"The research project at {words[-1]} already exists.")
+
+
+def starter_line():
+    """The scan's starter thread lines: standing threads for the project the person works on most, on the models this
+    machine runs, one question per turn."""
+    have = models.available(CATALOG)
+    try:
+        picks = {sid: starter_pick(sid, have) for sid in ("lead", "architect", "designer")}
+    except ValueError:
+        return "Starter threads: no Claude Code, Antigravity or Codex is here to run one. Ask nothing, and give no --starters."
+    runs = ", ".join(f"the {sid.capitalize()} on {p['spoken']} at {p['effort']} effort" for sid, p in picks.items())
+    costly = {p["spoken"] for p in picks.values() if p["note"]}
+    notes = "".join(f" {spoken} costs more, so it stays for that one job." for spoken in sorted(costly))
+    return ("Starter threads: only with T3 Code or Herdr from the coding tool step. With Pi or no tool, ask nothing and "
+            "give no --starters. With no project yet, give no --starters; with T3 Code, Say: \"I can also make a research "
+            "project, where my research threads live.\" Ask: \"Want it?\" On yes, give --research-project. Otherwise, "
+            "one question per turn.\n"
+            "  First. Ask: \"Which project do you work on most?\" Keep its folder for --main-project.\n"
+            "  Then. Say: \"I can give it a standing Project Lead thread, which I recommend if you're new to managing "
+            "coding agents. I can add an Architect for planning and a Designer for visual work too.\" With T3 Code, add: "
+            "\"And I'd make a research project for my research threads.\" Ask: \"Which would you like?\"\n"
+            f"  Then. Say: \"I'd run {runs}.{notes} You can change these any time in the models file in my settings "
+            "folder, or just by asking me.\" Name only the ones they chose. Ask: \"Shall I set them up?\"\n"
+            "  Values: --starters lead[,architect][,designer] --main-project <folder>, and with T3 Code "
+            "--research-project when they want it.")
+
+
+def starter_command(argv):
+    """relay.py starter list, and relay.py starter new ID --project FOLDER [--orchestrator t3|herdr] [--dry-run]: one
+    standing starter thread, never recorded as a build thread."""
+    have = models.available(CATALOG)
+    if argv == ["list"]:
+        for sid in starter_ids():
+            where = OWN_STARTERS if (OWN_STARTERS / f"{sid}.md").is_file() else STARTERS
+            try:
+                runs = models.said(starter_pick(sid, have))
+            except ValueError:
+                runs = "no model installed here"
+            print(f"{sid}: from {where}, titled \"{starter_title(sid, 'PROJECT')}\", on {runs}.")
+        return
+    args = [a for a in argv if a != "--dry-run"]
+    dry = len(args) != len(argv)
+    project = relay.take_option(args, "--project")
+    tool = relay.take_option(args, "--orchestrator")
+    if len(args) != 2 or args[0] != "new" or not project or tool not in (None, "t3", "herdr"):
+        sys.exit(STARTER_USAGE)
+    sid = args[1]
+    if sid not in starter_ids():
+        sys.exit(f"There is no starter named {sid!r}. Starters: {', '.join(starter_ids())}.")
+    saved = read_settings()[0]
+    tool = (tool or saved.get("orchestrator") or settings.ORCHESTRATOR).lower()
+    if tool not in ("t3", "herdr"):
+        sys.exit(f"Starter threads need T3 Code or Herdr, and the coding tool now is {tool}. Give --orchestrator t3 or herdr.")
+    folder = starter_folder(project, saved, exists=not dry)
+    try:
+        chosen = starter_pick(sid, have)
+    except ValueError as error:
+        sys.exit(str(error))
+    title = starter_title(sid, folder)
+    if dry:
+        print("Dry run: nothing changed. A real start would " + (
+            f"add {folder} to T3 Code with t3 project add {folder}, look for a thread titled \"{title}\", and if there is "
+            f"none, start it with t3 thread start {folder} - --json --title \"{title}\" --provider {chosen['provider']} "
+            f"--model {chosen['id']} --option {chosen['option']}={chosen['effort']}" if tool == "t3" else
+            f"start a Herdr agent for it in {folder} with relay.py herdr start --kind {chosen['herdr']} --model "
+            f"{chosen['id']} --effort {chosen['effort']}, unless one exists") + f", on {models.said(chosen)}, with its "
+            "brief and the model routing block.")
+        return
+    deadline = time.monotonic() + T3_WAIT
+    try:
+        if tool == "t3":
+            lines, begun = t3_starters([sid], folder, deadline, have)
+            lines += [starter_started(s, t, folder, proc, deadline) for s, t, proc in begun]
+            missed = []
+        else:
+            lines, missed = herdr_starters([sid], folder, deadline, have)
+    except Exception as error:  # noqa: BLE001 - one plain line, never a traceback.
+        sys.exit(f"I could not start the {sid} starter, because {plain_reason(error)}.")
+    if missed:
+        sys.exit(" ".join(lines + missed))
+    print(" ".join(lines))
 
 
 def onboard_scan(as_tool=None):
@@ -584,6 +820,7 @@ def onboard_scan(as_tool=None):
                         + ("" if claude else " The shared system needs Claude Code, which is not installed."))
           + " The coding agent offers the shared memory during setup, so ask nothing about it.")
     print(build_thread_line(as_tool == "t3" if as_tool else bool(shutil.which("t3"))))
+    print(starter_line())
     if as_tool:
         print(f"Rehearsal stand-in for {as_tool}, not this machine:")
         print("\n".join(STAND_INS[as_tool]))
@@ -644,8 +881,9 @@ def onboard_command(argv):
     """Check every onboarding choice, then apply them. One settings write holds every setting, so a refused apply
     leaves them as they were. The voice, the talk key and screenshots apply at once; the name, the pronouns and
     the permission mode at Rook's next start. A talk key or permission mode left out keeps a saved one. Then, as asked: the projects folder is made when missing, the shared
-    memory is installed, and a build thread is started in T3 Code. --dry-run prints what it would do and changes
-    nothing. --scan prints what onboarding detects, and --as KIND makes it a rehearsal stand-in."""
+    memory is installed, and a build thread, the starter threads and the research project are started in T3 Code,
+    side by side within one T3_WAIT, or the starters one at a time in Herdr. --dry-run prints what it would do and
+    changes nothing. --scan prints what onboarding detects, and --as KIND makes it a rehearsal stand-in."""
     if argv[:1] == ["--scan"]:
         rest = argv[1:]
         if rest and (len(rest) != 2 or rest[0] != "--as" or rest[1] not in STAND_INS):
@@ -659,16 +897,19 @@ def onboard_command(argv):
         return
     choices = {"name": None, "assistant-name": None, "pronouns": None, "key": None, "permissions": None, "voice": OFFERED[0],
                "model": None, "effort": None, "orchestrator": None, "projects-folder": None, "memory": None, "screenshots": None,
-               "builder": "skip", "subagents": None, "as": None, "everystate": "no", "shared-agents": "no"}
+               "builder": "skip", "subagents": None, "as": None, "everystate": "no", "shared-agents": "no",
+               "starters": None, "main-project": None}
     dry = "--dry-run" in argv
-    args = [a for a in argv if a != "--dry-run"]
+    research = "--research-project" in argv
+    args = [a for a in argv if a not in ("--dry-run", "--research-project")]
     while args:
         flag = args.pop(0)
         if flag[2:] not in choices or not flag.startswith("--") or not args:
             sys.exit("Usage: relay.py onboard [--name NAME] [--assistant-name NAME] [--pronouns he|she|they] [--key KEY[,KEY]] [--permissions MODE] "
                      "[--model MODEL] [--effort EFFORT] [--voice VOICE] [--orchestrator t3|herdr|pi|none] [--projects-folder PATH] [--memory shared|rook] "
                      "[--screenshots on|off] [--builder skip|THREAD|PROVIDER:MODEL:EFFORT] [--subagents MODEL] "
-                     "[--everystate yes|no] [--shared-agents yes|no] [--as t3|herdr|pi|none] [--dry-run]")
+                     "[--everystate yes|no] [--shared-agents yes|no] [--starters ID[,ID]] [--main-project FOLDER] "
+                     "[--research-project] [--as t3|herdr|pi|none] [--dry-run]")
         choices[flag[2:]] = args.pop(0).strip()
     saved = read_settings()[0]
     name = choices["name"]
@@ -731,6 +972,19 @@ def onboard_command(argv):
                  f"with a provider of {' or '.join(EFFORT_OPTIONS)} and an effort of {', '.join(settings.EFFORTS)}.")
     if choices["everystate"] not in ("yes", "no") or choices["shared-agents"] not in ("yes", "no"):
         sys.exit("--everystate and --shared-agents take yes or no.")
+    starters = list(dict.fromkeys(s.strip().lower() for s in (choices["starters"] or "").split(",") if s.strip()))
+    if any(sid not in starter_ids() for sid in starters):
+        sys.exit(f"--starters takes {', '.join(starter_ids())}, separated by commas.")
+    if starters and orchestrator not in ("t3", "herdr"):
+        sys.exit(f"Starter threads need T3 Code or Herdr, so give no --starters with {orchestrator}.")
+    if starters and not choices["main-project"]:
+        sys.exit("--starters needs --main-project, the folder of the project the person works on most.")
+    main = starter_folder(choices["main-project"], saved, folder, exists=not dry) if choices["main-project"] else None
+    have = models.available(CATALOG)
+    try:
+        picks = {sid: starter_pick(sid, have) for sid in starters}
+    except ValueError as error:
+        sys.exit(str(error))
     unchosen = fold(choices["voice"]) == "none"  # The audition could not play: the voice stays as it is.
     voice = None if unchosen else match_voice(choices["voice"], [{"name": m} for m in MEDIUM_VOICES])[0]
     setting = "voice_medium" if voice else "voice"
@@ -764,6 +1018,16 @@ def onboard_command(argv):
                      else f"{orchestrator} cannot start one with a chosen model yet"))
     elif builder != "skip":
         steps.append(f"record thread {builder} as Rook's build thread")
+    starting = ", ".join(f"the {sid} starter \"{starter_title(sid, main)}\" on {models.said(p)}" for sid, p in picks.items())
+    if starters and orchestrator == "t3":
+        steps.append(f"add {main} to T3 Code with t3 project add {main}, then start {starting} with t3 thread start, "
+                     f"beside the build thread and within {T3_WAIT} seconds in all, unless its title is there already")
+    elif starters:
+        steps.append(f"start {starting} in Herdr with relay.py herdr start, one at a time, unless its agent is there "
+                     "already")
+    if research:
+        steps.append(f"make the research project with {py} project new research" if orchestrator == "t3" else
+                     "make no research project, because it needs T3 Code")
     if t3_build:
         steps.append(f"write the build thread choice to {PREFERENCES}")
     if folder and not os.path.isdir(folder):
@@ -837,10 +1101,13 @@ def onboard_command(argv):
     def builder_threads():
         """Rook's build threads in T3 Code, newest first, by their title. Raise StepFailed when T3 Code cannot say."""
         listed = subprocess.run(["t3", "thread", "list", "--project", str(ROOK_ROOT), "--json"], capture_output=True,
-                                text=True, timeout=20)
+                                text=True, timeout=left(deadline))
         if listed.returncode != 0:  # Without the list, a start could make a second thread.
             raise StepFailed("T3 Code could not list its threads, so I could not check for one started earlier")
         return [t["threadId"] for t in json.loads(listed.stdout) if t.get("title") == BUILDER_TITLE]
+
+    deadline = time.monotonic() + T3_WAIT  # One budget for every start below, so the apply stays under the shell limit.
+    batch = []  # (what, finish) for each T3 Code start begun, collected once all of them run side by side.
 
     def start_builder():
         existing = settings.build_thread_details(read_settings()[0]).get("builder")
@@ -858,29 +1125,45 @@ def onboard_command(argv):
             if time.time() - BUILDER_STARTING.stat().st_mtime < STARTING_STALE:
                 raise StepFailed("an earlier start may still be under way in T3 Code. Ask me again in a few minutes")
         subprocess.run(["t3", "project", "add", str(ROOK_ROOT), "--title", "Rook"], capture_output=True, text=True,
-                       timeout=20)  # Already there is fine.
+                       timeout=left(deadline))  # Already there is fine.
         brief = BUILD_BRIEF.format(owner=name or OWNER, root=ROOK_ROOT, python=sys.executable,
                                    subagents=f" Use {choices['subagents']} at high effort for your sub-agents, unless told otherwise."
                                    if choices["subagents"] else "")
         atomic_write_text(BUILDER_STARTING, datetime.now().isoformat(timespec="seconds") + "\n")
         try:  # T3 Code's own default access for new threads: Rook names no mode.
-            started = subprocess.run(["t3", "thread", "start", str(ROOK_ROOT), "-", "--json", "--title", BUILDER_TITLE,
-                                      "--provider", parts[0], "--model", parts[1], "--option", f"{EFFORT_OPTIONS[parts[0]]}={parts[2]}"],
-                                     input=settings.render(brief), capture_output=True, text=True, timeout=T3_WAIT)
-        except subprocess.TimeoutExpired:
-            raise StepFailed("T3 Code did not answer in time. The thread may still start: ask me to run setup again "
-                             "in a few minutes, and I will find it") from None
+            proc = t3_launch(str(ROOK_ROOT), BUILDER_TITLE, {"provider": parts[0], "id": parts[1], "effort": parts[2],
+                                                             "option": EFFORT_OPTIONS[parts[0]]}, settings.render(brief))
         except BaseException:
             BUILDER_STARTING.unlink(missing_ok=True)
             raise
-        thread = json.loads(started.stdout).get("threadId") if started.returncode == 0 else None
-        if not thread:
-            BUILDER_STARTING.unlink(missing_ok=True)
-            raise StepFailed("T3 Code refused it: " + ((started.stderr or started.stdout).strip()[:160] or "no reason given"))
-        record_builder({**entry, "thread": thread})  # At once, before any other step.
-        BUILDER_STARTING.unlink(missing_ok=True)
-        return f"Started Rook's build thread {thread} in T3 Code."
 
+        def finish():
+            try:
+                thread = t3_started(proc, deadline)
+            except subprocess.TimeoutExpired:
+                raise StepFailed("T3 Code did not answer in time. The thread may still start: ask me to run setup "
+                                 "again in a few minutes, and I will find it") from None
+            except BaseException:
+                BUILDER_STARTING.unlink(missing_ok=True)
+                raise
+            record_builder({**entry, "thread": thread})  # At once, before any other step.
+            BUILDER_STARTING.unlink(missing_ok=True)
+            return f"Started Rook's build thread {thread} in T3 Code."
+        batch.append(("start the build thread", finish))
+        return None
+
+    def start_starters():
+        lines, begun = t3_starters(starters, main, deadline, have)
+        batch.extend((f"start the {sid} starter thread", lambda row=(sid, title, proc): starter_started(
+            row[0], row[1], main, row[2], deadline)) for sid, title, proc in begun)
+        return " ".join(lines) or None
+
+    def start_herdr_starters():
+        lines, not_done = herdr_starters(starters, main, deadline, have)
+        missed.extend(not_done)
+        return " ".join(lines) or None
+
+    step("make the projects folder", make_folder)  # First: the research project goes inside it.
     if t3_build and orchestrator == "t3":
         step("start the build thread", start_builder)
     elif t3_build:
@@ -891,9 +1174,18 @@ def onboard_command(argv):
             record_builder({"thread": builder, "machine": watch.local_machine()})
             return f"Recorded thread {builder} as Rook's build thread."
         step("record the build thread", record_named)
+    if starters and orchestrator == "t3":
+        step("start the starter threads", start_starters)
+    if research and orchestrator == "t3":
+        step("make the research project", lambda: research_project(deadline))
+    elif research:
+        done.append("Made no research project, because it needs T3 Code.")
+    for what, finish in batch:  # Never written to build_threads: a starter is no build thread.
+        step(what, finish)
+    if starters and orchestrator == "herdr":
+        step("start the starter agents", start_herdr_starters)
     if t3_build:
         step("save the build thread choice", lambda: write_build_preferences(parts, choices["subagents"]))
-    step("make the projects folder", make_folder)
     if shared == "shared":
         step("install the shared memory", install_memory)
     if choices["shared-agents"] == "yes":  # Before Everystate, so its skill lands in the shared folder.

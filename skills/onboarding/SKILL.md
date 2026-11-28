@@ -1,7 +1,7 @@
 ---
 name: onboarding
 description: "Rook's first-run setup by voice: it learns the person's preferences and saves them in one step, with a rehearsal mode that changes nothing. Use on the first turn of a Rook that was never set up, and when the person asks to run, rehearse or test onboarding or setup, such as \"run onboarding\", \"set yourself up\", \"walk me through setup\", \"do a dry run of setup\" or \"rehearse onboarding as if I used Herdr\"."
-allowed-tools: Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py audition*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py onboard *), mcp__t3__t3_project_list, mcp__t3__orchestrator_capabilities
+allowed-tools: Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py audition*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py onboard *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py starter *), mcp__t3__t3_project_list, mcp__t3__orchestrator_capabilities, mcp__t3__t3_thread_organize
 ---
 
 # Onboarding
@@ -31,13 +31,14 @@ Run `relay.py` as `⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Thi
 5. **Permissions.** Say the scan's permission line. When it says Pi has no permission modes, ask nothing. Otherwise ask: "Does that feel right to you?" For "yes", "skip" or "not sure", leave out `--permissions`. Offer another mode only when they want one, with the list below. For careful or automatic, say: "When I need your OK, a card appears on your desk."
    - **My model.** Follow the scan's "Model" line. For "no" or "skip", leave out `--model` and `--effort`.
 6. **Build thread.** Only with T3 Code. Say: "I never edit my own code. A build thread in T3 Code does that, with your T3 Code settings." Follow the scan's "Build thread" line. For another model, call `orchestrator_capabilities` once. Values: `--builder <claudeAgent|codex|antigravity>:<model>:<effort>`, `--subagents <model>`, a thread id, or `skip`.
-7. **Memory.** Say: "I'll remember what matters to you, in plain text files on your computer, so you can always read or change what I keep." Ask nothing.
-8. **Screenshots.** Say the scan's screenshot line. When Rook can take one, ask: "They help me a lot, so I'd keep them on. Is that okay with you?" Values: `--screenshots on|off`.
-9. **Voice.** Say: "Now the fun part: you get to pick my voice." When the Hello line said it is written under you on screen, add: "Each voice's name shows under me while it plays." Run `relay.py audition`, which saves nothing, and follow its output. Default: the voice in use. Then ask: "Do you speak mostly English, or other languages too?" For other languages, run `relay.py set recogniser_model multi` and follow its reply.
-10. **Apply.** Say exactly: "Give me a moment while I set everything up." Then run one command, with the rehearsal's flags:
-   `relay.py onboard --name "<name>" [--assistant-name "<name>"] --pronouns <he|she|they> [--key <key>] --orchestrator <tool> --projects-folder "<folder>" [--permissions <mode>] [--model <model> --effort <effort>] --builder <choice> [--subagents <model>] --screenshots <on|off> --voice <voice|none>`
-11. **Close.** Say where work goes and what the apply output says, including anything not done; after a rehearsal, what it would have set. Say: "I'll start using your name and your choices the next time I restart." A refused choice: ask again, rerun. Say you're glad you met, by their name. Then ask once: "Want a quick two-minute tour of what I can do?"
-12. **Tour**, never forced. On yes, run `relay.py onboard --tour` and follow it. After it, or on no, bring up their first request, or ask what to do first.
+7. **Starter threads.** Only with T3 Code or Herdr. Follow the scan's "Starter threads" lines, one question per turn, and wait for their yes. Values: `--starters lead[,architect][,designer]`, `--main-project <folder>`, `--research-project`.
+8. **Memory.** Say: "I'll remember what matters to you, in plain text files on your computer, so you can always read or change what I keep." Ask nothing.
+9. **Screenshots.** Say the scan's screenshot line. When Rook can take one, ask: "They help me a lot, so I'd keep them on. Is that okay with you?" Values: `--screenshots on|off`.
+10. **Voice.** Say: "Now the fun part: you get to pick my voice." When the Hello line said it is written under you on screen, add: "Each voice's name shows under me while it plays." Run `relay.py audition`, which saves nothing, and follow its output. Default: the voice in use. Then ask: "Do you speak mostly English, or other languages too?" For other languages, run `relay.py set recogniser_model multi` and follow its reply.
+11. **Apply.** Say exactly: "Give me a moment while I set everything up." Then run one command, with the rehearsal's flags:
+   `relay.py onboard --name "<name>" [--assistant-name "<name>"] --pronouns <he|she|they> [--key <key>] --orchestrator <tool> --projects-folder "<folder>" [--permissions <mode>] [--model <model> --effort <effort>] --builder <choice> [--subagents <model>] [--starters <ids> --main-project "<folder>"] [--research-project] --screenshots <on|off> --voice <voice|none>`
+12. **Close.** Say where work goes and what the apply output says, including anything not done; after a rehearsal, what it would have set. Under T3 Code, pin each starter thread the output says it started: one `t3_thread_organize` call per thread id, with `action: "pin"`, all in parallel. Skip pinning when the tool is missing or refused. A starter that did not start can start later with `relay.py starter new <id> --project "<folder>"`. Say: "I'll start using your name and your choices the next time I restart." A refused choice: ask again, rerun. Say you're glad you met, by their name. Then ask once: "Want a quick two-minute tour of what I can do?"
+13. **Tour**, never forced. On yes, run `relay.py onboard --tour` and follow it. After it, or on no, bring up their first request, or ask what to do first.
 
 ## The modes
 

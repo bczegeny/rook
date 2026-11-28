@@ -5,6 +5,7 @@
       "desktop/rook.py",
       "desktop/relay.py",
       "desktop/onboard.py",
+      "desktop/models.py",
       "desktop/harness.py",
       "desktop/agy_harness.py",
       "desktop/antigravity_home.py",
@@ -149,6 +150,13 @@
       "to": "desktop/herdr.py",
       "kind": "extension",
       "reason": "onboarding's scan lists Herdr's agents only when herdr is installed, lazily (onboard.py onboard_scan)."
+    },
+    {
+      "from": "desktop/onboard.py",
+      "function": "herdr_starters",
+      "to": "desktop/herdr.py",
+      "kind": "extension",
+      "reason": "starter threads under Herdr read its agents and send records lazily (onboard.py herdr_starters)."
     },
     {
       "from": "desktop/relay.py",

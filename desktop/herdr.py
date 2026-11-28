@@ -303,9 +303,10 @@ def free_name(base, taken):
     raise Failed("No free agent name.")
 
 
-# Each agent's own effort flag, and the levels its CLI takes: claude --help, and Codex's model_reasoning_effort.
+# Each agent's own effort flag, and the levels its CLI takes: claude --help, Codex's model_reasoning_effort, and agy --help.
 EFFORTS = {"claude": (["--effort", "{}"], ("low", "medium", "high", "xhigh", "max")),
-           "codex": (["-c", "model_reasoning_effort={}"], ("low", "medium", "high", "xhigh", "max", "ultra"))}
+           "codex": (["-c", "model_reasoning_effort={}"], ("low", "medium", "high", "xhigh", "max", "ultra")),
+           "agy": (["--effort", "{}"], ("low", "medium", "high", "xhigh", "max"))}
 
 
 def start(machine, folder, kind, name=None, model=None, effort=None):

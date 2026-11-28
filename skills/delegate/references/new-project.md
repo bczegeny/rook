@@ -25,7 +25,7 @@ When the `orchestrator` setting is `herdr`, there is no T3 project to make: star
 
 ## Start the first thread
 
-1. Call `t3_thread_launch` with the machine's `environmentId`, the project id from the command, a title of three to six words, the model from models.md, and the "new project" brief from brief.md. Pass the machine's `runtimeMode` when the workspace skill gives one.
+1. Call `t3_thread_launch` with the machine's `environmentId`, the project id from the command, a title of three to six words, the `modelSelection` that `relay.py work add --role` printed, as models.md says, and the "new project" brief from brief.md. Pass the machine's `runtimeMode` when the workspace skill gives one.
 2. Tell ⟦owner⟧ in two sentences: the project's name and machine, and which model's thread is starting on it. End with "you'll hear when it's done".
 
 ## Cloning instead
