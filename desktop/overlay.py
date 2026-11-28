@@ -11319,8 +11319,14 @@ class Overlay(Gtk.Application):
                 self.return_at = 0.0
             return
         in_game = self.wow and self.game_focused
-        monitor, left, top, lift, height, self.scene.rest_pad, game, self.bounds = _placement(
-            self.win.get_display(), in_game, self.companion_screen)
+        placed = _placement(self.win.get_display(), in_game, self.companion_screen)
+        if placed[7] is None and self.monitor is not None:
+            # Hyprland listed no monitor, as when hyprctl fails or is slow. Rook stays where it is, on its companion
+            # stage too: otherwise it would draw at overlay size, while dark unseen, until the next turn ends.
+            print(f"stayed on {self.monitor.get_connector()}: Hyprland listed no monitor when {why}", file=sys.stderr,
+                  flush=True)
+            return
+        monitor, left, top, lift, height, self.scene.rest_pad, game, self.bounds = placed
         pinned = self._pinned()
         in_game = in_game and not pinned  # The companion screen wins over the game window.
         self._use_stage(CompanionStage(self.bounds[2:]) if pinned and self.bounds else None)
@@ -15509,6 +15515,20 @@ def _check_placement():
                     assert ov.widths[-1] == 1540 and not ov.captions_shown[0] and CAPTION_LEFT and ov.scene.companion_hud
                     timers.clear()
                     assert ov._check_focus() is True and ov._focus_move is None and not timers, timers
+                    # Dark, a turn's end while Hyprland lists no monitor, the wake, then the answer: Rook stays on its
+                    # stage, at its place and at COMPANION_SCALE, through all of it.
+                    ov.dark = ov.scene.dark = True
+                    hypr_state["_fail"] = True
+                    write_state()
+                    ov._place("a turn ended")
+                    hypr_state["_fail"] = False
+                    write_state()
+                    ov.dark = ov.scene.dark = False
+                    ov.scene.handle({"state": "speaking"}, 1.0)
+                    ov.companion_stage.step(ov.scene, 1.0)
+                    assert (ov.monitor.get_connector(), ov.left, ov.top, ov.companion_stage.w, ov.companion_stage.zoom,
+                            ov.companion_stage.mode) == ("DP-2", 510, 360, 1540, COMPANION_SCALE, "pair"), (
+                        ov.monitor, ov.left, ov.top, ov.companion_stage and ov.companion_stage.zoom)
                     ov.scene.handle({"state": "thinking"}, 1.0)
                     scattered.clear()
                     ov._follow("DP-1", "Hyprland reported focus there")

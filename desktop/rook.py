@@ -4221,9 +4221,9 @@ class Companion:
         if key is None or key != self.staged:
             return
         self.staged = self.staged_item = None
-        if fallback and (self.dark or not self.matt_here(None)):
+        if fallback and (self.gone_dark() or not self.matt_here(None)):
             self.show(None, render={"reveal": key, "drop": True})
-            self.log("render", action="drop", dark=bool(self.dark))
+            self.log("render", action="drop", dark=self.gone_dark())
             return
         self.show(None, render={"reveal": key})
         self.scene_at = time.monotonic()  # The scene's hold after the answer counts from here.
@@ -4796,7 +4796,7 @@ class Companion:
         stage = relay.stage_in_force(saved)[0]
         companion_screen = relay.companion_screen_in_force(saved)[0]
         self.companion_screen_on = companion_screen != "off"  # The companion stage's panel shows what a running tool works on.
-        if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.dark or self.held_waiting):
+        if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.gone_dark() or self.held_waiting):
             waiting = ("TIMER WAITING" if self.held_waiting["kind"] == "timer" else "WAITING") if self.held_waiting else ""
             send(self.overlay, {**({"font": font} if font else {}), **({"light_dust": dust} if dust else {}),
                                 **({"pack": theme_pack} if theme_pack else {}),
@@ -5510,6 +5510,9 @@ class Companion:
         self.dark_screen(False)
         held, self.dark_held = self.dark_held, []
         if brief:
+            # News still queued, such as behind a task timer that runs now, is told too. Timers stay queued.
+            held = sorted(held + self.inbox.take(tuple({entry[1][0] for entry in self.inbox.entries()} - {"timer"})),
+                          key=lambda entry: entry[0])
             self.dark_ended = None  # A back turn from an earlier dark, held since, is told in this brief too.
             self.inbox.requeue_first([entry for entry in held if entry[1][0] not in (*BATCHED, "back")])
             return [entry for entry in held if entry[1][0] in BATCHED], (since, ended, hold)
@@ -5527,7 +5530,7 @@ class Companion:
             return {"ok": True, "was": was}
         news, back = self.end_dark("owner", brief=True)
         news = await self.hold_unrelated(news)
-        items = await self.news_items(news, yielding=False)
+        items = await self.news_items(news, back[1] - back[0], yielding=False)  # Dark counts as time away.
         text, told, owed = await self.news_turn(items, back)
         self.news_told(items, owed)
         for arrived, item in news:
@@ -6336,7 +6339,7 @@ class Companion:
             if mode in ("questions", "both"):
                 self.log("listen_after", outcome="skipped", reason="not_a_question")
             return False
-        reason = ("dark" if self.dark else "stop" if self.exit.is_set()
+        reason = ("dark" if self.gone_dark() else "stop" if self.exit.is_set()
                   else "busy" if self.busy_with() or self.turn_lock.locked()
                   else "scene" if self.scene_showing() or self.staged
                   else "speech" if self.voice_texts or self.playing
@@ -7840,6 +7843,8 @@ class Companion:
         once they are handed over. A failed hand-over keeps them all. Return True when the first must stay queued."""
         rest = batch[1:]
         back = self.dark_ended if any(item[0] == "back" for _, item in batch) else None
+        if back:  # Dark counts as time away, so news it held is not old news.
+            away = max(away, time.time() - back[0])
         items = await self.news_items(batch, away)
         if items is None:
             self.inbox.requeue_first(rest)
@@ -10987,6 +10992,22 @@ def check_dark():
         # A dark off with nothing held says so in its brief.
         c.dark_request("on", json.dumps({"until": None}))
         assert "nothing came in" in (await c.dark_off())["brief"] and not queued()
+        # News queued behind a task timer that runs now is in the brief too; the timer stays queued.
+        c.dark_request("on", json.dumps({"until": None}))
+        c.inbox.put_nowait(("timer", "Task: water the plants."))
+        c.inbox.put_nowait(("inbox", "The docs thread finished behind the timer."))
+        answer = await c.dark_off()
+        assert "The docs thread finished behind the timer." in answer["brief"] and queued() == ["timer"], answer
+        assert kept() == ["timer"], kept()
+        given("timer")
+        # A watcher finish held through more than WATCH_STALE_SECONDS of dark is no old news: the brief tells it.
+        reported = []
+        c.dark_request("on", json.dumps({"until": None}))
+        c.dark["since"] -= WATCH_STALE_SECONDS + 3600
+        await hold_news(("watch", "The halo thread finished.", time.time() - WATCH_STALE_SECONDS - 600,
+                         lambda: reported.append(True), {}))
+        answer = await c.dark_off()
+        assert "The halo thread finished." in answer["brief"] and reported == [True], answer
         # Dark that ends by its end time, or a dark off from outside, still queues the held news and one back turn.
         for reason in ("time", "outside"):
             c.dark_request("on", json.dumps({"until": time.time() + 60}))
@@ -11024,6 +11045,23 @@ def check_dark():
         c.end_dark("time")
         assert queued() == ["inbox", "back"] and c.dark_ended[2] is True and load_dark() is None, queued()
         assert (await c.news_turn([], c.dark_ended))[0].startswith("You no longer hold updates."), c.dark_ended
+        given("inbox", "back")
+        # A hold keeps the listen window after an answer and a fallback scene reveal; dark stops both.
+        real_mode, renders = relay.listen_after_in_force, []
+        relay.listen_after_in_force = lambda saved: ("both", "check")
+        c.__dict__.update(turn_source="typed", asked=True, exit=asyncio.Event(), busy_with=lambda *a, **k: [],
+                          turn_lock=asyncio.Lock(), scene_showing=lambda: False, staged=None, voice_texts={},
+                          playing=set(), voice_settings={"voice_volume": 0.5}, matt_here=lambda locked: True,
+                          show=lambda state, **fields: renders.append(fields.get("render")))
+        try:
+            for command, kept_on in (("hold", True), ("on", False)):
+                c.dark_request(command, json.dumps({"until": None}))
+                assert c.listen_after_wanted() is kept_on, command
+                c.staged = "scene-1"
+                c.reveal_scene("scene-1", fallback=True)
+                assert renders[-1] == {"reveal": "scene-1", **({} if kept_on else {"drop": True})}, (command, renders)
+        finally:
+            relay.listen_after_in_force = real_mode
     asyncio.run(run())
     asyncio.run(held())
     print("Dark turn speech: all checks passed.")
