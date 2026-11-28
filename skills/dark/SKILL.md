@@ -1,6 +1,6 @@
 ---
 name: dark
-description: "Turn Rook dark, as if ⟦owner⟧ turned it off for a while, and bring it back online. While dark, the swarm is gone, Rook takes no screenshots, and every message waits until Rook comes back. Use when ⟦owner⟧ asks Rook to go dark or quiet, to stay dark longer, or to come back online, such as \"go dark for an hour\", \"go quiet until three\", \"stay dark for another hour\", \"come back online\", \"you can come back\" or \"are you dark\"."
+description: "Turn Rook dark, as if ⟦owner⟧ turned it off for a while, hold updates without going dark, and bring it back online. While dark, the swarm is gone, Rook takes no screenshots, and every message waits until Rook comes back. Use when ⟦owner⟧ asks Rook to go dark or quiet, to stay dark longer, to wake up or come back online, to hold or release updates, such as \"go dark for an hour\", \"go quiet until three\", \"stay dark for another hour\", \"wake up\", \"good morning, I'm up\", \"come back online\", \"hold updates for half an hour\", \"release updates\", \"what came in\" or \"are you dark\"."
 allowed-tools: Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dark *)
 ---
 
@@ -15,8 +15,10 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/
 | "go quiet until three" | `relay.py dark on --until 15:00` |
 | "stay dark" | nothing |
 | "stay dark for another hour", "until four" | `relay.py dark on --for 1h` or `--until 16:00`. It replaces the end time. |
-| "come back online", "you can come back" | `relay.py dark off`. It also cancels the end time. |
-| "are you dark", "how long are you dark" | `relay.py dark status` |
+| "wake up", "good morning, I'm up", "come back online", "you can come back" | `relay.py dark off`. It also cancels the end time. |
+| "hold updates for half an hour", "hold updates until three" | `relay.py dark hold --for 30m` or `--until 15:00` |
+| "release updates", "what came in", "okay, go ahead" | `relay.py dark off` |
+| "are you dark", "are you holding updates" | `relay.py dark status` |
 
 Durations are written as for timers: 30m, 1h, 1h30m, up to 24h. A clock time is 12-hour with am or pm, such as 3 pm or 3:30 pm, or 24-hour, such as 15:30.
 
@@ -26,7 +28,7 @@ Durations are written as for timers: 30m, 1h, 1h30m, up to 24h. A clock time is 
 - If ⟦owner⟧ also asks for something else, do that first, and put its answer in that line, such as "Your meeting is at three. Going dark for an hour."
 - If ⟦owner⟧ repeats ⟦himself⟧ before you finish, say no second line.
 - Staying dark longer: the same, with the new end in the line.
-- Coming back: one short sentence, such as "I'm back." The held messages reach you next, in one turn, and you sum them up then.
+- Coming back: run `relay.py dark off` first, and say nothing before it. Its output holds the brief of what came in. Give that brief at once, in the same answer.
 
 ## While dark
 
@@ -34,9 +36,20 @@ Durations are written as for timers: 30m, 1h, 1h30m, up to 24h. A clock time is 
 - You see no screenshot. A request says so, so never guess at the screen.
 - Thread messages, watcher news, status notes, and media from threads all wait until dark ends.
 - ⟦Owner⟧'s plain timers still speak, and ⟦his⟧ task timers still run as turns.
-- A question from ⟦owner⟧, or a task timer, gets an answer to that alone. Its request carries a line that says you are dark. Mention nothing that waits, and stay dark unless ⟦owner⟧ says to come back.
+- A question from ⟦owner⟧, or a task timer, gets an answer to that alone. Its request carries a line that says you are dark. Mention nothing that waits.
+- When ⟦owner⟧ clearly speaks to you to wake you, run `relay.py dark off` at once. Never ask whether to wake up first.
 - Before ⟦verb:he goes|they go⟧ dark, ⟦owner⟧ can ask you to cancel ⟦his⟧ timers: `relay.py timer cancel all`.
+
+## Holding updates
+
+- Holding updates is dark without hiding: the swarm stays, screenshots still work, and the game watcher still runs.
+- Every message that dark holds waits the same way. Timers behave as while dark.
+- Say one short line first, such as "Holding updates for thirty minutes." Then run the command and end the turn.
+- Dark while holding, or hold while dark, switches to the new one. Held messages stay held.
+- The release comes with the brief in its output, as when you come back. Give it at once.
 
 ## Coming back
 
-When dark ends, by ⟦owner⟧ or by its end time, a turn says you are back and lists what came in while you were dark. Give one summary: first what needs ⟦owner⟧, then the updates. Leave out what is already settled. When nothing came in, say in a few words that you are back.
+The output of `relay.py dark off` is the brief. Give one summary: first what needs ⟦owner⟧, then the updates. Leave out what is already settled. When nothing came in, say only a short "I'm back", or for a hold, that nothing came in. A thread's picture or video still follows on its own.
+
+When dark or a hold ends by its end time, a turn says so and lists what came in. Give the same summary then.

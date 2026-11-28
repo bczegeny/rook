@@ -163,6 +163,8 @@ BATCH_AFTER_SECONDS = 60
 # Dark: the owner turned Rook off for a while. dark.json in the state folder holds since and until (None: until they end it),
 # so a restart stays dark. While dark, Rook holds every unprompted turn but a task timer, hides the swarm at rest, and
 # takes no screenshot; their own questions and timers still get answers. True lets their questions carry a screenshot.
+# Holding updates is dark with "hold" set: every unprompted turn is held the same way, but the swarm, the screenshots,
+# and the game watcher stay.
 DARK_SCREENSHOTS = False
 DARK_IMAGES = "Images: none. You are dark, so no screenshot was taken."
 # A watcher message that waited this long, such as through a long call, is dropped as old news.
@@ -2014,6 +2016,16 @@ def card_summary(request, short_name):
     return f"{short_name} requests {tool}."
 
 
+def load_dark():
+    """Dark mode from dark.json: {"since", "until", "hold"}, kept across restarts. None when Rook is online."""
+    try:
+        dark = json.loads((STATE / "dark.json").read_text())
+        return {"since": float(dark["since"]), "until": None if dark.get("until") is None else float(dark["until"]),
+                "hold": bool(dark.get("hold"))}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def load_inbox_json(path):
     """Read legacy inbox.json. Return (entries, existed_and_valid)."""
     try:
@@ -2603,14 +2615,9 @@ class Companion:
         self.missed_events = 0  # Game events dropped as stale after waiting out a call, for the owner's next request.
         self.call_seen_at = 0.0  # When delivery last saw another program record, on the wall clock.
         self.held_note = None  # The restart note of a startup report that waits for the owner.
-        try:  # Dark mode: {"since", "until"}, kept across restarts. None when Rook is online.
-            self.dark = json.loads((STATE / "dark.json").read_text())
-            self.dark = {"since": float(self.dark["since"]),
-                         "until": None if self.dark.get("until") is None else float(self.dark["until"])}
-        except (OSError, ValueError, KeyError, TypeError):
-            self.dark = None
+        self.dark = load_dark()
         self.dark_held = []  # (time, item) of each unprompted turn held while dark, oldest first.
-        self.dark_ended = None  # (since, ended) of the last dark, until the turn that says Rook is back is given.
+        self.dark_ended = None  # (since, ended, hold) of the last dark, until the turn that says Rook is back is given.
         self.silenced_turn = None  # The turn whose voice the owner silenced: the rest of its answer is written only.
         self.silenced_at = None  # When they silenced it, for one line on Claude's next turn.
         self.matt_turn = False  # Whether the latest turn is the owner's own request, spoken or typed.
@@ -3428,8 +3435,12 @@ class Companion:
             since = relay.time_of_day(self.dark["since"])
             until = (f"until {relay.time_of_day(self.dark['until'])}" if self.dark["until"]
                      else f"until {OWNER} ends it")
-            now += relay.settings.render(f"\nYou are dark, since {since} and {until}. Answer only this; mention nothing "
-                                         f"that is held, and stay dark unless {OWNER} says to come back online.")
+            off = f"run {_desk.python_exe()} {ROOT}/desktop/relay.py dark off at once, and give the brief from its output"
+            now += relay.settings.render(
+                f"\nYou hold updates, since {since} and {until}. Answer only this, and mention nothing that is held. "
+                f"When {OWNER} asks for the updates, {off}." if self.dark.get("hold")
+                else f"\nYou are dark, since {since} and {until}. Answer only this, and mention nothing that is held. "
+                f"When {OWNER} asks you to wake up or come back, {off}. Never ask first.")
         extras = len(now)  # What follows is this turn's alone, and goes along if the watchdog gives it again.
         if self.silenced_at:  # Once: Claude must not assume the owner heard that answer.
             now += relay.settings.render(f"\n{OWNER_START} silenced your voice at "
@@ -3689,9 +3700,9 @@ class Companion:
                         if found and found[1]:
                             self.show(None, activity_detail=found[1])
                 for block in message["message"]["content"]:
-                    if (block.get("type") == "tool_use"
-                            and "relay.py dark on" in str((block.get("input") or {}).get("command"))):
-                        self.dark_call = self.latest_turn  # Its turn, not a dark on from outside, goes quiet.
+                    if block.get("type") == "tool_use" and re.search(
+                            r"relay\.py dark (on|hold|off)\b", str((block.get("input") or {}).get("command"))):
+                        self.dark_call = self.latest_turn  # Its turn, not a dark call from outside, goes quiet or hears the brief.
                     if block.get("type") == "tool_use" and re.search(
                             r"relay\.py media (pause|play|toggle)", str((block.get("input") or {}).get("command"))):
                         self.hush_paused = []  # The owner asked for a media change, so Rook resumes nothing it paused.
@@ -4790,7 +4801,7 @@ class Companion:
             send(self.overlay, {**({"font": font} if font else {}), **({"light_dust": dust} if dust else {}),
                                 **({"pack": theme_pack} if theme_pack else {}),
                                 "stage": stage == "on", "companion_screen": None if companion_screen == "off" else companion_screen,
-                                **({"dark": True} if self.dark else {}),
+                                **({"dark": True} if self.gone_dark() else {}),
                                 **({"waiting": waiting} if waiting else {})})
 
     def voice_values(self):
@@ -5055,7 +5066,7 @@ class Companion:
         if verb == "timer":
             return self.timer_request(arg.strip(), body.strip())
         if verb == "dark":
-            return self.dark_request(arg.strip(), body.strip())
+            return await self.dark_off() if arg.strip() == "off" else self.dark_request(arg.strip(), body.strip())
         if verb == "idle":  # relay.py daily-restart restarts Rook only when idle says so.
             # A turn held only because the owner is away does not count: the next Rook keeps its text.
             # relay.py restart waits only until busy is empty: no recording, turn, warm-up or speech.
@@ -5445,16 +5456,15 @@ class Companion:
         self.log("timer_set", **timer)
         return {"ok": True, "timer": timer}
 
+    def gone_dark(self):
+        """Whether Rook is dark, not only holding updates: the swarm hides at rest, and nothing is captured."""
+        return bool(self.dark) and not self.dark.get("hold")
+
     def dark_request(self, command, body):
-        """relay.py dark on, off, and status. on while dark replaces the end time."""
+        """relay.py dark on, hold, and status. on or hold while dark or holding replaces the end time and the mode."""
         if command == "status":
             return {"ok": True, "dark": self.dark}
-        if command == "off":
-            was = self.dark
-            if was:
-                self.end_dark("owner")
-            return {"ok": True, "was": was}
-        if command != "on":
+        if command not in ("on", "hold"):
             return {"ok": False, "error": f"Unknown dark request {command!r}."}
         try:
             until = json.loads(body or "{}").get("until")
@@ -5463,36 +5473,68 @@ class Companion:
             return {"ok": False, "error": "Dark needs an end time or none."}
         if until is not None and not time.time() < until <= time.time() + relay.TIMER_SECONDS + 60:
             return {"ok": False, "error": f"Dark ends within one day, or when {OWNER} ends it."}
-        extended = bool(self.dark)
-        self.dark = {"since": self.dark["since"] if extended else time.time(), "until": until}
+        extended, hid = bool(self.dark), self.gone_dark()
+        self.dark = {"since": self.dark["since"] if extended else time.time(), "until": until, "hold": command == "hold"}
         if self.phone:
-            self.phone.live("state", {"dark": True})
+            self.phone.live("state", {"dark": self.gone_dark()})
         write_private(STATE / "dark.json", self.dark)
-        self.log("dark_on", until=until and round(until), extended=extended)
+        self.log("dark_on", until=until and round(until), extended=extended, hold=self.dark["hold"])
         if self.matt_turn and self.latest_turn in self.pending_turns and self.dark_call == self.latest_turn:
             self.dark_turn = self.latest_turn
-        if not extended:
-            self.show(None, dark=True)  # The overlay hides the swarm at rest; send_font says so after its restart.
-            if (task := self.tasks.get("game events")) and not task.done():
-                task.cancel()  # The game watcher captures nothing while dark.
+        if self.gone_dark() != hid:  # Dark from online or holding hides the swarm; holding from dark shows it again.
+            self.dark_screen(self.gone_dark())
         self.restore_media_duck()
         return {"ok": True, "dark": self.dark, "extended": extended}
 
-    def end_dark(self, reason):
+    def dark_screen(self, dark):
+        """Hide the swarm at rest and stop the game watcher while dark, or show the swarm and start the watcher again."""
+        self.show(None, dark=dark)  # The overlay hides the swarm at rest; send_font says so after its restart.
+        if dark:
+            if (task := self.tasks.get("game events")) and not task.done():
+                task.cancel()  # The game watcher captures nothing while dark.
+        elif self.game and ("game events" not in self.tasks or self.tasks["game events"].done()):
+            self.keep("game events", self.game.watch, optional=True)
+
+    def end_dark(self, reason, brief=False):
         """Come back online: show the swarm, start the game watcher again, and queue every held turn in order, then
-        the one that says Rook is back. They go out by the usual rules, so a call or the owner's absence still holds them."""
-        since, ended = self.dark["since"], time.time()
+        the one that says Rook is back. They go out by the usual rules, so a call or the owner's absence still holds them.
+        With brief, the held news (BATCHED) is returned with (since, ended, hold) instead, for dark_off to tell at once;
+        the rest, such as a thread's show, still queues, and no back turn follows."""
+        since, ended, hold = self.dark["since"], time.time(), self.dark.get("hold", False)
         self.dark = None
         if self.phone:
             self.phone.live("state", {"dark": False})
         (STATE / "dark.json").unlink(missing_ok=True)
-        self.log("dark_off", reason=reason, seconds=round(ended - since), held=len(self.dark_held))
-        self.show(None, dark=False)  # The swarm shows at rest again.
-        if self.game and ("game events" not in self.tasks or self.tasks["game events"].done()):
-            self.keep("game events", self.game.watch, optional=True)
-        self.dark_ended = (since, ended)
-        self.inbox.requeue_first(self.dark_held + [(ended, ("back", ""))])
-        self.dark_held = []
+        self.log("dark_off", reason=reason, seconds=round(ended - since), held=len(self.dark_held), hold=hold,
+                 brief=brief)
+        self.dark_screen(False)
+        held, self.dark_held = self.dark_held, []
+        if brief:
+            self.dark_ended = None  # A back turn from an earlier dark, held since, is told in this brief too.
+            self.inbox.requeue_first([entry for entry in held if entry[1][0] not in (*BATCHED, "back")])
+            return [entry for entry in held if entry[1][0] in BATCHED], (since, ended, hold)
+        self.dark_ended = (since, ended, hold)
+        self.inbox.requeue_first(held + [(ended, ("back", ""))])
+
+    async def dark_off(self):
+        """relay.py dark off. Run by the turn's own call, it answers with the brief of what was held, settled as a
+        delivered turn is, so that turn tells it and no back turn follows. From outside, the back turn follows."""
+        was = self.dark
+        if not was:
+            return {"ok": True, "was": None}
+        if self.dark_call not in self.pending_turns:
+            self.end_dark("owner")
+            return {"ok": True, "was": was}
+        news, back = self.end_dark("owner", brief=True)
+        news = await self.hold_unrelated(news)
+        items = await self.news_items(news, yielding=False)
+        text, told, owed = await self.news_turn(items, back)
+        self.news_told(items, owed)
+        for arrived, item in news:
+            self.inbox.done(arrived, item[0], item[1])
+        self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
+                                                         for arrived, event, _, _ in items], back=True, brief=True)
+        return {"ok": True, "was": was, "brief": text + (f"\n\n{told}" if told else "")}
 
     def save_timers(self):
         write_private(STATE / "timers.json", {"next_id": self.timer_next, "timers": self.timers})
@@ -5895,7 +5937,7 @@ class Companion:
                     return {"ok": False, "error": "Rook stayed busy for five minutes, so the request was not sent."}
                 window = await self.hyprctl("activewindow") or {}
                 in_game = self.game and window.get("title", "").startswith("World of Warcraft")
-                if self.dark and not DARK_SCREENSHOTS:
+                if self.gone_dark() and not DARK_SCREENSHOTS:
                     label, shots = ("Mode: World of Warcraft. " if in_game else "") + DARK_IMAGES, []
                 elif not image:
                     label, shots = "Images: none. Typed with no image.", []
@@ -6196,7 +6238,7 @@ class Companion:
         self.recording = True
         self.recording_started.set()
         self.show("listening", level=0.0)
-        shots = self.loop.create_task(self.no_shots(in_game) if self.dark and not DARK_SCREENSHOTS else
+        shots = self.loop.create_task(self.no_shots(in_game) if self.gone_dark() and not DARK_SCREENSHOTS else
                                       self.game_screenshots(window) if in_game else self.screenshot(window))
         result = None
         record_ms = transcribe_ms = 0
@@ -7796,14 +7838,41 @@ class Companion:
         it speaks once about what still needs the owner, or answers PASS. batch is [(arrived, (event, text, *extra))]. Its
         first entry is the one delivery took from the queue, which deliver() forgets or keeps; this forgets the rest
         once they are handed over. A failed hand-over keeps them all. Return True when the first must stay queued."""
-        rest, items = batch[1:], []
+        rest = batch[1:]
         back = self.dark_ended if any(item[0] == "back" for _, item in batch) else None
-        # A blocked agent's news is read fresh first: a wait that ended meanwhile is dropped, unheard.
-        blocked = [entry for entry in batch if entry[1][0] == "watch" and media.is_blocked_agent(*entry[1][:2], entry[1][2:])]
-        live = await asyncio.gather(*(self.watcher.still_blocked(entry[1][4]) for entry in blocked))
-        if blocked and (not self.idle(quiet=True) or self.speech_gap()):
+        items = await self.news_items(batch, away)
+        if items is None:
             self.inbox.requeue_first(rest)
             return "yield"
+        if items or back:
+            text, told, owed = await self.news_turn(items, back)
+            kind = "back" if back and not back[2] else "batch"  # The end of a hold is told as messages that waited.
+            try:
+                await self.submit(text, relay.settings.render(LABELS[kind]), source=kind, note=told,
+                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch])
+            except Exception as exc:  # Nothing was handed over, so every message stays for a later try.
+                self.log("deliver_error", item="batch", error=repr(exc))
+                for entry in rest:
+                    self.loop.call_later(RETRY_SECONDS, self.inbox.requeue, *entry)
+                return True
+            self.news_told(items, owed)
+            self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
+                                                             for arrived, event, _, _ in items], back=bool(back))
+            if back:
+                self.dark_ended = None
+        for arrived, item in batch:  # deliver() forgets the first again, which changes nothing.
+            self.inbox.done(arrived, item[0], item[1])
+        return False
+
+    async def news_items(self, batch, away=0.0, yielding=True):
+        """The messages of a batch to tell, as (arrived, event, text, extra), what needs the owner first, then oldest
+        first. A blocked agent's news is read fresh first: a wait that ended meanwhile is dropped, unheard, as is watcher
+        news older than WATCH_STALE_SECONDS. With yielding, None when the owner came in during that read."""
+        items = []
+        blocked = [entry for entry in batch if entry[1][0] == "watch" and media.is_blocked_agent(*entry[1][:2], entry[1][2:])]
+        live = await asyncio.gather(*(self.watcher.still_blocked(entry[1][4]) for entry in blocked))
+        if yielding and blocked and (not self.idle(quiet=True) or self.speech_gap()):
+            return None
         ended = {id(entry) for entry, still in zip(blocked, live) if not still}
         # What needs the owner comes first, then the rest, each part oldest first.
         for entry in sorted(batch, key=lambda e: (not watch.needs_owner(e[1][1]), e[0])):
@@ -7819,58 +7888,53 @@ class Companion:
                 extra[1]()
             else:
                 items.append((arrived, event, text, extra))
-        if items or back:
-            now = time.time()
-            count = len(items)
-            body = "\n\n".join(  # Each message passes as it is.
-                f"Message {n} came in at {relay.time_of_day(arrived)}, {relay.span(now - arrived)} "
-                f"ago. {relay.settings.render(LABELS[event])}\n{text}" for n, (arrived, event, text, _) in enumerate(items, 1))
-            if back:
-                span = f"from {relay.time_of_day(back[0])} to {relay.time_of_day(back[1])}"
-                lead = (f"You are back online. You were dark {span}, and nothing came in meanwhile. Say in a few words "
-                        "that you are back and nothing came in." if not items else
-                        f"You are back online. You were dark {span}. {relay.words(count).capitalize()} "
-                        f"message{'s' if count != 1 else ''} came in while you were dark or waited for it, what "
-                        f"needs {OWNER} first, then oldest first. Give {OWNER} one summary: first what needs {pn('him')}, then the "
-                        "updates. Say nothing about what is already settled. When none still matters, say in a few "
-                        f"words that you are back and nothing needs {pn('him')}.")
-            elif all(now - arrived <= BATCH_AFTER_SECONDS for arrived, *_ in items):  # Fresh news that came together.
-                lead = (f"{relay.words(count).capitalize()} messages came in together just now, what needs {OWNER} first. "
-                        f"Give {OWNER} one answer about all of them: first what needs {pn('him')}, then the updates.")
-            else:
-                lead = (f"{relay.words(count).capitalize()} message{'s' if count != 1 else ''} waited until now, what "
-                        f"needs {OWNER} first, then oldest first. Judge each against what happened since it came in, as "
-                        "your instructions say, and " + (
-                            f"tell {OWNER} first about each agent that still waits on {pn('him')}: it still waits, as a "
-                            "fresh read shows." if any(media.is_blocked_agent(event, text, extra) for _, event, text, extra
-                                                       in items) else "answer PASS when none still matters."))
-            owed = await self.owed(offered=True) if back else None
-            # The owed report rides as a note, outside this turn's row, so a cut of this turn cannot tell it twice.
-            told = ("Your report after your last restart was not heard to its end. Give it now, in a few short "
-                    "sentences:\n" + "\n\n".join(part for part in (owed[0], owed[4], *owed[1], *owed[2]) if part)
-                    if owed and owed[3] else None)
-            try:
-                await self.submit(relay.settings.render(lead) + ("\n\n" + body if items else ""),
-                                  relay.settings.render(LABELS["back" if back else "batch"]),
-                                  source="back" if back else "batch", note=told,
-                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch])
-            except Exception as exc:  # Nothing was handed over, so every message stays for a later try.
-                self.log("deliver_error", item="batch", error=repr(exc))
-                for entry in rest:
-                    self.loop.call_later(RETRY_SECONDS, self.inbox.requeue, *entry)
-                return True
-            for _, event, _, extra in items:
-                if event == "watch":
-                    extra[1]()  # Only now is the outcome marked as reported, as for a watcher message alone.
-            ids = item_ids(items)
-            self.carry(ids, ids[0] if len(items) == 1 and ids else None, notices=owed[3] if owed else ())
-            self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
-                                                             for arrived, event, _, _ in items], back=bool(back))
-            if back:
-                self.dark_ended = None
-        for arrived, item in batch:  # deliver() forgets the first again, which changes nothing.
-            self.inbox.done(arrived, item[0], item[1])
-        return False
+        return items
+
+    async def news_turn(self, items, back):
+        """Return (text, told, owed) for messages that waited: the words that say how to tell them, then each message as
+        it came; the report the owner is still owed, when Rook comes back; and its notices. back is (since, ended, hold)
+        when dark or a hold on updates ended, else None."""
+        now = time.time()
+        count = len(items)
+        body = "\n\n".join(  # Each message passes as it is.
+            f"Message {n} came in at {relay.time_of_day(arrived)}, {relay.span(now - arrived)} "
+            f"ago. {relay.settings.render(LABELS[event])}\n{text}" for n, (arrived, event, text, _) in enumerate(items, 1))
+        if back:
+            span = f"from {relay.time_of_day(back[0])} to {relay.time_of_day(back[1])}"
+            began, was, ok = ((f"You no longer hold updates. You held them {span}", "you held updates", "nothing")
+                              if back[2] else (f"You are back online. You were dark {span}", "you were dark",
+                                               "you are back and nothing"))
+            lead = (f"{began}, and nothing came in meanwhile. Say in a few words that {ok} came in." if not items else
+                    f"{began}. {relay.words(count).capitalize()} "
+                    f"message{'s' if count != 1 else ''} came in while {was} or waited for it, what "
+                    f"needs {OWNER} first, then oldest first. Give {OWNER} one summary: first what needs {pn('him')}, then the "
+                    "updates. Say nothing about what is already settled. When none still matters, say in a few "
+                    f"words that {ok} needs {pn('him')}.")
+        elif all(now - arrived <= BATCH_AFTER_SECONDS for arrived, *_ in items):  # Fresh news that came together.
+            lead = (f"{relay.words(count).capitalize()} messages came in together just now, what needs {OWNER} first. "
+                    f"Give {OWNER} one answer about all of them: first what needs {pn('him')}, then the updates.")
+        else:
+            lead = (f"{relay.words(count).capitalize()} message{'s' if count != 1 else ''} waited until now, what "
+                    f"needs {OWNER} first, then oldest first. Judge each against what happened since it came in, as "
+                    "your instructions say, and " + (
+                        f"tell {OWNER} first about each agent that still waits on {pn('him')}: it still waits, as a "
+                        "fresh read shows." if any(media.is_blocked_agent(event, text, extra) for _, event, text, extra
+                                                   in items) else "answer PASS when none still matters."))
+        owed = await self.owed(offered=True) if back else None
+        # The owed report rides as a note, outside this turn's row, so a cut of this turn cannot tell it twice.
+        told = ("Your report after your last restart was not heard to its end. Give it now, in a few short "
+                "sentences:\n" + "\n\n".join(part for part in (owed[0], owed[4], *owed[1], *owed[2]) if part)
+                if owed and owed[3] else None)
+        return relay.settings.render(lead) + ("\n\n" + body if items else ""), told, owed
+
+    def news_told(self, items, owed):
+        """Once messages that waited were handed over: mark each watcher outcome as reported, and carry their mailbox
+        items and the owed notices with the turn, as for a message alone."""
+        for _, event, _, extra in items:
+            if event == "watch":
+                extra[1]()  # Only now is the outcome marked as reported, as for a watcher message alone.
+        ids = item_ids(items)
+        self.carry(ids, ids[0] if len(items) == 1 and ids else None, notices=owed[3] if owed else ())
 
     async def hand_over(self, event, text, extra, note=None, away=0.0, arrived=None):
         """Submit one unprompted turn. note is the line that says it came in while the owner was away, for this turn only.
@@ -8337,7 +8401,7 @@ class Companion:
                 self.loop.create_task(self.read_mac_helper(self.mac_helper))
         # Delivery starts after the launch, so a turn cannot start a second Claude process.
         self.keep("delivery", self.deliver)
-        if self.game and not self.dark:  # --wow: game events. Dark takes no captures.
+        if self.game and not self.gone_dark():  # --wow: game events. Dark takes no captures.
             self.keep("game events", self.game.watch, optional=True)
         self.keep("thread watcher", self.watcher.run, optional=True)  # Says when delegated threads finish.
         self.keep("thread roster", lambda: watch.keep_roster(self.roster, self.log, self.roster_busy), optional=True)
@@ -10870,7 +10934,98 @@ def check_dark():
         import antigravity_home
         assert "first sentence once in a turn" in antigravity_home.edit(
             Path(__file__).read_text(), antigravity_home.PROMPT, "desktop/rook.py")
+        # The owner's own dark off marks the turn, so its answer gets the brief of what was held.
+        await c.submit("Good morning, I'm up.", source="spoken")
+        woke = c.latest_turn
+        await stream(tool("Bash", "/usr/bin/python /x/desktop/relay.py dark off"), result("Morning."))
+        assert c.dark_call == woke, c.dark_call
+
+    async def held():
+        """What dark and a hold on updates hold, and how each end gives it back."""
+        shown, cancelled = [], []
+
+        async def no_mail(*_args, **_kwargs):
+            return None
+        c = Companion.__new__(Companion)
+        c.__dict__.update(
+            dark=None, dark_held=[], dark_ended=None, dark_call=None, dark_turn=None, matt_turn=True, game=None,
+            pending_turns=set(), latest_turn=None, log=lambda event, **fields: None, mail=no_mail,
+            loop=asyncio.get_running_loop(), inbox=Inbox(STATE / "check-dark-inbox.json"),
+            show=lambda state, **fields: shown.append(fields.get("dark")),
+            tasks={"game events": SimpleNamespace(done=lambda: False, cancel=lambda: cancelled.append(True))})
+
+        async def hold_news(*items):  # Each comes in, and delivery holds it.
+            for item in items:
+                c.inbox.put_nowait(item)
+            delivery = asyncio.create_task(c.deliver())
+            while not c.inbox.empty():
+                await asyncio.sleep(0)
+            delivery.cancel()
+            assert [entry[1] for entry in c.dark_held[-len(items):]] == list(items), c.dark_held
+
+        def queued():
+            return [entry[1][0] for entry in c.inbox.entries()]
+
+        def given(*events):  # Delivery takes them: their kept entries go.
+            for arrived, item in c.inbox.take(events):
+                c.inbox.done(arrived, item[0], item[1])
+
+        def kept():
+            return [entry["event"] for entry in load_inbox_json(STATE / "check-dark-inbox.json")[0]]
+        show = ("show", json.dumps({"path": "/x/cat.png"}))
+        # The owner's own dark off: the held news comes back in its answer, settled, and no back turn follows.
+        assert c.dark_request("on", json.dumps({"until": None}))["ok"] and c.gone_dark()
+        assert shown == [True] and cancelled == [True], (shown, cancelled)
+        await hold_news(("inbox", "The halo build is green.", {"item": "m1"}), show)
+        c.latest_turn, c.pending_turns, c.dark_call = "t1", {"t1"}, "t1"  # The turn's own call, as read_stream sees.
+        answer = await c.dark_off()
+        assert answer["brief"].startswith("You are back online.") and "The halo build is green." in answer["brief"], answer
+        assert queued() == ["show"] and c.dark_ended is None and not c.dark, queued()  # The picture still needs showing.
+        assert kept() == ["show"], kept()  # Told: a restart gives the news no second time.
+        assert c.stamp["ask"] == "m1" and shown[-1] is False, c.stamp
+        given("show")
+        # A dark off with nothing held says so in its brief.
+        c.dark_request("on", json.dumps({"until": None}))
+        assert "nothing came in" in (await c.dark_off())["brief"] and not queued()
+        # Dark that ends by its end time, or a dark off from outside, still queues the held news and one back turn.
+        for reason in ("time", "outside"):
+            c.dark_request("on", json.dumps({"until": time.time() + 60}))
+            await hold_news(("status", f"Note before the {reason} end."))
+            if reason == "time":
+                c.end_dark("time")
+            else:
+                c.dark_call = None
+                assert "brief" not in await c.dark_off()
+            assert queued() == ["status", "back"] and c.dark_ended[2] is False, queued()
+            assert (await c.news_turn([], c.dark_ended))[0].startswith("You are back online."), c.dark_ended
+            given("status", "back")
+            c.dark_ended = None
+        # A hold keeps the swarm, the screenshots and the game watcher, and holds every unprompted turn as dark does.
+        shown[:], cancelled[:] = [], []
+        assert c.dark_request("hold", json.dumps({"until": time.time() + 1800}))["ok"] and c.dark["hold"]
+        assert not c.gone_dark() and shown == [] and cancelled == [], (shown, cancelled)
+        assert load_dark() == c.dark, load_dark()  # dark.json keeps the hold across a restart.
+        await hold_news(("inbox", "The dust thread finished."), show)
+        # Dark while holding hides the swarm, and holding again shows it. The held news stays held.
+        c.dark_request("on", json.dumps({"until": None}))
+        assert c.gone_dark() and shown == [True] and cancelled == [True], shown
+        c.dark_request("hold", json.dumps({"until": None}))
+        assert not c.gone_dark() and shown == [True, False] and len(c.dark_held) == 2, shown
+        # The owner's release gives the brief at once, in hold words.
+        c.dark_call = "t1"
+        answer = await c.dark_off()
+        assert answer["was"]["hold"] and answer["brief"].startswith("You no longer hold updates.") and \
+               "The dust thread finished." in answer["brief"], answer
+        assert queued() == ["show"] and kept() == ["show"], queued()
+        given("show")
+        # A hold that ends by its end time queues one catch-up turn, in hold words.
+        c.dark_request("hold", json.dumps({"until": time.time() + 60}))
+        await hold_news(("inbox", "The voice thread asks a question."))
+        c.end_dark("time")
+        assert queued() == ["inbox", "back"] and c.dark_ended[2] is True and load_dark() is None, queued()
+        assert (await c.news_turn([], c.dark_ended))[0].startswith("You no longer hold updates."), c.dark_ended
     asyncio.run(run())
+    asyncio.run(held())
     print("Dark turn speech: all checks passed.")
 
 

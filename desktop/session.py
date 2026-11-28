@@ -536,9 +536,10 @@ class PhoneSession:
         if not (self.lists_task and not self.lists_task.done()):  # A running watcher's baseline is older still.
             self.marks = await asyncio.to_thread(list_marks, self.c.journal.file)  # Before the lists are read.
         durable = await asyncio.to_thread(journal.read_snapshot, self.c.journal.file, self.c.journal.client)
-        live = {"state": "dark" if self.c.dark and self.c.overlay_last.get("state") in (None, "ready", "hidden", "result")
+        dark = bool(self.c.dark) and not self.c.dark.get("hold")  # Holding updates keeps the swarm: it is not dark.
+        live = {"state": "dark" if dark and self.c.overlay_last.get("state") in (None, "ready", "hidden", "result")
                 else self.c.overlay_last.get("state") or "ready",
-                "card": self.card(), "dark": bool(self.c.dark), "restart": self.restart(),
+                "card": self.card(), "dark": dark, "restart": self.restart(),
                 "held": getattr(self.c, "held_waiting", None)}
         listed, mail, focus = await asyncio.gather(asyncio.to_thread(read_work), asyncio.to_thread(read_mailbox),
                                                    asyncio.to_thread(mailbox.focus_get))

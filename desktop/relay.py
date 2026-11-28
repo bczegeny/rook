@@ -205,8 +205,12 @@ relay.py dark on [--for DURATION | --until TIME]
                             Turn Rook dark: no swarm at rest, no screenshots, and every message held until dark
                             ends. Without an end, dark lasts until relay.py dark off. On again while dark replaces
                             the end. ⟦Owner⟧'s questions and ⟦his⟧ timers still get answers.
-relay.py dark off           End dark now: the swarm comes back, and the held messages follow in one turn.
-relay.py dark status        Say whether Rook is dark, since when, and until when.
+relay.py dark hold [--for DURATION | --until TIME]
+                            Hold updates: every message is held as while dark, but the swarm, the screenshots and
+                            the game watcher stay. Hold while dark, or dark while holding, switches to it.
+relay.py dark off           End dark or the hold now. Run by Rook's own turn, it prints the brief of the held
+                            messages, for that turn to tell. Otherwise they follow in one turn.
+relay.py dark status        Say whether Rook is dark or holds updates, since when, and until when.
 relay.py show FILE [--title TITLE] [--machine NAME] [--note TEXT]
                             Show ⟦owner⟧ a picture or a video in Rook's media viewer. With --machine, Rook first
                             copies the file from that machine into its runtime folder. Rook's own Claude, and a
@@ -2891,12 +2895,12 @@ def timer_command(argv):
 
 def dark_command(argv):
     command, args = (argv[0] if argv else ""), argv[1:]
-    if command == "on":
+    if command in ("on", "hold"):
         until = None
         if args[:1] == ["--until"] and len(args) in (2, 3):
             until, _, rest = clock_time(args[1:])
             if rest:
-                leave("Usage: relay.py dark on [--for DURATION | --until TIME]")
+                leave(f"Usage: relay.py dark {command} [--for DURATION | --until TIME]")
         elif args[:1] == ["--for"] and len(args) == 2:
             parts = DURATION.fullmatch(args[1].lower())
             seconds = sum(int(n or 0) * unit for n, unit in zip(parts.groups(), (3600, 60, 1))) if parts else 0
@@ -2904,12 +2908,12 @@ def dark_command(argv):
                 leave(f"{args[1]!r} is not a duration Rook can go dark for. Use 30m, 1h, or 1h30m, up to 24h.")
             until = time.time() + seconds
         elif args:
-            leave("Usage: relay.py dark on [--for DURATION | --until TIME]")
-        answer = ask_rook("dark on", json.dumps({"until": until}))
+            leave(f"Usage: relay.py dark {command} [--for DURATION | --until TIME]")
+        answer = ask_rook(f"dark {command}", json.dumps({"until": until}))
     elif command in ("off", "status") and not args:
         answer = ask_rook(f"dark {command}")
     else:
-        leave("Usage: relay.py dark on [--for DURATION | --until TIME], dark off, or dark status")
+        leave("Usage: relay.py dark on|hold [--for DURATION | --until TIME], dark off, or dark status")
     if answer is None:
         leave(f"Rook is not running, so it cannot go dark: nothing answers at {INBOX}.")
     if not answer.get("ok"):
@@ -2923,13 +2927,19 @@ def dark_command(argv):
 
     if command == "on":
         utter(("Rook stays dark, now " if answer["extended"] else "Rook is dark ") + end(answer["dark"]) + ".")
+    elif command == "hold":
+        utter(("Rook still holds updates, now " if answer["extended"] else "Rook holds updates ") + end(answer["dark"])
+              + ".")
     elif command == "off":
-        utter(f"Rook is back online after {span(time.time() - answer['was']['since'])} dark." if answer["was"]
-              else "Rook was not dark.")
+        was = answer["was"]
+        utter(("Rook was not dark." if not was else
+               f"Rook released the updates it held for {span(time.time() - was['since'])}." if was.get("hold") else
+               f"Rook is back online after {span(time.time() - was['since'])} dark.")
+              + (f"\n\n{answer['brief']}" if answer.get("brief") else ""))
     else:
         dark = answer["dark"]
-        utter(f"Rook is dark since {time_of_day(dark['since'])}, {end(dark)}." if dark
-              else "Rook is not dark.")
+        utter(("Rook holds updates since " if dark.get("hold") else "Rook is dark since ")
+              + f"{time_of_day(dark['since'])}, {end(dark)}." if dark else "Rook is not dark.")
 
 
 def forge_command(argv):
@@ -4808,6 +4818,26 @@ def check():
                 stop_srv.set()
                 srv.close()
                 thread.join(2)
+        # dark hold sends its own request, and dark off prints the brief Rook gives its own turn.
+        import contextlib
+        import io
+        asked, real_ask = [], ask_rook
+        answers = {"dark hold": {"ok": True, "dark": {"since": time.time(), "until": None, "hold": True},
+                                 "extended": False},
+                   "dark off": {"ok": True, "was": {"since": time.time() - 1800, "until": None, "hold": True},
+                                "brief": "You no longer hold updates. One message came in."}}
+        globals()["ask_rook"] = lambda cmd, body="", wait=300: asked.append((cmd, body)) or answers[cmd]
+        try:
+            for argv, said in ((["hold"], "Rook holds updates until"),
+                               (["off"], "Rook released the updates it held for thirty minutes.\n\n"
+                                         "You no longer hold updates. One message came in.\n")):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    dark_command(argv)
+                assert buf.getvalue().startswith(said), buf.getvalue()
+        finally:
+            globals()["ask_rook"] = real_ask
+        assert asked == [("dark hold", json.dumps({"until": None})), ("dark off", "")], asked
         # The trap stayed silent: no child and no in-process call reached a socket from the caller's runtime folder.
         time.sleep(0.1)
         assert not trap_hits, f"{len(trap_hits)} connection(s) reached the caller's rook.sock during the check."
