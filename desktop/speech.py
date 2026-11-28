@@ -37,6 +37,14 @@ WARM_SECONDS = 10
 WARM_TEXT = "Ready."
 # The medium voice server takes at most this many characters per request.
 TEXT_LIMIT = 2000
+# Packed medium voice requests stay at or under this many characters. Measured 2026-11-28 on the medium voice server
+# (Qwen3-TTS 0.6B, torch), one whole request per clip, read back by the recogniser: 300 to 605 characters (2 to 4
+# sentences, 13 to 30 s) ended complete with a clean fade in 7 of 7 clips. At 769 and 930 characters (5 and 6
+# sentences, 4 clips each) every last word came through, but 2 of 8 ended abruptly before the last sound faded.
+# 500 keeps about one sentence of margin below 605, because 7 clips is a small sample and an early end is random.
+# The local server's backends (qwentts.cpp, mlx-audio) stop at 2,048 codec steps, about 160 s, far above 500
+# characters (about 25 s); their early ends were not measured.
+PACK_LIMIT = 500
 # Pitch-preserving tempo filter for the medium voice when speed is not 50 (1.0x).
 FFMPEG = desk.ffmpeg_exe()
 # The band where Qwen speech stays clean.
@@ -293,9 +301,11 @@ def load(args):
     return model.sample_rate, generate
 
 
-def pieces(text, limit=TEXT_LIMIT):
-    """Split text into one piece per sentence, and a sentence over limit characters at a space.
-    The medium voice gets one request per sentence: on a long request it sometimes stops early and clips the end."""
+def pieces(text, limit=TEXT_LIMIT, pack=PACK_LIMIT):
+    """Split text into medium voice requests: the first sentence alone, so the first sound comes fast, then whole
+    sentences packed greedily up to pack characters, so the voice keeps one flow across them. A sentence that would
+    pass pack starts the next piece. A sentence over limit characters splits at a space. One request per sentence
+    made a reply choppy, and past about 600 characters a request can end abruptly (see PACK_LIMIT)."""
     out = []
     for piece in re.split(r"(?<=[.!?])\s+", text.strip()):
         while len(piece) > limit:  # One sentence over the limit.
@@ -304,7 +314,10 @@ def pieces(text, limit=TEXT_LIMIT):
             out.append(piece[:cut])
             piece = piece[cut:].lstrip()
         if piece:
-            out.append(piece)
+            if len(out) > 1 and len(out[-1]) + 1 + len(piece) <= pack:
+                out[-1] += " " + piece
+            else:
+                out.append(piece)
     return out
 
 
@@ -832,9 +845,19 @@ def check_words():
         assert b"".join(gen(caption, threading.Event(), {"voice": "Miles"})) and \
             small_seen[-1] == "Engine x is lyve on engine x.", small_seen[-1]
         assert caption == "Nginx is live on nginx." and respell("Nginx Plus", "small") == "Engine x plus"
-        # Each sentence is its own request, so a long reply is never one long generation.
+        # The first sentence goes alone; the rest pack whole up to PACK_LIMIT, and the sentence past it starts anew.
         assert b"".join(gen("Done: the list is in. It landed.", threading.Event()))
         assert med_seen[-2:] == ["Done: the list is in.", "It landed."], med_seen[-2:]
+        s = [f"Sentence {i} " + "word " * 18 + "ends." for i in range(9)]  # 106 characters: 4 fit in 500.
+        assert b"".join(gen(" ".join(s), threading.Event()))
+        assert med_seen[-3:] == [s[0], " ".join(s[1:5]), " ".join(s[5:])], med_seen[-3:]
+        assert pieces(" ".join(s)) == med_seen[-3:] and all(len(p) <= PACK_LIMIT for p in med_seen[-3:])
+        long = "word " * 450 + "end."
+        assert pieces(f"Hi. {long} Bye.") == ["Hi.", long[:2000].rstrip(), long[2000:].strip() + " Bye."]
+        # Each speech item, such as the text between two {step N} marks, is its own call: items never merge.
+        assert b"".join(gen("Step one. Its note.", threading.Event()))
+        assert b"".join(gen("Step two. Its note.", threading.Event()))
+        assert med_seen[-4:] == ["Step one.", "Its note.", "Step two.", "Its note."], med_seen[-4:]
         # Medium-to-small fallback after 503.
         med_fail[0] = True
         for raw, want in samples:
