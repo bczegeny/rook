@@ -179,16 +179,22 @@ def thread_label(title, project, thread=None):
             or (f"Thread {thread}" if thread else "A thread"))
 
 
-def needs_summary(label, kind=None):
-    """The title of a thread that waits for the owner in T3 Code, when only its count is known."""
+def place(thread):
+    """Where the owner answers a thread's wait: in Herdr for a Herdr agent, else in T3 Code."""
+    return "Herdr" if str(thread or "").startswith(watch.HERDR) else "T3 Code"
+
+
+def needs_summary(label, kind=None, thread=None):
+    """The title of a thread that waits for the owner in T3 Code, or of a Herdr agent that waits in Herdr, when only
+    its count is known."""
     what = {"question": "a question", "permission": "an approval"}.get(kind, "a question or an approval")
-    return f"{label} has {what} waiting in T3 Code."
+    return f"{label} has {what} waiting in {place(thread)}."
 
 
 def needs_detail(count, machine, thread, kind=None, waited=None, report=None):
     """What a waiting thread entails, from what its thread row and last message give."""
     count = count if isinstance(count, int) and count > 0 else 1
-    lines = [f"{count} {'request waits' if count == 1 else 'requests wait'} in T3 Code, in thread {thread} on "
+    lines = [f"{count} {'request waits' if count == 1 else 'requests wait'} in {place(thread)}, in thread {thread} on "
              f"{machine}. " + {"question": "It is a question.",
                                "permission": settings.render(f"It is a permission request. {OWNER_START} approves it in T3 Code.")}.get(
                  kind, "The thread row does not say whether it is a question or an approval.")]
@@ -560,7 +566,9 @@ def _source_key_and_flags(kind, *, summary, machine, thread, run, request_data, 
         clean_run = (run or "").strip()
         if clean_run:
             return f"decision:{machine or ''}:{thread or ''}:{clean_run}", clean_run, False
-        return f"decision:{machine or ''}:{thread or ''}::unknown:{_norm_hash(summary)}", "", True
+        # A thread's new decision row gets a key of its own, so it never lands on a closed row of the same words.
+        new = f":{observed_at!r}" if machine and thread else ""
+        return f"decision:{machine or ''}:{thread or ''}::unknown:{_norm_hash(summary)}{new}", "", True
     if kind == "review":
         clean_run = (run or "").strip()
         if clean_run:
@@ -574,6 +582,81 @@ def _source_key_and_flags(kind, *, summary, machine, thread, run, request_data, 
         day = datetime.fromtimestamp(observed_at).strftime("%Y-%m-%d")
         return f"reminder:{day}:{_norm_hash(summary)}", run, False
     raise ValueError(f"{kind!r} is not a valid mailbox kind.")
+
+
+# A decision row that holds more than one ask lists them above the latest report.
+ASKS_HEAD = "Open asks, newest first:"
+
+
+def _same_ask(one, other):
+    """Whether two asks are one, by their words: a title line's thread name may differ between reports, and an older
+    build filed the bare question."""
+    a, b = (" ".join(str(text or "").split()).lower() for text in (one, other))
+    return a == b or a.partition(": ")[2] == b.partition(": ")[2] != "" or a.endswith(": " + b) or b.endswith(": " + a)
+
+
+def _covers(row_run, run):
+    """Whether a decision row's highest covered run includes run: the same run, or an earlier one of its thread."""
+    if not run or not row_run:
+        return False
+    covered, given = watch.ordinal(row_run), watch.ordinal(run)
+    return row_run == run or covered is not None and given is not None and given <= covered
+
+
+def _later_run(row_run, run):
+    """The higher of a row's covered run and a new one. A run with no ordinal is newer when it comes later."""
+    if not run:
+        return row_run
+    covered, given = watch.ordinal(row_run), watch.ordinal(run)
+    return row_run if covered is not None and given is not None and given < covered else run
+
+
+def _decision_slot(conn, summary, detail, machine, thread, parent, project, run, obs_at):
+    """A thread's one active decision row, open or snoozed, takes each new ask from that thread: no second row, the
+    ask listed newest first in request, and its nudge schedule started again. A repeat changes no schedule: a run the
+    row already covers, a run that ends within TELL_COVERS_SECONDS of a tell whose run was unknown, or words the row
+    already holds. A repeat of the same run improves that ask's words. A snooze stays as it is. A closed row is never
+    reopened: a repeat of it changes nothing, and a new ask opens a new row. Return the row with "ask" set to "new"
+    or "repeat", or None when a new row is due."""
+    active = conn.execute("SELECT * FROM items WHERE kind = 'decision' AND machine = ? AND thread = ? AND state IN "
+                          "('open', 'snoozed') ORDER BY created DESC LIMIT 1", (machine, thread)).fetchone()
+    row = active or conn.execute("SELECT * FROM items WHERE kind = 'decision' AND machine = ? AND thread = ? "
+                                 "ORDER BY created DESC LIMIT 1", (machine, thread)).fetchone()
+    if row is None:
+        return None
+    saved = _decode_request(row["request"])
+    asks = list(saved) if isinstance(saved, list) and saved else [row["summary"]]
+    run = (run or "").strip()
+    match = next((at for at, ask in enumerate(asks) if _same_ask(ask, summary)), None)
+    told = run and not row["run"] and (obs_at - row["observed_at"] <= watch.TELL_COVERS_SECONDS or match is not None)
+    same = run and run == row["run"] or told
+    if not (active and match is not None or _covers(row["run"], run) or told):
+        if not active:
+            return None
+        asks.insert(0, summary)  # A new ask.
+        match, fresh = 0, True
+    else:
+        fresh = False
+        match = match if match is not None else 0 if same else None
+        # A repeat of a closed row, an older observation, or an earlier run's ask in other words changes nothing.
+        if not active or obs_at < row["observed_at"] or match is None:
+            return {**_row_to_item(row), "ask": "repeat"}
+        asks[match] = summary  # The same source improves its words.
+    report = row["detail"].partition("\n\n")[2] if row["detail"].startswith(ASKS_HEAD + "\n") else row["detail"]
+    report = report if detail is None else str(detail).strip()
+    more = f" (+{len(asks) - 1} earlier)" if len(asks) > 1 else ""
+    shown = ("\n\n".join(part for part in (ASKS_HEAD + "\n" + "\n".join(f"- {ask}" for ask in asks), report) if part)
+             if more else report)
+    conn.execute(
+        "UPDATE items SET summary = ?, detail = ?, request = ?, parent_thread = COALESCE(?, parent_thread), "
+        "project = COALESCE(?, project), run = ?, updated = ?, observed_at = ? WHERE id = ?",
+        (_one_line(asks[0], SUMMARY_LIMIT - len(more)) + more, _capped_detail(shown), _encode_request(asks), parent,
+         project, _later_run(row["run"], run), max(row["updated"], obs_at), obs_at, row["id"]))
+    if fresh:  # Its nudge schedule starts again, and the owner has not heard this ask yet.
+        conn.execute("UPDATE items SET checkin_count = 0, checkin_from = ?, asked_at = NULL WHERE id = ?",
+                     (obs_at, row["id"]))
+    return {**_row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (row["id"],)).fetchone()),
+            "ask": "new" if fresh else "repeat"}
 
 
 def _is_permission(kind, request_data):
@@ -630,6 +713,13 @@ def _observe_in_tx(
         observed_at=obs_at,
     )
     seen_ts = float(seen) if seen is not None else (obs_at if kind in ("question", "needs", "pr") else None)
+    slot = kind == "decision" and resolved_machine and clean_thread
+    if slot:  # One active decision row per thread. A threadless decision never joins another.
+        found = _decision_slot(conn, clean_summary, detail, resolved_machine, clean_thread, clean_parent, clean_project,
+                               run, obs_at)
+        if found is not None:
+            return found
+        request_data = request_data if request_data is not None else [clean_summary]
 
     # Do not create a duplicate provisional needs entry when an identified question is already active.
     if kind == "needs" and (request_data or {}).get("kind") != "permission":
@@ -683,7 +773,8 @@ def _observe_in_tx(
                 existing["id"],
             ),
         )
-        return _row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (existing["id"],)).fetchone())
+        updated = _row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (existing["id"],)).fetchone())
+        return {**updated, "ask": "repeat"} if slot else updated
 
     # Fold a provisional needs entry for the same thread into this newly identified question.
     state = "open"
@@ -745,7 +836,8 @@ def _observe_in_tx(
     )
     if schedule:
         conn.execute("UPDATE items SET checkin_count = ?, checkin_from = ? WHERE id = ?", (*schedule, item_id))
-    return _row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone())
+    made = _row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone())
+    return {**made, "ask": "new"} if slot else made
 
 
 def observe(
@@ -935,7 +1027,7 @@ def answer(item_id, text, *, now=None, path=None):
                 raise NotFound(f"No mailbox item {item_id}.")
             req = _decode_request(row["request"])
             if _is_permission(row["kind"], req):
-                raise Refused(f"{OWNER_START} answers that in T3 Code, not through the mailbox.")
+                raise Refused(f"{OWNER_START} answers that in {place(row['thread'])}, not through the mailbox.")
             if row["kind"] == "pr":
                 raise Refused("A pull request is not answered. Use relay.py mailbox pr ignore, snooze, or wake.")
             if row["state"] in CLOSED_STATES:
@@ -1357,6 +1449,8 @@ def sync(
             checked.add(key)
             if not key[0] or not key[1] or key in seen_needs_keys or key in explicit_counts:
                 continue
+            if key[1].startswith(watch.HERDR):  # A Herdr agent is no T3 thread: the watcher reads it, not t3 thread show.
+                continue
             if key[0] in unreachable_machines:
                 continue
             detail = thread_checker(key[0], key[1])
@@ -1616,7 +1710,7 @@ def format_line(item, now, *, failed_sources=None, show_state=False):
     elif item["state"] == "open" and item.get("asked_at") is not None:
         tags.append("asked")
     if item["kind"] == "needs":
-        tags.append("check in T3")
+        tags.append("check in Herdr" if place(item.get("thread")) == "Herdr" else "check in T3")
     if item_source_failed(item, failed_sources):
         tags.append("last known waiting")
     tag_text = f" [{', '.join(tags)}]" if tags else ""
@@ -1641,9 +1735,11 @@ def format_list(
     held_count=0,
     show_all=False,
     details=False,
+    snoozed_count=0,
 ):
     """Format mailbox items grouped by priority, plus focus and source error lines. details adds each item's
-    short description under its line, for relay.py mailbox list."""
+    short description under its line, for relay.py mailbox list. snoozed_count names how many snoozed items wait, so
+    a mailbox of snoozed items never looks empty."""
     ts = float(time.time() if now is None else now)
     sections = []
     if focus:
@@ -1667,6 +1763,8 @@ def format_list(
     if held_count and not show_all:
         noun = "item" if held_count == 1 else "items"
         sections.append(f"{held_count} other open {noun} outside this focus.")
+    if snoozed_count and not show_all:
+        sections.append(f"Plus {snoozed_count} snoozed {'item' if snoozed_count == 1 else 'items'}.")
     if errors:
         sections.append("\n".join(errors))
     return "\n\n".join(sections)
@@ -1834,13 +1932,92 @@ def _run_check_body(root, now, relay_script):
         n_dup = observe("needs", "Thread waits again", machine="oak", thread="t-fold", pending_count=1, observed_at=now + 3, path=db_fold)
         assert n_dup["id"] == qf["id"] and counts(path=db_fold, now=now + 3)["open"] == 1
 
-        # 5. Decision with known run updates same row; unknown run does not merge with a known run.
+        # 5. One active decision per thread. The same run improves its words; a new ask from the thread, run known or
+        # not, joins the same row, newest first, and is never a second row.
         d_known = observe("decision", "Use SQLite?", machine="oak", thread="t-dec", run="run:1", observed_at=now, path=db_fold)
         d_reword = observe("decision", "Use SQLite or JSON?", machine="oak", thread="t-dec", run="run:1", observed_at=now + 1, path=db_fold)
         assert d_known["id"] == d_reword["id"] and d_reword["summary"] == "Use SQLite or JSON?" and d_reword["provisional"] is False
+        assert (d_known["ask"], d_reword["ask"]) == ("new", "repeat")
         d_unk = observe("decision", "Ship tonight?", machine="oak", thread="t-dec", observed_at=now + 2, path=db_fold)
         d_known2 = observe("decision", "Ship tonight?", machine="oak", thread="t-dec", run="run:2", observed_at=now + 3, path=db_fold)
-        assert d_unk["run"] == "" and d_unk["provisional"] is True and d_unk["id"] != d_known2["id"]
+        assert d_unk["id"] == d_known2["id"] == d_known["id"] and (d_unk["ask"], d_known2["ask"]) == ("new", "repeat")
+        assert d_known2["summary"] == "Ship tonight? (+1 earlier)" and d_known2["request"] == ["Ship tonight?", "Use SQLite or JSON?"]
+        assert d_known2["run"] == "run:2" and [item["id"] for item in items(path=db_fold, now=now + 3)
+                                               if item["thread"] == "t-dec"] == [d_known["id"]]
+
+        # 5a. Coalescing across tells and the watcher, as relay.py mailbox add and Rook both file them.
+        db_slot = root / "slot/mailbox.db"
+
+        def slot(summary, at, run=None, thread="t-arch", detail=None):
+            return observe("decision", summary, detail=detail, machine="oak", thread=thread, run=run, observed_at=at,
+                           path=db_slot)
+        first = slot("Architect: Confirm the starter templates scope?", now, detail="Report one.")
+        mark_asked(first["id"], at=now + 5, path=db_slot)
+        checkin_done([first["id"]], now=now + 6, path=db_slot)
+        # The watcher reads the same tell's run within TELL_COVERS_SECONDS: a repeat, which keeps the schedule.
+        seen = slot("Architect: Confirm the starter templates scope?", now + 30, run="run:thread:t-arch:ordinal:4")
+        assert seen["id"] == first["id"] and seen["ask"] == "repeat" and seen["asked_at"] == now + 5
+        assert seen["checkin_count"] == 1 and seen["run"] == "run:thread:t-arch:ordinal:4"
+        # Repeated asks of one thread coalesce: a new ask joins the row newest first, and starts its schedule again.
+        second = slot("Architect: Hand the updated spec off to Tech?", now + 60, detail="Report two.")
+        assert second["id"] == first["id"] and second["ask"] == "new" and second["asked_at"] is None
+        assert second["checkin_count"] == 0 and second["checkin_from"] == now + 60
+        assert second["summary"] == "Architect: Hand the updated spec off to Tech? (+1 earlier)", second["summary"]
+        assert second["detail"] == (f"{ASKS_HEAD}\n- Architect: Hand the updated spec off to Tech?\n"
+                                    "- Architect: Confirm the starter templates scope?\n\nReport two."), second["detail"]
+        # The same ask again, by any name, and a run the row already covers, are repeats: still one row.
+        again = slot("The Architect: Hand the updated spec off to Tech?", now + 90)
+        old_run = slot("Architect: Something from an old run?", now + 95, run="run:thread:t-arch:ordinal:3")
+        assert again["ask"] == old_run["ask"] == "repeat" and again["checkin_from"] == now + 60
+        assert [item["id"] for item in items(path=db_slot, now=now + 95)] == [first["id"]]
+        # A newer run's new ask joins it too, and covers that run.
+        third = slot("Architect: Ship it tonight?", now + 120, run="run:thread:t-arch:ordinal:6")
+        assert third["ask"] == "new" and third["run"] == "run:thread:t-arch:ordinal:6"
+        assert third["summary"].endswith("(+2 earlier)") and len(third["request"]) == 3
+        # Another thread never merges, and a threadless decision never joins one.
+        other = slot("Designer: Pick the palette?", now + 130, thread="t-design")
+        loose = observe("decision", "Architect: Ship it tonight?", observed_at=now + 131, path=db_slot)
+        assert len({first["id"], other["id"], loose["id"]}) == 3
+        # A snoozed row absorbs a new ask quietly: it stays snoozed until its time, with no nudge before.
+        snooze(other["id"], until=now + 3600, now=now + 140, path=db_slot)
+        stacked = slot("Designer: Use the dark theme?", now + 150, thread="t-design")
+        assert stacked["id"] == other["id"] and stacked["state"] == "snoozed" and stacked["snoozed_until"] == now + 3600
+        assert stacked["summary"] == "Designer: Use the dark theme? (+1 earlier)" and stacked["request"] == [
+            "Designer: Use the dark theme?", "Designer: Pick the palette?"]
+        assert not [item for item in checkin(now + 3599, path=db_slot)[0] if item["id"] == other["id"]]
+        woke = [item for item in checkin(now + 3600 + 15 * 60, path=db_slot)[0] if item["id"] == other["id"]]
+        assert len(woke) == 1 and woke[0]["detail"].startswith(f"{ASKS_HEAD}\n- Designer: Use the dark theme?")
+        # An answered row is never reopened. A repeat of its run changes nothing; a new ask opens a new row and id.
+        answer(first["id"], "Yes, hand it off.", now=now + 200, path=db_slot)
+        late = slot("Architect: Ship it tonight?", now + 210, run="run:thread:t-arch:ordinal:6")
+        assert late["id"] == first["id"] and late["ask"] == "repeat" and late["state"] == "answered"
+        assert get(first["id"], path=db_slot)["answer"] == "Yes, hand it off."
+        fresh = slot("Architect: Ship it tonight?", now + 220)
+        assert fresh["id"] != first["id"] and fresh["ask"] == "new" and fresh["state"] == "open"
+        assert get(first["id"], path=db_slot)["state"] == "answered"
+        # A list of snoozed items never looks empty.
+        assert format_list([], now=now, snoozed_count=2).endswith("No open items in the mailbox.\n\nPlus 2 snoozed items.")
+
+        # 5b. A Herdr agent's wait reads as Herdr's, and sync never asks t3 thread show about it.
+        db_herdr = root / "herdr/mailbox.db"
+        agent = watch.herdr_thread(None, "site")
+        waits = observe("needs", needs_summary("site", thread=agent), detail=needs_detail(1, "oak", agent),
+                        machine="oak", thread=agent, pending_count=1, observed_at=now, path=db_herdr)
+        assert waits["summary"] == "site has a question or an approval waiting in Herdr." and waits["detail"].startswith(
+            f"1 request waits in Herdr, in thread {agent} on oak.")
+        assert "[check in Herdr]" in format_line(waits, now)
+        asked_t3 = []
+        sync({"threads": [], "all_threads": []}, check_thread=lambda *key: asked_t3.append(key), now=now + 1,
+             path=db_herdr)
+        assert asked_t3 == [] and get(waits["id"], path=db_herdr)["state"] == "open"
+        try:
+            answer(waits["id"], "yes", path=db_herdr)
+            raise AssertionError("A Herdr wait must refuse an answer.")
+        except Refused as refused:
+            assert "in Herdr" in str(refused), refused
+        # The watcher's zero count closes it, as a T3 thread's.
+        sync({"all_threads": [{"machine": "oak", "thread_id": agent, "pending_count": 0}]}, now=now + 2, path=db_herdr)
+        assert items(path=db_herdr, now=now + 2) == []
 
         # 6. Upsert never reopens, un-snoozes, or applies an older observation; dismissed PR stays dismissed after 35 days.
         db_up = root / "upsert/mailbox.db"

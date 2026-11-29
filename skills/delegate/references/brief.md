@@ -47,7 +47,7 @@ Both paragraphs end with the proof lines below, copied in place of `<Proof lines
 For a thread on this machine, use this paragraph, with the command copied from SKILL.md:
 
 ```text
-When you finish, and whenever you need ⟦owner⟧ to decide or answer something, tell Rook in two or three plain sentences that will be read aloud. Name the work in plain words and never write a work number in anything you tell Rook. Say what happened, and what ⟦owner⟧ has to do, if anything:
+When you finish, and whenever you need ⟦owner⟧ to decide or answer something, tell Rook in two or three plain sentences that will be read aloud. Start with a plain headline anyone would follow, with no jargon. Name the work in plain words and never write a work number in anything you tell Rook. Say what happened, and what ⟦owner⟧ has to do, if anything:
 /usr/bin/python <the relay.py path from SKILL.md> tell "<two or three plain sentences, then the proof lines>"
 Write no markdown or code in the sentences. If the command fails, Rook is not running. Carry on without it.
 Keep your entry on Rook's list current: run /usr/bin/python <the relay.py path from SKILL.md> work update <N> --state running when you start, and work update <N> --state live --commit <hash> --try "<what ⟦owner⟧ should try>" once it is in use.
@@ -57,7 +57,7 @@ Keep your entry on Rook's list current: run /usr/bin/python <the relay.py path f
 For a thread on another machine, which cannot reach Rook's inbox, use this one:
 
 ```text
-You run on <its machine>, so you cannot reach Rook's inbox or work list on <this machine>. Rook keeps your work entry. When you finish, and whenever you stop to wait for ⟦owner⟧, end your message with a last paragraph that starts with "For Rook:" and holds two or three plain sentences that will be read aloud. Name the work in plain words and never write a work number in that paragraph. Say what happened, and what ⟦owner⟧ has to do, if anything. Write no markdown or code in the sentences.
+You run on <its machine>, so you cannot reach Rook's inbox or work list on <this machine>. Rook keeps your work entry. When you finish, and whenever you stop to wait for ⟦owner⟧, end your message with a last paragraph that starts with "For Rook:" and holds two or three plain sentences that will be read aloud. Start with a plain headline anyone would follow, with no jargon. Name the work in plain words and never write a work number in that paragraph. Say what happened, and what ⟦owner⟧ has to do, if anything. Write no markdown or code in the sentences.
 <Proof lines>
 ```
 
@@ -70,7 +70,7 @@ Not tested: <what you did not check>
 Links: <pull request, branch, or commit>
 Deployed to: <none, staging, or production>
 Show: <full path to a screenshot or clip, or none>
-Decision needed: <the question for ⟦owner⟧, or none>
+Decision needed: <one plain question for ⟦owner⟧, in everyday words, or none>
 ```
 
 ## Fresh main thread
@@ -106,12 +106,12 @@ Project rules: "Deploy" means the project's default target, never production, un
 
 Constraints: Work on a new branch or worktree named for this task. Never commit to main. Take a screenshot of the fixed PDF, and name its full path in the Show line. Follow the global and project AGENTS.md and the project's own instructions and skills. You are the main agent: orchestrate subagents as ⟦owner⟧'s model rules say, and verify their work yourself. Make routine choices yourself. Ask ⟦owner⟧ only about decisions that change scope, risk, or behavior. Ask before anything destructive, any push or merge ⟦he⟧ did not ask for, and anything that touches production.
 
-You run on server, so you cannot reach Rook's inbox or work list on desk. Rook keeps your work entry. When you finish, and whenever you stop to wait for ⟦owner⟧, end your message with a last paragraph that starts with "For Rook:" and holds two or three plain sentences that will be read aloud. Name the work in plain words and never write a work number in that paragraph. Say what happened, and what ⟦owner⟧ has to do, if anything. Write no markdown or code in the sentences.
+You run on server, so you cannot reach Rook's inbox or work list on desk. Rook keeps your work entry. When you finish, and whenever you stop to wait for ⟦owner⟧, end your message with a last paragraph that starts with "For Rook:" and holds two or three plain sentences that will be read aloud. Start with a plain headline anyone would follow, with no jargon. Name the work in plain words and never write a work number in that paragraph. Say what happened, and what ⟦owner⟧ has to do, if anything. Write no markdown or code in the sentences.
 End it with these short lines, each one even when empty. Only Links and Show hold links or paths.
 Tested: <what you ran, and what it showed>
 Not tested: <what you did not check>
 Links: <pull request, branch, or commit>
 Deployed to: <none, staging, or production>
 Show: <full path to a screenshot or clip, or none>
-Decision needed: <the question for ⟦owner⟧, or none>
+Decision needed: <one plain question for ⟦owner⟧, in everyday words, or none>
 ```

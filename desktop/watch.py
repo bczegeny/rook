@@ -276,6 +276,18 @@ MILESTONE = "A milestone, not a finish: "
 MAYBE = f"A question may still need {OWNER}."
 
 
+def waiting_line(item):
+    """The line a thread's report carries about the decision of that thread that waits in the mailbox: an open one to
+    settle or keep, a snoozed one to keep quiet until it wakes. "" for no item."""
+    if item.get("state") == "snoozed":
+        return f"Its decision waits snoozed in the mailbox as [id {item['id']}]. Leave it out until it wakes."
+    if item.get("state") == "open":
+        summary = item["summary"] + ("" if item["summary"].endswith((".", "?", "!", ")")) else ".")
+        return (f"Its decision still waits in the mailbox as [id {item['id']}]: {summary} If this report settles it, "
+                "close it. Otherwise it still waits.")
+    return ""
+
+
 def last_words(messages):
     """What the thread said last: its "For Rook:" paragraph when it wrote one, else the end of its message, capped
     at SUMMARY_LIMIT characters. The proof lines follow it whole, each on its own line, wherever they stood."""
@@ -302,6 +314,28 @@ def decision(report):
     if not question or question.startswith("<") and question.endswith(">"):
         return None
     return None if NO_DECISION.match(question) and "?" not in question else question
+
+
+# Words with which a report waits on the owner in plain prose, with no Decision needed line.
+PROSE_ASK = re.compile(r"\b(let me know (when|whenever|if)|tell me (when|whenever|if)|ready (when|whenever) you want"
+                       r"|want me to|should I|do you want|waiting (on|for) (you|your|the owner)|confirm before|go ahead"
+                       r"|needs? your (approval|go-ahead|call|input)|things? need you|please ask .* to)\b", re.I)
+# What a prose ask is never read from: code, quotes, links, and the proof lines.
+NOT_PROSE = re.compile(r"```.*?```|`[^`\n]*`|^\s*>.*$|\"[^\"\n]*\"|“[^”\n]*”|\S+://\S+", re.S | re.M)
+
+
+def prose_decision(report):
+    """The sentence with which a report waits on the owner in plain prose, when it has no Decision needed line: a
+    waiting phrase anywhere, or a question in its last paragraph, outside code, quotes and links. Any Decision needed
+    line, such as "Decision needed: none", opts out. None when it asks nothing."""
+    if any(match[1].lower() == "decision needed" for match in PROOF_LINE.finditer(report or "")):
+        return None
+    text = NOT_PROSE.sub(" ", PROOF_LINE.sub("", report or ""))
+    paragraphs = [part for part in re.split(r"\n\s*\n", text) if part.strip()]
+    found = [sentence for at, part in enumerate(paragraphs)
+             for sentence in re.split(r"(?<=[.!?])\s+", " ".join(part.split()))
+             if PROSE_ASK.search(sentence) or at == len(paragraphs) - 1 and "?" in sentence]
+    return found[-1] if found else None
 
 
 def needs_owner(text):
@@ -567,16 +601,25 @@ class Watcher:
         """Whether the thread a blocked agent's news names still waits on the owner, read fresh just before the news is
         handed over. A wait that ended closes its mailbox wait. A read that fails counts as still blocked."""
         machine, thread = source.get("machine"), source.get("thread")
-        if not thread or not machine or thread.startswith(HERDR):
+        if not thread or not machine:
             return True
         if time.time() - source.get("rechecked_at", 0) < 10:
             return True
         at = time.time()
-        detail, error = await self.show({"machine": machine, "thread": thread}, "0", RECHECK_SECONDS)
-        count = ((detail or {}).get("thread") or {}).get("pendingRequestCount")
-        if error or not isinstance(count, int) or count > 0:
-            source["rechecked_at"] = at
-            return True
+        if thread.startswith(HERDR):  # A Herdr agent's own state, and its screen when Herdr may read a dialog as idle.
+            where, agent = herdr_target(thread)
+            result, error = await self.herdr(where, "agent", "get", agent)
+            status = ((result or {}).get("agent") or {}).get("agent_status")
+            if (error and not error.startswith("agent_not_found") or status == "blocked"
+                    or status in herdr.READY and herdr.dialog((await self.herdr_screen(where, agent))[0])):
+                source["rechecked_at"] = at
+                return True
+        else:
+            detail, error = await self.show({"machine": machine, "thread": thread}, "0", RECHECK_SECONDS)
+            count = ((detail or {}).get("thread") or {}).get("pendingRequestCount")
+            if error or not isinstance(count, int) or count > 0:
+                source["rechecked_at"] = at
+                return True
         if entry := self.entries.get((machine, thread)):
             entry["pending"] = 0
             entry["announced"] = [mark for mark in entry["announced"] if not mark.endswith(":needs")]
@@ -668,7 +711,14 @@ class Watcher:
             self.save()
 
     async def poll_herdr(self, key, entry, now):
-        """Announce a watched agent's blocked prompt and finish. A blank prompt can get an early heads-up."""
+        """Announce a watched agent's blocked prompt and finish, and keep its wait in the mailbox as a T3 thread's is: a
+        block files a needs item, and a read that finds the agent no longer blocked, or gone, closes it."""
+        if await self.read_herdr(key, entry, now) is False and entry.pop("needs_item", None) and self.capture:
+            await self.capture(None, None, {"machine": entry["machine"], "thread": entry["thread"], "observed_at": now})
+
+    async def read_herdr(self, key, entry, now):
+        """One read of a watched agent, for poll_herdr. A blank prompt can get an early heads-up. Return True while it
+        is blocked, False once it is not or is gone, and None when this read cannot say."""
         machine, agent = herdr_target(entry["thread"])
         result, error = await self.herdr(machine, "agent", "get", agent)
         if error:
@@ -678,7 +728,8 @@ class Watcher:
             if error.startswith("agent_not_found") or now - entry["failed_since"] > UNREACHABLE_SECONDS:
                 self.log("watch_dropped", thread=entry["thread"], machine=entry["machine"], error=error)
                 self.entries.pop(key, None)
-            return
+                return False
+            return None
         entry["failed_since"] = None
         info = result.get("agent") or {}
         state, seq = info.get("agent_status"), info.get("state_change_seq") or 0
@@ -694,9 +745,9 @@ class Watcher:
         if seq < entry["since"] or ready and not finished and now - entry.get("watched_at", now) > KEEP_SECONDS:
             self.log("watch_dropped", thread=entry["thread"], machine=entry["machine"], error=f"{state} at {seq}")
             self.entries.pop(key, None)
-            return
+            return False
         if state != "blocked" and not ready or seq <= entry["since"]:
-            return
+            return None if state == "blocked" else False  # A block from before the send is not news.
         said = None
         if ready:  # Herdr may read a dialog as idle, so the screen decides. ponytail: one read per poll while ready.
             said, _ = await self.herdr_screen(machine, agent)
@@ -705,11 +756,11 @@ class Watcher:
         if entry.get("needs_only") and state != "blocked":  # Only a block is news. A scanned one ends with it.
             if entry.get("scanned"):
                 self.entries.pop(key, None)
-            return
+            return False
         mark = f"herdr:{'finished' if finished else state}:{seq}"
         if (state != "blocked" and not finished or mark in entry["announced"] or (*key, mark) in self.queued
                 or finished and entry.get("finish_told") == entry.get("watched_at")):  # One finish for each send.
-            return
+            return state == "blocked"
         if finished:
             entry["finish_told"] = entry.get("watched_at")
         if said is None:
@@ -718,7 +769,7 @@ class Watcher:
             # Give one heads-up while the prompt is blank or older output. A later poll still delivers the prompt.
             mark += ":unreadable"
             if mark in entry["announced"] or (*key, mark) in self.queued:
-                return
+                return True
         said = (said or "")[:SUMMARY_LIMIT] if state == "blocked" else (said or "")[-SUMMARY_LIMIT:]
         name = f"The Herdr agent \"{agent}\" ({info.get('agent') or 'agent'}) on {machine or entry['machine']}"
         # Rook's own words fill in. The agent's name and screen pass as they are.
@@ -734,10 +785,14 @@ class Watcher:
                         f"Never send it keys or answer it for {pn('him')}."))
         source = {"machine": entry["machine"], "thread": entry["thread"], "title": entry.get("title") or agent,
                   "outcome": "finished its turn" if finished else "is blocked", "report": said, "blocked": not finished}
+        if self.capture and not finished:  # Its wait, in the mailbox until a read finds it over.
+            source["item"] = (await self.capture("needs", None, {**source, "pending_count": 1}) or {}).get("id")
+            entry["needs_item"] = True
         self.queued.add((*key, mark))
         watched_at = entry.get("watched_at")
         self.held.append((text, lambda: self.herdr_delivered(key, mark, finished, watched_at), source))
         self.log("watch_announced", thread=entry["thread"], machine=entry["machine"], state=state, run=mark)
+        return not finished
 
     async def poll_one(self, key, entry, now, shown=None):
         """Read one watched thread, or use shown, its read from the machine's batch, and announce what changed. now is
@@ -768,7 +823,8 @@ class Watcher:
             if self.capture:
                 await self.capture(None, None, {"machine": entry["machine"], "thread": entry["thread"], "observed_at": now})
         if entry.get("needs_only") and state != "needs":  # Only a wait is news. A scanned watch ends with it.
-            entry.pop("asked", None)
+            if entry.pop("asked", None):  # The wait ended, so the work entry that waited on it runs again.
+                self.keep_work(work.thread_news, *(parent[:2] if parent else key), "busy", None, None)
             if entry.get("scanned"):
                 self.entries.pop(key, None)
             return
@@ -806,15 +862,27 @@ class Watcher:
         source = {"machine": entry["machine"], "thread": entry["thread"], "parent_thread": parent and parent[1],
                   "run": run, "title": entry["title"], "outcome": OUTCOMES.get(state, state),
                   "report": last_words(messages), "observed_at": now, "blocked": state == "needs"}
+        leads, note = True, None  # Whether a Decision needed line leads the news, and the mailbox's line for it.
         if self.capture and state == "needs":
-            source["item"] = await self.capture("needs", None,
-                                                {**source, "pending_count": thread.get("pendingRequestCount")})
+            source["item"] = (await self.capture("needs", None, {**source, "pending_count": thread.get(
+                "pendingRequestCount")}) or {}).get("id")
         elif self.capture and state == "finished" and (ordinal(run) or 0) >= entry["since"] and (
-                asks := decision(source["report"])):
-            reported = entry.get("reported")
-            # A tell that named this run with the same question already put it in the mailbox.
-            if not (isinstance(reported, dict) and reported.get("run") == run and reported.get("decision") == asks):
-                source["item"] = await self.capture("decision", asks, source)
+                asks := decision(source["report"]) or prose_decision(source["report"])):
+            # Each poll reads the same finish, so its ask is filed once per run. The mailbox tells a repeat, such as
+            # the ask a tell from this run filed, from a new ask.
+            filed = entry.get("filed") or {}
+            if filed.get("run") != run or filed.get("ask") != asks:
+                item = await self.capture("decision", asks, source) or {}
+                filed = {"run": run, "ask": asks, "item": item.get("id"), "state": item.get("state"),
+                         "new": item.get("ask") == "new", "note": waiting_line(item)}
+                if item:  # A capture that failed is tried again at the next poll.
+                    entry["filed"] = filed
+            fresh = filed["state"] == "open" and filed["new"]
+            # Only a new open ask leads as a decision, or one the mailbox could not file. A prose ask never does.
+            leads = asks == decision(source["report"]) and (fresh or not filed["item"])
+            note = "" if fresh else filed["note"]
+            if filed["state"] == "open":  # A snoozed ask stays out of the turn, so it never counts as heard.
+                source["item"] = filed["item"]
         if (state in OUTCOMES and (ordinal(run) or 0) >= entry["since"] and mark not in entry["announced"]
                 and (*key, mark) not in self.queued):
             said = last_words(messages)
@@ -857,7 +925,10 @@ class Watcher:
                     f"{pn('him')} what it asks."))
             else:
                 news = f"Its last message: {said or missing}"
-            lead = (f"{DECISION}{asks}\n" if asks else render(f"{ANSWER}\n") if state == "needs" else
+            if state == "finished" and note is None and self.capture:  # A report from a thread whose decision waits.
+                note = waiting_line(await self.capture("open", None, source) or {})
+            news += f"\n{note}" if note else ""
+            lead = ((f"{DECISION}{asks}\n" if leads else "") if asks else render(f"{ANSWER}\n") if state == "needs" else
                     render(f"{MAYBE} The run ended after the thread asked {pn('him')} something. Read the thread to see "
                            f"whether {pn('he')} answered.\n") if lapsed else "")
             self.held.append((f"{lead}{name} {render(OUTCOMES[state])}. {news}\n"
@@ -1374,6 +1445,16 @@ def _check():
     assert got_for_rook == body_7000[:6000] + "\nTested: ok", len(got_for_rook)
     got_fallback = last_words([{"role": "assistant", "text": body_7000}])
     assert got_fallback == "..." + body_7000[-6000:] and len(got_fallback) == 6003, len(got_fallback)
+    # A go-ahead asked in plain prose, as most tells ask one, is a decision. A Decision needed line opts out, and a
+    # question in code, a quote or a link, or before the last paragraph, asks nothing.
+    go = "The spec is updated.\nTested: none\nLinks: https://x.test/a?b=1"
+    assert prose_decision(f"{go}\nLet me know whenever you want me to hand the updated spec off to Tech.") == (
+        "Let me know whenever you want me to hand the updated spec off to Tech.")
+    assert prose_decision("Built it. It waits on the owner's go-ahead. Shall it ship tonight?") == "Shall it ship tonight?"
+    assert prose_decision("Done. The flag stays, as asked.\nDecision needed: none") is None
+    assert prose_decision("Done. You asked \"why is it slow?\" and it was the cache.\n```\nok?\n```") is None
+    assert prose_decision("Is it the cache? It was.\n\nAll fixed.") is None and prose_decision(go) is None
+    assert decision("Ship it?\nDecision needed: Ship it?") == "Ship it?"
 
     global MACHINES, _MACHINES_WARNING, _LAST_MACHINES_ERROR
     saved_machines, saved_config = MACHINES, settings.CONFIG
@@ -1620,9 +1701,12 @@ def _check():
             watcher = Watcher(wpath, lambda text, done, source=None: announced.append((text, done, source)),
                               lambda event, **fields: None)
 
+            filed = {"id": "mb-test", "state": "open", "ask": "new", "summary": "Builder: Ship?"}
+            answers = {"needs": filed, "decision": filed}  # What the stand-in mailbox gives for each kind.
+
             async def capture(kind, summary, source):
                 captured.append((kind, dict(source)))
-                return "mb-test" if kind else None
+                return answers.get(kind)
             watcher.capture = capture
             build, other = "mcp:dddddddd-dddd-dddd-dddd-dddddddddddd", "mcp:eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
             run = f"run:thread:{build}:ordinal:4"
@@ -1716,6 +1800,98 @@ def _check():
             assert await watcher.still_blocked({"machine": "host-a", "thread": other})
             set_replies({})
             assert await watcher.still_blocked({"machine": "host-a", "thread": other})
+
+            # A finish whose prose asks for a go-ahead files one decision, once per run, and never leads as one.
+            watcher.entries.clear()
+            watcher.queued.clear()
+            asker = "mcp:ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+            def finish(latest, text):
+                reply = thread(asker, latest=latest)
+                reply["data"]["messages"][0]["text"] = text
+                return reply
+            watcher.add(asker, machine="host-a", title="Architect", since=2, delivery="started")
+            go_ahead = "For Rook: the spec is updated. Let me know whenever you want me to hand it off to Tech."
+            captured.clear()
+            told = await news({asker: finish(2, go_ahead)})
+            assert [kind for kind, _ in captured if kind] == ["decision"] and len(told) == 1, (captured, told)
+            assert not needs_owner(told[0][0]) and not told[0][2]["blocked"] and told[0][2]["item"] == "mb-test"
+            assert await news({asker: finish(2, go_ahead)}) == [] and [kind for kind, _ in captured if kind] == ["decision"]
+            told[0][1]()
+            # A new ask on a Decision needed line leads as a decision. One that joins a snoozed item stays quiet.
+            watcher.add(asker, machine="host-a", title="Architect", since=3, delivery="started")
+            told = await news({asker: finish(3, "For Rook: built it.\nDecision needed: Ship it tonight?")})
+            assert told[0][0].startswith(f"{DECISION}Ship it tonight?\n"), told
+            told[0][1]()
+            answers["decision"] = {"id": "mb-snz", "state": "snoozed", "ask": "new", "summary": "Architect: Ship?"}
+            watcher.add(asker, machine="host-a", title="Architect", since=4, delivery="started")
+            told = await news({asker: finish(4, "For Rook: built more.\nDecision needed: Ship it at noon?")})
+            assert not told[0][0].startswith(DECISION) and "item" not in told[0][2], told
+            assert "Its decision waits snoozed in the mailbox as [id mb-snz]. Leave it out until it wakes." in told[0][0]
+            told[0][1]()
+            # A plain report from a thread whose decision still waits names it, so Rook can close it or keep it.
+            answers.update(decision=filed, open={"id": "mb-open", "state": "open", "summary": "Architect: Ship?"})
+            watcher.add(asker, machine="host-a", title="Architect", since=5, delivery="started")
+            told = await news({asker: finish(5, "For Rook: the docs are tidy.")})
+            assert "Its decision still waits in the mailbox as [id mb-open]: Architect: Ship? If this report" in told[0][0]
+            told[0][1]()
+            answers.pop("open")
+
+            # A blocked Herdr agent files its wait, as a T3 thread does. A read that finds it over, or gone, closes it.
+            herdr_state = {"agent_status": "blocked", "state_change_seq": 8}
+
+            async def herdr_get(_machine, *_args):
+                if herdr_state.get("error"):
+                    return None, herdr_state["error"]
+                return {"agent": {"agent": "claude", **herdr_state}}, None
+
+            async def herdr_screen(_machine, _agent, blocked=False):
+                return "Allow this edit?\n1. Yes\n2. No", None
+            saved_herdr = watcher.herdr, watcher.herdr_screen
+            watcher.herdr, watcher.herdr_screen = herdr_get, herdr_screen
+            agent = herdr_thread(None, "site")
+            watcher.entries.clear()
+            watcher.queued.clear()
+            captured.clear()
+            watcher.add(agent, machine="host-a", title="site", since=7)
+            told = await news({})
+            assert len(told) == 1 and told[0][2]["item"] == "mb-test" and captured[-1][0] == "needs", (told, captured)
+            assert await watcher.still_blocked({"machine": "host-a", "thread": agent})
+            herdr_state.update(agent_status="working", state_change_seq=9)
+            assert await news({}) == [] and captured[-1][0] is None and captured[-1][1]["thread"] == agent
+            herdr_state.update(agent_status="blocked", state_change_seq=10)
+            await news({})
+            assert captured[-1][0] == "needs"
+            herdr_state["error"] = "agent_not_found: no agent site"
+            await news({})
+            assert captured[-1][0] is None and ("host-a", agent) not in watcher.entries
+            # The fresh read before a nudge reads the agent too: a failed read keeps it, an ended wait closes it.
+            herdr_state.update(error="timeout: herdr did not answer")
+            assert await watcher.still_blocked({"machine": "host-a", "thread": agent})
+            herdr_state.pop("error")
+            herdr_state.update(agent_status="working")
+            captured.clear()
+            assert not await watcher.still_blocked({"machine": "host-a", "thread": agent}) and captured[-1][0] is None
+            watcher.herdr, watcher.herdr_screen = saved_herdr
+
+            # A build thread's work entry waits while the thread waits on the owner, and runs again once the wait ends.
+            settings_file.write_text(json.dumps({"build_threads": {"builder": {"thread": build, "machine": "host-a"}}}))
+            watcher.entries.clear()
+            watcher.queued.clear()
+            work_file = wpath.with_name("work.json")
+            with work.changing(work_file) as data:
+                work.add(data, {"wish": "build it", "thread": build, "machine": "host-a", "state": "running"}, "rook",
+                         time.time())
+
+            def build_state():
+                return next(e for e in work.load(work_file)["entries"] if e["thread"] == build)["state"]
+            told = await news({build: thread(build, "running", 1)})
+            told[0][1]()
+            assert build_state() == "waiting"
+            await news({build: thread(build, "running", 0)})
+            assert build_state() == "running"
+            settings_file.write_text("{}")
+            watcher.sync_build_threads()
 
             # The global scan: one command lists each project and reads each unsettled thread that runs or waits, and
             # each background child. Only a thread that waits on the owner gets a watch, and it ends with the wait.

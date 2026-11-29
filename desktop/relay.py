@@ -2361,6 +2361,7 @@ def mailbox_command(argv):
                 else:
                     listed = all_open
                     held_count = 0
+            snoozed = 0 if show_all else len(mailbox.items(states=("snoozed",), now=now))
             if as_json:
                 json_items = [
                     {**item, "last_known_waiting": True}
@@ -2372,6 +2373,7 @@ def mailbox_command(argv):
                     "focus": focus,
                     "items": json_items,
                     "held_outside_focus": held_count,
+                    "snoozed": snoozed,
                     "errors": errors,
                 }, indent=2))
             else:
@@ -2384,6 +2386,7 @@ def mailbox_command(argv):
                     held_count=held_count,
                     show_all=show_all,
                     details=True,
+                    snoozed_count=snoozed,
                 ))
                 if held_count:  # What else waits, listed without ending the focus.
                     outside = [item for item in all_open if not mailbox.related(item, focus)]
@@ -6715,6 +6718,8 @@ def main():
         if not answer.get("ok"):
             sys.exit(answer.get("error") or "Rook did not take the message.")
         print("Rook has the message.")
+        if thread_id and not any(found[1].lower() == "decision needed" for found in watch.PROOF_LINE.finditer(text)):
+            print("Next time, end the tell with a Decision needed: line, with the question or none.", file=sys.stderr)
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "note":
         if len(sys.argv) not in (2, 3):

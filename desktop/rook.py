@@ -1717,15 +1717,23 @@ HELD_LINE = re.compile(r"Held while (?:⟦owner⟧|[^\n]{1,40}?) focused on anot
 def is_held(detail):
     """Whether a review item's detail starts with the held line, whatever name it was saved with."""
     return bool(HELD_LINE.match(detail or ""))
+
+
+def focus_held(item):
+    """Whether an item is a finish a focus held: a held review that no video or start held, which close once told."""
+    return item["kind"] == "review" and is_held(item["detail"]) and not str(item["run"] or "").startswith(
+        ("video:", "startup:"))
 MAILBOX_SECONDS = 2  # How long the owner's turn waits for its mailbox lines.
 RECAP_SECONDS = 30  # How long after a start the report waits for the mailbox to refresh from T3 and GitHub.
 
 
 def observe_item(kind, summary, source):
     """Record what needs the owner, self-contained, so Rook can tell them from the list alone. source has machine, thread,
-    parent_thread, project, run, pending_count, title, outcome and report, each optional. For a decision, summary
-    is its question. The title line names the thread; the detail holds the report and the owner's wish. kind None
-    means the thread's pending count is zero, which closes its waits. Return the item, or None."""
+    parent_thread, project, run, pending_count, title, listed (the roster's title), outcome and report, each optional.
+    For a decision, summary is its question. The title line names the thread; the detail holds the report and the
+    owner's wish. The mailbox keeps one decision per thread: its item says whether this ask is new or a repeat. kind
+    None means the thread's pending count is zero, which closes its waits. kind "open" reads the thread's decision
+    that still waits, open or snoozed, and writes nothing. Return the item, or None."""
     machine, thread = source.get("machine"), source.get("thread")
     if kind is None:
         if any(item["kind"] in ("needs", "question") and (item["machine"], item["thread"]) == (machine, thread)
@@ -1733,32 +1741,32 @@ def observe_item(kind, summary, source):
             mailbox.sync({"all_threads": [{"machine": machine, "thread_id": thread, "pending_count": 0}]},
                          now=source.get("observed_at"))
         return None
+    if kind == "open":
+        return max((item for item in mailbox.items(("open", "snoozed")) if item["kind"] == "decision" and thread
+                    and (item["machine"], item["thread"]) == (machine, thread)), key=lambda item: item["created"],
+                   default=None)
     entry = work_entry(machine, thread) or {}
     project = source.get("project") or work_project(machine, thread)
-    label = thread_name(source.get("title"), entry, project, thread)
+    label = thread_name(source.get("title"), entry, project, thread, source.get("listed"))
     report, detail = source.get("report") or "", None
     if kind == "needs":
-        summary = mailbox.needs_summary(label)
+        summary = mailbox.needs_summary(label, thread=thread)
         detail = mailbox.needs_detail(source.get("pending_count"), machine, thread, report=report)
     elif kind == "decision":
-        question, summary = summary, f"{label}: {summary}"
-        detail = "\n".join(part for part in (report, entry.get("wish") and f"{OWNER_START}'s wish: {entry['wish']}") if part)
-        # A decision filed with its run unknown, by a tell or by an older build that titled it with the bare question,
-        # is this one when the thread and the question match, whatever name each report gave the thread.
-        same = next((item for item in mailbox.items(("open", "snoozed")) if item["kind"] == "decision"
-                     and (item["machine"], item["thread"]) == (machine, thread) and not item["run"]
-                     and plain(item["summary"]).endswith(plain(question))), None)
-        if same:
-            return mailbox.revise(same["id"], summary, detail or None)
+        summary = f"{label}: {summary}"
+        # Only a wish the thread still works on: an old finished wish of the same thread is not this decision's.
+        wish = entry.get("wish") if entry.get("state") in WISH_STATES else None
+        detail = "\n".join(part for part in (report, wish and f"{OWNER_START}'s wish: {wish}") if part)
     return mailbox.observe(kind, summary, detail=detail or None, machine=machine, thread=thread,
                            parent_thread=source.get("parent_thread"), project=project, run=source.get("run"),
                            pending_count=source.get("pending_count"), observed_at=source.get("observed_at"))
 
 
-def thread_name(title, entry, project, thread):
-    """A thread's name for a title line: its own title, a build thread's name, or its work entry's title or wish."""
+def thread_name(title, entry, project, thread, listed=None):
+    """A thread's name for a title line, the same in every report: a build thread's name, the roster's title (listed),
+    the watcher's title, its work entry's title, else its project. Never a wish."""
     builds = {value: f"The {name.capitalize()} build thread" for name, value in relay.active_build_threads().items()}
-    return mailbox.thread_label(title or builds.get(thread) or entry.get("title") or entry.get("wish"), project, thread)
+    return mailbox.thread_label(builds.get(thread) or listed or title or entry.get("title"), project, thread)
 
 
 def report_lead(text, limit=160):
@@ -1773,7 +1781,7 @@ def held_review(event, source, text, run=None):
     machine, thread = source.get("machine"), source.get("thread")
     entry = work_entry(machine, thread) or {}
     project = source.get("project") or work_project(machine, thread)
-    label = thread_name(source.get("title"), entry, project, thread)
+    label = thread_name(source.get("title"), entry, project, thread, source.get("listed"))
     if event == "show":
         try:
             data = json.loads(text)
@@ -1791,12 +1799,12 @@ def held_review(event, source, text, run=None):
                            parent_thread=source.get("parent_thread"), project=project, run=run or source.get("run"))
 
 
-def plain(text):
-    return " ".join(str(text).split()).lower()
+WISH_STATES = ("sent", "running", "waiting")  # A work entry whose wish a decision's detail may carry.
 
 
 def work_entry(machine, thread):
-    """The thread's newest entry in the work list, for its title and wish. work_project finds its project."""
+    """The thread's newest entry in the work list, for its title and, while it is active, its wish. work_project finds
+    its project."""
     if not thread:
         return None
     try:
@@ -1840,15 +1848,15 @@ def focus_source(source):
     return {**source, "project": source.get("project") or work_project(source.get("machine"), source.get("thread"))}
 
 
-def record_pending(action, machine, thread, value, title=None):
+def record_pending(action, machine, thread, value, title=None, listed=None):
     """Record what a t3_pending_request call showed for one thread, from watch.pending. A complete list of request
     ids makes each a question item and closes the thread's questions that left it. A read gives a question its
     words, every option, and the field count. An answer T3 accepted closes that exact question. title is the
-    watcher's title for the thread."""
+    watcher's title for the thread, and listed the roster's."""
     mine = [item for item in mailbox.items(("open", "snoozed")) if (item["machine"], item["thread"]) == (machine, thread)]
     questions = {(item["request"] or {}).get("id"): item for item in mine if item["kind"] == "question"}
     entry = work_entry(machine, thread) or {}
-    label = thread_name(title, entry, work_project(machine, thread), thread)
+    label = thread_name(title, entry, work_project(machine, thread), thread, listed)
     if action == "respond":
         request, answers = value
         if request in questions:  # The owner's answer, without Rook's context after it.
@@ -1918,13 +1926,26 @@ def nudge_items(now):
 def nudge_text(item, others):
     """The nudge turn: one item, named whole, with a count of the rest."""
     render = relay.settings.render
+    # Its title in plain words, to be said aloud. The id is for the command only.
     return (render(f"{OWNER_START} is free now, and this still waits on {pn('him')}: ")
-            + mailbox.format_line(item, time.time())[2:] + inline_detail(item)
+            + f"{item['summary']} [id {item['id']}]" + inline_detail(item)
             + (f"\n{relay.words(others).capitalize()} more {'waits' if others == 1 else 'wait'} after it." if others else "")
             + render(f"\nBring it to {OWNER} now, in two or three sentences, as the one thing to deal with: what it is, "
                      f"and what {pn('he has', 'they have')} to do or decide, with a question's options. When "
                      f"{pn('he says', 'they say')} later or not right now, run {_desk.python_exe()} {ROOT}/desktop/relay.py "
                      f"mailbox snooze {item['id']} --until 2h, or the time {pn('he names', 'they name')}."))
+
+
+def close_answered(machine, thread, message):
+    """The owner's own turn sent a message that landed in a thread: it answers each decision of that thread, and of
+    its child threads, that the owner has heard, asked or named in a counted mention. Each closes as answered with
+    the message's first paragraph, so mailbox list --all shows what closed it. Return the ids closed."""
+    closed = []
+    for item in mailbox.items(("open", "snoozed")):
+        if item["kind"] == "decision" and (item["asked_at"] or item["checkin_count"]) and (
+                (item["machine"], item["thread"]) == (machine, thread) or item["parent_thread"] == thread):
+            closed.append(mailbox.answer(item["id"], message.strip().split("\n\n")[0] or "Sent to its thread.")["id"])
+    return closed
 
 
 def closing_call(name, tool_input):
@@ -3325,6 +3346,9 @@ class Companion:
             # Every await of the mailbox comes before the turn is registered, so nothing can come between the two.
             lines, checkin_ids, release = await self.mailbox_lines(self.held_note is not None, spend)
             carried = carried + checkin_ids
+        elif source in ("spoken", "typed") and not client:  # Dark or holding: the owner's turn still keeps a focus alive.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.mail(mailbox.focus_touch), MAILBOX_SECONDS)
         if not self.agent or self.agent.returncode is not None:
             await self.launch_agent()
         # A question sent during the warm-up can be folded into it and lost. Wait for it to end.
@@ -3730,7 +3754,8 @@ class Companion:
                         call[2] = True
                     if block.get("type") == "tool_result" and block.get("tool_use_id") in getattr(self, "closing_calls", ()):
                         self.closing_calls.discard(block.get("tool_use_id"))
-                        if not block.get("is_error"):
+                        # Rook's own calls close no flow of the owner's. A stand-in in the checks may not know the turn.
+                        if not block.get("is_error") and getattr(self, "matt_turn", False):
                             self.flow_closed_at = time.time()
                     if block.get("type") == "tool_result" and (call := self.delegating.pop(block.get("tool_use_id"), None)):
                         if call[0] in SEND_TOOLS and isinstance(call[1], dict) and (
@@ -3738,6 +3763,9 @@ class Companion:
                             if outcome := send_outcome(call[0], block.get("content"), block.get("is_error")):
                                 self.journal_write("send_settle", key, *outcome)
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
+                            if (call[0] == "mcp__t3__t3_thread_send" and outcome and outcome[0] == "landed"
+                                    and getattr(self, "matt_turn", False)):
+                                self.loop.create_task(self.answered_by_send(key, call[1]))
                         if roster := getattr(self, "roster", None):  # Stand-ins in the checks may have none.
                             watch.note_tool(roster, *call, block.get("content"), block.get("is_error"))
                         if call[0] in ROSTER_TOOLS:  # Only the roster follows these, and a settle quiets the watch.
@@ -5036,10 +5064,19 @@ class Companion:
                 if urgent:
                     source["urgent"] = True
                 source["title"] = self.watched_title(source)
-                if asks := watch.decision(text):  # A report that asks the owner to decide says so first.
-                    text = f"{watch.DECISION}{asks}\n{text}"
-                    source["blocked"] = True
-                    source["item"] = await self.capture_item("decision", asks, source)  # Its run is not known here.
+                asks, note = watch.decision(text), ""
+                if ask := asks or watch.prose_decision(text):  # Its run is not known here.
+                    item = await self.capture_item("decision", ask, source) or {}
+                    fresh = item.get("state") == "open" and item.get("ask", "new") == "new"
+                    if asks and (fresh or not item):  # A new ask, or one the mailbox could not file, says so first.
+                        text = f"{watch.DECISION}{asks}\n{text}"
+                        source["blocked"] = True
+                    if item.get("state") == "open":  # A snoozed ask stays out of the turn, so it never counts as heard.
+                        source["item"] = item["id"]
+                    note = "" if fresh else watch.waiting_line(item)
+                elif thread:  # A report from a thread whose decision still waits names it.
+                    note = watch.waiting_line(await self.capture_item("open", None, source) or {})
+                text += f"\n{note}" if note else ""
                 await self.inbox.put_kept(("inbox", text, source))
                 if thread:
                     self.loop.create_task(self.watcher.note_tell(thread, asks))
@@ -7295,19 +7332,39 @@ class Companion:
                 f"{OWNER_START} was recording something for you when you stopped. It was lost before it reached you.")))
 
     async def capture_item(self, kind, summary, source):
-        """Record what needs the owner the moment Rook learns of it. Return the item's id, or None."""
-        item = await self.mail(observe_item, kind, summary, source)
-        return item and item["id"]
+        """Record what needs the owner the moment Rook learns of it, or read the thread's decision that waits for kind
+        "open", as observe_item says. Return the item, or None."""
+        return await self.mail(observe_item, kind, summary, {**source, "listed": self.listed(source)})
 
     def watched_title(self, source):
         """The thread's title in the watch list, or None."""
         return self.watcher.entries.get((source.get("machine"), source.get("thread")), {}).get("title")
 
+    def listed(self, source):
+        """The roster's title for the thread, or None."""
+        roster = getattr(self, "roster", None)  # Stand-ins in the checks may have none.
+        return roster and roster.title(source.get("machine"), source.get("thread"))
+
+    async def answered_by_send(self, key, args):
+        """A send of the owner's own turn landed in a thread: close the decisions it answers, as close_answered says.
+        A handoff answers none: its brief names a work entry, on a line of its own as relay.py writes it or inside the
+        brief's first line as the template does, or relay.py recorded it as a handoff."""
+        message, thread = str(args.get("message") or ""), str(args.get("threadId") or "")
+        if not thread or re.search(r"\bWork \d+ on Rook's list\.", message):
+            return
+        if self.journal and self.recorded("read", (
+                "SELECT 1 FROM sends WHERE client = ? AND tool = 'handoff' AND (key = ? OR thread = ? AND digest = ?)",
+                (self.journal.client, key, thread, journal.digest(message)))):
+            return
+        if closed := await self.mail(close_answered, watch.machine_for(args.get("environmentId")), thread, message):
+            self.log("mailbox_answered", items=closed, thread=thread)
+
     async def note_pending(self, seen):
         """Record one t3_pending_request result. The lock keeps results in the order they came, so a list never
         undoes the words a later read gave."""
         async with self.pending_lock:
-            await self.mail(record_pending, *seen, title=self.watched_title({"machine": seen[1], "thread": seen[2]}))
+            source = {"machine": seen[1], "thread": seen[2]}
+            await self.mail(record_pending, *seen, title=self.watched_title(source), listed=self.listed(source))
 
     def carry(self, ids, ask=None, release=False, notices=(), told=(), checkin=()):
         """Count the mailbox items the turn just submitted carries as offered. ask is the item of a turn that is that
@@ -7380,6 +7437,7 @@ class Companion:
             if event in ("watch", "inbox", "show"):
                 source = await self.mail(focus_source, source) or source
                 source.setdefault("title", self.watched_title(source))
+                source.setdefault("listed", self.listed(source))
             if event not in ("watch", "inbox", "show") or mailbox.related(source, focus):
                 kept.append(entry)
                 continue
@@ -7429,8 +7487,10 @@ class Companion:
             lines.append(relay.settings.render(f"{OWNER_START}'s focus lock is on: ") + what + relay.settings.render(
                 f".{scope} {len(outside)} other {'item waits' if len(outside) == 1 else 'items wait'} outside it. Bring up "
                 f"none of them unless {pn('he asks', 'they ask')} what else waits."))
-        elif self.focus_was:
-            held = [item for item in waiting if not mailbox.related(item, self.focus_was)]
+        elif self.focus_was or any(map(focus_held, waiting)):
+            # A focus that ended, or held finishes still open with no focus, such as after a restart lost focus_was.
+            held = ([item for item in waiting if not mailbox.related(item, self.focus_was)] if self.focus_was else
+                    [item for item in waiting if focus_held(item)])
             later(lambda: setattr(self, "focus_was", None))
             showing = bool(self.shows_held)
             later(self.release_shows)  # Delivery waits for this turn to end, so they come after the account.
@@ -7534,6 +7594,9 @@ class Companion:
         while True:
             arrived, item = await self.inbox.get()
             event, text, *extra = item
+            if self.dark and event == "nudge":  # A nudge is never held: the next quiet moment after dark brings it again.
+                self.inbox.done(arrived, event, text)
+                continue
             if self.dark and event != "timer":  # Held until dark ends; a kept turn stays in its file meanwhile.
                 self.dark_held.append((arrived, item))
                 continue
@@ -7626,6 +7689,8 @@ class Companion:
                 if event == "startup" and self.held_note is None:
                     return False  # The owner's request took the report along.
                 if self.dark and event != "timer":  # A task timer runs while dark; everything else is held.
+                    if event == "nudge":  # A nudge is never held: the next quiet moment after dark brings it again.
+                        return False
                     if event == "startup":
                         self.held_note = None
                     return "dark"
@@ -7940,7 +8005,8 @@ class Companion:
             if event == "watch":
                 extra[1]()  # Only now is the outcome marked as reported, as for a watcher message alone.
         ids = item_ids(items)
-        self.carry(ids, ids[0] if len(items) == 1 and ids else None, notices=owed[3] if owed else ())
+        # Heard to its end, a batch or a dark brief counts one mention of each item, so no nudge repeats it at once.
+        self.carry(ids, ids[0] if len(items) == 1 and ids else None, notices=owed[3] if owed else (), checkin=ids)
 
     async def hand_over(self, event, text, extra, note=None, away=0.0, arrived=None):
         """Submit one unprompted turn. note is the line that says it came in while the owner was away, for this turn only.
@@ -12828,7 +12894,8 @@ def check_mailbox():
             raise AssertionError("A permission must refuse an answer.")
         except mailbox.Refused:
             pass
-        # A watcher poll that beats the tell's run lookup files the tell's question, not a second one.
+        # A watcher poll that beats the tell's run lookup files the tell's question, not a second one. The tell's item
+        # then covers that run, so a later read of it is a repeat too.
         thread("t-w")
         c.watcher.add("t-w", "oak", "t-w", 1, "started")
         await c.request("tell t-w", "Built it.\nDecision needed: Keep the beta flag?")
@@ -12837,7 +12904,7 @@ def check_mailbox():
         thread("t-w", status="completed", words="For Rook: built it.\nDecision needed: Keep the beta flag?")
         await c.watcher.poll()
         decisions = [item for item in mine("t-w") if item["kind"] == "decision"]
-        assert len(decisions) == 1 and not decisions[0]["run"], decisions
+        assert len(decisions) == 1 and decisions[0]["run"] == "run:thread:t-w:ordinal:1", decisions
         # A project focus lets through the news of that project's threads, the project read from the work list.
         with work.changing(STATE / "work.json") as data:
             for tid in ("t-rk", "t-rk2"):
@@ -13149,7 +13216,7 @@ def check_mailbox():
         c = companion()
         with work.changing(STATE / "work.json") as data:
             work.add(data, {"wish": "fix the export rounding", "project": "acme", "thread": "t-ex",
-                            "title": "Export rounding"}, "rook", time.time())
+                            "title": "Export rounding", "state": "running"}, "rook", time.time())
         report = ("Rounding now uses cents.\nTested: the export suite.\nNot tested: the PDF export.\n"
                   "Links: https://example.com/pr/7\nDecision needed: Ship it tonight?")
         # (a) A decision from a tell: the work entry names the thread, and the report and the wish are the detail.
@@ -13463,6 +13530,10 @@ def check_mailbox():
         await agent(tool("cl0", "Bash", {"command": "/x/desktop/relay.py mailbox list"}, "Nothing."),
                     tool("cl1", "Bash", {"command": "/x/desktop/relay.py mailbox snooze mb-x --until 2h"}, "Failed.", True))
         assert c.flow_closed_at < clock[0]  # A read or a failed call closes nothing.
+        c.matt_turn = False  # Rook's own turn, such as the nudge: its call closes no flow of the owner's.
+        await agent(tool("cl2a", "Bash", {"command": "/x/desktop/relay.py mailbox snooze mb-x --until 2h"}, "Snoozed."))
+        assert c.flow_closed_at < clock[0] and not c.closing_calls
+        c.matt_turn = True  # The owner's own reply to the nudge runs it.
         await agent(tool("cl2", "Bash", {"command": "/x/desktop/relay.py mailbox snooze mb-x --until 2h"}, "Snoozed."))
         assert c.flow_closed_at == clock[0] and not c.closing_calls
         c.spoke_at = clock[0] - NUDGE_SPEECH_SECONDS + 5
@@ -13550,6 +13621,198 @@ def check_mailbox():
         await agent(result("A newer Rook is ready. Shall I install it?\n\nDetails."))
         await hear()
         assert mailbox.get(rem_up["id"])["state"] == "done", mailbox.get(rem_up["id"])
+
+        # 18. Agent replies: whatever form an ask takes, each thread has one mailbox item for what waits on the owner.
+        for item in mailbox.items(("open", "snoozed")):
+            mailbox.done(item["id"])
+        mailbox.focus_clear()
+        clock[0] = start + 3600 * 60
+        c = companion()
+        c.watcher.entries.clear()  # The threads of earlier scenarios are not part of this one.
+
+        def decisions(tid, states=("open", "snoozed")):
+            return [item for item in mine(tid, states) if item["kind"] == "decision"]
+
+        def told():  # The tell's message, taken from the queue as delivery would.
+            arrived, item = c.inbox.get_nowait()
+            c.inbox.done(arrived, item[0], item[1])
+            return item
+
+        def send(uid, tid, message):
+            return tool(uid, "mcp__t3__t3_thread_send", {"threadId": tid, "message": message, "clientRequestId": uid},
+                        json.dumps({"messageId": f"m-{uid}", "delivery": "started", "threadId": tid}))
+        # (a) A tell that asks the owner to decide files exactly one item, and leads as a decision.
+        await c.request("tell t-ar", "The spec is drafted.\nDecision needed: Confirm the starter templates scope?")
+        item = told()
+        ar = decisions("t-ar")
+        assert len(ar) == 1 and item[1].startswith(f"{watch.DECISION}Confirm the starter templates scope?\n"), item
+        assert item[2]["blocked"] and item[2]["item"] == ar[0]["id"], item
+        # (b) Today's lost go-ahead: later tells ask in plain prose. Each joins the thread's one item, newest first.
+        go = "Let me know whenever you want me to hand the updated spec off to Tech."
+        await c.request("tell t-ar", f"The spec is updated. {go}")
+        item = told()
+        ar = decisions("t-ar")
+        assert len(ar) == 1 and ar[0]["summary"] == f"Thread t-ar: {go} (+1 earlier)", ar
+        assert ar[0]["detail"].startswith(f"{mailbox.ASKS_HEAD}\n- Thread t-ar: {go}\n- Thread t-ar: Confirm"), ar
+        assert not item[1].startswith(watch.DECISION) and not item[2].get("blocked") and item[2]["item"] == ar[0]["id"]
+        await c.request("tell t-ar", f"Still ready. {go}")  # The same ask again: a repeat, which names the item.
+        item = told()
+        assert decisions("t-ar") == [{**ar[0], **{k: decisions("t-ar")[0][k] for k in ("detail", "updated",
+                                                                                       "observed_at")}}], decisions("t-ar")
+        assert f"Its decision still waits in the mailbox as [id {ar[0]['id']}]: Thread t-ar: {go}" in item[1], item
+        # (c) mailbox list --sync shows it, though sync reads only questions, waits and pull requests live.
+        empty = ({"threads": [], "work": [], "pull_requests": [], "errors": []},
+                 {"all_threads": [], "failed_sources": {}, "unreachable_machines": set()})
+        real_gather, agent_inbox.gather_for_sync = agent_inbox.gather_for_sync, lambda **kw: empty
+        try:
+            with contextlib.redirect_stdout(out := io.StringIO()):
+                relay.mailbox_command(["list", "--sync"])
+        finally:
+            agent_inbox.gather_for_sync = real_gather
+        assert f"hand the updated spec off to Tech. (+1 earlier) [id {ar[0]['id']}]" in out.getvalue(), out.getvalue()
+        # (d) A watcher finish whose prose asks a question files one item, read once per run, never as a queue jump.
+        thread("t-wp", status="completed", title="Importer", words="For Rook: the importer is done. Should I also "
+               "migrate the old rows?")
+        c.watcher.add("t-wp", "oak", "Importer", 1, "started")
+        await c.watcher.poll()
+        await c.watcher.poll()
+        arrived, news = c.inbox.get_nowait()
+        wp = decisions("t-wp")
+        assert len(wp) == 1 and wp[0]["summary"] == "Importer: Should I also migrate the old rows?", wp
+        assert not news[1].startswith(watch.DECISION) and not news[4]["blocked"] and news[4]["item"] == wp[0]["id"]
+        assert c.inbox.empty()
+        news[3]()
+        c.inbox.done(arrived, news[0], news[1])
+        # (e) The owner's own send settles what the owner heard: on that thread and its children. A handoff, a send
+        # before the owner heard it, and Rook's own send settle nothing.
+        child = mailbox.observe("decision", "Child: Use the v2 schema?", machine="oak", thread="t-arc",
+                                parent_thread="t-ar")
+        await c.submit("Tell the architect yes.", source="spoken")
+        await agent(send("s0", "t-ar", "Yes, hand it off."), result("Sent."))
+        await hear()
+        assert decisions("t-ar")[0]["state"] == "open"  # Not heard yet: the owner may answer something else.
+        for heard in (ar[0], child):
+            mailbox.mark_asked(heard["id"])
+        await c.submit("Hand it off.", source="spoken")
+        await agent(send("s1", "t-ar", "From Rook. Work 7 on Rook's list. Hand the spec off."), result("Sent."))
+        await hear()
+        c.matt_turn = False
+        await agent(send("s2", "t-ar", "Rook checks in on the spec."))
+        assert decisions("t-ar")[0]["state"] == "open" and mailbox.get(child["id"])["state"] == "open"
+        await c.submit("Yes, go ahead.", source="spoken")
+        await agent(send("s3", "t-ar", "Yes, hand the updated spec off to Tech.\n\nContext from Rook."), result("Sent."))
+        await hear()
+        for heard in (ar[0], child):
+            settled = mailbox.get(heard["id"])
+            assert settled["state"] == "answered" and settled["answer"] == "Yes, hand the updated spec off to Tech.", settled
+        assert ("mailbox_answered", {"items": sorted([ar[0]["id"], child["id"]]), "thread": "t-ar"}) in [
+            (event, {**fields, "items": sorted(fields["items"])}) for event, fields in rows if event == "mailbox_answered"]
+        c.watcher.entries.clear()  # The sends watch t-ar, which the fake T3 does not hold.
+        # (f) A snoozed item takes a new ask quietly: it stays snoozed, nothing leads, and no nudge goes until it wakes.
+        mailbox.snooze(wp[0]["id"], until=clock[0] + 3600)
+        c.roster.put({"orchestrator": "t3", "machine": "oak", "id": "t-wp", "title": "Importer"})  # It names the thread.
+        await c.request("tell t-wp", "Also done.\nDecision needed: Drop the old table too?")
+        item = told()
+        stacked = mailbox.get(wp[0]["id"])
+        assert stacked["state"] == "snoozed" and stacked["snoozed_until"] == clock[0] + 3600, stacked
+        assert stacked["summary"] == "Importer: Drop the old table too? (+1 earlier)", stacked
+        assert not item[1].startswith(watch.DECISION) and "item" not in item[2] and not item[2].get("blocked"), item
+        assert f"Its decision waits snoozed in the mailbox as [id {wp[0]['id']}]. Leave it out" in item[1], item
+        clock[0] += 40 * 60
+        assert (nudged := await c.nudge()) is None, (nudged, mailbox.items(("open",)))
+        clock[0] += 40 * 60  # Past its snooze and its first wait: it surfaces once, every ask newest first.
+        assert await c.nudge() == wp[0]["id"]
+        arrived, nudged = c.inbox.get_nowait()
+        assert "Importer: Drop the old table too? (+1 earlier) [id" in nudged[1] and " | " not in nudged[1], nudged
+        assert "Detail: Open asks, newest first: - Importer: Drop the old table too? - Importer: Should I" in nudged[1]
+        mailbox.done(wp[0]["id"])
+        # (g) A focus lock holds an unrelated decision quietly, across a restart, until the focus ends.
+        mailbox.focus_set([("oak", "t-main")], topic="the website")
+        delivery = asyncio.create_task(c.deliver(), name="deliver")
+        before = len(sent)
+        await c.request("tell t-side", "Built the side task.\nDecision needed: Merge the side task?")
+        await until(lambda: c.inbox.empty() and not c.delivering)
+        side = decisions("t-side")
+        assert len(sent) == before and len(side) == 1 and side[0]["state"] == "open", sent[before:]
+        clock[0] += 60 * 60
+        assert await c.nudge() is None  # Due, but outside the focus.
+        mailbox.focus_clear()
+        await c.submit("What else is there?", source="spoken")
+        assert "focus lock has ended" in sent[-1] and "Merge the side task?" in sent[-1], sent[-1]
+        await agent(result("The side task asks whether to merge.\n\nDetails."))
+        await hear()
+        delivery.cancel()
+        mailbox.done(side[0]["id"])
+        mailbox.focus_set([("oak", "t-main")], topic="the website")
+        await c.request("tell t-side2", "Built another.\nDecision needed: Merge it too?")
+        told()
+        c = companion()  # A restart forgets which focus held it: the nudge brings it once the focus ends.
+        clock[0] += 60 * 60
+        side2 = decisions("t-side2")[0]
+        assert await c.nudge() is None
+        mailbox.focus_clear()
+        assert await c.nudge() == side2["id"]
+        c.inbox.get_nowait()
+        mailbox.done(side2["id"])
+        # (h) Dark and a hold on updates keep the items and drop a queued nudge. The brief tells them, and counts one
+        # mention of each, so no nudge repeats them right after.
+        for command in ("on", "hold"):
+            assert c.dark_request(command, json.dumps({"until": None}))["ok"]
+            delivery = asyncio.create_task(c.deliver(), name="deliver")
+            c.inbox.put_nowait(("nudge", "A stale nudge.", {"item": side2["id"]}))
+            await c.request(f"tell t-{command}1", "Done one.\nDecision needed: Ship one?")
+            await c.request(f"tell t-{command}2", "Done two. Should I ship two as well?")
+            await until(lambda: c.inbox.empty() and len(c.dark_held) == 2)
+            assert [entry[1][0] for entry in c.dark_held] == ["inbox", "inbox"], c.dark_held  # The nudge is gone.
+            held_items = decisions(f"t-{command}1") + decisions(f"t-{command}2")
+            assert len(held_items) == 2 and await c.nudge() is None
+            await c.submit("I'm back. What's new?", source="spoken")
+            c.dark_call = c.latest_turn
+            answer = await c.dark_off()
+            assert "Ship one?" in answer["brief"] and "ship two as well?" in answer["brief"], answer
+            await agent(result("Two things need you: ship one, and ship two.\n\nDetails."))
+            await hear()
+            delivery.cancel()
+            assert all(mailbox.get(item["id"])["checkin_count"] == 1 for item in held_items), held_items
+            clock[0] += 20 * 60  # Past a decision's first wait, before its next.
+            assert await c.nudge() is None and c.inbox.empty()
+            for item in held_items:
+                mailbox.done(item["id"])
+        # (i) A build thread and a Herdr agent are named and settled as T3 threads are. The build thread's own name
+        # wins over its title, and an old finished wish is never a new decision's.
+        relay.BUILD_THREADS = {"fable": "t-fab"}
+        try:
+            c.roster.put({"orchestrator": "t3", "machine": "oak", "id": "t-fab", "title": "Some title"})
+            with work.changing(STATE / "work.json") as data:
+                work.add(data, {"wish": "an old wish", "thread": "t-fab", "state": "done"}, "rook", time.time())
+            await c.request("tell t-fab", "Merged the branch. Want me to deploy it too?")
+            told()
+            fab = decisions("t-fab")
+            assert len(fab) == 1 and fab[0]["summary"] == "The Fable build thread: Want me to deploy it too?", fab
+            assert "old wish" not in fab[0]["detail"], fab
+            mailbox.mark_asked(fab[0]["id"])
+            await c.submit("Yes, deploy it.", source="spoken")
+            await agent(send("s4", "t-fab", "Yes, deploy it."), result("Sent."))
+            await hear()
+            assert mailbox.get(fab[0]["id"])["state"] == "answered"
+        finally:
+            relay.BUILD_THREADS = {}
+        c.watcher.entries.clear()
+        herdr_seen = {"agent_status": "blocked", "state_change_seq": 8}
+
+        async def herdr_get(_machine, *_args):
+            return {"agent": {"agent": "claude", **herdr_seen}}, None
+        c.watcher.herdr = herdr_get
+        c.watcher.herdr_screen = lambda _machine, _agent, blocked=False: asyncio.sleep(0, ("Allow it?\n1. Yes", None))
+        agent_id = watch.herdr_thread(None, "site")
+        c.watcher.add(agent_id, "oak", "site", 7)
+        await c.watcher.poll()
+        waits = mine(agent_id)
+        assert [item["summary"] for item in waits] == ["site has a question or an approval waiting in Herdr."], waits
+        c.inbox.get_nowait()
+        herdr_seen.update(agent_status="working", state_change_seq=9)
+        clock[0] += 60 * 60
+        assert await c.nudge() is None and mine(agent_id) == []  # The fresh read found it over, and closed it.
     c = None
     # The check's threads live on "oak": with no machines.json, this host is "oak" whatever its real name is.
     real_host, socket.gethostname = socket.gethostname, lambda: "oak"
