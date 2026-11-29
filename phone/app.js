@@ -1,6 +1,7 @@
 // Rook on the phone: Rook's presence at the top, which is the main control (tap to talk, tap to send), and below it
-// everything Rook says and does, newest first. Typing is the second way in. It speaks protocol versions 1 to 3 (see
-// phone/standin.py). Every word from the server is shown as text, never as HTML.
+// everything Rook says and does, newest first. Typing is the second way in, and from protocol 4 photos can go with
+// either. It speaks protocol versions 1 to 4 (see phone/standin.py). Every word from the server is shown as text, never
+// as HTML.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -21,8 +22,9 @@ const PENDING_WORDS = {
 };
 
 const app = {
-  exchanges: [],  // {key, turn, cmd, text, state, answer, at, client, source, phase, error}
-  outbox: store.get("rook.outbox") || [],  // Typed requests the server has not acknowledged: {id, text, at}.
+  exchanges: [],  // {key, turn, cmd, text, state, answer, at, client, source, phase, error, images}
+  outbox: store.get("rook.outbox") || [],  // Typed requests the server has not acknowledged: {id, text, at, images}.
+  protocol: 1,  // The snapshot's protocol version: 4 and up takes photos.
   card: null,
   rook: "resting",
   dark: false,
@@ -42,6 +44,17 @@ const OUTBOX_MAX_SECONDS = 20 * 3600;
 const sending = new Set();  // Command ids with a post on the wire, so a flush never sends one twice at once.
 
 class Unpaired extends Error {}
+
+// Command ids. A plain-http page on the home network has no crypto.randomUUID, which needs a secure page, so there the
+// same 122 random bits are drawn by hand.
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((v) => v.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
 
 async function api(path, body) {
   const init = body === undefined ? { cache: "no-store" }
@@ -313,13 +326,14 @@ function drawExchange(x) {
   const done = !(x.phase || IN_FLIGHT.has(x.state)) || Boolean(x.answer);
   const draft = x.turn && !x.answer ? app.drafts.get(x.turn) ?? null : null;
   const sigs = {
-    head: JSON.stringify([x.text, x.at, x.client, x.source, Boolean(x.cmd), Boolean(x.voice)]),
+    head: JSON.stringify([x.text, x.at, x.client, x.source, Boolean(x.cmd), Boolean(x.voice), x.images ?? 0]),
     trail: JSON.stringify([steps.length, steps.at(-1)?.n, done]),
     body: JSON.stringify([x.state, x.answer, x.phase, x.error, draft, steps.length > 0]),
   };
   if (slot.sigs.head !== sigs.head) {
     const ask = x.text ? make("p", "ask", x.text) : make("p", "ask ask-waiting", "Your words are on their way to Rook.");
-    slot.head.replaceChildren(make("p", "ask-meta label", `${clock(x.at)} · ${whereFrom(x)}`), ask);
+    const shown = x.images ? ` · ${count(x.images, "photo")}` : "";
+    slot.head.replaceChildren(make("p", "ask-meta label", `${clock(x.at)} · ${whereFrom(x)}${shown}`), ask);
   }
   if (slot.sigs.trail !== sigs.trail) drawTrail(slot, x, steps, done);
   if (slot.sigs.body !== sigs.body) slot.body.replaceChildren(...drawBody(x, draft, steps));
@@ -535,7 +549,7 @@ function finishRecording(why) {
   renderPresence();
 }
 
-function recorded() {
+async function recorded() {
   const seconds = (performance.now() - voice.startedAt) / 1000;
   const type = voice.recorder?.mimeType || voice.chunks[0]?.type || "audio/webm";
   const blob = new Blob(voice.chunks, { type });
@@ -547,9 +561,12 @@ function recorded() {
     return;
   }
   if (voice.why === "long") note("That ran close to five minutes, so Rook took what you said so far.", 10);
-  const id = crypto.randomUUID();
-  voice.pending = { id, blob, at: Date.now() / 1000 };
-  app.exchanges.push({ key: `c:${id}`, cmd: id, voice: true, text: "", at: voice.pending.at, phase: "sending" });
+  const id = newId();
+  // The photos in the tray go with what was said, those still being prepared too, as a typed request waits for them.
+  while (photos.busy) await new Promise((done) => setTimeout(done, 50));
+  const images = takePhotos(id);
+  voice.pending = { id, blob, at: Date.now() / 1000, images };
+  app.exchanges.push({ key: `c:${id}`, cmd: id, voice: true, text: "", at: voice.pending.at, phase: "sending", images });
   $("talk").scrollTop = 0;
   render();
   uploadPending();
@@ -562,21 +579,32 @@ async function uploadPending() {
   voice.phase = "uploading";
   const x = app.exchanges.find((e) => e.cmd === job.id);
   try {
-    const res = await fetch("/audio", { method: "POST", body: job.blob,
-                                        headers: { "Content-Type": job.blob.type, "X-Rook-Command": job.id } });
+    const refused = job.images ? await uploadPhotos(job.id) : null;
+    if (refused) {  // Rook will not take a photo: the recording does not go without it.
+      voice.pending = null;
+      photos.held.delete(job.id);
+      if (x) Object.assign(x, { phase: "failed", error: refused });
+      return;
+    }
+    const headers = { "Content-Type": job.blob.type, "X-Rook-Command": job.id };
+    if (job.images) headers["X-Rook-Images"] = String(job.images);  // Rook refuses it if it holds fewer.
+    const res = await fetch("/audio", { method: "POST", body: job.blob, headers });
     if (res.status === 401) return showPairing();
     let data = {};
     try { data = (await res.json()) ?? {}; } catch { /* An empty body reads as a refusal below. */ }
+    if (missingPhotos(job.id, res.status, data)) throw new Error("photos");
     if (res.status === 429) {
       note(data.error ?? "Rook is still hearing your last recording.");
       throw new Error("busy");
     }
     if (res.status >= 500) throw new Error("busy");
     voice.pending = null;
+    photos.held.delete(job.id);
     if (x && data.ok) {
       const twin = app.exchanges.find((e) => e.turn === data.turn && e !== x);
       if (twin) {
         twin.voice = true;
+        twin.images ??= x.images;
         app.exchanges = app.exchanges.filter((e) => e !== x);
       } else {
         Object.assign(x, { turn: data.turn, phase: null, state: x.state ?? "accepted" });
@@ -584,8 +612,9 @@ async function uploadPending() {
     } else if (x) {
       Object.assign(x, { phase: "failed", error: data.error ?? "Rook did not take the recording." });
     }
-  } catch {
-    // Kept, with its id, and sent again once Rook answers: the server runs one command id once.
+  } catch (err) {
+    if (err instanceof Unpaired) return;
+    // Kept, with its id and its photos, and sent again once Rook answers: the server runs one command id once.
     clearTimeout(voice.retryTimer);
     voice.retryTimer = setTimeout(uploadPending, 3000);
   } finally {
@@ -777,7 +806,7 @@ async function stopTurn() {
   if (!turn) return;
   button.disabled = true;
   try {
-    const { data } = await api("/command", { id: crypto.randomUUID(), kind: "stop", turn });
+    const { data } = await api("/command", { id: newId(), kind: "stop", turn });
     if (data.ok) stops.set(turn, "sent");
     else if (data.error === "stale") stops.set(turn, "stale");  // That turn had already ended: the control goes.
   } catch (err) {
@@ -860,7 +889,7 @@ async function answerCard(card, allow, buttons) {
   for (const b of buttons) b.disabled = true;
   cardBusy = true;
   try {
-    const { data } = await api("/command", { id: crypto.randomUUID(), kind: "card", card: card.id, allow, answers: {} });
+    const { data } = await api("/command", { id: newId(), kind: "card", card: card.id, allow, answers: {} });
     if (data.ok || data.error === "stale") {
       if (app.card?.id === card.id) app.card = null;
       if (data.error === "stale") cardNote("That card had already closed, so nothing changed.");
@@ -1034,11 +1063,14 @@ function saveOutbox() {
 }
 
 function send(text) {
-  const msg = { id: crypto.randomUUID(), text, at: Date.now() / 1000 };
+  const msg = { id: newId(), text, at: Date.now() / 1000 };
   if ($("ask-voice").getAttribute("aria-pressed") === "true") msg.voice = true;  // Answered aloud on this phone too.
+  const images = takePhotos(msg.id);
+  if (images) msg.images = images;  // The outbox keeps the count; the photos themselves stay in memory.
   app.outbox.push(msg);
   saveOutbox();
-  app.exchanges.push({ key: `c:${msg.id}`, cmd: msg.id, text, at: msg.at, phase: app.connected ? "sending" : "offline" });
+  app.exchanges.push({ key: `c:${msg.id}`, cmd: msg.id, text, at: msg.at, phase: app.connected ? "sending" : "offline",
+                       images });
   render();
   $("talk").scrollTop = 0;
   flush();
@@ -1053,6 +1085,7 @@ async function flush() {
     if (Date.now() / 1000 - msg.at > OUTBOX_MAX_SECONDS) {  // Too old to send safely: the owner decides.
       app.outbox = app.outbox.filter((m) => m.id !== msg.id);
       saveOutbox();
+      photos.held.delete(msg.id);
       if (x) Object.assign(x, { phase: "failed", old: true, error: "Not sent: too old. Send it again." });
       render();
       continue;
@@ -1061,14 +1094,24 @@ async function flush() {
     try {
       const command = { id: msg.id, kind: "ask", text: msg.text, mode: "queue", at: msg.at };
       if (msg.voice) command.voice = true;
-      const { status, data } = await api("/command", command);
+      if (msg.images) command.images = msg.images;  // Rook refuses it if it holds fewer.
+      // Its photos first, then the request under the same id. A photo Rook will not take ends the request here.
+      const refused = msg.images ? await uploadPhotos(msg.id) : null;
+      const { status, data } = refused ? { status: 400, data: { ok: false, error: refused } }
+        : await api("/command", command);
       if (status >= 500) throw new Error("server");
+      if (missingPhotos(msg.id, status, data)) throw new Error("photos");
       app.outbox = app.outbox.filter((m) => m.id !== msg.id);
       saveOutbox();
+      photos.held.delete(msg.id);
       if (x && data.ok) {
         const twin = app.exchanges.find((e) => e.turn === data.turn && e !== x);
-        if (twin) app.exchanges = app.exchanges.filter((e) => e !== x);
-        else Object.assign(x, { turn: data.turn, phase: null, state: x.state ?? "accepted" });
+        if (twin) {
+          twin.images ??= x.images;
+          app.exchanges = app.exchanges.filter((e) => e !== x);
+        } else {
+          Object.assign(x, { turn: data.turn, phase: null, state: x.state ?? "accepted" });
+        }
       } else if (x) {
         Object.assign(x, { phase: "failed", error: data.error });
       }
@@ -1081,6 +1124,188 @@ async function flush() {
     }
     render();
   }
+}
+
+// Photos (protocol 4) go with the next request, typed or spoken. Each is drawn again here, upright and at most
+// IMAGE_SIDE px on its long side, as a JPEG under Rook's 4 MB for one image. The tray's previews are canvases, since
+// the page loads images from Rook only. Photos live in memory only: a reload drops them, and says so. Just before its
+// request goes, each is uploaded with POST /image under the request's command id, and the request names how many went,
+// so a retry carries the same id, a photo Rook already took is not sent again, and one Rook lost, as in a restart, is.
+// The long side Rook's vision models work at, as the desk's screenshots keep within 2000 px.
+const IMAGE_SIDE = 1600;
+const IMAGE_QUALITY = [0.85, 0.7, 0.55];  // Tried in turn until the photo fits.
+const IMAGE_LABEL = "a photo";
+// Rook drops a photo no request claimed within ten minutes, so a request still unsent after nine sends its photos
+// again. Rook keeps one copy of the same bytes for the same request: sending them twice never doubles them, and starts
+// their time again.
+const IMAGE_HOLD_SECONDS = 9 * 60;
+const photos = {
+  tray: [],  // {blob, width, height, thumb}: what the next request takes
+  held: new Map(),  // command id -> [{blob, label, at}], until Rook has the request; at: when Rook took the photo
+  busy: 0,  // Photos still being drawn.
+  maxBytes: 4 * 1024 * 1024,  // Rook's limit for one image (server.py MAX_IMAGE_BYTES).
+};
+
+class PhotoRefused extends Error {}  // Its message is the sentence the owner sees.
+
+function photosOffered() {
+  return app.protocol >= 4 && typeof createImageBitmap === "function";
+}
+
+async function addPhotos(files) {
+  const take = [...files];
+  photos.busy += take.length;
+  renderPhotos();
+  for (const file of take) {
+    try {
+      photos.tray.push(await preparePhoto(file));
+    } catch (err) {
+      note(err instanceof PhotoRefused ? err.message : "That photo could not be read on this phone, so it was left out.");
+    } finally {
+      photos.busy -= 1;
+      renderPhotos();
+    }
+  }
+}
+
+async function preparePhoto(file) {
+  if (file.type && !file.type.startsWith("image/")) throw new PhotoRefused("That file is not a photo, so it was left out.");
+  let bitmap;
+  try {  // Upright as the camera held it: the photo's own orientation applies.
+    bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+  } catch {
+    bitmap = await createImageBitmap(file);  // A browser without the option; it reads the orientation by itself.
+  }
+  try {
+    const scale = Math.min(1, IMAGE_SIDE / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = make("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";  // A clear part of a PNG turns white in the JPEG, not black.
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    let blob = null;
+    for (const quality of IMAGE_QUALITY) {
+      blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg", quality));
+      if (!blob || blob.size <= photos.maxBytes) break;
+    }
+    if (!blob) throw new Error("toBlob");
+    if (blob.size > photos.maxBytes) {
+      throw new PhotoRefused("That photo is too large to send, even made smaller, so it was left out.");
+    }
+    return { blob, width, height, thumb: thumbnail(bitmap) };
+  } finally {
+    bitmap.close();
+  }
+}
+
+function thumbnail(bitmap) {
+  const side = Math.round(56 * Math.min(3, window.devicePixelRatio || 1));
+  const canvas = make("canvas", "photo-thumb");
+  canvas.width = canvas.height = side;
+  canvas.setAttribute("aria-hidden", "true");
+  const crop = Math.min(bitmap.width, bitmap.height);  // The middle square, as a camera roll shows it.
+  canvas.getContext("2d").drawImage(bitmap, (bitmap.width - crop) / 2, (bitmap.height - crop) / 2, crop, crop,
+                                    0, 0, side, side);
+  return canvas;
+}
+
+// The tray over the field: a thumbnail for each photo, each with its own remove button. Drawn only when it changes,
+// so a focused remove button keeps its focus through the conversation's redraws.
+function renderPhotos() {
+  if (!photosOffered() && photos.tray.length) {
+    photos.tray = [];
+    note("This Rook does not take photos, so the ones attached were removed.");
+  }
+  const button = $("attach");
+  button.hidden = !photosOffered();
+  const have = photos.tray.length;
+  button.setAttribute("aria-label", have ? `Attach a photo, ${count(have, "photo")} attached` : "Attach a photo");
+  const list = $("photos");
+  list.replaceChildren(...photos.tray.map((photo, i) => {
+    const li = make("li", "photo");
+    const remove = make("button", "photo-remove");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Remove photo ${i + 1} of ${have}`);
+    remove.append(icon("dot"));
+    remove.firstChild.replaceChildren(crossPath());
+    remove.addEventListener("click", () => removePhoto(i));
+    li.append(photo.thumb, remove);
+    return li;
+  }));
+  for (let i = 0; i < photos.busy; i++) {
+    const li = make("li", "photo photo-busy");
+    li.append(make("span", "pending-grains"), make("span", "visually-hidden", "Preparing a photo"));
+    list.append(li);
+  }
+  list.hidden = !list.childElementCount;
+  store.set("rook.tray", have);
+}
+
+function crossPath() {
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", "M7.5 7.5l9 9M16.5 7.5l-9 9");
+  return path;
+}
+
+function removePhoto(index) {
+  photos.tray.splice(index, 1);
+  renderPhotos();
+  const left = document.querySelectorAll("#photos .photo-remove");  // The focus stays in the tray, or goes back to attach.
+  (left[Math.min(index, left.length - 1)] ?? $("attach")).focus();
+}
+
+// A request takes the tray: its photos are held under its command id until Rook has the request.
+function takePhotos(id) {
+  const have = photos.tray.length;
+  if (!have) return 0;
+  photos.held.set(id, photos.tray.map((photo) => ({ blob: photo.blob, label: IMAGE_LABEL, at: 0 })));
+  photos.tray = [];
+  renderPhotos();
+  return have;
+}
+
+// Uploads the request's photos Rook does not hold yet. Returns null when Rook has them all, or Rook's sentence for one
+// it will not take. Throws when it should be tried again: no answer, busy, or a server fault.
+async function uploadPhotos(id) {
+  for (const image of photos.held.get(id) ?? []) {
+    if (image.at && Date.now() / 1000 - image.at < IMAGE_HOLD_SECONDS) continue;
+    const res = await fetch("/image", { method: "POST", body: image.blob, headers: {
+      "Content-Type": image.blob.type || "image/jpeg", "X-Rook-Command": id, "X-Rook-Image-Label": image.label } });
+    if (res.status === 401) {
+      showPairing();
+      throw new Unpaired();
+    }
+    let data = {};
+    try { data = (await res.json()) ?? {}; } catch { /* An empty body reads as a refusal below. */ }
+    if (res.status === 429 || res.status >= 500) throw new Error("busy");
+    if (!data.ok) return data.error ?? "Rook did not take the photo.";
+    image.at = Date.now() / 1000;
+  }
+  return null;
+}
+
+// Rook refused the request because it holds fewer of its photos than it names, as after a restart: each is sent
+// again before the request is tried again.
+function missingPhotos(id, status, data) {
+  if (status !== 409 || data?.error !== "images") return false;
+  for (const image of photos.held.get(id) ?? []) image.at = 0;
+  return true;
+}
+
+function setupPhotos() {
+  const input = $("attach-file");
+  $("attach").addEventListener("click", () => input.click());  // The phone offers its camera and its photos.
+  input.addEventListener("change", () => {
+    const files = [...input.files];
+    input.value = "";  // The same photo can be picked again after it was removed.
+    if (files.length) addPhotos(files);
+  });
+  if (store.get("rook.tray") > 0) note("The photos you attached were dropped when the page reloaded.", 12);
+  renderPhotos();
 }
 
 // The event stream. Each stored event carries its sequence number as its id, and each applies once.
@@ -1187,6 +1412,10 @@ function connect() {
 
 function applySnapshot(s) {
   app.lastId = Number(s.cursor) || 0;
+  if ((Number(s.protocol) || 1) !== app.protocol) {
+    app.protocol = Number(s.protocol) || 1;
+    renderPhotos();
+  }
   app.rook = (typeof s.state === "object" ? s.state?.state : s.state) ?? "resting";
   app.dark = Boolean(s.dark);
   app.held = s.held ?? null;
@@ -1378,6 +1607,7 @@ function start() {
   });
   $("ask-stop").addEventListener("click", stopTurn);
   setupVoice();
+  setupPhotos();
   setupCollapse();
   if (typeof RookPresence !== "undefined") RookPresence.load($("dust")).then(renderPresence).catch(() => {});
   text.addEventListener("keydown", (e) => {
@@ -1390,6 +1620,10 @@ function start() {
     e.preventDefault();
     const words = text.value.trim();
     if (!words) return;
+    if (photos.busy) {  // The request waits for its photos, so none is left behind for the next one.
+      note("A photo is still being prepared. Send again in a moment.");
+      return;
+    }
     text.value = "";
     $("ask-send").disabled = true;
     send(words);
@@ -1404,7 +1638,16 @@ function start() {
   });
 
   for (const msg of app.outbox) {
-    app.exchanges.push({ key: `c:${msg.id}`, cmd: msg.id, text: msg.text, at: msg.at, phase: "offline" });
+    const x = { key: `c:${msg.id}`, cmd: msg.id, text: msg.text, at: msg.at, phase: "offline", images: msg.images };
+    if (msg.images) {  // Its photos were in memory only: the request does not go without them.
+      Object.assign(x, { phase: "failed", old: true,
+                         error: "Not sent: its photos were dropped when the page reloaded. Attach them and send it again." });
+    }
+    app.exchanges.push(x);
+  }
+  if (app.outbox.some((msg) => msg.images)) {
+    app.outbox = app.outbox.filter((msg) => !msg.images);
+    saveOutbox();
   }
   attach();
 }

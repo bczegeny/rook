@@ -9,7 +9,7 @@ Nothing of the conversation stays on persistent disk, by the owner's rule: each 
 Codex is launched with `CODEX_HOME` pointed at a private folder under `desk.runtime_dir()` (memory-backed tmpfs on
 Linux) or a private `0700` temp folder when no runtime directory is available (such as macOS), with
 `history.persistence = "none"`. Threads start with `ephemeral: true` (no rollout files or thread history database),
-images travel inline as `data:image/jpeg;base64,...` URLs (no image file is ever written), and the private `CODEX_HOME`
+images travel inline as `data:image/...;base64,...` URLs (no image file is ever written), and the private `CODEX_HOME`
 is removed at each launch and when the session ends. Credentials (`auth.json` and `.credentials.json`) are symlinked
 from the user's real Codex folder and never copied, read, or printed. Verified on `codex-cli 0.169.0`: Codex resolves
 the `auth.json` symlink and atomically replaces the target file in the real `~/.codex/` directory while leaving the
@@ -41,7 +41,7 @@ import time
 import tomllib
 
 import desk
-from harness import Harness, bare_skill_names, plugin_user_skills, rook_skills_dir, skill_sources
+from harness import Harness, bare_skill_names, image_type, plugin_user_skills, rook_skills_dir, skill_sources
 import plugin_loader
 import settings as rook_settings
 
@@ -701,8 +701,8 @@ class Codex(Harness):
         })
 
     def turn(self, process, session, uuid, text, shots, steer):
-        """Send one user turn with inline JPEG data URLs (no image files on disk). steer uses turn/steer."""
-        items = [{"type": "image", "url": "data:image/jpeg;base64," + base64.b64encode(shot).decode()}
+        """Send one user turn with inline image data URLs (no image files on disk). steer uses turn/steer."""
+        items = [{"type": "image", "url": f"data:{image_type(shot)};base64," + base64.b64encode(shot).decode()}
                  for shot in shots] + [{"type": "text", "text": text}]
         # If an approval card (or held queue) is open when a new request arrives, decline every one so Codex proceeds.
         self._decline_all_asks(process, cancel=False, withdraw=True)

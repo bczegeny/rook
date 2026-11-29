@@ -44,6 +44,15 @@ import settings
 OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
 
 
+def image_type(shot):
+    """An image's media type by its first bytes. A desk capture is JPEG; a device may send PNG or WebP too."""
+    if shot.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if shot[:4] == b"RIFF" and shot[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
 def send(process, message):
     process.stdin.write((json.dumps(message) + "\n").encode())
 
@@ -476,8 +485,8 @@ class Claude(Harness):
                        "uuid": uuid, "message": {"role": "user", "content": text}})
 
     def turn(self, process, session, uuid, text, shots, steer):
-        """Send one turn: JPEG images, then the text. steer folds it into the running turn."""
-        content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+        """Send one turn: the images, then the text. steer folds it into the running turn."""
+        content = [{"type": "image", "source": {"type": "base64", "media_type": image_type(shot),
                                                 "data": base64.b64encode(shot).decode()}}
                    for shot in shots] + [{"type": "text", "text": text}]
         send(process, {"type": "user", "session_id": session, "parent_tool_use_id": None,

@@ -39,7 +39,7 @@ import time
 
 import antigravity_home  # Rook's private agy folder: its skills, instructions and command guard.
 import desk
-from harness import Harness
+from harness import Harness, image_type
 import machine
 import plugin_loader
 import settings  # noqa: E402
@@ -558,8 +558,8 @@ class Antigravity(Harness):
         self.outbox.append((uuid, [{"type": "text", "text": text}]))
 
     def turn(self, process, session, uuid, text, shots, steer):
-        """Send one turn: JPEG images, then the text. A prompt sent while one runs steers it."""
-        blocks = [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(shot).decode()}
+        """Send one turn: the images, then the text. A prompt sent while one runs steers it."""
+        blocks = [{"type": "image", "mimeType": image_type(shot), "data": base64.b64encode(shot).decode()}
                   for shot in shots] + [{"type": "text", "text": text}]
         # A card still open means the owner moved on without answering it, perhaps without seeing it. agy waits for that
         # answer before it reads this turn, so the card is declined and taken back, and this turn goes ahead.

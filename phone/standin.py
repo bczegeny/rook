@@ -1,4 +1,4 @@
-"""A stand-in for Rook's phone server, protocol versions 1 to 3, for development and for phone/check.py only.
+"""A stand-in for Rook's phone server, protocol versions 1 to 4, for development and for phone/check.py only.
 
 It serves the app in phone/ and fakes the protocol from fixtures, with the standard library only. It listens on
 127.0.0.1 on a free port and prints the address. It holds nothing real: no socket to Rook, no state on disk.
@@ -11,6 +11,19 @@ the answer so far between them, and the final answer, spread over the answer del
 where it is. A spoken request, or a typed one with "voice", ends with three pieces of speech: short tones made in
 code, served at GET /speech/<id>. The app's own rules (the cookie, Origin, JSON bodies) are checked as the real
 server will check them. POST /__test drives the fake for the check: see Fake.test.
+
+Version 4 (docs/thin-clients.md). The snapshot says "protocol": 4 (the check can set it lower). POST /image takes one
+image for a request that has not been sent yet: image/jpeg, image/png or image/webp, its first bytes matching that type,
+at most 4 MB, with X-Rook-Command and an optional X-Rook-Image-Label of plain text. The same bytes sent again for the
+same command id are the same image, answered with the same id and not counted twice, and their time starts again, so
+an upload whose answer was lost can be retried. Images no request claimed within 10 minutes are dropped. The request
+(POST /command with "images", or POST /audio with X-Rook-Images) names how many it sent; when the stand-in holds
+fewer, as after a restart (the check's "lose_next_images"), it refuses the request with 409 and error "images", and the app
+sends them again. The request with that id claims them, and its scripted turn's first line of activity says how many
+it looks at: "Looking at 2 images.", with their labels as the detail. A retried request claims nothing new.
+POST /command {"kind": "surface", ...} registers the device's surface (port 1 to 65535, a token of 32 or more
+characters, abilities from window, capture, type and note; unknown ones are left out) or, with "port": null, removes
+it, and answers ok. The stand-in only stores it.
 """
 
 import argparse
@@ -36,6 +49,12 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self';
        "media-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 AUDIO_TYPES = ("audio/webm", "audio/ogg", "audio/mp4")
 AUDIO_MAX = 4 * 1024 * 1024
+PROTOCOL = 4
+IMAGE_MAGIC = {"image/jpeg": lambda b: b[:3] == b"\xff\xd8\xff", "image/png": lambda b: b[:8] == b"\x89PNG\r\n\x1a\n",
+               "image/webp": lambda b: b[:4] == b"RIFF" and b[8:12] == b"WEBP"}
+IMAGE_MAX_BYTES = 4 * 1024 * 1024
+IMAGE_HOLD_SECONDS = 600
+SURFACE_ABILITIES = ("window", "capture", "type", "note")
 HEARD = "What is on my calendar this afternoon?"  # The words the stand-in "hears" in any recording.
 SPOKEN = ["You have two things this afternoon.", "A call with Dana at three thirty.", "Then the shop closes at six."]
 
@@ -129,6 +148,15 @@ class Fake:
         self.drop_next_audio = False
         self.empty_next_audio = False
         self.busy_next_audio = False
+        self.protocol = PROTOCOL
+        self.images = {}  # (token hash, command id) -> [{id, sha, type, label, at}], unclaimed
+        self.image_uploads = []  # {command, type, size, label, status} for every upload, refusals included.
+        self.image_claims = []  # (command id, count) for every request that claimed images.
+        self.image_hold_seconds = IMAGE_HOLD_SECONDS
+        self.refuse_next_image = None  # A sentence: the next upload is refused with 413 and these words.
+        self.drop_next_image = False
+        self.lose_next_images = False  # The next request that names images finds none held, as after a restart.
+        self.surfaces = {}  # token hash -> {port, token, abilities, peer}
 
     def emit(self, kind, data, seq=None, live=False):
         """Log an event. A live one has no id, as Rook's state has none: it is never stored or replayed."""
@@ -146,17 +174,44 @@ class Fake:
         with self.lock:
             requests = sorted(self.requests.values(), key=lambda r: r["at"])[-20:]
             activity = [step for steps in self.activity.values() for step in steps[-8:]]
-            return {"cursor": self.seq, "state": self.state, "requests": requests, "card": self.card, "notices": [],
-                    "activity": activity,
+            return {"cursor": self.seq, "protocol": self.protocol, "state": self.state, "requests": requests,
+                    "card": self.card, "notices": [], "activity": activity,
                     "work": WORK, "mailbox": {"open": 0, "items": []}, "dark": False, "focus": None, "restart": None}
 
     def set_state(self, state):
         self.state = state
         self.emit("state", {"state": state, "live": True}, live=True)
 
-    def ask(self, text, voice=False, recording=None):
+    def prune_images(self):
+        """Drop the images no request claimed in time. Called with the lock held."""
+        oldest = time.time() - self.image_hold_seconds
+        for key in list(self.images):
+            self.images[key] = [image for image in self.images[key] if image["at"] >= oldest]
+            if not self.images[key]:
+                del self.images[key]
+
+    def claim_images(self, key):
+        """The labels of the images a request's command id claims, in the order they came."""
+        with self.lock:
+            self.prune_images()
+            labels = [image["label"] or "an image" for image in self.images.pop(key, [])]
+        if labels:
+            self.image_claims.append((key[1], len(labels)))
+        return labels
+
+    def images_missing(self, key, named):
+        """Whether a new request names more images than the stand-in holds for it, as Rook refuses one."""
+        with self.lock:
+            if named and self.lose_next_images:  # As a restart of Rook drops every image it held in memory.
+                self.lose_next_images = False
+                self.images.clear()
+            self.prune_images()
+            return isinstance(named, int) and named > len(self.images.get(key, []))
+
+    def ask(self, text, voice=False, recording=None, images=()):
         """A typed request, or with recording a spoken one: the words arrive once the fake recogniser has heard them,
-        and a recording marked empty ends with no words. A spoken request, or one with voice, is answered aloud."""
+        and a recording marked empty ends with no words. A spoken request, or one with voice, is answered aloud. The
+        labels of the images it claimed lead its activity."""
         spoken = recording is not None
         with self.lock:
             self.turns += 1
@@ -166,11 +221,11 @@ class Fake:
                                    "answer": None, "at": time.time()}
         self.emit("request", {"turn": turn, "state": "hearing" if spoken else "accepted",
                               "text": "" if spoken else text})
-        args = (turn, text, self.answer_delay, voice or spoken, recording == "empty")
+        args = (turn, text, self.answer_delay, voice or spoken, recording == "empty", list(images))
         threading.Thread(target=self.play, args=args, daemon=True).start()
         return turn
 
-    def play(self, turn, text, delay, aloud=False, empty=False):
+    def play(self, turn, text, delay, aloud=False, empty=False, images=()):
         """The scripted turn: thinking, a card when asked for, then the final answer, and its speech when aloud."""
         time.sleep(0.3)
         if self.requests[turn]["source"] == "spoken":
@@ -195,6 +250,10 @@ class Fake:
         script = [("activity", STEPS[0]), ("activity", STEPS[1]), ("draft", " ".join(words[:5])),
                   ("activity", STEPS[2]), ("activity", STEPS[3]), ("hold", None),
                   ("draft", " ".join(words[:len(words) // 2])), ("draft", " ".join(words[:len(words) * 4 // 5]))]
+        if images:
+            seen = {"kind": "reading", "label": f"Looking at {len(images)} image{'' if len(images) == 1 else 's'}.",
+                    "detail": ", ".join(images)}
+            script.insert(0, ("activity", seen))
         gap = delay / (len(script) + 1)  # Taken when the turn was asked, so a later change waits for the next.
         for what, data in script:
             with self.lock:
@@ -252,7 +311,8 @@ class Fake:
         if do == "set":
             with self.lock:
                 for key in ("answer_delay", "refuse_streams", "drop_next_reply", "hold", "tone_seconds",
-                            "drop_next_audio", "empty_next_audio", "busy_next_audio"):
+                            "drop_next_audio", "empty_next_audio", "busy_next_audio", "protocol", "image_hold_seconds",
+                            "refuse_next_image", "drop_next_image", "lose_next_images"):
                     if key in body:
                         setattr(self, key, body[key])
                 self.lock.notify_all()
@@ -275,7 +335,9 @@ class Fake:
             return {"stream_starts": self.stream_starts, "command_ids": self.command_ids,
                     "card_answers": self.card_answers, "turns": sorted(self.requests),
                     "stop_commands": self.stop_commands, "audio_uploads": self.audio_uploads,
-                    "ask_voice": self.ask_voice}
+                    "ask_voice": self.ask_voice, "image_uploads": self.image_uploads,
+                    "image_claims": self.image_claims, "surfaces": list(self.surfaces.values()),
+                    "held_images": {key[1]: len(images) for key, images in self.images.items()}}
         return {}
 
 
@@ -406,6 +468,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(200, fake.test(json.loads(self.rfile.read(length))))
         if path == "/audio":
             return self.audio()
+        if path == "/image":
+            return self.image()
         data = self.body()
         if data is None:
             return
@@ -430,6 +494,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             fake.stop_commands.append(data)
             ok = fake.stop(data.get("turn"))
             return self.reply(200, {"ok": True}) if ok else self.reply(409, {"ok": False, "error": "stale"})
+        if data.get("kind") == "surface":
+            return self.surface(token, data)
         if data.get("kind") != "ask" or not str(data.get("text", "")).strip() or not data.get("id"):
             return self.error(400, "That command is not one Rook knows.")
         fake.command_ids.append(data["id"])
@@ -442,8 +508,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if stored[0] != fingerprint:
                 return self.error(409, "That command id was already used for another request.")
             result = dict(stored[1], status="duplicate")
+        elif fake.images_missing(key, data.get("images", 0)):
+            return self.reply(409, {"ok": False, "error": "images"})
         else:
-            result = {"ok": True, "turn": fake.ask(data["text"], voice=data.get("voice") is True), "status": "accepted"}
+            images = fake.claim_images(key)
+            result = {"ok": True, "turn": fake.ask(data["text"], voice=data.get("voice") is True, images=images),
+                      "status": "accepted"}
             with fake.lock:
                 fake.commands[key] = (fingerprint, result)
         if fake.drop_next_reply:
@@ -482,10 +552,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if stored[0] != fingerprint:
                 return self.error(409, "That command id was already used for another request.")
             result = dict(stored[1], status="duplicate")
+        elif fake.images_missing(key, int(self.headers.get("X-Rook-Images") or 0)):
+            return self.reply(409, {"ok": False, "error": "images"})
         else:
             recording = "empty" if fake.empty_next_audio else "words"
             fake.empty_next_audio = False
-            result = {"ok": True, "turn": fake.ask(HEARD, recording=recording), "status": "accepted"}
+            result = {"ok": True, "turn": fake.ask(HEARD, recording=recording, images=fake.claim_images(key)),
+                      "status": "accepted"}
             with fake.lock:
                 fake.commands[key] = (fingerprint, result)
         if fake.drop_next_audio:
@@ -493,6 +566,86 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return  # The recording was taken, and the answer is lost on the way back.
         self.reply(200, result)
+
+    def image(self):
+        """One image for a request still to come, under its command id (protocol 4)."""
+        fake = self.fake
+        kind = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        command = self.headers.get("X-Rook-Command", "")
+        label = self.headers.get("X-Rook-Image-Label", "").strip()
+        length = int(self.headers.get("Content-Length") or 0)
+        upload = {"command": command, "type": kind, "size": length, "label": label}
+        fake.image_uploads.append(upload)
+
+        def refuse(status, sentence, unread=True):
+            upload["status"] = status
+            if unread and 0 < length <= 4 * IMAGE_MAX_BYTES:
+                self.rfile.read(length)  # Read, so the browser hears the refusal rather than a cut connection.
+            self.close_connection = True
+            self.error(status, sentence)
+
+        if self.headers.get("Origin") != f"http://{self.headers.get('Host')}":
+            return refuse(403, "This request came from another site.")
+        token = self.token()
+        if not token:
+            return refuse(401, "This device is not paired.")
+        if kind not in IMAGE_MAGIC:
+            return refuse(415, "Send the image as image/jpeg, image/png or image/webp.")
+        if not (0 < len(command) <= 128 and all(c.isalnum() or c in "-_" for c in command)):
+            return refuse(400, "The image needs the command id of its request.")
+        if not all(c.isprintable() for c in label):
+            return refuse(400, "The image's label is plain text.")
+        if length <= 0:
+            return refuse(400, "The image is empty.")
+        if length > IMAGE_MAX_BYTES:
+            return refuse(413, "The image is larger than 4 MB.")
+        body = self.rfile.read(length)
+        if not IMAGE_MAGIC[kind](body):
+            return refuse(415, "That is not the image its type says it is.", unread=False)
+        if fake.refuse_next_image:
+            sentence, fake.refuse_next_image = fake.refuse_next_image, None
+            return refuse(413, sentence, unread=False)
+        key = (hashlib.sha256(token.encode()).hexdigest(), command)
+        sha = hashlib.sha256(body).hexdigest()
+        with fake.lock:
+            fake.prune_images()
+            held = fake.images.setdefault(key, [])
+            same = next((image for image in held if image["sha"] == sha), None)
+            if same is None:
+                same = {"id": f"img-{secrets.token_hex(4)}", "sha": sha, "type": kind, "label": label,
+                        "at": time.time()}
+                held.append(same)
+            same["at"] = time.time()
+        upload["status"] = 200
+
+        if fake.drop_next_image:
+            fake.drop_next_image = False
+            self.close_connection = True
+            return  # The image was taken, and the answer is lost on the way back.
+        self.reply(200, {"ok": True, "image": same["id"]})
+
+    def surface(self, token, data):
+        """The device's surface, registered or (port null) removed. Stored only: the stand-in never calls it."""
+        fake = self.fake
+        command = str(data.get("id") or "")
+        if not (0 < len(command) <= 128 and all(c.isalnum() or c in "-_" for c in command)):
+            return self.error(400, "That command needs its id.")
+        key = hashlib.sha256(token.encode()).hexdigest()
+        port = data.get("port")
+        if port is None:
+            fake.surfaces.pop(key, None)
+            return self.reply(200, {"ok": True})
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            return self.error(400, "A surface needs a port from 1 to 65535.")
+        secret = data.get("token")
+        if not isinstance(secret, str) or len(secret) < 32 or not secret.isprintable() or " " in secret:
+            return self.error(400, "A surface needs a token of 32 or more characters.")
+        abilities = data.get("abilities", [])
+        if not isinstance(abilities, list) or not all(isinstance(a, str) for a in abilities):
+            return self.error(400, "A surface's abilities are a list of names.")
+        known = [a for a in SURFACE_ABILITIES if a in abilities]  # One the stand-in does not know is left out.
+        fake.surfaces[key] = {"port": port, "token": secret, "abilities": known, "peer": self.client_address[0]}
+        self.reply(200, {"ok": True})
 
 
 def serve(scene="full", port=0, paired_token=None):
