@@ -33,6 +33,10 @@ NOTE_SECONDS = 3.0
 MAX_JSON_BYTES = 16384
 MAX_JPEG_BYTES = 4 * 1024 * 1024
 JPEG_MAGIC = b"\xff\xd8\xff"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+# A capture's kinds, by the first bytes of the image. JPEG is the default: small and fast for a whole window. PNG is
+# for a caller that needs exact pixels, such as a small region.
+CAPTURE_MAGIC = {"jpeg": JPEG_MAGIC, "png": PNG_MAGIC}
 
 
 def valid_token(token):
@@ -79,20 +83,21 @@ class Surface:
             return None  # No window has focus there, or the answer is not one.
         return {"app": plain(found.get("app")), "title": plain(found.get("title")), "width": width, "height": height}
 
-    async def capture(self, x, y, w, h, scale=1.0):
-        """A region of the focused window, scaled by scale (above 0, at most 1), as JPEG bytes, or None."""
-        if "capture" not in self.abilities:
+    async def capture(self, x, y, w, h, scale=1.0, kind="jpeg"):
+        """A region of the focused window, scaled by scale (above 0, at most 1), as kind's bytes (jpeg, the default,
+        or png), or None."""
+        if "capture" not in self.abilities or kind not in CAPTURE_MAGIC:
             return None
         whole = all(isinstance(n, int) and not isinstance(n, bool) for n in (x, y, w, h))
         number = isinstance(scale, (int, float)) and not isinstance(scale, bool)
         if not (whole and x >= 0 and y >= 0 and w > 0 and h > 0 and number and 0 < scale <= 1):
             return None
-        query = urlencode({"x": x, "y": y, "w": w, "h": h, "scale": f"{scale:.4g}", "kind": "jpeg"})
+        query = urlencode({"x": x, "y": y, "w": w, "h": h, "scale": f"{scale:.4g}", "kind": kind})
         answer = await self._call("GET", f"/capture?{query}", None, MAX_JPEG_BYTES, CAPTURE_SECONDS)
         if not answer or answer[0] != 200:  # 503: no frame to give.
             return None
         image = answer[1]
-        return image if image.startswith(JPEG_MAGIC) else None
+        return image if image.startswith(CAPTURE_MAGIC[kind]) else None
 
     async def type(self, text):
         """Type text the owner approved into the focused window. (ok, HTTP status), with no status when the call
@@ -270,7 +275,14 @@ async def _run_check():
             assert await surface.capture(0, 0, 10, 10) is None, mode
         fake.mode["/capture"] = "no-length"  # A body that ends when the surface closes is read to its end.
         assert await surface.capture(0, 0, 10, 10) == JPEG_MAGIC + b"\xe0fake-jpeg"
+        # PNG on request: kind=png in the query, PNG by its first bytes. A JPEG answer to it, or an unknown kind, is None.
+        fake.mode["/capture"] = "png"
+        assert await surface.capture(0, 0, 10, 10, kind="png") == b"\x89PNG\r\n\x1a\nnot a jpeg"
+        assert fake.asked[-1][2]["kind"] == ["png"], fake.asked[-1][2]
         fake.mode.clear()
+        assert await surface.capture(0, 0, 10, 10, kind="png") is None
+        calls = len(fake.asked)
+        assert await surface.capture(0, 0, 10, 10, kind="gif") is None and len(fake.asked) == calls
         asked = len(fake.asked)
         for bad in ((-1, 0, 10, 10, 1.0), (0, 0, 0, 10, 1.0), (0, 0, 10, 10, 0), (0, 0, 10, 10, 1.5),
                     (0, 0, True, 10, 1.0), (0, 0, 10.5, 10, 1.0), (0, 0, 10, 10, True)):

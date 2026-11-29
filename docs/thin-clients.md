@@ -69,7 +69,7 @@ Rook can call it now (see below). Abilities, each optional:
 | ability   | the client serves | Rook uses it for |
 |-----------|-------------------|------------------|
 | `window`  | `GET /window` → `{"app": str or null, "title": str or null, "width": int, "height": int}` | the focused window |
-| `capture` | `GET /capture?x=&y=&w=&h=&scale=&kind=jpeg` → JPEG bytes; 503 with no frame | a screenshot of it, like the desk's |
+| `capture` | `GET /capture?x=&y=&w=&h=&scale=&kind=jpeg\|png` → JPEG or PNG bytes, as `kind` asks; 503 with no frame | a screenshot of it, like the desk's. Rook asks for `jpeg` for a whole window, and a caller may ask for `png` for exact pixels |
 | `type`    | `POST /type {"text": str, "approved": true}` → 200, 400, or 409 while busy | text the owner approved, typed into the focused window |
 | `note`    | `POST /note {"text": str}` → 200, 404 or 503 | a note for an app on the client |
 
