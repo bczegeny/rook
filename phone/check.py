@@ -194,6 +194,17 @@ class Phone:
         self.js(f"""(() => {{ const t = document.getElementById('ask-text'); t.value = {json.dumps(text)};
                    t.dispatchEvent(new Event('input')); document.getElementById('ask-form').requestSubmit(); }})()""")
 
+    def files(self, selector, paths):
+        """Pick files in a file input, as the phone's own picker would: the input's change event follows."""
+        found = self.page.call("Runtime.evaluate", expression=f"document.querySelector({json.dumps(selector)})")
+        self.page.call("DOM.setFileInputFiles", files=[str(p) for p in paths], objectId=found["result"]["objectId"])
+
+    def post(self, path, body, headers):
+        """A POST from the page itself, with the page's cookie and Origin: [status, the JSON answer or null]."""
+        return self.js(f"(async () => {{ const r = await fetch({json.dumps(path)}, {{method: 'POST', "
+                       f"headers: {json.dumps(headers)}, body: {body}}}); "
+                       "return [r.status, await r.json().catch(() => null)]; })()")
+
     def pair(self, code):
         self.js(f"""(() => {{ document.getElementById('pair-code').value = {json.dumps(code)};
                    document.getElementById('pair-form').requestSubmit(); }})()""")
@@ -568,8 +579,9 @@ def check(scratch, use_server=False):
         assert "too-old-1" not in hook({"do": "record"})["command_ids"]
         assert phone.js("JSON.parse(localStorage.getItem('rook.outbox')).length") == 0
 
-        if not use_server:  # Versions 2 and 3 live in the stand-in until desktop/server.py has them.
+        if not use_server:  # Versions 2 to 4 live in the stand-in until desktop/server.py has them.
             check_live(phone, base, hook)
+            check_images(phone, base, hook, scratch)
             check_voice(phone, base, hook)
         check_collapse(phone, base, hook, voice=not use_server)
 
@@ -710,6 +722,206 @@ def check_live(phone, base, hook):
     time.sleep(0.3)
     assert phone.js(f"document.querySelector({json.dumps(draft)}) === null"), "A late draft covered the answer."
     assert phone.js(text_of(turn_of("t-draft", ".trail-said"))) == "Rook searched and used one tool."
+
+
+def png(path, width, height):
+    """A plain RGB PNG of a gradient, written with the standard library."""
+    import zlib
+    row = b"\0" + bytes(v for x in range(width) for v in (x * 255 // width, 120, 200 - x * 200 // width))
+    chunk = lambda tag, data: (struct.pack(">I", len(data)) + tag + data
+                               + struct.pack(">I", zlib.crc32(tag + data)))
+    Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                           + chunk(b"IDAT", zlib.compress(row * height, 6)) + chunk(b"IEND", b""))
+
+
+# A JPEG made in the page, its EXIF saying the camera was turned a quarter (Orientation 6): drawn upright it is tall.
+TURNED_JPEG = """(async () => {
+  const c = document.createElement('canvas'); c.width = 400; c.height = 200;
+  const g = c.getContext('2d'); g.fillStyle = '#c80'; g.fillRect(0, 0, 400, 200);
+  const jpeg = new Uint8Array(await (await new Promise((d) => c.toBlob(d, 'image/jpeg', 0.9))).arrayBuffer());
+  const exif = [0xFF, 0xE1, 0x00, 0x22, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00,
+                0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00];
+  const out = new Uint8Array(jpeg.length + exif.length);
+  out.set(jpeg.subarray(0, 2)); out.set(exif, 2); out.set(jpeg.subarray(2), 2 + exif.length);
+  await addPhotos([new File([out], 'turned.jpg', { type: 'image/jpeg' })]);
+  return [photos.tray.at(-1).width, photos.tray.at(-1).height];
+})()"""
+
+
+def check_images(phone, base, hook, scratch):
+    """Version 4: photos go with a request, typed or spoken; the tray, its limits, and the stand-in's /image rules."""
+    wide, small, words = (Path(scratch) / name for name in ("wide.png", "small.png", "notes.txt"))
+    png(wide, 2400, 1800)
+    png(small, 300, 200)
+    words.write_text("Not a photo.")
+    tray = "document.querySelectorAll('#photos .photo:not(.photo-busy)').length"
+    attach = "document.getElementById('attach')"
+    presence_note = "document.getElementById('presence-note').textContent"
+    first_answer = "article.turn:first-of-type .answer:not(.draft)"
+    hook({"do": "set", "answer_delay": 0.6, "hold": False})
+
+    # Below protocol 4 there is no attach control; from 4 there is, in the field.
+    hook({"do": "set", "protocol": 3})
+    phone.go(base)
+    phone.wait("app.connected && app.protocol === 3")
+    assert phone.js(f"{attach}.hidden"), "Protocol 3 offered photos."
+    hook({"do": "set", "protocol": 4})
+    phone.go(base)
+    phone.wait(f"app.connected && !{attach}.hidden", why="Protocol 4 did not offer photos.")
+    assert phone.js(f"{attach}.closest('.composer') !== null && {attach}.getAttribute('aria-label')") == "Attach a photo"
+
+    # Two photos and typed words: the wide one is drawn again at 1600 px, both as JPEG. Each uploads under the
+    # request's command id with its label, then the request goes, and its turn looks at two images.
+    phone.files("#attach-file", [wide, small])
+    phone.wait(f"{tray} === 2 && photos.busy === 0", why="Two photos did not reach the tray.")
+    assert phone.js("photos.tray.map((p) => [p.width, p.height, p.blob.type])") == [
+        [1600, 1200, "image/jpeg"], [300, 200, "image/jpeg"]], phone.js("photos.tray.map((p) => [p.width, p.height])")
+    assert phone.js(f"{attach}.getAttribute('aria-label')") == "Attach a photo, 2 of 4 attached"
+    assert phone.js("[...document.querySelectorAll('#photos .photo-remove')].map((b) => b.getAttribute('aria-label'))") \
+        == ["Remove photo 1 of 2", "Remove photo 2 of 2"]
+    assert phone.js("document.querySelector('#photos img') === null"), "A preview is an image the page policy refuses."
+    uploads = len(hook({"do": "record"})["image_uploads"])
+    phone.type_and_send("What is in these?")
+    phone.wait(f"{tray} === 0 && document.getElementById('photos').hidden", why="Sending did not take the tray.")
+    phone.wait(f"{text_of(first_answer)}.includes('What is in these?')", timeout=10)
+    record = hook({"do": "record"})
+    command = record["command_ids"][-1]
+    sent = [(u["command"], u["type"], u["label"], u["status"]) for u in record["image_uploads"][uploads:]]
+    assert sent == [(command, "image/jpeg", "a photo", 200)] * 2, sent
+    assert record["image_claims"][-1] == [command, 2], record["image_claims"]
+    turn = phone.js(f"app.exchanges.find((x) => x.cmd === {json.dumps(command)}).turn")
+    assert phone.js(texts(turn_of(turn, ".step-label")))[0] == "Looking at 2 images."
+    assert phone.js(text_of(turn_of(turn, ".step-detail"))) == "a photo, a photo"
+    assert phone.js(text_of(turn_of(turn, ".ask-meta"))).endswith("This phone · two photos")
+
+    # A photo turned in the camera is drawn upright: its EXIF orientation applies.
+    assert phone.js(TURNED_JPEG) == [200, 400], "A turned photo was not drawn upright."
+
+    # Removal before sending: of three, the middle one goes, the focus stays in the tray, and only two are sent.
+    phone.files("#attach-file", [small])
+    phone.wait(f"{tray} === 2 && photos.busy === 0")
+    phone.files("#attach-file", [wide])
+    phone.wait(f"{tray} === 3 && photos.busy === 0")
+    kept = phone.js("[photos.tray[0].blob.size, photos.tray[2].blob.size]")
+    phone.js("document.querySelectorAll('#photos .photo-remove')[1].focus()")
+    phone.js("document.activeElement.click()")
+    phone.wait(f"{tray} === 2")
+    assert phone.js("document.activeElement.getAttribute('aria-label')") == "Remove photo 2 of 2", \
+        "Removing a photo lost the focus."
+    assert phone.js("[photos.tray[0].blob.size, photos.tray[1].blob.size]") == kept
+
+    # Two photos and a recording: they go before the recording, under its command id, and its turn looks at them.
+    uploads = len(hook({"do": "record"})["image_uploads"])
+    phone.js("document.getElementById('presence').click()")
+    phone.wait("voice.phase === 'recording'", why="A tap did not start a recording.")
+    time.sleep(1.2)
+    phone.js("document.getElementById('presence').click()")
+    phone.wait(f"{tray} === 0")
+    phone.wait(f"{text_of('article.turn:first-of-type .ask')} === {json.dumps(standin.HEARD)}", timeout=10)
+    phone.wait("voice.pending === null && voice.phase === 'idle'", timeout=10)
+    record = hook({"do": "record"})
+    command = record["audio_uploads"][-1][0]
+    sent = [(u["command"], u["size"], u["status"]) for u in record["image_uploads"][uploads:]]
+    assert sent == [(command, kept[0], 200), (command, kept[1], 200)], (sent, kept)
+    assert record["image_claims"][-1] == [command, 2], record["image_claims"]
+    turn = phone.js(f"app.exchanges.find((x) => x.cmd === {json.dumps(command)}).turn")
+    phone.wait(f"{texts(turn_of(turn, '.step-label'))}[0] === 'Looking at 2 images.'", timeout=10)
+    assert phone.js(text_of(turn_of(turn, ".ask-meta"))).endswith("Spoken on this phone · two photos")
+    phone.wait(f"{text_of(turn_of(turn, '.answer:not(.draft)'))} !== ''", timeout=10)
+    phone.js("stopSpeech()")
+
+    # Four at most: of five picked, four are kept and one sentence says so; the control then says why no more fit.
+    phone.files("#attach-file", [small, wide, small, wide, small])
+    phone.wait(f"{tray} === 4 && photos.busy === 0")
+    assert "so one was left out" in phone.js(presence_note), phone.js(presence_note)
+    assert phone.js(f"{attach}.getAttribute('aria-disabled')") == "true"
+    phone.js(f"{attach}.click()")
+    phone.wait(f"{presence_note}.includes('Remove one to add another')")
+    assert phone.js("document.documentElement.scrollWidth <= 390"), "Four photos make the page scroll sideways."
+    for _ in range(4):  # Removing them all leaves the focus on the attach control.
+        phone.js("document.querySelector('#photos .photo-remove').click()")
+    phone.wait(f"{tray} === 0 && document.getElementById('photos').hidden && document.activeElement === {attach}")
+    assert phone.js(f"{attach}.getAttribute('aria-disabled')") == "false"
+
+    # The stand-in's rules: a fifth image for one request is refused; the same bytes again are the same image.
+    phone.js("window.testJpeg = new Promise((done) => { const c = document.createElement('canvas'); "
+             "c.width = c.height = 8; c.toBlob(done, 'image/jpeg'); })")
+    jpeg = lambda n: f"new Blob([await testJpeg, new Uint8Array([{n}])])"
+    head = lambda command, **more: dict({"Content-Type": "image/jpeg", "X-Rook-Command": command,
+                                         "X-Rook-Image-Label": "a photo"}, **more)
+    answers = [phone.post("/image", jpeg(n), head("five-images")) for n in range(5)]
+    assert [a[0] for a in answers] == [200, 200, 200, 200, 409], answers
+    assert all(a[1]["ok"] and a[1]["image"] for a in answers[:4]) and "at most 4" in answers[4][1]["error"]
+    again = phone.post("/image", jpeg(0), head("five-images"))
+    assert again == [200, answers[0][1]], again
+    assert hook({"do": "record"})["held_images"]["five-images"] == 4
+
+    # A file that is not a photo is left out with one sentence; the stand-in refuses a body that is not its type.
+    phone.files("#attach-file", [words])
+    phone.wait(f"{presence_note}.includes('not a photo')", why="A file that is not a photo was not refused.")
+    assert phone.js(tray) == 0
+    assert phone.post("/image", jpeg(0), head("wrong-type", **{"Content-Type": "image/png"}))[0] == 415
+    assert phone.post("/image", "'just words'", head("wrong-type", **{"Content-Type": "text/plain"}))[0] == 415
+    assert phone.post("/image", jpeg(0), head("wrong-type", **{"X-Rook-Image-Label": "x" * 81}))[0] == 400
+    assert phone.post("/image", jpeg(0), {"Content-Type": "image/jpeg"})[0] == 400
+
+    # Too large: a photo that will not fit even made smaller is left out; the stand-in refuses over 4 MB; and a photo
+    # Rook refuses at send ends its request with Rook's sentence, and the request is never sent.
+    phone.js("photos.maxBytes = 2000")
+    phone.files("#attach-file", [wide])
+    phone.wait(f"{presence_note}.includes('too large to send')", why="A photo too large to send was not refused.")
+    assert phone.js(tray) == 0
+    phone.js("photos.maxBytes = 4 * 1024 * 1024")
+    big = "new Blob([new Uint8Array([0xFF, 0xD8, 0xFF]), new Uint8Array(4 * 1024 * 1024)])"
+    assert phone.post("/image", big, head("too-large"))[0] == 413
+    hook({"do": "set", "refuse_next_image": "The image is larger than 4 MB."})
+    phone.files("#attach-file", [small])
+    phone.wait(f"{tray} === 1 && photos.busy === 0")
+    asked = len(hook({"do": "record"})["command_ids"])
+    phone.type_and_send("Can you see this one?")
+    phone.wait(f"{text_of('article.turn:first-of-type .turn-error')} === "
+               "'Rook did not take this request. The image is larger than 4 MB.'", timeout=10,
+               why="A refused photo did not end its request with Rook's sentence.")
+    assert len(hook({"do": "record"})["command_ids"]) == asked, "A request went without its refused photo."
+    assert phone.js("JSON.parse(localStorage.getItem('rook.outbox')).length") == 0
+
+    # A photo whose answer is lost is sent again with the same command id; Rook holds it once, and the request runs.
+    hook({"do": "set", "drop_next_image": True})
+    phone.files("#attach-file", [small])
+    phone.wait(f"{tray} === 1 && photos.busy === 0")
+    uploads = len(hook({"do": "record"})["image_uploads"])
+    phone.type_and_send("Retry the photo.")
+    phone.wait(f"{text_of(first_answer)}.includes('Retry the photo.')", timeout=15)
+    record = hook({"do": "record"})
+    command = record["command_ids"][-1]
+    assert [u["command"] for u in record["image_uploads"][uploads:]] == [command, command]
+    assert record["image_claims"][-1] == [command, 1], record["image_claims"]
+
+    # A reload drops the photos, and says so: a request that had photos is not sent, and the tray's are gone.
+    outbox(phone, base, "[{id: 'with-photos-1', text: 'Look at this.', at: Date.now() / 1000, images: 2}]")
+    phone.js("localStorage.setItem('rook.tray', '3')")
+    phone.go(base)
+    phone.wait("[...document.querySelectorAll('.turn-error')].some((e) => e.textContent === 'Not sent: its photos "
+               "were dropped when the page reloaded. Attach them and send it again.')",
+               why="A request whose photos a reload dropped did not say so.")
+    phone.wait(f"app.connected && {presence_note}.includes('photos you attached were dropped')")
+    time.sleep(0.5)
+    assert "with-photos-1" not in hook({"do": "record"})["command_ids"]
+    assert phone.js("JSON.parse(localStorage.getItem('rook.outbox')).length") == 0
+    assert phone.js(tray) == 0 and phone.js("localStorage.getItem('rook.tray')") == "0"
+
+    # The stand-in's surface command: stored with the abilities it knows, refused without a proper token, removed.
+    surface = lambda body: phone.post("/command", json.dumps(json.dumps(body)), {"Content-Type": "application/json"})
+    token = "t" * 40
+    assert surface({"id": "surf-1", "kind": "surface", "port": 47330, "token": token,
+                    "abilities": ["window", "capture", "hover"]}) == [200, {"ok": True}]
+    stored = hook({"do": "record"})["surfaces"]
+    assert [(s["port"], s["abilities"], s["token"]) for s in stored] == [(47330, ["window", "capture"], token)], stored
+    assert surface({"id": "surf-2", "kind": "surface", "port": 47330, "token": "short"})[0] == 400
+    assert surface({"id": "surf-3", "kind": "surface", "port": 0, "token": token})[0] == 400
+    assert surface({"id": "surf-4", "kind": "surface", "port": None}) == [200, {"ok": True}]
+    assert hook({"do": "record"})["surfaces"] == []
 
 
 def check_voice(phone, base, hook):

@@ -88,6 +88,10 @@
     <path d="M4 9.5h3.2L12 5.5v13l-4.8-4H4Z"/><path d="M15.4 9a4.2 4.2 0 0 1 0 6" />
     <path d="M18 6.4a8 8 0 0 1 0 11.2" stroke-width="1.9" stroke-dasharray="0 2.8"/>
   </symbol>
+  <symbol id="i-photo" viewBox="0 0 24 24">
+    <rect x="3.5" y="5" width="17" height="14" rx="2.4"/><path d="m3.8 16.6 4.6-4.6 4 4 2.4-2.4 5.4 5.2"/>
+    <circle cx="15.6" cy="9.6" r="1.7" stroke-width="1.7" stroke-dasharray="0 2.6"/>
+  </symbol>
   <symbol id="i-stop" viewBox="0 0 24 24">
     <rect x="7.5" y="7.5" width="9" height="9" rx="1.6" fill="currentColor" stroke="none"/>
   </symbol>
@@ -132,12 +136,17 @@
   </main>
 
   <footer class="dock">
+    <ul id="photos" class="photos" aria-label="Photos to send with the next request" hidden></ul>
     <form id="ask-form" class="composer-row">
       <button id="work-open" class="tool-button" type="button" aria-label="Work list" aria-controls="work">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-list"/></svg>
         <span id="work-flag" class="flag" hidden><span class="visually-hidden">, something waits on you</span></span>
       </button>
       <div class="composer">
+        <button id="attach" class="tool-button attach" type="button" aria-label="Attach a photo" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-photo"/></svg>
+        </button>
+        <input id="attach-file" type="file" accept="image/*" multiple hidden>
         <label class="visually-hidden" for="ask-text">Request for Rook</label>
         <textarea id="ask-text" rows="1" placeholder="Type to Rook" enterkeyhint="send" autocomplete="off"></textarea>
         <button id="ask-voice" class="tool-button voice-toggle" type="button" aria-pressed="false"
