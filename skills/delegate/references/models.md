@@ -8,7 +8,8 @@ Look a model up only when you launch or name one. Nothing puts the catalog in yo
 
 - **For a launch,** pass `--role <role|family[:effort]>` to the `relay.py work add` call you make just before the send. It prints the model in the same call: the spoken name, `modelSelection` for `t3_thread_launch`, the `t3` flags, the Herdr flags, and the next model if the launch fails. Copy them exactly.
 - **For a model id without a launch,** as in the splits below, run `relay.py models pick <role|family[:effort]>`. Add `--for t3` or `--for herdr` for that tool's lines only.
-- **A family name,** such as Sol or Fable, means the newest version the catalog lists. When ⟦owner⟧ names an exact version that the catalog does not list, such as "Fable five one", start nothing, and say the version you heard is not in Rook's list.
+- **A family name,** such as Sol or Fable, means the newest version the catalog lists. When ⟦owner⟧ names an exact version, such as "six point one Sol" or "Fable five one", use exactly that version: run `relay.py models pick` for its family, then use that version's id in place of the catalog's, such as `gpt-6.1-sol` or `claude-fable-5-1`.
+- **A name that matches no family and no version** starts nothing. Tell ⟦owner⟧ the name you heard and that you could not match it.
 - **When a launch rejects a model,** launch the "Next if it fails" model and tell ⟦owner⟧. Call `orchestrator_capabilities` with the machine's `environmentId` and `search` set to the family name, such as `"sol"`. Then hand the new id to the build thread, as your system prompt says, for `desktop/models.toml`.
 - **Effort.** Always pass the effort the lookup prints, because T3's own default for most Codex models is low.
 
