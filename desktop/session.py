@@ -41,6 +41,9 @@ def pn(phrase, they=None):
 
 PORT = 47326  # The phone server's port on loopback. tailscale serve forwards the tailnet HTTPS name to it.
 SERVE_PORT = 8447  # The HTTPS port tailscale serve gives the phone, so the server accepts that Host too.
+# Opt in: the phone server also listens on this home LAN IPv4 address (or 0.0.0.0 for every one), in plain HTTP, for a
+# device with no tailnet. ROOK_PHONE_PORT gives it a port of its own; else it is PORT.
+LAN_ENV, LAN_PORT_ENV = "ROOK_PHONE_LISTEN", "ROOK_PHONE_PORT"
 TAILSCALE_SECONDS = 3  # How long one read of the tailnet name may wait for tailscale status.
 NAME_RETRY_SECONDS = 60  # A request with an unknown Host reads the tailnet name again, at most this often.
 ADMIT_SECONDS = 5  # A command whose admission write takes longer is refused with a 5xx, and the app retries it.
@@ -760,6 +763,8 @@ class PhoneSession:
         try:
             store = await asyncio.to_thread(lambda: server.DeviceStore(devices_path()).open())
             extra = {"local_token": self.local_presence_token} if desk.IS_MAC else {}
+            if os.environ.get(LAN_ENV, "").strip():
+                extra.update(lan=os.environ[LAN_ENV].strip(), lan_port=int(os.environ.get(LAN_PORT_ENV) or 0) or None)
             self.server = await server.Server(self, store, port=port, on_unknown_host=self.unknown_host,
                                               on_paired=lambda: self.c.phone_paired(),
                                               static_dir=Path(__file__).resolve().parent.parent / "phone",
