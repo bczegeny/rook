@@ -7636,8 +7636,13 @@ class CompanionStage:
         if goal != self.glide[3]:
             self._glide_to(goal, now)
         a = self._glide_at(now, 2)
-        # The presence's acceleration across the stage, in scene units: the grains feel it and trail a little.
-        scene.push = (-COMPANION_TRAIL * a * (COMPANION_LEFT - 0.5) * self.w / self.zoom, 0.0) if a else (0.0, 0.0)
+        # The presence's acceleration across the stage, in scene units: the grains feel it and trail a little. Not the
+        # listening helix: its glowing strands are drawn on its targets, not on its grains, so a push parts the grains
+        # from the strands (the owner saw the lines slide along on top of the helix, late). While the helix shows,
+        # forms or leaves, the presence glides as one piece, strands, rungs and grains together.
+        helix = scene.state == "listening" or "helix" in (scene.form, scene.prev) or scene.helix_fade > 0.0
+        scene.push = (-COMPANION_TRAIL * a * (COMPANION_LEFT - 0.5) * self.w / self.zoom, 0.0) if a and not helix \
+            else (0.0, 0.0)
         goal_zoom = self.fan_zoom(scene) if sending else COMPANION_SCALE
         self.zoom = goal_zoom if abs(goal_zoom - self.zoom) < 1e-3 else self.zoom + (goal_zoom - self.zoom) * _glide(
             dt, 0.2)
@@ -14853,6 +14858,35 @@ def _check_companion_stage():
         assert x() > pair_x and st.mode == "alone"
         run(COMPANION_GLIDE)
         assert x() == 770.0
+        # The listening helix glides as one piece, into the middle and out to the pair: its strands are drawn on its
+        # targets, so its grains feel no push and keep to them, rungs included (the owner saw the lines slide along on
+        # top of the helix, late).
+        def helix_apart():
+            tx = sc._targets("helix", t[0])[0]
+            return abs(sum(sc.x[i] for i in sc.idx) - sum(tx[i] for i in sc.idx)) / len(sc.idx) * COMPANION_SCALE
+        kept_listen, FORM_FOR_STATE["listening"] = FORM_FOR_STATE["listening"], "helix"  # rook.py's default style.
+        sc.handle({"state": "thinking", "activity": "Grep"}, t[0])
+        run(COMPANION_GLIDE + 0.3)
+        assert x() == pair_x
+        sc.handle({"state": "listening"}, t[0])
+        sc.handle({"level": 0.4}, t[0])
+        moved, seen = [], []
+        for _ in range(int((COMPANION_GLIDE + 0.5) * 60)):
+            run(1 / 60)
+            assert sc.push == (0.0, 0.0), sc.push
+            moved.append(x())
+            if sc.form == "helix" and sc.helix_fade > 0.2:
+                seen.append(helix_apart())
+        assert min(moved) < 770.0 and seen and max(seen) < 1.5, (min(moved), max(seen or [None]))
+        sc.handle({"state": "thinking", "activity": "Grep"}, t[0])
+        for _ in range(int(COMPANION_GLIDE * 60)):
+            run(1 / 60)
+            assert sc.helix_fade == 0.0 or sc.push == (0.0, 0.0), (sc.helix_fade, sc.push)
+        run(0.5)
+        assert x() == pair_x
+        sc.handle({"state": "listening"}, t[0])
+        run(COMPANION_GLIDE + 0.5)
+        FORM_FOR_STATE["listening"] = kept_listen
         # A glide that turns mid-way turns from where it is, at the speed it has.
         turn = CompanionStage()
         turn._glide_to(1.0, 0.0)
