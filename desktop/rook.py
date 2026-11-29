@@ -144,9 +144,7 @@ LABELS = {"inbox": f"Message from a T3 thread, not something {OWNER} said.",
                   "for it just now.",
           "batch": f"Messages that waited, not something {OWNER} said.",
           "back": f"You are back online after being dark, not something {OWNER} said.",
-          "nudge": f"Rook's own reminder of something that waits on {OWNER}, not something {OWNER} said.",
-          "images": f"Images {OWNER} sent from a device while you were dark, with an earlier request of {pn('his')}. "
-                    f"{OWNER_START} did not ask just now."}
+          "nudge": f"Rook's own reminder of something that waits on {OWNER}, not something {OWNER} said."}
 # Who each request came from in the replay, by the source its request row names. A source missing here is never
 # The owner: only spoken and typed requests are their words.
 SPEAKERS = {"spoken": f"{OWNER_START} said", "typed": f"{OWNER_START} typed", "test": f"A typed test from the build thread, not {OWNER}",
@@ -157,8 +155,7 @@ SPEAKERS = {"spoken": f"{OWNER_START} said", "typed": f"{OWNER_START} typed", "t
             "show": f"A T3 thread showed {OWNER} a picture or a video, not {OWNER}",
             "batch": f"Messages that waited reached you together, not {OWNER}",
             "back": f"You came back online after being dark, not {OWNER}",
-            "nudge": f"You reminded {OWNER} of something that waits, not {OWNER}",
-            "images": f"Images {OWNER} sent while you were dark came to you, not {OWNER} speaking now"}
+            "nudge": f"You reminded {OWNER} of something that waits, not {OWNER}"}
 # Messages that are news, not tasks: thread messages, watcher news, and Rook's notes about its parts. One that
 # waited longer than BATCH_AFTER_SECONDS between coming in and its hand-over goes in one turn with every other such
 # message waiting then, oldest first, for Claude to judge what still matters. A fresh one goes alone at once.
@@ -3246,29 +3243,11 @@ class Companion:
         return await self.game.screenshots(window)
 
     def no_images(self):
-        """Why the images a device sent with a request are dropped, or None: the owner turned screenshots off."""
+        """Why the images a device sent with a request are dropped, or None: the owner turned screenshots off. Dark
+        does not drop them: the owner sent them with a question, which Rook answers while dark."""
         if relay.read_settings()[0].get("screenshots") == "off":
             return "screenshots are off in Rook's settings"
         return None
-
-    def holds_images(self):
-        """Whether the images a device sends now wait for the end of dark, as unprompted turns do. Holding updates
-        keeps the screenshots, so a hold does not hold them."""
-        return self.gone_dark() and not DARK_SCREENSHOTS
-
-    def hold_images(self, device, words, images):
-        """While dark, the images a device sent with a request wait with the held turns, and come as their own turn
-        once dark ends. The request itself is answered now, without them, as the owner's own questions are. They stay
-        in memory only, as they came."""
-        at, count = time.time(), len(images)
-        listed = " ".join(f"{n} is {image['label'] or 'an image'}." for n, image in enumerate(images, 1))
-        text = relay.settings.render(
-            f"While you were dark, {OWNER} sent {relay.words(count)} image{'s' * (count > 1)} from {pn('his')} "
-            f"{device} at {relay.time_of_day(at)} with a request, and you answered the words then without them. "
-            f"Look at the images now, and tell {OWNER} in a sentence or two what they show about the request. "
-            "The request was:") + f"\n{words}"
-        self.dark_held.append((at, ("images", text, [image["data"] for image in images], f"Images: {listed}")))
-        self.log("images_held", device=device, images=count)
 
     async def surface_shots(self, surface):
         """A device request's (label, shots) from the device's surface (docs/thin-clients.md): its focused window, as a
@@ -8113,9 +8092,6 @@ class Companion:
                 self.log("event_dropped", reason="stale", waited=round(age, 1))
                 return False
             await self.submit(text, relay.settings.render(self.game.EVENT_LABEL), shots, source=event, note=note)
-        elif event == "images":  # A device's images held while dark, with the request they came with.
-            shots, first = extra
-            await self.submit(text, f"{first} {relay.settings.render(LABELS[event])}", shots, source=event, note=note)
         elif event == "show":
             try:
                 item = json.loads(text)
@@ -16509,6 +16485,8 @@ def check_phone():
                 status, sent, _ = await lan_http("POST", "/command", {"id": "c-tablet", "kind": "ask", "images": bad,
                                                                         "text": "What is this?"}, tablet)
                 assert status == 400, (bad, sent)
+            assert not c.phone.images, "a refused request kept the images it held"
+            await send_photo("c-tablet")  # As the device does after a refusal: every image again.
             status, sent, _ = await lan_http("POST", "/command", {"id": "c-tablet", "kind": "ask", "images": 1,
                                                                     "text": "What is this?"}, tablet)
             assert status == 200, sent
@@ -16606,6 +16584,36 @@ def check_phone():
             assert handed[-1] == [], handed[-1]
             settings()
 
+            # The same photo attached twice is kept once. Its request is refused once, which clears its images; the
+            # device sends both again, each upload counts, and the request goes with the photo (ImageAttach model,
+            # duplicate counterexample).
+            for _ in range(2):
+                await send_photo("c-twice")
+            ask_twice = {"id": "c-twice", "kind": "ask", "images": 2, "text": "Twice the same?"}
+            status, sent, _ = await lan_http("POST", "/command", ask_twice, tablet)
+            assert (status, sent["error"]) == (409, session.IMAGES_MISSING) and not c.phone.images, sent
+            for _ in range(2):
+                await send_photo("c-twice")
+            status, sent, _ = await lan_http("POST", "/command", ask_twice, tablet)
+            assert status == 200, sent
+            await until(lambda: agent.turns[-1][0] == sent["turn"])
+            await until(lambda: not c.pending_turns)
+            assert handed[-1][-1] == photo and handed[-1].count(photo) == 1, handed[-1]
+            # A photo really missing is still refused, after that first refusal too, until every one is sent again.
+            other = b"\xff\xd8\xff\xe0another page"
+            await send_photo("c-missing")
+            ask_missing = {"id": "c-missing", "kind": "ask", "images": 2, "text": "Both pages?"}
+            for _ in range(2):
+                status, sent, _ = await lan_http("POST", "/command", ask_missing, tablet)
+                assert (status, sent["error"]) == (409, session.IMAGES_MISSING), sent
+                await send_photo("c-missing")  # The one page again, and not the other.
+            await send_photo("c-missing", data=other)
+            status, sent, _ = await lan_http("POST", "/command", ask_missing, tablet)
+            assert status == 200, sent
+            await until(lambda: agent.turns[-1][0] == sent["turn"])
+            await until(lambda: not c.pending_turns)
+            assert handed[-1][-2:] == [photo, other], handed[-1]
+
             # Holding updates keeps the screenshots: the device's window and its photo go with the request.
             c.dark = {"since": time.time(), "until": None, "hold": True}
             await send_photo("c-hold")
@@ -16615,30 +16623,21 @@ def check_phone():
             await until(lambda: not c.pending_turns)
             assert handed[-1] == [b"\xff\xd8\xff\xe0the device's window", photo], handed[-1]
             assert not c.dark_held, c.dark_held
-            # Dark: the request is answered now, with nothing captured on the device, and its photo waits with the
-            # held turns. Once dark ends it comes as its own turn, with the request it came with.
+            # Dark: the photo the owner attached goes with the question at once, as the owner's own words are answered
+            # while dark. Nothing on the device is read or captured, and nothing waits for the end of dark.
             c.dark = {"since": time.time(), "until": None, "hold": False}
-            captures = sum(path == "/capture" for path, _, _ in asked)
+            called = len(asked)
             await send_photo("c-dark", label="the receipt")
             status, sent, _ = await lan_http("POST", "/command", {"id": "c-dark", "kind": "ask", "images": 1,
                                                                     "text": "Is this the right total?"}, tablet)
             await until(lambda: agent.turns[-1][0] == sent["turn"])
             await until(lambda: not c.pending_turns)
             first = agent.turns[-1][1].split("\n")[0]
-            assert first.startswith(DARK_IMAGES) and relay.settings.render(
-                f"{OWNER_START} sent 1 image with this, which you see once dark ends.") in first, first
-            assert handed[-1] == [] and sum(path == "/capture" for path, _, _ in asked) == captures, handed[-1]
-            assert [entry[1][0] for entry in c.dark_held] == ["images"], c.dark_held
-            assert c.dark_held[0][1][2] == [photo] and "Is this the right total?" in c.dark_held[0][1][1]
-            c.end_dark("owner")
-            held = c.inbox.take(("images",))
-            assert len(held) == 1 and not c.dark_held, held
-            event, text, *extra = held[0][1]
-            await c.hand_over(event, text, extra)
-            await until(lambda: not c.pending_turns)
-            first = agent.turns[-1][1].split("\n")[0]
-            assert first.startswith("Images: 1 is the receipt.") and handed[-1] == [photo], first
-            assert "Is this the right total?" in agent.turns[-1][1]
+            assert first.startswith(relay.settings.render(f"Images: 1 is the receipt {OWNER} sent from the Tablet.")) \
+                and DARK_IMAGES[len("Images: none. "):] in first, first
+            assert handed[-1] == [photo] and len(asked) == called, (handed[-1], asked[called:])
+            assert not c.dark_held, c.dark_held
+            c.dark = None
 
             # After a restart Rook holds none of the photos sent before it: the request is refused until the device
             # sends them again, and then carries them (ImageAttach model, restart counterexample).

@@ -346,6 +346,7 @@ class PhoneSession:
         self.local_presence_token = secrets.token_urlsafe(24) if desk.IS_MAC else None
         self.images = {}  # (device_id, command id): the images sent for that request, until it claims them.
         self.pinned = set()  # (device_id, command id) of admitted requests: their images wait for the turn, unpruned.
+        self.recount = {}  # (device_id, command id): when expect_images cleared its images, so each upload counts.
         self.registered = None  # device_id: server.SurfaceRow, read from the device store on first use.
         self.revoked = set()  # Devices revoked in this run: no surface of theirs is kept again, whatever finishes late.
 
@@ -743,7 +744,7 @@ class PhoneSession:
         kept = self.images.get((device_id, command_id), [])
         digest = hashlib.sha256(body).hexdigest()
         if same := next((image for image in kept if image["digest"] == digest), None):
-            same["at"] = time.monotonic()
+            same["at"], same["copies"] = time.monotonic(), same["copies"] + 1
             self.c.loop.call_later(IMAGE_SECONDS + 1, self.prune_images)
             return {"ok": True, "image": same["id"]}
         if sum(len(image["data"]) for image in kept) + len(body) > DEVICE_IMAGE_BYTES:  # Never fits: no retry.
@@ -755,31 +756,39 @@ class PhoneSession:
         if sum(len(image["data"]) for images in self.images.values() for image in images) + len(body) > IMAGE_BYTES:
             raise server.CommandError(503, "Rook holds too many images now. Send the request again soon.")
         image = {"id": secrets.token_urlsafe(9), "type": content_type, "label": label, "data": bytes(body),
-                 "digest": digest, "at": time.monotonic()}
+                 "digest": digest, "at": time.monotonic(), "copies": 1}
         self.images.setdefault((device_id, command_id), []).append(image)
         self.c.loop.call_later(IMAGE_SECONDS + 1, self.prune_images)
         return {"ok": True, "image": image["id"]}
 
     def expect_images(self, key, expected):
         """Refuse a request that names more images than Rook holds for it, as after a restart or a drop, before it is
-        admitted: the device sends them again, then the request. A request this run took already is not checked."""
+        admitted: the device sends them again, then the request. A request this run took already is not checked.
+        The same photo attached twice is kept once, and a lost answer's retry looks the same, so fewer distinct images
+        than named is not proof of a loss. Such a request is refused once, and its images are cleared; the device then
+        sends every image again, and each upload since counts, a duplicate too (ImageAttach model)."""
         if not (isinstance(expected, int) and not isinstance(expected, bool) and expected >= 0):
             raise server.CommandError(400, "images is how many images were sent for the request.")
         self.prune_images()
-        if expected > len(self.images.get(key, ())) and key not in self.running:
+        held = self.images.get(key, [])
+        recounted = key in self.recount and sum(image["copies"] for image in held) >= expected
+        if expected > len(held) and not recounted and key not in self.running:
+            self.images.pop(key, None)
+            self.recount[key] = time.monotonic()
             raise server.CommandError(409, IMAGES_MISSING)
-        for image in self.images.get(key, ()):  # Their time starts again, so none lapses while the request is admitted.
+        self.recount.pop(key, None)
+        for image in held:  # Their time starts again, so none lapses while the request is admitted.
             image["at"] = time.monotonic()
 
     def prune_images(self):
-        """Drop the images no request claimed within IMAGE_SECONDS. An admitted request's images wait for its turn."""
+        """Drop the images no request claimed within IMAGE_SECONDS. A request's images go together, so it never holds
+        some of them only. An admitted request's images wait for its turn."""
         cutoff = time.monotonic() - IMAGE_SECONDS
         for key in list(self.images):
-            if key in self.pinned:
-                continue
-            self.images[key] = [image for image in self.images[key] if image["at"] > cutoff]
-            if not self.images[key]:
+            if key not in self.pinned and any(image["at"] <= cutoff for image in self.images[key]):
                 del self.images[key]
+        for key in [key for key, at in self.recount.items() if at <= cutoff]:
+            del self.recount[key]
 
     def claim_images(self, device_id, command_id):
         """The images sent for this request, which leave the store as its turn goes."""
@@ -869,11 +878,11 @@ class PhoneSession:
             devices = []
         return next((device.name for device in devices if device.id == device_id), "phone")
 
-    async def request_label(self, device_id, label, source, images, text=""):
+    async def request_label(self, device_id, label, source, images):
         """(label, shots) for a device's request as it goes to the agent. A device whose surface gives its window and
-        a capture gives its own focused window, and the label then names the device. The images sent with the request
-        follow, and go while Rook may see nothing. While dark they wait for its end, as unprompted turns do, and the
-        request is answered now without them. With screenshots off they are dropped."""
+        a capture gives its own focused window, and the label then names the device. The images the owner sent with
+        the request follow, and go while Rook may see nothing, dark too, as the owner's own words are answered while
+        dark: dark only stops Rook capturing the device's window. With screenshots off they are dropped."""
         found = None
         if (here := self.surface(device_id)) and SURFACE_LOOK <= here.abilities:
             found = await self.c.surface_shots(here)
@@ -887,16 +896,9 @@ class PhoneSession:
             said = rendered[len(NO_IMAGES):].strip() if rendered.startswith(NO_IMAGES) else rendered
         if images:
             name = here.name if here else await self.device_name(device_id)
-            count = f"{len(images)} image{'s' * (len(images) > 1)}"
             if refused := self.c.no_images():
-                first += " " + relay.settings.render(f"{OWNER_START} sent {count}, dropped since {refused}.")
-            elif self.c.holds_images():
-                if not images[0].get("held"):  # Once, though a turn that started meanwhile sends this back to wait.
-                    self.c.hold_images(name, text, images)
-                    for image in images:
-                        image["held"] = True
-                first += " " + relay.settings.render(
-                    f"{OWNER_START} sent {count} with this, which you see once dark ends. Answer the words now.")
+                first += " " + relay.settings.render(f"{OWNER_START} sent {len(images)} "
+                                                     f"image{'s' * (len(images) > 1)}, dropped since {refused}.")
             else:
                 sent = relay.settings.render(f"{OWNER} sent from the")
                 listed = " ".join(f"{n} is {image['label'] or 'an image'} {sent} {name}."
@@ -936,7 +938,7 @@ class PhoneSession:
                         return
                     if images is None:
                         images = self.claim_images(device_id, command_id)
-                    sending = await self.request_label(device_id, label, source, images, text)
+                    sending = await self.request_label(device_id, label, source, images)
                     if await self.c.submit(text, *sending, source=source, note=heeded or None, turn=turn,
                                            client=device_id) is not False:
                         break

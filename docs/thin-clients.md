@@ -43,17 +43,20 @@ body with 400, a larger one with 413.
 
 Upload the images first, then send the request with the same command id and the number of images sent for it:
 `POST /command {"kind": "ask", ..., "images": 2}` or `POST /audio` with `X-Rook-Images: 2`. Rook keeps images in
-memory only, so a restart, or 10 minutes with no request, drops them. A request that names more images than Rook holds
-for it is refused with 409 and `{"error": "images"}`, before it is admitted: send its images again, then the request.
+memory only, so a restart, or 10 minutes with no request, drops a request's images, all of them together. A request
+that names more images than Rook holds for it is refused with 409 and `{"error": "images"}`, before it is admitted,
+and Rook clears the images it held for it: send every one of its images again, then the request. Rook keeps the same
+photo once, so a request with the same photo twice is refused this way once; after it, each upload counts, and the
+request goes.
 
 Rook holds at most 16 MB of images for one device, and 32 MB for all devices together, as a guard on its memory. A
 request whose own images pass 16 MB is refused with 413. Images that wait for other requests get 429, and every
 device's together 503: try again soon. The turn's first line then reads, for example, `Images: 1 is a photo <owner>
 sent from the Tablet. <owner> typed this on the Tablet.`, with the device's name as it paired.
 
-Images follow Rook's settings. With screenshots off they are dropped, and the line says so. While Rook is dark the
-request is answered at once without them, and they wait with the other held turns: once dark ends they come as their
-own turn, with the request they came with. Holding updates keeps the screenshots, so images go with the request then.
+Images follow Rook's settings. With screenshots off they are dropped, and the line says so. While Rook is dark, or
+holds updates, the images the owner sent go with the request, as the owner's own words are answered then; dark only
+stops Rook capturing the device's window.
 
 ### Offering a surface
 
