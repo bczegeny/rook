@@ -12,6 +12,7 @@ stays behind the companion's own calls.
 import asyncio
 from collections import OrderedDict, deque
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,9 @@ def pn(phrase, they=None):
 
 PORT = 47326  # The phone server's port on loopback. tailscale serve forwards the tailnet HTTPS name to it.
 SERVE_PORT = 8447  # The HTTPS port tailscale serve gives the phone, so the server accepts that Host too.
+# Opt in: the phone server also listens on this home LAN IPv4 address (or 0.0.0.0 for every one), in plain HTTP, for a
+# device with no tailnet. ROOK_PHONE_PORT gives it a port of its own; else it is PORT.
+LAN_ENV, LAN_PORT_ENV = "ROOK_PHONE_LISTEN", "ROOK_PHONE_PORT"
 TAILSCALE_SECONDS = 3  # How long one read of the tailnet name may wait for tailscale status.
 NAME_RETRY_SECONDS = 60  # A request with an unknown Host reads the tailnet name again, at most this often.
 ADMIT_SECONDS = 5  # A command whose admission write takes longer is refused with a 5xx, and the app retries it.
@@ -279,6 +283,26 @@ class SpeechStore:
         with self._lock:
             self._prune(stamp)
             return len(self._items), self._bytes
+
+
+def lan_listen():
+    """The LAN listener's Server options from LAN_ENV and LAN_PORT_ENV, or {} when it is off or a value is wrong. A
+    wrong value turns off the LAN listener only, with one line, and never the loopback and tailnet path."""
+    address, port = os.environ.get(LAN_ENV, "").strip(), os.environ.get(LAN_PORT_ENV, "").strip()
+    if not address:
+        return {}
+    try:
+        # IPv4 only: on a dual-stack "::" a loopback proxy's connection arrives from an IPv4-mapped address, which
+        # would read as a LAN connection.
+        address = str(ipaddress.IPv4Address(address))
+        number = int(port) if port else None
+        if number is not None and not 0 < number < 65536:
+            raise ValueError(port)
+    except ValueError:
+        print(f"rook: {LAN_ENV} takes an IPv4 address and {LAN_PORT_ENV} a port from 1 to 65535. The phone server "
+              "listens on loopback only.", file=sys.stderr)
+        return {}
+    return {"lan": address, "lan_port": number}
 
 
 class PhoneSession:
@@ -761,11 +785,21 @@ class PhoneSession:
         try:
             store = await asyncio.to_thread(lambda: server.DeviceStore(devices_path()).open())
             extra = {"local_token": self.local_presence_token} if desk.IS_MAC else {}
-            self.server = await server.Server(self, store, port=port, on_unknown_host=self.unknown_host,
-                                              on_paired=lambda: self.c.phone_paired(),
-                                              static_dir=Path(__file__).resolve().parent.parent / "phone",
-                                              secure_cookies=secure_cookies, pair_on_loopback=pair_on_loopback,
-                                              **extra).start()
+            lan = lan_listen()
+            while True:
+                try:
+                    self.server = await server.Server(self, store, port=port, on_unknown_host=self.unknown_host,
+                                                      on_paired=lambda: self.c.phone_paired(),
+                                                      static_dir=Path(__file__).resolve().parent.parent / "phone",
+                                                      secure_cookies=secure_cookies, pair_on_loopback=pair_on_loopback,
+                                                      **extra, **lan).start()
+                    break
+                except OSError as error:  # The LAN address is not this computer's, or its port is taken.
+                    if not lan:
+                        raise
+                    print(f"rook: the phone server does not listen on {lan['lan']}: {error.strerror or error}. It "
+                          "listens on loopback only.", file=sys.stderr)
+                    lan = {}
         except Exception as error:
             print(f"rook: the phone server did not start: {type(error).__name__}", file=sys.stderr)
             self.server = None
