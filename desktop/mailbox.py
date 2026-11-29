@@ -613,11 +613,13 @@ def _later_run(row_run, run):
 
 def _decision_slot(conn, summary, detail, machine, thread, parent, project, run, obs_at):
     """A thread's one active decision row, open or snoozed, takes each new ask from that thread: no second row, the
-    ask listed newest first in request, and its nudge schedule started again. A repeat changes no schedule: a run the
-    row already covers, a run that ends within TELL_COVERS_SECONDS of a tell whose run was unknown, or words the row
-    already holds. A repeat of the same run improves that ask's words. A snooze stays as it is. A closed row is never
-    reopened: a repeat of it changes nothing, and a new ask opens a new row. Return the row with "ask" set to "new"
-    or "repeat", or None when a new row is due."""
+    ask listed newest first in request, and its nudge schedule started again. A repeat is the same ask only: a run
+    the row already covers, the same words in the finish of a tell's own run within TELL_COVERS_SECONDS of the tell,
+    or the same words again in a tell, whose run is unknown, while the row is active. Words alone never make a later
+    run's ask a repeat: when in doubt it is new, since a duplicate shows and a swallowed ask does not. A repeat of the
+    same run improves that ask's words, and changes no schedule. A snooze stays as it is. A closed row is never
+    reopened and absorbs no new ask: a repeat of it changes nothing, and a new ask opens a new row. Return the row
+    with "ask" set to "new" or "repeat", or None when a new row is due."""
     active = conn.execute("SELECT * FROM items WHERE kind = 'decision' AND machine = ? AND thread = ? AND state IN "
                           "('open', 'snoozed') ORDER BY created DESC LIMIT 1", (machine, thread)).fetchone()
     row = active or conn.execute("SELECT * FROM items WHERE kind = 'decision' AND machine = ? AND thread = ? "
@@ -628,16 +630,18 @@ def _decision_slot(conn, summary, detail, machine, thread, parent, project, run,
     asks = list(saved) if isinstance(saved, list) and saved else [row["summary"]]
     run = (run or "").strip()
     match = next((at for at, ask in enumerate(asks) if _same_ask(ask, summary)), None)
-    told = run and not row["run"] and (obs_at - row["observed_at"] <= watch.TELL_COVERS_SECONDS or match is not None)
-    same = run and run == row["run"] or told
-    if not (active and match is not None or _covers(row["run"], run) or told):
+    # The finish of a tell's own run: the same ask, within the window of the tell. A later run is never joined so.
+    told = run and not row["run"] and match is not None and obs_at - row["observed_at"] <= watch.TELL_COVERS_SECONDS
+    if not (_covers(row["run"], run) or told or active and not run and match is not None):
         if not active:
             return None
+        if match is not None:  # A later run asks the same again: it moves to the front, with its schedule new.
+            asks.pop(match)
         asks.insert(0, summary)  # A new ask.
         match, fresh = 0, True
     else:
         fresh = False
-        match = match if match is not None else 0 if same else None
+        match = match if match is not None else 0 if run and run == row["run"] else None
         # A repeat of a closed row, an older observation, or an earlier run's ask in other words changes nothing.
         if not active or obs_at < row["observed_at"] or match is None:
             return {**_row_to_item(row), "ask": "repeat"}
@@ -1940,7 +1944,8 @@ def _run_check_body(root, now, relay_script):
         assert (d_known["ask"], d_reword["ask"]) == ("new", "repeat")
         d_unk = observe("decision", "Ship tonight?", machine="oak", thread="t-dec", observed_at=now + 2, path=db_fold)
         d_known2 = observe("decision", "Ship tonight?", machine="oak", thread="t-dec", run="run:2", observed_at=now + 3, path=db_fold)
-        assert d_unk["id"] == d_known2["id"] == d_known["id"] and (d_unk["ask"], d_known2["ask"]) == ("new", "repeat")
+        # A later run that asks the same words again is a new ask of the same row, never a swallowed repeat.
+        assert d_unk["id"] == d_known2["id"] == d_known["id"] and (d_unk["ask"], d_known2["ask"]) == ("new", "new")
         assert d_known2["summary"] == "Ship tonight? (+1 earlier)" and d_known2["request"] == ["Ship tonight?", "Use SQLite or JSON?"]
         assert d_known2["run"] == "run:2" and [item["id"] for item in items(path=db_fold, now=now + 3)
                                                if item["thread"] == "t-dec"] == [d_known["id"]]
@@ -1995,6 +2000,42 @@ def _run_check_body(root, now, relay_script):
         fresh = slot("Architect: Ship it tonight?", now + 220)
         assert fresh["id"] != first["id"] and fresh["ask"] == "new" and fresh["state"] == "open"
         assert get(first["id"], path=db_slot)["state"] == "answered"
+
+        # 5a2. A closed row absorbs nothing, and words alone never make a later run's ask a repeat.
+        def kept(item_id):  # What an untouched row keeps.
+            row = get(item_id, path=db_slot)
+            return {key: row[key] for key in ("state", "summary", "detail", "request", "run", "answer", "closed_at")}
+        # (a) A tell's decision is answered. A later run, a day on, asks the same words: a new item opens.
+        told_a = slot("Planner: Ready to merge?", now + 1000, thread="t-a")
+        answer(told_a["id"], "Yes.", now=now + 1010, path=db_slot)
+        before = kept(told_a["id"])
+        later = slot("Planner: Ready to merge?", now + 1000 + 86400, run="run:thread:t-a:ordinal:9", thread="t-a")
+        assert later["id"] != told_a["id"] and later["ask"] == "new" and later["state"] == "open", later
+        assert kept(told_a["id"]) == before
+        # (b) Within two minutes of a tell, the next run asks in other words: an answered tell keeps its row and a new
+        # item opens; an open one keeps its ask and takes the new one on top.
+        told_b = slot("Planner: Use the new schema?", now + 2000, thread="t-b")
+        answer(told_b["id"], "Yes.", now=now + 2010, path=db_slot)
+        before = kept(told_b["id"])
+        next_b = slot("Planner: Drop the old table?", now + 2060, run="run:thread:t-b:ordinal:3", thread="t-b")
+        assert next_b["id"] != told_b["id"] and next_b["ask"] == "new" and kept(told_b["id"]) == before, next_b
+        open_b = slot("Planner: Keep the cache?", now + 3000, thread="t-b2")
+        stack_b = slot("Planner: Raise the limit?", now + 3060, run="run:thread:t-b2:ordinal:4", thread="t-b2")
+        assert stack_b["id"] == open_b["id"] and stack_b["ask"] == "new", stack_b
+        assert stack_b["request"] == ["Planner: Raise the limit?", "Planner: Keep the cache?"], stack_b["request"]
+        # (c) The real join: a tell, then its own run's finish within the window with the same ask, is one item.
+        told_c = slot("Planner: Ship it?", now + 4000, thread="t-c", detail="The tell.")
+        finish_c = slot("Planner: Ship it?", now + 4090, run="run:thread:t-c:ordinal:2", thread="t-c", detail="The run.")
+        assert finish_c["id"] == told_c["id"] and finish_c["ask"] == "repeat" and finish_c["request"] == [
+            "Planner: Ship it?"] and finish_c["detail"] == "The run.", finish_c
+        # A later run with the same words is a new ask of the open item: shown again, never lost.
+        again_c = slot("Planner: Ship it?", now + 4500, run="run:thread:t-c:ordinal:3", thread="t-c")
+        assert again_c["id"] == told_c["id"] and again_c["ask"] == "new" and again_c["request"] == ["Planner: Ship it?"]
+        # (d) A run the row covers is a repeat: the same run, or an earlier one, in any words.
+        same_d = slot("Planner: Ship it now?", now + 4600, run="run:thread:t-c:ordinal:3", thread="t-c")
+        old_d = slot("Planner: Something older?", now + 4700, run="run:thread:t-c:ordinal:2", thread="t-c")
+        assert same_d["id"] == old_d["id"] == told_c["id"] and (same_d["ask"], old_d["ask"]) == ("repeat", "repeat")
+        assert old_d["request"] == ["Planner: Ship it now?"] and old_d["checkin_from"] == now + 4500, old_d
         # A list of snoozed items never looks empty.
         assert format_list([], now=now, snoozed_count=2).endswith("No open items in the mailbox.\n\nPlus 2 snoozed items.")
 
