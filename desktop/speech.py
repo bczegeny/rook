@@ -301,11 +301,12 @@ def load(args):
     return model.sample_rate, generate
 
 
-def pieces(text, limit=TEXT_LIMIT, pack=PACK_LIMIT):
+def pieces(text, limit=TEXT_LIMIT, pack=PACK_LIMIT, first_alone=True):
     """Split text into medium voice requests: the first sentence alone, so the first sound comes fast, then whole
     sentences packed greedily up to pack characters, so the voice keeps one flow across them. A sentence that would
     pass pack starts the next piece. A sentence over limit characters splits at a space. One request per sentence
-    made a reply choppy, and past about 600 characters a request can end abruptly (see PACK_LIMIT)."""
+    made a reply choppy, and past about 600 characters a request can end abruptly (see PACK_LIMIT). A continuation,
+    whose first sentence was already spoken as its own item, packs from its first sentence (first_alone False)."""
     out = []
     for piece in re.split(r"(?<=[.!?])\s+", text.strip()):
         while len(piece) > limit:  # One sentence over the limit.
@@ -314,7 +315,7 @@ def pieces(text, limit=TEXT_LIMIT, pack=PACK_LIMIT):
             out.append(piece[:cut])
             piece = piece[cut:].lstrip()
         if piece:
-            if len(out) > 1 and len(out[-1]) + 1 + len(piece) <= pack:
+            if len(out) > first_alone and len(out[-1]) + 1 + len(piece) <= pack:
                 out[-1] += " " + piece
             else:
                 out.append(piece)
@@ -477,7 +478,7 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
 
         def raw_audio():
             nonlocal connection, sock, connected, status, got_audio, request
-            for piece in pieces(respell(text, "medium")):
+            for piece in pieces(respell(text, "medium"), first_alone=not voices.get("packed")):
                 if stop.is_set() or abort.is_set():
                     return
                 connection = connect(server.hostname, port,
@@ -852,6 +853,9 @@ def check_words():
         assert b"".join(gen(" ".join(s), threading.Event()))
         assert med_seen[-3:] == [s[0], " ".join(s[1:5]), " ".join(s[5:])], med_seen[-3:]
         assert pieces(" ".join(s)) == med_seen[-3:] and all(len(p) <= PACK_LIMIT for p in med_seen[-3:])
+        # A streamed continuation, whose first sentence was already its own item, packs from its first sentence.
+        assert b"".join(gen(" ".join(s), threading.Event(), {"packed": True}))
+        assert med_seen[-3:] == [" ".join(s[0:4]), " ".join(s[4:8]), s[8]], med_seen[-3:]
         long = "word " * 450 + "end."
         assert pieces(f"Hi. {long} Bye.") == ["Hi.", long[:2000].rstrip(), long[2000:].strip() + " Bye."]
         # Each speech item, such as the text between two {step N} marks, is its own call: items never merge.
@@ -1293,7 +1297,8 @@ def main():
                 levels = LevelMeter(message["id"], sample_rate, stop, emit=emit)
                 error = desk.play_pcm(
                     # An item's own voices, such as an audition line's, reach generate with it.
-                    sample_rate, volume, lambda text, stop: generate(text, stop, message.get("voices")),
+                    sample_rate, volume, lambda text, stop: generate(text, stop, {**(message.get("voices") or {}), "packed": True}
+                                                                     if message.get("packed") else message.get("voices")),
                     message["text"], stop, voiced,
                     lambda: emit({"id": message["id"], "event": "start"}),
                     lambda secs: emit({"id": message["id"], "event": "length", "seconds": secs}),

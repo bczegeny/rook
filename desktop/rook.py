@@ -4156,14 +4156,15 @@ class Companion:
             self.close_cards("stopped", deny=True)  # Shown and waiting alike: none of their tools runs.
             self.harness.interrupt(self.agent)
 
-    def speech(self, text):
-        """The speak message for the speech worker. Every turn speaks at the voice_volume setting, in the game too."""
-        return {"type": "speak", "id": self.voice_id, "text": text}
+    def speech(self, text, packed=False):
+        """The speak message for the speech worker. Every turn speaks at the voice_volume setting, in the game too.
+        packed marks a continuation whose first sentence was already spoken: the medium voice packs it from the start."""
+        return {"type": "speak", "id": self.voice_id, "text": text, **({"packed": True} if packed else {})}
 
-    def say(self, spoken, loop=True):
+    def say(self, spoken, loop=True, packed=False):
         """Queue an answer's spoken part, one speech item per step mark, so each step lights as its sentence plays.
         Without marks, a scene shown in this turn takes its steps in turn while the speech plays."""
-        self.replay_note("say", (spoken, loop))
+        self.replay_note("say", (spoken, loop, packed))
         if self.diagram_names and not STEP_MARK.search(spoken):
             spoken = name_marks(spoken, self.diagram_names, self.diagram_seen)
         parts = voice_parts(spoken)
@@ -4180,7 +4181,7 @@ class Companion:
             elif loop and self.scene_steps and len(parts) == 1 and not self.diagram_seen:
                 seconds = max(STEP_LOOP_SECONDS, len(text) * self.speech_rate / self.scene_steps)
                 self.step_loop = (self.voice_id, seconds)
-            self.send_speech(self.speech(text))
+            self.send_speech(self.speech(text, packed))
 
     def take_diagram(self):
         """Take every diagram mark out of the streamed text and stage it. A mark still open at the text's end stays,
@@ -4482,7 +4483,7 @@ class Companion:
             rest = text[len(prefix):].lstrip()
             if unmarked(rest):
                 if desk:
-                    self.say(rest, loop=not STEP_MARK.search(text))
+                    self.say(rest, loop=not STEP_MARK.search(text), packed=True)
                 else:
                     self.phone.queue_speech(self.latest_turn, [part for _, part in voice_parts(rest)])
             elif desk and ended is not None:
@@ -11205,6 +11206,12 @@ def check_speech():
                 old_text = " ".join(m["text"] for _, m in old_speaks)
                 new_text = " ".join(m["text"] for _, m in new_speaks)
                 assert new_text == old_text, (name, mode, new_text, old_text)
+                # The streamed first sentence goes alone; its continuation is marked packed, so the medium voice packs
+                # it from its own first sentence. An unsplit answer sends no mark.
+                if not steps:
+                    packs = [bool(m.get("packed")) for _, m in new_speaks]
+                    assert packs == [False] + [True] * (len(packs) - 1) or not packs, (name, mode, packs)
+                    assert not any(m.get("packed") for _, m in old_speaks), (name, mode, old_speaks)
                 if name in ("pass_bare", "pass_dot", "pass_ellipsis", "pass_md", "pass_step", "pass_para"):
                     assert new_speaks == [] and old_speaks == [], (name, mode, new_speaks)
                 elif name == "pass_para_spoken":
