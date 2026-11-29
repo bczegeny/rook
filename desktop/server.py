@@ -12,6 +12,8 @@ Session interface (methods may be sync or async unless noted):
 - unsubscribe(callback) -> None: sync, returns at once. Remove a registered callback.
 - command(device_id, body) -> dict: run one command durably and idempotently, and return its JSON result dict.
 - audio(device_id, command_id, content_type, body) -> dict: admit and transcribe one recording, and return a JSON dict.
+- image(device_id, command_id, content_type, label, body) -> dict: keep one image for the request with that command id,
+  and return a JSON dict. label is the image's plain-text label, or None.
 - speech(device_id, speech_id) -> tuple[str, bytes] | None: return (content_type, bytes) for one clip, or None if refused.
 - work() -> list[dict]: return the current work list.
 - mailbox() -> dict: return the current mailbox dictionary.
@@ -62,6 +64,14 @@ MAX_CONNECTIONS = 64
 MAX_STREAMS = 32
 MAX_DEVICE_STREAMS = 4
 MAX_DEVICE_AUDIO_UPLOADS = 1
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_IN_FLIGHT = 16 * 1024 * 1024
+MAX_DEVICE_IMAGE_UPLOADS = 4  # A request's images may come at once.
+IMAGE_LABEL_CHARACTERS = 80
+# A surface is called at the address its device's own connection last came from, only while that is fresh: an open
+# event stream from there, or a request within this time. An address seen once, long ago, may belong to another
+# machine now.
+PEER_FRESH_SECONDS = 120.0
 
 # Pairing and store limits.
 PAIR_CODE_TTL = 600.0
@@ -116,10 +126,17 @@ ROUTE_METHODS: dict[str, str] = {
     "/events": "GET",
     "/command": "POST",
     "/audio": "POST",
+    "/image": "POST",
     "/work": "GET",
     "/mailbox": "GET",
 }
 AUDIO_UPLOAD_TYPES = frozenset({"audio/webm", "audio/ogg", "audio/mp4"})
+# An image's type, and the first bytes that show it is one. A body whose bytes are not its type's is refused.
+IMAGE_MAGIC: dict[str, Callable[[bytes], bool]] = {
+    "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
+    "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
+    "image/webp": lambda data: data[:4] == b"RIFF" and data[8:12] == b"WEBP",
+}
 SPEECH_CONTENT_TYPES = frozenset({"audio/ogg", "audio/wav", "audio/mpeg", "audio/mp4"})
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
@@ -168,6 +185,16 @@ STORE_TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS surfaces (
+        device_id TEXT PRIMARY KEY,
+        port INTEGER NOT NULL,
+        token TEXT NOT NULL,
+        abilities TEXT NOT NULL,
+        peer TEXT,
+        peer_seen REAL
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS pairing_codes (
         code_hash TEXT PRIMARY KEY,
         created_at REAL NOT NULL,
@@ -184,6 +211,20 @@ class Device:
     name: str
     created_at: float
     last_seen: float
+
+
+@dataclass(frozen=True)
+class SurfaceRow:
+    """A device's registered surface, as the store keeps it. Rook must send the token, so the store keeps it whole,
+    unlike a device's own token, which it only checks."""
+
+    device_id: str
+    name: str
+    port: int
+    token: str
+    abilities: tuple[str, ...]
+    peer: str | None
+    peer_seen: float | None
 
 
 @dataclass(frozen=True)
@@ -244,6 +285,7 @@ class _Request:
     extra: bytearray
     start: float
     lan: bool = False  # It came over the home LAN, in plain HTTP, to the address it names in Host.
+    peer: str | None = None  # The address a LAN connection came from: the device's own, unlike a proxy's on loopback.
 
 
 def _sha256(value: str) -> str:
@@ -443,6 +485,7 @@ class DeviceStore:
                     "UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
                     (now, device_id),
                 )
+                conn.execute("DELETE FROM surfaces WHERE device_id = ?", (device_id,))
                 conn.execute("COMMIT")
                 return cur.rowcount == 1
             except (sqlite3.Error, OSError) as exc:
@@ -450,6 +493,61 @@ class DeviceStore:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
+                raise StoreUnavailable("The device store is unavailable.") from exc
+            finally:
+                conn.close()
+
+    def set_surface(self, device_id: str, port: int | None, token: str = "", abilities: Iterable[str] = (),
+                    peer: str | None = None) -> SurfaceRow | None:
+        """Register an active device's surface, or remove it with port None. Return the row kept, or None."""
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM surfaces WHERE device_id = ?", (device_id,))
+                if port is not None:
+                    conn.execute(
+                        "INSERT INTO surfaces (device_id, port, token, abilities, peer, peer_seen) "
+                        "SELECT id, ?, ?, ?, ?, ? FROM devices WHERE id = ? AND revoked_at IS NULL",
+                        (port, token, ",".join(abilities), peer, now if peer else None, device_id),
+                    )
+                conn.execute("COMMIT")
+            except (sqlite3.Error, OSError) as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise StoreUnavailable("The device store is busy. Try again.") from exc
+            finally:
+                conn.close()
+        return next((row for row in self.surfaces() if row.device_id == device_id), None)
+
+    def note_peer(self, device_id: str, peer: str) -> None:
+        """Keep the address this device's connection came from, and when, for its surface."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("UPDATE surfaces SET peer = ?, peer_seen = ? WHERE device_id = ?",
+                             (peer, time.time(), device_id))
+            except (sqlite3.Error, OSError) as exc:
+                raise StoreUnavailable("The device store is busy. Try again.") from exc
+            finally:
+                conn.close()
+
+    def surfaces(self) -> list[SurfaceRow]:
+        """Every active device's registered surface."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT s.device_id, d.name, s.port, s.token, s.abilities, s.peer, s.peer_seen FROM surfaces s "
+                    "JOIN devices d ON d.id = s.device_id WHERE d.revoked_at IS NULL ORDER BY d.created_at"
+                ).fetchall()
+                return [SurfaceRow(device_id=r["device_id"], name=r["name"], port=r["port"], token=r["token"],
+                                   abilities=tuple(a for a in r["abilities"].split(",") if a), peer=r["peer"],
+                                   peer_seen=r["peer_seen"]) for r in rows]
+            except (sqlite3.Error, OSError) as exc:
                 raise StoreUnavailable("The device store is unavailable.") from exc
             finally:
                 conn.close()
@@ -472,6 +570,7 @@ class _Stream:
         "loop",
         "loop_thread_id",
         "task",
+        "peer",
     )
 
     def __init__(
@@ -492,6 +591,7 @@ class _Stream:
         self.loop = loop
         self.loop_thread_id = loop_thread_id
         self.task: asyncio.Task[None] | None = None
+        self.peer: str | None = None
 
     def push(self, event: Event) -> None:
         """Accept an event from the session and return at once."""
@@ -573,6 +673,8 @@ class Server:
         max_body_bytes: int = MAX_BODY_BYTES,
         max_audio_bytes: int = MAX_AUDIO_BYTES,
         max_audio_in_flight: int = MAX_AUDIO_IN_FLIGHT,
+        max_image_bytes: int = MAX_IMAGE_BYTES,
+        max_image_in_flight: int = MAX_IMAGE_IN_FLIGHT,
         max_speech_bytes: int = MAX_SPEECH_BYTES,
         header_timeout: float = HEADER_TIMEOUT,
         body_timeout: float = BODY_TIMEOUT,
@@ -616,6 +718,8 @@ class Server:
         self.max_body_bytes = max_body_bytes
         self.max_audio_bytes = max_audio_bytes
         self.max_audio_in_flight = max_audio_in_flight
+        self.max_image_bytes = max_image_bytes
+        self.max_image_in_flight = max_image_in_flight
         self.max_speech_bytes = max_speech_bytes
         self.header_timeout = header_timeout
         self.body_timeout = body_timeout
@@ -639,6 +743,11 @@ class Server:
         self._stream_count = 0
         self._audio_devices: set[str] = set()
         self._audio_in_flight = 0
+        self._image_uploads: dict[str, int] = {}  # Images being read, by device.
+        self._image_in_flight = 0
+        # Each device's last LAN address and when it was seen, on the monotonic clock, and when the store last had it.
+        self._peers: dict[str, tuple[str, float]] = {}
+        self._peers_kept: dict[str, tuple[str, float]] = {}
 
     async def start(self) -> Server:
         """Bind to 127.0.0.1, and the LAN address when given, and start accepting HTTP/1.1 connections."""
@@ -724,7 +833,8 @@ class Server:
             # A connection that came to an address other than loopback came over the LAN, which only lan allows.
             local = writer.get_extra_info("sockname") or ()
             lan_host = f"{local[0]}:{local[1]}" if self.lan and len(local) >= 2 and local[0] != "127.0.0.1" else None
-            request = await self._read_request(reader, lan_host)
+            remote = writer.get_extra_info("peername") or ()
+            request = await self._read_request(reader, lan_host, remote[0] if lan_host and remote else None)
             if request is None:
                 return
             await self._dispatch(request, reader, writer)
@@ -750,7 +860,8 @@ class Server:
         except Exception:
             pass
 
-    async def _read_request(self, reader: asyncio.StreamReader, lan_host: str | None = None) -> _Request | None:
+    async def _read_request(self, reader: asyncio.StreamReader, lan_host: str | None = None,
+                            peer: str | None = None) -> _Request | None:
         loop = asyncio.get_running_loop()
         start = loop.time()
         header_deadline = start + self.header_timeout
@@ -849,6 +960,7 @@ class Server:
             extra=extra,
             start=start,
             lan=bool(lan_host),
+            peer=peer,
         )
 
     def _parse_request_line(self, raw: bytes) -> tuple[str, str, str]:
@@ -1051,6 +1163,8 @@ class Server:
             device = await asyncio.to_thread(self.store.authenticate, token) if token else None
             if device is None:
                 raise _HttpError(401, "This device is not paired.")
+            if request.peer:
+                await self._note_peer(device.id, request.peer)
 
         if request.path.startswith("/speech/"):
             if request.method != "GET":
@@ -1075,6 +1189,8 @@ class Server:
             await self._handle_command(request, device, reader, writer)
         elif request.path == "/audio":
             await self._handle_audio(request, device, reader, writer)
+        elif request.path == "/image":
+            await self._handle_image(request, device, reader, writer)
         elif request.path == "/events":
             await self._handle_events(request, device, reader, writer)
 
@@ -1270,6 +1386,88 @@ class Server:
             status = 409 if result.get("error") == "stale" else 400
         await self._send_json(writer, status, result)
 
+    async def _handle_image(
+        self,
+        request: _Request,
+        device: Device,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        self._check_origin(request)
+        ctypes = request.headers.get("content-type", [])
+        content_type = ctypes[0].strip().lower() if len(ctypes) == 1 else ""
+        if content_type not in IMAGE_MAGIC:
+            raise _HttpError(415, "Send a JPEG, PNG or WebP image.")
+        cmd_headers = request.headers.get("x-rook-command", [])
+        if len(cmd_headers) != 1 or not COMMAND_ID_RE.fullmatch(cmd_headers[0]):
+            raise _HttpError(400, "An image needs a valid X-Rook-Command header.")
+        labels = request.headers.get("x-rook-image-label", [])
+        label = " ".join(labels[0].split()) if len(labels) == 1 else None
+        if len(labels) > 1 or labels and (not label or len(label) > IMAGE_LABEL_CHARACTERS or "\t" in labels[0]):
+            raise _HttpError(400, f"An image label is plain text of up to {IMAGE_LABEL_CHARACTERS} characters.")
+
+        assert request.content_length is not None
+        if request.content_length <= 0:
+            raise _HttpError(400, "The image is empty.")
+        if request.content_length > self.max_image_bytes:
+            raise _HttpError(413, "The image is too large.")
+        if self._image_uploads.get(device.id, 0) >= MAX_DEVICE_IMAGE_UPLOADS:
+            raise _HttpError(429, "This device already has as many images uploading as a request takes.")
+        if self._image_in_flight + request.content_length > self.max_image_in_flight:
+            raise _HttpError(503, "Too many images are uploading.")
+        image_fn = getattr(self.session, "image", None)
+        if image_fn is None:
+            raise _HttpError(503, "Rook takes no images.")
+
+        self._image_uploads[device.id] = self._image_uploads.get(device.id, 0) + 1
+        self._image_in_flight += request.content_length
+        try:
+            deadline = request.start + self.audio_read_timeout
+            body = await self._read_body(reader, request.extra, request.content_length, deadline)
+            if not IMAGE_MAGIC[content_type](body):
+                raise _HttpError(415, "The image is not the type its Content-Type says.")
+            try:
+                result = await _call_session(image_fn, device.id, cmd_headers[0], content_type, label, body)
+            except CommandError as err:
+                await self._send_json(writer, err.status, {"ok": False, "error": err.message})
+                return
+            except Exception:
+                await self._send_json(writer, 500, {"ok": False, "error": "Rook could not keep that image."})
+                return
+        finally:
+            self._image_in_flight -= request.content_length
+            self._image_uploads[device.id] -= 1
+            if not self._image_uploads[device.id]:
+                del self._image_uploads[device.id]
+
+        if not isinstance(result, dict):
+            await self._send_json(writer, 500, {"ok": False, "error": "Rook returned an invalid image answer."})
+            return
+        await self._send_json(writer, 400 if result.get("ok") is False else 200, result)
+
+    async def _note_peer(self, device_id: str, peer: str) -> None:
+        """Note the LAN address a device's request came from. The store keeps it too, when it changed or once in
+        LAST_SEEN_STEP, so a surface works after a restart before its device connects again."""
+        now = time.monotonic()
+        self._peers[device_id] = (peer, now)
+        kept = self._peers_kept.get(device_id)
+        if kept and kept[0] == peer and now - kept[1] < LAST_SEEN_STEP:
+            return
+        self._peers_kept[device_id] = (peer, now)
+        try:
+            await asyncio.to_thread(self.store.note_peer, device_id, peer)
+        except StoreUnavailable:
+            pass  # The address in memory still serves this run.
+
+    def peer(self, device_id: str) -> str | None:
+        """The LAN address this device's own connection last came from, while it is fresh: a request within
+        PEER_FRESH_SECONDS, or an open event stream from it. None for a device seen only over loopback, as through
+        tailscale serve, since that address is the proxy's."""
+        seen = self._peers.get(device_id)
+        if seen and time.monotonic() - seen[1] < PEER_FRESH_SECONDS:
+            return seen[0]
+        return next((s.peer for s in self._streams_by_device.get(device_id, ()) if s.peer and not s.closed), None)
+
     async def _handle_speech(
         self,
         request: _Request,
@@ -1350,6 +1548,7 @@ class Server:
         assert self._loop is not None
         stream = _Stream(device.id, self.stream_queue_size, writer, self._loop, self._loop_thread_id)
         stream.task = asyncio.current_task()
+        stream.peer = request.peer
         self._streams_by_device.setdefault(device.id, set()).add(stream)
         self._stream_count += 1
         subscribed = False
@@ -1544,6 +1743,8 @@ class _FakeSession:
         self.on_events_after: Callable[[], None] | None = None
         self.fail_command = False
         self.fail_audio = False
+        self.images: list[tuple[str, str, str, str | None, bytes]] = []
+        self.fail_image = False
         self.fail_snapshot = False
         self.stale_card = False
 
@@ -1612,6 +1813,15 @@ class _FakeSession:
         self.audios.append((device_id, command_id, content_type, body))
         return {"ok": True, "turn": "t-audio", "status": "accepted"}
 
+    async def image(self, device_id: str, command_id: str, content_type: str, label: str | None,
+                    body: bytes) -> dict[str, Any]:
+        if self.fail_image:
+            raise RuntimeError("Image internal traceback detail")
+        if command_id == "full":
+            raise CommandError(409, "A request takes at most 4 images.")
+        self.images.append((device_id, command_id, content_type, label, body))
+        return {"ok": True, "image": f"img-{len(self.images)}"}
+
     async def speech(self, device_id: str, speech_id: str) -> tuple[str, bytes] | None:
         self.speech_calls.append((device_id, speech_id))
         return self.clips.get(speech_id)
@@ -1623,9 +1833,9 @@ class _FakeSession:
         return {"open": 1, "items": [{"id": "m1", "kind": "note", "summary": "Hi", "detail": "Test"}]}
 
 
-async def _raw_request(port: int, payload: bytes, *, timeout: float = 3.0,
-                       address: str = "127.0.0.1") -> tuple[int, dict[str, list[str]], bytes]:
-    reader, writer = await asyncio.open_connection(address, port)
+async def _raw_request(port: int, payload: bytes, *, timeout: float = 3.0, address: str = "127.0.0.1",
+                       local: str | None = None) -> tuple[int, dict[str, list[str]], bytes]:
+    reader, writer = await asyncio.open_connection(address, port, local_addr=(local, 0) if local else None)
     try:
         writer.write(payload)
         await writer.drain()
@@ -1687,6 +1897,8 @@ async def _run_check() -> str:
             secure_cookies=True,
             max_audio_bytes=65536,
             max_audio_in_flight=90000,
+            max_image_bytes=65536,
+            max_image_in_flight=100000,
             max_speech_bytes=4096,
             header_timeout=0.3,
             body_timeout=0.3,
@@ -1733,6 +1945,8 @@ async def _run_check() -> str:
                 'Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}',
                 f"POST /audio HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
                 "Content-Type: audio/webm\r\nX-Rook-Command: a1\r\nContent-Length: 4\r\n\r\nabcd",
+                f"POST /image HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                "Content-Type: image/jpeg\r\nX-Rook-Command: a1\r\nContent-Length: 4\r\n\r\nabcd",
             ):
                 status, _, body = await _raw_request(port, raw.encode())
                 assert status == 401 and json.loads(body)["ok"] is False, (raw, status, body)
@@ -2292,6 +2506,81 @@ async def _run_check() -> str:
             )
             assert status == 500 and json.loads(body)["ok"] is False, (status, body)
 
+            # 8b. Images sent with a request (POST /image): the three types by their first bytes, a label, and caps.
+            def image_request(token: str, body: bytes, ctype: str = "image/jpeg", cmd: str | None = "i-1",
+                              label: str | None = None, length: int | None = None, req_origin: str = origin) -> bytes:
+                return (f"POST /image HTTP/1.1\r\nHost: {host}\r\nOrigin: {req_origin}\r\n"
+                        f"Cookie: {COOKIE_NAME}={token}\r\nContent-Type: {ctype}\r\n"
+                        + (f"X-Rook-Command: {cmd}\r\n" if cmd else "")
+                        + (f"X-Rook-Image-Label: {label}\r\n" if label is not None else "")
+                        + f"Content-Length: {len(body) if length is None else length}\r\n\r\n").encode("latin-1") + body
+
+            jpeg, png, webp = b"\xff\xd8\xff\xe0jpeg", b"\x89PNG\r\n\x1a\npng", b"RIFF\x10\x00\x00\x00WEBPVP8 "
+            for ctype, data, label in (("image/jpeg", jpeg, "a photo"), ("image/png", png, None),
+                                       ("image/webp", webp, "  the whole   window ")):
+                status, _, body = await _raw_request(port, image_request(phone_token, data, ctype, label=label))
+                assert status == 200 and json.loads(body)["ok"] is True, (ctype, status, body)
+                want_label = " ".join(label.split()) if label else None
+                assert session.images[-1] == (phone_id, "i-1", ctype, want_label, data), session.images[-1]
+            images_before = len(session.images)
+            for raw, want in (
+                (image_request(phone_token, jpeg, "image/gif"), 415),
+                (image_request(phone_token, jpeg, "image/jpeg; q=1"), 415),
+                (image_request(phone_token, png, "image/jpeg"), 415),  # PNG bytes sent as a JPEG.
+                (image_request(phone_token, b"RIFF\x10\x00\x00\x00WAVEfmt ", "image/webp"), 415),
+                (image_request(phone_token, b"", length=0), 400),
+                (image_request(phone_token, b"", length=server.max_image_bytes + 1), 413),
+                (image_request(phone_token, jpeg, cmd=None), 400),
+                (image_request(phone_token, jpeg, cmd="a/b"), 400),
+                (image_request(phone_token, jpeg, label="x" * (IMAGE_LABEL_CHARACTERS + 1)), 400),
+                (image_request(phone_token, jpeg, label="a\tphoto"), 400),
+                (image_request(phone_token, jpeg, req_origin="https://evil.example"), 403),
+                (image_request("not-a-device-token", jpeg), 401),
+                (image_request(phone_token, jpeg, cmd="full"), 409),  # The session's own refusal, as it says it.
+            ):
+                status, _, body = await _raw_request(port, raw)
+                assert status == want and json.loads(body)["ok"] is False, (raw[:120], status, body)
+            assert len(session.images) == images_before
+            session.fail_image = True
+            status, _, body = await _raw_request(port, image_request(phone_token, jpeg))
+            assert status == 500 and "traceback" not in json.loads(body)["error"].lower(), (status, body)
+            session.fail_image = False
+
+            # A request's four images may upload at once; a fifth from that device waits (429). The bytes in flight
+            # across devices are capped too (503).
+            uploads = []
+            try:
+                for n in range(MAX_DEVICE_IMAGE_UPLOADS):
+                    up_r, up_w = await asyncio.open_connection("127.0.0.1", port)
+                    up_w.write(image_request(phone_token, jpeg, cmd=f"many-{n}", length=1000))
+                    await up_w.drain()
+                    uploads.append((up_r, up_w))
+                deadline = time.monotonic() + 1.0
+                while server._image_uploads.get(phone_id) != MAX_DEVICE_IMAGE_UPLOADS and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                status, _, _ = await _raw_request(port, image_request(phone_token, jpeg, cmd="many-5"))
+                assert status == 429, status
+                ts_r, ts_w = await asyncio.open_connection("127.0.0.1", port)
+                ts_w.write(image_request(ts_token, jpeg, cmd="ts-1", length=60000))
+                await ts_w.drain()
+                uploads.append((ts_r, ts_w))
+                deadline = time.monotonic() + 1.0
+                while server._image_in_flight < 64000 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                status, _, _ = await _raw_request(port, image_request(ts_token, jpeg, cmd="ts-2", length=60000))
+                assert status == 503, status
+            finally:
+                for _, up_w in uploads:
+                    up_w.close()
+                    await up_w.wait_closed()
+            deadline = time.monotonic() + 2.0
+            while (server._image_in_flight or server._image_uploads) and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert server._image_in_flight == 0 and not server._image_uploads, (server._image_in_flight,
+                                                                                 server._image_uploads)
+            # Nothing came over the LAN, so no device has an address a surface could be called at.
+            assert server.peer(phone_id) is None and not server._peers
+
             # 9. Revoking a device closes its open stream at once and blocks snapshot, audio, and speech.
             rev_st, rev_r, rev_w = await _open_sse(port, phone_token, f"/events?after={session.seq}")
             assert rev_st == 200
@@ -2576,9 +2865,37 @@ async def _run_lan_check() -> str:
                     port, f"GET /snapshot HTTP/1.1\r\nHost: {lan}\r\nCookie: {COOKIE_NAME}={token}\r\n\r\n".encode(),
                     address="127.0.0.2")
                 assert status == 200, status
+
+                # The address a LAN request came from is the device's own, where its surface is called; 127.0.0.3 and
+                # .4 stand in for it. A request over loopback, as through tailscale serve, never replaces it.
+                device_id = json.loads(body)["device"]["id"]
+
+                def snapshot(local: str) -> bytes:
+                    return f"GET /snapshot HTTP/1.1\r\nHost: {lan}\r\nCookie: {COOKIE_NAME}={token}\r\n\r\n".encode()
+                status, _, _ = await _raw_request(port, snapshot("127.0.0.3"), address="127.0.0.2", local="127.0.0.3")
+                assert status == 200 and server.peer(device_id) == "127.0.0.3", server._peers
+                row = store.set_surface(device_id, 47330, "t" * 40, ("window", "capture"), server.peer(device_id))
+                assert row and (row.name, row.port, row.abilities, row.peer) == (
+                    "Tablet", 47330, ("window", "capture"), "127.0.0.3"), row
+                status, _, _ = await _raw_request(port, snapshot("127.0.0.4"), address="127.0.0.2", local="127.0.0.4")
+                assert status == 200 and server.peer(device_id) == "127.0.0.4"
+                assert [r.peer for r in store.surfaces() if r.device_id == device_id] == ["127.0.0.4"]
+                server.allow_hosts(["oak.tail.ts.net"])
+                status, _, _ = await _raw_request(server.port, f"GET /snapshot HTTP/1.1\r\nHost: oak.tail.ts.net\r\n"
+                                                  f"Cookie: {COOKIE_NAME}={token}\r\n\r\n".encode())
+                assert status == 200 and server.peer(device_id) == "127.0.0.4"
+                assert [r.peer for r in store.surfaces() if r.device_id == device_id] == ["127.0.0.4"]
+                # An address seen long ago is not used, since another machine may have it now.
+                server._peers[device_id] = ("127.0.0.4", time.monotonic() - PEER_FRESH_SECONDS - 1)
+                assert server.peer(device_id) is None
+                # Revoking the device drops its surface, and a revoked device registers none.
+                assert await server.revoke_device(device_id) is True
+                assert all(r.device_id != device_id for r in store.surfaces())
+                assert store.set_surface(device_id, 47330, "t" * 40, ("window",)) is None
             finally:
                 await server.close()
-    return "LAN listener: off by default, and when on, its own Host and http Origin only. All checks passed."
+    return ("LAN listener: off by default, and when on, its own Host and http Origin only, and the address a LAN "
+            "device came from kept for its surface. All checks passed.")
 
 
 def main() -> None:

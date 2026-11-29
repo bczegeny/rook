@@ -200,6 +200,8 @@ TEST_LABEL = f"Typed test request from the build thread, not {OWNER}. Carry it o
 # One request on Rook's socket may be this large, and must arrive within this time.
 SOCKET_LIMIT = relay.SOCKET_LIMIT
 SOCKET_SECONDS = 10
+# The most text relay.py surface may hand a device's surface: a chat line it types, or a short note for an app there.
+SURFACE_TEXT = {"type": 255, "note": 300}
 # An audition waits at most this long for its lines, under Claude Code's 120 s shell limit. relay.py waits 110 s.
 AUDITION_SECONDS = 100
 # After the speech worker keeps failing, Rook shows its answers as text and tries the voice again this much later.
@@ -2534,6 +2536,7 @@ class Companion:
         self.delegating = {}  # tool_use id: (tool name, input) of calls that may hand work to a T3 thread.
         self.phone = session.PhoneSession(self)  # Clients that attach, such as the owner's phone. Its server starts in run.
         self.phone_turns = set()  # Turns a device sent, whose answers go to that device and are not spoken here.
+        self.turn_clients = {}  # turn: the device that sent it, while it runs, for that device's surface.
         self.restarts = {"overlay": [], "voice": []}  # When each child last died on its own.
         self.failure = None  # Why Rook stops with an error, so systemd restarts it.
         self.waiters = {}  # turn id: future for the answer, for typed requests that wait for it.
@@ -3166,6 +3169,37 @@ class Companion:
             return "Mode: World of Warcraft. Images: none. Screenshots are off in Rook's settings.", []
         return await self.game.screenshots(window)
 
+    def no_images(self):
+        """Why a request may carry no image now, such as one a device sent, or None."""
+        if self.dark and not DARK_SCREENSHOTS:
+            return "you are dark"
+        if relay.read_settings()[0].get("screenshots") == "off":
+            return "screenshots are off in Rook's settings"
+        return None
+
+    async def surface_shots(self, surface):
+        """A device request's (label, shots) from the device's surface (docs/thin-clients.md): its focused window, as a
+        request at the desk carries the desk's. None when the device names no focused window, so the request carries
+        no screen context."""
+        window = await surface.window()
+        if not window:
+            return None
+        if self.dark and not DARK_SCREENSHOTS:
+            return await self.no_shots(False)
+        return await self.bounded_shots(self.surface_screenshot(surface, window), False)
+
+    async def surface_screenshot(self, surface, window):
+        """(label, shots): the focused window on a device, through its surface, at most 2000 px wide as at the desk."""
+        if relay.read_settings()[0].get("screenshots") == "off":
+            return "Images: none. Screenshots are off in Rook's settings.", []
+        width, height = window["width"], window["height"]
+        shot = await surface.capture(0, 0, width, height, scale=min(1, 2000 / width))
+        if not shot:
+            return f"Images: none. The focused window on the {surface.name} could not be captured.", []
+        app, title = window.get("app"), window.get("title")
+        named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
+        return f"Images: 1 is the focused window on the {surface.name} ({named}).", [shot]
+
     async def screenshot(self, window):
         """Return (label, shots): the line that says what Claude sees, and the focused window's image,
         or no image when the focused window cannot be identified with certainty."""
@@ -3320,6 +3354,7 @@ class Companion:
         journal_ms = self.accept_request(turn, source, text, inbox_ids=inbox_ids, client=client)  # Durable first.
         if client:
             self.phone_turns.add(turn)
+            self.turn_clients[turn] = client
         if inbox_entries:
             # Delivered atomically with the request row in SQLite; without a store, drop from inbox.json now.
             self.inbox.forget(inbox_entries, persist=not self.journal)
@@ -3507,6 +3542,8 @@ class Companion:
                         self.phone.finish_speech_queue(turn)
                 if self.phone_turns:
                     self.phone_turns.difference_update(completed)
+                    for turn in completed:
+                        self.turn_clients.pop(turn, None)
                 self.log("response", turns=completed, status=message.get("terminal_reason") or
                          message.get("subtype"), text=answer,
                          spoken=spoken_lead(answer) if answer and not message.get("is_error") else None,
@@ -5044,11 +5081,41 @@ class Companion:
         if verb == "device" and arg.startswith("revoke "):
             if not (self.phone and self.phone.server):
                 return {"ok": False, "error": "The phone server is not running."}
-            return {"ok": True, "revoked": await self.phone.server.revoke_device(arg.split(" ", 1)[1].strip())}
+            return {"ok": True, "revoked": await self.phone.revoke(arg.split(" ", 1)[1].strip())}
         if verb == "ask":
             flags = arg.split()
             return await self.ask(body.strip()[:20000], image="--no-image" not in flags, test="--test" in flags)
+        if verb == "surface":
+            return await self.surface_request(arg.strip(), body.strip())
         return {"ok": False, "error": f"Unknown request {verb!r}."}
+
+    async def surface_request(self, action, text):
+        """relay.py surface type|note|window: hand text to the surface of the device in use, or read its focused window
+        (docs/thin-clients.md). That is only the device whose turn runs now. Typing needs the owner's yes in the
+        conversation first, which the skill that calls it asks for. Rook checks the text, never logs it, and answers
+        {"ok", "status", "device", "error"}, or for window {"ok", "device", "window", "error"}, with device null when
+        no surface takes it."""
+        def answer(ok=False, status=None, device=None, error=None):
+            return {"ok": ok, "status": status, "device": device, "error": error}
+        if action not in (*SURFACE_TEXT, "window"):
+            return answer(error="Say surface type TEXT, surface note TEXT, or surface window.")
+        limit = SURFACE_TEXT.get(action)
+        if limit and (not text or len(text) > limit or any(ord(ch) < 32 or 127 <= ord(ch) < 160 for ch in text)):
+            return answer(error=f"Give one line of text of at most {limit} characters, with no control characters.")
+        running = self.latest_turn in self.pending_turns and self.turn_clients.get(self.latest_turn)
+        found = running and self.phone and self.phone.surface(running)
+        found = found if found and action in found.abilities else None
+        if not found:
+            return answer(error=f"No device in use offers Rook a surface that can {action} text." if limit
+                          else "No device in use offers Rook its focused window.")
+        if action == "window":
+            window = await found.window()
+            return {"ok": window is not None, "device": found.name, "window": window,
+                    "error": None if window else f"The {found.name} named no focused window."}
+        ok, status = await (found.type(text) if action == "type" else found.note(text))
+        self.log("surface_text", action=action, device=found.device_id, ok=ok, status=status, chars=len(text))
+        return answer(ok, status, found.name, None if ok else f"The {found.name} did not take it"
+                      + (f": it answered {status}." if status else ", or did not answer in time."))
 
     async def show_request(self, body):
         """relay.py show: close the viewer, or show a file. A file on another machine is copied here first. A T3
@@ -15709,6 +15776,165 @@ def check_phone():
         assert len(agent.phone_words) >= (8 if browser_ran else 5) and any("speak" in line for line in spoken)
         leaks = [line for line in spoken for words in agent.phone_words if words in line]
         assert not leaks, leaks
+
+        # Thin clients (docs/thin-clients.md): a device on the LAN registers a surface, and its request carries its
+        # focused window and the images it sent. 127.0.0.2 stands in for the LAN address and 127.0.0.3 for the device.
+        free = socket.socket()
+        free.bind(("127.0.0.2", 0))
+        lan_port = free.getsockname()[1]
+        free.close()
+        os.environ.update(ROOK_PHONE_LISTEN="127.0.0.2", ROOK_PHONE_PORT=str(lan_port))
+        try:
+            c = await start(agent)
+        finally:
+            del os.environ["ROOK_PHONE_LISTEN"], os.environ["ROOK_PHONE_PORT"]
+        await report(c, agent)
+        lan = f"127.0.0.2:{lan_port}"
+
+        async def lan_http(method, path, body=None, cookie=None, headers=()):
+            """One request over the LAN listener, from the device's own address."""
+            reader, writer = await asyncio.open_connection("127.0.0.2", lan_port, local_addr=("127.0.0.3", 0))
+            data = body if isinstance(body, bytes) else b"" if body is None else json.dumps(body).encode()
+            head = [f"{method} {path} HTTP/1.1", f"Host: {lan}", *headers]
+            if body is not None:
+                head += [f"Content-Length: {len(data)}", f"Origin: http://{lan}"]
+                head += [] if isinstance(body, bytes) else ["Content-Type: application/json"]
+            if cookie:
+                head.append(f"Cookie: rook_device={cookie}")
+            writer.write(("\r\n".join(head) + "\r\n\r\n").encode() + data)
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+            top, _, payload = raw.partition(b"\r\n\r\n")
+            return int(top.split()[1]), json.loads(payload) if payload.strip() else None, re.findall(
+                rb"rook_device=([^;]+)", top)
+
+        surface_token, asked = "s" * 40, []
+
+        async def device_surface(reader, writer):
+            """The device's surface, as a thin client serves it."""
+            top = (await reader.readuntil(b"\r\n\r\n")).decode()
+            lines = top.split("\r\n")
+            heard = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:] if line)}
+            body = await reader.readexactly(int(heard.get("content-length", "0")))
+            path = lines[0].split(" ")[1].split("?")[0]
+            asked.append((path, heard.get("authorization"), body))
+            payload, kind = b'{"ok":true}', "application/json"
+            if heard.get("authorization") != f"Bearer {surface_token}":
+                status = 401
+            elif path == "/window":
+                status, payload = 200, b'{"app":"Notes","title":"Shopping list","width":1280,"height":800}'
+            elif path == "/capture":
+                status, payload, kind = 200, b"\xff\xd8\xff\xe0the device's window", "image/jpeg"
+            else:
+                status = 200
+            writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {len(payload)}\r\n"
+                         "Connection: close\r\n\r\n".encode() + payload)
+            await writer.drain()
+            writer.close()
+        surface_server = await asyncio.start_server(device_surface, "127.0.0.3", 0)
+        surface_port = surface_server.sockets[0].getsockname()[1]
+        try:
+            status, data, cookies = await lan_http("POST", "/pair", {"code": pairing_code(), "name": "Tablet"})
+            assert status == 200 and cookies, (status, data)
+            tablet, tablet_id = cookies[0].decode(), data["device"]["id"]
+            status, snap, _ = await lan_http("GET", "/snapshot", cookie=tablet)
+            assert status == 200 and snap["protocol"] == 4, snap.get("protocol")
+            for bad in ({"port": surface_port, "token": "short", "abilities": ["window"]},
+                        {"port": 0, "token": surface_token, "abilities": ["window"]},
+                        {"port": surface_port, "token": surface_token, "abilities": "window"}):
+                status, data, _ = await lan_http("POST", "/command", {"id": "s-bad", "kind": "surface", **bad}, tablet)
+                assert status == 400 and data["ok"] is False, (bad, status, data)
+            register = {"id": "s-1", "kind": "surface", "port": surface_port, "token": surface_token,
+                        "abilities": ["window", "capture", "type", "teleport"]}
+            status, data, _ = await lan_http("POST", "/command", register, tablet)
+            assert status == 200 and data == {"ok": True, "surface": {"abilities": ["window", "capture", "type"],
+                                                                      "reachable": True}}, data
+            status, data, _ = await lan_http("POST", "/command", {**register, "id": "s-2"}, tablet)  # Again: replaced.
+            assert status == 200 and len(c.phone.surfaces()) == 1, data
+            found = c.phone.surface(tablet_id)
+            assert found and found.base == f"http://127.0.0.3:{surface_port}" and surface_token not in repr(found)
+            assert surface_token not in json.dumps([fields for _, fields in logged], default=str)
+
+            # A device paired over loopback, as through tailscale serve, registers but stays idle: its address there
+            # is the proxy's, never its own.
+            phone_cookie, phone_id = await pair(c, "Pixel")
+            status, data, _ = await http(c, "POST", "/command", {**register, "id": "s-3"}, phone_cookie)
+            assert status == 200 and data["surface"]["reachable"] is False and c.phone.surface(phone_id) is None
+
+            # The device's request: its focused window, then the photo it sent, once for the same bytes sent twice.
+            photo = b"\xff\xd8\xff\xe0a photo of a page"
+            for _ in range(2):
+                status, data, _ = await lan_http("POST", "/image", photo, tablet, headers=(
+                    "Content-Type: image/jpeg", "X-Rook-Command: c-tablet", "X-Rook-Image-Label: a photo"))
+                assert status == 200 and data["ok"], (status, data)
+            handed = []
+            real_turn = c.harness.turn
+            c.harness.turn = lambda *args: (handed.append(list(args[4])), real_turn(*args))[1]
+            agent.held = True
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-tablet", "kind": "ask",
+                                                                    "text": "What is this?"}, tablet)
+            assert status == 200, sent
+            await until(lambda: agent.turns[-1][0] == sent["turn"], why="The tablet's request never went out.")
+            first = agent.turns[-1][1].split("\n")[0]
+            assert first == relay.settings.render(
+                f"Images: 1 is the focused window on the Tablet (Notes: Shopping list). 2 is a photo {OWNER} sent from "
+                f"the Tablet. {OWNER_START} typed this on {pn('his')} Tablet."), first
+            assert handed[-1] == [b"\xff\xd8\xff\xe0the device's window", photo], handed[-1]
+            assert not c.phone.images, "a claimed image stays in memory"
+
+            # While the device's turn runs, relay.py surface reaches that device's surface, and checks the text first.
+            assert await c.request("surface type", "Thanks, on my way!") == {
+                "ok": True, "status": 200, "device": "Tablet", "error": None}
+            assert asked[-1][0] == "/type" and json.loads(asked[-1][2]) == {"text": "Thanks, on my way!",
+                                                                         "approved": True}
+            typed = len(asked)
+            for text in ("x" * 256, "two\nlines", ""):
+                answer = await c.request("surface type", text)
+                assert answer["ok"] is False and answer["device"] is None and len(asked) == typed, answer
+            answer = await c.request("surface note", "Hello.")  # This surface takes no notes.
+            assert answer["ok"] is False and answer["device"] is None and len(asked) == typed, answer
+            assert (await c.request("surface window", ""))["window"]["title"] == "Shopping list"
+            agent.held = False
+            agent.answer()
+            await until(lambda: not c.pending_turns)
+            answer = await c.request("surface type", "Thanks!")  # No device's turn runs: no target.
+            assert answer["ok"] is False and answer["device"] is None and answer["error"], answer
+            assert "on my way" not in json.dumps([fields for _, fields in logged], default=str)  # Typed text: unlogged.
+
+            # With screenshots off, a device's images are dropped, and the line says so. The same while dark.
+            for off in ("settings", "dark"):
+                if off == "settings":
+                    settings(screenshots="off")
+                else:
+                    c.dark = {"since": time.time(), "until": None}
+                status, data, _ = await lan_http("POST", "/image", photo, tablet, headers=(
+                    "Content-Type: image/jpeg", f"X-Rook-Command: c-{off}"))
+                assert status == 200, data
+                status, sent, _ = await lan_http("POST", "/command", {"id": f"c-{off}", "kind": "ask",
+                                                                        "text": "And this?"}, tablet)
+                await until(lambda: agent.turns[-1][0] == sent["turn"])
+                await until(lambda: not c.pending_turns)
+                first = agent.turns[-1][1].split("\n")[0]
+                why = "screenshots are off in Rook's settings" if off == "settings" else "you are dark"
+                assert first.startswith(("Images: none. Screenshots are off", DARK_IMAGES)) and relay.settings.render(
+                    f"{OWNER_START} sent 1 image, dropped since {why}.") in first and handed[-1] == [], first
+                settings()
+                c.dark = None
+
+            # Removing the registration, and revoking a device, drop its surface.
+            status, data, _ = await lan_http("POST", "/command", {"id": "s-4", "kind": "surface", "port": None}, tablet)
+            assert status == 200 and data == {"ok": True, "surface": None} and c.phone.surface(tablet_id) is None
+            status, data, _ = await lan_http("POST", "/command", {**register, "id": "s-5"}, tablet)
+            assert status == 200 and c.phone.surface(tablet_id)
+            assert (await c.request(f"device revoke {tablet_id}", ""))["revoked"] is True
+            assert c.phone.surface(tablet_id) is None
+            assert [row.device_id for row in c.phone.server.store.surfaces()] == [phone_id]
+            c.harness.turn = real_turn
+        finally:
+            surface_server.close()
+            await surface_server.wait_closed()
+        await crash(c)
 
         # With ROOK_PHONE_MEASURE set to a folder on a real disk: a turn with tool calls and a streamed answer, with no
         # client attached and with 20.

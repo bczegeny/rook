@@ -45,6 +45,7 @@
     "phone": [
       "desktop/server.py",
       "desktop/session.py",
+      "desktop/surface.py",
       "phone/check.py",
       "phone/forms.py",
       "phone/standin.py"

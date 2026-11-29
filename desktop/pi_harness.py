@@ -32,7 +32,7 @@ import time
 
 import codex_harness  # Its skill rendering, table edits and session start hook, with Pi's tables.
 import desk
-from harness import Harness, _has_skill, plugin_user_skills, rook_skills_dir, send
+from harness import Harness, _has_skill, image_type, plugin_user_skills, rook_skills_dir, send
 import plugin_loader
 import settings
 
@@ -232,7 +232,7 @@ class Pi(Harness):
         send(self.process, {"id": uuid, "type": "prompt", "message": text, "images": images})
 
     def turn(self, process, session, uuid, text, shots, steer):
-        images = [{"type": "image", "data": base64.b64encode(shot).decode(), "mimeType": "image/jpeg"} for shot in shots]
+        images = [{"type": "image", "data": base64.b64encode(shot).decode(), "mimeType": image_type(shot)} for shot in shots]
         if self.running is None:
             self.start(uuid, text, images)
         elif steer:

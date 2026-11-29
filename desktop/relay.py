@@ -12,6 +12,14 @@ relay.py handoff --again KEY
 relay.py device pair        Print a one-use code that pairs a phone with Rook. It lasts ten minutes.
 relay.py device list        List the paired devices.
 relay.py device revoke NAME Unpair a device by its name or id. Its open stream closes at once.
+relay.py surface type|note TEXT|-
+                            Hand text to the surface of the device in use (docs/thin-clients.md): the device whose
+                            request runs now. type types an approved chat line of at most 255 characters into its
+                            focused window, and only after ⟦owner⟧ said yes to that exact text. note hands an app
+                            there, such as a game add-on, a short note of at most 300 characters.
+                            Prints Rook's answer as one JSON line: ok, status, device and error.
+relay.py surface window     Print the focused window on the device in use as one JSON line: ok, device, window
+                            (app, title, width and height, or null) and error.
 relay.py tell [--urgent] [TEXT|-]
                             Give the running Rook a message through its inbox socket. Any thread may use it.
                             With --urgent, Rook pauses playing video instead of waiting for playback to stop.
@@ -4709,6 +4717,20 @@ def device_command(argv):
     leave("Usage: relay.py device pair | list | revoke NAME")
 
 
+def surface_command(argv):
+    """Hand one line of text to the surface of the device in use, or read its focused window, through the running
+    Rook, which picks the device and checks the text. Rook's answer is printed as one JSON line, for a skill's helper
+    to read, and the exit status says whether it was ok."""
+    if not (argv == ["window"] or len(argv) == 2 and argv[0] in ("type", "note")):
+        leave("Usage: relay.py surface type|note TEXT|- | window")
+    text = "" if argv == ["window"] else sys.stdin.read() if argv[1] == "-" else argv[1]
+    answer = ask_rook(f"surface {argv[0]}", text.strip(), wait=30)  # Typing a whole chat line takes seconds.
+    if answer is None:
+        answer = {"ok": False, "status": None, "device": None, "error": f"Rook is not running: nothing answers at {INBOX}."}
+    print(json.dumps(answer))
+    sys.exit(0 if answer.get("ok") else 1)
+
+
 def handoff_description(text):
     """A handoff's one line in Rook's record of sends, which a notice may say: never its work number."""
     return " ".join(re.sub(r"\bWork \d+ on Rook's list\.", "", text).split())[:120]
@@ -6172,6 +6194,8 @@ def main():
         return handoff_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "device":
         return device_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "surface":
+        return surface_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "tell":
         tell_args = list(sys.argv[2:])
         urgent = False

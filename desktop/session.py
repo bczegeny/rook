@@ -27,6 +27,7 @@ import journal
 import mailbox
 import relay
 import server
+import surface
 import work
 OWNER = relay.settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
 OWNER_START = relay.settings.OWNER_START_TOKEN  # The same, as the first word of a sentence.
@@ -50,6 +51,18 @@ ADMIT_SECONDS = 5  # A command whose admission write takes longer is refused wit
 LIST_POLL_SECONDS = 5  # While a client is attached, the work list and the mailbox are checked this often for changes.
 PHONE_LABEL = f"Images: none. {OWNER_START} typed this on {pn('his')} phone."
 PHONE_SPOKEN_LABEL = f"Images: none. {OWNER_START} said this to {pn('his')} phone."
+NO_IMAGES = "Images: none."
+# A request from a device with a surface carries that device's focused window, as a request at the desk carries the
+# desk's, and then one of these, followed by the device's name, which say where it came from.
+DEVICE_LABEL = f"{OWNER_START} typed this on {pn('his')}"
+DEVICE_SPOKEN_LABEL = f"{OWNER_START} said this to {pn('his')}"
+PROTOCOL = 4  # The snapshot's protocol version: 4 adds images (POST /image) and surfaces (docs/thin-clients.md).
+IMAGE_LIMIT = 4  # A request takes at most this many images.
+IMAGE_SECONDS = 600  # An image no request claimed within ten minutes is dropped.
+DEVICE_IMAGES = 8  # One device's images waiting for their requests: two requests' worth.
+DEVICE_IMAGE_BYTES = 16 * 1024 * 1024
+IMAGE_BYTES = 32 * 1024 * 1024  # Every device's waiting images together.
+SURFACE_LOOK = frozenset({"window", "capture"})  # What a surface needs to give a request its focused window.
 TEXT_LIMIT = 20000
 AUDIO_EXTENSIONS = {"audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".m4a"}
 SPEECH_MAX_CLIPS = 32  # Cap on rendered audio pieces kept in memory across devices.
@@ -307,6 +320,8 @@ class PhoneSession:
         self.speech_workers = {}  # turn: (device_id, asyncio.Queue, asyncio.Task) for ordered rendering.
         self.named_at = None  # When the tailnet name was last read, on the monotonic clock.
         self.local_presence_token = secrets.token_urlsafe(24) if desk.IS_MAC else None
+        self.images = {}  # (device_id, command id): the images sent for that request, until it claims them.
+        self.registered = None  # device_id: server.SurfaceRow, read from the device store on first use.
 
     # Events.
     def publish(self, event):
@@ -546,7 +561,7 @@ class PhoneSession:
         listed, mail, focus = await asyncio.gather(asyncio.to_thread(read_work), asyncio.to_thread(read_mailbox),
                                                    asyncio.to_thread(mailbox.focus_get))
         live["activity"] = self.running_activity()
-        return {**durable, **live, "work": listed, "mailbox": mail,
+        return {"protocol": PROTOCOL, **durable, **live, "work": listed, "mailbox": mail,
                 "focus": focus and {"topic": focus.get("topic"), "until": focus.get("until")}}
 
     async def work(self):
@@ -566,6 +581,8 @@ class PhoneSession:
             raise RuntimeError("The command could not be admitted.") from error
 
     async def command(self, device_id, body):
+        if body.get("kind") == "surface":  # A registration: nothing to record, so it needs no record.
+            return await self.register_surface(device_id, body)
         if not self.c.journal:
             raise server.CommandError(503, "Rook's record is unavailable, so it takes no commands now.")
         if body.get("kind") == "ask":
@@ -679,6 +696,143 @@ class PhoneSession:
             return
         await self.run_ask(device_id, command_id, turn, cleaned, label=PHONE_SPOKEN_LABEL, source="spoken")
 
+    # Images sent with a request (POST /image), kept in memory only until the request claims them.
+    def image(self, device_id, command_id, content_type, label, body):
+        """Keep one image for the request with this command id. The server checked its type, size and label. The same
+        image sent again, as by a retry, is kept once."""
+        self.prune_images()
+        kept = self.images.get((device_id, command_id), [])
+        digest = hashlib.sha256(body).hexdigest()
+        if same := next((image for image in kept if image["digest"] == digest), None):
+            return {"ok": True, "image": same["id"]}
+        if len(kept) >= IMAGE_LIMIT:
+            raise server.CommandError(409, f"A request takes at most {IMAGE_LIMIT} images.")
+        mine = [image for (device, _), images in self.images.items() if device == device_id for image in images]
+        if len(mine) >= DEVICE_IMAGES or sum(len(image["data"]) for image in mine) + len(body) > DEVICE_IMAGE_BYTES:
+            raise server.CommandError(429, "This device has too many images waiting for their requests.")
+        if sum(len(image["data"]) for images in self.images.values() for image in images) + len(body) > IMAGE_BYTES:
+            raise server.CommandError(503, "Rook holds too many images now. Send the request again soon.")
+        image = {"id": secrets.token_urlsafe(9), "type": content_type, "label": label, "data": bytes(body),
+                 "digest": digest, "at": time.monotonic()}
+        self.images.setdefault((device_id, command_id), []).append(image)
+        self.c.loop.call_later(IMAGE_SECONDS + 1, self.prune_images)
+        return {"ok": True, "image": image["id"]}
+
+    def prune_images(self):
+        """Drop the images no request claimed within IMAGE_SECONDS."""
+        cutoff = time.monotonic() - IMAGE_SECONDS
+        for key in list(self.images):
+            self.images[key] = [image for image in self.images[key] if image["at"] > cutoff]
+            if not self.images[key]:
+                del self.images[key]
+
+    def claim_images(self, device_id, command_id):
+        """The images sent for this request, which leave the store."""
+        self.prune_images()
+        return self.images.pop((device_id, command_id), [])
+
+    # Surfaces (docs/thin-clients.md, Offering a surface).
+    async def register_surface(self, device_id, body):
+        """Register the device's surface, or remove it with port null. It lives in the device store, so it survives a
+        restart, and goes when the device is revoked."""
+        if not self.server:
+            raise server.CommandError(503, "The phone server is not running.")
+        port, token, abilities = body.get("port"), body.get("token"), body.get("abilities", [])
+        if port is not None:
+            if not (isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536):
+                raise server.CommandError(400, "A surface's port is a number from 1 to 65535.")
+            if not surface.valid_token(token):
+                raise server.CommandError(400, "A surface's token is 32 to 128 printable characters, with no spaces.")
+            if not (isinstance(abilities, list) and len(abilities) <= 16 and all(isinstance(a, str) for a in abilities)):
+                raise server.CommandError(400, "A surface's abilities are a list of names.")
+        # An ability Rook does not know is left out, so a newer client still registers the ones it shares.
+        kept = tuple(ability for ability in surface.ABILITIES if ability in abilities) if port is not None else ()
+        try:
+            row = await asyncio.to_thread(self.server.store.set_surface, device_id, port, token, kept,
+                                          self.server.peer(device_id))
+        except server.StoreUnavailable as error:
+            raise server.CommandError(503, str(error)) from None
+        if self.registered is not None:
+            self.registered.pop(device_id, None)
+            if row:
+                self.registered[device_id] = row
+        if port is None:
+            self.c.log("surface", device=device_id, removed=True)
+            return {"ok": True, "surface": None}
+        if row is None:  # Revoked meanwhile.
+            raise server.CommandError(401, "This device is not paired.")
+        reachable = self.surface(device_id) is not None
+        self.c.log("surface", device=device_id, abilities=list(kept), reachable=reachable)
+        return {"ok": True, "surface": {"abilities": list(kept), "reachable": reachable}}
+
+    def surfaces(self):
+        """The surfaces Rook may call now: each registered one at the LAN address its device's own connection came
+        from, while that is fresh. It is synchronous. Before the server starts,
+        the device store is read here once, so a surface registered before a restart is known at once."""
+        if self.registered is None:
+            try:
+                self.registered = {row.device_id: row for row in server.DeviceStore(devices_path()).open().surfaces()}
+            except server.StoreUnavailable:
+                return []
+        found = []
+        for row in self.registered.values():
+            peer = self.server.peer(row.device_id) if self.server else None
+            if not peer and row.peer and row.peer_seen and time.time() - row.peer_seen < server.PEER_FRESH_SECONDS:
+                peer = row.peer  # Seen just before this start, and not yet again.
+            if peer:
+                try:
+                    found.append(surface.Surface(row.device_id, row.name, row.abilities, peer, row.port, row.token))
+                except ValueError:
+                    pass
+        return found
+
+    def surface(self, device_id):
+        """The surface of this device that Rook may call now, or None: none registered, or registered but idle."""
+        return next((found for found in self.surfaces() if found.device_id == device_id), None)
+
+    async def revoke(self, device_id):
+        """Unpair a device: its streams close at once, and its surface goes with it."""
+        revoked = await self.server.revoke_device(device_id)
+        if self.registered is not None:
+            self.registered.pop(device_id, None)
+        return revoked
+
+    async def device_name(self, device_id):
+        """A paired device's name, or "phone"."""
+        try:
+            devices = await asyncio.to_thread(self.server.store.list_devices)
+        except Exception:  # The device store is busy or gone: the request still goes.
+            devices = []
+        return next((device.name for device in devices if device.id == device_id), "phone")
+
+    async def request_label(self, device_id, label, source, images):
+        """(label, shots) for a device's request as it goes to the agent. A device whose surface gives its window and
+        a capture gives its own focused window, and the label then names the device. The images sent with the request
+        follow, and go while Rook may see nothing."""
+        found = None
+        if (here := self.surface(device_id)) and SURFACE_LOOK <= here.abilities:
+            found = await self.c.surface_shots(here)
+        rendered = relay.settings.render(label)
+        if found:
+            first, _, data = found[0].partition("\n")  # Only Rook's own first line is rendered.
+            shots = list(found[1])
+            said = relay.settings.render(DEVICE_SPOKEN_LABEL if source == "spoken" else DEVICE_LABEL) + f" {here.name}."
+        else:
+            first, data, shots = NO_IMAGES, "", []
+            said = rendered[len(NO_IMAGES):].strip() if rendered.startswith(NO_IMAGES) else rendered
+        if images:
+            name = here.name if here else await self.device_name(device_id)
+            if refused := self.c.no_images():
+                first += " " + relay.settings.render(f"{OWNER_START} sent {len(images)} "
+                                                     f"image{'s' * (len(images) > 1)}, dropped since {refused}.")
+            else:
+                sent = relay.settings.render(f"{OWNER} sent from the")
+                listed = " ".join(f"{n} is {image['label'] or 'an image'} {sent} {name}."
+                                  for n, image in enumerate(images, len(shots) + 1))
+                first = first.replace(NO_IMAGES, f"Images: {listed}", 1) if not shots else f"{first} {listed}"
+                shots += [image["data"] for image in images]
+        return f"{first} {said}".rstrip() + (f"\n{data}" if data else ""), shots
+
     def request_state(self, turn):
         conn = journal.reader(self.c.journal.file)
         try:
@@ -689,7 +843,9 @@ class PhoneSession:
 
     async def run_ask(self, device_id, command_id, turn, text, label=PHONE_LABEL, source="typed"):
         """Give a phone's request to the agent. It waits its turn as a typed ask does: the turn lock, then an idle
-        Rook. No screenshot: the desk is not the phone. A stop word cuts the running turn first, as at the desk."""
+        Rook. No screenshot of the desk: the desk is not the device. A device with a surface gives its own window
+        instead (request_label). A stop word cuts the running turn first, as at the desk."""
+        images = self.claim_images(device_id, command_id)  # Claimed now, so a long wait for the turn keeps them.
         try:
             heeded = await self.c.heed_stop(text, client=device_id) if source == "spoken" else None
             if heeded is True:  # A bare stop: nothing goes to the agent.
@@ -705,7 +861,8 @@ class PhoneSession:
                     if self.c.exit.is_set():  # Rook is stopping: its row stays queued, and the next start gives it.
                         self.voice_turns.pop(turn, None)
                         return
-                    if await self.c.submit(text, relay.settings.render(label), (), source=source, note=heeded or None, turn=turn,
+                    sending = await self.request_label(device_id, label, source, images)
+                    if await self.c.submit(text, *sending, source=source, note=heeded or None, turn=turn,
                                            client=device_id) is not False:
                         break
         except Exception as error:  # Its row stays queued, and the next start gives it again.
@@ -762,6 +919,7 @@ class PhoneSession:
         agent, so it never holds Rook up. A server that cannot start leaves Rook working, with one journal line."""
         try:
             store = await asyncio.to_thread(lambda: server.DeviceStore(devices_path()).open())
+            self.registered = {row.device_id: row for row in await asyncio.to_thread(store.surfaces)}
             extra = {"local_token": self.local_presence_token} if desk.IS_MAC else {}
             if os.environ.get(LAN_ENV, "").strip():
                 extra.update(lan=os.environ[LAN_ENV].strip(), lan_port=int(os.environ.get(LAN_PORT_ENV) or 0) or None)
@@ -798,6 +956,7 @@ class PhoneSession:
         for turn in list(self.speech_workers):
             self.stop_speech(turn)
         self.speech_store.clear()
+        self.images.clear()
         if self.server:
             server, self.server = self.server, None
             await server.close()
