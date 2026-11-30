@@ -1017,7 +1017,10 @@ class Antigravity(Harness):
                 self.held_reported = False
                 yield {"type": "rook_held", "active": False, "turn": self.held[1]}
         elif kind == "usage_update":  # The end of one model step: text after it is a new block, as in Claude Code.
-            self.context = update.get("used") or self.context  # Tokens in the session's context now.
+            used = update.get("used")
+            if used and used < self.context:  # agy marks no compaction: its context only shrinks when it compacts.
+                yield {"type": "system", "subtype": "compact_boundary"}
+            self.context = used or self.context  # Tokens in the session's context now.
             spoke = self.texting  # A step that only called a tool, such as command_status, has said nothing yet.
             yield from self.close_text()
             self.spoke_at = time.monotonic() if spoke and self.open and not self.held else None

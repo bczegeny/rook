@@ -1111,6 +1111,9 @@ class Codex(Harness):
                 elif status in ("failed", "cancelled"):
                     self.mcp_statuses[name] = "failed"
             return
+        if method == "thread/compacted":  # Codex compacted the thread: earlier images may be gone.
+            yield {"type": "system", "subtype": "compact_boundary"}
+            return
         if method == "thread/tokenUsage/updated":
             usage = params.get("tokenUsage") or {}
             self.usage = usage
@@ -1167,6 +1170,8 @@ class Codex(Harness):
             yield from self._item_started(params.get("item") or {})
             return
         if method == "item/completed":
+            if (params.get("item") or {}).get("type") == "contextCompaction":  # The newer form of thread/compacted.
+                yield {"type": "system", "subtype": "compact_boundary"}
             if self._is_stale_turn(turn_id):
                 return
             yield from self._item_completed(params.get("item") or {})

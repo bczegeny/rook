@@ -294,6 +294,8 @@ class Pi(Harness):
                 call = update.get("toolCall") or {}
                 if call.get("name") != CODEMODE:
                     yield tool_use(call.get("id"), call.get("name"), call.get("arguments"))
+        elif kind in ("compaction_end", "auto_compaction_end"):  # Pi compacted: earlier images may be gone.
+            yield {"type": "system", "subtype": "compact_boundary"}
         elif kind == "message_end" and (event.get("message") or {}).get("role") == "assistant":
             message = event["message"]
             yield from self.close_text()

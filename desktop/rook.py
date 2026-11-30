@@ -3617,6 +3617,8 @@ class Companion:
                 self.t3_status = next((server.get("status") for server in message.get("mcp_servers") or ()
                                        if server.get("name") == "t3"), None)
                 self.log("t3_tools", status=self.t3_status)
+            elif kind == "system" and message.get("subtype") == "compact_boundary":  # Older history, images too, is gone.
+                self.frame_sent = None
             elif kind == "result":
                 self.clear_thought_state()
                 completed = message.get("user_message_uuids") or [message.get("user_message_uuid")]
@@ -10110,6 +10112,27 @@ def check_agent():
                 c.interrupt()
                 await shot_turn(b"\xff\xd8 frame B")
                 assert len(sent()[0]) == 1
+                # A compaction may drop earlier images, on each agent's own signal: the next frame goes again.
+
+                async def compacted(_):
+                    yield {"type": "system", "subtype": "compact_boundary"}
+                c.harness.read, c.agent.stdout = compacted, None
+                await c.read_stream()
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1
+                boundary = {"type": "system", "subtype": "compact_boundary"}
+                for kind, signals in (
+                        ("antigravity", [{"method": "session/update", "params": {"update": {
+                            "sessionUpdate": "usage_update", "used": used}}} for used in (90000, 120000, 30000)]),
+                        ("codex", [{"method": "thread/compacted", "params": {"threadId": "thr-1", "turnId": "t"}},
+                                   {"method": "item/completed", "params": {"threadId": "thr-1", "turnId": "t", "item": {
+                                       "type": "contextCompaction", "id": "cc"}}}]),
+                        ("pi", [{"type": "compaction_end", "reason": "threshold", "aborted": False},
+                                {"type": "auto_compaction_end"}])):
+                    other, _, _ = await start_session(kind)
+                    marks = [[message for message in other.harness.handle(signal) if message == boundary]
+                             for signal in signals]
+                    assert marks == ([[], [], [boundary]] if kind == "antigravity" else [[boundary]] * 2), (kind, marks)
                 # The roster's refresh waits while the owner uses Rook or the game has focus.
                 c.__dict__.update(pending_turns=set(), cut_waiting=None, voice_id=None, recording=False,
                                   talking=lambda: False, capture_finished=asyncio.Event(), stopping=lambda: False)

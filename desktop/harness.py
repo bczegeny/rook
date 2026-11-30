@@ -19,6 +19,7 @@ below, and Rook reads nothing else. A key marked "required" is read with [] and 
 | {"type": "user", "message": {"content": [...]}} | tool_result blocks: tool_use_id, content (a string or a list of {"type": "text", "text"}), is_error | A kept call's result goes to watch.delegation, which adds the thread to the watch list. |
 | {"type": "control_request", "request_id", "request": {...}} | request (required): subtype "can_use_tool", tool_name (required), input; input.questions for AskUserQuestion | Shows the permission card. The answer comes back through permit() with this whole message. |
 | {"type": "control_cancel_request", "request_id"} | request_id | Drops the card of that ask. |
+| {"type": "system", "subtype": "compact_boundary"} | none | The agent compacted its history, so earlier screenshots may be gone: the next one goes again. |
 | {"type": "thought", "text"} | text | Optional opt-in live thought chunk (never answer text). Spoken only when `speak_thoughts` enables thought narration on an owner-initiated turn. |
 | The end of the stream | | The agent closed: Rook ends its turns and starts a new agent at the next turn. |
 
