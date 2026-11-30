@@ -5631,7 +5631,8 @@ class Companion:
         else:
             self.held_notices.pop(key, None)
         timers = [n for n in self.held_notices.values() if n.get("kind") == "timer"]
-        chosen = timers[0] if timers else next(iter(self.held_notices.values()), None)
+        # A timer first, then delivery's own mark, which it reads afresh on every pass, then any other.
+        chosen = timers[0] if timers else self.held_notices.get("deliver") or next(iter(self.held_notices.values()), None)
         if chosen != self.held_waiting:
             self.held_waiting = chosen
             waiting = hold_mark(chosen["reason"], chosen["kind"] == "timer")[0] if chosen else ""
@@ -5649,6 +5650,8 @@ class Companion:
             mail = await asyncio.wait_for(self.mail(held_mail, time.time()), MAILBOX_SECONDS)
         except TimeoutError:
             mail = None
+        if mail and not mail[0]:  # The focus ended, maybe outside Rook: its mark goes.
+            self.clear_held_notice("focus")
         return {"held": self.held_items(mail), "mailbox": mail is not None}
 
     def dark_states(self):
@@ -8102,6 +8105,10 @@ class Companion:
         while True:
             await asyncio.sleep(NUDGE_TICK_SECONDS)
             try:
+                if "focus" in (self.held_notices or {}):  # A focus that ended outside Rook takes its mark along.
+                    focus = await self.mail(mailbox.focus_get)
+                    if focus is None and not self.mailbox_down:
+                        self.clear_held_notice("focus")
                 await self.nudge()
             except Exception as exc:
                 self.log("nudge_error", error=repr(exc))
@@ -15125,6 +15132,13 @@ def check_mailbox():
         call[0] = []
         await until(lambda: "WAITING FOR YOUR FOCUS" in marks and c.inbox.empty() and c.deliver_head is None)
         assert not any("Off-track news." in text for text in sent), sent[-1]
+        call[0] = [{"binary": "chromium"}]  # A live reason wins over the focus mark, and the focus mark comes back after.
+        c.inbox.put_nowait(("status", "A note during the focus."))
+        await until(lambda: marks[-1:] == ["WAITING FOR YOUR CALL"])
+        call[0] = []
+        await until(lambda: "A note during the focus." in sent[-1])
+        await answered()
+        assert marks[-1] == "WAITING FOR YOUR FOCUS", marks
         assert c.dark_request("on", json.dumps({"until": None}))["ok"]
         status = await c.request("dark status", "")
         assert [(row["kind"], row["reason"]) for row in status["held"]] == [("mailbox", "dark")], status
@@ -15133,9 +15147,8 @@ def check_mailbox():
         await until(lambda: "You are back online" in sent[-1])
         await answered()
         assert [row[:2] for row in await held()] == [("mailbox", "focus")], await held()
-        mailbox.focus_clear()
-        await c.submit("Anything else?", source="typed")  # His turn learns the focus ended: the mark goes.
-        await answered("The side branch waited.")
+        mailbox.focus_clear()  # Outside Rook, as relay.py does: the next read finds it ended, and the mark goes.
+        await c.request("held", "")
         assert marks[-1] == "", marks
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
