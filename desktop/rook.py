@@ -11894,9 +11894,11 @@ def check_agent():
         (base / "agents").mkdir()
         (base / "agents/AGENTS.md").write_text("Global rule.\n")
         (fake_claude / "CLAUDE.md").symlink_to(base / "agents/AGENTS.md")
+        (base / "agents/rules").mkdir()  # A rules folder that is a link: Claude Code reads it by its target too.
+        (fake_claude / "rules").symlink_to(base / "agents/rules")
         excluded = harness.claude_settings_data(fake_claude, ())["claudeMdExcludes"]
         assert excluded == [str(fake_claude / "CLAUDE.md"), str((base / "agents/AGENTS.md").resolve()),
-                            str(fake_claude / "rules/**")], excluded
+                            str(fake_claude / "rules/**"), str((base / "agents/rules").resolve()) + "/**"], excluded
         # One unreadable skill folder is skipped without dropping the rest of the listing.
         if os.geteuid() != 0:
             locked = fake_claude / "skills/locked"
