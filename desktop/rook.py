@@ -508,7 +508,46 @@ HELD_ITEM_VISIBLE_SECONDS = 5 * 60
 SHORT_TIMER_SECONDS = 120
 SHORT_TIMER_STALE_SECONDS = 5 * 60
 HOLD_REASONS = {"away": f"{OWNER} is away", "busy": "Rook is busy", "microphone": "on a call", "video": "a video is playing",
-                "plugin": "a fight in a game"}
+                "plugin": "a plugin's hold", "dark": "dark or holding updates", "focus": "a focus lock"}
+# The waiting mark's words by hold reason: the overlay's label, then the end of the phone's and the panel's sentence. A
+# plugin's hold carries no words of its own, and "the fight" is true only for the game's, so it shows the plain words.
+HOLD_MARKS = {"away": ("WAITING FOR YOU", " until you're back"), "busy": ("FINISHING FIRST", " until I finish this"),
+              "microphone": ("WAITING FOR YOUR CALL", " until your call ends"),
+              "video": ("WAITING FOR YOUR VIDEO", " until your video ends"),
+              "dark": ("QUIET FOR NOW", " until you turn dark mode off"),
+              "focus": ("WAITING FOR YOUR FOCUS", " until your focus hold ends")}
+
+
+def hold_mark(reason, timer=False):
+    """(overlay label, phone and panel label) of the waiting mark for a hold reason, for an update or a timer."""
+    overlay, until = HOLD_MARKS.get(reason, ("WAITING", ""))
+    return f"TIMER {overlay}" if timer else overlay, f"{'Your timer' if timer else 'An update'} is waiting{until}."
+
+
+def hold_reason(event, stale=False, dark=False, here=True, busy=(), gap=0, plugin=False, mic=(), video=()):
+    """What delivery does now with an unprompted turn of this event, from plain values: None hands it over, "stale"
+    drops it, "gap" waits out the pause after Rook's speech, and any other answer is the HOLD_REASONS key it waits for.
+    The order is the order of the checks. deliver_one reads each value only while every one before it is clear, so a
+    value it did not read keeps its clear default. stale: an event past its EVENT_STALE_SECONDS. mic: the callers
+    of a call, or None when the read failed. plugin and video: read only for the turns they may hold."""
+    if stale:
+        return "stale"
+    if dark and event != "timer":  # A task timer runs while dark.
+        return "dark"
+    for reason, on in (("away", not here), ("busy", busy), ("gap", gap), ("plugin", plugin),
+                       ("microphone", mic or mic is None and event != "timer"), ("video", video)):
+        if on:
+            return reason
+    return None
+
+
+def rides_along(event, held_by, dark=False, focus=False, needs_read=False):
+    """Whether a held turn goes with the owner's own spoken or typed turn, from plain values: only news (BATCHED) that
+    nothing but a call holds (held_by). Never while dark or holding updates, or before the turn that ends them. Never a
+    thread message while a focus lock is set, which holds unrelated ones on its own. Never watcher news its hand-over
+    must read fresh or drop as stale (needs_read)."""
+    return (not dark and held_by == "microphone" and event in BATCHED and not needs_read
+            and not (focus and event in ("watch", "inbox")))
 
 
 # The overlay's form for a Bash command, by the program it starts. Only the key reaches the overlay, never the command.
@@ -1999,6 +2038,13 @@ def item_ids(entries):
     return ids
 
 
+def news_body(items, now):
+    """Each message that waited, as it came, with the time it came in: (arrived, event, text, extra) entries."""
+    return "\n\n".join(  # Each message passes as it is.
+        f"Message {n} came in at {relay.time_of_day(arrived)}, {relay.span(now - arrived)} "
+        f"ago. {relay.settings.render(LABELS[event])}\n{text}" for n, (arrived, event, text, _) in enumerate(items, 1))
+
+
 def checkin_line(due, more, now):
     """The check-in line: the due items by name, and only a count of the rest. A repeat says it is a reminder."""
     parts = []
@@ -2211,10 +2257,14 @@ class Inbox(asyncio.Queue):
     def take(self, events):
         """Remove and return (time, item) for every queued turn of these events, in queue order. The rest stay queued
         in their order, and every kept entry stays durable until delivered."""
+        return self.take_where(lambda entry: entry[1][0] in events)
+
+    def take_where(self, predicate):
+        """Remove and return (time, item) for every queued turn that predicate takes, as take does."""
         taken, rest = [], []
         while not self.empty():
             entry = self.get_nowait()
-            (taken if entry[1][0] in events else rest).append(entry)
+            (taken if predicate(entry) else rest).append(entry)
         for entry in rest:
             super().put_nowait(entry)
         return taken
@@ -2492,6 +2542,10 @@ class Companion:
     held_timers = ()  # (arrived, text) -> timer metadata for due task timers waiting in inbox; a dict in __init__.
     cancelled_inbox = ()  # (arrived, text) of held task timers cancelled before delivery; a set in __init__.
     deliver_hold_reason = None  # Current hold reason in deliver_one, for relay.py timer list.
+    # What holds the turn deliver_one has, and the queue behind it: its last hold reason other than busy, which the
+    # owner's own use of Rook causes. None from the moment its holds pass.
+    deliver_held_by = None
+    deliver_head = None  # (time, item) of the turn deliver_one has, or None. None while it runs means the owner's turn took it.
     timer_tick_at = 0.0  # Wall-clock time of the last run_timers tick; initialized to self.started.
     last_matt_wall = 0.0  # Wall-clock time of the owner's latest desk request, for releasing video-held updates.
     matt_turn_seq = 0  # Counter incremented on each desk request from the owner.
@@ -3390,6 +3444,10 @@ class Companion:
         elif source in ("spoken", "typed") and not client:  # Dark or holding: the owner's turn still keeps a focus alive.
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.mail(mailbox.focus_touch), MAILBOX_SECONDS)
+        focus = True  # Unread, a focus lock counts as set, so no thread message goes along that the lock would hold.
+        if source in ("spoken", "typed") and not self.dark and not client and self.deliver_held_by == "microphone":
+            with contextlib.suppress(TimeoutError):  # Only while a call holds news that may go along.
+                focus = bool(await asyncio.wait_for(self.mail(mailbox.focus_get), MAILBOX_SECONDS))
         if not self.agent or self.agent.returncode is not None:
             await self.launch_agent()
         # A question sent during the warm-up can be folded into it and lost. Wait for it to end.
@@ -3423,6 +3481,10 @@ class Companion:
             owed = owed_read if owed_read is not None or not self.journal else NO_NOTICES
             if mail:
                 carried = mail[1] + carried
+        # News a call holds goes along too, taken with no await, as the report is, and delivered with this turn's row.
+        riding = (self.take_along(focus) if source in ("spoken", "typed") and not self.dark and not client
+                  and self.deliver_held_by == "microphone" else [])
+        inbox_entries = [*inbox_entries, *((at, event, text) for at, event, text, _ in riding)]
         if client and self.pending_turns:  # A spoken turn or an event started in an await above.
             if prefs_update:  # The next turn carries the preferences update instead.
                 self.prefs_stamp = prefs_before
@@ -3515,6 +3577,14 @@ class Companion:
             self.silenced_at = None
         if note:
             now += "\n" + note
+        if riding:  # Before the lines read afresh, so a turn given again still carries them.
+            count = len(riding)
+            now += "\n" + relay.settings.render(
+                f"{relay.words(count).capitalize()} message{'s' if count != 1 else ''} waited while a call held your "
+                f"voice, and {'go' if count != 1 else 'goes'} with {OWNER}'s request now. Answer {pn('his')} request, the "
+                f"last part of this turn, first. Then tell {pn('him')} in a sentence or two what still needs {pn('him')} "
+                f"from {'them' if count != 1 else 'it'}, first what needs {pn('him')}, then the updates. Say nothing "
+                "about what is already settled.") + "\n\n" + news_body(riding, time.time()) + "\n"
         if self.missed_events and source in ("spoken", "typed"):
             count = self.missed_events
             now += (f"\n{relay.words(count).capitalize()} game event{'s' if count != 1 else ''} went unspoken while "
@@ -3526,6 +3596,11 @@ class Companion:
         if directory := self.roster_lines():
             now += "\n" + directory
         once = now[extras:].strip("\n")  # The lines below are read afresh by a turn given again.
+        if source in ("spoken", "typed") and (on_hold := self.held_items()):  # Only when something is held.
+            now += "\n" + relay.settings.render(
+                f"Held, not yet told to {OWNER}, oldest first. Bring them up only when {OWNER} asks what you hold:") + "".join(
+                f"\n- {row['summary']}, since {relay.time_of_day(row['since'])}: "
+                + relay.settings.render(HOLD_REASONS.get(row["reason"], "waiting")) + "." for row in on_hold)
         if lines:
             now += "\n" + lines
         if prefs_update:
@@ -3543,6 +3618,10 @@ class Companion:
         self.journal_write("handed", self.latest_turn)
         self.agent_heard_at = time.monotonic()
         self.carry(carried, release=release, notices=owed[3] if owed else (), told=[] if release else checkin_ids)
+        if riding:  # Heard to its end, it counts one mention of each item, as a batch does.
+            self.news_told(riding, None)
+            self.log("held_along", turn=self.latest_turn, items=[{"event": event, "arrived": round(at)}
+                                                                 for at, event, _, _ in riding])
         if source == "startup" or report is not None:
             self.record_agent_told()
 
@@ -4873,7 +4952,7 @@ class Companion:
         companion_screen = relay.companion_screen_in_force(saved)[0]
         self.companion_screen_on = companion_screen != "off"  # The companion stage's panel shows what a running tool works on.
         if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.gone_dark() or self.held_waiting):
-            waiting = ("TIMER WAITING" if self.held_waiting["kind"] == "timer" else "WAITING") if self.held_waiting else ""
+            waiting = hold_mark(self.held_waiting["reason"], self.held_waiting["kind"] == "timer")[0] if self.held_waiting else ""
             send(self.overlay, {**({"font": font} if font else {}), **({"light_dust": dust} if dust else {}),
                                 **({"pack": theme_pack} if theme_pack else {}),
                                 "stage": stage == "on", "companion_screen": None if companion_screen == "off" else companion_screen,
@@ -5175,6 +5254,8 @@ class Companion:
             return await self.reload_overlay(token)
         if verb == "render":
             return await self.render_request(body)
+        if verb == "held":  # relay.py status: what waits to be told, and why. It reads only.
+            return self.held_items()
         if verb == "probe":  # relay.py verify: checks that must run in Rook's own process. They read only.
             if arg == "agent":
                 state, sentence = await asyncio.to_thread(self.harness.signin_status)
@@ -5446,13 +5527,65 @@ class Companion:
         chosen = timers[0] if timers else next(iter(self.held_notices.values()), None)
         if chosen != self.held_waiting:
             self.held_waiting = chosen
-            waiting = ("TIMER WAITING" if chosen["kind"] == "timer" else "WAITING") if chosen else ""
+            waiting = hold_mark(chosen["reason"], chosen["kind"] == "timer")[0] if chosen else ""
             self.show(None, waiting=waiting)
             if getattr(self, "phone", None):
                 self.phone.live("state", {"held": chosen})
 
     def clear_held_notice(self, key):
         self.set_held_notice(key, None)
+
+    def held_items(self):
+        """Everything held for delivery now, oldest first, as {"kind", "since", "reason", "summary"}: the turn's event,
+        the time it came in, a HOLD_REASONS key and a few words. The turn delivery has and the queue behind it wait for
+        what holds that turn, or for dark; what dark holds waits for dark; a show waits for its focus lock; a timer due
+        during a call waits for the call. A turn that waits for nothing but its hand-over is not held. It changes
+        nothing."""
+        reason, inbox = self.deliver_held_by or self.deliver_hold_reason, getattr(self, "inbox", None)
+        queue = [*([self.deliver_head] if self.deliver_head else []), *(inbox.entries() if inbox else ())] if reason else []
+        waiting = [(at, item, "dark" if self.dark and item[0] != "timer" else reason) for at, item in queue]
+        waiting += [(at, item, "dark") for at, item in getattr(self, "dark_held", ())]
+        waiting += [(at, item, "focus") for at, item in self.shows_held]
+        rows = [{"kind": item[0], "since": at, "reason": why, "summary": self.held_summary(*item[:2], item[2:])}
+                for at, item, why in waiting]
+        rows += [{"kind": "timer", "since": timer["due"], "reason": "microphone",
+                  "summary": f"Timer \"{timer['label']}\"" if timer.get("label") else "A timer"}
+                 for timer in getattr(self, "timers", ()) if timer.get("call")]
+        return sorted(rows, key=lambda row: row["since"])
+
+    def event_stale(self, seen):
+        """Whether an event seen at this wall-clock time is past the game part's EVENT_STALE_SECONDS. With no game part
+        there is no such rule here, so it never is."""
+        return bool(self.game) and time.time() - seen > self.game.EVENT_STALE_SECONDS
+
+    def held_summary(self, event, text, extra):
+        """A few words that say what a held turn is, from its kind and its thread, never its content."""
+        source = (extra[2] if len(extra) > 2 else None) if event == "watch" else (extra[0] if extra else None)
+        source = show_source(text) if event == "show" else source if isinstance(source, dict) else {}
+        thread = source.get("thread")
+        title = thread and (source.get("title") or self.listed(source)
+                            or (self.watched_title(source) if getattr(self, "watcher", None) else None))
+        named = f"thread \"{title}\"" if title else f"thread {thread}" if thread else "a thread"
+        return {"inbox": f"A message from {named}", "watch": f"News of {named}", "show": f"A picture or video from {named}",
+                "status": "A note from Rook about its own parts", "timer": "A task timer",
+                "event": "An event from the game or a plugin",
+                "startup": "Rook's startup report", "nudge": "A reminder of something that waits",
+                "back": "The note that Rook is back online"}.get(event, "A message")
+
+    def take_along(self, focus=True):
+        """Take, with no await, the held news that goes with the owner's own turn by rides_along: the turn delivery has,
+        and the queue behind it. Return their (arrived, event, text, extra), oldest first."""
+        def rides(entry):
+            event, text, *extra = entry[1]
+            needs_read = event == "watch" and (media.is_blocked_agent(event, text, extra)
+                                               or time.time() - extra[0] > WATCH_STALE_SECONDS)
+            return rides_along(event, self.deliver_held_by, bool(self.dark or getattr(self, "dark_ended", None)), focus,
+                               needs_read)
+        taken = []
+        if self.deliver_head and rides(self.deliver_head):
+            taken, self.deliver_head = [self.deliver_head], None  # deliver_one sees it gone and lets it go.
+        taken += self.inbox.take_where(rides)
+        return sorted(((at, item[0], item[1], list(item[2:])) for at, item in taken), key=lambda entry: entry[0])
 
     def _held_inbox_timers(self):
         """Due task timers waiting in the inbox queue or delivery loop, as timer dicts for list and cancel."""
@@ -5580,7 +5713,8 @@ class Companion:
     def dark_request(self, command, body):
         """relay.py dark on, hold, and status. on or hold while dark or holding replaces the end time and the mode."""
         if command == "status":
-            return {"ok": True, "dark": self.dark}
+            return {"ok": True, "dark": self.dark, "held": [{**row, "why": relay.settings.render(HOLD_REASONS.get(
+                row["reason"], "waiting"))} for row in self.held_items()]}
         if command not in ("on", "hold"):
             return {"ok": False, "error": f"Unknown dark request {command!r}."}
         try:
@@ -5750,7 +5884,7 @@ class Companion:
                 self.set_held_notice("call_timers", {
                     "kind": "timer",
                     "reason": "microphone",
-                    "label": f"Timer due at {relay.time_of_day(first['due'])}, waiting for your call to end.",
+                    "label": hold_mark("microphone", timer=True)[1],
                     "since": first["due"],
                 })
             elif not still_held:
@@ -7725,7 +7859,8 @@ class Companion:
         blocked = media.is_blocked_agent(event, text, extra)  # Goes ahead of routine news, and is never buried.
         video_wait_seq, video_held_since, media_checked_at = None, None, 0.0
         expire_backoff, expire_next_at, expire_fail_logged = 0.0, 0.0, False
-        hold_surfaced = False
+        hold_surfaced, shown, facts = False, None, {}
+        self.deliver_head = (arrived, (event, text, *extra))
         if event == "startup":
             self.held_note = text  # A spoken or typed request takes the report along, in submit.
             startup_owed = await self.owed()  # Read before the turn lock, so no await comes inside it.
@@ -7739,22 +7874,34 @@ class Companion:
                 why = reason
                 self.log("turn_waiting", item=event, reason=reason, **details)
 
+        def clear():
+            """Whether the values read so far let the turn go, so the next one is read."""
+            return hold_reason(event, **facts) is None
+
         def note_hold(reason):
-            """Surface a waiting mark on presence and phone plus one journal line once a hold passes its bound."""
-            nonlocal hold_surfaced
+            """Surface a waiting mark on presence and phone plus one journal line once a hold passes its bound. The mark
+            follows each change of reason. None: the holds passed, and the mark clears."""
+            nonlocal hold_surfaced, shown
             self.deliver_hold_reason = reason
+            if reason != "busy":
+                self.deliver_held_by = reason
+            if reason is None:
+                if shown:
+                    shown = None
+                    self.clear_held_notice("deliver")
+                return
             waited = time.monotonic() - started
             bound = self.held_timer_visible_seconds if event == "timer" else self.held_item_visible_seconds
-            if not hold_surfaced and waited >= bound:
-                hold_surfaced = True
-                human = HOLD_REASONS.get(reason, reason)
-                label = f"Timer waiting ({human})." if event == "timer" else f"Update waiting ({human})."
+            if reason != shown and waited >= bound:
+                shown = reason
                 self.set_held_notice("deliver", {
                     "kind": "timer" if event == "timer" else "item",
                     "reason": reason,
-                    "label": label,
+                    "label": hold_mark(reason, event == "timer")[1],
                     "since": arrived,
                 })
+            if not hold_surfaced and waited >= bound:
+                hold_surfaced = True
                 print(f"rook: held {event} for {round(waited)} s ({reason})", file=sys.stderr)
                 self.log("hold_visible", item=event, reason=reason, seconds=round(waited))
 
@@ -7767,17 +7914,67 @@ class Companion:
                     return False
                 if event == "startup" and self.held_note is None:
                     return False  # The owner's request took the report along.
-                if self.dark and event != "timer":  # A task timer runs while dark; everything else is held.
+                # hold_reason decides from the values read so far. Each value is read only while those before it let the
+                # turn go, so no read runs for a turn that already waits.
+                facts = {"stale": event == "event" and self.event_stale(extra[1]),
+                         "dark": bool(self.dark)}
+                if clear():
+                    # Outside the turn lock, so the owner's own requests never wait for this turn. The lock is read at most
+                    # once a second here, while the turn waits; the check at the hand-over below reads it again.
+                    if probed_at is None or time.monotonic() - probed_at >= 1:
+                        probed_at, locked = time.monotonic(), await self.screen_locked()
+                    facts["here"] = self.matt_here(locked)
+                if clear() and held_since is not None:
+                    held += time.monotonic() - held_since
+                    held_since, self.holding, self.back_at = None, False, time.time()
+                    self.log("turn_released", item=event, held=round(held))
+                if clear():
+                    facts["busy"] = busy = self.busy_with(quiet=True)
+                if clear():
+                    facts["gap"] = self.speech_gap()  # A pause the owner can answer in, by design, so it gets no log row.
+                if clear() and not urgent and event != "timer" and time.monotonic() - started < PLUGIN_HOLD_SECONDS:
+                    facts["plugin"] = await self.plugin_hold()
+                if clear():
+                    # Rook speaks unprompted only when no real call holds the microphone.
+                    # A timed-out or failed read counts as no call for timers, and as a call for every other event.
+                    facts["mic"] = callers = await self.microphone_busy(MEDIA_MIC_SECONDS)
+                # A routine unprompted turn waits while a video plays, until it pauses/stops, the owner speaks, or the bound expires.
+                # All D-Bus media reads and pauses happen here, outside turn_lock, so typed/phone requests never wait on D-Bus.
+                video_released = (self.last_matt_wall > arrived
+                                  or (video_wait_seq is not None and self.matt_turn_seq > video_wait_seq))
+                paused_entries = []
+                if clear() and urgent:
+                    media_state = await self.media_attention()
+                    to_pause = [p for p in media_state["videos"] if p.get("can_pause", True)]
+                    if to_pause:
+                        paused_entries = await self.pause_players(to_pause)
+                elif clear() and not video_released:
+                    media_state = await self.media_attention()
+                    media_checked_at = time.monotonic()
+                    facts["video"] = media_state["videos"]
+                    if not media_state["videos"]:
+                        video_held_since = None
+                        expire_backoff, expire_next_at, expire_fail_logged = 0.0, 0.0, False
+                reason = hold_reason(event, **facts)
+                if self.deliver_head is None:  # The owner's own turn took it along while it waited, in submit.
+                    if paused_entries:
+                        await self.resume_paused_players(paused_entries)
+                    if why:
+                        self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
+                                 along=True)
+                    return False
+                if reason == "stale":  # A game event that waited too long, itself or in the queue, never blocks the rest.
+                    if self.call_seen_at >= extra[1]:  # It waited behind a call: the owner's next request says so.
+                        self.missed_events += 1
+                    self.log("event_dropped", reason="stale", waited=round(time.time() - extra[1], 1))
+                    return False
+                if reason == "dark":  # A task timer runs while dark; everything else is held.
                     if event == "nudge":  # A nudge is never held: the next quiet moment after dark brings it again.
                         return False
                     if event == "startup":
                         self.held_note = None
                     return "dark"
-                # Outside the turn lock, so the owner's own requests never wait for this turn. The lock is read at most once a
-                # second here, while the turn waits; the check at the hand-over below reads it again.
-                if probed_at is None or time.monotonic() - probed_at >= 1:
-                    probed_at, locked = time.monotonic(), await self.screen_locked()
-                if not self.matt_here(locked):
+                if reason == "away":
                     if event == "nudge":  # A nudge never waits through an absence; the next quiet moment brings it again.
                         return False
                     if held_since is None:
@@ -7790,31 +7987,23 @@ class Companion:
                     note_hold("away")
                     await asyncio.sleep(1)
                     continue
-                if held_since is not None:
-                    held += time.monotonic() - held_since
-                    held_since, self.holding, self.back_at = None, False, time.time()
-                    self.log("turn_released", item=event, held=round(held))
                 # ponytail: polls four times a second; an idle event would avoid the polling.
-                if busy := self.busy_with(quiet=True):
+                if reason == "busy":
                     waiting("busy", busy=busy)
                     note_hold("busy")
                     await asyncio.sleep(0.25)
                     continue
-                if self.speech_gap():  # A pause the owner can answer in, by design, so it gets no log row.
+                if reason == "gap":
                     await asyncio.sleep(0.25)
                     continue
-                if (not urgent and event != "timer" and time.monotonic() - started < PLUGIN_HOLD_SECONDS
-                        and await self.plugin_hold()):
+                if reason == "plugin":
                     waiting("plugin")
                     note_hold("plugin")
                     if not blocked and self.inbox.has_urgent(ahead):
                         return "yield"
                     await asyncio.sleep(1)
                     continue
-                # Rook speaks unprompted only when no real call holds the microphone.
-                # A timed-out or failed read counts as no call for timers, and as a call for every other event.
-                callers = await self.microphone_busy(MEDIA_MIC_SECONDS)
-                if callers or (callers is None and event != "timer"):
+                if reason == "microphone":
                     waiting("microphone", **({"callers": callers} if callers else {"unknown": True}))
                     note_hold("microphone")
                     if callers:
@@ -7825,48 +8014,34 @@ class Companion:
                         return "yield"
                     await asyncio.sleep(1)
                     continue
-                # A routine unprompted turn waits while a video plays, until it pauses/stops, the owner speaks, or the bound expires.
-                # All D-Bus media reads and pauses happen here, outside turn_lock, so typed/phone requests never wait on D-Bus.
-                video_released = (self.last_matt_wall > arrived
-                                  or (video_wait_seq is not None and self.matt_turn_seq > video_wait_seq))
-                paused_entries = []
-                if urgent:
-                    media_state = await self.media_attention()
-                    to_pause = [p for p in media_state["videos"] if p.get("can_pause", True)]
-                    if to_pause:
-                        paused_entries = await self.pause_players(to_pause)
-                elif not video_released:
-                    media_state = await self.media_attention()
-                    media_checked_at = time.monotonic()
-                    if media_state["videos"]:
-                        if event == "nudge":  # A nudge never waits on a video: the next quiet moment brings it again.
+                if reason == "video":
+                    if event == "nudge":  # A nudge never waits on a video: the next quiet moment brings it again.
+                        return False
+                    if video_wait_seq is None:
+                        video_wait_seq = self.matt_turn_seq
+                    if video_held_since is None:
+                        video_held_since = time.monotonic()
+                    now_mono = time.monotonic()
+                    video_waited = now_mono - video_held_since
+                    # A blocked agent waits for the video to pause, or the owner to speak, and never expires into
+                    # a held update.
+                    if not blocked and video_waited >= self.video_hold_seconds and now_mono >= expire_next_at:
+                        if await self.expire_video_hold(arrived, event, text, extra, video_waited,
+                                                        log_failure=not expire_fail_logged):
                             return False
-                        if video_wait_seq is None:
-                            video_wait_seq = self.matt_turn_seq
-                        if video_held_since is None:
-                            video_held_since = time.monotonic()
-                        now_mono = time.monotonic()
-                        video_waited = now_mono - video_held_since
-                        # A blocked agent waits for the video to pause, or the owner to speak, and never expires into
-                        # a held update.
-                        if not blocked and video_waited >= self.video_hold_seconds and now_mono >= expire_next_at:
-                            if await self.expire_video_hold(arrived, event, text, extra, video_waited,
-                                                            log_failure=not expire_fail_logged):
-                                return False
-                            expire_fail_logged = True
-                            expire_backoff = min(30.0, 1.0 if expire_backoff <= 0.0 else expire_backoff * 2.0)
-                            expire_next_at = time.monotonic() + expire_backoff
-                        waiting("video", players=[p["name"] for p in media_state["videos"]])
-                        note_hold("video")
-                        if (self.inbox.has_urgent(lambda e: media.is_urgent(e[1][0], e[1][1], e[1][2:]))
-                                or (not blocked and self.inbox.has_urgent(ahead))):
-                            return "yield"
-                        sleep_s = (1.0 if video_waited >= self.video_hold_seconds
-                                   else min(1.0, max(0.05, self.video_hold_seconds - video_waited)))
-                        await asyncio.sleep(sleep_s)
-                        continue
-                    video_held_since = None
-                    expire_backoff, expire_next_at, expire_fail_logged = 0.0, 0.0, False
+                        expire_fail_logged = True
+                        expire_backoff = min(30.0, 1.0 if expire_backoff <= 0.0 else expire_backoff * 2.0)
+                        expire_next_at = time.monotonic() + expire_backoff
+                    waiting("video", players=[p["name"] for p in media_state["videos"]])
+                    note_hold("video")
+                    if (self.inbox.has_urgent(lambda e: media.is_urgent(e[1][0], e[1][1], e[1][2:]))
+                            or (not blocked and self.inbox.has_urgent(ahead))):
+                        return "yield"
+                    sleep_s = (1.0 if video_waited >= self.video_hold_seconds
+                               else min(1.0, max(0.05, self.video_hold_seconds - video_waited)))
+                    await asyncio.sleep(sleep_s)
+                    continue
+                note_hold(None)  # Its holds passed: the mark clears, and the owner's turn no longer takes it.
                 if blocked and event == "watch" and not await self.watcher.still_blocked(extra[2]):
                     self.log("watch_dropped", reason="answered", text=text[:200])
                     extra[1]()  # The wait ended meanwhile, so its news is dropped unheard. Read outside the turn lock.
@@ -7902,8 +8077,7 @@ class Companion:
                                                 if was_locked else f"{OWNER_START} pressed a key just now", self.agent_note, self.log,
                                                 mail, owed)
                             extra = [mail[1] if mail else [], owed[3] if owed else []]
-                        if (event == "event" and time.time() - extra[1] > self.game.EVENT_STALE_SECONDS
-                                and self.call_seen_at >= extra[1]):
+                        if event == "event" and self.event_stale(extra[1]) and self.call_seen_at >= extra[1]:
                             # It waited behind a call, itself or in the queue, and is dropped as stale below. The owner's next
                             # request mentions the count.
                             self.missed_events += 1
@@ -7943,7 +8117,7 @@ class Companion:
                     return False
                 continue
         finally:
-            self.deliver_hold_reason = None
+            self.deliver_hold_reason = self.deliver_held_by = self.deliver_head = None
             self.clear_held_notice("deliver")
 
     def save_presence(self, force=False):
@@ -8046,9 +8220,7 @@ class Companion:
         when dark or a hold on updates ended, else None."""
         now = time.time()
         count = len(items)
-        body = "\n\n".join(  # Each message passes as it is.
-            f"Message {n} came in at {relay.time_of_day(arrived)}, {relay.span(now - arrived)} "
-            f"ago. {relay.settings.render(LABELS[event])}\n{text}" for n, (arrived, event, text, _) in enumerate(items, 1))
+        body = news_body(items, now)
         if back:
             span = f"from {relay.time_of_day(back[0])} to {relay.time_of_day(back[1])}"
             began, was, ok = ((f"You no longer hold updates. You held them {span}", "you held updates", "nothing")
@@ -8094,7 +8266,7 @@ class Companion:
         if event == "event":  # --wow: a game event, with its images and the time it was seen.
             shots, seen = extra
             age = time.time() - seen  # A wall-clock time counts a suspend.
-            if age > self.game.EVENT_STALE_SECONDS:
+            if self.event_stale(seen):
                 self.log("event_dropped", reason="stale", waited=round(age, 1))
                 return False
             await self.submit(text, relay.settings.render(self.game.EVENT_LABEL), shots, source=event, note=note)
@@ -18889,7 +19061,7 @@ def check_media():
                                      timeout=3.0, label="call-held timer visible")
                     await asyncio.sleep(1.1)  # Second tick must not spam a second journal line per timer.
                 assert not said and not sent, (said, sent)
-                assert any(f.get("waiting") == "TIMER WAITING" for _, f in shown_overlay), shown_overlay
+                assert any(f.get("waiting") == "TIMER WAITING FOR YOUR CALL" for _, f in shown_overlay), shown_overlay
                 assert any(f.get("caption") and "Timer done: tea." in f["caption"] for _, f in shown_overlay), shown_overlay
                 assert any(ev.kind == "state" and ev.data.get("held", {}).get("kind") == "timer" for ev in phone_live), phone_live
                 snap = await c.phone.snapshot("phone-1")
@@ -18924,7 +19096,7 @@ def check_media():
                     c.inbox.put_nowait(("status", "Held update test."))
                     await wait_until(lambda: any(ev == "hold_visible" and f.get("item") == "status" for ev, f in rows),
                                      timeout=3.0, label="deliver hold visible")
-                assert any(f.get("waiting") == "WAITING" for _, f in shown_overlay), shown_overlay
+                assert any(f.get("waiting") == "WAITING FOR YOUR CALL" for _, f in shown_overlay), shown_overlay
                 assert "rook: held status" in err_buf.getvalue(), err_buf.getvalue()
                 set_fault(source_outputs=[])
                 await wait_until(lambda: any("Held update test." in s for s in sent), timeout=3.0, label="held update delivered")

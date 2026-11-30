@@ -3083,6 +3083,9 @@ def dark_command(argv):
         dark = answer["dark"]
         utter(("Rook holds updates since " if dark.get("hold") else "Rook is dark since ")
               + f"{time_of_day(dark['since'])}, {end(dark)}." if dark else "Rook is not dark.")
+        if "held" in answer:  # What waits to be told, from Rook's own list. An older Rook does not say.
+            utter("Held, not yet told:" + "".join(f"\n- {row['summary']}, since {time_of_day(row['since'])}: {row['why']}."
+                                                  for row in answer["held"]) if answer["held"] else "Nothing waits to be told.")
 
 
 def forge_command(argv):
