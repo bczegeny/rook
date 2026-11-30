@@ -3538,12 +3538,6 @@ class Companion:
             seen["call"] = await self.microphone_busy(TURN_PROBE_SECONDS)
             if self.hold_seen is not None:
                 self.hold_seen["call"] = seen["call"]
-            seen["work"] = {}  # The finished work of each thread whose news may go along, read before the take.
-            for _, item in [*([self.deliver_head] if self.deliver_head else []),
-                            *(inbox.entries() if isinstance(inbox, Inbox) else ())]:
-                if (key := work_source(item[0], item[2:])) and key not in seen["work"]:
-                    seen["work"][key] = await asyncio.to_thread(self.unheard_work, key[0] or watch.local_machine(),
-                                                                key[1])
         # A device's request takes none of what waits for the desk: the held report, the check-in, the focus line.
         if source in ("spoken", "typed") and not self.dark and not client:
             # Every await of the mailbox comes before the turn is registered, so nothing can come between the two.
@@ -3577,6 +3571,12 @@ class Companion:
             # Read before the turn is registered, so nothing can come between registration and send.
             self.prefs_stamp = stamp
             self.prefs_stamp, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
+        # The finished work of every thread, read once as the last await before the take, so each finish that goes
+        # along names its work entries, also one that came in during the awaits above. Only while news can go along.
+        seen["work"] = {}
+        if ("call" in seen and (seen["call"] or seen["call"] is None) and self.voice and self.voice.returncode is None
+                and not self.dark):
+            seen["work"] = await asyncio.to_thread(self.unheard_by_thread)
         if self.cut_at > asked and source in ("spoken", "typed") and not client:  # A stop came while it waited.
             self.prefs_stamp = prefs_before if prefs_update else self.prefs_stamp
             self.log("stop_dropped", source=source)
@@ -7809,6 +7809,15 @@ class Companion:
         except (work.Unreadable, OSError):
             return []
 
+    def unheard_by_thread(self):
+        """On a worker thread: every finished entry the owner has not heard, by its (machine, thread), and also by (None,
+        thread) for this machine's, as a source with no machine names them. {} when the list cannot be read."""
+        here, found = watch.local_machine(), {}
+        for entry in self.unheard_work(None, None):
+            for machine in (entry["machine"], *([None] if entry["machine"] == here else [])):
+                found.setdefault((machine, entry["thread"]), []).append(entry)
+        return found
+
     async def with_work(self, event, text, extra, given=()):
         """A thread's report, as (text, ids): a tell or a watcher message gets one line for each finished entry of its
         thread that the owner has not heard, so the turn says what closes once the owner hears it to its end. given
@@ -8714,8 +8723,9 @@ class Companion:
             items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
         if items or back:
             text, told, owed = await self.news_turn(items, back)
-        # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over.
-        if self.handing_over(batch[0][1][0], read=read) is not None:
+        # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over. A
+        # turn that ends dark or a hold read the notices it is owed (news_turn), so it counts as a read too.
+        if self.handing_over(batch[0][1][0], read=read or bool(back)) is not None:
             self.inbox.requeue_first(rest)
             return "yield"
         if items or back:
@@ -15841,6 +15851,43 @@ def check_mailbox():
         await asyncio.wrap_future(c.journal_writes.submit(lambda: None))
         assert work.find(work.load(STATE / "work.json"), along_work["id"]).get("closed_by") == "heard", \
             work.find(work.load(STATE / "work.json"), along_work["id"])
+        # (p) A finish that comes in while his turn still reads goes along with its work line too, and its entry closes
+        # once he hears that turn.
+        with work.changing(STATE / "work.json") as data:
+            late_work = work.add(data, {"wish": "make the late thing", "thread": "t-late", "state": "done"}, "rook",
+                                 time.time())
+        call[0] = [{"binary": "chromium"}]
+        await c.request("tell t-first", "The first news.")
+        await until(lambda: by("microphone")() and c.deliver_head[1][1] == "The first news.")
+        real_lines = c.mailbox_lines
+
+        async def lines_then_tell(*args, **kwargs):  # The late tell lands while his turn awaits its mailbox lines.
+            await c.request("tell t-late", "The late thing is done.")
+            return await real_lines(*args, **kwargs)
+        c.mailbox_lines = lines_then_tell
+        await c.submit("Anything?", source="spoken")
+        c.mailbox_lines = real_lines
+        assert "The late thing is done." in sent[-1] and "make the late thing" in sent[-1], sent[-1]
+        await answered("Two things are done.\n\nDetails.")
+        await asyncio.wrap_future(c.journal_writes.submit(lambda: None))
+        assert work.find(work.load(STATE / "work.json"), late_work["id"]).get("closed_by") == "heard", \
+            work.find(work.load(STATE / "work.json"), late_work["id"])
+        # (q) The turn that ends a hold waits while he starts to talk during its last read, as any hand-over does.
+        call[0], real_owed, told_before = [], c.owed, len(sent)
+
+        async def owed_while_he_talks(offered=False):
+            if offered:
+                c.recording = True
+            return await real_owed(offered)
+        c.owed = owed_while_he_talks
+        assert c.dark_request("hold", json.dumps({"until": time.time() + 60}))["ok"]
+        c.end_dark("time")
+        await until(lambda: c.recording)
+        await asyncio.sleep(0.3)
+        assert len(sent) == told_before, sent[-1]  # Not over his words.
+        c.recording, c.owed = False, real_owed
+        await until(lambda: "You no longer hold updates" in sent[-1])
+        await answered()
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
         for item in mailbox.items(("open", "snoozed")):
