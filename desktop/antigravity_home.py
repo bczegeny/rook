@@ -5,7 +5,6 @@ HOME/config, and the owner's own ~/.gemini stays untouched. Nothing private is c
 or named by path.
 
   config/plugins/rook/  skills/, rendered for Antigravity. They go by bare name, such as delegate, as agy lists them.
-  config/AGENTS.md      a copy of the owner's global instructions, ~/.agents/AGENTS.md. A copy, so agy cannot change them.
   config/skills.json    Rook's own skills in ~/.config/rook/skills, and the active plugins' allowed host skills.
   config/hooks.json     `guard` below: Rook's denied tools and commands, then DCG on every run_command call.
   config/guard_policy.json  Plain data from the active plugins, which the guard reads with json alone.
@@ -478,14 +477,19 @@ WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content
                "notebook_edit"}
 
 
-def rook_path(word, cwd=None):
+def rook_path(word, cwd=None, roots=None):
     """Whether a word names a path inside Rook's code or a protected root, also through a link, a file:// URI, ~ or
-    $HOME. A relative path counts from cwd; with no cwd, only an absolute one counts."""
+    $HOME. A relative path counts from cwd; with no cwd, only an absolute one counts. roots is _roots(), worked out
+    once by a caller that checks many words."""
     word = re.sub(r"^\$(HOME\b|\{HOME\})", str(Path.home()), re.sub(r"^file://", "", word))
     if not word or "\n" in word or not (word.startswith(("/", "~")) or cwd):
         return False
     path = Path(os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(word))))
-    return any(path == root or root in path.parents for root in _rook_code_roots() + _protected_roots())
+    return any(path == root or root in path.parents for root in (roots if roots is not None else _roots()))
+
+
+def _roots():
+    return _rook_code_roots() + _protected_roots()
 
 
 def strings_in(value):
@@ -500,7 +504,8 @@ def strings_in(value):
 def writes_rook(args, cwd=None):
     """Whether a file tool's arguments name a path inside Rook's code or a protected root. Every path counts, whatever
     its key or nesting."""
-    return any(rook_path(value, cwd) for value in strings_in(args))
+    roots = _roots()
+    return any(rook_path(value, cwd, roots) for value in strings_in(args))
 
 
 # Shell programs that write: any path they name, or for the second set only the last, their destination.
@@ -534,6 +539,7 @@ def git_reads(verb, args):
 def shell_writes_rook(command, cwd=None):
     """Whether a shell command writes in Rook's code: a writing program, sed -i, a git command that changes the
     checkout, or a > redirect, on a path in it. A cd in the line moves where relative paths count from."""
+    roots = _roots()
     for name, args in commands(command_line(command)):
         paths = [arg for arg in args if not arg.startswith("-") and arg not in (">", ">>")]
         if name == "cd" and paths:
@@ -541,12 +547,12 @@ def shell_writes_rook(command, cwd=None):
             continue
         verb = next((arg for at, arg in enumerate(args)  # git's verb: past its options and their values.
                      if not arg.startswith("-") and (at == 0 or args[at - 1] not in ("-C", "-c"))), "")
-        if (any(args[at] in (">", ">>") and rook_path(args[at + 1], cwd) for at in range(len(args) - 1))
+        if (any(args[at] in (">", ">>") and rook_path(args[at + 1], cwd, roots) for at in range(len(args) - 1))
                 or (name in WRITERS or name == "sed" and any(a.startswith("-i") or a == "--in-place" for a in args))
-                and any(rook_path(arg, cwd) for arg in paths)
-                or name in DESTINATION_WRITERS and paths and rook_path(paths[-1], cwd)
+                and any(rook_path(arg, cwd, roots) for arg in paths)
+                or name in DESTINATION_WRITERS and paths and rook_path(paths[-1], cwd, roots)
                 or name == "git" and not git_reads(verb, args)
-                and (any(rook_path(arg, cwd) for arg in args) or cwd and rook_path(".", cwd))):
+                and (any(rook_path(arg, cwd, roots) for arg in args) or cwd and rook_path(".", cwd, roots))):
             return True
     return False
 
@@ -589,12 +595,6 @@ def skills(target, wow=False):
             out.write_text(text)
     if edits:
         raise ValueError(f"skills/ has no {sorted(edits)}. Update SKILLS in {__file__}.")
-
-
-def copy(path, source):
-    """Copy source to path. The old file goes first: a link left by an older Rook would take the copy to its target."""
-    path.unlink(missing_ok=True)
-    shutil.copyfile(source, path)
 
 
 _WARNED = set()
@@ -647,13 +647,8 @@ def build(wow=False):
         shutil.rmtree(plugin)  # The render from Rook's last start.
     skills(plugin / "skills", wow=wow)
     shutil.copyfile(ROOT / "plugin/.claude-plugin/plugin.json", plugin / "plugin.json")
-    agents_md = AGENTS / "AGENTS.md"
-    if agents_md.is_file():
-        copy(config / "AGENTS.md", agents_md)
-    else:
-        (config / "AGENTS.md").unlink(missing_ok=True)
-        if AGENTS.is_dir():  # Said only to a person who keeps a shared setup there.
-            warn_once("agents_md", f"antigravity: {agents_md} is missing, skipping global instructions.")
+    # The owner's global coding instructions stay out of Rook's session. An older Rook copied them here.
+    (config / "AGENTS.md").unlink(missing_ok=True)
     (config / "skills.json").write_text(json.dumps({"entries": skills_entries()}))
     # agy reads its default project on every request and logs an error when it is missing. The same file agy
     # writes for the owner's own CLI, which holds no setting.
@@ -959,30 +954,27 @@ def check():
     for command in (f"git -C {qroot} stash", f"git -C {qroot} branch -D old", f"git -C {qroot} remote add x y",
                     f"git -C {qroot} worktree add /tmp/w"):
         assert shell_writes_rook(command, work), command
-    global HOME, AGENTS  # build() copies ~/.agents/AGENTS.md when present, and replaces any stale symlink.
+    global HOME, AGENTS  # build() never copies ~/.agents/AGENTS.md, and removes the copy or link an older Rook left.
     real_home, HOME = HOME, Path(tempfile.mkdtemp())
     try:
         (HOME / "config").mkdir()
         (HOME / "config/AGENTS.md").symlink_to(HOME / "owners.md")
         (HOME / "owners.md").write_text("The owner's own.")
-        build()
         made = HOME / "config/AGENTS.md"
-        if (AGENTS / "AGENTS.md").is_file():
-            assert not made.is_symlink() and made.read_text() == (AGENTS / "AGENTS.md").read_text()
-        else:
-            assert not made.exists()
-        assert (HOME / "owners.md").read_text() == "The owner's own."
-        # Always verify copying when AGENTS.md exists, even on a machine without ~/.agents.
         real_agents_for_copy = AGENTS
         try:
             with tempfile.TemporaryDirectory() as sample_agents:
                 AGENTS = Path(sample_agents)
                 (AGENTS / "AGENTS.md").write_text("Sample global instructions.\n")
-                made.unlink(missing_ok=True)
-                made.symlink_to(HOME / "owners.md")
                 build()
-                assert not made.is_symlink() and made.read_text() == "Sample global instructions.\n"
+                assert not made.exists() and not made.is_symlink()
                 assert (HOME / "owners.md").read_text() == "The owner's own."
+                assert (AGENTS / "AGENTS.md").read_text() == "Sample global instructions.\n"
+                made.write_text("Sample global instructions.\n")  # A copy an older Rook made.
+                build()
+                assert not made.exists()
+                assert "Sample global" not in "".join(file.read_text() for file in (HOME / "config").rglob("*")
+                                                       if file.is_file())
         finally:
             AGENTS = real_agents_for_copy
             build()
@@ -1040,12 +1032,11 @@ def check():
             assert skills_entries(missing, (a, b), (), ("omarchy", "extra")) == [
                 {"path": str(missing)}, {"path": str(a), "include_only": ["omarchy", "extra"]}]
             assert skills_entries(missing, (base / "none1", base / "none2"), (), ("omarchy",)) == [{"path": str(missing)}]
-        # build() succeeds without ~/.agents/AGENTS.md, removes any stale copy, and logs once.
+        # build() succeeds without ~/.agents/AGENTS.md, and says nothing about it.
         import contextlib
         import io
         real_agents = AGENTS
         saved_warned = set(_WARNED)
-        _WARNED.discard("agents_md")
         try:
             with tempfile.TemporaryDirectory() as empty_agents:
                 AGENTS = Path(empty_agents)
@@ -1054,8 +1045,7 @@ def check():
                     build()
                     build()
                 assert not (HOME / "config/AGENTS.md").exists()
-                lines = [line for line in err.getvalue().splitlines() if "AGENTS.md" in line]
-                assert len(lines) == 1, err.getvalue()
+                assert "AGENTS.md" not in err.getvalue(), err.getvalue()
                 # memory() runs memory-context.sh when machine-context.sh is absent, prefers machine-context.sh when both exist.
                 hooks_dir = AGENTS / "hooks"
                 hooks_dir.mkdir()

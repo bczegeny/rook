@@ -1,8 +1,8 @@
 """Rook's persistent mailbox: questions, decisions, reviews, reminders, and pull request overlays.
 
 SQLite in WAL mode at <XDG_STATE_HOME>/rook/mailbox.db, private to the owner (mode 0600).
-Standard library only, so Rook and relay.py can both use it. Run this file to check its logic:
-python desktop/mailbox.py
+Standard library only, so Rook and relay.py can both use it. Check its logic with
+scripts/release-checks mailbox
 """
 
 from contextlib import contextmanager
