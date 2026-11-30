@@ -21,3 +21,12 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
 - Once the change is in use, run `relay.py work update '<name>' --state live --try "<what the owner should try>"`.
 - When `work update` says two entries share the name, run it again with the number it lists for yours.
 - Name the work in plain words. Never write a work number in a note or a tell.
+
+## Tidy up after a merge
+
+The owner set this as standard practice. Once your branch is reviewed, merged into `dev` and live:
+
+- Delete the feature branch on GitHub: `git push origin --delete <branch>`.
+- Remove your worktree with `git worktree remove <path>` once it is clean, then delete the local branch.
+- Delete only a branch whose work is all in `dev`: `git cherry origin/dev <branch>` prints no line that starts with `+`.
+- Leave `dev` and `main`, and any branch that still waits on review.
