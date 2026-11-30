@@ -6441,15 +6441,17 @@ class Companion:
             except ValueError:
                 pass
         if action == "status":
-            def behind(pending):  # Every other request that waits with it, joined or alone.
-                return [{"who": j["who"], "reason": j["reason"]} for j in (pending.get("joined") or {}).values()]
+            def members(pending):  # "with": the joined requests it carries; "alone": those that wait after it.
+                joined = (pending.get("joined") or {}).values()
+                return {part: [{"who": j["who"], "reason": j["reason"]} for j in joined if bool(j.get("alone")) == alone]
+                        for part, alone in (("with", False), ("alone", True))}
             if self.stopping():
                 grant, wait = self.restart_grant, self.active_restart_wait()
-                waiting = [{"who": wait["who"], "reason": wait["reason"]}, *behind(wait)] if wait else []  # Beside a reload.
-                return {"ok": True, "state": "granted", "busy": [], "behind": behind(grant) + waiting,
+                after = {**{k: wait[k] for k in ("who", "reason", "kind")}, **members(wait)} if wait else None
+                return {"ok": True, "state": "granted", "busy": [], **members(grant), "after": after,  # Beside a reload.
                         **{k: grant[k] for k in ("id", "who", "reason", "kind", "since")}}
             if wait := self.active_restart_wait():
-                return {"ok": True, "state": "waiting", "busy": self.restart_blockers(), "behind": behind(wait),
+                return {"ok": True, "state": "waiting", "busy": self.restart_blockers(), **members(wait),
                         **{k: wait[k] for k in ("id", "who", "reason", "kind", "since")}}
             return {"ok": True, "state": "none", "busy": self.restart_blockers()}
         if action == "cancel":
@@ -6489,7 +6491,7 @@ class Companion:
                 self.restart_cancelled.discard(token)
                 return {"ok": True, "granted": False, "cancelled": True}
             if self.stopping() and self.restart_grant["id"] == token:
-                remaining = max(0.0, self.restart_grant["until"] - time.monotonic())
+                remaining = max(0.0, self.restart_grant["until"] - self.restart_now)
                 return {"ok": True, "granted": True, "id": token, "expires_in": round(remaining, 2)}
             # A restart asked for while another restart waits or holds its grant joins it: one restart for both, and
             # the stop reports every request's reason and note. It stays joined while its caller polls. One that
@@ -9809,8 +9811,16 @@ def _check_restart_walk(c, note_file):
                 told |= before
             elif kind == "status":
                 said = c.restart_request("status", "")
-                listed = {r["reason"].split()[-1] for r in [said, *said.get("behind", [])] if r.get("reason")}
-                assert listed == present(), ("status lists", listed, present())  # 5
+                after = said.get("after") or {}
+                rows = [said, *said.get("with", []), *said.get("alone", []), *([after] if after else []),
+                        *after.get("with", []), *after.get("alone", [])]
+                listed = [r["reason"].split()[-1] for r in rows if r.get("reason")]
+                assert sorted(listed) == sorted(present()), ("status lists", listed, present())  # 5
+                words = relay.restart_status_line(said)  # 5: each named once, by its real kind.
+                for r in rows[1:]:
+                    x = r["reason"].split()[-1]
+                    kind = "an overlay reload" if r is after and after.get("kind") == "reload" else "a restart"
+                    assert words.count(f"{kind} asked by build thread {x} for reason {x}") == 1, ("status words", words)
             elif kind == "busy":
                 c.recording = x
             elif kind == "tick":
@@ -9838,8 +9848,14 @@ def _check_restart_walk(c, note_file):
             "a wait beside a held grant", g, c.restart_wait)
         return True
 
-    real_mono, real_log, real_turn = time.monotonic, c.log, c.turn_started
-    time.monotonic, c.log, c.turn_started = monotonic, (lambda *a, **k: None), -1e9
+    class HeldTime:  # Only this module's clock: nothing outside it reads the walk's time.
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+    held = HeldTime()
+    held.monotonic = monotonic
+    real_time, real_log, real_turn = time, c.log, c.turn_started
+    real_mono = real_time.monotonic
+    globals()["time"], c.log, c.turn_started = held, (lambda *a, **k: None), -1e9
     began, steps = real_mono(), 0
     try:
         c.restart_grant = c.restart_wait = None
@@ -9864,7 +9880,7 @@ def _check_restart_walk(c, note_file):
                     queue.append((snap(told), path + (event,)))
         assert not found, "restart walk:\n" + "\n".join(f"{what}: {path}: {error}" for what, (path, error) in found.items())
     finally:
-        time.monotonic, c.log, c.turn_started = real_mono, real_log, real_turn
+        globals()["time"], c.log, c.turn_started = real_time, real_log, real_turn
         c.restart_grant = c.restart_wait = None
         c.restart_cancelled, c.recording = set(), False
     return len(seen), steps, real_mono() - began
@@ -10684,7 +10700,7 @@ def check_restart():
                     behind = c.restart_request("ask", alone_ask)
                     assert not behind["granted"] and not behind.get("joined"), behind
                     status = c.restart_request("status", "")
-                    assert [b["reason"] for b in status.get("behind", [])] == ["deploy A"], status
+                    assert [b["reason"] for b in status.get("alone", [])] == ["deploy A"], status
                     if ending == "cancel":
                         assert c.restart_request("cancel", "")["cancelled"]
                         c.recording = False
@@ -10694,7 +10710,7 @@ def check_restart():
                         c.recording = False
                         assert c.restart_request("ask", lead_ask)["granted"]
                         status = c.restart_request("status", "")
-                        assert [b["reason"] for b in status.get("behind", [])] == ["deploy A"], status
+                        assert [b["reason"] for b in status.get("alone", [])] == ["deploy A"], status
                         planned = c.planned_stop()
                         assert "joined" not in planned and not note_file.exists(), (planned, note_file.exists())
                 # An alone request that comes while another restart holds its grant only waits behind it: no wait of its
@@ -10755,6 +10771,16 @@ def check_restart():
                 c.restart_wait = None
                 states, steps, seconds = _check_restart_walk(c, note_file)
                 print(f"Restart walk: {states} states, {steps} steps, {seconds:.1f} s.")
+                # Status names what waits after a reload by its real kind: here a second reload, and no restart.
+                c.restart_wait, c.restart_grant, c.restart_cancelled, c.recording = None, None, set(), False
+                assert c.restart_request("ask", json.dumps({"id": "r1", "who": "terminal", "reason": "the first reload",
+                                                            "kind": "reload"}))["granted"]
+                assert not c.restart_request("ask", json.dumps({"id": "r2", "who": "build thread c2", "kind": "reload",
+                                                                "reason": "the second reload"}))["granted"]
+                words = relay.restart_status_line(c.restart_request("status", ""))
+                assert words.startswith("An overlay reload is granted since") and "restart" not in words and (
+                    "Waiting after it: an overlay reload asked by build thread C2 for the second reload.") in words, words
+                c.restart_wait, c.restart_grant = None, None
             finally:
                 server.close()
                 await server.wait_closed()
