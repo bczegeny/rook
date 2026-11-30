@@ -4682,12 +4682,15 @@ def restart_command(argv, note=None):
         since = time_of_day(answer["since"]) if answer.get("since") else "unknown time"
         who = answer.get("who") or "an unknown caller"
         reason = answer.get("reason") or ("an overlay reload" if answer.get("kind") == "reload" else "a deploy")
+        others = answer.get("behind") or []
+        more = (f" {len(others)} more restart request{' waits' if len(others) == 1 else 's wait'} with it: "
+                + "; ".join(f"{asked_phrase(o.get('who'))} for {o.get('reason')}" for o in others) + ".") if others else ""
         if state == "granted":
-            utter(f"{subject} is granted since {since}, {asked_phrase(who)} for {reason}.")
+            utter(f"{subject} is granted since {since}, {asked_phrase(who)} for {reason}.{more}")
             return
         busy = answer.get("busy") or []
         blocker = f"Blocked by {blocker_text(busy)}." if busy else "Ready to go."
-        utter(f"{subject} waits since {since}, {asked_phrase(who)} for {reason}. {blocker}")
+        utter(f"{subject} waits since {since}, {asked_phrase(who)} for {reason}. {blocker}{more}")
         return
     if os.environ.get("ROOK_AGENT") and note is None:
         leave(f"Rook never restarts, reloads, or cancels restarts for itself. Only {OWNER} or the build thread runs this command.")

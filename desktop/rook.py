@@ -6346,9 +6346,10 @@ class Companion:
             return {}
         grant = self.restart_grant
         planned = {"planned_by": grant["who"], "planned_reason": grant["reason"]}
-        if joined := grant.get("joined"):
+        # A request that waits alone, behind this restart, is not carried by it.
+        if joined := {k: j for k, j in (grant.get("joined") or {}).items() if not j.get("alone")}:
             planned["joined"] = [{"who": j["who"], "reason": j["reason"]} for j in joined.values()]
-            self.note_joined(grant)
+            self.note_joined({**grant, "joined": joined})
         return planned
 
     def note_joined(self, grant):
@@ -6426,12 +6427,14 @@ class Companion:
             except ValueError:
                 pass
         if action == "status":
+            def behind(pending):  # Every other request that waits with it, joined or alone.
+                return [{"who": j["who"], "reason": j["reason"]} for j in (pending.get("joined") or {}).values()]
             if self.stopping():
                 grant = self.restart_grant
-                return {"ok": True, "state": "granted", "busy": [],
+                return {"ok": True, "state": "granted", "busy": [], "behind": behind(grant),
                         **{k: grant[k] for k in ("id", "who", "reason", "kind", "since")}}
             if wait := self.active_restart_wait():
-                return {"ok": True, "state": "waiting", "busy": self.restart_blockers(),
+                return {"ok": True, "state": "waiting", "busy": self.restart_blockers(), "behind": behind(wait),
                         **{k: wait[k] for k in ("id", "who", "reason", "kind", "since")}}
             return {"ok": True, "state": "none", "busy": self.restart_blockers()}
         if action == "cancel":
@@ -6485,6 +6488,10 @@ class Companion:
                     self.log("restart_joined", who=who, reason=reason, joined=pending["who"])
                 return {"ok": True, "granted": False, "joined": True, "with": pending["who"], "waiting": True,
                         "busy": self.restart_blockers(for_id=pending["id"]) or ["another restart"]}
+            if kind == "restart" and pending and pending["id"] != token and pending["kind"] in ("restart", "daily"):
+                # Kept with the restart it waits behind, marked alone, so a cancel and status reach it. That restart
+                # does not report it, and it takes the lead if that one's caller leaves.
+                pending.setdefault("joined", {})[token] = {"who": who, "reason": reason, "note": note, "alone": True}
             busy = self.restart_blockers(for_id=token)
             if kind == "daily" and not busy:
                 if not (self.holding or self.inbox.empty() and not self.delivering):
@@ -10307,7 +10314,7 @@ def check_restart():
                 assert not c.restart_request("ask", head_ask)["granted"]
                 archived = await caller("deploy from an archive", tree=plain)
                 await asyncio.sleep(1.5)  # Three of its asks.
-                assert not (c.active_restart_wait() or {}).get("joined"), c.restart_wait
+                assert all(j.get("alone") for j in (c.active_restart_wait() or {}).get("joined", {}).values()), c.restart_wait
                 c.recording = False
                 assert c.restart_request("ask", head_ask)["granted"]
                 planned = c.planned_stop()  # The head's restart: the stop under its grant, then a new Rook.
@@ -10484,6 +10491,33 @@ def check_restart():
                     for action in ("cancel all", "leader cancels", "leader ends", "joiner cancels", "joiner is killed"):
                         for point in ("waiting", "granted", "stopping"):
                             scenario(n, action, point)
+                c.restart_wait, c.restart_grant, c.restart_cancelled = None, None, set()
+                # A request with no checkout that waits behind another restart is a waiting request too: status
+                # shows it, a blank cancel cancels it, and the restart it waits behind does not report it as joined.
+                lead_ask = json.dumps({"id": "lead-l", "who": "terminal", "reason": "deploy L", "kind": "restart"})
+                alone_ask = json.dumps({"id": "alone-a", "who": "build thread c1", "reason": "deploy A", "kind": "restart",
+                                        "alone": True})
+                for ending in ("cancel", "restart"):
+                    c.restart_wait, c.restart_grant, c.restart_cancelled = None, None, set()
+                    note_file.unlink(missing_ok=True)
+                    c.recording = True
+                    c.restart_request("ask", lead_ask)
+                    behind = c.restart_request("ask", alone_ask)
+                    assert not behind["granted"] and not behind.get("joined"), behind
+                    status = c.restart_request("status", "")
+                    assert [b["reason"] for b in status.get("behind", [])] == ["deploy A"], status
+                    if ending == "cancel":
+                        assert c.restart_request("cancel", "")["cancelled"]
+                        c.recording = False
+                        again = c.restart_request("ask", alone_ask)
+                        assert again.get("cancelled") and not again.get("granted") and not c.stopping(), again
+                    else:
+                        c.recording = False
+                        assert c.restart_request("ask", lead_ask)["granted"]
+                        status = c.restart_request("status", "")
+                        assert [b["reason"] for b in status.get("behind", [])] == ["deploy A"], status
+                        planned = c.planned_stop()
+                        assert "joined" not in planned and not note_file.exists(), (planned, note_file.exists())
                 c.restart_wait, c.restart_grant, c.restart_cancelled = None, None, set()
                 # A joined request that gives up leaves the restart alone, and is not reported.
                 ask_head = c.restart_request("ask", json.dumps({"id": "head", "who": "terminal", "reason": "r1"}))
