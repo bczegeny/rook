@@ -4227,28 +4227,51 @@ def wait_until_quiet():
         time.sleep(0.5)
 
 
-def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None):
-    """Ask Rook for a quiet-moment reservation and wait until granted, cancelled, restarted, or timed out."""
+def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None, note=None):
+    """Ask Rook for a quiet-moment reservation and wait until granted, cancelled, restarted, or timed out. A restart
+    asked for while another one waits joins it, and Rook carries its note; one asked for while Rook is already
+    stopping joins that stop, since the next start loads the code on disk now."""
     token = f"{kind}-{os.getpid()}-{time.time_ns()}"
     if active is not None:
         active[0] = token
-    payload = json.dumps({"id": token, "who": restart_caller(), "reason": reason, "kind": kind})
-    started, seen, last_report, saw_rook = time.monotonic(), [], None, False
+    who = restart_caller()
+    payload = json.dumps({"id": token, "who": who, "reason": reason, "kind": kind, **({"note": note} if note else {})})
+    started, seen, last_report, saw_rook, joined, stopping = time.monotonic(), [], None, False, None, False
     action = "reloading the overlay" if kind == "reload" else "restarting"
     label = "overlay reload" if kind == "reload" else "restart"
     while True:
+        if stopping:  # Only a status ask, so the new Rook holds no grant for a restart that already happened.
+            if ask_rook("restart status", wait=5) is not None:
+                return "restarted", "Rook is back, and it started after this request, so it runs the new code."
+            if time.monotonic() - started >= timeout:
+                sys.exit(f"Gave up after {span(timeout) if timeout >= 60 else f'{round(timeout)} seconds'}: Rook "
+                         "stopped and did not answer again. Run relay.py restart again to start it.")
+            time.sleep(RESTART_POLL_SECONDS)
+            continue
         answer = ask_rook("restart ask", payload, wait=5)
+        if answer is None and not saw_rook and kind == "restart" and unit_state("rook.service") == "deactivating":
+            stopping = True  # Rook is stopping for a restart already under way: this request joins it.
+            utter("Rook is already stopping for a restart, so this request joins it.", flush=True)
+            write_note(f"Rook was already stopping when a restart was {asked_phrase(who)}, for {reason}, so that "
+                       "request joined this restart." + (f"\n\n{note}" if note else ""))
+            continue
         if answer is None:
             if active is not None:
                 active[0] = None
             if saw_rook:
                 if kind == "reload":
                     return "restarted", "Rook restarted while this caller waited, so the new Rook starts a fresh overlay."
+                if joined:
+                    return "restarted", "Rook restarted once for every request that joined, so it runs the new code."
                 return "restarted", "Rook restarted while this caller waited, so it already runs the new code."
             if require_running:
                 sys.exit(f"Rook is not running: nothing answers at {INBOX}.")
             return None, "Rook is not running, so restart starts it right away."
         saw_rook = True
+        if answer.get("joined") and not joined:
+            joined = answer.get("with") or "another caller"
+            utter(f"Joined the restart {asked_phrase(joined)}, so Rook restarts once for every request that joined, "
+                  "and the new Rook hears this request's reason.", flush=True)
         if unknown_restart_verb(answer):
             if active is not None:
                 active[0] = None
@@ -4513,7 +4536,7 @@ def restart_command(argv, note=None):
     active = [None]
     prior_signals = install_stop_signals()
     try:
-        token, waited = wait_for_grant("restart", reason, timeout, active=active)
+        token, waited = wait_for_grant("restart", reason, timeout, active=active, note=note)
         utter(waited, flush=True)
         if token == "restarted":
             return
