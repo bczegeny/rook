@@ -8247,8 +8247,7 @@ class Companion:
         expire_backoff, expire_next_at, expire_fail_logged = 0.0, 0.0, False
         hold_surfaced, shown, facts = False, None, {}
         self.deliver_head, self.deliver_started = (arrived, (event, text, *extra)), started
-        if self.hold_seen is None:
-            self.hold_seen = {}
+        self.hold_seen = {}  # This turn's own reads: what held the one before says nothing of it.
         if event == "startup":
             self.held_note = text  # A spoken or typed request takes the report along, in submit.
             startup_owed = await self.owed()  # Read before the turn lock, so no await comes inside it.
