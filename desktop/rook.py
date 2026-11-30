@@ -2265,6 +2265,23 @@ class Inbox(asyncio.Queue):
         for entry in [*entries, *rest]:
             super().put_nowait(entry)
 
+    def keep_again(self, entries):
+        """Keep again, with its first time, each (time, item) of a kept kind whose kept entry a hand-over ended. One still
+        kept stays as it is."""
+        for arrived, item in entries:
+            if item[0] not in self.KEPT or not item[1] or self._match_entries([(arrived, item[0], item[1])]):
+                continue
+            source = item[2] if item[0] == "inbox" and len(item) > 2 else None
+            entry = {"event": item[0], "text": item[1], "arrived": arrived,
+                     **({"source": source} if source is not None else {})}
+            self.kept.append(entry)
+            if self.run_write is not None:
+                row_id = self.run_write("add_inbox", item[0], item[1], arrived, source, on_late=self.late_id(entry))
+                if isinstance(row_id, int) and not isinstance(row_id, bool):
+                    entry["id"] = row_id
+            else:
+                write_private(self.path, self.kept)
+
     def requeue(self, arrived, item):
         """Put a turn back in the queue with its first time, for another try. Its kept entry stayed durable."""
         super().put_nowait((arrived, item))
@@ -3866,8 +3883,7 @@ class Companion:
                 self.journal_write("clear_wait", None, None, None, list(completed))
                 # An answer with nothing to say aloud uses its own news up untold. Any other answer the owner does not
                 # hear to its end, such as one his own words cut off, gives its news back to be told again.
-                quiet = (bool(message.get("is_error")) or not answer or passed(spoken_lead(answer))
-                         or self.voice is None or self.voice.returncode is not None)
+                quiet = bool(message.get("is_error")) or not answer or passed(spoken_lead(answer))
                 if self.latest_turn not in completed or self.latest_turn is None:
                     self.settle_stamp(completed, False, quiet)
                     self.settle_request(completed, answer, message.get("is_error"), False)
@@ -3901,7 +3917,9 @@ class Companion:
                 # Its speech still to play may open a listen window at its end. PASS, silenced, or dark opens none.
                 self.answered = self.latest_turn if speaking and self.voice_id else None
                 # Only a running voice can play the answer to its end, as settle_request says too.
-                self.settle_stamp(completed, speaking and self.voice is not None and self.voice.returncode is None, quiet)
+                # With no running voice, the answer showed as text, shown above: its news is used up too.
+                self.settle_stamp(completed, speaking and self.voice is not None and self.voice.returncode is None,
+                                  quiet or self.voice is None or self.voice.returncode is not None)
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and self.voice is not None and self.voice.returncode is None)
                 self.finish_turn_timing(completed)
@@ -6083,16 +6101,24 @@ class Companion:
         was = self.dark
         if not was:
             return {"ok": True, "was": None}
-        if self.dark_call not in self.pending_turns:
+        call = self.dark_call
+        if call not in self.pending_turns:
             self.end_dark("owner")
             return {"ok": True, "was": was}
         news, back = self.end_dark("owner", brief=True)
         news = await self.hold_unrelated(news)
         items = await self.news_items(news, back[1] - back[0], yielding=False)  # Dark counts as time away.
+        given = list(items)  # As they came: news_turn fills in the startup report's text.
         text, told, owed = await self.news_turn(items, back)
-        self.news_told(items, owed)
-        for arrived, item in news:
-            self.inbox.done(arrived, item[0], item[1])
+        if call not in self.pending_turns or self.dark_call != call:
+            # His turn ended or was stopped during the reads: no other turn may take the brief. It goes back, unhandled,
+            # with the back turn, to be told the usual way.
+            self.dark_ended = self.dark_ended or back
+            self.inbox.requeue_first([(arrived, (event, said, *extra)) for arrived, event, said, extra in given]
+                                     + [(back[1], ("back", ""))])
+            self.log("dark_brief_back", turn=call, items=len(given))
+            return {"ok": True, "was": was}
+        self.news_told(items, owed, given, back)  # Each kept row ends once he hears this turn, in heard_check.
         self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
                                                          for arrived, event, _, _ in items], back=True, brief=True)
         return {"ok": True, "was": was, "brief": text + (f"\n\n{told}" if told else "")}
@@ -8113,7 +8139,8 @@ class Companion:
             source = {"machine": seen[1], "thread": seen[2]}
             await self.mail(record_pending, *seen, title=self.watched_title(source), listed=self.listed(source))
 
-    def carry(self, ids, ask=None, release=False, notices=(), told=(), checkin=(), work_ids=(), along=(), news=()):
+    def carry(self, ids, ask=None, release=False, notices=(), told=(), checkin=(), work_ids=(), along=(), news=(),
+              back=None):
         """Count the mailbox items the turn just submitted carries as offered. ask is the item of a turn that is that
         one message alone. told holds check-in item ids whose delivered reminders or video-held updates close once the owner
         hears the whole answer. checkin holds a nudge's item, whose mention counts only once the owner hears it. Once the
@@ -8121,14 +8148,15 @@ class Companion:
         work_ids holds finished work entries whose lines the turn carried: they close once the owner hears it. along
         holds the (arrived, event, text, extra) news his own turn took along: told once he hears it, queued again if not.
         news holds the same for the news an unprompted turn itself tells: told once he hears it, queued again if he does
-        not, and used up untold when the answer says nothing (settle_stamp's quiet)."""
+        not, and used up untold when the answer says nothing (settle_stamp's quiet). back is the (since, ended, hold) of
+        the dark or hold whose end the turn tells: an unheard turn gives the back turn back with its news."""
         ids = list(dict.fromkeys(ids))
         told = list(dict.fromkeys(told))
         if ids:
             self.loop.create_task(self.mail(mailbox.offered, ids))
         if notices:
             self.journal_write("offered", list(notices))
-        if told or ask or release or notices or checkin or work_ids or along or news:
+        if told or ask or release or notices or checkin or work_ids or along or news or back:
             if self.stamp and self.stamp["turn"] in self.pending_turns:
                 self.stamp["turn"] = self.latest_turn
                 self.stamp["ask"] = self.stamp.get("ask") or ask
@@ -8139,11 +8167,12 @@ class Companion:
                 self.stamp["work"] = list(dict.fromkeys([*self.stamp.get("work", ()), *work_ids]))
                 self.stamp["along"] = [*self.stamp.get("along", ()), *along]
                 self.stamp["news"] = [*self.stamp.get("news", ()), *news]
+                self.stamp["back"] = self.stamp.get("back") or back
             else:
                 self.unheard(self.stamp)
                 self.stamp = {"turn": self.latest_turn, "ask": ask, "release": release, "notices": list(notices),
                               "ids": told, "checkin": list(checkin), "work": list(work_ids), "along": list(along),
-                              "news": list(news)}
+                              "news": list(news), "back": back}
 
     def settle_stamp(self, completed, heard, quiet=False):
         """The turn with the stamp ended. heard says whether its answer is speech the owner can hear: not an error, not
@@ -8196,10 +8225,17 @@ class Companion:
                 if event == "watch":
                     extra[1]()
             stamp["news"] = []
+        if stamp and stamp.get("back") and not quiet:  # The end of dark or a hold is told again, with its news.
+            self.dark_ended = self.dark_ended or stamp["back"]
+            stamp["news"] = [*stamp.get("news", ()), (stamp["back"][1], "back", "", [])]
+        if stamp:
+            stamp["back"] = None
         if stamp and (stamp.get("along") or stamp.get("news")):
-            back = [*stamp.get("along", ()), *stamp.get("news", ())]
-            self.inbox.requeue_first([(arrived, (event, text, *extra)) for arrived, event, text, extra in back])
-            self.log("along_unheard", turn=stamp["turn"], items=len(back))
+            again = [(arrived, (event, text, *extra)) for arrived, event, text, extra in (*stamp.get("along", ()),
+                                                                                          *stamp.get("news", ()))]
+            self.inbox.keep_again(again)  # A row its hand-over ended is kept again, so a restart gives it too.
+            self.inbox.requeue_first(again)
+            self.log("along_unheard", turn=stamp["turn"], items=len(again))
             stamp["along"], stamp["news"] = [], []
 
     async def hold_unrelated(self, batch):
@@ -8420,6 +8456,8 @@ class Companion:
             if keep == "held":  # A focus holds a thread's show. Its kept entry stays, and release_shows queues it.
                 continue
             if keep == "along":  # His own turn took it. Its kept row stays until he hears that turn, in heard_check.
+                continue
+            if keep == "kept":  # A failed batch comes back whole a little later, this turn with it.
                 continue
             if keep == "yield":  # An urgent turn or a blocked agent arrived while this routine turn waited.
                 self.inbox.requeue_first([(arrived, item)])
@@ -8770,8 +8808,9 @@ class Companion:
     async def hand_over_batch(self, batch, away=0.0):
         """Submit messages that waited as one turn, oldest first, each with the time it came in, for Claude to judge:
         it speaks once about what still needs the owner, or answers PASS. batch is [(arrived, (event, text, *extra))]. Its
-        first entry is the one delivery took from the queue, which deliver() forgets or keeps; this forgets the rest
-        once they are handed over. A failed hand-over keeps them all. Return True when the first must stay queued."""
+        first entry is the one delivery took from the queue, which deliver() forgets; this forgets the rest once they
+        are handed over. A failed hand-over comes back whole, in order, in one try a little later, and "kept" tells
+        deliver() so."""
         rest = batch[1:]
         back = self.dark_ended if any(item[0] == "back" for _, item in batch) else None
         if back:  # Dark counts as time away, so news it held is not old news.
@@ -8797,12 +8836,11 @@ class Companion:
             try:
                 await self.submit(text, relay.settings.render(LABELS[kind]), source=kind, note=told,
                                   inbox_entries=[(a, item[0], item[1]) for a, item in batch])
-            except Exception as exc:  # Nothing was handed over, so every message stays for a later try.
+            except Exception as exc:  # Nothing was handed over: the batch comes back whole, in order, the back turn too.
                 self.log("deliver_error", item="batch", error=repr(exc))
-                for entry in rest:
-                    self.loop.call_later(RETRY_SECONDS, self.inbox.requeue, *entry)
-                return True
-            self.news_told(items, owed, news)
+                self.loop.call_later(RETRY_SECONDS, lambda: [self.inbox.requeue(*entry) for entry in batch])
+                return "kept"
+            self.news_told(items, owed, news, back)
             if work_ids:
                 self.carry((), work_ids=work_ids)
             self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
@@ -8888,10 +8926,12 @@ class Companion:
                 if owed and owed[3] and not reports else None)
         return relay.settings.render(lead) + ("\n\n" + body if items else ""), told, owed
 
-    def news_told(self, items, owed, news=None):
+    def news_told(self, items, owed, news=None, back=None):
         """Once messages that waited were handed over: carry their mailbox items, the owed notices and the news itself
-        with the turn, as for a message alone. Each is told, and a watcher outcome marked as reported, once the owner
-        hears the turn to its end. news is the messages as they came, when items holds them with added lines."""
+        with the turn, as for a message alone. Each is told, its kept row ends, and a watcher outcome is marked as
+        reported, once the owner hears the turn to its end. news is the messages as they came, when items holds them with
+        added lines. back is the (since, ended, hold) the turn tells: an unheard turn gives it back with the news, the
+        startup report too, so a retry is again one brief."""
         for _, event, _, extra in items:
             if event == "startup":  # As a startup turn of its own carries its report.
                 self.carry(extra[0], work_ids=extra[1])
@@ -8899,12 +8939,16 @@ class Companion:
         ids = item_ids(items)
         # Heard to its end, a batch or a dark brief counts one mention of each item, so no nudge repeats it at once.
         self.carry(ids, ids[0] if len(items) == 1 and ids else None, notices=owed[3] if owed else (), checkin=ids,
-                   news=[entry for entry in (items if news is None else news) if entry[1] in BATCHED])
+                   news=[entry for entry in (items if news is None else news) if entry[1] in (*BATCHED, "startup")],
+                   back=back)
 
     async def hand_over(self, event, text, extra, note=None, away=0.0, arrived=None):
         """Submit one unprompted turn. note is the line that says it came in while the owner was away, for this turn only.
         away is how long the owner was away while it waited, which the watcher's staleness limit does not count. Return
-        True when the turn must stay queued, such as a show the overlay refused while the game has focus."""
+        True when the turn must stay queued, such as a show the overlay refused while the game has focus. A thread's,
+        the watcher's or Rook's own news rides in the turn's stamp: told once the owner hears the turn, and given back,
+        to the queue and the kept store, if he does not."""
+        told_news = [(arrived, event, text, extra)] if event in BATCHED and arrived is not None else []
         if event == "event":  # A game or plugin event, with its images and the time it was seen.
             shots, seen = extra
             age = time.time() - seen  # A wall-clock time counts a suspend.
@@ -8955,7 +8999,7 @@ class Companion:
             # The outcome is marked as reported once the owner hears the answer to its end, so a restart before that, or
             # an answer he never hears, repeats it.
             ids = item_ids([(0, event, text, extra)])
-            self.carry(ids, ids[0] if ids else None, work_ids=work_ids or (), news=[(arrived, event, text, extra)])
+            self.carry(ids, ids[0] if ids else None, work_ids=work_ids or (), news=told_news)
         else:
             if event == "timer" and arrived is not None and isinstance(self.held_timers, dict):
                 meta = self.held_timers.pop((arrived, text), None)
@@ -8990,12 +9034,13 @@ class Companion:
                 self.carry(extra[0], notices=extra[1], work_ids=extra[2] if len(extra) > 2 else ())
             elif event == "inbox":
                 ids = item_ids([(0, event, text, extra)])
-                self.carry(ids, ids[0] if ids else None, work_ids=work_ids or (), news=[(arrived, event, text, extra)])
+                self.carry(ids, ids[0] if ids else None, work_ids=work_ids or (), news=told_news)
             elif event == "nudge":
                 ids = item_ids([(0, event, text, extra)])
                 self.carry(ids, ids[0] if ids else None, checkin=ids)
-            elif event == "status" and (ids := item_ids([(0, event, text, extra)])):
-                self.carry(ids, told=ids)  # The update reminder closes once the owner hears this turn to its end.
+            elif event == "status":  # The update reminder closes once the owner hears this turn to its end.
+                ids = item_ids([(0, event, text, extra)])
+                self.carry(ids, told=ids, news=told_news)
         self.log(event, turn=self.latest_turn)
         return False
 

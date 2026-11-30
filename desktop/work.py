@@ -362,7 +362,8 @@ def settle_waits(data, now):
             continue
         if owner_wait(entry) and latest.get(key, 0) > entry["changed"]:
             supersede_wait(entry, now)
-        elif entry["state"] in FINISHED and not NEW_REQUEST.search(entry.get("brief") or ""):
+        elif (entry["state"] in FINISHED and entry.get("closed_by") != "superseded"  # A closed wait shows no new work.
+              and not NEW_REQUEST.search(entry.get("brief") or "")):
             latest[key] = max(latest.get(key, 0), entry.get("finished") or 0, entry.get("live_at") or 0)
 
 
@@ -643,6 +644,15 @@ def check():
             ("done", now + 6, "superseded", SUPERSEDED) if closes else ("waiting", None, None, None)), (brief_line, older)
         assert asked["state"] == elsewhere["state"] == "waiting" and not asked.get("closed"), (asked, elsewhere)
         assert not elsewhere.get("closed") and older not in unheard(plans), elsewhere
+    # A row closed as superseded shows no new work: an older wait that began before it stays.
+    plans = empty()
+    wait_one = add(plans, {"wish": "one", "project": "rook", "thread": "t-v", "machine": "oak"}, "rook", now)
+    wait_two = add(plans, {"wish": "two", "project": "rook", "thread": "t-v", "machine": "oak"}, "rook", now)
+    change(wait_one, {"state": "waiting", "waits_on": "a decision"}, "thread t-v", now + 1)
+    change(wait_two, {"state": "waiting", "waits_on": "another decision"}, "thread t-v", now + 1)
+    supersede_wait(wait_two, now + 5)
+    settle_waits(plans, now + 6)
+    assert wait_one["state"] == "waiting" and not wait_one.get("closed"), wait_one
     # A wish has one form on every path: a long one with runs of white space still finds its own failed draft, and a
     # draft a send takes over gets the same form.
     side = empty()  # Its own list, so the counts below stay as they are.

@@ -3346,6 +3346,11 @@ def check_dark():
 
         def kept():
             return [entry["event"] for entry in load_inbox_json(STATE / "check-dark-inbox.json")[0]]
+
+        def hear():  # The owner hears the brief's turn to its end: its kept rows end, and its watcher news is reported.
+            c.stamp.update(turns={c.stamp["turn"]})
+            c.spoke_turn, c.voice_id = c.stamp["turn"], None
+            c.heard_check()
         show = ("show", json.dumps({"path": "/x/cat.png"}))
         # The owner's own dark off: the held news comes back in its answer, settled, and no back turn follows.
         assert c.dark_request("on", json.dumps({"until": None}))["ok"] and c.gone_dark()
@@ -3355,8 +3360,10 @@ def check_dark():
         answer = await c.dark_off()
         assert answer["brief"].startswith("You are back online.") and "The halo build is green." in answer["brief"], answer
         assert queued() == ["show"] and c.dark_ended is None and not c.dark, queued()  # The picture still needs showing.
-        assert kept() == ["show"], kept()  # Told: a restart gives the news no second time.
+        assert kept() == ["inbox", "show"], kept()  # Not yet heard: a restart now gives it again.
         assert c.stamp["ask"] == "m1" and shown[-1] is False, c.stamp
+        hear()
+        assert kept() == ["show"], kept()  # Told: a restart gives the news no second time.
         given("show")
         # A dark off with nothing held says so in its brief.
         c.dark_request("on", json.dumps({"until": None}))
@@ -3378,13 +3385,42 @@ def check_dark():
             assert at == sorted(at) and brief.count("Fixed the export") == 1 and "part of this brief" in brief, brief
             assert ("You held updates" if command == "hold" else "You were dark") + " until just now" in brief, brief
             assert "a later one replaces what an earlier one said" in brief, brief
-            assert queued() == [] and kept() == [] and not c.dark_held, (queued(), kept())
+            assert queued() == [] and kept() == ["inbox", "startup", "status"] and not c.dark_held, (queued(), kept())
+            hear()
+            assert kept() == [], kept()
+        # An unheard brief gives everything back together, the startup report and the back turn too, so its retry is
+        # again one brief, and its kept rows stay.
+        c.dark_request("on", json.dumps({"until": None}))
+        await hold_news(("inbox", "The export work is flagged (unheard)."), ("startup", "Fixed the export (unheard)."))
+        c.latest_turn, c.pending_turns, c.dark_call = "t1", {"t1"}, "t1"
+        assert "Fixed the export (unheard)." in (await c.dark_off())["brief"] and c.dark_ended is None
+        c.unheard(c.stamp)
+        c.stamp = None
+        assert queued() == ["inbox", "startup", "back"] and c.dark_ended and kept() == ["inbox", "startup"], queued()
+        given("inbox", "startup", "back")
+        c.dark_ended = None
+        # His turn stops while the brief is built: no other turn takes it. It goes back, unhandled, with the back turn.
+        c.dark_request("on", json.dumps({"until": None}))
+        await hold_news(("inbox", "Raced news."))
+        real_hold = c.hold_unrelated
+
+        async def stopped(news):  # The owner stops his turn and starts another while the brief is read.
+            c.latest_turn, c.pending_turns = "t2", {"t2"}
+            return await real_hold(news)
+        c.hold_unrelated, c.stamp = stopped, None
+        answer = await c.dark_off()
+        del c.hold_unrelated
+        assert "brief" not in answer and queued() == ["inbox", "back"] and c.dark_ended and c.stamp is None, queued()
+        assert kept() == ["inbox"], kept()
+        given("inbox", "back")
+        c.dark_ended, c.latest_turn, c.pending_turns = None, "t1", {"t1"}
         # News queued behind a task timer that runs now is in the brief too; the timer stays queued.
         c.dark_request("on", json.dumps({"until": None}))
         c.inbox.put_nowait(("timer", "Task: water the plants."))
         c.inbox.put_nowait(("inbox", "The docs thread finished behind the timer."))
         answer = await c.dark_off()
         assert "The docs thread finished behind the timer." in answer["brief"] and queued() == ["timer"], answer
+        hear()
         assert kept() == ["timer"], kept()
         given("timer")
         # A watcher finish held through more than WATCH_STALE_SECONDS of dark is no old news: the brief tells it.
@@ -3395,9 +3431,7 @@ def check_dark():
                          lambda: reported.append(True), {}))
         answer = await c.dark_off()
         assert "The halo thread finished." in answer["brief"] and reported == [], answer  # Told once it is heard.
-        c.stamp.update(turns={"t1"})
-        c.spoke_turn, c.voice_id = "t1", None
-        c.heard_check()
+        hear()
         assert reported == [True] and c.stamp is None, reported
         # Dark that ends by its end time, or a dark off from outside, still queues the held news and one back turn.
         for reason in ("time", "outside"):
@@ -3428,6 +3462,7 @@ def check_dark():
         answer = await c.dark_off()
         assert answer["was"]["hold"] and answer["brief"].startswith("You no longer hold updates.") and \
                "The dust thread finished." in answer["brief"], answer
+        hear()
         assert queued() == ["show"] and kept() == ["show"], queued()
         given("show")
         # A hold that ends by its end time queues one catch-up turn, in hold words.
@@ -5522,6 +5557,8 @@ def check_mailbox():
         # The tell waited past a minute, so it goes as a batch of one, as on main, with nothing from the mailbox.
         assert sent[1].startswith(relay.settings.render(LABELS["batch"]) + "\nLocal time: ") and sent[1].count("\n") == 8, sent[1]
         assert sent[1].endswith("\nA decision is needed: Merge it?\nAll done.\nDecision needed: Merge it?"), sent[1]
+        await agent(result("The thread asks whether to merge it.\n\nDetails."))
+        await hear()  # Heard: its kept row ends, so the next start gives it no second time.
         assert relay.settings.render(f"relay.py inbox` and mention only what needs {OWNER}") in startup_turn(
             time.time(), "", mail=None)
 
@@ -7261,6 +7298,56 @@ def check_journal():
         assert await watch_turn("talk", "The talk thread merged.\n\nDetails.", queue=False) and reported[-1] == "talk"
         # A PASS tells nothing: the news is used up, not told again, and nothing is spoken.
         assert await watch_turn("quiet", "PASS") == [] and reported[-1:] == ["quiet"] and c.inbox.empty(), reported
+        # He talks over the answer while the voice worker is down: nothing showed it, so the news still comes back.
+        c.voice.returncode = 1
+        assert await watch_turn("deadtalk", "The deadtalk thread merged.\n\nDetails.", talk=True, hear=False) == []
+        c.voice.returncode = None
+        assert "deadtalk" not in reported and len(c.inbox.entries()) == 1, reported
+        c.inbox.get_nowait()
+        # A tell he talks over goes back to the kept store too: a restart gives it once, and the report does not.
+        assert (await c.request("tell t-tu", "The tu thread merged."))["ok"]
+        c.spoke_at, before = None, len(sent)
+        delivery = asyncio.create_task(c.deliver())
+        for _ in range(500):
+            if len(sent) > before:
+                break
+            await asyncio.sleep(0.01)
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+        assert "The tu thread merged." in sent[-1] and not c.inbox.kept, c.inbox.kept  # Gone with its request row.
+        c.capture_finished.clear()
+        await agent(c, result(c, "The tu thread merged.\n\nDetails."))
+        c.capture_finished.set()
+        assert [entry["text"] for entry in c.inbox.kept] == ["The tu thread merged."], c.inbox.kept
+        crash(c)
+        c = await start()
+        c.inbox.restore()
+        assert [entry["text"] for entry in c.inbox.kept] == ["The tu thread merged."], c.inbox.kept
+        assert "The tu thread merged" not in await report(c)
+        # A batch whose hand-over fails comes back whole and in order, the startup report and the back turn with it.
+        real_loop, real_submit = c.loop, c.submit
+
+        class Soon:  # The retry's wait passes at once.
+            def __getattr__(self, name):
+                return getattr(real_loop, name)
+
+            def call_later(self, delay, callback, *args):
+                return real_loop.call_soon(callback, *args)
+
+        async def broken_submit(*args, **kwargs):
+            raise OSError("The agent's pipe broke.")
+        while not c.inbox.empty():
+            c.inbox.get_nowait()
+        c.loop, c.submit, c.spoke_at = Soon(), broken_submit, None
+        c.dark_ended, now = (time.time() - 3600, time.time(), False), time.time()
+        batch = [(now - 30, ("inbox", "Old news (retry).")), (now - 20, ("startup", "")), (now, ("back", ""))]
+        assert await c.hand_over_batch(batch) == "kept"
+        await asyncio.sleep(0)
+        c.loop, c.submit = real_loop, real_submit
+        assert [item[0] for _, item in c.inbox.entries()] == ["inbox", "startup", "back"], c.inbox.entries()
+        while not c.inbox.empty():
+            c.inbox.get_nowait()
+        c.dark_ended = None
         # A Stop during the report: owed, and short the second time.
         fresh("stop")
         c = await start("Moved the overlay.")
