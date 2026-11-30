@@ -615,7 +615,11 @@ codex_harness.build_home(servers, home=run / "codex-gone", user_home=run / "no-c
 agy_harness.PERMISSIONS = "careful"  # Rook's own default is full, which allows all; the card shows otherwise.
 relay = f"/usr/bin/python {root}/desktop/relay.py"
 print(json.dumps({"claude": claude, "antigravity": agy, "codex": listed(codex_home / "skills", ""),
-                  "claude_denied": [word for word in argv if word.startswith("mcp__")],
+                  # The words of --disallowedTools alone: --allowedTools also names mcp__ tools, the preloaded skills' grants.
+                  "claude_denied": [word for word in argv[argv.index("--disallowedTools") + 1:next(
+                      at for at in range(argv.index("--disallowedTools") + 1, len(argv)) if argv[at].startswith("--"))]
+                                    if word.startswith("mcp__")],
+                  "claude_fixture": [word for word in argv if word.startswith("mcp__fixture__")],  # Anywhere in argv.
                   "codex_mcp": (codex_home / "config.toml").read_text().count("[mcp_servers"),
                   "setup": harness.Claude().setup({spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers()}, []),
                   "guard_policy": json.loads((home / "config/guard_policy.json").read_text())
@@ -759,6 +763,7 @@ def check():
         assert relay("plugin", "check")[0] == 0
         (users / "fixture/prompts/slot.md").write_text(FIXTURE_FILES["prompts/slot.md"])
         assert on["claude_denied"] == ["mcp__fixture__secret"] and on["codex_mcp"] == bare["codex_mcp"] + 1
+        assert on["claude_fixture"] == ["mcp__fixture__secret"]  # Named once, as denied: no grant names a fixture tool.
         assert "mcp__fixture__ping" in on["setup"] and "mcp__fixture__ping" not in bare["setup"]
         assert on["guard_policy"] == {"schema_version": 1, "servers": {"fixture": {"denied_tools": ["secret"]}},
                                       "relay_commands": ["fixture-hello"], "read_only_commands": ["fixture-read", "git"]}
