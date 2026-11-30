@@ -6492,6 +6492,9 @@ class Companion:
                 # Kept with the restart it waits behind, marked alone, so a cancel and status reach it. That restart
                 # does not report it, and it takes the lead if that one's caller leaves.
                 pending.setdefault("joined", {})[token] = {"who": who, "reason": reason, "note": note, "alone": True}
+                # It only waits behind: never a wait of its own beside a held grant, so a leader that leaves passes on.
+                return {"ok": True, "granted": False, "waiting": True,
+                        "busy": self.restart_blockers(for_id=pending["id"]) or ["another restart"]}
             busy = self.restart_blockers(for_id=token)
             if kind == "daily" and not busy:
                 if not (self.holding or self.inbox.empty() and not self.delivering):
@@ -10528,6 +10531,33 @@ def check_restart():
                         assert [b["reason"] for b in status.get("behind", [])] == ["deploy A"], status
                         planned = c.planned_stop()
                         assert "joined" not in planned and not note_file.exists(), (planned, note_file.exists())
+                # An alone request that comes while another restart holds its grant only waits behind it: no wait of its
+                # own beside the grant. So when the granted leader leaves, the request that joined it leads next, with
+                # its note, and a blank cancel names the granted leader.
+                joiner_ask = json.dumps({"id": "join-j", "who": "build thread c2", "reason": "deploy J", "kind": "restart",
+                                         "note": "Note of J."})
+                for leaving in ("leader cancels", "grant expires", "blank cancel"):
+                    c.restart_wait, c.restart_grant, c.restart_cancelled = None, None, set()
+                    c.recording = True
+                    c.restart_request("ask", lead_ask)
+                    assert c.restart_request("ask", joiner_ask)["joined"]
+                    c.recording = False
+                    assert c.restart_request("ask", lead_ask)["granted"]
+                    behind = c.restart_request("ask", alone_ask)
+                    assert not behind["granted"] and c.restart_wait is None, (leaving, behind, c.restart_wait)
+                    if leaving == "blank cancel":
+                        said = c.restart_request("cancel", "")
+                        assert said["was"]["id"] == "lead-l", said
+                        assert all(c.restart_request("ask", ask).get("cancelled") for ask in (joiner_ask, alone_ask))
+                        continue
+                    if leaving == "leader cancels":
+                        c.restart_request("cancel", json.dumps({"id": "lead-l"}))
+                    else:
+                        c.restart_grant["until"] = time.monotonic() - 1
+                    assert not c.stopping() and c.restart_wait["id"] == "join-j", (leaving, c.restart_wait)
+                    assert c.restart_wait["joined"]["alone-a"]["alone"], c.restart_wait
+                    assert c.restart_request("ask", joiner_ask)["granted"]  # J leads now, and its note goes with it.
+                    assert c.restart_grant["joined"]["alone-a"]["alone"] and "joined" not in c.planned_stop()
                 c.restart_wait, c.restart_grant, c.restart_cancelled = None, None, set()
                 # A joined request that gives up leaves the restart alone, and is not reported.
                 ask_head = c.restart_request("ask", json.dumps({"id": "head", "who": "terminal", "reason": "r1"}))
