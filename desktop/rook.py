@@ -5955,6 +5955,29 @@ class Companion:
             return None
         return wait
 
+    def planned_stop(self):
+        """The stop row's fields for a stop under a restart grant, or {}. A grant that other requests joined leaves
+        every request's reason, and each joined request's note, in the restart note the next start reads."""
+        if not self.stopping():
+            return {}
+        grant = self.restart_grant
+        planned = {"planned_by": grant["who"], "planned_reason": grant["reason"]}
+        if joined := grant.get("joined"):
+            planned["joined"] = [{"who": j["who"], "reason": j["reason"]} for j in joined.values()]
+            self.note_joined(grant)
+        return planned
+
+    def note_joined(self, grant):
+        """Write the restart note for a grant that other requests joined."""
+        asked = [grant, *grant["joined"].values()]
+        text = (f"One restart carried {len(asked)} requests: "
+                + "; ".join(f"{relay.asked_phrase(r['who'])}, for {r['reason']}" for r in asked) + ".")
+        text = "\n\n".join([text, *(r["note"] for r in grant["joined"].values() if r.get("note"))])
+        try:
+            relay.write_note(relay.settings.render(text))
+        except SystemExit as error:  # The stop goes on: the note is lost, and the log row says so.
+            self.log("restart_note_failed", error=str(error))
+
     def release_restart(self, token=None):
         """Release a held restart grant when token matches or is omitted."""
         if self.stopping() and (token is None or self.restart_grant["id"] == token):
@@ -6037,6 +6060,9 @@ class Companion:
                     was, self.restart_grant = dict(self.restart_grant), None
                 if (wait := self.active_restart_wait()) and wait["id"] == token:
                     was, self.restart_wait = was or dict(wait), None
+                for pending in (self.restart_grant if self.stopping() else None, self.active_restart_wait()):
+                    if pending and token in pending.get("joined", {}):  # A request that joined gives up alone.
+                        was = was or {"id": token, **pending["joined"].pop(token), "kind": "restart"}
                 return {"ok": True, "cancelled": bool(was), "was": was}
             if wait := self.active_restart_wait():
                 was, self.restart_wait = dict(wait), None
@@ -6056,12 +6082,23 @@ class Companion:
             who = " ".join(str(data.get("who") or "unknown").split())[:80] or "unknown"
             reason = " ".join(str(data.get("reason") or "deploy").split())[:120] or "deploy"
             kind = data.get("kind") if data.get("kind") in ("restart", "reload", "daily") else "restart"
+            note = data.get("note") if isinstance(data.get("note"), str) and data["note"].strip() else None
             if token in self.restart_cancelled:
                 self.restart_cancelled.discard(token)
                 return {"ok": True, "granted": False, "cancelled": True}
             if self.stopping() and self.restart_grant["id"] == token:
                 remaining = max(0.0, self.restart_grant["until"] - time.monotonic())
                 return {"ok": True, "granted": True, "id": token, "expires_in": round(remaining, 2)}
+            # A restart asked for while another restart waits or holds its grant joins it: one restart for both, and
+            # the stop reports every request's reason and note. It stays joined while its caller polls.
+            pending = self.restart_grant if self.stopping() else self.active_restart_wait()
+            if kind == "restart" and pending and pending["id"] != token and pending["kind"] in ("restart", "daily"):
+                joined = pending.setdefault("joined", {})
+                if token not in joined:
+                    joined[token] = {"who": who, "reason": reason, "note": note}
+                    self.log("restart_joined", who=who, reason=reason, joined=pending["who"])
+                return {"ok": True, "granted": False, "joined": True, "with": pending["who"], "waiting": True,
+                        "busy": self.restart_blockers(for_id=pending["id"]) or ["another restart"]}
             busy = self.restart_blockers(for_id=token)
             if kind == "daily" and not busy:
                 if not (self.holding or self.inbox.empty() and not self.delivering):
@@ -6077,13 +6114,14 @@ class Companion:
                 if wait and wait["id"] == token:
                     self.restart_wait = None
                 self.restart_grant = {"id": token, "who": who, "reason": reason, "kind": kind,
-                                      "since": since, "granted_at": now_wall, "until": now_mono + RESTART_GRANT_SECONDS}
+                                      "since": since, "granted_at": now_wall, "until": now_mono + RESTART_GRANT_SECONDS,
+                                      "joined": wait.get("joined", {}) if wait and wait["id"] == token else {}}
                 self.log("restart_granted", who=who, reason=reason, kind=kind)
                 return {"ok": True, "granted": True, "id": token, "expires_in": RESTART_GRANT_SECONDS}
             if kind != "daily" and (wait is None or wait["id"] == token):
                 since = wait["since"] if wait else now_wall
                 self.restart_wait = {"id": token, "who": who, "reason": reason, "kind": kind,
-                                     "since": since, "seen": now_mono}
+                                     "since": since, "seen": now_mono, "joined": wait.get("joined", {}) if wait else {}}
             return {"ok": True, "granted": False, "busy": busy, "waiting": kind != "daily"}
         return {"ok": False, "error": f"Unknown restart action {action!r}."}
 
@@ -8794,8 +8832,7 @@ class Companion:
             await self.exit.wait()
         finally:
             # The next start counts the time Rook was down from this row, and reads what the stop cut off.
-            planned = ({"planned_by": self.restart_grant["who"], "planned_reason": self.restart_grant["reason"]}
-                       if self.stopping() else {})
+            planned = self.planned_stop()
             cut = self.cut_off()
             self.log("service_stopped", **cut, **planned)
             self.journal_stop(cut)
@@ -9264,10 +9301,14 @@ def check_restart():
             fake_bin.mkdir()
             sys_log = base / "systemctl.log"
             sys_fail = base / "systemctl.fail"
+            sys_state = base / "systemctl.state"  # While it exists, the stand-in reports its words as Rook's state.
+            sys_job = base / "systemctl.job"  # While it exists, the stand-in says a job for Rook is queued.
             fake_systemctl = fake_bin / "systemctl"
             fake_systemctl.write_text(
                 "#!/bin/sh\n"
                 f"echo \"$*\" >> {sys_log}\n"
+                f'if [ "$2" = "show" ] && [ "$4" = "Job" ]; then if [ -f "{sys_job}" ]; then echo 7; fi; exit 0; fi\n'
+                f'if [ "$2" = "show" ] && [ "$6" = "rook.service" ] && [ -f "{sys_state}" ]; then cat "{sys_state}"; exit 0; fi\n'
                 'if [ "$2" = "show" ] && [ "$6" = "rook.service" ]; then echo active; exit 0; fi\n'
                 'if [ "$2" = "show" ] && [ "$6" = "agent-dream.service" ]; then echo inactive; exit 0; fi\n'
                 f'if [ -f "{sys_fail}" ]; then echo "unit failed" >&2; exit 1; fi\n'
@@ -9630,7 +9671,148 @@ def check_restart():
                 r_g = await sock_ask("restart ask", json.dumps({"id": "r-1", "who": "terminal", "kind": "restart"}))
                 assert r_g["granted"]
                 other_r2 = await sock_ask("restart ask", json.dumps({"id": "r-3", "who": "terminal", "kind": "restart"}))
-                assert not other_r2["granted"] and "another restart" in other_r2["busy"], other_r2
+                assert not other_r2["granted"] and "another restart" in other_r2["busy"] and other_r2["joined"], other_r2
+                c.release_restart()
+                c.restart_wait = None
+
+                # 13. Restart requests that join: one restart, every request's reason and note reported once after it,
+                # and each caller told it joined. Rook's stop and start are stand-ins: the stop under the grant, then a
+                # new Rook on the socket. Nothing here signals a real Rook.
+                async def until(test, what):
+                    for _ in range(200):
+                        if test():
+                            return
+                        await asyncio.sleep(0.05)
+                    raise AssertionError(what)
+
+                def restarts():
+                    return sys_log.read_text().splitlines().count("--user restart rook.service") if sys_log.exists() else 0
+
+                async def stop_rook():
+                    nonlocal server
+                    await until(lambda: restarts() == 1, "no restart ran")
+                    planned = c.planned_stop()  # What run() logs and leaves as it stops.
+                    server.close()
+                    await server.wait_closed()
+                    sock_path.unlink(missing_ok=True)
+                    return planned
+
+                async def start_rook():
+                    nonlocal server
+                    c.release_restart()
+                    c.restart_wait = None
+                    server = await asyncio.start_unix_server(c.receive, str(sock_path))
+                    sock_path.chmod(0o600)
+
+                def caller(reason):
+                    return asyncio.create_subprocess_exec(
+                        _desk.python_exe(), str(ROOT / "desktop/relay.py"), "restart", "--reason", reason,
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=cli_env())
+
+                note_file = relay.RESTART_NOTE  # Rook's own note, which the next start reads.
+                cli_note = run_dir / relay.RESTART_NOTE.name  # The callers' runtime folder.
+                for f in (note_file, cli_note, sys_log):
+                    f.unlink(missing_ok=True)
+                # Two requests: the second joins the waiting one.
+                c.recording = True
+                first = await caller("deploy one")
+                await until(c.active_restart_wait, "the first request did not wait")
+                second = await caller("deploy two")
+                await until(lambda: len((c.active_restart_wait() or {}).get("joined", {})) == 1, "the second did not join")
+                c.recording = False
+                planned = await stop_rook()
+                out1, err1 = await asyncio.wait_for(first.communicate(), 10)
+                out2, err2 = await asyncio.wait_for(second.communicate(), 10)
+                assert first.returncode == 0 and "Restarted Rook." in out1.decode(), (out1.decode(), err1.decode())
+                assert second.returncode == 0 and "Joined the restart asked from a terminal" in out2.decode() \
+                    and "restarted once for every request that joined" in out2.decode(), (out2.decode(), err2.decode())
+                assert restarts() == 1 and planned["planned_reason"] == "deploy one", (restarts(), planned)
+                assert [j["reason"] for j in planned["joined"]] == ["deploy two"], planned
+                said = note_file.read_text()
+                assert said.startswith("One restart carried 2 requests: ") and said.count("deploy one") == 1 \
+                    and said.count("deploy two") == 1, said
+                assert any(e == "restart_joined" and f["reason"] == "deploy two" for e, f in rows), rows
+                for f in (note_file, sys_log):
+                    f.unlink()
+                await start_rook()
+                # Three requests: one joins the wait, and one arrives just after the restart began, while Rook still
+                # holds the grant. Its caller asks twice, and its note is kept once.
+                c.recording = True
+                first = await caller("deploy one")
+                await until(c.active_restart_wait, "the first request did not wait")
+                second = await caller("deploy two")
+                await until(lambda: len((c.active_restart_wait() or {}).get("joined", {})) == 1, "the second did not join")
+                c.recording = False
+                await until(c.stopping, "the first request got no grant")
+                third = json.dumps({"id": "third", "who": "build thread nimbus", "reason": "deploy three",
+                                    "note": "Third note: the viewer opens faster.", "kind": "restart"})
+                for _ in range(2):
+                    late = c.restart_request("ask", third)
+                    assert late["joined"] and not late["granted"] and late["with"] == "terminal", late
+                planned = await stop_rook()
+                out1, _ = await asyncio.wait_for(first.communicate(), 10)
+                out2, _ = await asyncio.wait_for(second.communicate(), 10)
+                assert first.returncode == 0 and second.returncode == 0 and "Joined the restart" in out2.decode(), out2
+                assert restarts() == 1 and [j["reason"] for j in planned["joined"]] == ["deploy two", "deploy three"], planned
+                said = note_file.read_text()
+                assert said.startswith("One restart carried 3 requests: ") and "asked by build thread Nimbus, for deploy three" in said
+                assert all(said.count(text) == 1 for text in ("deploy one", "deploy two", "deploy three", "Third note")), said
+                for f in (note_file, sys_log):
+                    f.unlink()
+                # A request that arrives once Rook is already stopping joins that stop: no second restart, and its
+                # reason waits in the note for the new Rook.
+                sys_state.write_text("deactivating\n")
+                fourth = await caller("deploy four")
+                await until(lambda: cli_note.exists() and "deploy four" in cli_note.read_text(), "the late request left no note")
+                sys_state.write_text("activating\n")  # Between the stop and the new Rook's socket: still the same restart.
+                await asyncio.sleep(1)
+                sys_state.unlink()
+                await start_rook()
+                out4, err4 = await asyncio.wait_for(fourth.communicate(), 10)
+                assert fourth.returncode == 0 and "already stopping for a restart" in out4.decode() \
+                    and "started after this request" in out4.decode(), (out4.decode(), err4.decode())
+                assert restarts() == 0 and cli_note.read_text().count("deploy four") == 1, (restarts(), cli_note.read_text())
+                assert not c.stopping() and c.active_restart_wait() is None, (c.restart_grant, c.restart_wait)
+                cli_note.unlink()
+                # One that comes while Rook is starting joins too.
+                server.close()
+                await server.wait_closed()
+                sock_path.unlink(missing_ok=True)
+                sys_state.write_text("activating\n")
+                fifth = await caller("deploy five")
+                await until(lambda: cli_note.exists() and "deploy five" in cli_note.read_text(), "the starting request left no note")
+                sys_state.unlink()
+                await start_rook()
+                out5, _ = await asyncio.wait_for(fifth.communicate(), 10)
+                assert fifth.returncode == 0 and "started after this request" in out5.decode() and restarts() == 0, out5
+                cli_note.unlink()
+                # A plain stop: Rook stopped and no start is queued, so the late request starts it, once, with its note.
+                server.close()
+                await server.wait_closed()
+                sock_path.unlink(missing_ok=True)
+                sys_state.write_text("deactivating\n")
+                sixth = await caller("deploy six")
+                await until(lambda: cli_note.exists() and "deploy six" in cli_note.read_text(), "the stopped request left no note")
+                sys_job.touch()
+                sys_state.write_text("inactive\n")  # Inactive with a start queued: the restart goes on, so it waits.
+                await asyncio.sleep(1)
+                assert sixth.returncode is None and restarts() == 0
+                sys_job.unlink()  # Inactive with nothing queued: a plain stop.
+                out6, err6 = await asyncio.wait_for(sixth.communicate(), 10)
+                assert sixth.returncode == 0 and "no start follows" in out6.decode() and "Restarted Rook." in out6.decode() \
+                    and restarts() == 1, (out6.decode(), err6.decode(), restarts())
+                assert cli_note.read_text().count("deploy six") == 1, cli_note.read_text()
+                sys_state.unlink()
+                for f in (cli_note, sys_log):
+                    f.unlink()
+                await start_rook()
+                # A joined request that gives up leaves the restart alone, and is not reported.
+                ask_head = c.restart_request("ask", json.dumps({"id": "head", "who": "terminal", "reason": "r1"}))
+                quit_join = c.restart_request("ask", json.dumps({"id": "quits", "who": "terminal", "reason": "r2"}))
+                assert ask_head["granted"] and quit_join["joined"], (ask_head, quit_join)
+                gone = c.restart_request("cancel", json.dumps({"id": "quits"}))
+                assert gone["cancelled"] and c.restart_grant["joined"] == {} and c.stopping(), (gone, c.restart_grant)
+                assert c.planned_stop() == {"planned_by": "terminal", "planned_reason": "r1"}
                 c.release_restart()
                 c.restart_wait = None
             finally:
@@ -21792,6 +21974,8 @@ def main():
     except BlockingIOError:
         print("Rook is already running.", flush=True)
         return
+    import restart_needs  # The commit this start runs, beside the lock, so relay.py needs knows FROM.
+    restart_needs.record_start()
     try:  # A broken settings file reads as empty everywhere, so say once why the owner's settings are not in force.
         relay.settings.read_settings(strict=True)
     except (OSError, ValueError) as error:

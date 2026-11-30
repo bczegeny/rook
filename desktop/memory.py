@@ -45,6 +45,7 @@ SHARED_FILES = (
     ("hooks/memory-context.sh", 0o755),
     ("prompts/analyzer.md", 0o644),
     ("prompts/writer.md", 0o644),
+    ("prompts/arcs.md", 0o644),
     ("prompts/remember.md", 0o644),
 )
 SHARED_UNITS = ("agent-dream.service", "agent-dream.timer")

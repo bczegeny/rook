@@ -31,6 +31,8 @@ A note the task message lists as unread for a long time is a candidate, not a ve
 Do not forget a decision, a preference of the developer, or a verified fact that still holds, and do not invent facts.
 
 ### Scope
+ongoing-arcs.md and its index line belong to a separate step that rewrites them after you each night. Leave both as they are: do not edit, merge, move or forget them.
+
 Work on the notes the proposals touch, the files your task message lists as changed since the last run, and MEMORY.md. Open other files only to merge a duplicate, fix a link, or check a note the task message names as a candidate to forget. When the task message says tonight is a full review, go through every file. When it says only that MEMORY.md is over its limit, reshape the index as the Shape section describes; that needs each note's frontmatter, not a review of every note.
 
 ### Shape

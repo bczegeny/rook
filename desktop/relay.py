@@ -195,7 +195,10 @@ relay.py restart [--timeout DURATION] [--reason TEXT]
                             Ask Rook to reserve a quiet moment and restart it for a deploy. Leave the note
                             first. It waits for a quiet moment and may take minutes, so run it with a long
                             shell timeout. It prints blockers at most once a minute and exits non-zero without
-                            restarting after the limit (9m by default). A stopped Rook starts.
+                            restarting after the limit (9m by default). A stopped Rook starts. A restart
+                            asked for while another waits joins it, so Rook restarts once. On Linux, one asked
+                            for while Rook is already stopping or starting joins that restart too; on a Mac,
+                            which does not report that, it restarts Rook once more.
 relay.py update --check     Print the installed version and the newest one on GitHub. It changes nothing.
 relay.py update [TAG|COMMIT]
                             Update an installed Rook: fetch its source, move the checkout to the newest
@@ -219,16 +222,14 @@ relay.py reload overlay [--timeout DURATION] [--reason TEXT]
                             A reload loses some things: a video in the viewer starts over, and the answer
                             panel closes and forgets where it was dragged. A Rook dragged aside goes home.
                             It gives up without reloading after the limit (9m by default).
-                            The smallest reload for each change:
-                              desktop/overlay.py               reload overlay
-                              desktop/render.py                reload overlay; restart when SCENE_SECONDS changes
-                              desktop/render_tool.py           restart. Each tool server runs under Claude Code. Its
-                                                               mcp_reconnect control request could restart one alone,
-                                                               which nothing sends yet
-                              skills/                          restart. A skill Rook used already stays as it read it
-                              relay.py                         none for its own commands; restart when rook.py uses it
-                              rook.py, speech.py, watch.py,    restart
-                              prompts
+                            relay.py needs says which step a change takes.
+relay.py needs [FROM [TO]] | needs --files PATH...
+                            Say in one line what a deploy needs: nothing, reload overlay, or restart, and why.
+                            FROM is the commit the running Rook started from: by default, the one it recorded as
+                            it started. TO is the commit about to go live (HEAD by default). It reads the code at
+                            both and finds what each running process loads and uses. With --files, every listed
+                            file counts as wholly changed. With no record, or a local game part changed since
+                            Rook started, it says restart. It changes nothing. When in doubt, it says restart.
 relay.py timer cancel ID|LABEL|all
                             Cancel one timer, or every timer with all.
 relay.py dark on [--for DURATION | --until TIME]
@@ -4109,7 +4110,7 @@ def write_note(text):
     one is added after it."""
     try:
         if time.time() - RESTART_NOTE.stat().st_mtime <= 600 and (unread := RESTART_NOTE.read_text().strip()):
-            text = f"{unread}\n\n{text}"
+            text = unread if text.strip() in unread else f"{unread}\n\n{text}"  # A note is told once.
     except OSError:
         pass
     temp = RESTART_NOTE.with_suffix(".tmp")
@@ -4163,6 +4164,14 @@ def unit_state(unit):
         return desk.service_state(unit)
     return subprocess.run([SYSTEMCTL, "--user", "show", "-p", "ActiveState", "--value", unit],
                           capture_output=True, text=True).stdout.strip()
+
+
+def unit_queued(unit):
+    """Whether systemd holds a job for a user unit, such as the start half of a restart. A Mac answers False."""
+    if desk.IS_MAC:
+        return False
+    return bool(subprocess.run([SYSTEMCTL, "--user", "show", "-p", "Job", "--value", unit],
+                               capture_output=True, text=True).stdout.strip())
 
 
 def unknown_restart_verb(answer):
@@ -4322,28 +4331,54 @@ def wait_until_quiet():
         time.sleep(0.5)
 
 
-def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None):
-    """Ask Rook for a quiet-moment reservation and wait until granted, cancelled, restarted, or timed out."""
+def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None, note=None):
+    """Ask Rook for a quiet-moment reservation and wait until granted, cancelled, restarted, or timed out. A restart
+    asked for while another one waits joins it, and Rook carries its note; one asked for while Rook is already
+    stopping joins that stop, since the next start loads the code on disk now."""
     token = f"{kind}-{os.getpid()}-{time.time_ns()}"
     if active is not None:
         active[0] = token
-    payload = json.dumps({"id": token, "who": restart_caller(), "reason": reason, "kind": kind})
-    started, seen, last_report, saw_rook = time.monotonic(), [], None, False
+    who = restart_caller()
+    payload = json.dumps({"id": token, "who": who, "reason": reason, "kind": kind, **({"note": note} if note else {})})
+    started, seen, last_report, saw_rook, joined, stopping = time.monotonic(), [], None, False, None, False
     action = "reloading the overlay" if kind == "reload" else "restarting"
     label = "overlay reload" if kind == "reload" else "restart"
     while True:
+        if stopping:  # Only a status ask, so the new Rook holds no grant for a restart that already happened.
+            if ask_rook("restart status", wait=5) is not None:
+                return "restarted", "Rook is back, and it started after this request, so it runs the new code."
+            if unit_state("rook.service") in ("inactive", "failed") and not unit_queued("rook.service"):
+                return None, "Rook stopped, and no start follows, so restart starts it."  # A plain stop.
+            if time.monotonic() - started >= timeout:
+                sys.exit(f"Gave up after {span(timeout) if timeout >= 60 else f'{round(timeout)} seconds'}: Rook "
+                         "stopped and did not answer again. Run relay.py restart again to start it.")
+            time.sleep(RESTART_POLL_SECONDS)
+            continue
         answer = ask_rook("restart ask", payload, wait=5)
+        if answer is None and not saw_rook and kind == "restart" and unit_state("rook.service") in (
+                "deactivating", "activating"):
+            stopping = True  # Rook is stopping or starting for a restart already under way: this request joins it.
+            utter("Rook is already stopping for a restart, so this request joins it.", flush=True)
+            write_note(f"Rook was already stopping when a restart was {asked_phrase(who)}, for {reason}, so that "
+                       "request joined this restart." + (f"\n\n{note}" if note else ""))
+            continue
         if answer is None:
             if active is not None:
                 active[0] = None
             if saw_rook:
                 if kind == "reload":
                     return "restarted", "Rook restarted while this caller waited, so the new Rook starts a fresh overlay."
+                if joined:
+                    return "restarted", "Rook restarted once for every request that joined, so it runs the new code."
                 return "restarted", "Rook restarted while this caller waited, so it already runs the new code."
             if require_running:
                 sys.exit(f"Rook is not running: nothing answers at {INBOX}.")
             return None, "Rook is not running, so restart starts it right away."
         saw_rook = True
+        if answer.get("joined") and not joined:
+            joined = answer.get("with") or "another caller"
+            utter(f"Joined the restart {asked_phrase(joined)}, so Rook restarts once for every request that joined, "
+                  "and the new Rook hears this request's reason.", flush=True)
         if unknown_restart_verb(answer):
             if active is not None:
                 active[0] = None
@@ -4608,7 +4643,7 @@ def restart_command(argv, note=None):
     active = [None]
     prior_signals = install_stop_signals()
     try:
-        token, waited = wait_for_grant("restart", reason, timeout, active=active)
+        token, waited = wait_for_grant("restart", reason, timeout, active=active, note=note)
         utter(waited, flush=True)
         if token == "restarted":
             return
@@ -6343,6 +6378,198 @@ def check_memory():
     print("Relay memory: all checks passed.")
 
 
+# The stand-in for the nightly model in check_dream_arcs. It records each run, answers as each role, and as the arcs
+# step keeps the note by fixed rules: an "ARC name: status" line adds or moves an arc, "ENDED name" ends one, and a
+# work entry that is done, closed or dropped ends the arc its project names. CALLS is filled in by the check.
+_ARCS_STAND_IN = r'''import json, pathlib, re, sys
+args = sys.argv[1:]
+system, brief = args[args.index("--system-prompt") + 1], args[-1]
+role = "ARCS" if "You keep one note" in system else "ANALYZER" if "memory analyst" in system else "WRITER"
+allowed = args[args.index("--allowedTools") + 1:args.index("--no-session-persistence")]
+record = {"role": role, "allowed": allowed, "model": args[args.index("--model") + 1], "cwd": str(pathlib.Path.cwd())}
+result = "NO PROPOSALS\nNothing to keep." if role == "ANALYZER" else json.dumps({"accepted": 0})
+if role == "ARCS":
+    parts = re.search(r"in time order: (.*?)\. The work list", brief)[1].split(", ")
+    work = re.search(r"since the last run: (.*?)\. Today", brief)[1]
+    record["parts"] = [pathlib.Path(p).read_text() for p in parts]
+    if pathlib.Path(CALLS + ".fail").exists():  # The check asks for a failed run.
+        with open(CALLS, "a") as out:
+            out.write(json.dumps(record) + "\n")
+        print(json.dumps({"is_error": True, "result": "The stand-in failed.", "modelUsage": {}}))
+        sys.exit(0)
+    note = pathlib.Path.cwd() / "ongoing-arcs.md"
+    arcs = dict(re.findall(r"^## (.+)\n- Where it stands: (.+)$", note.read_text(), re.M)) if note.exists() else {}
+    for text in record["parts"]:
+        for line in text.splitlines():
+            if found := re.match(r"ARC (\w+): (.+?)\.", line):
+                arcs[found[1]] = found[2]
+            elif found := re.match(r"ENDED (\w+)", line):
+                arcs.pop(found[1], None)
+    for line in (open(work) if work != "none" else ()):
+        entry = json.loads(line)
+        if entry["closed"] or entry["state"] in ("done", "live", "dropped"):
+            arcs.pop(entry["project"], None)
+        else:
+            arcs[entry["project"]] = entry["wish"]
+    note.write_text("---\nname: ongoing-arcs\ndescription: Arcs.\n---\n# Ongoing arcs\n"
+                    + "".join(f"\n## {k}\n- Where it stands: {v}\n" for k, v in arcs.items()))
+    result = json.dumps({"arcs": len(arcs)})
+with open(CALLS, "a") as out:
+    out.write(json.dumps(record) + "\n")
+print(json.dumps({"is_error": False, "result": result, "modelUsage": {}}))
+'''
+
+
+def check_dream_arcs():
+    """Self-check the nightly arcs note: made-up turns and work entries in scratch, a stand-in for the model, the note
+    written, rewritten the next night, an ended arc gone, and nothing written without the shared memory system."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder)
+        home, state, calls = base / "home", base / "state", base / "calls.jsonl"
+        agents, work_dir = home / ".agents", home / "Work"
+        mem = work_dir / ".agent-memory"
+        for d in (agents / "bin", agents / "hooks", agents / "prompts", state / "rook", mem, base / "cache"):
+            d.mkdir(parents=True)
+        for rel, mode in memory.SHARED_FILES:
+            (agents / rel).write_bytes((memory.SHARED_SOURCE / rel).read_bytes())
+            (agents / rel).chmod(mode)
+        turns = state / "rook/turns.jsonl"
+        claude = base / "claude"
+        claude.write_text(f"#!{sys.executable}\nCALLS = {str(calls)!r}\n" + _ARCS_STAND_IN)
+        claude.chmod(0o755)
+        conf = (memory.SHARED_SOURCE / "memory.conf").read_text()
+        writer_model = re.search(r"(?m)^DREAM_WRITER_MODEL=(.*)$", conf)[1]
+        conf = re.sub(r"(?m)^CLAUDE_BIN=.*$", f"CLAUDE_BIN={claude}", conf)
+        conf = re.sub(r"(?m)^ROOK_TURN_LOG=.*$", f"ROOK_TURN_LOG={turns}", conf)
+        conf = re.sub(r"(?m)^ROOK_START_DIR=.*$", f"ROOK_START_DIR={work_dir}", conf)
+        (agents / "memory.conf").write_text(conf)
+        (mem / "MEMORY.md").write_text("# Memory index\n\n## Rook\n[[prefs]] - What Test Owner likes.\n")
+        (mem / "prefs.md").write_text("---\nname: prefs\ndescription: What Test Owner likes.\n---\nTea.\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "ANTHROPIC_", "XDG_")) and k not in (
+            "CLAUDE_PROJECT_DIR", "PROJECT_ROOTS", "NO_MEMORY", "ROOK_DREAM_COMMAND")}
+        env.update(HOME=str(home), XDG_STATE_HOME=str(state), XDG_CACHE_HOME=str(base / "cache"), PATH="/usr/bin:/bin")
+
+        def say(text, ago, source="spoken"):
+            at = datetime.fromtimestamp(time.time() - ago).astimezone().isoformat()
+            pad = " Some more plain words about the day." * 60  # The dream skips a night under 2 KB of text.
+            return [json.dumps({"at": at, "event": "request", "source": source, "turn": f"t{ago}", "text": text + "." + pad}),
+                    json.dumps({"at": at, "event": "response", "turns": [f"t{ago}"], "text": "Noted."})]
+
+        def work(*entries):
+            (state / "rook/work.json").write_text(json.dumps({"next_id": 9, "entries": [
+                {"id": i, "state": st, "closed": closed, "project": project, "wish": wish, "machine": "oak",
+                 "thread": None, "changed": time.time() - ago, "made": time.time() - 3 * 86400}
+                for i, st, closed, project, wish, ago in entries]}))
+
+        def night(code=0):
+            done = subprocess.run([str(agents / "bin/dream")], cwd=base, env=env, capture_output=True, text=True)
+            assert done.returncode == code, (done.stdout, done.stderr)
+            ran = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+            calls.unlink(missing_ok=True)
+            return done.stdout, ran
+
+        # Night one: two arcs from the person's words, one from an open work entry. A closed entry from long ago is out.
+        turns.write_text("\n".join(say("ARC garden: beds dug for the spring", 7200)
+                                   + say("ARC trip: tickets to oak booked", 3600)) + "\n")
+        work((1, "running", None, "dashboards", "the dashboards page loads faster", 600),
+             (2, "done", 1.0, "oldthing", "an old wish", 40 * 86400))
+        out, ran = night()
+        assert [r["role"] for r in ran] == ["ANALYZER", "WRITER", "ARCS"], (ran, out)  # One more model run a night.
+        arcs_run = ran[-1]
+        assert arcs_run["cwd"] == str(mem) and arcs_run["model"] == writer_model, arcs_run
+        assert f"Edit(/{mem}/ongoing-arcs.md)" in arcs_run["allowed"] and not any("**" in a for a in arcs_run["allowed"]), arcs_run
+        note = (mem / "ongoing-arcs.md").read_text()
+        assert "## garden" in note and "## trip" in note and "## dashboards" in note and "oldthing" not in note, note
+        index = (mem / "MEMORY.md").read_text()
+        assert index.count("[[ongoing-arcs]]") == 1 and index.startswith("# Memory index\n\n## Rook\n[[prefs]]"), index
+        assert "arcs ok" in (agents / "dream/dream.log").read_text()
+        # Night two: only the new turns are read. The garden moves on, the trip ends in the person's words, and the
+        # dashboards entry is done and closed, so its arc leaves.
+        with open(turns, "a") as log:
+            log.write("\n".join(say("ARC garden: seeds in the ground", 600) + say("ENDED trip", 300)) + "\n")
+        work((1, "done", time.time(), "dashboards", "the dashboards page loads faster", -1))  # Closed after night one.
+        out, ran = night()
+        arcs_run = next(r for r in ran if r["role"] == "ARCS")
+        assert len(arcs_run["parts"]) == 1 and "seeds in the ground" in arcs_run["parts"][0] \
+            and "beds dug" not in arcs_run["parts"][0], arcs_run["parts"]
+        note = (mem / "ongoing-arcs.md").read_text()
+        assert "seeds in the ground" in note and "## trip" not in note and "## dashboards" not in note, note
+        assert (mem / "MEMORY.md").read_text().count("[[ongoing-arcs]]") == 1
+        # A failed arcs run on a night the writer skips, though the arcs note changed last night: the folder is backed
+        # up first, the ledger has the step's own row, and the turn log keeps its place, so the next night reads the
+        # same turns again.
+        import tarfile
+        backups = base / "cache/agent-dream/backups"
+        shutil.rmtree(backups)
+        with open(turns, "a") as log:
+            log.write("\n".join(say("ARC garden: sprouts up", 200)) + "\n")
+        failing = Path(f"{calls}.fail")
+        failing.touch()
+        out, ran = night(code=1)
+        assert [r["role"] for r in ran] == ["ANALYZER", "ARCS"] and "arcs FAILED" in out, (ran, out)  # No writer tonight.
+        saved = list(backups.rglob("*.tgz"))
+        with tarfile.open(saved[0]) as kept:
+            assert len(saved) == 1 and "seeds in the ground" in kept.extractfile("./ongoing-arcs.md").read().decode()
+        ledger = [json.loads(line) for line in (agents / "dream/ledger.jsonl").read_text().splitlines()]
+        assert ledger[-1]["arcs"] == "FAILED" and ledger[-1]["project"] == str(mem), ledger[-1]
+        assert str(turns) in json.loads((agents / "dream/state.json").read_text())["retry"]
+        failing.unlink()
+        out, ran = night()
+        arcs_run = next(r for r in ran if r["role"] == "ARCS")
+        assert "sprouts up" in arcs_run["parts"][0] and "sprouts up" in (mem / "ongoing-arcs.md").read_text(), arcs_run
+        assert str(turns) not in json.loads((agents / "dream/state.json").read_text())["retry"]
+        assert json.loads((agents / "dream/ledger.jsonl").read_text().splitlines()[-1])["arcs"] == "ok"
+        # No new turns: no model runs, and the note stays as it was.
+        note = (mem / "ongoing-arcs.md").read_text()
+        out, ran = night()
+        assert ran == [] and "nothing to dream" in out and (mem / "ongoing-arcs.md").read_text() == note, (out, ran)
+        # A nightly cap: the arcs run counts with the analysts and writers, after the turn log's writer, so another
+        # project's session waits for a later night instead of taking the arcs run's place.
+        zoo = home / "Zoo/.agent-memory"
+        zoo.mkdir(parents=True)
+        (zoo / "MEMORY.md").write_text("# Memory index\n[[note]] - Note.\n")
+        (zoo / "note.md").write_text("---\nname: note\ndescription: Note.\n---\nFact.\n")
+        zoo_session = home / ".claude/projects/Zoo/s1.jsonl"
+        zoo_session.parent.mkdir(parents=True)
+        zoo_session.write_text(json.dumps({"type": "user", "cwd": str(home / "Zoo"),
+                                           "message": {"content": "remember this rule " * 200}}) + "\n")
+        os.utime(zoo_session, (time.time() - 3600,) * 2)  # Idle, so not still in flight.
+        dream_state = json.loads((agents / "dream/state.json").read_text())
+        dream_state["retry"].append(str(zoo_session))  # A session the last night left: no wait for it to go idle.
+        (agents / "dream/state.json").write_text(json.dumps(dream_state))
+        (agents / "memory.conf").write_text(conf + "\nDREAM_MAX_RUNS=4\n")
+        os.utime(mem / "prefs.md")  # So the turn log's writer runs too: analyst, writer and arcs, three runs.
+        with open(turns, "a") as log:
+            log.write("\n".join(say("ARC garden: in bloom", 100)) + "\n")
+        out, ran = night()
+        assert [r["role"] for r in ran] == ["ANALYZER", "WRITER", "ARCS"] and "deferred" in out, (ran, out)
+        assert "in bloom" in (mem / "ongoing-arcs.md").read_text()
+        (agents / "memory.conf").write_text(conf)
+        zoo_session.unlink()
+        # A memory with no notes yet: the dream never starts a project's memory, so it writes no arcs note either.
+        for f in mem.iterdir():
+            f.unlink()
+        with open(turns, "a") as log:
+            log.write("\n".join(say("ARC garden: watered", 60)) + "\n")
+        out, ran = night()
+        assert ran == [] and not (mem / "ongoing-arcs.md").exists(), (out, ran)
+
+        # Without the shared memory system: Rook's own nightly tidy runs, writes no arcs note, and says no error.
+        bare = base / "bare"
+        (bare / "state/rook").mkdir(parents=True)
+        (bare / "home").mkdir()
+        (bare / "state/rook/turns.jsonl").write_text("\n".join(say("ARC garden: beds dug", 60)) + "\n")
+        bare_env = {**env, "HOME": str(bare / "home"), "XDG_STATE_HOME": str(bare / "state"),
+                    "XDG_DATA_HOME": str(bare / "data"), "XDG_CONFIG_HOME": str(bare / "config"),
+                    "XDG_RUNTIME_DIR": str(bare), "ROOK_DREAM_COMMAND": "true"}
+        own = subprocess.run([sys.executable, str(SCRIPT), "dream"], cwd=bare, env=bare_env, capture_output=True, text=True)
+        assert own.returncode == 0 and "Tidied memory" in own.stdout and not own.stderr, (own.stdout, own.stderr)
+        assert not list(bare.rglob("ongoing-arcs*")) and not (bare / "home/.agents").exists()
+    print("Relay dream arcs: all checks passed.")
+
+
 def check_shared_memory():
     """Self-check shared memory install, partial-failure recovery, hook merge, note moves, cap, and removal."""
     import plistlib
@@ -6532,7 +6759,7 @@ def check_shared_memory():
             assert claude_settings.is_symlink()
             assert preexisting_file.read_text() == "user custom remember prompt\n"
             for rel in ("bin/dream", "bin/remember", "bin/memory-dir", "hooks/memory-context.sh",
-                        "prompts/analyzer.md", "prompts/writer.md", "memory.conf"):
+                        "prompts/analyzer.md", "prompts/writer.md", "prompts/arcs.md", "memory.conf"):
                 p = fake_home / ".agents" / rel
                 assert p.is_file() and not p.is_symlink(), p
             conf_text = (fake_home / ".agents/memory.conf").read_text()
@@ -6680,7 +6907,7 @@ def check_shared_memory():
             assert not memory.is_shared()
             assert not (fake_home / ".agents/rook-shared-manifest.json").exists()
             for rel in ("bin/dream", "bin/remember", "bin/memory-dir", "hooks/memory-context.sh",
-                        "prompts/analyzer.md", "prompts/writer.md"):
+                        "prompts/analyzer.md", "prompts/writer.md", "prompts/arcs.md"):
                 assert not (fake_home / ".agents" / rel).exists(), rel
             # Edited memory.conf and pre-existing remember.md must NOT be deleted.
             assert (fake_home / ".agents/memory.conf").read_text() == edited_conf
@@ -6823,6 +7050,8 @@ def main():
         return check_memory()
     if sys.argv[1:] == ["--check-shared-memory"]:
         return check_shared_memory()
+    if sys.argv[1:] == ["--check-dream-arcs"]:
+        return check_dream_arcs()
     if len(sys.argv) >= 2 and sys.argv[1] == "remember":
         return remember_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "dream":
@@ -6844,6 +7073,14 @@ def main():
         return update_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "restart":
         return restart_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "needs":
+        import restart_needs  # Loads only for its own command.
+        try:
+            step, reason = restart_needs.answer(sys.argv[2:])
+        except ValueError as error:
+            leave(str(error))
+        utter(f"{step.capitalize()}: {reason}.")
+        return
     if len(sys.argv) >= 3 and sys.argv[1:3] == ["reload", "overlay"]:
         return reload_overlay_command(sys.argv[3:])
     if sys.argv[1:] == ["daily-restart"]:
