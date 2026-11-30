@@ -3394,7 +3394,11 @@ def check_dark():
         await hold_news(("watch", "The halo thread finished.", time.time() - WATCH_STALE_SECONDS - 600,
                          lambda: reported.append(True), {}))
         answer = await c.dark_off()
-        assert "The halo thread finished." in answer["brief"] and reported == [True], answer
+        assert "The halo thread finished." in answer["brief"] and reported == [], answer  # Told once it is heard.
+        c.stamp.update(turns={"t1"})
+        c.spoke_turn, c.voice_id = "t1", None
+        c.heard_check()
+        assert reported == [True] and c.stamp is None, reported
         # Dark that ends by its end time, or a dark off from outside, still queues the held news and one back turn.
         for reason in ("time", "outside"):
             c.dark_request("on", json.dumps({"until": time.time() + 60}))
@@ -5240,6 +5244,12 @@ def check_mailbox():
         await agent(result("The thread asks about the schema. Which one?\n\nDetails."))
         await hear(cut=True)
         assert mine("t-c")[0]["asked_at"] is None
+        # The cut answer's news comes back as a turn of its own, and counts as told once he hears that one.
+        await until(lambda: len(sent) == 4)
+        assert '"t-c"' in sent[-1], sent[-1]
+        await agent(result("The thread still asks about the schema. Which one?\n\nDetails."))
+        await hear()
+        assert mine("t-c")[0]["asked_at"] is not None
         # The agent marks the one it asked about in a turn with several items.
         with contextlib.redirect_stdout(io.StringIO()):
             os.environ["ROOK_AGENT"] = "1"
@@ -5252,7 +5262,7 @@ def check_mailbox():
         for tid in ("t-q1", "t-fin"):
             c.watcher.add(tid, "oak", tid, 1, "started")
         await c.watcher.poll()
-        await until(lambda: len(sent) == 4)
+        await until(lambda: len(sent) == 5)
         assert "t-q1" in sent[-1] and "t-fin" in sent[-1], sent[-1]
         await agent(result("The q1 thread asks a question. Which way?\n\nDetails."))
         await hear()
@@ -7157,8 +7167,11 @@ def check_journal():
             c.inbox.restore()
             assert c.dark, "A restart stays dark."
             delivery = asyncio.create_task(c.deliver())
-            while len(c.dark_held) < 3:
+            for _ in range(500):
+                if not (len(c.dark_held) < 3):
+                    break
                 await asyncio.sleep(0.01)
+            assert not (len(c.dark_held) < 3), 'len(c.dark_held) < 3'
             before = len(sent)
             if end == "owner":
                 await c.submit("Good morning, I'm up.", source="spoken")
@@ -7166,8 +7179,11 @@ def check_journal():
                 brief = (await c.dark_off())["brief"]
             else:
                 c.end_dark("time")
-                while len(sent) == before:
+                for _ in range(500):
+                    if not (len(sent) == before):
+                        break
                     await asyncio.sleep(0.01)
+                assert not (len(sent) == before), 'len(sent) == before'
                 brief = sent[-1]
             at = [brief.index(f"{what} ({end}).") for what in (
                 "The export thread flags the rounding work", "Release 1.4 went out",
@@ -7184,6 +7200,67 @@ def check_journal():
             crash(c)
             text = await report(await start())
             assert "Fixed the export rounding" not in text and "flags the rounding" not in text, text
+        # A watcher turn that reads two threads, then answers, speaks its answer, and only then is its news told. An
+        # answer that is never voiced keeps the news pending, and it comes back; a PASS tells nothing and keeps nothing.
+        fresh("watch-speech")
+        c = await start()
+        await report(c)
+        said, reported = [], []
+        c.voice.stdin.write = lambda line: said.append(json.loads(line))
+
+        def streamed(words):  # One text block, streamed, as Claude Code sends it.
+            yield {"type": "stream_event", "parent_tool_use_id": None,
+                   "event": {"type": "content_block_start", "content_block": {"type": "text"}}}
+            yield {"type": "stream_event", "parent_tool_use_id": None,
+                   "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": words}}}
+            yield {"type": "stream_event", "parent_tool_use_id": None, "event": {"type": "content_block_stop"}}
+
+        def read_result():
+            yield {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "u1",
+                                                            "content": "The thread merged."}]}}
+
+        async def watch_turn(name, answer, hear=True, talk=False, queue=True):
+            said.clear()
+            c.spoke_at = None  # No pause after the last speech: the turn goes at once.
+            if queue:
+                c.inbox.put_nowait(("watch", f"The thread \"{name}\" on oak finished: it merged.", time.time(),
+                                    lambda: reported.append(name), {"machine": "oak", "thread": f"t-{name}"}))
+            before = len(sent)
+            delivery = asyncio.create_task(c.deliver())
+            for _ in range(500):
+                if not (len(sent) == before):
+                    break
+                await asyncio.sleep(0.01)
+            assert not (len(sent) == before), 'len(sent) == before'
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+            assert name not in reported and f"\"{name}\"" in sent[-1], reported  # Not told at the hand-over.
+            if talk:  # The owner starts to talk while the thread reads run: the answer is not spoken over him.
+                c.capture_finished.clear()
+            await agent(c, tool("mcp__t3__t3_thread_read"), read_result(), tool("mcp__t3__t3_thread_read"),
+                        read_result(), streamed(answer), result(c, answer))
+            c.capture_finished.set()
+            if hear:
+                await voice(c)
+            return [m["text"] for m in said if m.get("type") == "speak"]
+        spoken = await watch_turn("orch", "The orchestrator merged its branch. Two checks ran. Both passed. Nothing "
+                                          "needs you. It is idle now.\n\nDetails.")
+        assert spoken and "The orchestrator merged its branch." in " ".join(spoken), said
+        assert reported == ["orch"], reported
+        # Its speech never plays to its end, such as a stop: the news stays and comes back as a turn of its own.
+        await watch_turn("cut", "The cut thread merged. Nothing needs you.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        c.stop_voice()
+        c.playing.clear()  # The stand-in voice says nothing more once stopped.
+        assert "cut" not in reported and [entry[1][1] for entry in c.inbox.entries()] == [
+            "The thread \"cut\" on oak finished: it merged."], c.inbox.entries()
+        assert await watch_turn("cut", "The cut thread merged.\n\nDetails.", queue=False) and reported[-1] == "cut"
+        # The owner talks while the answer is written, so it is never spoken: the news comes back and is told then.
+        assert await watch_turn("talk", "The talk thread merged. Nothing needs you.\n\nDetails.", talk=True) == []
+        assert "talk" not in reported and len(c.inbox.entries()) == 1, c.inbox.entries()
+        assert await watch_turn("talk", "The talk thread merged.\n\nDetails.", queue=False) and reported[-1] == "talk"
+        # A PASS tells nothing: the news is used up, not told again, and nothing is spoken.
+        assert await watch_turn("quiet", "PASS") == [] and reported[-1:] == ["quiet"] and c.inbox.empty(), reported
         # A Stop during the report: owed, and short the second time.
         fresh("stop")
         c = await start("Moved the overlay.")
