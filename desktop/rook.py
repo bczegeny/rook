@@ -6474,9 +6474,11 @@ class Companion:
                 remaining = max(0.0, self.restart_grant["until"] - time.monotonic())
                 return {"ok": True, "granted": True, "id": token, "expires_in": round(remaining, 2)}
             # A restart asked for while another restart waits or holds its grant joins it: one restart for both, and
-            # the stop reports every request's reason and note. It stays joined while its caller polls.
+            # the stop reports every request's reason and note. It stays joined while its caller polls. One that
+            # comes alone, from a copy with no git checkout to compare, waits behind it for a restart of its own.
             pending = self.restart_grant if self.stopping() else self.active_restart_wait()
-            if kind == "restart" and pending and pending["id"] != token and pending["kind"] in ("restart", "daily"):
+            if kind == "restart" and pending and pending["id"] != token and pending["kind"] in ("restart", "daily") \
+                    and not data.get("alone"):
                 joined = pending.setdefault("joined", {})
                 if token not in joined:
                     joined[token] = {"who": who, "reason": reason, "note": note}
@@ -10294,8 +10296,9 @@ def check_restart():
                     assert restarts() == 1 and "runs the new code" not in out5.decode(), (older, restarts(), out5)
                     sys_log.unlink(missing_ok=True)
                     c.release_restart()
-                # A copy installed from an archive: no git checkout, so no commit to compare. The request joins, says
-                # it cannot tell what the new Rook runs, never says it runs new code, and asks for its own restart.
+                # A copy installed from an archive: no git checkout, so no commit to compare. Its request cannot know
+                # whether another restart carries its code, so it joins none: no note, no reason in another's restart,
+                # and no word of new code. It waits, then has a restart of its own, which carries it.
                 plain = base / "plain"
                 shutil.copytree(checkout / "desktop", plain / "desktop")
                 assert restart_needs.head(plain) is None
@@ -10303,23 +10306,39 @@ def check_restart():
                 head_ask = json.dumps({"id": "plain-head", "who": "terminal", "reason": "deploy head", "kind": "restart"})
                 assert not c.restart_request("ask", head_ask)["granted"]
                 archived = await caller("deploy from an archive", tree=plain)
-                await until(lambda: "joined" in (c.active_restart_wait() or {}) and c.active_restart_wait()["joined"],
-                            "the archive request did not join")
+                await asyncio.sleep(1.5)  # Three of its asks.
+                assert not (c.active_restart_wait() or {}).get("joined"), c.restart_wait
                 c.recording = False
                 assert c.restart_request("ask", head_ask)["granted"]
                 planned = c.planned_stop()  # The head's restart: the stop under its grant, then a new Rook.
-                assert [j["reason"] for j in planned["joined"]] == ["deploy from an archive"], planned
+                assert "joined" not in planned and not note_file.exists(), (planned, note_file.exists())
                 server.close()
                 await server.wait_closed()
                 sock_path.unlink(missing_ok=True)
                 await asyncio.sleep(1)
                 await start_rook()
                 out_a, err_a = await asyncio.wait_for(archived.communicate(), 10)
-                assert archived.returncode == 0 and relay.NO_CHECKOUT in out_a.decode().replace("\n", " ") \
-                    and "Restarted Rook." in out_a.decode() and "runs the new code" not in out_a.decode(), (out_a, err_a)
+                assert archived.returncode == 0 and "Restarted Rook." in out_a.decode() and "Joined" not in out_a.decode() \
+                    and "runs the new code" not in out_a.decode(), (out_a, err_a)
                 assert restarts() == 1, restarts()
-                for f in (note_file, sys_log):
-                    f.unlink(missing_ok=True)
+                sys_log.unlink(missing_ok=True)
+                c.release_restart()
+                # The same copy while Rook is stopping: it leaves no note that says it joined that stop, waits for the
+                # new Rook, and asks for a restart of its own.
+                server.close()
+                await server.wait_closed()
+                sock_path.unlink(missing_ok=True)
+                sys_state.write_text("deactivating\n")
+                lone = await caller("deploy alone", tree=plain)
+                await asyncio.sleep(1.5)
+                assert not cli_note.exists(), cli_note.read_text()
+                sys_state.unlink()
+                await start_rook()
+                out_l, err_l = await asyncio.wait_for(lone.communicate(), 10)
+                assert lone.returncode == 0 and relay.NO_CHECKOUT in out_l.decode().replace("\n", " ") \
+                    and "Restarted Rook." in out_l.decode() and "runs the new code" not in out_l.decode(), (out_l, err_l)
+                assert restarts() == 1 and not cli_note.exists(), restarts()
+                sys_log.unlink(missing_ok=True)
                 c.release_restart()
                 # A plain stop: Rook stopped and no start is queued, so the late request starts it, once, with its note.
                 server.close()

@@ -4382,6 +4382,8 @@ def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None,
     if kind == "restart":
         import restart_needs  # To compare the commit a new Rook recorded with this request's own.
         asked = restart_needs.head()
+        if not asked:  # No commit to compare, so no way to know another restart carries this one: it joins none.
+            payload = json.dumps({**json.loads(payload), "alone": True})
 
     def new_code():
         """The words that Rook runs this request's code, or None. A gap on the socket proves nothing: only a start
@@ -4408,10 +4410,13 @@ def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None,
         answer = ask_rook("restart ask", payload, wait=5)
         if answer is None and not saw_rook and kind == "restart":
             state = unit_state("rook.service")
+            if state == "deactivating" and not asked:  # It cannot know that stop carries it: no note, a restart of its own.
+                stopping = True
+                utter(f"Rook is already stopping for a restart. {NO_CHECKOUT}", flush=True)
+                continue
             if state == "deactivating":  # The next start loads the code on disk, and reads the note this leaves.
                 stopping = True
-                utter("Rook is already stopping for a restart, so this request joins it." if asked else NO_CHECKOUT,
-                      flush=True)
+                utter("Rook is already stopping for a restart, so this request joins it.", flush=True)
                 write_note(f"Rook was already stopping when a restart was {asked_phrase(who)}, for {reason}, so that "
                            "request joined this restart." + (f"\n\n{note}" if note else ""))
                 if active is not None:
