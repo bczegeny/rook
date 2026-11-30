@@ -15851,6 +15851,43 @@ def check_mailbox():
         await asyncio.wrap_future(c.journal_writes.submit(lambda: None))
         assert work.find(work.load(STATE / "work.json"), along_work["id"]).get("closed_by") == "heard", \
             work.find(work.load(STATE / "work.json"), along_work["id"])
+        # (p) A finish that comes in while his turn still reads goes along with its work line too, and its entry closes
+        # once he hears that turn.
+        with work.changing(STATE / "work.json") as data:
+            late_work = work.add(data, {"wish": "make the late thing", "thread": "t-late", "state": "done"}, "rook",
+                                 time.time())
+        call[0] = [{"binary": "chromium"}]
+        await c.request("tell t-first", "The first news.")
+        await until(lambda: by("microphone")() and c.deliver_head[1][1] == "The first news.")
+        real_lines = c.mailbox_lines
+
+        async def lines_then_tell(*args, **kwargs):  # The late tell lands while his turn awaits its mailbox lines.
+            await c.request("tell t-late", "The late thing is done.")
+            return await real_lines(*args, **kwargs)
+        c.mailbox_lines = lines_then_tell
+        await c.submit("Anything?", source="spoken")
+        c.mailbox_lines = real_lines
+        assert "The late thing is done." in sent[-1] and "make the late thing" in sent[-1], sent[-1]
+        await answered("Two things are done.\n\nDetails.")
+        await asyncio.wrap_future(c.journal_writes.submit(lambda: None))
+        assert work.find(work.load(STATE / "work.json"), late_work["id"]).get("closed_by") == "heard", \
+            work.find(work.load(STATE / "work.json"), late_work["id"])
+        # (q) The turn that ends a hold waits while he starts to talk during its last read, as any hand-over does.
+        call[0], real_owed, told_before = [], c.owed, len(sent)
+
+        async def owed_while_he_talks(offered=False):
+            if offered:
+                c.recording = True
+            return await real_owed(offered)
+        c.owed = owed_while_he_talks
+        assert c.dark_request("hold", json.dumps({"until": time.time() + 60}))["ok"]
+        c.end_dark("time")
+        await until(lambda: c.recording)
+        await asyncio.sleep(0.3)
+        assert len(sent) == told_before, sent[-1]  # Not over his words.
+        c.recording, c.owed = False, real_owed
+        await until(lambda: "You no longer hold updates" in sent[-1])
+        await answered()
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
         for item in mailbox.items(("open", "snoozed")):
