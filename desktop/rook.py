@@ -6306,26 +6306,31 @@ class Companion:
         if not self.agent or self.agent.returncode is not None:
             await self.launch_agent()
 
-    def stopping(self):
-        """Whether a restart grant is currently held. Expires lazily with no background timer."""
+    restart_now = None  # Inside one restart_request: its time, so every line of it sees one settled grant and wait.
+
+    def settle_restart(self):
+        """Apply what time has done to the grant and the wait, lazily, with no background timer, and always in one
+        order: a grant that ran out first, which may pass its lead to the wait, then a wait whose caller stopped
+        polling. stopping() and active_restart_wait() both settle first, so no order of calls sees a stale view."""
+        now = time.monotonic() if self.restart_now is None else self.restart_now
         grant = self.restart_grant
-        if grant is None:
-            return False
-        if time.monotonic() >= grant["until"]:
+        if grant is not None and now >= grant["until"]:
             self.restart_grant = None
             if self.restart_wait is None:  # Its caller never restarted: the requests that joined it wait on.
                 self.restart_wait = self.pass_lead(grant)
-            return False
-        return True
+        wait = self.restart_wait
+        if wait is not None and now - wait["seen"] > RESTART_WAIT_STALE_SECONDS:
+            self.restart_wait = self.pass_lead(wait)
+
+    def stopping(self):
+        """Whether a restart grant is currently held."""
+        self.settle_restart()
+        return self.restart_grant is not None
 
     def active_restart_wait(self):
-        """The waiting restart record. One whose caller stopped polling gives way, lazily, to the next waiter."""
-        wait = self.restart_wait
-        if wait is None:
-            return None
-        if time.monotonic() - wait["seen"] > RESTART_WAIT_STALE_SECONDS:
-            self.restart_wait = wait = self.pass_lead(wait)
-        return wait
+        """The waiting restart record. One whose caller stopped polling gives way to the next waiter."""
+        self.settle_restart()
+        return self.restart_wait
 
     def pass_lead(self, left):
         """The wait that follows when a leading restart request leaves: the first request that joined it leads, and
@@ -6337,7 +6342,7 @@ class Companion:
         first = joined.pop(lead)
         self.log("restart_lead_passed", who=first["who"], left=left["who"])
         return {"id": lead, "who": first["who"], "reason": first["reason"], "kind": "restart", "since": left["since"],
-                "seen": time.monotonic(), "joined": joined}
+                "seen": time.monotonic() if self.restart_now is None else self.restart_now, "joined": joined}
 
     def planned_stop(self):
         """The stop row's fields for a stop under a restart grant, or {}. A grant that other requests joined leaves
@@ -6417,7 +6422,16 @@ class Companion:
         return busy
 
     def restart_request(self, action, body):
-        """Handle restart ask, status, and cancel synchronously so check and reservation are atomic."""
+        """Handle restart ask, status, and cancel synchronously so check and reservation are atomic. The whole request
+        runs at one time, so the grant and the wait it reads are settled once and stay as they were settled."""
+        self.restart_now = time.monotonic()
+        try:
+            return self.restart_answer(action, body)
+        finally:
+            self.restart_now = None
+
+    def restart_answer(self, action, body):
+        """restart_request's answer, at the request's own time."""
         data = {}
         if body.strip():
             try:
@@ -6430,8 +6444,9 @@ class Companion:
             def behind(pending):  # Every other request that waits with it, joined or alone.
                 return [{"who": j["who"], "reason": j["reason"]} for j in (pending.get("joined") or {}).values()]
             if self.stopping():
-                grant = self.restart_grant
-                return {"ok": True, "state": "granted", "busy": [], "behind": behind(grant),
+                grant, wait = self.restart_grant, self.active_restart_wait()
+                waiting = [{"who": wait["who"], "reason": wait["reason"]}, *behind(wait)] if wait else []  # Beside a reload.
+                return {"ok": True, "state": "granted", "busy": [], "behind": behind(grant) + waiting,
                         **{k: grant[k] for k in ("id", "who", "reason", "kind", "since")}}
             if wait := self.active_restart_wait():
                 return {"ok": True, "state": "waiting", "busy": self.restart_blockers(), "behind": behind(wait),
@@ -6504,7 +6519,7 @@ class Companion:
             wait = self.active_restart_wait()
             if wait and wait["id"] != token and not busy:
                 busy.append("another overlay reload" if wait["kind"] == "reload" else "another restart")
-            now_wall, now_mono = time.time(), time.monotonic()
+            now_wall, now_mono = time.time(), self.restart_now
             if not busy:
                 since = wait["since"] if wait and wait["id"] == token else now_wall
                 if wait and wait["id"] == token:
@@ -9707,6 +9722,154 @@ def check_replay():
     print("Debug replay: all checks passed.")
 
 
+def _check_restart_walk(c, note_file):
+    """Walk every reachable state of the restart grant: a leader L, a joiner J with a note, an alone request A with a
+    note, an overlay reload R and the daily restart D, a clock this walk holds, and the events below. It drives the
+    real restart_request and planned_stop, and after every step checks what holds by design:
+      1. no request waits beside a held restart or daily grant;
+      2. a request recorded with Rook (leader, joined or alone) stays recorded until it cancels itself, a blank cancel
+         cancels it, its own grant or wait runs out, or Rook stops;
+      3. after a blank cancel, every request recorded before it is told "cancelled" on its next ask, and is not granted,
+         and the cancel says it cancelled something exactly when something was recorded;
+      4. the stop note names exactly the joined requests that are not alone, each note once;
+      5. status lists every recorded request.
+    It leaves out what origin/dev does by design: a request asked while another of a different kind waits, or while a
+    restart grant is held for a reload, is recorded nowhere. Returns (states, steps, seconds)."""
+    import copy
+    from collections import deque
+    asks = {"L": {"kind": "restart"}, "J": {"kind": "restart", "note": "Note J."},
+            "A": {"kind": "restart", "note": "Note A.", "alone": True}, "R": {"kind": "reload"}, "D": {"kind": "daily"}}
+    names = tuple(asks)
+
+    def payload(x):
+        return json.dumps({"id": x, "who": f"build thread {x.lower()}", "reason": f"reason {x}", **asks[x]})
+    clock, cross = [1000.0], [None]  # cross: [reads before the clock passes, the time it passes to]
+
+    def monotonic():
+        if cross[0] is not None:
+            if cross[0][0] > 0:
+                cross[0][0] -= 1
+            else:
+                return cross[0][1]
+        return clock[0]
+    events = ([("ask", x) for x in names] + [("cross", (x, k)) for x in names for k in range(1, 5)]
+              + [("cancel", x) for x in names] + [("blank", None)] + [("blank cross", k) for k in range(1, 5)]
+              + [("status", None), ("busy", True), ("busy", False), ("tick", RESTART_GRANT_SECONDS + 0.1),
+                 ("tick", RESTART_WAIT_STALE_SECONDS + 0.1), ("stop", None)])
+
+    def present():
+        """Every request recorded with Rook now, as the clock stands: holders not yet run out, and every joined one."""
+        ids, g, w = set(), c.restart_grant, c.restart_wait
+        if g:
+            ids |= ({g["id"]} if clock[0] < g["until"] else set()) | set(g.get("joined") or {})
+        if w:
+            ids |= ({w["id"]} if clock[0] - w["seen"] <= RESTART_WAIT_STALE_SECONDS else set()) | set(w.get("joined") or {})
+        return ids
+
+    def key(told):
+        def part(r):
+            if not r:
+                return None
+            left = r["until"] - clock[0] if "until" in r else None
+            idle = clock[0] - r["seen"] if "seen" in r else None
+            return (r["id"], r["kind"], None if left is None else round(max(left, 0.0), 3),
+                    None if idle is None else round(min(idle, RESTART_WAIT_STALE_SECONDS + 1), 3),
+                    tuple((k, bool(v.get("alone"))) for k, v in (r.get("joined") or {}).items()))
+        return (part(c.restart_grant), part(c.restart_wait), tuple(sorted(c.restart_cancelled)), c.recording,
+                tuple(sorted(told)))
+
+    def snap(told):
+        return copy.deepcopy((c.restart_grant, c.restart_wait, set(c.restart_cancelled), c.recording, clock[0], told))
+
+    def restore(s):
+        c.restart_grant, c.restart_wait, c.restart_cancelled, c.recording, clock[0], told = copy.deepcopy(s)
+        return told
+
+    def step(event, told):
+        """Run one event and check every invariant. Returns False when the event ends the walk or does not apply."""
+        kind, x = event
+        before, g0, w0 = present(), copy.deepcopy(c.restart_grant), copy.deepcopy(c.restart_wait)
+        if kind in ("cross", "blank cross"):  # The clock passes the grant's end during the call, after k reads.
+            if not g0 or clock[0] >= g0["until"]:
+                return False
+            cross[0] = [x[1] if kind == "cross" else x, g0["until"] + 0.001]
+            x = x[0] if kind == "cross" else None
+        try:
+            if kind in ("ask", "cross"):
+                said = c.restart_request("ask", payload(x))
+                if x in told:  # 3
+                    assert said.get("cancelled") and not said.get("granted"), ("a cancelled request asked again", said)
+                    told.discard(x)
+            elif kind == "cancel":
+                c.restart_request("cancel", json.dumps({"id": x}))
+                told.discard(x)
+            elif kind in ("blank", "blank cross"):
+                said = c.restart_request("cancel", "")
+                assert bool(said.get("cancelled")) == bool(before), ("blank cancel said", said, before)  # 3
+                told |= before
+            elif kind == "status":
+                said = c.restart_request("status", "")
+                listed = {r["reason"].split()[-1] for r in [said, *said.get("behind", [])] if r.get("reason")}
+                assert listed == present(), ("status lists", listed, present())  # 5
+            elif kind == "busy":
+                c.recording = x
+            elif kind == "tick":
+                clock[0] += x
+            else:  # The stop: what run() logs and leaves.
+                note_file.unlink(missing_ok=True)
+                planned = c.planned_stop()
+                g = g0 if g0 and clock[0] < g0["until"] else None
+                carried = [k for k, v in (g.get("joined") or {}).items() if not v.get("alone")] if g else []
+                assert [j["reason"] for j in planned.get("joined", [])] == [f"reason {k}" for k in carried], planned  # 4
+                said_note = note_file.read_text() if note_file.exists() else ""
+                assert all(said_note.count(f"Note {k}.") == (1 if k in carried and asks[k].get("note") else 0)
+                           for k in names), ("stop note", carried, said_note)
+                return False
+        finally:
+            if cross[0] is not None:
+                clock[0], cross[0] = max(clock[0], cross[0][1]), None
+        gone = before - present()  # 2
+        ran_out = {r["id"] for r, end in ((g0, "until"), (w0, "seen")) if r and (
+            clock[0] >= r["until"] if end == "until" else clock[0] - r["seen"] > RESTART_WAIT_STALE_SECONDS)}
+        allowed = before if kind in ("blank", "blank cross") else ({x} if kind == "cancel" else set()) | ran_out
+        assert not gone - allowed, ("dropped", gone - allowed)
+        g = c.restart_grant  # 1
+        assert not (g and clock[0] < g["until"] and g["kind"] in ("restart", "daily") and c.restart_wait), (
+            "a wait beside a held grant", g, c.restart_wait)
+        return True
+
+    real_mono, real_log, real_turn = time.monotonic, c.log, c.turn_started
+    time.monotonic, c.log, c.turn_started = monotonic, (lambda *a, **k: None), -1e9
+    began, steps = real_mono(), 0
+    try:
+        c.restart_grant = c.restart_wait = None
+        c.restart_cancelled, c.recording = set(), False
+        start = snap(set())
+        seen, queue, found = {key(set())}, deque([(start, ())]), {}
+        while queue:
+            state, path = queue.popleft()
+            for event in events:
+                told = restore(state)
+                steps += 1
+                try:
+                    if not step(event, told):
+                        continue
+                except AssertionError as error:  # The shortest path to each kind of fault, breadth first.
+                    what = error.args[0][0] if error.args and isinstance(error.args[0], tuple) else str(error)
+                    found.setdefault(what, (list(path) + [event], error))
+                    continue
+                k = key(told)
+                if k not in seen:
+                    seen.add(k)
+                    queue.append((snap(told), path + (event,)))
+        assert not found, "restart walk:\n" + "\n".join(f"{what}: {path}: {error}" for what, (path, error) in found.items())
+    finally:
+        time.monotonic, c.log, c.turn_started = real_mono, real_log, real_turn
+        c.restart_grant = c.restart_wait = None
+        c.restart_cancelled, c.recording = set(), False
+    return len(seen), steps, real_mono() - began
+
+
 def check_restart():
     """Self-check of what a restart tells Rook it cut off, on a scratch log. Run it with Rook's Python:
     ~/.local/share/rook/venv/bin/python desktop/rook.py --check-restart"""
@@ -10590,6 +10753,8 @@ def check_restart():
                 assert c.planned_stop() == {"planned_by": "terminal", "planned_reason": "r1"}
                 c.release_restart()
                 c.restart_wait = None
+                states, steps, seconds = _check_restart_walk(c, note_file)
+                print(f"Restart walk: {states} states, {steps} steps, {seconds:.1f} s.")
             finally:
                 server.close()
                 await server.wait_closed()
