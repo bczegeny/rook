@@ -13339,6 +13339,12 @@ class Overlay(Gtk.Application):
                 self._toggle_answer()
             elif self._on_stage_captions(x, y):
                 self._caption_clicked()
+            if self.wow and self.in_game and not self.game_focused:
+                # The press held Rook in the game as the game lost focus (see _set_focus): it leaves the game now.
+                if self.scene.is_home(time.monotonic(), self._held()):
+                    self._place("the game lost focus")
+                else:
+                    self._regather("the game lost focus")
         elif self._away():
             self.return_at = time.monotonic() + RETURN_SECONDS
         else:
@@ -13351,6 +13357,9 @@ class Overlay(Gtk.Application):
         if self.scene.game_origin is not None:  # The game stays put: its corner moves the other way in the scene.
             ox, oy = self.scene.game_origin
             self.scene.game_origin = (ox - (x - self.left), oy - (y - self.top))
+        if self.scene.reading is not None:  # A gear card being read stays on the card, and _sync_reader follows it.
+            rx, ry, rw, rh = self.scene.read_rect
+            self.scene.read_rect = (rx - (x - self.left), ry - (y - self.top), rw, rh)
         self.left, self.top = x, y
         LayerShell.set_margin(self.win, LayerShell.Edge.LEFT, x)
         LayerShell.set_margin(self.win, LayerShell.Edge.TOP, y)
@@ -13360,9 +13369,10 @@ class Overlay(Gtk.Application):
     def _step_home(self, now):
         """The flight home: open the reading surface over the way home, then move the window home with the grains
         kept where they are on screen, so the swarm's own springs fly them home. The surface closes once every
-        grain is back inside the window, and Rook is placed again. An open answer panel keeps Rook aside at rest."""
+        grain is back inside the window, and Rook is placed again. An open answer panel keeps Rook aside at rest, and
+        a gear-card reading keeps it aside until it ends, since the reading and the flight share the reading surface."""
         if (self.return_at is not None and now >= self.return_at and self.carry is None
-                and not (self.answer_open and self.scene.home)):
+                and not (self.answer_open and self.scene.home) and self.scene.reading is None):
             self.return_at = None
             if self._away():
                 (ax, ay), (hx, hy) = (self.left, self.top), self.home_xy
@@ -13377,7 +13387,7 @@ class Overlay(Gtk.Application):
             return
         scene = self.scene
         if self._away():
-            if self.reader_ready:
+            if self.reader_ready and scene.reading is None:  # A reading that came mid-flight holds the surface.
                 self._jump_home()
                 scene.prev, scene.form_at, scene.loosen = scene.form, now, 1.0
             return
@@ -15702,6 +15712,52 @@ def _check_placement():
                         assert ov._away() and ov.flight is None, game
                         ov._step_home(back)
                         assert (ov.left, ov.top) == home and not ov._away() and ov.flight is not None, (game, ov.left)
+                    # A gear card read while Rook is dragged aside in the game: the reading stays on the card, and Rook
+                    # flies home only once the reading is over, since both use the reading surface.
+                    assert ov.in_game and not ov._away()
+                    ov.scene.handle({"state": "thinking"}, 1.0)
+                    ov.scene.reading, ov.scene.read_rect = time.monotonic(), (10.0, 20.0, 100.0, 50.0)
+                    card = (ov._centre()[0] + 10.0, ov._centre()[1] + 20.0)
+                    ov._carry_begin(None, 0.0, 0.0)
+                    ov._carry_update(None, 300.0, 120.0)
+                    assert ov._away() and (ov._centre()[0] + ov.scene.read_rect[0],
+                                           ov._centre()[1] + ov.scene.read_rect[1]) == card, ov.scene.read_rect
+                    ov._carry_end(None, 300.0, 120.0)
+                    back = ov.return_at
+                    ov._step_home(back + 1.0)
+                    assert ov._away() and ov.flight is None and ov.return_at == back, "flew home mid-reading"
+                    ov.scene.reading = None
+                    ov._step_home(back + 1.0)
+                    assert not ov._away() and ov.flight is not None and ov.return_at is None
+                    # A reading that comes as the flight home starts, before the reading surface is up, holds Rook aside
+                    # until it ends.
+                    ov._carry_begin(None, 0.0, 0.0)
+                    ov._carry_update(None, 300.0, 120.0)
+                    ov._carry_end(None, 300.0, 120.0)
+                    ov.reader_ready = False
+                    ov._step_home(ov.return_at)
+                    assert ov._away() and ov.flight is not None
+                    ov.scene.reading, ov.reader_ready = time.monotonic(), True
+                    ov._step_home(time.monotonic())
+                    assert ov._away(), "jumped home mid-reading"
+                    ov.scene.reading = None
+                    ov._step_home(time.monotonic())
+                    assert not ov._away() and ov.flight is not None
+                    ov.flight = None
+                    # A press on Rook in the game, held as the game loses focus to a window on the same monitor:
+                    # at rest it leaves the game window at once; mid-turn the press holds it there until the release.
+                    ov.area.get_width = lambda: ORB_W
+                    for turn in (False, True):
+                        ov.scene, ov.game_focused = Scene(0.0), True
+                        ov._place("the game's focus changed")
+                        assert ov.in_game, turn
+                        if turn:
+                            ov.scene.handle({"state": "thinking"}, 1.0)
+                        ov._carry_begin(None, 0.0, 0.0)
+                        ov._set_focus(False)
+                        assert ov.in_game is turn and ov.monitor.get_connector() == "DP-1", turn
+                        ov._carry_end(None, 0.0, 0.0)
+                        assert not ov.in_game and ov.monitor.get_connector() == "DP-1" and not ov._away(), turn
                     ov.wow = ov.game_focused = False
                     ov.flight = None
                     hypr_state["clients"] = []
