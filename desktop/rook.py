@@ -3538,12 +3538,6 @@ class Companion:
             seen["call"] = await self.microphone_busy(TURN_PROBE_SECONDS)
             if self.hold_seen is not None:
                 self.hold_seen["call"] = seen["call"]
-            seen["work"] = {}  # The finished work of each thread whose news may go along, read before the take.
-            for _, item in [*([self.deliver_head] if self.deliver_head else []),
-                            *(inbox.entries() if isinstance(inbox, Inbox) else ())]:
-                if (key := work_source(item[0], item[2:])) and key not in seen["work"]:
-                    seen["work"][key] = await asyncio.to_thread(self.unheard_work, key[0] or watch.local_machine(),
-                                                                key[1])
         # A device's request takes none of what waits for the desk: the held report, the check-in, the focus line.
         if source in ("spoken", "typed") and not self.dark and not client:
             # Every await of the mailbox comes before the turn is registered, so nothing can come between the two.
@@ -3577,6 +3571,12 @@ class Companion:
             # Read before the turn is registered, so nothing can come between registration and send.
             self.prefs_stamp = stamp
             self.prefs_stamp, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
+        # The finished work of every thread, read once as the last await before the take, so each finish that goes
+        # along names its work entries, also one that came in during the awaits above. Only while news can go along.
+        seen["work"] = {}
+        if ("call" in seen and (seen["call"] or seen["call"] is None) and self.voice and self.voice.returncode is None
+                and not self.dark):
+            seen["work"] = await asyncio.to_thread(self.unheard_by_thread)
         if self.cut_at > asked and source in ("spoken", "typed") and not client:  # A stop came while it waited.
             self.prefs_stamp = prefs_before if prefs_update else self.prefs_stamp
             self.log("stop_dropped", source=source)
@@ -7808,6 +7808,15 @@ class Companion:
             return work.unheard(work.load(STATE / "work.json"), machine, thread)
         except (work.Unreadable, OSError):
             return []
+
+    def unheard_by_thread(self):
+        """On a worker thread: every finished entry the owner has not heard, by its (machine, thread), and also by (None,
+        thread) for this machine's, as a source with no machine names them. {} when the list cannot be read."""
+        here, found = watch.local_machine(), {}
+        for entry in self.unheard_work(None, None):
+            for machine in (entry["machine"], *([None] if entry["machine"] == here else [])):
+                found.setdefault((machine, entry["thread"]), []).append(entry)
+        return found
 
     async def with_work(self, event, text, extra, given=()):
         """A thread's report, as (text, ids): a tell or a watcher message gets one line for each finished entry of its
