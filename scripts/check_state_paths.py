@@ -157,7 +157,7 @@ def entry_points():
     found = runner_entries()
     python_of = {file: python for python, file, _ in found}
     for path in sorted(DESKTOP.glob("*.py")):
-        file = f"desktop/{path.name}"
+        file = f"desktop/{path.name.replace('_checks.py', '.py')}"  # A module's flags, its check file's included.
         tree = ast.parse(path.read_text())
         flags = sorted({node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
                         and isinstance(node.value, str) and re.fullmatch(r"--check[\w-]*", node.value)})

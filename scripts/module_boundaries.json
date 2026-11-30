@@ -3,11 +3,14 @@
   "classes": {
     "core": [
       "desktop/rook.py",
+      "desktop/rook_checks.py",
       "desktop/relay.py",
+      "desktop/relay_checks.py",
       "desktop/onboard.py",
       "desktop/models.py",
       "desktop/harness.py",
       "desktop/agy_harness.py",
+      "desktop/agy_harness_checks.py",
       "desktop/antigravity_home.py",
       "desktop/codex_harness.py",
       "desktop/pi_harness.py",
@@ -175,11 +178,11 @@
       "reason": "relay inbox subcommand delegates to agent_inbox lazily (relay.py:1501)."
     },
     {
-      "from": "desktop/relay.py",
+      "from": "desktop/relay_checks.py",
       "function": "check_herdr",
       "to": "desktop/herdr.py",
       "kind": "extension",
-      "reason": "relay --check-herdr self-check tests herdr and Pi helpers lazily (relay.py:2614)."
+      "reason": "relay --check-herdr self-check tests herdr and Pi helpers lazily (relay_checks.py)."
     },
     {
       "from": "desktop/relay.py",
@@ -203,18 +206,18 @@
       "reason": "Companion loads optional wow.game.Game when --wow is active (rook.py:2060)."
     },
     {
-      "from": "desktop/rook.py",
+      "from": "desktop/rook_checks.py",
       "function": "check_mailbox",
       "to": "desktop/agent_inbox.py",
       "kind": "extension",
-      "reason": "rook --check-mailbox self-check exercises agent_inbox sync lazily (rook.py:9603)."
+      "reason": "rook --check-mailbox self-check exercises agent_inbox sync lazily (rook_checks.py)."
     },
     {
-      "from": "desktop/rook.py",
+      "from": "desktop/rook_checks.py",
       "function": "check_phone.run",
       "to": "phone/check.py",
       "kind": "phone",
-      "reason": "rook --check-phone self-check drives the headless phone browser flow lazily (rook.py:12995)."
+      "reason": "rook --check-phone self-check drives the headless phone browser flow lazily (rook_checks.py)."
     }
   ]
 }

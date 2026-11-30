@@ -532,7 +532,8 @@ def check():
                                     "def time_of_day(at=None, seconds=False):\n    at = at\n"),
          "restart", ["time_of_day", "Rook itself"])
     # relay.py check code only: nothing.
-    case(["desktop/relay.py"], edit("desktop/relay.py", "def check_herdr():\n", "def check_herdr():\n    pass\n"),
+    case(["desktop/relay_checks.py"], edit("desktop/relay_checks.py", "def check_herdr():\n",
+                                           "def check_herdr():\n    pass\n"),
          "nothing")
     # The overlay alone: a reload of the overlay.
     case(["desktop/overlay.py"], edit("desktop/overlay.py", "def main():\n", "def main():\n    pass\n"),
@@ -540,7 +541,8 @@ def check():
     # rook.py at runtime: a restart. rook.py check code only: nothing.
     case(["desktop/rook.py"], edit("desktop/rook.py", "    def child_died(self, child):\n",
                                    "    def child_died(self, child):\n        pass\n"), "restart", ["Companion"])
-    case(["desktop/rook.py"], edit("desktop/rook.py", "def check_dark():\n", "def check_dark():\n    pass\n"), "nothing")
+    case(["desktop/rook_checks.py"], edit("desktop/rook_checks.py", "def check_dark():\n",
+                                          "def check_dark():\n    pass\n"), "nothing")
     # A harness, which Rook loads by name from its table: a restart.
     case(["desktop/agy_harness.py"], edit("desktop/agy_harness.py", "\nclass Antigravity(", "\nX = 1\n\n\nclass Antigravity("),
          "restart", ["Rook itself"])
