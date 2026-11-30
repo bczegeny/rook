@@ -2818,21 +2818,28 @@ def status_lines(data, items, roster, watched, builds, held, now):
                 if row.get("status") in watch.BUSY and not row.get("settled") and key not in open_threads]
     finished = [f"- {work.line(entry, now)}" for entry in sorted(work.unheard(data), key=lambda e: e["finished"])]
     waiting = [mailbox_line(item, now) for item in items] + waiting
-    if isinstance(held, dict) and held.get("ok") and isinstance(held.get("held"), list):
-        held = held["held"]
     if held is None:
         holding = "Held for delivery: they cannot be read now, because Rook is not running."
-    elif isinstance(held, dict) and held.get("timeout"):
+    elif held.get("timeout"):
         holding = "Held for delivery: they cannot be read now, because Rook did not answer in time."
-    elif not isinstance(held, list):
+    elif not held.get("ok") or not isinstance(held.get("held"), list):
         holding = "Held for delivery: they cannot be read now, because this Rook does not answer that question."
     else:
-        holding = part("Held for delivery", [
-            f"- {item.get('summary') or item.get('kind') or 'A message'}, since "
-            f"{work.when(item.get('since') or now, now)}. It waits for this: {item.get('reason') or 'unknown'}."
-            for item in held if isinstance(item, dict)])
+        holding = held_lines(held, now, part)
     return "\n".join((part("Running", running), part(f"Finished, not yet told to {OWNER}", finished),
                       part(f"Waiting on {OWNER}", waiting), holding))
+
+
+def held_lines(answer, now, part=None):
+    """Rook's held answer as text: each item, since when and what it waits for. "Nothing" only when the list is empty
+    and the mailbox was read, so its held items are in it."""
+    lines = [f"- {row['summary']}, since {work.when(row['since'], now)}. It waits for this: {row['why']}."
+             for row in answer["held"]]
+    if not answer.get("mailbox", True):  # Then no "nothing": what the mailbox holds back is unknown.
+        lines.append("- The mailbox could not be read just now, so what it holds back is not in this list.")
+    if part:
+        return part("Held for delivery", lines)
+    return "Held, not yet told:\n" + "\n".join(lines) if lines else "Nothing waits to be told."
 
 
 def mailbox_line(item, now):
@@ -3176,8 +3183,7 @@ def dark_command(argv):
         utter(("Rook holds updates since " if dark.get("hold") else "Rook is dark since ")
               + f"{time_of_day(dark['since'])}, {end(dark)}." if dark else "Rook is not dark.")
         if "held" in answer:  # What waits to be told, from Rook's own list. An older Rook does not say.
-            utter("Held, not yet told:" + "".join(f"\n- {row['summary']}, since {time_of_day(row['since'])}: {row['why']}."
-                                                  for row in answer["held"]) if answer["held"] else "Nothing waits to be told.")
+            utter(held_lines(answer, time.time()))
 
 
 def forge_command(argv):
