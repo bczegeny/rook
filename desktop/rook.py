@@ -180,6 +180,8 @@ BATCH_AFTER_SECONDS = 60
 # and the game watcher stay.
 DARK_SCREENSHOTS = False
 DARK_IMAGES = "Images: none. You are dark, so no screenshot was taken."
+# A plugin event that waited this long is dropped, as the game watcher's are: a live event spoken minutes late is wrong.
+EVENT_STALE_SECONDS = 30
 # A watcher message that waited this long, such as through a long call, is dropped as old news.
 WATCH_STALE_SECONDS = 3 * 3600
 # The one unprompted reminder of what waits on the owner. Each tick, with the owner there and free, it queues one nudge
@@ -5708,9 +5710,9 @@ class Companion:
                 for at, kind, summary, reason in sorted(rows, key=lambda row: row[0])]
 
     def event_stale(self, seen):
-        """Whether an event seen at this wall-clock time is past the game part's EVENT_STALE_SECONDS. With no game part
-        there is no such rule here, so it never is."""
-        return bool(self.game) and time.time() - seen > self.game.EVENT_STALE_SECONDS
+        """Whether an event seen at this wall-clock time is past its EVENT_STALE_SECONDS: the game part's, or Rook's own
+        for a plugin's event on a Rook without the game part."""
+        return time.time() - seen > getattr(getattr(self, "game", None), "EVENT_STALE_SECONDS", EVENT_STALE_SECONDS)
 
     def held_summary(self, event, text, extra):
         """A few words that say what a held turn is, from its kind and its thread, never its content."""
@@ -15094,6 +15096,14 @@ def check_mailbox():
         assert not any("The boss pulled." in text for text in sent)
         await answered()
         c.missed_events, c.game = 0, None
+        # A plugin's event on a Rook without the game part goes stale by the same rule, and leaves the queue too.
+        dropped = sum(event == "event_dropped" for event, _ in rows)
+        call[0] = [{"binary": "chromium"}]
+        c.inbox.put_nowait(("event", "A plugin's event.", [], time.time()))
+        await until(lambda: by("microphone")() and c.deliver_head[1][0] == "event")
+        tick(EVENT_STALE_SECONDS + 1)
+        await until(lambda: c.deliver_head is None and sum(event == "event_dropped" for event, _ in rows) == dropped + 1)
+        c.missed_events = 0
         # A focus lock keeps an unrelated thread's message out of the owner's turn, even during a call. Once it is
         # filed in the mailbox, the silent focus mark shows, and dark status lists it under dark, never "nothing".
         mailbox.focus_set([("oak", "t-main")], topic="the website")
