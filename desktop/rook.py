@@ -144,12 +144,13 @@ LABELS = {"inbox": f"Message from a T3 thread, not something {OWNER} said.",
                   "for it just now.",
           "batch": f"Messages that waited, not something {OWNER} said.",
           "back": f"You are back online after being dark, not something {OWNER} said.",
-          "nudge": f"Rook's own reminder of something that waits on {OWNER}, not something {OWNER} said."}
+          "nudge": f"Rook's own reminder of something that waits on {OWNER}, not something {OWNER} said.",
+          "event": f"A live event from a plugin, not something {OWNER} said."}
 # Who each request came from in the replay, by the source its request row names. A source missing here is never
 # The owner: only spoken and typed requests are their words.
 SPEAKERS = {"spoken": f"{OWNER_START} said", "typed": f"{OWNER_START} typed", "test": f"A typed test from the build thread, not {OWNER}",
             "inbox": f"A T3 thread wrote, not {OWNER}", "startup": f"You restarted, not {OWNER} speaking",
-            "watch": f"Your thread watcher reported, not {OWNER}", "event": f"A game event, not {OWNER} speaking",
+            "watch": f"Your thread watcher reported, not {OWNER}", "event": f"A live event, not {OWNER} speaking",
             "status": f"A note from you about your own parts, not {OWNER}",
             "timer": f"A task timer came due with {OWNER}'s earlier words, not {OWNER} speaking now",
             "show": f"A T3 thread showed {OWNER} a picture or a video, not {OWNER}",
@@ -168,6 +169,8 @@ BATCH_AFTER_SECONDS = 60
 # and the game watcher stay.
 DARK_SCREENSHOTS = False
 DARK_IMAGES = "Images: none. You are dark, so no screenshot was taken."
+# A plugin event that waited this long is dropped, as the game watcher's are: a live event spoken minutes late is wrong.
+EVENT_STALE_SECONDS = 30
 # A watcher message that waited this long, such as through a long call, is dropped as old news.
 WATCH_STALE_SECONDS = 3 * 3600
 # The one unprompted reminder of what waits on the owner. Each tick, with the owner there and free, it queues one nudge
@@ -5605,6 +5608,52 @@ class Companion:
                 task.cancel()  # The game watcher captures nothing while dark.
         elif self.game and ("game events" not in self.tasks or self.tasks["game events"].done()):
             self.keep("game events", self.game.watch, optional=True)
+        self.plugin_event_tasks(not dark)
+
+    def plugin_event_tasks(self, on):
+        """Start each active plugin's event command, or stop it while dark, as the game watcher is."""
+        for name in plugin_loader.event_commands():
+            task = self.tasks.get(f"plugin events {name}")
+            if not on and task and not task.done():
+                task.cancel()
+            elif on and (not task or task.done()):
+                self.keep(f"plugin events {name}", lambda name=name: self.plugin_events(name), optional=True)
+
+    async def plugin_events(self, name):
+        """Run relay.py NAME, a plugin's event command, for as long as it runs. Each JSON line it prints,
+        {"text": ..., "shot": true or false, "seen": unix time}, is one "event" turn, with the focused window when
+        shot is true. With Rook's own game watcher on, ROOK_GAME_EVENTS=1 tells the plugin to stay idle, so one game
+        is never reported twice. A command that ends with an error is started again by keep."""
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "ROOK_GAME_EVENTS": "1" if self.game else "0"}
+        proc = await asyncio.create_subprocess_exec(
+            _desk.python_exe(), str(ROOT / "desktop/relay.py"), name, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, env=env)
+        try:
+            while line := await proc.stdout.readline():
+                try:
+                    item = json.loads(line)
+                    text, seen = item["text"].strip(), min(float(item.get("seen") or time.time()), time.time())
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    self.log("event_dropped", reason="unreadable", command=name)
+                    continue
+                if not text:
+                    continue
+                label, shots = "Images: none.", []
+                if item.get("shot") is True:
+                    window = await self.hyprctl("activewindow") or {}
+                    label, shots = await self.bounded_shots(self.screenshot(window), False)
+                self.log("event_seen", text=text, command=name)
+                self.inbox.put_nowait(("event", f"{label}\n{text}", shots, seen))
+            if await proc.wait():
+                raise RuntimeError(f"relay.py {name} ended with exit code {proc.returncode}")
+        finally:
+            if proc.returncode is None:  # Cancelled, such as by dark: the command ends with this task.
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), 5)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
 
     def end_dark(self, reason, brief=False):
         """Come back online: show the swarm, start the game watcher again, and queue every held turn in order, then
@@ -7896,7 +7945,8 @@ class Companion:
                                                 if was_locked else f"{OWNER_START} pressed a key just now", self.agent_note, self.log,
                                                 mail, owed)
                             extra = [mail[1] if mail else [], owed[3] if owed else []]
-                        if (event == "event" and time.time() - extra[1] > self.game.EVENT_STALE_SECONDS
+                        if (event == "event"
+                                and time.time() - extra[1] > getattr(self.game, "EVENT_STALE_SECONDS", EVENT_STALE_SECONDS)
                                 and self.call_seen_at >= extra[1]):
                             # It waited behind a call, itself or in the queue, and is dropped as stale below. The owner's next
                             # request mentions the count.
@@ -8085,13 +8135,14 @@ class Companion:
         """Submit one unprompted turn. note is the line that says it came in while the owner was away, for this turn only.
         away is how long the owner was away while it waited, which the watcher's staleness limit does not count. Return
         True when the turn must stay queued, such as a show the overlay refused while the game has focus."""
-        if event == "event":  # --wow: a game event, with its images and the time it was seen.
+        if event == "event":  # A game or plugin event, with its images and the time it was seen.
             shots, seen = extra
             age = time.time() - seen  # A wall-clock time counts a suspend.
-            if age > self.game.EVENT_STALE_SECONDS:
+            if age > getattr(self.game, "EVENT_STALE_SECONDS", EVENT_STALE_SECONDS):
                 self.log("event_dropped", reason="stale", waited=round(age, 1))
                 return False
-            await self.submit(text, relay.settings.render(self.game.EVENT_LABEL), shots, source=event, note=note)
+            await self.submit(text, relay.settings.render(getattr(self.game, "EVENT_LABEL", LABELS["event"])), shots,
+                              source=event, note=note)
         elif event == "show":
             try:
                 item = json.loads(text)
@@ -8548,6 +8599,7 @@ class Companion:
         self.keep("delivery", self.deliver)
         if self.game and not self.gone_dark():  # --wow: game events. Dark takes no captures.
             self.keep("game events", self.game.watch, optional=True)
+        self.plugin_event_tasks(not self.gone_dark())  # Plugins' live events, stopped while dark as the game's are.
         self.keep("thread watcher", self.watcher.run, optional=True)  # Says when delegated threads finish.
         self.keep("thread roster", lambda: watch.keep_roster(self.roster, self.log, self.roster_busy), optional=True)
         self.keep("blocked-thread scan", lambda: self.watcher.scan_forever(self.wow_focused), optional=True)
@@ -11202,8 +11254,103 @@ def check_dark():
                 assert renders[-1] == {"reveal": "scene-1", **({} if kept_on else {"drop": True})}, (command, renders)
         finally:
             relay.listen_after_in_force = real_mode
+    async def plugin_feed():
+        """A plugin's event command: it starts, each JSON line is one event turn, dark stops it and its end starts it
+        again, a hold keeps it and holds its events, and Rook's own game watcher makes it stand down."""
+        scratch = Path(tempfile.mkdtemp(prefix="rook-plugin-events-"))
+        command = scratch / "events"  # Stands in for Python running relay.py NAME: it prints, then waits.
+        command.write_text('#!/bin/sh\necho $$ >> "$0.pids"\n'
+                           'echo "{\\"text\\": \\"Seen $ROOK_GAME_EVENTS $PYTHONUNBUFFERED $2\\", \\"shot\\": true, '
+                           '\\"seen\\": $(date +%s)}"\necho "not json"\necho \'{"text": "Old news.", "seen": 1}\'\n'
+                           'exec sleep 600\n')
+        command.chmod(0o755)
+        rows, submitted, captures = [], [], []
+
+        async def submit(text, label="Images: none.", shots=(), source=None, note=None, **_):
+            submitted.append((text, label, shots, source))
+
+        async def no_mail(*_args, **_kwargs):
+            return None
+
+        async def screenshot(window):
+            captures.append(window)
+            return "Images: 1 is the focused window (game: The Game).", [b"jpeg"]
+
+        async def hyprctl(what):
+            return {"class": "game", "title": "The Game"}
+
+        async def watch():
+            await asyncio.Event().wait()
+        c = Companion.__new__(Companion)
+        c.__dict__.update(
+            dark=None, dark_held=[], dark_ended=None, dark_call=None, dark_turn=None, matt_turn=True, game=None,
+            pending_turns=set(), latest_turn=None, log=lambda event, **fields: rows.append((event, fields)),
+            mail=no_mail, loop=asyncio.get_running_loop(), inbox=Inbox(STATE / "check-plugin-events-inbox.json"),
+            show=lambda state, **fields: None, tasks={}, task_failures={}, exit=asyncio.Event(), submit=submit,
+            screenshot=screenshot, hyprctl=hyprctl)
+        real = plugin_loader.event_commands, _desk.python_exe
+        plugin_loader.event_commands, _desk.python_exe = (lambda: ["fixture-events"]), (lambda: str(command))
+
+        async def events(count):
+            for _ in range(500):
+                if len(c.inbox.entries()) >= count:
+                    break
+                await asyncio.sleep(0.01)
+            return [item for _, item in c.inbox.take(("event",))]
+
+        def pids():
+            return [int(pid) for pid in (scratch / "events.pids").read_text().split()]
+        try:
+            c.plugin_event_tasks(True)  # As at Rook's start, not dark.
+            task = c.tasks["plugin events fixture-events"]
+            fresh, old = await events(2)
+            assert fresh[0] == "event" and fresh[1] == ("Images: 1 is the focused window (game: The Game).\n"
+                                                        "Seen 0 1 fixture-events") and fresh[2] == [b"jpeg"], fresh
+            assert time.time() - fresh[3] < 5 and captures and old == ("event", "Images: none.\nOld news.", [], 1.0), old
+            assert ("event_dropped", {"reason": "unreadable", "command": "fixture-events"}) in rows, rows
+            # The stale rule with no game: the old one is dropped, and a fresh one goes with the plugin's label.
+            assert await c.hand_over("event", old[1], old[2:]) is False and rows[-1][1]["reason"] == "stale", rows[-1]
+            await c.hand_over("event", fresh[1], fresh[2:])
+            assert submitted == [(fresh[1], relay.settings.render(LABELS["event"]), [b"jpeg"], "event")], submitted
+            # A hold keeps the command running, and its events wait in the hold like any unprompted turn.
+            c.dark = {"since": time.time(), "until": None, "hold": True}
+            c.dark_screen(c.gone_dark())
+            assert not task.done()
+            c.inbox.put_nowait(fresh)
+            delivery = asyncio.create_task(c.deliver())
+            while not c.inbox.empty():
+                await asyncio.sleep(0)
+            delivery.cancel()
+            assert [item for _, item in c.dark_held] == [fresh] and len(submitted) == 1, c.dark_held
+            # Dark stops it, and its process ends.
+            c.dark = {**c.dark, "hold": False}
+            c.dark_screen(c.gone_dark())
+            await asyncio.wait({task}, timeout=10)
+            assert task.cancelled() and len(pids()) == 1, task
+            for _ in range(500):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pids()[0], 0)
+                    await asyncio.sleep(0.01)
+                    continue
+                break
+            else:
+                raise AssertionError("dark left the event command running")
+            # Dark's end starts it again. With Rook's own game watcher on, the plugin is told to stand down.
+            c.dark, c.game = None, SimpleNamespace(watch=watch, EVENT_STALE_SECONDS=30, EVENT_LABEL="Game event.")
+            c.dark_screen(False)
+            again = c.tasks["plugin events fixture-events"]
+            assert again is not task and not again.done()
+            fresh, _ = await events(2)
+            assert fresh[1].endswith("Seen 1 1 fixture-events") and len(pids()) == 2, fresh
+        finally:
+            plugin_loader.event_commands, _desk.python_exe = real
+            for task in c.tasks.values():
+                task.cancel()
+            await asyncio.gather(*c.tasks.values(), return_exceptions=True)
+            shutil.rmtree(scratch)
     asyncio.run(run())
     asyncio.run(held())
+    asyncio.run(plugin_feed())
     print("Dark turn speech: all checks passed.")
 
 

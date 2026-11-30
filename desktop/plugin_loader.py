@@ -34,7 +34,7 @@ FRAGMENT_MAX = {"bundled": 4000, "user": 4000}  # Characters. Every fragment is 
 SLOT_MAX = 8000  # Characters of all fragments in one slot.
 ACTIVATIONS = ("always", "auto", "opt-in")
 FIELDS = {"name", "description", "version", "activation", "detect", "skills", "commands", "prompt_slots", "mcp",
-          "hook_policy", "host_skills_allow", "hold_command"}
+          "hook_policy", "host_skills_allow", "hold_command", "event_command"}
 DETECTS = {"platform", "commands_on_path", "path_exists", "desktop_session", "host_skill_present"}
 BUILTIN_SERVERS = ("render", "t3", "wow")
 _CACHE = None
@@ -164,7 +164,7 @@ def _manifest(pid, folder, origin, notes):
               "activation": activation, "detect": detect, "skills": [], "skill_names": [], "commands": None,
               "prompt_slots": {}, "mcp": [], "hook_policy": {"read_only_commands": [], "relay_commands": [],
                                                                       "activity_prefixes": {}},
-              "host_skills_allow": [], "hold_command": None}
+              "host_skills_allow": [], "hold_command": None, "event_command": None}
     skills = data.get("skills", [])
     if not isinstance(skills, list):
         raise ValueError("its skills must be a list of folders")
@@ -242,6 +242,11 @@ def _manifest(pid, folder, origin, notes):
         if hold not in own:
             raise ValueError("its hold_command must name one of its own relay commands")
         plugin["hold_command"] = hold
+    # One of its own relay commands, which Rook keeps running. Each JSON line it prints is one unprompted turn.
+    if (events := data.get("event_command")) is not None:
+        if events not in own:
+            raise ValueError("its event_command must name one of its own relay commands")
+        plugin["event_command"] = events
     return plugin
 
 
@@ -376,7 +381,8 @@ def resolve(raw=None):
                 del plugin["prompt_slots"][slot]
             else:
                 totals[slot] = totals.get(slot, 0) + len(fragment["text"])
-    keep = ("id", "origin", "root", "skills", "prompt_slots", "mcp", "hook_policy", "host_skills_allow", "hold_command")
+    keep = ("id", "origin", "root", "skills", "prompt_slots", "mcp", "hook_policy", "host_skills_allow", "hold_command",
+            "event_command")
     return {
         "schema_version": SCHEMA, "snapshot_revision": SNAPSHOT_REVISION, "checkout_root": str(ROOT), "settings_sha256": hashlib.sha256(raw).hexdigest(),
         "pid": os.getpid(), "written_at": time.time(),
@@ -435,6 +441,8 @@ def _whole(doc, sha):
         _prefixes(plugin["hook_policy"]["activity_prefixes"])
         _strings(plugin["host_skills_allow"], ID, "host skills")
         if plugin["hold_command"] is not None and not COMMAND.match(plugin["hold_command"]):
+            return False
+        if plugin["event_command"] is not None and not COMMAND.match(plugin["event_command"]):
             return False
     origins = {plugin["id"]: plugin["origin"] for plugin in doc["plugins"]}
     active = {plugin["id"] for plugin in doc["active_plugins"]}
@@ -518,6 +526,11 @@ def fragments(slot):
 def hold_commands():
     """The hold commands of active plugins. While one exits 0, routine updates wait."""
     return [plugin["hold_command"] for plugin in activation()["active_plugins"] if plugin["hold_command"]]
+
+
+def event_commands():
+    """The event commands of active plugins. Rook keeps each running, and each JSON line it prints is one turn."""
+    return [plugin["event_command"] for plugin in activation()["active_plugins"] if plugin["event_command"]]
 
 
 def command(name):
@@ -621,6 +634,7 @@ print(json.dumps({"claude": claude, "antigravity": agy, "codex": listed(codex_ho
                   "guard_policy": json.loads((home / "config/guard_policy.json").read_text())
                   if (home / "config/guard_policy.json").exists() else None,
                   "gone": gone, "fragment": plugin_loader.fragments("fixture_slot"), "entries": plugin_loader.slot_entries("fixture_slot"),
+                  "events": plugin_loader.event_commands(),
                   "decide": [agy_harness.decide(*ask, ()) for ask in (
                       ("Bash", {"command": f"{relay} fixture-hello"}), ("Bash", {"command": f"{relay} get"}),
                       ("Bash", {"command": "fixture-read"}), ("Bash", {"command": "fixture-read --all"}),
@@ -659,7 +673,7 @@ FIXTURE_FILES = {
         "mcp": [{"name": "fixture", "command": ["true", "./server.py"], "eager_tools": ["ping"],
                  "denied_tools": ["secret"]}],
         "hook_policy": {"relay_commands": ["fixture-hello"], "read_only_commands": ["fixture-read", "git"]},
-        "hold_command": "fixture-hello"}),
+        "hold_command": "fixture-hello", "event_command": "fixture-hello"}),
     "relay_commands.py": 'HELP = """relay.py fixture-hello       Print the fixture\'s line."""\n'
                          'COMMANDS = {"fixture-hello": lambda argv: print("The fixture plugin says hello.")}\n',
     "skills/fixture-skill/SKILL.md": "---\nname: fixture-skill\ndescription: Say hello through the fixture.\n---\n\n"
@@ -752,6 +766,7 @@ def check():
                 "⟦python⟧ ${CLAUDE_PLUGIN_ROOT}", f"{python} {root}/plugin").replace("⟦owner⟧", "the person"), agent
             assert {k: v for k, v in on[agent].items() if k != key} == bare[agent], agent
         assert on["fragment"] == FIXTURE_FILES["prompts/slot.md"] and on["entries"] == [["fixture", on["fragment"]]]
+        assert on["events"] == ["fixture-hello"] and bare["events"] == [], (on["events"], bare["events"])
         # User plugin prompt fragments allow up to 4000 characters (matching bundled plugins).
         ok_frag = "U" * 2500
         (users / "fixture/prompts/slot.md").write_text(ok_frag)
@@ -794,6 +809,8 @@ def check():
                           ("old prefixes", {**good, "active_plugins": [{**good["active_plugins"][0], "hook_policy": {
                               key: value for key, value in good["active_plugins"][0]["hook_policy"].items()
                               if key != "activity_prefixes"}}]}),
+                          ("old event command", {**good, "active_plugins": [{
+                              key: value for key, value in good["active_plugins"][0].items() if key != "event_command"}]}),
                           ("old host skills", {**good, "active_plugins": [{
                               key: value for key, value in good["active_plugins"][0].items()
                               if key != "host_skills_allow"}]}),
@@ -825,7 +842,8 @@ def check():
                "hostsettings": {**manifest, "host_skills_allow": ["settings"]},
                "hostfixture": {**manifest, "host_skills_allow": ["fixture-skill"]},
                "selfclash": {**manifest, "skills": ["skills"], "host_skills_allow": ["selfclash"]},
-               "badhold": {**manifest, "hold_command": "get"}}
+               "badhold": {**manifest, "hold_command": "get"},
+               "badevents": {**manifest, "event_command": "get"}}
         for pid, data in bad.items():
             write(users / pid, {"plugin.json": json.dumps(data), "relay_commands.py": ""})
         (users / "escape/skills").symlink_to(root / "skills")
@@ -860,7 +878,8 @@ def check():
                            ("hostsettings", "the skill settings is already Rook's own"),
                            ("hostfixture", "the skill fixture-skill is already the fixture plugin's"),
                            ("selfclash", "it both ships and lets through the skill selfclash"),
-                           ("badhold", "its hold_command must name one of its own relay commands")):
+                           ("badhold", "its hold_command must name one of its own relay commands"),
+                           ("badevents", "its event_command must name one of its own relay commands")):
             assert any(line.startswith(f"The {pid} ") and words in line for line in listing.splitlines()), (pid, listing)
         assert relay("fixture-hello") == (0, "The fixture plugin says hello.\n")
         assert relay("get", "voice_engine")[0] == 0 and "is not a setting" not in relay("get", "plugins")[1]
