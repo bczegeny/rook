@@ -360,7 +360,9 @@ def write_memory(mem, proposals, run, context, since, unread, full, manual):
     Returns None when there is nothing to do, else whether it succeeded, its reply, its usage, and whether it
     did a full review."""
     # Sizes go in the brief because a model cannot measure a file.
-    changed = sorted(f"{f.name} ({f.stat().st_size / 1024:.1f} KB)" for f in Path(mem).glob("*.md") if f.stat().st_mtime > since)
+    # The arcs note changes every night by its own step, so it alone is no reason for the writer to run.
+    changed = sorted(f"{f.name} ({f.stat().st_size / 1024:.1f} KB)" for f in Path(mem).glob("*.md")
+                     if f.stat().st_mtime > since and f.name != ARCS_NOTE)
     index = Path(mem) / "MEMORY.md"
     text = index.read_text(errors="replace") if index.exists() else ""
     lines, kb = len(text.splitlines()), len(text.encode()) / KB
@@ -419,10 +421,13 @@ def work_list(run, since):
     return out
 
 
-def write_arcs(mem, parts, run, context, since):
+def write_arcs(mem, parts, run, context, since, manual):
     """Rewrite the arcs note from tonight's turn log parts and the work list, then make sure the index names it.
+    The folder is backed up first, as for the writer, and the ledger gets the step's own row.
     Returns whether it succeeded, its reply, and its usage."""
     work = work_list(run, since)
+    backup(mem, manual)
+    before = snapshot(mem)
     ok, text, spent = claude("ARCS", mem, ARCS.format(parts=", ".join(map(str, parts)), work=work or "none",
                                                      today=time.strftime("%Y-%m-%d"), mem=mem), run, context)
     index = Path(mem) / "MEMORY.md"
@@ -430,11 +435,18 @@ def write_arcs(mem, parts, run, context, since):
         current = index.read_text(errors="replace") if index.exists() else "# Memory index\n"
         if "[[ongoing-arcs]]" not in current:  # The agent meets the note through the index, like every other note.
             index.write_text(current.rstrip("\n") + "\n\n## Ongoing arcs\n" + ARCS_LINE + "\n")
+    after = snapshot(mem)
+    entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "project": mem, "arcs": "ok" if ok else "FAILED",
+             "added": sorted(after.keys() - before.keys()), "deleted": sorted(before.keys() - after.keys()),
+             "changed": sorted(f for f in before.keys() & after.keys() if before[f] != after[f])}
+    with open(SYS / "ledger.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
     return ok, text, spent
 
 
 def cap_jobs(jobs, max_runs):
-    """Admit sessions into the nightly model-run budget (analysts plus one writer per project).
+    """Admit sessions into the nightly model-run budget (analysts, one writer per project, and the arcs run when the
+    turn log comes in and room is left after its writer).
     Returns (admitted, deferred_paths, cut_notes). A cut session records only the line count of kept parts
     and stays in retry so the remainder runs on a later night."""
     max_runs = max(2, max_runs)
@@ -443,9 +455,10 @@ def cap_jobs(jobs, max_runs):
         for ts, p, first_line, total, part_items in jobs[mem]:
             writer_cost = 0 if mem in admitted else 1
             need = len(part_items) + writer_cost
+            arcs_cost = 1 if p == ROOK_LOG else 0  # The arcs run after the writer. With too little room, the writer goes first.
             if planned + need <= max_runs:
                 admitted.setdefault(mem, []).append((ts, p, total, [f for f, _ in part_items]))
-                planned += need
+                planned += need + (arcs_cost if planned + need + arcs_cost <= max_runs else 0)
             elif planned == 0 and len(part_items) + 1 > max_runs:
                 keep = max_runs - 1
                 kept_end = part_items[keep - 1][1]
@@ -634,19 +647,21 @@ def main():
                         retry.update(p for p, _ in read[mem])
                         failures += 1
                         continue
-                files.update(read[mem])
-            # The arcs note, for the memory folder the voice assistant's turn log files into, after its writer.
-            for mem, sessions in jobs.items():
-                turn_parts = [f for _, p, _, outs in sessions if p == ROOK_LOG for f in outs]
-                if not turn_parts or not any(p == ROOK_LOG for p, _ in read[mem]):
+                # The turn log counts as read once its arcs step is done too, below.
+                files.update(r for r in read[mem] if r[0] != ROOK_LOG)
+                turn_log = [r for r in read[mem] if r[0] == ROOK_LOG]
+                turn_parts = [f for _, p, _, outs in jobs[mem] if p == ROOK_LOG for f in outs]
+                if not turn_log:
                     continue
-                ok, text, spent = write_arcs(mem, turn_parts, run, contexts[mem], since)
+                # The arcs note, for the memory folder the voice assistant's turn log files into, after its writer.
+                ok, text, spent = write_arcs(mem, turn_parts, run, contexts[mem], since, manual)
                 cost = add(cost, spent)
-                if spent[0] == 0:  # The nightly cap refused the run: the note stays as it was.
-                    log.append(f"{mem} | arcs note not rewritten: {flat(text, 300)}")
-                    continue
-                log.append(f"{mem} | arcs {'ok' if ok else 'FAILED'}: {flat(text, 400)}")
-                failures += 0 if ok else 1
+                log.append(f"{mem} | arcs {'ok' if ok else 'not rewritten' if spent[0] == 0 else 'FAILED'}: {flat(text, 400)}")
+                if ok or spent[0] == 0:  # The nightly cap refused it: the note waits, and the log moves on.
+                    files.update(turn_log)
+                else:  # A failed run: the next run reads tonight's turns again, so no night is lost to the note.
+                    retry.add(ROOK_LOG)
+                    failures += 1
 
     shutil.rmtree(run, ignore_errors=True)
     if not manual:

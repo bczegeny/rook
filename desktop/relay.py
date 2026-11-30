@@ -6231,6 +6231,11 @@ if role == "ARCS":
     parts = re.search(r"in time order: (.*?)\. The work list", brief)[1].split(", ")
     work = re.search(r"since the last run: (.*?)\. Today", brief)[1]
     record["parts"] = [pathlib.Path(p).read_text() for p in parts]
+    if pathlib.Path(CALLS + ".fail").exists():  # The check asks for a failed run.
+        with open(CALLS, "a") as out:
+            out.write(json.dumps(record) + "\n")
+        print(json.dumps({"is_error": True, "result": "The stand-in failed.", "modelUsage": {}}))
+        sys.exit(0)
     note = pathlib.Path.cwd() / "ongoing-arcs.md"
     arcs = dict(re.findall(r"^## (.+)\n- Where it stands: (.+)$", note.read_text(), re.M)) if note.exists() else {}
     for text in record["parts"]:
@@ -6287,7 +6292,7 @@ def check_dream_arcs():
 
         def say(text, ago, source="spoken"):
             at = datetime.fromtimestamp(time.time() - ago).astimezone().isoformat()
-            pad = " Some more plain words about the day." * 40  # The dream skips a night under 2 KB of text.
+            pad = " Some more plain words about the day." * 60  # The dream skips a night under 2 KB of text.
             return [json.dumps({"at": at, "event": "request", "source": source, "turn": f"t{ago}", "text": text + "." + pad}),
                     json.dumps({"at": at, "event": "response", "turns": [f"t{ago}"], "text": "Noted."})]
 
@@ -6297,9 +6302,9 @@ def check_dream_arcs():
                  "thread": None, "changed": time.time() - ago, "made": time.time() - 3 * 86400}
                 for i, st, closed, project, wish, ago in entries]}))
 
-        def night():
+        def night(code=0):
             done = subprocess.run([str(agents / "bin/dream")], cwd=base, env=env, capture_output=True, text=True)
-            assert done.returncode == 0, (done.stdout, done.stderr)
+            assert done.returncode == code, (done.stdout, done.stderr)
             ran = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
             calls.unlink(missing_ok=True)
             return done.stdout, ran
@@ -6331,9 +6336,57 @@ def check_dream_arcs():
         note = (mem / "ongoing-arcs.md").read_text()
         assert "seeds in the ground" in note and "## trip" not in note and "## dashboards" not in note, note
         assert (mem / "MEMORY.md").read_text().count("[[ongoing-arcs]]") == 1
-        # Night three: no new turns, so no model runs, and the note stays as it was.
+        # A failed arcs run on a night the writer skips, though the arcs note changed last night: the folder is backed
+        # up first, the ledger has the step's own row, and the turn log keeps its place, so the next night reads the
+        # same turns again.
+        import tarfile
+        backups = base / "cache/agent-dream/backups"
+        shutil.rmtree(backups)
+        with open(turns, "a") as log:
+            log.write("\n".join(say("ARC garden: sprouts up", 200)) + "\n")
+        failing = Path(f"{calls}.fail")
+        failing.touch()
+        out, ran = night(code=1)
+        assert [r["role"] for r in ran] == ["ANALYZER", "ARCS"] and "arcs FAILED" in out, (ran, out)  # No writer tonight.
+        saved = list(backups.rglob("*.tgz"))
+        with tarfile.open(saved[0]) as kept:
+            assert len(saved) == 1 and "seeds in the ground" in kept.extractfile("./ongoing-arcs.md").read().decode()
+        ledger = [json.loads(line) for line in (agents / "dream/ledger.jsonl").read_text().splitlines()]
+        assert ledger[-1]["arcs"] == "FAILED" and ledger[-1]["project"] == str(mem), ledger[-1]
+        assert str(turns) in json.loads((agents / "dream/state.json").read_text())["retry"]
+        failing.unlink()
+        out, ran = night()
+        arcs_run = next(r for r in ran if r["role"] == "ARCS")
+        assert "sprouts up" in arcs_run["parts"][0] and "sprouts up" in (mem / "ongoing-arcs.md").read_text(), arcs_run
+        assert str(turns) not in json.loads((agents / "dream/state.json").read_text())["retry"]
+        assert json.loads((agents / "dream/ledger.jsonl").read_text().splitlines()[-1])["arcs"] == "ok"
+        # No new turns: no model runs, and the note stays as it was.
+        note = (mem / "ongoing-arcs.md").read_text()
         out, ran = night()
         assert ran == [] and "nothing to dream" in out and (mem / "ongoing-arcs.md").read_text() == note, (out, ran)
+        # A nightly cap: the arcs run counts with the analysts and writers, after the turn log's writer, so another
+        # project's session waits for a later night instead of taking the arcs run's place.
+        zoo = home / "Zoo/.agent-memory"
+        zoo.mkdir(parents=True)
+        (zoo / "MEMORY.md").write_text("# Memory index\n[[note]] - Note.\n")
+        (zoo / "note.md").write_text("---\nname: note\ndescription: Note.\n---\nFact.\n")
+        zoo_session = home / ".claude/projects/Zoo/s1.jsonl"
+        zoo_session.parent.mkdir(parents=True)
+        zoo_session.write_text(json.dumps({"type": "user", "cwd": str(home / "Zoo"),
+                                           "message": {"content": "remember this rule " * 200}}) + "\n")
+        os.utime(zoo_session, (time.time() - 3600,) * 2)  # Idle, so not still in flight.
+        dream_state = json.loads((agents / "dream/state.json").read_text())
+        dream_state["retry"].append(str(zoo_session))  # A session the last night left: no wait for it to go idle.
+        (agents / "dream/state.json").write_text(json.dumps(dream_state))
+        (agents / "memory.conf").write_text(conf + "\nDREAM_MAX_RUNS=4\n")
+        os.utime(mem / "prefs.md")  # So the turn log's writer runs too: analyst, writer and arcs, three runs.
+        with open(turns, "a") as log:
+            log.write("\n".join(say("ARC garden: in bloom", 100)) + "\n")
+        out, ran = night()
+        assert [r["role"] for r in ran] == ["ANALYZER", "WRITER", "ARCS"] and "deferred" in out, (ran, out)
+        assert "in bloom" in (mem / "ongoing-arcs.md").read_text()
+        (agents / "memory.conf").write_text(conf)
+        zoo_session.unlink()
         # A memory with no notes yet: the dream never starts a project's memory, so it writes no arcs note either.
         for f in mem.iterdir():
             f.unlink()
