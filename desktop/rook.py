@@ -519,7 +519,8 @@ SHORT_TIMER_SECONDS = 120
 SHORT_TIMER_STALE_SECONDS = 5 * 60
 HOLD_REASONS = {"away": f"{OWNER} is away", "busy": "Rook is busy", "microphone": "on a call", "video": "a video is playing",
                 "plugin": "a plugin's hold", "dark": "dark or holding updates", "focus": "a focus lock",
-                "queue": "behind another update that waits"}
+                "queue": "behind another update that waits",
+                "along": f"told in a turn {OWNER} has not heard to its end yet"}
 # The waiting mark's words by hold reason: the overlay's label, then the end of the phone's and the panel's sentence. A
 # plugin's hold carries no words of its own, and "the fight" is true only for the game's, so it shows the plain words.
 # Dark has its own look on every surface and no waiting mark, so it has no row.
@@ -3711,8 +3712,12 @@ class Companion:
             self.frame_sent = frame
         elif shots:  # Any other image is now the agent's last one.
             self.frame_sent = None
-        self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
-                          steer)
+        try:
+            self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
+                              steer)
+        except BaseException:  # The turn never reached the agent, so what it took along goes back.
+            self.unheard({"turn": self.latest_turn, "along": riding})
+            raise
         silent = (self.latest_turn, given, label, shots, source, once, client, report, time.monotonic())
         if not steer:
             self.silent_turns = [silent]
@@ -3860,7 +3865,8 @@ class Companion:
                              and self.silenced_turn not in completed and not muted)
                 # Its speech still to play may open a listen window at its end. PASS, silenced, or dark opens none.
                 self.answered = self.latest_turn if speaking and self.voice_id else None
-                self.settle_stamp(completed, speaking)
+                # Only a running voice can play the answer to its end, as settle_request says too.
+                self.settle_stamp(completed, speaking and self.voice is not None and self.voice.returncode is None)
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and self.voice is not None and self.voice.returncode is None)
                 self.finish_turn_timing(completed)
@@ -4086,6 +4092,8 @@ class Companion:
         if self.pending_turns and not self.exit.is_set():  # The owner sees the error card for these.
             self.journal_write("close", list(self.pending_turns), "interrupted",
                                "stop" if stopped else "stalled" if stall else "agent")
+        if self.stamp and self.stamp["turn"] in self.pending_turns:  # Its turn ended unanswered, so it is never heard.
+            self.unheard(self.stamp)
         self.pending_turns.clear()
         self.turn_clients = {}  # No turn runs, so no device is in use.
         self.silent_turns = ()
@@ -4422,6 +4430,8 @@ class Companion:
             if not self.exit.is_set():  # The owner pressed Stop. A stop of Rook leaves the rows for the next start.
                 self.journal_write("close", list(self.pending_turns), "interrupted", "stop")
                 self.journal_write("clear_wait")
+            if self.stamp and self.stamp["turn"] in self.pending_turns:  # The cut turn is never heard.
+                self.unheard(self.stamp)
             self.latest_turn = None
             self.pending_turns.clear()
             self.turn_clients = {}
@@ -4995,6 +5005,8 @@ class Companion:
             self.restore_media_duck()
         if voice is self.voice and (self.voice_id is not None or self.stream_ended is not None):
             self.voice_id = self.stream_ended = self.spoke_turn = None
+            if self.stamp and "turns" in self.stamp:  # Its speech will never end: the turn is not heard.
+                self.unheard(self.stamp)
             self.end_steps()
             self.log("speech", turn=self.latest_turn, error="The speech worker closed.")
             self.show("result", details=self.last_reply.get("details"))
@@ -5706,6 +5718,8 @@ class Companion:
                 entries.append((at, item, reason or "queue"))
         entries += [(at, item, "dark") for at, item in getattr(self, "dark_held", ())]
         entries += [(at, item, "focus") for at, item in self.shows_held]
+        stamp = self.stamp if isinstance(self.stamp, dict) else {}  # Taken along by a turn he has not heard yet.
+        entries += [(at, (event, text, *extra), "along") for at, event, text, extra in stamp.get("along", ())]
         rows = [(at, item[0], self.held_summary(*item[:2], item[2:]), reason) for at, item, reason in entries]
         rows += [(timer["due"], "timer", f"Timer \"{timer['label']}\"" if timer.get("label") else "A timer", "microphone")
                  for timer in getattr(self, "timers", ()) if timer.get("call")]
@@ -8066,8 +8080,11 @@ class Companion:
                     extra[1]()
 
     def unheard(self, stamp):
-        """The owner did not hear the turn that took this stamp's news along, to its end: it failed, or a stop, a
-        silence or a new turn cut it. That news goes back to the front of the queue, to be told the usual way."""
+        """The owner did not hear the turn that took this stamp's news along, to its end. That news goes back to the
+        front of the queue, to be told the usual way. Every way a stamp ends without heard_check passing comes here:
+        settle_stamp of a turn not heard (an error, PASS, silenced, muted, a dead voice), a new turn or a new stamp that
+        replaces it, a focus account that replaces it, stop_voice and the voice worker's exit after its turn ended,
+        interrupt() and read_agent() for a turn cut or left unanswered, and a turn the harness failed to send."""
         if stamp and stamp.get("along"):
             self.inbox.requeue_first([(arrived, (event, text, *extra)) for arrived, event, text, extra in stamp["along"]])
             self.log("along_unheard", turn=stamp["turn"], items=len(stamp["along"]))
@@ -15254,7 +15271,8 @@ def check_mailbox():
         assert await held() == [("inbox", "microphone", "A message from thread t-hx")], await held()
         await c.submit("What's the weather like?", source="spoken")
         assert "waited while a call held your voice" in sent[-1] and "Ship the helix?" in sent[-1], sent[-1]
-        assert "Held, not yet told" not in sent[-1] and await held() == [], sent[-1]
+        assert "Held, not yet told" not in sent[-1], sent[-1]
+        assert [row[:2] for row in await held()] == [("inbox", "along")], await held()  # Riding, not yet heard.
         await answered("Sunny. The helix thread asks whether to ship it.\n\nDetails.")
         assert mailbox.get(helix["id"])["checkin_count"] == 1, mailbox.get(helix["id"])  # Heard, as a batch is.
         assert not any(entry["event"] == "inbox" for entry in c.inbox.kept), c.inbox.kept  # Told once heard.
@@ -15376,7 +15394,8 @@ def check_mailbox():
         c.inbox.put_nowait(("status", "A note while you talk."))
         await until(lambda: by("busy")() and c.deliver_head[1][1] == "A note while you talk.")
         await asyncio.sleep(0.3)
-        assert marks[-1:] == ["FINISHING FIRST"] and await held() == [], (marks, await held())
+        assert marks[-1:] == ["FINISHING FIRST"], marks
+        assert await held() == [("inbox", "along", "A message from thread t-hs")], await held()  # Only what rides.
         await answered("The first held news came in.\n\nDetails.")
         await until(lambda: "A note while you talk." in sent[-1])
         await answered()
@@ -15458,6 +15477,63 @@ def check_mailbox():
         mailbox.focus_clear()  # Outside Rook, as relay.py does: the next read finds it ended, and the mark goes.
         await c.request("held", "")
         assert marks[-1] == "", marks
+        # (k) News that went along is never stranded: each way a turn ends unheard gives it back, and held lists it
+        # while it rides. Stop pressed mid-turn, the agent closing, the voice dying mid-turn or mid-speech, and a turn
+        # the harness failed to send.
+        c.harness.interrupt, c.harness.name = (lambda *_: None), "Stand-in"
+
+        async def rides(name):
+            call[0] = [{"binary": "chromium"}]
+            await c.request(f"tell t-{name}", f"The {name} news.")
+            await until(lambda: by("microphone")() and c.deliver_head[1][1] == f"The {name} news.")
+            await c.submit(f"About {name}?", source="spoken")
+            assert f"The {name} news." in sent[-1], sent[-1]
+            assert [row[:2] for row in await held()] == [("inbox", "along")], await held()
+
+        async def back(name):  # It waits again, and goes out the usual way once the call ends.
+            await until(lambda: by("microphone")() and c.deliver_head[1][1] == f"The {name} news.")
+            call[0] = []
+            await until(lambda: f"The {name} news." in sent[-1] and "waited while a call held" not in sent[-1])
+            await answered()
+        await rides("stop")
+        c.interrupt()
+        await back("stop")
+        await rides("crash")
+
+        async def closed(_):
+            return
+            yield
+        c.harness.read = closed
+        await c.read_agent()
+        await back("crash")
+        await rides("dies")
+        c.voice.returncode = 1
+        await agent(result("The dies thread finished.\n\nDetails."))
+        c.voice.returncode = None
+        await back("dies")
+        await rides("speech")
+        await agent(result("The speech thread finished.\n\nDetails."))
+        old, dead = c.voice, asyncio.StreamReader()
+        dead.feed_eof()
+        old.stdout = dead
+        closing = asyncio.create_task(c.read_voice(old))
+        await asyncio.sleep(0.2)
+        c.voice = SimpleNamespace(returncode=None, stdin=old.stdin)  # Rook's own restart of the voice, stood in.
+        await closing
+        await back("speech")
+        call[0] = [{"binary": "chromium"}]
+        await c.request("tell t-raise", "The raise news.")
+        await until(lambda: by("microphone")() and c.deliver_head[1][1] == "The raise news.")
+        real_turn = c.harness.turn
+
+        def broken(*_):
+            raise OSError("The agent's pipe broke.")
+        c.harness.turn = broken
+        with contextlib.suppress(OSError):
+            await c.submit("Hello?", source="spoken")
+        c.harness.turn = real_turn
+        c.pending_turns.clear()  # The failed turn never reaches the agent, so nothing answers it.
+        await back("raise")
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
         for item in mailbox.items(("open", "snoozed")):
