@@ -3564,8 +3564,10 @@ class Companion:
         if shots and window_shot and shots[0] is window_shot[0]:  # The desk's capture of the focused window.
             # The JPEG bytes, hashed: grim encodes the same pixels to the same bytes, so equal frames compare equal.
             frame = (self.session, hashlib.blake2b(shots[0], digest_size=16).digest())
-            if frame == getattr(self, "frame_sent", None):  # The last image this session got is this same frame.
-                sent_label = f"Images: none. The focused window ({window_shot[1]}) is unchanged since your last screenshot."
+            line = f"Images: 1 is the focused window ({window_shot[1]})."
+            if frame == getattr(self, "frame_sent", None) and line in label:  # The session's last image is this frame.
+                sent_label = label.replace(line, f"Images: none. The focused window ({window_shot[1]}) is unchanged "
+                                                 "since your last screenshot.", 1)  # Only the image line: a test stays one.
                 sent_shots = []
             self.frame_sent = frame
         elif shots:  # Any other image is now the agent's last one.
@@ -10096,6 +10098,12 @@ def check_agent():
                 assert len(sent()[0]) == 1  # A device's image is never left out.
                 await shot_turn(b"\xff\xd8 frame B")
                 assert len(sent()[0]) == 1  # The photo was the last image, so the window goes again.
+                # A test request keeps its test line when only its image line changes.
+                test_label = relay.settings.render(TEST_LABEL) + "\nImages: 1 is the focused window (kitty: notes)."
+                await shot_turn(b"\xff\xd8 frame B", label=test_label)
+                images, words = sent()
+                assert not images and words.startswith(relay.settings.render(TEST_LABEL) + "\nImages: none. The focused "
+                                                        "window (kitty: notes) is unchanged"), words
                 # A stop cuts the running and queued turns, whose image may never reach the agent: the frame goes again.
                 c.__dict__.update(stop_voice=lambda: None, end_listen_after=lambda: None, journal_write=lambda *a: None,
                                   close_cards=lambda *a, **k: None, staged=None)
