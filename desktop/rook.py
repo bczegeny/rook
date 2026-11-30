@@ -2076,9 +2076,10 @@ def held_since(at):
     return relay.time_of_day(at) if same_day else time.strftime("%A %-d %B, ", time.localtime(at)) + relay.time_of_day(at)
 
 
-def held_mail(now):
-    """(focus, open items) for the held list: what the mailbox may hold back. It writes nothing."""
-    return mailbox.focus_get(now=now), mailbox.items(("open",), now=now)
+def held_mail(now, touch=False):
+    """(focus, open items) for the held list: what the mailbox may hold back. With touch, the owner's own turn keeps a
+    focus with no end alive, as mailbox_state does; else it writes nothing."""
+    return mailbox.focus_touch(now=now) if touch else mailbox.focus_get(now=now), mailbox.items(("open",), now=now)
 
 
 def news_body(items, now):
@@ -3519,12 +3520,15 @@ class Companion:
             # Every await of the mailbox comes before the turn is registered, so nothing can come between the two.
             lines, checkin_ids, release = await self.mailbox_lines(self.held_note is not None, spend, seen)
             carried = carried + checkin_ids
-        elif source in ("spoken", "typed") and not client:  # Dark or holding: the owner's turn still keeps a focus alive.
+        # Dark or holding, the owner's turn still keeps a focus alive. A device's turn and a dark one read the mailbox once
+        # here, for the held line: a focus lock or dark may hold its items back while nothing else waits.
+        if source in ("spoken", "typed") and "mail" not in seen:
+            seen["mail"] = None
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self.mail(mailbox.focus_touch), MAILBOX_SECONDS)
-        if source in ("spoken", "typed") and "mail" not in seen:  # For the held line: what the mailbox holds back.
-            with contextlib.suppress(TimeoutError):
-                seen["mail"] = await asyncio.wait_for(self.mail(held_mail, time.time()), MAILBOX_SECONDS)
+                seen["mail"] = await asyncio.wait_for(self.mail(held_mail, time.time(), bool(self.dark) and not client),
+                                                      MAILBOX_SECONDS)
+        if seen.get("mail") and not seen["mail"][0]:  # The focus ended, maybe outside Rook: its mark goes.
+            self.clear_held_notice("focus")
         if not self.agent or self.agent.returncode is not None:
             await self.launch_agent()
         # A question sent during the warm-up can be folded into it and lost. Wait for it to end.
@@ -3645,9 +3649,11 @@ class Companion:
                      else f"until {OWNER} ends it")
             off = f"run {_desk.python_exe()} {ROOT}/desktop/relay.py dark off at once, and give the brief from its output"
             now += relay.settings.render(
-                f"\nYou hold updates, since {since} and {until}. Answer only this, and mention nothing that is held. "
+                f"\nYou hold updates, since {since} and {until}. Answer only this. Stay silent about what is held, and answer "
+                f"truthfully only if {OWNER} asks what is waiting. "
                 f"When {OWNER} asks for the updates, {off}." if self.dark.get("hold")
-                else f"\nYou are dark, since {since} and {until}. Answer only this, and mention nothing that is held. "
+                else f"\nYou are dark, since {since} and {until}. Answer only this. Stay silent about what is held, and answer "
+                f"truthfully only if {OWNER} asks what is waiting. "
                 f"When {OWNER} asks you to wake up or come back, {off}. Never ask first.")
         extras = len(now)  # What follows is this turn's alone, and goes along if the watchdog gives it again.
         if self.silenced_at:  # Once: Claude must not assume the owner heard that answer.
@@ -3676,10 +3682,14 @@ class Companion:
                 f"last part of this turn, first. Then tell {pn('him')} in a sentence or two what still needs {pn('him')} "
                 f"from {'them' if count != 1 else 'it'}, first what needs {pn('him')}, then the updates. Say nothing "
                 "about what is already settled.") + "\n\n" + news_body(riding, time.time()) + "\n"
-        if source in ("spoken", "typed") and (on_hold := self.held_items(seen.get("mail"), not client)):  # Only when something is held.
-            now += "\n" + relay.settings.render(
-                f"Held, not yet told to {OWNER}, oldest first. Bring them up only when {OWNER} asks what you hold:") + "".join(
-                f"\n- {row['summary']}, since {held_since(row['since'])}: {row['why']}." for row in on_hold)
+        on_hold = self.held_items(seen.get("mail"), not client) if source in ("spoken", "typed") else []
+        if on_hold or source in ("spoken", "typed") and "mail" in seen and seen["mail"] is None:  # Only when it says something.
+            now += "\n" + relay.settings.render(  # Dark's own line above says what to do with them while dark.
+                f"Held, not yet told to {OWNER}, oldest first" + (":" if self.dark else
+                f". Bring them up only when {OWNER} asks what you hold:")) + "".join(
+                f"\n- {row['summary']}, since {held_since(row['since'])}: {row['why']}." for row in on_hold) + (
+                "\n- The mailbox could not be read just now, so what it holds back is not in this list."
+                if seen.get("mail", ()) is None else "")
         if lines:
             now += "\n" + lines
         if prefs_update:
@@ -8063,6 +8073,8 @@ class Companion:
         except TimeoutError:
             state = None
         if state is None:
+            if seen is not None:
+                seen["mail"] = None  # Read and failed: the turn reads it no second time.
             return "", [], False
         focus, waiting, (due, more) = state
         if seen is not None:
@@ -15047,6 +15059,8 @@ def check_mailbox():
             await c.submit("Anything new?", source="typed")
             assert f"Dark news {command}." not in sent[-1], sent[-1]
             assert f"- A message from thread t-d{command}, since " in sent[-1] and "dark or holding updates." in sent[-1]
+            assert relay.settings.render(f"Stay silent about what is held, and answer truthfully only if {OWNER} asks "
+                                         "what is waiting.") in sent[-1] and "Bring them up only when" not in sent[-1]
             assert len(c.dark_held) == 1 and [entry["event"] for entry in c.inbox.kept] == ["inbox"], c.inbox.kept
             c.dark_call = c.latest_turn
             assert f"Dark news {command}." in (await c.dark_off())["brief"]
@@ -15099,6 +15113,45 @@ def check_mailbox():
         c.voice_id = None
         await until(lambda: marks[-1:] == [""] and "A note after the call." in sent[-1])
         await answered()
+        # A new turn has its own reads: the call that held the one before says nothing of a turn that waits on a busy Rook.
+        call[0], marks[:] = [{"binary": "chromium"}], []
+        await c.request("tell t-hs", "The first held news.")
+        await until(by("microphone"))
+        await c.submit("What came in?", source="spoken")  # It goes along, and his turn keeps Rook busy.
+        call[0] = []
+        c.inbox.put_nowait(("status", "A note while you talk."))
+        await until(lambda: by("busy")() and c.deliver_head[1][1] == "A note while you talk.")
+        await asyncio.sleep(0.3)
+        assert marks[-1:] == ["FINISHING FIRST"] and await held() == [], (marks, await held())
+        await answered("The first held news came in.\n\nDetails.")
+        await until(lambda: "A note while you talk." in sent[-1])
+        await answered()
+        # With no voice running, his turn cannot be heard, so nothing goes along: the news waits for the call to end.
+        call[0], voice = [{"binary": "chromium"}], c.voice
+        await c.request("tell t-mute", "The muted news.")
+        await until(by("microphone"))
+        c.voice = None
+        await c.submit("Quiet question.", source="typed")
+        assert "The muted news." not in sent[-1] and "- A message from thread t-mute, since " in sent[-1], sent[-1]
+        await agent(result("Quiet answer."))
+        c.voice = voice
+        await hear()
+        call[0] = []
+        await until(lambda: "The muted news." in sent[-1])
+        await answered()
+        # One mailbox read a turn: when it fails, the held line says so, and the turn reads it no second time.
+        reads, real_mail = [], c.mail
+
+        async def failing(function, *args, **kwargs):
+            if function in (mailbox_state, held_mail):
+                reads.append(function.__name__)
+                return None
+            return await real_mail(function, *args, **kwargs)
+        c.mail = failing
+        await c.submit("Status?", source="typed")
+        c.mail = real_mail
+        assert reads == ["mailbox_state"] and "- The mailbox could not be read just now" in sent[-1], (reads, sent[-1])
+        await answered("All quiet.")
         # A game event gone stale while it waits leaves the queue at once, and the turn behind it goes out.
         c.game = SimpleNamespace(EVENT_STALE_SECONDS=30, EVENT_LABEL="A game event.")
         call[0] = [{"binary": "chromium"}]
