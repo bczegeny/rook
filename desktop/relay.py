@@ -4361,44 +4361,67 @@ def wait_until_quiet():
 def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None, note=None):
     """Ask Rook for a quiet-moment reservation and wait until granted, cancelled, restarted, or timed out. A restart
     asked for while another one waits joins it, and Rook carries its note; one asked for while Rook is already
-    stopping joins that stop, since the next start loads the code on disk now."""
+    stopping joins that stop, since the next start loads the code on disk now. A restart request ends without its
+    own restart only when Rook's start record shows a start after the request began, from this checkout's commit or a
+    later one. active, when given, holds the token first, then "noted" once this request's note is written."""
     token = f"{kind}-{os.getpid()}-{time.time_ns()}"
     if active is not None:
         active[0] = token
     who = restart_caller()
     payload = json.dumps({"id": token, "who": who, "reason": reason, "kind": kind, **({"note": note} if note else {})})
     started, seen, last_report, saw_rook, joined, stopping = time.monotonic(), [], None, False, None, False
+    began = time.time()
     action = "reloading the overlay" if kind == "reload" else "restarting"
     label = "overlay reload" if kind == "reload" else "restart"
+    if kind == "restart":
+        import restart_needs  # To compare the commit a new Rook recorded with this request's own.
+        asked = restart_needs.head()
+
+    def new_code():
+        """The words that Rook runs this request's code, or None. A gap on the socket proves nothing: only a start
+        record written after this request began, from its commit or a later one, does."""
+        facts = restart_needs.started()
+        if facts and facts.get("at", 0) > began and restart_needs.runs(asked, facts):
+            return f"Rook started again from {facts['commit'][:7]}, which holds this request's commit, so it runs the new code."
+        return None
+
     while True:
-        if stopping:  # Only a status ask, so the new Rook holds no grant for a restart that already happened.
+        if kind == "restart" and (saw_rook or stopping) and (claim := new_code()):
+            return "restarted", claim
+        if stopping:  # Only a status ask until Rook answers, so a new Rook holds no grant meanwhile.
             if ask_rook("restart status", wait=5) is not None:
-                return "restarted", "Rook is back, and it started after this request, so it runs the new code."
+                stopping, saw_rook = False, True  # Its record shows no new code: ask in the normal way.
+                continue
             if unit_state("rook.service") in ("inactive", "failed") and not unit_queued("rook.service"):
-                # A plain stop. "noted": this request's note is in the restart note already, so the caller adds no copy.
-                return "noted", "Rook stopped, and no start follows, so restart starts it."
+                return None, "Rook stopped, and no start follows, so restart starts it."  # A plain stop.
             if time.monotonic() - started >= timeout:
                 sys.exit(f"Gave up after {span(timeout) if timeout >= 60 else f'{round(timeout)} seconds'}: Rook "
                          "stopped and did not answer again. Run relay.py restart again to start it.")
             time.sleep(RESTART_POLL_SECONDS)
             continue
         answer = ask_rook("restart ask", payload, wait=5)
-        if answer is None and not saw_rook and kind == "restart" and unit_state("rook.service") in (
-                "deactivating", "activating"):
-            stopping = True  # Rook is stopping or starting for a restart already under way: this request joins it.
-            utter("Rook is already stopping for a restart, so this request joins it.", flush=True)
-            write_note(f"Rook was already stopping when a restart was {asked_phrase(who)}, for {reason}, so that "
-                       "request joined this restart." + (f"\n\n{note}" if note else ""))
+        if answer is None and not saw_rook and kind == "restart":
+            state = unit_state("rook.service")
+            if state == "deactivating":  # The next start loads the code on disk, and reads the note this leaves.
+                stopping = True
+                utter("Rook is already stopping for a restart, so this request joins it.", flush=True)
+                write_note(f"Rook was already stopping when a restart was {asked_phrase(who)}, for {reason}, so that "
+                           "request joined this restart." + (f"\n\n{note}" if note else ""))
+                if active is not None:
+                    active.append("noted")
+                continue
+            if state == "activating":  # That start began before this request, maybe from older code: no note now.
+                stopping = True
+                utter("Rook is starting, so this request waits for it, then asks for its restart.", flush=True)
+                continue
+        if answer is None and saw_rook and kind == "restart":
+            stopping = True  # Rook went away: wait for it, and let its start record say what it runs.
             continue
         if answer is None:
             if active is not None:
                 active[0] = None
             if saw_rook:
-                if kind == "reload":
-                    return "restarted", "Rook restarted while this caller waited, so the new Rook starts a fresh overlay."
-                if joined:
-                    return "restarted", "Rook restarted once for every request that joined, so it runs the new code."
-                return "restarted", "Rook restarted while this caller waited, so it already runs the new code."
+                return "restarted", "Rook restarted while this caller waited, so the new Rook starts a fresh overlay."
             if require_running:
                 sys.exit(f"Rook is not running: nothing answers at {INBOX}.")
             return None, "Rook is not running, so restart starts it right away."
@@ -4675,7 +4698,7 @@ def restart_command(argv, note=None):
         utter(waited, flush=True)
         if token == "restarted":
             return
-        if note and token != "noted":
+        if note and "noted" not in active:  # A note this request left as Rook stopped is not written twice.
             write_note(note)
         if desk.IS_MAC:
             rc, detail = desk.service_restart(try_only=False)
@@ -4684,7 +4707,7 @@ def restart_command(argv, note=None):
             done = subprocess.run([SYSTEMCTL, "--user", "restart", "rook.service"], capture_output=True, text=True)
             rc, detail, mgr = done.returncode, (done.stderr or done.stdout or "").strip(), "systemctl"
         if rc:
-            if token and token != "noted":
+            if token:
                 ask_rook("restart cancel", json.dumps({"id": token}), wait=5)
                 active[0] = None
             leave(f"{mgr} could not restart Rook: {detail}" if detail else f"{mgr} could not restart Rook.")
@@ -5200,8 +5223,10 @@ def check():
                 assert asked_phrase("build thread neon") == "asked by build thread Neon"
 
                 # If Rook restarts while a second caller waits, restart and reload overlay exit 0 without re-running.
+                # The restart caller knows it from the new Rook's start record, at this checkout's commit.
+                import restart_needs
                 for subcmd, want_text in (
-                    (["restart", "--timeout", "5s"], "already runs the new code"),
+                    (["restart", "--timeout", "5s"], "which holds this request's commit"),
                     (["reload", "overlay", "--timeout", "5s"], "fresh overlay"),
                 ):
                     if sys_calls.exists():
@@ -5225,6 +5250,8 @@ def check():
                     while mode["polls"] < 1 and time.monotonic() < deadline:
                         time.sleep(0.02)
                     assert mode["polls"] >= 1
+                    if subcmd[0] == "restart":  # What the new Rook's main() writes first, as the old one stops.
+                        restart_needs.record_start(ROOT, rt_dir / restart_needs.RECORD)
                     stop_srv.set()
                     srv.close()
                     thread.join(2)

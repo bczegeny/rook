@@ -10117,10 +10117,24 @@ def check_restart():
                     sock_path.unlink(missing_ok=True)
                     return planned
 
-                async def start_rook():
+                import restart_needs
+                assert restart_needs.head(ROOT), "This check runs in a git checkout: a new Rook records its commit."
+
+                def record_rook(commit=None):
+                    """What a new Rook's main() does first: record the commit it starts from. commit is an older
+                    commit, or None for this checkout's own."""
+                    record = run_dir / restart_needs.RECORD
+                    restart_needs.record_start(ROOT, record)
+                    if commit:
+                        record.write_text(json.dumps({**json.loads(record.read_text()), "commit": commit}))
+
+                async def start_rook(record=True):
+                    """A new Rook: it records its commit, then answers on the socket."""
                     nonlocal server
                     c.release_restart()
                     c.restart_wait = None
+                    if record:
+                        record_rook()
                     server = await asyncio.start_unix_server(c.receive, str(sock_path))
                     sock_path.chmod(0o600)
 
@@ -10141,11 +10155,12 @@ def check_restart():
                 await until(lambda: len((c.active_restart_wait() or {}).get("joined", {})) == 1, "the second did not join")
                 c.recording = False
                 planned = await stop_rook()
+                await start_rook()
                 out1, err1 = await asyncio.wait_for(first.communicate(), 10)
                 out2, err2 = await asyncio.wait_for(second.communicate(), 10)
                 assert first.returncode == 0 and "Restarted Rook." in out1.decode(), (out1.decode(), err1.decode())
                 assert second.returncode == 0 and "Joined the restart asked from a terminal" in out2.decode() \
-                    and "restarted once for every request that joined" in out2.decode(), (out2.decode(), err2.decode())
+                    and "which holds this request's commit" in out2.decode(), (out2.decode(), err2.decode())
                 assert restarts() == 1 and planned["planned_reason"] == "deploy one", (restarts(), planned)
                 assert [j["reason"] for j in planned["joined"]] == ["deploy two"], planned
                 said = note_file.read_text()
@@ -10154,7 +10169,6 @@ def check_restart():
                 assert any(e == "restart_joined" and f["reason"] == "deploy two" for e, f in rows), rows
                 for f in (note_file, sys_log):
                     f.unlink()
-                await start_rook()
                 # Three requests: one joins the wait, and one arrives just after the restart began, while Rook still
                 # holds the grant. Its caller asks twice, and its note is kept once.
                 c.recording = True
@@ -10170,6 +10184,7 @@ def check_restart():
                     late = c.restart_request("ask", third)
                     assert late["joined"] and not late["granted"] and late["with"] == "terminal", late
                 planned = await stop_rook()
+                await start_rook()
                 out1, _ = await asyncio.wait_for(first.communicate(), 10)
                 out2, _ = await asyncio.wait_for(second.communicate(), 10)
                 assert first.returncode == 0 and second.returncode == 0 and "Joined the restart" in out2.decode(), out2
@@ -10180,7 +10195,10 @@ def check_restart():
                 for f in (note_file, sys_log):
                     f.unlink()
                 # A request that arrives once Rook is already stopping joins that stop: no second restart, and its
-                # reason waits in the note for the new Rook.
+                # reason waits in the note for the new Rook, which records this checkout's commit.
+                server.close()
+                await server.wait_closed()
+                sock_path.unlink(missing_ok=True)
                 sys_state.write_text("deactivating\n")
                 fourth = await caller("deploy four")
                 await until(lambda: cli_note.exists() and "deploy four" in cli_note.read_text(), "the late request left no note")
@@ -10190,22 +10208,28 @@ def check_restart():
                 await start_rook()
                 out4, err4 = await asyncio.wait_for(fourth.communicate(), 10)
                 assert fourth.returncode == 0 and "already stopping for a restart" in out4.decode() \
-                    and "started after this request" in out4.decode(), (out4.decode(), err4.decode())
+                    and "which holds this request's commit" in out4.decode(), (out4.decode(), err4.decode())
                 assert restarts() == 0 and cli_note.read_text().count("deploy four") == 1, (restarts(), cli_note.read_text())
                 assert not c.stopping() and c.active_restart_wait() is None, (c.restart_grant, c.restart_wait)
                 cli_note.unlink()
-                # One that comes while Rook is starting joins too.
-                server.close()
-                await server.wait_closed()
-                sock_path.unlink(missing_ok=True)
-                sys_state.write_text("activating\n")
-                fifth = await caller("deploy five")
-                await until(lambda: cli_note.exists() and "deploy five" in cli_note.read_text(), "the starting request left no note")
-                sys_state.unlink()
-                await start_rook()
-                out5, _ = await asyncio.wait_for(fifth.communicate(), 10)
-                assert fifth.returncode == 0 and "started after this request" in out5.decode() and restarts() == 0, out5
-                cli_note.unlink()
+                # One that comes while Rook is starting: that Rook started before this request, maybe from the old code,
+                # and may have read its note already. So the request writes no note, waits for Rook, and asks in the
+                # normal way: one more restart, onto the code on disk, and no word that the starting Rook runs it.
+                for older in ("0" * 40, None):
+                    server.close()
+                    await server.wait_closed()
+                    sock_path.unlink(missing_ok=True)
+                    record_rook(older)  # The starting Rook recorded its commit before the request came.
+                    sys_state.write_text("activating\n")
+                    fifth = await caller("deploy five")
+                    await asyncio.sleep(1)
+                    sys_state.unlink()
+                    await start_rook(record=False)
+                    out5, err5 = await asyncio.wait_for(fifth.communicate(), 10)
+                    assert fifth.returncode == 0 and "Restarted Rook." in out5.decode() and not cli_note.exists(), (out5, err5)
+                    assert restarts() == 1 and "runs the new code" not in out5.decode(), (older, restarts(), out5)
+                    sys_log.unlink(missing_ok=True)
+                    c.release_restart()
                 # A plain stop: Rook stopped and no start is queued, so the late request starts it, once, with its note.
                 server.close()
                 await server.wait_closed()
