@@ -215,16 +215,13 @@ relay.py reload overlay [--timeout DURATION] [--reason TEXT]
                             A reload loses some things: a video in the viewer starts over, and the answer
                             panel closes and forgets where it was dragged. A Rook dragged aside goes home.
                             It gives up without reloading after the limit (9m by default).
-                            The smallest reload for each change:
-                              desktop/overlay.py               reload overlay
-                              desktop/render.py                reload overlay; restart when SCENE_SECONDS changes
-                              desktop/render_tool.py           restart. Each tool server runs under Claude Code. Its
-                                                               mcp_reconnect control request could restart one alone,
-                                                               which nothing sends yet
-                              skills/                          restart. A skill Rook used already stays as it read it
-                              relay.py                         none for its own commands; restart when rook.py uses it
-                              rook.py, speech.py, watch.py,    restart
-                              prompts
+                            relay.py needs says which step a change takes.
+relay.py needs FROM [TO] | needs --files PATH...
+                            Say in one line what a deploy needs: nothing, reload overlay, or restart, and why.
+                            FROM is the commit the running Rook started from, and TO the commit about to go live
+                            (HEAD by default). It reads the code at both and finds what each running process
+                            loads and uses. With --files, every listed file counts as wholly changed. It changes
+                            nothing. When in doubt, it says restart.
 relay.py timer cancel ID|LABEL|all
                             Cancel one timer, or every timer with all.
 relay.py dark on [--for DURATION | --until TIME]
@@ -6683,6 +6680,14 @@ def main():
         return update_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "restart":
         return restart_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "needs":
+        import restart_needs  # Loads only for its own command.
+        try:
+            step, reason = restart_needs.answer(sys.argv[2:])
+        except ValueError as error:
+            leave(str(error))
+        utter(f"{step.capitalize()}: {reason}.")
+        return
     if len(sys.argv) >= 3 and sys.argv[1:3] == ["reload", "overlay"]:
         return reload_overlay_command(sys.argv[3:])
     if sys.argv[1:] == ["daily-restart"]:

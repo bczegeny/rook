@@ -19,6 +19,7 @@
       "desktop/machine.py",
       "desktop/start_limit.py",
       "desktop/update_check.py",
+      "desktop/restart_needs.py",
       "desktop/speech.py",
       "desktop/turn_end.py",
       "desktop/memory.py",

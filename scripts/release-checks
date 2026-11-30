@@ -138,6 +138,7 @@ run turn-end "$PY" desktop/turn_end.py --check
 run desk "$SYS_PY" desktop/desk.py
 run start-limit "$SYS_PY" desktop/start_limit.py --check
 run update-check "$SYS_PY" desktop/update_check.py --check
+run restart-needs "$SYS_PY" desktop/restart_needs.py --check
 run machine "$SYS_PY" desktop/machine.py
 run boundaries "$SYS_PY" scripts/check_boundaries.py
 run state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
