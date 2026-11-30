@@ -8406,6 +8406,11 @@ class Companion:
                     return False
                 if event == "startup" and self.held_note is None:
                     return False  # The owner's request took the report along.
+                if self.deliver_head is None:  # His own turn took it along while this slept: no read, no pause for it.
+                    if why:
+                        self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
+                                 along=True)
+                    return "along"
                 # delivery() decides from the values read so far. Each value is read only while it could change the
                 # answer, so no read runs for a turn that already waits. hold_seen keeps the latest of each.
                 self.deliver_handing = False
@@ -8517,9 +8522,11 @@ class Companion:
                     # A blocked agent waits for the video to pause, or the owner to speak, and never expires into
                     # a held update.
                     if not blocked and video_waited >= self.video_hold_seconds and now_mono >= expire_next_at:
+                        self.deliver_handing = True  # It is being filed: one owner at a time, so his turn leaves it.
                         if await self.expire_video_hold(arrived, event, text, extra, video_waited,
                                                         log_failure=not expire_fail_logged):
                             return False
+                        self.deliver_handing = False
                         expire_fail_logged = True
                         expire_backoff = min(30.0, 1.0 if expire_backoff <= 0.0 else expire_backoff * 2.0)
                         expire_next_at = time.monotonic() + expire_backoff
@@ -15563,6 +15570,29 @@ def check_mailbox():
         await c.dark_off()  # From outside: what it held goes out the usual way.
         await until(lambda: "The darkening news." in sent[-1])
         await answered()
+        # (m) One owner at a time: a video hold that runs out while his turn could take the same news along files it in
+        # the mailbox once, and his turn does not take it too.
+        call[0], playing = [], {"videos": [{"name": "mpv", "can_pause": True}], "music": [], "players": []}
+        real_media, real_expire, c.video_hold_seconds = c.media_attention, c.expire_video_hold, 0
+        gate, expiring = asyncio.Event(), asyncio.Event()
+
+        async def slow_expire(*args, **kwargs):
+            expiring.set()
+            await gate.wait()
+            return await real_expire(*args, **kwargs)
+        c.media_attention, c.expire_video_hold = (lambda *_args, **_kwargs: asyncio.sleep(0, playing)), slow_expire
+        await c.request("tell t-vid", "The video news.")
+        await until(expiring.is_set)
+        call[0] = [{"binary": "chromium"}]  # A call begins, and he speaks, while the hold runs out.
+        await c.submit("What's on?", source="spoken")
+        assert "The video news." not in sent[-1], sent[-1]
+        gate.set()
+        await until(lambda: c.deliver_head is None and c.inbox.empty() and not c.delivering)
+        c.media_attention, c.expire_video_hold, c.video_hold_seconds = real_media, real_expire, VIDEO_HOLD_LIMIT_SECONDS
+        filed = [item for item in mailbox.items(("open",)) if "The video news." in item["detail"]]
+        assert len(filed) == 1 and not any(entry["text"] == "The video news." for entry in c.inbox.kept), filed
+        await answered("Nothing new.")
+        mailbox.done(filed[0]["id"])
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
         for item in mailbox.items(("open", "snoozed")):
