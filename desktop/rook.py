@@ -121,6 +121,8 @@ PERSONALITY_LIMIT = 20000  # Characters, the SOUL.md cap in OpenClaw and Hermes.
 # The owner's routing and model choices, placed in context at session start and again after the file changes.
 MODEL_PREFERENCES = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/model-preferences.md")
 MODEL_PREFERENCES_LIMIT = 8000  # Characters. Holds the preferences table many times over; more is cut.
+# The person's own instructions for Rook, an optional file. They join the system prompt at each session start.
+ROOK_AGENTS_MD = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/AGENTS.md")
 # The owner's own skills for Rook, beside personality.md and model-preferences.md. Empty until they add one.
 SKILLS = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/skills")
 # Ordered prompt slots spliced into the system prompt at launch; active plugins fill them via desktop/plugin_loader.py.
@@ -3117,6 +3119,12 @@ class Companion:
             prompt = apply_beats_prompt(prompt)
         if await asyncio.to_thread(never_onboarded):  # A new install: the person's first press leads into setup.
             prompt += FIRST_RUN
+        try:  # The person's own instructions for Rook, in the fixed prompt, so the cache stays whole. They pass as they are.
+            own = ROOK_AGENTS_MD.read_text(errors="replace").strip()
+        except OSError:
+            own = ""
+        if own:
+            prompt += render(f"\n\n{OWNER_START}'s own instructions for you follow, from {ROOK_AGENTS_MD}.\n\n") + own
         uv = shutil.which("uv")
         servers = {}
         if self.game and uv:  # --wow: the game-data tools.
@@ -9987,6 +9995,18 @@ def check_agent():
                 for kind in ("claude", "antigravity", "codex", "pi"):
                     _, sp, _ = await start_session(kind)
                     assert remember not in sp and "memory-dir" not in sp and "relay.py remember" in sp, kind
+                # The person's own AGENTS.md in Rook's config folder joins the system prompt at its end. With no file,
+                # the prompt is byte for byte what it was.
+                for kind in ("claude", "antigravity", "codex", "pi"):
+                    _, bare, _ = await start_session(kind)
+                    ROOK_AGENTS_MD.write_text("Always answer in metric.\n")
+                    _, with_own, _ = await start_session(kind)
+                    ROOK_AGENTS_MD.unlink()
+                    _, again, _ = await start_session(kind)
+                    assert again == bare, kind
+                    end = with_own.index("Always answer in metric.") + len("Always answer in metric.")
+                    start = with_own.rindex("\n\n", 0, with_own.index("'s own instructions for you follow, from "))
+                    assert with_own[:start] + with_own[end:] == bare, kind  # Only the file's part, at the prompt's end.
                 # The roster's refresh waits while the owner uses Rook or the game has focus.
                 c.__dict__.update(pending_turns=set(), cut_waiting=None, voice_id=None, recording=False,
                                   talking=lambda: False, capture_finished=asyncio.Event(), stopping=lambda: False)
