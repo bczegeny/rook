@@ -17502,7 +17502,9 @@ def check_phone():
               f"sentence_to_speech={standin_sentence_to_speech_ms:.1f}ms, "
               f"desk_first_while_rendering={standin_desk_first_ms:.1f}ms")
 
-        # The work list and the mailbox, read fresh: led by project, with no work number a person reads.
+        # The work list and the mailbox, read fresh: led by project, with no work number a person reads. The sends of
+        # the steps above each got their own work entry, as every send does, so this step starts its own list.
+        (STATE / "work.json").unlink(missing_ok=True)
         with work.changing(STATE / "work.json") as data:
             work.add(data, {"wish": "Ship the phone app.", "project": "rook", "state": "running"}, "terminal",
                      time.time())
