@@ -11054,7 +11054,7 @@ def check_agent():
                 # Review 43, point 2: a request a stop drops spends nothing of the mailbox, such as a check-in.
                 spent, real_lines = [], c.mailbox_lines
 
-                async def spending(report, spend=None):
+                async def spending(report, spend=None, seen=None):
                     spend.append(lambda: spent.append(1))
                     return "Check-in line.", [], False
                 c.mailbox_lines, c.warming = spending, True
@@ -13363,6 +13363,64 @@ def check_mailbox():
     long = checkin_line([{**base, "id": "r2", "detail": "word " * 400}], 0, 60)
     assert "(show r2 has the rest)" in long and len(long) < len(short) + mailbox.INLINE_DETAIL_LIMIT + 50, long
     assert "Detail:" not in checkin_line([{**base, "id": "r3", "detail": ""}], 0, 60)
+    # delivery() against every gate as arch/next (8b471d1) wrote it. The "before" answers below are those gates'
+    # conditions copied from that commit's deliver(), deliver_one(), its turn-lock and batch re-checks, hold_unrelated,
+    # run_timers and nudge(), with deliver_one's stale drop at the hand-over. The only answers that may differ are the
+    # brief's: a stale event drops while it waits, and the owner's turn takes call-held news along.
+    import itertools
+    kinds = ("inbox", "watch", "status", "timer", "show", "event", "startup", "nudge", "back")
+    changed = {"stale": 0, "along": 0}
+    for kind, urgent, stale, dark, hold, away, busy, gap, plugin, old_age, call, video, released in itertools.product(
+            kinds, *[(False, True)] * 9, (False, None, True), (False, True), (False, True)):
+        age = PLUGIN_HOLD_SECONDS + 1 if old_age else 0.0
+        state = dict(stale=stale, dark=dark, hold=hold, away=away, busy=busy, gap=gap, plugin=plugin, plugin_age=age,
+                     call=call, video=video, released=released)
+        quiet = dark or hold
+        before = (("drop", "dark") if quiet and kind != "timer" and kind == "nudge" else
+                  ("hold", "dark") if quiet and kind != "timer" else
+                  ("drop", "away") if away and kind == "nudge" else ("hold", "away") if away else
+                  ("hold", "busy") if busy else ("hold", "gap") if gap else
+                  ("hold", "plugin") if not urgent and kind != "timer" and not old_age and plugin else
+                  ("hold", "microphone") if call or call is None and kind != "timer" else
+                  ("drop", "video") if not urgent and not released and video and kind == "nudge" else
+                  ("hold", "video") if not urgent and not released and video else
+                  ("drop", "stale") if stale else ("deliver", None))
+        now = delivery(kind, urgent, **state)
+        if now != before:  # Only the stale drop moved: it comes first now, before any hold.
+            assert stale and now == ("drop", "stale"), (kind, state, before, now)
+            changed["stale"] += 1
+        # deliver(): dark and a nudge.
+        assert delivery(kind, dark=dark, hold=hold) == (
+            ("drop", "dark") if quiet and kind == "nudge" else ("hold", "dark") if quiet and kind != "timer"
+            else ("deliver", None)), (kind, dark, hold)
+        # The re-checks under the turn lock and before a batch.
+        assert (delivery(kind, urgent, dark=dark, hold=hold, away=away, busy=busy, gap=gap)[0] != "deliver") == (
+            busy or gap or away or quiet and kind != "timer")
+        assert (delivery(kind, urgent, dark=dark, hold=hold, busy=busy, gap=gap)[0] != "deliver") == (
+            busy or gap or quiet and kind != "timer")
+        # The owner's own turn: before, nothing went along. Now only call-held thread messages and watcher news.
+        mine = delivery(kind, urgent, **state, owner=True)
+        if mine[0] == "along":
+            assert kind in ("inbox", "watch") and not stale and not quiet and (call or call is None) and not (
+                plugin and not urgent and not old_age), (kind, state)
+            changed["along"] += 1
+    for kind, related, kept, call in itertools.product(kinds, (False, True), (False, True), (False, None, True)):
+        assert (delivery(kind, focus=True, related=related) == ("hold", "focus")) == (  # hold_unrelated
+            kind in ("watch", "inbox", "show") and not related)
+        assert (delivery("timer", True, call=call, kept=kept) == ("hold", "microphone")) == (  # run_timers
+            bool(call) or call is None and kept)
+    assert changed["stale"] and changed["along"], changed
+    # The nudge's own gate: dark, a busy Rook or queue, or a call seen lately keep it back; an absence drops it.
+    for dark, busy, call, away in itertools.product(*[(False, True)] * 4):
+        assert (delivery("nudge", dark=dark, call=call, busy=busy)[0] != "deliver") == (dark or busy or call)
+        assert (delivery("nudge", away=away)[0] != "deliver") == away
+    # The waiting mark's words keep a timer's due time, and the held list gives the day of an item not from today.
+    due = time.time()
+    assert hold_mark("microphone", True, due) == ("TIMER WAITING FOR YOUR CALL", "Your timer, due at "
+                                                  f"{relay.time_of_day(due)}, is waiting until your call ends.")
+    assert hold_mark("plugin") == ("WAITING", "An update is waiting.") and "dark" not in HOLD_MARKS
+    assert held_since(due) == relay.time_of_day(due) and time.strftime("%A", time.localtime(due - 86400 * 2)) in \
+        held_since(due - 86400 * 2)
     import agent_inbox
     import io
     import contextlib
@@ -14701,30 +14759,66 @@ def check_mailbox():
         marks = []
         c.microphone_busy, c.held_item_visible_seconds = mic, 0
         c.show = lambda state, **fields: marks.append(fields["waiting"]) if "waiting" in fields else None
-        delivery = asyncio.create_task(c.deliver(), name="deliver")
+        task = asyncio.create_task(c.deliver(), name="deliver")
 
         def turn_lines(text):  # A turn's text without its two lines the clock changes.
             return [line for line in text.split("\n") if not line.startswith(("Local time:", "Your voice "))]
 
-        async def answered(words="PASS"):
+        def by(reason):  # Delivery holds its turn for this reason now.
+            return lambda: c.deliver_head is not None and c.deliver_hold_reason == reason
+
+        async def held():
+            answer = await c.request("held", "")
+            assert answer["ok"] and answer["mailbox"], answer
+            return [(row["kind"], row["reason"], row["summary"]) for row in answer["held"]]
+
+        async def answered(words="PASS", cut=False):
             await agent(result(words))
-            await hear()
+            await hear(cut)
         # The four-hour case: a tell comes in during a call. The owner's own turn takes it along and he hears it, once.
         await c.request("tell t-hx", "The helix glides now.\nDecision needed: Ship the helix?")
-        await until(lambda: c.deliver_held_by == "microphone")
+        await until(by("microphone"))
         helix = decisions("t-hx")[0]
-        assert await c.request("held", "") == [{"kind": "inbox", "since": c.deliver_head[0], "reason": "microphone",
-                                                "summary": "A message from thread t-hx"}], await c.request("held", "")
+        assert await held() == [("inbox", "microphone", "A message from thread t-hx")], await held()
         await c.submit("What's the weather like?", source="spoken")
         assert "waited while a call held your voice" in sent[-1] and "Ship the helix?" in sent[-1], sent[-1]
-        assert "Held, not yet told" not in sent[-1] and await c.request("held", "") == [], sent[-1]
+        assert "Held, not yet told" not in sent[-1] and await held() == [], sent[-1]
         await answered("Sunny. The helix thread asks whether to ship it.\n\nDetails.")
         assert mailbox.get(helix["id"])["checkin_count"] == 1, mailbox.get(helix["id"])  # Heard, as a batch is.
-        assert not any(entry["event"] == "inbox" for entry in c.inbox.kept), c.inbox.kept  # Delivered with the turn.
+        assert not any(entry["event"] == "inbox" for entry in c.inbox.kept), c.inbox.kept  # Told once heard.
         call[0] = []  # The call ends: nothing is told a second time.
         await asyncio.sleep(1.2)
         assert sum("The helix glides now." in text for text in sent) == 1 and c.inbox.empty(), sent
         mailbox.done(helix["id"])
+        # A tell that came in while he was away, during a call: his own words take it along, for the call holds it now.
+        call[0], c.last_key, c.last_request = [{"binary": "chromium"}], 0.0, 0.0
+        await c.request("tell t-aw", "The away news.")
+        await until(by("away"))
+        await c.submit("I'm back. Anything?", source="spoken")
+        assert "The away news." in sent[-1] and relay.settings.render(f"{OWNER} is away") not in sent[-1], sent[-1]
+        await answered("One thing came in.\n\nDetails.")
+        # Rook's own notes never go along, since one may ask for PASS; the held line names one instead.
+        c.inbox.put_nowait(("status", "A note about the voice. When it does not matter, answer exactly PASS."))
+        await until(by("microphone"))
+        await c.submit("How long is the call?", source="spoken")
+        assert "answer exactly PASS" not in sent[-1] and "- A note from Rook about its own parts, since " in sent[-1]
+        await answered("About an hour.")
+        call[0] = []
+        await until(lambda: "A note about the voice." in sent[-1])
+        await answered()
+        # News he did not hear to its end, because a stop cut the answer, goes back and is told the usual way.
+        call[0] = [{"binary": "chromium"}]
+        await c.request("tell t-cut", "The cut news.")
+        await until(by("microphone"))
+        await c.submit("What's up?", source="spoken")
+        assert "The cut news." in sent[-1], sent[-1]
+        await answered("The cut thread finished.\n\nDetails.", cut=True)
+        await until(lambda: [item[0] for _, item in [*([c.deliver_head] if c.deliver_head else []),
+                                                     *c.inbox.entries()]] == ["inbox"])
+        assert [entry["event"] for entry in c.inbox.kept] == ["inbox"], c.inbox.kept  # Its kept row stays.
+        call[0] = []
+        await until(lambda: "The cut news." in sent[-1] and "waited while a call held" not in sent[-1])
+        await answered("The cut thread finished.")
         # Under dark and under a hold on updates the owner hears nothing of it, and it still waits for his release.
         call[0] = [{"binary": "chromium"}]
         for command in ("on", "hold"):
@@ -14746,7 +14840,7 @@ def check_mailbox():
         await answered("All quiet.")
         call[0] = [{"binary": "chromium"}]
         c.inbox.put_nowait(("timer", "Task: water the plants."))  # A task timer never goes along.
-        await until(lambda: c.deliver_held_by == "microphone")
+        await until(by("microphone"))
         await c.submit("Status?", source="typed")
         lines = turn_lines(sent[-1])
         at = next(n for n, line in enumerate(lines) if line.startswith("Held, not yet told"))
@@ -14759,31 +14853,39 @@ def check_mailbox():
         await c.submit("Status?", source="typed")
         assert turn_lines(sent[-1]) == plain, (turn_lines(sent[-1]), plain)
         await answered("All quiet.")
-        # The mark follows the current reason, and clears when the hold ends. held answers what the queue holds.
+        # The mark names the call while it holds, a busy Rook too, and clears when the hold ends. held lists each item
+        # with its own reason.
         call[0], marks[:] = [{"binary": "chromium"}], []
         c.inbox.put_nowait(("status", "A note waits."))
         await until(lambda: marks[-1:] == ["WAITING FOR YOUR CALL"])
         assert c.held_waiting["label"] == "An update is waiting until your call ends.", c.held_waiting
         c.voice_id = "v-busy"
-        await until(lambda: marks[-1:] == ["FINISHING FIRST"])
-        assert c.held_waiting["label"] == "An update is waiting until I finish this.", c.held_waiting
+        await until(by("busy"))
+        await asyncio.sleep(0.3)
+        assert marks[-1:] == ["WAITING FOR YOUR CALL"] and "FINISHING FIRST" not in marks, marks
+        assert await held() == [("status", "microphone", "A note from Rook about its own parts")], await held()
         c.voice_id = None
-        await until(lambda: marks[-1:] == ["WAITING FOR YOUR CALL"])
         c.inbox.put_nowait(("watch", "The docs thread finished.", time.time(), lambda: None,
                             {"machine": "oak", "thread": "t-docs"}))
-        queue = [c.deliver_head, *c.inbox.entries()]
-        assert await c.request("held", "") == [
-            {"kind": "status", "since": queue[0][0], "reason": "microphone", "summary": "A note from Rook about its own parts"},
-            {"kind": "watch", "since": queue[1][0], "reason": "microphone", "summary": "News of thread t-docs"}]
+        await until(by("microphone"))
+        assert await held() == [("status", "microphone", "A note from Rook about its own parts"),
+                                ("watch", "microphone", "News of thread t-docs")], await held()
         call[0] = []
         await until(lambda: marks[-1:] == [""] and "The docs thread finished." in sent[-1])
+        await answered()
+        c.voice_id, marks[:] = "v-busy", []  # Only a busy Rook holds it: then the mark says so, and held lists nothing.
+        c.inbox.put_nowait(("status", "A note after the call."))
+        await until(lambda: marks[-1:] == ["FINISHING FIRST"])
+        assert await held() == [], await held()
+        c.voice_id = None
+        await until(lambda: marks[-1:] == [""] and "A note after the call." in sent[-1])
         await answered()
         # A game event gone stale while it waits leaves the queue at once, and the turn behind it goes out.
         c.game = SimpleNamespace(EVENT_STALE_SECONDS=30, EVENT_LABEL="A game event.")
         call[0] = [{"binary": "chromium"}]
         c.inbox.put_nowait(("event", "The boss pulled.", [], time.time()))
         c.inbox.put_nowait(("status", "Behind the event."))
-        await until(lambda: c.deliver_head and c.deliver_head[1][0] == "event" and c.deliver_held_by == "microphone")
+        await until(lambda: by("microphone")() and c.deliver_head[1][0] == "event")
         tick(31)
         await until(lambda: c.deliver_head and c.deliver_head[1][0] == "status")
         assert any(event == "event_dropped" for event, _ in rows) and c.missed_events == 1, rows[-4:]
@@ -14791,33 +14893,50 @@ def check_mailbox():
         await until(lambda: "Behind the event." in sent[-1])
         assert not any("The boss pulled." in text for text in sent)
         await answered()
-        c.missed_events = 0
-        # A focus lock keeps an unrelated thread's message out of the owner's turn, even during a call.
+        c.missed_events, c.game = 0, None
+        # A focus lock keeps an unrelated thread's message out of the owner's turn, even during a call. Once it is
+        # filed in the mailbox, the silent focus mark shows, and dark status lists it under dark, never "nothing".
         mailbox.focus_set([("oak", "t-main")], topic="the website")
-        call[0] = [{"binary": "chromium"}]
-        await c.request("tell t-off", "Off-track news.")
-        await until(lambda: c.deliver_held_by == "microphone")
+        call[0], marks[:] = [{"binary": "chromium"}], []
+        await c.request("tell t-off", "Off-track news.\nDecision needed: Merge the side branch?")
+        await until(by("microphone"))
         await c.submit("How is the website?", source="spoken")
         assert "Off-track news." not in sent[-1] and "- A message from thread t-off, since " in sent[-1], sent[-1]
         await answered("Fine.")
+        call[0] = []
+        await until(lambda: "WAITING FOR YOUR FOCUS" in marks and c.inbox.empty() and c.deliver_head is None)
+        assert not any("Off-track news." in text for text in sent), sent[-1]
+        assert c.dark_request("on", json.dumps({"until": None}))["ok"]
+        status = await c.request("dark status", "")
+        assert [(row["kind"], row["reason"]) for row in status["held"]] == [("mailbox", "dark")], status
+        c.dark_call = None
+        await c.dark_off()  # From outside: the back turn follows.
+        await until(lambda: "You are back online" in sent[-1])
+        await answered()
+        assert [row[:2] for row in await held()] == [("mailbox", "focus")], await held()
         mailbox.focus_clear()
+        await c.submit("Anything else?", source="typed")  # His turn learns the focus ended: the mark goes.
+        await answered("The side branch waited.")
+        assert marks[-1] == "", marks
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
+        for item in mailbox.items(("open", "snoozed")):
+            mailbox.done(item["id"])
+        call[0] = [{"binary": "chromium"}]
         await c.request("tell t-rs", "Held across a restart.")
         c.inbox.put_nowait(("watch", "Watcher news before the restart.", time.time(), lambda: None,
                             {"machine": "oak", "thread": "t-w"}))
-        await until(lambda: len(c.inbox.entries()) == 2)
-        assert [row["kind"] for row in await c.request("held", "")] == ["inbox", "inbox", "watch"]
-        delivery.cancel()
-        await asyncio.gather(delivery, return_exceptions=True)
+        await until(lambda: by("microphone")() and len(c.inbox.entries()) == 1)
+        assert [row[0] for row in await held()] == ["inbox", "watch"], await held()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         c = companion()
         c.microphone_busy = mic
         c.inbox.restore()
-        delivery = asyncio.create_task(c.deliver(), name="deliver")
-        await until(lambda: c.deliver_held_by == "microphone")
-        assert [row["summary"] for row in await c.request("held", "")] == [
-            "A message from thread t-off", "A message from thread t-rs"], await c.request("held", "")
-        delivery.cancel()
+        task = asyncio.create_task(c.deliver(), name="deliver")
+        await until(by("microphone"))
+        assert [row[2] for row in await held()] == ["A message from thread t-rs"], await held()
+        task.cancel()
         for item in mailbox.items(("open", "snoozed")):
             mailbox.done(item["id"])
     c = None

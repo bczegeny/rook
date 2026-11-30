@@ -4968,10 +4968,14 @@ def check():
             assert "- No open work entry: Other (dashboards, oak), running." in text, text
             assert re.search(r"Finished, not yet told to ⟦owner⟧ \(1\):\n- rook( on \S+)?: make the halo glow\. Live since", text), text
             assert "Waiting on ⟦owner⟧: nothing." in text and "because Rook is not running" in text, text
-            assert "Held for delivery: nothing." in status_lines(work.empty(), [], None, set(), set(), [], now)
-            held = status_lines(work.empty(), [], None, set(), set(), [
-                {"kind": "inbox", "since": now, "reason": "microphone", "summary": "A tell from Designer"}], now)
-            assert "Held for delivery (1):\n- A tell from Designer, since " in held and "this: microphone." in held
+            assert "Held for delivery: nothing." in status_lines(work.empty(), [], None, set(), set(),
+                                                                 {"ok": True, "held": [], "mailbox": True}, now)
+            held = status_lines(work.empty(), [], None, set(), set(), {"ok": True, "mailbox": True, "held": [
+                {"kind": "inbox", "since": now, "reason": "microphone", "summary": "A tell from Designer",
+                 "why": "on a call"}]}, now)
+            assert "Held for delivery (1):\n- A tell from Designer, since " in held and "this: on a call." in held
+            unread = status_lines(work.empty(), [], None, set(), set(), {"ok": True, "held": [], "mailbox": False}, now)
+            assert "Held for delivery: nothing." not in unread and "mailbox could not be read" in unread, unread
             assert "does not answer that question" in status_lines(work.empty(), [], None, set(), set(), {"ok": False, "error": "x"}, now)
             assert "did not answer in time" in status_lines(work.empty(), [], None, set(), set(), {"ok": False, "timeout": True, "error": "x"}, now)
 
@@ -5036,6 +5040,14 @@ def check():
                             mode["polls"] += 1
                             busy = list(mode["busy"]) if mode["polls"] == 1 else []
                             resp = {"ok": True, "idle": not busy, "busy": busy}
+                        elif verb == "held":  # A Rook that holds two items, in the held answer's one shape.
+                            resp = {"ok": True, "mailbox": True, "held": [
+                                {"kind": "inbox", "since": time.time() - 60, "reason": "microphone",
+                                 "summary": "A message from thread \"Designer\"", "why": "on a call"},
+                                {"kind": "mailbox", "since": time.time() - 30, "reason": "focus",
+                                 "summary": "A decision in the mailbox from dashboards", "why": "a focus lock"}]}
+                        elif verb == "threads":
+                            resp = {"ok": True, "threads": []}
                         elif verb == "reload" and arg == "overlay":
                             mode["reloads"] += 1
                             resp = {"ok": True, "said": "Started a new overlay."}
@@ -5046,9 +5058,9 @@ def check():
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
 
-            def run_ctl(args, *, rook_agent=False):
+            def run_ctl(args, *, rook_agent=False, state=None):
                 env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
-                env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(plain_state),
+                env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(state or plain_state),
                            XDG_DATA_HOME=str(Path(folder) / "data"),
                            PATH=f"{fake_sys_bin}:{env.get('PATH', '')}")
                 if rook_agent:
@@ -5073,6 +5085,13 @@ def check():
                 assert old_st.returncode == 0 and "does not report restart status" in old_st.stdout, old_st.stdout
                 old_can = run_ctl(["restart", "--cancel"])
                 assert old_can.returncode != 0 and "does not support cancelling" in old_can.stderr, old_can.stderr
+                # relay.py status asks the running Rook what it holds, and lists both items with what each waits for.
+                (Path(folder) / "status-state").mkdir()  # Its own state: an earlier case left a damaged work list.
+                held_status = run_ctl(["status"], state=Path(folder) / "status-state")
+                assert held_status.returncode == 0 and "Held for delivery (2):\n- A message from thread \"Designer\", " \
+                    "since " in held_status.stdout and ". It waits for this: on a call.\n- A decision in the mailbox " \
+                    "from dashboards, since " in held_status.stdout and "It waits for this: a focus lock." in \
+                    held_status.stdout, (held_status.stdout, held_status.stderr)
 
                 # New companion: guards for ROOK_AGENT, reload timeout without reload, and daily-restart failure cleanup.
                 mode.update(legacy=False, busy=["turn"], polls=0, cancels=[], reloads=0)
