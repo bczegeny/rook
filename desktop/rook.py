@@ -8723,8 +8723,9 @@ class Companion:
             items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
         if items or back:
             text, told, owed = await self.news_turn(items, back)
-        # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over.
-        if self.handing_over(batch[0][1][0], read=read) is not None:
+        # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over. A
+        # turn that ends dark or a hold read the notices it is owed (news_turn), so it counts as a read too.
+        if self.handing_over(batch[0][1][0], read=read or bool(back)) is not None:
             self.inbox.requeue_first(rest)
             return "yield"
         if items or back:
