@@ -146,6 +146,7 @@ run boundaries "$SYS_PY" scripts/check_boundaries.py
 run state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
 run check-guard "$SYS_PY" scripts/check_state_paths.py --guard "$PY" "$SYS_PY"
 run overlay-placement "$SYS_PY" desktop/overlay.py --check-placement
+run overlay-render "$SYS_PY" desktop/overlay.py --check-render
 run overlay-viewer "$SYS_PY" desktop/overlay.py --check-viewer
 wait
 

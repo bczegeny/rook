@@ -213,6 +213,7 @@ TURBINE_VIEW = (0.62, -0.22)   # Yaw and pitch.
 # Front and back casing rings, hub, spinner, ten vanes, then the nozzles at 3 and 9 o'clock.
 TURBINE_ARRIVE = (0.0, 0.10, 0.20, 0.25, *(0.35 + 0.045 * k for k in range(10)), 0.70, 0.70)
 ARRAY_SEG_W, ARRAY_SEG_H = 19.0, 28.0
+ARRAY_SCALE = 1.2  # The array reads small beside the turbine (a thin strip): the owner asked for it a little larger.
 ARRAY_VIEW = (0.34, -0.26)
 # The body, then for the right wing and the left: its boom, inner panel, outer panel and tip emitter.
 ARRAY_ARRIVE = (0.0, 0.15, 0.25, 0.35, 0.65, 0.15, 0.25, 0.35, 0.65)
@@ -391,7 +392,7 @@ def _send_device(name, T, now, fire_at):
     emit_glow = 1.1 + 0.9 * fire
     tip_x, tip_z = 14.0 + W * ca1 + W * ca12, -W * sa1 - W * sa12
 
-    def place(rec):
+    def shape(rec):
         kind = rec[3]
         if kind == 0:
             return rec[4], rec[5], rec[6], rec[7]
@@ -402,6 +403,10 @@ def _send_device(name, T, now, fire_at):
             return side * (14.0 + W * ca1 + lu * ca12), rec[7], -W * sa1 - lu * sa12, panel_glow
         r = 3.4 * align[rec[1]]
         return rec[4] * (tip_x + 4.0), r * rec[5], tip_z + r * rec[6], emit_glow
+
+    def place(rec):
+        x, y, z, glow = shape(rec)
+        return x * ARRAY_SCALE, y * ARRAY_SCALE, z * ARRAY_SCALE, glow
     return place, ARRAY_ARRIVE, _send_matrix(ARRAY_VIEW, roll)
 
 
