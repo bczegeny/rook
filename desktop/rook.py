@@ -3670,7 +3670,7 @@ class Companion:
                 f"last part of this turn, first. Then tell {pn('him')} in a sentence or two what still needs {pn('him')} "
                 f"from {'them' if count != 1 else 'it'}, first what needs {pn('him')}, then the updates. Say nothing "
                 "about what is already settled.") + "\n\n" + news_body(riding, time.time()) + "\n"
-        if source in ("spoken", "typed") and (on_hold := self.held_items(seen.get("mail"))):  # Only when something is held.
+        if source in ("spoken", "typed") and (on_hold := self.held_items(seen.get("mail"), not client)):  # Only when something is held.
             now += "\n" + relay.settings.render(
                 f"Held, not yet told to {OWNER}, oldest first. Bring them up only when {OWNER} asks what you hold:") + "".join(
                 f"\n- {row['summary']}, since {held_since(row['since'])}: {row['why']}." for row in on_hold)
@@ -5656,28 +5656,32 @@ class Companion:
         pause after its speech, which wait only for a turn to end: a HOLD_REASONS key, or None. It reads nothing."""
         event, text, *extra = item
         seen = self.hold_seen or {}
-        answer, reason = delivery(event, media.is_urgent(event, text, extra),
-                                  stale=event == "event" and self.event_stale(extra[1]), **self.dark_states(),
-                                  away=seen.get("away", False), plugin=seen.get("plugin", False), plugin_age=plugin_age,
-                                  call=seen.get("call", []), video=seen.get("video", False),
-                                  released=self.last_matt_wall > at, **more)
+        values = {"stale": event == "event" and self.event_stale(extra[1]), **self.dark_states(),
+                  "away": seen.get("away", False), "plugin": seen.get("plugin", False), "plugin_age": plugin_age,
+                  "call": seen.get("call", []), "video": seen.get("video", False), "released": self.last_matt_wall > at}
+        answer, reason = delivery(event, media.is_urgent(event, text, extra), **{**values, **more})
         return reason if answer == "hold" else None
 
-    def held_items(self, mail=None):
+    def held_items(self, mail=None, present=False):
         """Everything that waits to be told now, oldest first, as {"kind", "since", "reason", "summary", "why"}: the
         kind, the time it came in, a HOLD_REASONS key, a few words and the reason in words. Each has its own reason, by
         own_hold: a turn behind one that waits, and held by nothing itself, waits "behind" it (queue). A turn that
         waits only for a busy Rook or the pause after its speech is not held. What dark holds waits for dark, a show
         for its focus lock, and a timer due during a call for the call. mail is (focus, open items) as the mailbox gave
         them: then the mailbox's held items count too, what dark or a focus lock keeps back and the updates a video hold
-        filed. It reads nothing, so its words come from memory."""
+        filed. present: the owner speaks or types now, so no turn waits for his return. It reads nothing, so its words
+        come from memory."""
         head, inbox, entries = self.deliver_head, getattr(self, "inbox", None), []
-        queue = [head, *inbox.entries()] if head and inbox is not None else []
+        # The queue counts while delivery has a turn, also one his own turn just took along.
+        queue = ([head] if head else []) + (inbox.entries() if inbox is not None and (
+            head or getattr(self, "delivering", False)) else [])
         head_held = False
         for n, (at, item) in enumerate(queue):
-            reason = self.own_hold(at, item, time.monotonic() - self.deliver_started if not n else 0.0)
-            head_held = head_held or not n and bool(reason)
-            if reason or n and head_held:
+            first = n == 0 and head is not None
+            reason = self.own_hold(at, item, time.monotonic() - self.deliver_started if first else 0.0,
+                                   **({"away": False} if present else {}))
+            head_held = head_held or first and bool(reason)
+            if reason or not first and head_held:
                 entries.append((at, item, reason or "queue"))
         entries += [(at, item, "dark") for at, item in getattr(self, "dark_held", ())]
         entries += [(at, item, "focus") for at, item in self.shows_held]
@@ -14793,10 +14797,16 @@ def check_mailbox():
         # A tell that came in while he was away, during a call: his own words take it along, for the call holds it now.
         call[0], c.last_key, c.last_request = [{"binary": "chromium"}], 0.0, 0.0
         await c.request("tell t-aw", "The away news.")
+        c.inbox.put_nowait(("timer", "Task: feed the cat."))  # A task timer stays: the call holds it, not his absence.
         await until(by("away"))
         await c.submit("I'm back. Anything?", source="spoken")
         assert "The away news." in sent[-1] and relay.settings.render(f"{OWNER} is away") not in sent[-1], sent[-1]
+        assert "- A task timer, since " in sent[-1] and ": on a call." in sent[-1], sent[-1]
         await answered("One thing came in.\n\nDetails.")
+        call[0] = []
+        await until(lambda: "Task: feed the cat." in sent[-1])
+        await answered("Fed.")
+        call[0] = [{"binary": "chromium"}]
         # Rook's own notes never go along, since one may ask for PASS; the held line names one instead.
         c.inbox.put_nowait(("status", "A note about the voice. When it does not matter, answer exactly PASS."))
         await until(by("microphone"))
