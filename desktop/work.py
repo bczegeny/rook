@@ -55,8 +55,6 @@ NEEDS_LINE = re.compile(r"(?:⟦owner⟧|[^\n]{1,40}?)'s answer or approval in T
 def asks(waits_on):
     """Whether an entry waits on the owner's answer to a thread's question, whatever name it was saved with."""
     return waits_on == LAPSED or bool(NEEDS_LINE.fullmatch(waits_on or ""))
-# The startup turn names at most this many entries in each group.
-CATCH_UP = 5
 
 
 class Unreadable(Exception):
@@ -75,7 +73,7 @@ def well_formed(entry):
             and isinstance(entry.get("machine"), str) and isinstance(entry.get("thread"), (str, type(None)))
             and number(entry.get("changed")) and (entry["state"] not in FINISHED or number(entry.get("finished")))
             and all(entry.get(key) is None or number(entry[key]) for key in ("finished", "live_at", "quiet_since"))
-            and all(isinstance(entry.get(key), (str, type(None))) for key in ("news", "try", "waits_on")))
+            and all(isinstance(entry.get(key), (str, type(None))) for key in ("news", "try", "waits_on", "name", "send")))
 
 
 def load(path=None):
@@ -175,12 +173,112 @@ def named(message):
     return int(found[1]) if found else None
 
 
+# The line that begins a brief of new work, with the short name Voice gives it, and the brief's quote of the owner
+# and its done line, from which Rook's code fills the entry of a send it sees.
+NEW_WORK = re.compile(r"\bNew work on Rook's list(?::[ \t]*([^.\n]*))?\.")
+SAID = re.compile(r"^[^\n]*?\bsaid: [\"“](.+)[\"”][ \t]*$", re.M)
+DONE_MEANS = re.compile(r"\bDone means: ([^\n]+)")
+QUOTE = re.compile(r"[\"“]([^\"”\n]+)[\"”]")
+
+
+def marked(message):
+    """The short name on a brief's "New work on Rook's list: <name>." line: "" when the line has none, None without
+    the line."""
+    found = NEW_WORK.search(str(message or ""))
+    return None if not found else (found[1] or "").strip().rstrip(".").strip()
+
+
+def from_send(message):
+    """The entry fields a send's brief gives: the owner's words it quotes, its done line, and its short name."""
+    text = str(message or "")
+    said = SAID.search(text) or QUOTE.search(text)
+    first = next((rest for part in text.splitlines() if (rest := NEW_WORK.sub("", part).strip())), "")
+    fields = {"wish": said[1] if said else first, "brief": text if len(text) <= BRIEF else None}
+    if done := DONE_MEANS.search(text):
+        fields["done_means"] = done[1]
+    if name := marked(text):
+        fields["name"] = name
+    return fields
+
+
+def for_send(data, tool, machine, thread, title, message, key, by, now, project=None):
+    """The entry a send to a T3 thread belongs to, added when it is new work, or None for an answer to a question
+    with no entry. tool is the T3 tool's short name. An entry this send adds, or a draft it takes, keeps the send's key.
+    A brief that names "Work N on Rook's list." joins N. A launch takes an untaken draft with its title, as work add
+    --role leaves it. A brief marked as new work takes an untaken draft for its thread, else adds one. Any other send,
+    such as a follow-up or a correction, joins the thread's newest open entry, else its newest entry, and adds one only
+    when the thread has none, so every send has its entry."""
+    if (number := named(message)) and (entry := find(data, number)):
+        return entry
+    if entry := next((e for e in data["entries"] if key and e.get("send") == key), None):
+        return entry
+    mine = [e for e in data["entries"] if e["machine"] == machine and thread and e["thread"] == thread]
+    if tool == "t3_pending_request":
+        return next((e for e in reversed(mine) if is_open(e) and e["state"] == "waiting"), None)
+    untaken = [e for e in data["entries"] if is_open(e) and e["state"] == "drafted" and not e.get("send")
+               and e["machine"] == machine and (e["thread"] == thread if thread else title and e["title"] == title)]
+    if tool == "t3_thread_launch" or marked(message) is not None:
+        entry = untaken[-1] if untaken else None
+    else:
+        entry = next((e for e in reversed(mine) if is_open(e)), None) or (mine[-1] if mine else None)
+        if entry:
+            return entry
+    fields = {key_: value for key_, value in from_send(message).items() if value}
+    if entry:
+        for field, value in fields.items():
+            if field == "brief" or not entry.get(field):
+                entry[field] = value
+    else:
+        entry = add(data, {**fields, "project": project, "thread": thread, "title": title, "machine": machine}, by, now)
+    entry["send"] = key
+    return entry
+
+
+def supersede(data, kept, failed, now):
+    """A send that landed took over the drafts whose own sends failed with the same wish to the same thread: an exact
+    retry. Each is dropped and closed, so it stays in the file but not in the list."""
+    for entry in data["entries"]:
+        if (entry is not kept and entry.get("send") in failed and entry["state"] == "drafted" and is_open(entry)
+                and (entry["machine"], entry["thread"], entry.get("wish")) == (kept["machine"], kept["thread"], kept.get("wish"))):
+            change(entry, {"state": "dropped", "news": "sent again"}, "rook", now)
+            entry["closed"], entry["closed_by"] = now, "sent again"
+
+
+def unheard(data, machine=None, thread=None):
+    """Finished entries the owner has not heard yet: done or live, and not closed. machine and thread limit them to one
+    thread."""
+    return [e for e in data["entries"] if e["state"] in FINISHED and not e.get("closed")
+            and (thread is None or (e["machine"], e["thread"]) == (machine, thread))]
+
+
+def heard(data, ids, now):
+    """The owner heard a turn that carried these entries' outcomes to its end: each one still finished closes. Closing
+    keeps the entry in the file, and changes no state."""
+    for entry in data["entries"]:
+        if entry["id"] in ids and entry["state"] in FINISHED and not entry.get("closed"):
+            entry["closed"], entry["closed_by"] = now, "heard"
+
+
+def close_stale(data, keep, now):
+    """Once per list: close every finished entry that no heard turn closed, as "upgrade", except those keep(entry)
+    holds open to be told the usual way. A flag in the list says it ran. Return how many closed, or None when it ran
+    before."""
+    if data.get("closing"):
+        return None
+    stale = [e for e in unheard(data) if not keep(e)]
+    for entry in stale:
+        entry["closed"], entry["closed_by"] = now, "upgrade"
+    data["closing"] = 1
+    return len(stale)
+
+
 def thread_sent(data, machine, thread, title, delivery, now, number=None):
     """The watcher saw a send to a thread work. A draft for that thread, or for a new thread with that title, is
     sent: running when the send started or steered a run, else sent. So is an entry that waits on a question the
-    thread asked, since Rook carried the owner's answer. number, from the brief, limits that to the one entry it names."""
+    thread asked, since Rook carried the owner's answer. number, from the brief, limits that to the one entry it names.
+    Without it, a draft that one send owns is left to that send's own result, so a failed send's draft stays a draft."""
     for entry in data["entries"]:
-        if number is not None and entry["id"] != number:
+        if number is not None and entry["id"] != number or number is None and entry.get("send"):
             continue
         asked = entry["state"] == "waiting" and asks(entry.get("waits_on")) and entry["thread"] == thread
         if (is_open(entry) and entry["machine"] == machine and (asked or entry["state"] == "drafted" and (
@@ -252,7 +350,8 @@ def line(entry, now):
                  entry["state"], entry["state"].capitalize())
     source = ", from its thread" if str(entry.get("by")).startswith("thread ") else ""
     place = where(entry)
-    wish = sentence(entry["wish"]) if entry.get("wish") else ""
+    about = entry.get("wish") or entry.get("name")
+    wish = sentence(about) if about else ""
     text = f"{place}: {wish}" if wish else f"{place}."
     text += f" {sentence(state + source)}"
     if entry.get("commit"):
@@ -286,20 +385,24 @@ def listing(data, now, everything=False, since=None):
 
 
 def catch_up(data, since, now):
-    """The startup turn's lines from the list, or "" when nothing is open: what waits on the owner, what finished since they
-    were last here, and what still runs, at most CATCH_UP entries each."""
+    """The startup turn's lines from the list, or "" when nothing is open: what waits on the owner, what finished that
+    they have not heard yet, and what still runs. since is kept for callers: a finished entry shows until it is heard."""
     shown = listing(data, now)
     groups = ((settings.render(f"Waits on {OWNER}"), [e for e in shown if e["state"] in ("waiting", "drafted")]),
-              (settings.render(f"Finished since {OWNER} was last here"), [e for e in shown if e["state"] in FINISHED and e["finished"] >= since]),
+              (settings.render(f"Finished, not yet told to {OWNER}"), [e for e in shown if e["state"] in FINISHED]),
               ("Still running", [e for e in shown if e["state"] in ("sent", "running")]))
     lines = []
     for name, entries in groups:
         if entries:
             lines.append(f"{name}:")
-            lines += [f"- {line(e, now)}" for e in entries[:CATCH_UP]]
-            if len(entries) > CATCH_UP:
-                lines.append(f"- And {len(entries) - CATCH_UP} more, in relay.py work list.")
+            lines += [f"- {line(e, now)}" for e in entries]
     return "\n".join(lines)
+
+
+def finished_ids(text):
+    """The ids of the entries a turn's text lists under catch_up's "Finished, not yet told" heading."""
+    found = re.search(r"^Finished, not yet told to [^\n]*:\n((?:- [^\n]*\n?)*)", str(text or ""), re.M)
+    return [int(n) for n in re.findall(r"\[id (\d+)\]$", found[1], re.M)] if found else []
 
 
 def check():
@@ -341,8 +444,8 @@ def check():
     assert [e["id"] for e in listing(data, now + 9)] == [1, 2, 3]  # Waiting first, then finished by when.
     assert [e["id"] for e in listing(data, now + 9, since=now + 7)] == [3]
     text = catch_up(data, now + 7, now + 9)
-    assert text.index(settings.render(f"Waits on {OWNER}")) < text.index("Finished since") < text.index("- zz-shop: ")
-    assert "acme-demo on nimbus-pc: add a dark theme." not in text
+    assert text.index(settings.render(f"Waits on {OWNER}")) < text.index("Finished, not yet told") < text.index("- zz-shop: ")
+    assert "acme-demo on nimbus-pc: add a dark theme." in text  # Finished before since, and still not heard.
     for entry in listing(data, now + 9):
         formatted = line(entry, now + 9)
         assert not re.match(r"^\d", formatted) and not re.search(r"\bWork \d+\b", formatted), formatted
@@ -384,6 +487,47 @@ def check():
     thread_news(data, local, "t-4", "busy", None, None, now + 2411)  # The watcher saw the owner's answer as a user message.
     thread_news(data, local, "t-4", "finished", "Done.", "finished its turn", now + 2411)
     assert d["state"] == "done" and "did not" not in LAPSED and "unanswered" not in LAPSED
+    # A send Rook sees: new work adds one entry, a follow-up joins it, and every send has its entry.
+    data = empty()
+    brief = ("New work on Rook's list: export rounding.\n\nFrom Rook. Test Owner said: \"the totals round wrong\"\n\n"
+             "Goal: fix it. Done means: totals match the invoice.")
+    e = for_send(data, "t3_thread_send", "oak", "t-5", None, brief, "call:1", "rook", now, "acme-demo")
+    assert (e["id"], e["wish"], e["done_means"], e["name"], e["send"], e["state"], e["project"]) == (
+        1, "the totals round wrong", "totals match the invoice.", "export rounding", "call:1", "drafted", "acme-demo"), e
+    assert for_send(data, "t3_thread_send", "oak", "t-5", None, brief, "call:1", "rook", now) is e  # The same call.
+    assert for_send(data, "t3_thread_send", "oak", "t-5", None, "Follow-up from Test Owner: \"also cents\"", "call:2",
+                    "rook", now) is e and len(data["entries"]) == 1  # A follow-up joins the open entry.
+    second = for_send(data, "t3_thread_send", "oak", "t-5", None, brief.replace("export rounding", "tax"), "call:3",
+                      "rook", now)
+    assert second["id"] == 2 and second["name"] == "tax"  # New work to a busy thread: its own entry, never e's.
+    assert for_send(data, "t3_pending_request", "oak", "t-5", None, "", "answer:t-5:r1", "rook", now) is None
+    assert for_send(data, "t3_thread_send", "oak", "t-6", None, "Hi again.", "call:4", "rook", now)["wish"] == "Hi again."
+    named_one = add(data, {"wish": "by hand", "project": "rook", "thread": "t-5"}, "rook", now)
+    assert for_send(data, "t3_thread_send", "oak", "t-5", None, f"Work {named_one['id']} on Rook's list.\n\nGo.",
+                    "call:5", "rook", now) is named_one and "send" not in named_one
+    drafted = add(data, {"wish": "a new page", "project": "zz-shop", "title": "New page", "machine": "oak"}, "rook", now)
+    assert for_send(data, "t3_thread_launch", "oak", None, "New page", "New work on Rook's list.\n\nGo.", "call:6",
+                    "rook", now) is drafted and drafted["send"] == "call:6" and marked("New work on Rook's list.") == ""
+    assert marked("Hi.") is None and marked("New work on Rook's list: Halo fix.") == "Halo fix"
+    retry = for_send(data, "t3_thread_send", "oak", "t-5", None, brief, "call:7", "rook", now)  # e's send failed.
+    assert retry is not e and retry["wish"] == e["wish"]
+    supersede(data, retry, {"call:1"}, now + 1)
+    assert (e["state"], e["closed"], e["closed_by"]) == ("dropped", now + 1, "sent again") and second["state"] == "drafted"
+    # Closing on heard: only finished entries close, state stays, and the entry stays in the file.
+    change(second, {"state": "live"}, "thread t-5", now + 2)
+    change(retry, {"state": "running"}, "watcher", now + 2)
+    assert unheard(data) == [second] and unheard(data, "oak", "t-6") == []
+    heard(data, {second["id"], retry["id"]}, now + 3)
+    assert (second["state"], second["closed"], second["closed_by"]) == ("live", now + 3, "heard") and not retry.get("closed")
+    # The one-time close of old finished entries, with the ones keep holds open, runs once.
+    change(retry, {"state": "done"}, "watcher", now + 4)
+    change(named_one, {"state": "done"}, "watcher", now + 4)
+    assert close_stale(data, lambda entry: entry is named_one, now + 5) == 1 and retry["closed_by"] == "upgrade"
+    assert not named_one.get("closed") and data["closing"] == 1 and close_stale(data, lambda entry: False, now + 6) is None
+    assert len(data["entries"]) == data["next_id"] - 1 and all(well_formed(entry) for entry in data["entries"])
+    assert catch_up(data, now, now + 7).count("- ") == 3  # Every entry shows: no cap.
+    told = "Intro.\n\n" + settings.render(catch_up(data, now, now + 7)) + "\n\nTell them."
+    assert finished_ids(told) == [named_one["id"]] and finished_ids("No list.") == [], told
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "rook/work.json"
         assert load(path) == empty()  # Missing: an empty list.

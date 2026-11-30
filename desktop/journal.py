@@ -787,11 +787,14 @@ class Journal:
             if gone_events < EVENT_PRUNE_BATCH and gone_commands < EVENT_PRUNE_BATCH:
                 return
 
-    def send_intent(self, key, tool, machine, thread, conversation, turn, description="", text=None, project=None):
-        """A send to a T3 thread, seen as its tool call starts. A row relay.py wrote first keeps its brief."""
+    def send_intent(self, key, tool, machine, thread, conversation, turn, description="", text=None, project=None,
+                    work=None):
+        """A send to a T3 thread, seen as its tool call starts, with the work entry Rook linked it to. A row relay.py
+        wrote first keeps its brief."""
         with self.lock:
             intend(self.conn, self.client, key, tool, machine, thread, conversation=conversation, turn=turn,
-                   description=description, text_digest=None if text is None else digest(text), project=project)
+                   description=description, text_digest=None if text is None else digest(text), project=project,
+                   work=work)
 
     def send_settle(self, key, outcome, result):
         """A send's outcome. A send that landed also settles an open handoff row of the same text to the same thread:
@@ -924,7 +927,8 @@ def intend(conn, client, key, tool, machine, thread, at=None, conversation="", t
         "INSERT INTO sends (client, key, conversation, turn, tool, machine, thread, project, work, description, "
         "digest, brief, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (client, key) DO UPDATE SET "
         "conversation = CASE excluded.conversation WHEN '' THEN conversation ELSE excluded.conversation END, "
-        "turn = coalesce(excluded.turn, turn), digest = coalesce(excluded.digest, digest)",
+        "turn = coalesce(excluded.turn, turn), digest = coalesce(excluded.digest, digest), "
+        "work = coalesce(work, excluded.work)",
         (client, key, conversation, turn, tool, machine, thread, project, work, description[:200], text_digest, brief,
          time.time() if at is None else at))
 
