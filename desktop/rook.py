@@ -10179,13 +10179,16 @@ def check_restart():
                     return planned
 
                 import restart_needs
-                assert restart_needs.head(ROOT), "This check runs in a git checkout: a new Rook records its commit."
+                # The callers run from a scratch git repository with this tree's desktop/ in one commit, so the check
+                # compares a real start record with a real commit wherever the tree under test lives.
+                checkout, checkout_commit = restart_needs.scratch_checkout(base)
+                assert checkout_commit, "the scratch checkout has no commit"
 
                 def record_rook(commit=None):
                     """What a new Rook's main() does first: record the commit it starts from. commit is an older
-                    commit, or None for this checkout's own."""
+                    commit, or None for the scratch checkout's own."""
                     record = run_dir / restart_needs.RECORD
-                    restart_needs.record_start(ROOT, record)
+                    restart_needs.record_start(checkout, record)
                     if commit:
                         record.write_text(json.dumps({**json.loads(record.read_text()), "commit": commit}))
 
@@ -10199,9 +10202,9 @@ def check_restart():
                     server = await asyncio.start_unix_server(c.receive, str(sock_path))
                     sock_path.chmod(0o600)
 
-                def caller(reason):
+                def caller(reason, tree=checkout):
                     return asyncio.create_subprocess_exec(
-                        _desk.python_exe(), str(ROOT / "desktop/relay.py"), "restart", "--reason", reason,
+                        _desk.python_exe(), str(tree / "desktop/relay.py"), "restart", "--reason", reason,
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=cli_env())
 
                 note_file = relay.RESTART_NOTE  # Rook's own note, which the next start reads.
@@ -10291,6 +10294,33 @@ def check_restart():
                     assert restarts() == 1 and "runs the new code" not in out5.decode(), (older, restarts(), out5)
                     sys_log.unlink(missing_ok=True)
                     c.release_restart()
+                # A copy installed from an archive: no git checkout, so no commit to compare. The request joins, says
+                # it cannot tell what the new Rook runs, never says it runs new code, and asks for its own restart.
+                plain = base / "plain"
+                shutil.copytree(checkout / "desktop", plain / "desktop")
+                assert restart_needs.head(plain) is None
+                c.recording = True
+                head_ask = json.dumps({"id": "plain-head", "who": "terminal", "reason": "deploy head", "kind": "restart"})
+                assert not c.restart_request("ask", head_ask)["granted"]
+                archived = await caller("deploy from an archive", tree=plain)
+                await until(lambda: "joined" in (c.active_restart_wait() or {}) and c.active_restart_wait()["joined"],
+                            "the archive request did not join")
+                c.recording = False
+                assert c.restart_request("ask", head_ask)["granted"]
+                planned = c.planned_stop()  # The head's restart: the stop under its grant, then a new Rook.
+                assert [j["reason"] for j in planned["joined"]] == ["deploy from an archive"], planned
+                server.close()
+                await server.wait_closed()
+                sock_path.unlink(missing_ok=True)
+                await asyncio.sleep(1)
+                await start_rook()
+                out_a, err_a = await asyncio.wait_for(archived.communicate(), 10)
+                assert archived.returncode == 0 and relay.NO_CHECKOUT in out_a.decode().replace("\n", " ") \
+                    and "Restarted Rook." in out_a.decode() and "runs the new code" not in out_a.decode(), (out_a, err_a)
+                assert restarts() == 1, restarts()
+                for f in (note_file, sys_log):
+                    f.unlink(missing_ok=True)
+                c.release_restart()
                 # A plain stop: Rook stopped and no start is queued, so the late request starts it, once, with its note.
                 server.close()
                 await server.wait_closed()
