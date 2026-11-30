@@ -138,8 +138,8 @@ def change(entry, fields, by, now):
     for key, value in fields.items():
         if key == "link":
             entry["links"] = [link for link in entry.get("links") or () if link != value] + [value]
-        elif key == "brief":
-            entry["brief"] = value
+        elif key in ("brief", "name"):  # A name stays as written, so the thread's exact match still finds it.
+            entry[key] = value.strip() if key == "name" else value
         else:
             entry[key] = one_line(value) if isinstance(value, str) else value
     if entry["state"] != "waiting" and "waits_on" not in fields:
@@ -175,24 +175,35 @@ def named(message):
 
 # The line that begins a brief of new work, with the short name Voice gives it, and the brief's quote of the owner
 # and its done line, from which Rook's code fills the entry of a send it sees.
-NEW_WORK = re.compile(r"\bNew work on Rook's list(?::[ \t]*([^.\n]*))?\.")
-SAID = re.compile(r"^[^\n]*?\bsaid: [\"“](.+)[\"”][ \t]*$", re.M)
+# One pattern for the marker, which the mailbox's handoff test uses too: any case and spacing, a straight or curly
+# apostrophe, and the rest of the line as the name.
+NEW_WORK = re.compile(r"\bnew[ \t]+work[ \t]+on[ \t]+rook['’]s[ \t]+list\b[ \t]*(?::[ \t]*([^\n]*))?", re.I)
+WORK_LINE = re.compile(r"\bwork[ \t]+\d+[ \t]+on[ \t]+rook['’]s[ \t]+list\b", re.I)
+SAID = re.compile(r"^[^\n]*?\bsaid: [\"“](.+)[\"”][ \t]*$", re.M | re.I)
 DONE_MEANS = re.compile(r"\bDone means: ([^\n]+)")
-QUOTE = re.compile(r"[\"“]([^\"”\n]+)[\"”]")
 
 
 def marked(message):
-    """The short name on a brief's "New work on Rook's list: <name>." line: "" when the line has none, None without
-    the line."""
+    """The name on a brief's "New work on Rook's list: <name>." line, as written but for one trailing period: "" when
+    the line has none, None without the line."""
     found = NEW_WORK.search(str(message or ""))
-    return None if not found else (found[1] or "").strip().rstrip(".").strip()
+    if not found:
+        return None
+    name = (found[1] or "").strip()
+    return name[:-1].rstrip() if name.endswith(".") else name
+
+
+def handoff(message):
+    """Whether a brief hands new work over: it marks itself new work or names a work entry. An answer never does."""
+    return marked(message) is not None or bool(WORK_LINE.search(str(message or "")))
 
 
 def from_send(message):
     """The entry fields a send's brief gives: the owner's words it quotes, its done line, and its short name."""
     text = str(message or "")
-    said = SAID.search(text) or QUOTE.search(text)
-    first = next((rest for part in text.splitlines() if (rest := NEW_WORK.sub("", part).strip())), "")
+    said = SAID.search(text)
+    line = next((rest for part in NEW_WORK.sub("", text, count=1).splitlines() if (rest := part.strip())), "")
+    first = re.split(r"(?<=[.!?])\s", line, maxsplit=1)[0]  # Without a said line: the first sentence after the marker.
     fields = {"wish": said[1] if said else first, "brief": text if len(text) <= BRIEF else None}
     if done := DONE_MEANS.search(text):
         fields["done_means"] = done[1]
@@ -206,8 +217,8 @@ def for_send(data, tool, machine, thread, title, message, key, by, now, project=
     with no entry. tool is the T3 tool's short name. An entry this send adds, or a draft it takes, keeps the send's key.
     A brief that names "Work N on Rook's list." joins N. A launch takes an untaken draft with its title, as work add
     --role leaves it. A brief marked as new work takes an untaken draft for its thread, else adds one. Any other send,
-    such as a follow-up or a correction, joins the thread's newest open entry, else its newest entry, and adds one only
-    when the thread has none, so every send has its entry."""
+    such as a follow-up or a correction, joins the thread's newest open entry, and adds one when the thread has no open
+    entry, so every send has its entry and a busy thread is always on the list."""
     if (number := named(message)) and (entry := find(data, number)):
         return entry
     if entry := next((e for e in data["entries"] if key and e.get("send") == key), None):
@@ -220,8 +231,7 @@ def for_send(data, tool, machine, thread, title, message, key, by, now, project=
     if tool == "t3_thread_launch" or marked(message) is not None:
         entry = untaken[-1] if untaken else None
     else:
-        entry = next((e for e in reversed(mine) if is_open(e)), None) or (mine[-1] if mine else None)
-        if entry:
+        if entry := next((e for e in reversed(mine) if is_open(e) and e["state"] in OPEN), None):
             return entry
     fields = {key_: value for key_, value in from_send(message).items() if value}
     if entry:
@@ -234,11 +244,24 @@ def for_send(data, tool, machine, thread, title, message, key, by, now, project=
     return entry
 
 
-def supersede(data, kept, failed, now):
+def send_failed(data, key):
+    """The send that owns a draft failed: the draft says so, and stays a draft."""
+    for entry in data["entries"]:
+        if key and entry.get("send") == key and entry["state"] == "drafted":
+            entry["failed"] = True
+
+
+def failed_draft(data, machine, thread, wish):
+    """The open draft whose own send failed with this wish to this thread, which a retry takes over, or None."""
+    return next((e for e in reversed(data["entries"]) if e.get("failed") and e["state"] == "drafted" and is_open(e)
+                 and (e["machine"], e["thread"], e.get("wish")) == (machine, thread, wish)), None)
+
+
+def supersede(data, kept, now):
     """A send that landed took over the drafts whose own sends failed with the same wish to the same thread: an exact
     retry. Each is dropped and closed, so it stays in the file but not in the list."""
     for entry in data["entries"]:
-        if (entry is not kept and entry.get("send") in failed and entry["state"] == "drafted" and is_open(entry)
+        if (entry is not kept and entry.get("failed") and entry["state"] == "drafted" and is_open(entry)
                 and (entry["machine"], entry["thread"], entry.get("wish")) == (kept["machine"], kept["thread"], kept.get("wish"))):
             change(entry, {"state": "dropped", "news": "sent again"}, "rook", now)
             entry["closed"], entry["closed_by"] = now, "sent again"
@@ -345,7 +368,9 @@ def where(entry):
 
 def line(entry, now):
     """One short line for an entry, made to be read aloud or pasted."""
-    state = {"drafted": "Drafted and not sent", "waiting": f"Waiting on {entry.get('waits_on') or settings.render(OWNER)}",
+    drafted = ("Drafted and not sent" if not entry.get("send") else "Drafted and not sent: its send failed"
+               if entry.get("failed") else "Sent, and Rook has not seen it arrive yet")
+    state = {"drafted": drafted, "waiting": f"Waiting on {entry.get('waits_on') or settings.render(OWNER)}",
              "live": f"Live since {when(entry.get('live_at') or entry['changed'], now)}"}.get(
                  entry["state"], entry["state"].capitalize())
     source = ", from its thread" if str(entry.get("by")).startswith("thread ") else ""
@@ -389,7 +414,7 @@ def catch_up(data, since, now):
     they have not heard yet, and what still runs. since is kept for callers: a finished entry shows until it is heard."""
     shown = listing(data, now)
     groups = ((settings.render(f"Waits on {OWNER}"), [e for e in shown if e["state"] in ("waiting", "drafted")]),
-              (settings.render(f"Finished, not yet told to {OWNER}"), [e for e in shown if e["state"] in FINISHED]),
+              (settings.render(f"Finished, not yet told to {OWNER}"), sorted(unheard(data), key=lambda e: e["finished"])),
               ("Still running", [e for e in shown if e["state"] in ("sent", "running")]))
     lines = []
     for name, entries in groups:
@@ -459,7 +484,8 @@ def check():
     change(a, {"state": "done"}, "rook", now + 10)
     a["closed"] = now + 10
     assert [e["id"] for e in listing(data, now + 9 + WEEK)] == [] and len(listing(data, now, everything=True)) == 3
-    assert catch_up(data, 0, now + 9 + WEEK) == ""
+    # A finish more than a week old that no one heard is still told at a start, so it can close.
+    assert "- zz-shop: rename the settings page." in catch_up(data, 0, now + 9 + WEEK)
     # The watcher's rules for code days, on one entry.
     data = empty()
     d = add(data, {"wish": "pick a chart style", "project": "acme-demo", "thread": "t-4"}, "rook", now)
@@ -511,7 +537,10 @@ def check():
     assert marked("Hi.") is None and marked("New work on Rook's list: Halo fix.") == "Halo fix"
     retry = for_send(data, "t3_thread_send", "oak", "t-5", None, brief, "call:7", "rook", now)  # e's send failed.
     assert retry is not e and retry["wish"] == e["wish"]
-    supersede(data, retry, {"call:1"}, now + 1)
+    send_failed(data, "call:1")
+    assert "its send failed" in line(e, now) and "has not seen it arrive" in line(retry, now)
+    assert failed_draft(data, "oak", "t-5", e["wish"]) is e
+    supersede(data, retry, now + 1)
     assert (e["state"], e["closed"], e["closed_by"]) == ("dropped", now + 1, "sent again") and second["state"] == "drafted"
     # Closing on heard: only finished entries close, state stays, and the entry stays in the file.
     change(second, {"state": "live"}, "thread t-5", now + 2)
@@ -526,6 +555,26 @@ def check():
     assert not named_one.get("closed") and data["closing"] == 1 and close_stale(data, lambda entry: False, now + 6) is None
     assert len(data["entries"]) == data["next_id"] - 1 and all(well_formed(entry) for entry in data["entries"])
     assert catch_up(data, now, now + 7).count("- ") == 3  # Every entry shows: no cap.
+    # One marker for the entry and the mailbox's handoff test: no final period, a period inside the name, a curly
+    # apostrophe, any case and spacing. The name stays as written, however long, quotes and all.
+    for brief_line, name in (("New work on Rook's list: halo glow", "halo glow"), ("new  work on ROOK’S list: v1.2 fix.",
+                             "v1.2 fix"), ("Treat it so. New work on Rook's list.", ""), ("Work 4 on Rook’s list.", None)):
+        assert marked(brief_line) == name and handoff(brief_line), brief_line
+    assert not handoff("Yes, merge it.") and marked("Yes.") is None
+    long_name = "a \"quoted\" name " * 30
+    kept = for_send(data, "t3_thread_send", "oak", "t-7", None, f"New work on Rook's list: {long_name}", "call:8", "rook", now)
+    assert kept["name"] == long_name.strip() and not kept["wish"]  # No said line, and nothing after the marker.
+    # Without a said line, the wish is the brief's first sentence after the marker, never a quoted file name.
+    assert from_send("New work on Rook's list: logs.\nRotate the logs daily. Keep \"app.log\" small.")["wish"] == (
+        "Rotate the logs daily.")
+    # A follow-up to a thread whose entries all finished starts a new entry, so a busy thread is on the list.
+    change(kept, {"state": "done"}, "thread t-7", now)
+    again = for_send(data, "t3_thread_send", "oak", "t-7", None, "Also add the tests.", "call:9", "rook", now)
+    assert again is not kept and again["state"] == "drafted" and again["wish"] == "Also add the tests."
+    # A heard entry that goes live later stays heard: it is not told twice.
+    heard(data, {kept["id"]}, now + 8)
+    change(kept, {"state": "live"}, "thread t-7", now + 9)
+    assert kept["closed"] == now + 8 and kept not in unheard(data)
     told = "Intro.\n\n" + settings.render(catch_up(data, now, now + 7)) + "\n\nTell them."
     assert finished_ids(told) == [named_one["id"]] and finished_ids("No list.") == [], told
     with tempfile.TemporaryDirectory() as folder:
