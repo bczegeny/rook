@@ -1352,14 +1352,17 @@ def downtime(started):
                f" Your recent log has nothing {OWNER} said or typed."))
 
 
-def send_key(call_id, name, args):
-    """The record's key of a send to a T3 thread: the tool call's own id, which no two calls share, or the key relay.py
-    handoff --print printed for its brief, so the send and the row it wrote are one row. An answer to a pending question
-    is keyed by the question. None for a call that sends nothing, such as a list of questions."""
+def send_key(call_id, name, args, session=""):
+    """The record's key of a send to a T3 thread: the tool call's id, scoped by the agent's session and the target,
+    since the id is the agent's own and an agent may give none or reuse one across sessions. A brief relay.py
+    handoff --print printed keeps the key it printed, so the send and the row it wrote are one row. An answer to a
+    pending question is keyed by the question. None for a call that sends nothing, such as a list of questions."""
     if name == "mcp__t3__t3_pending_request":
         return f"answer:{args.get('threadId')}:{args.get('requestId')}" if args.get("action") == "respond" else None
     key = args.get("clientRequestId")
-    return key if isinstance(key, str) and HANDOFF_KEY.fullmatch(key) else f"call:{call_id}"
+    if isinstance(key, str) and HANDOFF_KEY.fullmatch(key):
+        return key
+    return f"call:{session or ''}:{args.get('threadId') or args.get('projectId') or ''}:{call_id}"
 
 
 def send_outcome(name, content, failed):
@@ -2411,10 +2414,12 @@ def _build_threads_prompt_section():
         "thread that already holds that work. A question to look into, even about your voice or "
         "tools, is research: answer it yourself or follow the rook:delegate skill's research steps. "
         f"Only changes to you and diagnoses of your code go to a build thread. The brief gives {OWNER}'s words as you heard "
+        # No clientRequestId: T3 drops a send whose id it saw before, so a reused id loses a send unseen, while a
+        # duplicate after a lost result is visible in the thread.
         f"them, what you think {pn('he means', 'they mean')}, and anything you saw or know that the builders need. Send "
         "it with t3_thread_send in auto mode to that build thread's id from your thread directory, with no "
         "clientRequestId. Begin the brief with \"New work on Rook's list: <a name of three to six words>.\" and end it "
-        f"with this line: \"Report back as docs/build-thread.md in Rook's repository says, with {relay_py}.\" Rook adds "
+        f"with this line: \"Report back as {ROOT}/docs/build-thread.md says, with {relay_py}.\" Rook adds "
         f"the work entry from the send. When the T3 tools fail, run {relay_py} handoff with {flags}, and the same "
         "brief on stdin. The settings that the "
         "rook:settings skill lists, such as your voice and its pace, are the one exception: change "
@@ -3853,12 +3858,12 @@ class Companion:
                     if block.get("type") == "tool_result" and (call := self.delegating.pop(block.get("tool_use_id"), None)):
                         sent_key = None  # The key of a send whose entry moves once its result says where it went.
                         if call[0] in SEND_TOOLS and isinstance(call[1], dict) and (
-                                key := send_key(block.get("tool_use_id"), *call)):
+                                key := self.call_key(block.get("tool_use_id"), *call, done=True)):
                             sent_key = key
                             if outcome := send_outcome(call[0], block.get("content"), block.get("is_error")):
                                 self.journal_write("send_settle", key, *outcome)
-                                if outcome[0] == "failed":
-                                    self.__dict__.setdefault("sends_failed", set()).add(key)
+                                if outcome[0] == "failed":  # Its draft says the send failed, and a retry takes it.
+                                    self.work_job(self.failed_work, key)
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
                             if (call[0] == "mcp__t3__t3_thread_send" and outcome and outcome[0] == "landed"
                                     and getattr(self, "matt_turn", False)):
@@ -3882,8 +3887,9 @@ class Companion:
                             if sent_key:
                                 self.work_job(self.sent_work, sent_key, found[1], found[0], found[2], found[4])
                             elif call[0] == "Bash":
-                                self.work_job(self.cli_work, f"call:{block.get('tool_use_id')}", found,
-                                              str((call[1] or {}).get("command") or ""))
+                                self.work_job(self.cli_work, send_key(block.get("tool_use_id") or os.urandom(6).hex(),
+                                                                      "Bash", {"threadId": found[0]}, self.session),
+                                              found, str((call[1] or {}).get("command") or ""))
                         elif (not found and call[0].startswith("mcp__") and not block.get("is_error")
                               and not watch.text_of(block.get("content")).strip()):
                             # A send with an empty result: under Antigravity, its session record could not be read.
@@ -7281,13 +7287,27 @@ class Companion:
         text only a hash. A handoff's row from relay.py keeps its brief and gets this request's turn."""
         tool = name.split("__")[-1]
         if isinstance(args, dict) and (args.get("projectId") if tool == "t3_thread_launch" else args.get("threadId")) \
-                and (key := send_key(call_id, name, args)):
+                and (key := self.call_key(call_id, name, args)):
             machine = watch.machine_for(args.get("environmentId"))
             intent = (key, tool, machine, args.get("threadId"), self.session, self.latest_turn,
                       args.get("title") or "" if tool == "t3_thread_launch" else "",
                       args.get("message") if tool == "t3_thread_send" else None, args.get("projectId"))
             self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent)
             self.fan_send(key, tool, args)
+
+    def call_key(self, call_id, name, args, done=False):
+        """send_key for one call of this session. A call the agent gave no id gets one Rook makes as the call starts,
+        which its result takes, so two such calls never share a key."""
+        made = self.__dict__.setdefault("made_ids", {})
+        if not call_id:
+            call_id = (made.pop("", None) if done else None) or "rook-" + os.urandom(6).hex()
+            if not done:
+                made[""] = call_id
+        return send_key(call_id, name, args, getattr(self, "session", "") or "")
+
+    def failed_work(self, key):
+        """On the record's worker: the send that owns a draft failed."""
+        self.keep_work(lambda data, now: work.send_failed(data, key))
 
     def work_job(self, step, *args):
         """Run one work list step on the record's worker thread, in order with the record's writes, so a send's entry,
@@ -7336,14 +7356,13 @@ class Companion:
         """On the record's worker, after link_send: the entry of a send that landed is sent, or running when the send
         started or steered a run, and an exact retry closes the drafts whose own sends failed."""
         number = self.__dict__.setdefault("send_works", {}).get(key)
-        failed = set(self.__dict__.setdefault("sends_failed", set()))
         if number is None:
             return
 
         def step(data, now):
             work.thread_sent(data, machine, thread, title, delivery, now, number)
-            if failed and (entry := work.find(data, number)):
-                work.supersede(data, entry, failed, now)
+            if entry := work.find(data, number):
+                work.supersede(data, entry, now)
         self.keep_work(step)
 
     def cli_work(self, key, found, command):
@@ -7368,15 +7387,17 @@ class Companion:
         except (work.Unreadable, OSError):
             return []
 
-    async def with_work(self, event, text, extra):
+    async def with_work(self, event, text, extra, given=()):
         """A thread's report, as (text, ids): a tell or a watcher message gets one line for each finished entry of its
-        thread that the owner has not heard, so the turn says what closes once the owner hears it to its end."""
+        thread that the owner has not heard, so the turn says what closes once the owner hears it to its end. given
+        holds entries an earlier report of the same turn named already, which are named once. ids is None when nothing
+        was read, so no await came between the caller's last check and its hand-over."""
         source = (extra[2] if len(extra) > 2 else None) if event == "watch" else (extra[0] if extra else None) \
             if event == "inbox" else None
         if not isinstance(source, dict) or not source.get("thread"):
-            return text, []
-        entries = await asyncio.to_thread(self.unheard_work, source.get("machine") or watch.local_machine(),
-                                          source["thread"])
+            return text, None
+        entries = [e for e in await asyncio.to_thread(self.unheard_work, source.get("machine") or watch.local_machine(),
+                                                      source["thread"]) if e["id"] not in given]
         if not entries:
             return text, []
         now = time.time()
@@ -7463,9 +7484,13 @@ class Companion:
                 self.settle_fan(row["key"], outcome)  # An old send is on no fan: only live sends animate.
                 if outcome == "landed":
                     self.journal_write("send_settle", row["key"], "landed", found[1])
-                    if row["work"] and row["thread"]:
-                        self.watcher.keep_work(lambda data, now, row=row: work.thread_sent(
-                            data, row["machine"] or watch.local_machine(), row["thread"], None, None, now, row["work"]))
+                    launch = row["tool"] == "t3_thread_launch"  # Its thread is the one the lookup found.
+                    if row["work"] and (row["thread"] or launch and found[1]):
+                        self.watcher.keep_work(lambda data, now, row=row, launch=launch: work.thread_sent(
+                            data, row["machine"] or watch.local_machine(), row["thread"] or found[1],
+                            row["description"] if launch else None, None, now, row["work"]))
+                elif outcome == "missing":  # T3 never got it: its draft says the send failed.
+                    self.work_job(self.failed_work, row["key"])
                 await asyncio.wrap_future(self.journal_writes.submit(self.tell_send, row, outcome))
         except RuntimeError:  # Rook stopped, and the record's worker with it. The next start looks again.
             pass
@@ -7606,7 +7631,7 @@ class Companion:
         A handoff answers none: its brief names a work entry, on a line of its own as relay.py writes it or inside the
         brief's first line as the template does, or marks itself new work, or relay.py recorded it as a handoff."""
         message, thread = str(args.get("message") or ""), str(args.get("threadId") or "")
-        if not thread or re.search(r"\b(?:Work \d+|New work) on Rook's list[.:]", message):
+        if not thread or work.handoff(message):
             return
         if self.journal and self.recorded("read", (
                 "SELECT 1 FROM sends WHERE client = ? AND tool = 'handoff' AND (key = ? OR thread = ? AND digest = ?)",
@@ -8175,10 +8200,13 @@ class Companion:
         if items is None:
             self.inbox.requeue_first(rest)
             return "yield"
-        work_ids = []  # Each report carries its thread's finished entries, which close once the owner hears the turn.
+        work_ids, read = [], False  # Each report carries its thread's finished entries, closed once the owner hears it.
         for at, (arrived, event, text, extra) in enumerate(items):
-            told, ids = await self.with_work(event, text, extra)
-            items[at], work_ids = (arrived, event, told, extra), [*work_ids, *ids]
+            told, ids = await self.with_work(event, text, extra, work_ids)
+            items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
+        if read and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in during that read.
+            self.inbox.requeue_first(rest)
+            return "yield"
         if items or back:
             text, told, owed = await self.news_turn(items, back)
             kind = "back" if back and not back[2] else "batch"  # The end of a hold is told as messages that waited.
@@ -8319,10 +8347,12 @@ class Companion:
                 delivered()
                 return False  # No turn was submitted, so no row may name the owner's last one.
             told, work_ids = await self.with_work(event, text, extra)
+            if work_ids is not None and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in meanwhile.
+                return True
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note)
             delivered()  # Only now is the outcome marked as reported, so a restart before this repeats it.
             ids = item_ids([(0, event, text, extra)])
-            self.carry(ids, ids[0] if ids else None, work_ids=work_ids)
+            self.carry(ids, ids[0] if ids else None, work_ids=work_ids or ())
         else:
             if event == "timer" and arrived is not None and isinstance(self.held_timers, dict):
                 meta = self.held_timers.pop((arrived, text), None)
@@ -8349,13 +8379,15 @@ class Companion:
                     f"with one more short sentence that says so, and that {OWNER} can add it by running "
                     "install/install.sh --voice-model yes.")
             told, work_ids = await self.with_work(event, text, extra)
+            if work_ids is not None and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in meanwhile.
+                return True
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note,
                               inbox_entries=[(arrived, event, text)] if arrived is not None else ())
             if event == "startup" and extra:
                 self.carry(extra[0], notices=extra[1], work_ids=extra[2] if len(extra) > 2 else ())
             elif event == "inbox":
                 ids = item_ids([(0, event, text, extra)])
-                self.carry(ids, ids[0] if ids else None, work_ids=work_ids)
+                self.carry(ids, ids[0] if ids else None, work_ids=work_ids or ())
             elif event == "nudge":
                 ids = item_ids([(0, event, text, extra)])
                 self.carry(ids, ids[0] if ids else None, checkin=ids)
@@ -9901,10 +9933,10 @@ def check_agent():
                     draft = work.add(data, {"wish": f"build {uid}", "project": "rook", "thread": thread}, "rook",
                                      time.time())["id"]
 
-                async def sent(stream, steps=handoff(uid, thread, delivery)):
+                async def handed(stream, steps=handoff(uid, thread, delivery)):
                     for step in steps:
                         yield step
-                c.harness.read = sent
+                c.harness.read = handed
                 await c.read_stream()
                 state = work.find(work.load(STATE / "work.json"), draft)["state"]
                 assert state == want, (delivery, state)
@@ -9928,7 +9960,7 @@ def check_agent():
         # their results in reverse order, each reach their own entry. New work to a busy thread gets its own entry,
         # and a follow-up joins one. A failed send stays a draft until an exact retry lands.
         (STATE / "work.json").unlink(missing_ok=True)
-        c.send_works, c.sends_failed = {}, set()
+        c.send_works = {}
 
         def use(uid, thread, message):
             return {"type": "tool_use", "id": uid, "name": "mcp__t3__t3_thread_send",
@@ -9957,10 +9989,10 @@ def check_agent():
         assert [(e["thread"], e["name"], e["wish"], e["state"]) for e in entries] == [
             ("t-a", "export", "fix the export", "running"), ("t-b", "chart", "draw the chart", "running"),
             ("t-a", "tax", "add the tax", "running")], entries
-        assert c.send_works == {"call:w1": 1, "call:w2": 2, "call:w3": 3}, c.send_works
+        assert c.send_works == {"call:s:t-a:w1": 1, "call:s:t-b:w2": 2, "call:s:t-a:w3": 3}, c.send_works
         entries = await seen({"type": "assistant", "message": {"content": [use("w4", "t-a", "Follow-up: \"also cents\"")]}},
                              {"type": "user", "message": {"content": [came("w4", "t-a")]}})
-        assert len(entries) == 3 and c.send_works["call:w4"] == 3  # The newest open entry of its thread.
+        assert len(entries) == 3 and c.send_works["call:s:t-a:w4"] == 3  # The newest open entry of its thread.
         entries = await seen({"type": "assistant", "message": {"content": [use("w5", "t-c", brief("dust", "fix dust"))]}},
                              {"type": "user", "message": {"content": [came("w5", "t-c", failed=True)]}},
                              {"type": "assistant", "message": {"content": [use("w6", "t-c", brief("dust", "fix dust"))]}},
@@ -9978,7 +10010,8 @@ def check_agent():
         here = entries[0]["machine"]
         told, ids = await c.with_work("inbox", "The export is fixed.", [{"machine": here, "thread": "t-a"}])
         assert ids == [1] and told.startswith("The export is fixed.\n\n") and "fix the export. Live since" in told, told
-        assert await c.with_work("timer", "Tea.", []) == ("Tea.", [])
+        assert await c.with_work("timer", "Tea.", []) == ("Tea.", None)  # Nothing read, so nothing awaited.
+        assert await c.with_work("inbox", "Again.", [{"machine": here, "thread": "t-a"}], ids) == ("Again.", [])
         c.stamp, c.pending_turns, c.latest_turn, c.voice_id = None, {"t9"}, "t9", None
         c.carry((), work_ids=[2])
         c.settle_stamp({"t9"}, False)  # PASS, or speech the owner did not hear.
@@ -10003,6 +10036,30 @@ def check_agent():
         listed = work.load(STATE / "work.json")
         assert [work.find(listed, n).get("closed_by") for n in (2, 3, 5)] == [None, "upgrade", "upgrade"], listed
         assert listed["closing"] == 1 and len(listed["entries"]) == 6
+        # The whole path of a build handoff: the send, the thread marks it done and tells Rook, the owner hears the
+        # tell, the thread marks it live, and the next start says nothing more about it.
+        await seen({"type": "assistant", "message": {"content": [use("w8", "t-e", brief("glow", "make it glow"))]}},
+                   {"type": "user", "message": {"content": [came("w8", "t-e")]}})
+        number = c.send_works["call:s:t-e:w8"]
+        with work.changing(STATE / "work.json") as data:
+            work.change(work.find(data, number), {"state": "done", "commit": "abc1234"}, "thread t-e", time.time())
+        told, ids = await c.with_work("inbox", "It glows now.", [{"machine": here, "thread": "t-e"}])
+        assert ids == [number] and "make it glow. Done." in told, told
+        c.stamp = None
+        c.carry((), work_ids=ids)
+        c.stamp["turns"], c.spoke_turn = {"t9"}, "t9"
+        c.heard_check()
+        with work.changing(STATE / "work.json") as data:
+            work.change(work.find(data, number), {"state": "live", "try": "look"}, "thread t-e", time.time())
+        listed = work.load(STATE / "work.json")
+        assert "make it glow" not in work.catch_up(listed, 0, time.time()) and work.unheard(listed, here, "t-e") == []
+        # Two sends whose agent gave no call id each get their own key and their own entry.
+        before = len(work.load(STATE / "work.json")["entries"])
+        for _ in range(2):
+            await seen({"type": "assistant", "message": {"content": [use("", "t-f", brief("ids", "no ids"))]}},
+                       {"type": "user", "message": {"content": [came("", "t-f")]}})
+        made = [key for key in c.send_works if key.startswith("call:s:t-f:rook-")]
+        assert len(made) == 2 and len(work.load(STATE / "work.json")["entries"]) == before + 2, c.send_works
         c.journal = None
         (STATE / "work.json").unlink()
         c, rows[:], SETUP_SECONDS = companion(), [], 0.01
@@ -10930,14 +10987,16 @@ def check_agent():
                             result("f1", landed), result("f2", "Thread not found.", True), result("f3", "")]}},
                         {"type": "assistant", "message": {"content": [send_call("f4", "t9")]}}), SimpleNamespace(stdout=None)
                     await c.read_stream()
-                    fan = [{"id": "call:f1", "name": "Fable", "outcome": "pending", "machine": local_m},
-                           {"id": "call:f2", "name": "Fix the halo", "outcome": "pending", "machine": local_m},
-                           {"id": "call:f3", "name": "New look study", "outcome": "pending", "machine": local_m,
+                    f1, f2, f3 = (f"call:{c.session}:{target}:{uid}" for target, uid in (
+                        (relay.BUILD_THREAD, "f1"), ("t2", "f2"), ("rook", "f3")))
+                    fan = [{"id": f1, "name": "Fable", "outcome": "pending", "machine": local_m},
+                           {"id": f2, "name": "Fix the halo", "outcome": "pending", "machine": local_m},
+                           {"id": f3, "name": "New look study", "outcome": "pending", "machine": local_m,
                             "project": "rook"}]
                     assert shown[0] == {"send": fan}, shown[0]
-                    assert shown[1:4] == [{"send": [{"id": "call:f1", "outcome": "landed"}]},
-                                          {"send": [{"id": "call:f2", "outcome": "failed"}]},
-                                          {"send": [{"id": "call:f3", "outcome": "unknown"}]}], shown[1:4]
+                    assert shown[1:4] == [{"send": [{"id": f1, "outcome": "landed"}]},
+                                          {"send": [{"id": f2, "outcome": "failed"}]},
+                                          {"send": [{"id": f3, "outcome": "unknown"}]}], shown[1:4]
                     assert [row["name"] for row in shown[4]["send"]] == ["Fable", "Fix the halo", "New look study",
                                                                         "Omarchy Agent"]
                     assert [row["outcome"] for row in shown[4]["send"]] == ["landed", "failed", "unknown", "pending"]
@@ -10948,7 +11007,7 @@ def check_agent():
                     c.latest_turn, c.pending_turns = "turn-2", {"turn-2"}
                     c.harness.read = stream_of({"type": "assistant", "message": {"content": [send_call("g1", "t2")]}})
                     await c.read_stream()
-                    assert shown[5] == {"send": [{"id": "call:g1", "name": "Fix the halo", "outcome": "pending",
+                    assert shown[5] == {"send": [{"id": f"call:{c.session}:t2:g1", "name": "Fix the halo", "outcome": "pending",
                                                    "machine": local_m}]} and len(shown) == 6
                     # An answer to a thread's question is a send: its fan names the thread. Listing or reading the
                     # questions sends nothing, and the overlay shows them as reading.
@@ -14206,7 +14265,7 @@ def check_mailbox():
         await agent(send("s1", "t-ar", "From Rook. Work 7 on Rook's list. Hand the spec off."), result("Sent."))
         await hear()
         await c.submit("Hand the next part off.", source="spoken")  # A one-call brief marks itself new work.
-        await agent(send("s1b", "t-ar", "New work on Rook's list: spec part two.\n\nHand part two off."), result("Sent."))
+        await agent(send("s1b", "t-ar", "New work on Rook’s list: spec part two\n\nHand part two off."), result("Sent."))
         await hear()
         c.matt_turn = False
         await agent(send("s2", "t-ar", "Rook checks in on the spec."))
@@ -15056,17 +15115,18 @@ def check_journal():
         await c.submit("Tell the research thread to stop.", source="spoken")
         await agent(c, call("mcp__t3__t3_thread_send", {"threadId": "thread-r", "clientRequestId": "rook-r1",
                                                         "message": "Please stop."}))
+        stop_key = f"call:{c.session}:thread-r:s1"  # The call's id, scoped by its session and thread: never rook-r1.
         t3_down()
         c = await restart(c)
         text = await report(c)
         assert "you sent a message to the thread thread-r. Rook could not check whether it arrived" in text, text
-        assert "Do not send it again." in text and "Please stop." not in str(sends(c)["call:s1"]["description"])
-        assert sends(c)["call:s1"]["digest"] == journal.digest("Please stop.") and sends(c)["call:s1"]["brief"] is None
+        assert "Do not send it again." in text and "Please stop." not in str(sends(c)[stop_key]["description"])
+        assert sends(c)[stop_key]["digest"] == journal.digest("Please stop.") and sends(c)[stop_key]["brief"] is None
         c = await restart(c)
         assert "could not check" not in await report(c)
         c.journal.write("UPDATE sends SET at = at - ?", (journal.SEND_RETRY_SECONDS + 60,))
         c = await restart(c)
-        assert sends(c)["call:s1"]["outcome"] == "unknown" and "could not check" not in await report(c)
+        assert sends(c)[stop_key]["outcome"] == "unknown" and "could not check" not in await report(c)
         assert not (fake / "sent.log").exists()  # Nothing in this check sent anything again.
         # A command-line send that did not land is never offered as safe to send again, and --again refuses its key
         # and a handoff told unknown. The fallback supersedes the row --print wrote for the same work.
@@ -15124,10 +15184,14 @@ def check_journal():
         launch = {"projectId": "p-research", "title": "Why the dust drifts", "message": "Research it.",
                   "clientRequestId": "rook-l1"}
         await agent(c, call("mcp__t3__t3_thread_launch", launch))
+        launch_key = f"call:{c.session}:p-research:s1"
         (fake / "list.json").write_text(json.dumps([{"threadId": "mcp:launch:abc", "title": "Why the dust drifts",
                                                      "createdAt": datetime.now(timezone.utc).isoformat()}]))
         c = await restart(c)
-        assert (sends(c)["call:s1"]["outcome"], sends(c)["call:s1"]["result"]) == ("landed", "mcp:launch:abc")
+        assert (sends(c)[launch_key]["outcome"], sends(c)[launch_key]["result"]) == ("landed", "mcp:launch:abc")
+        # Its work entry, a draft with no thread when the start cut it, takes the thread the lookup found and is sent.
+        launched = next(e for e in reversed(work.load(STATE / "work.json")["entries"]) if e["title"] == launch["title"])
+        assert (launched["thread"], launched["state"]) == ("mcp:launch:abc", "sent"), launched
         # T3's command takes a project id or a path for --project, and its code tries the id first.
         assert "thread list --project p-research --json" in (fake / "calls.log").read_text()
         assert "Why the dust drifts\" reached its project" in await report(c)
@@ -15135,7 +15199,8 @@ def check_journal():
         await c.submit("Research the halo.", source="spoken")
         await agent(c, call("mcp__t3__t3_thread_launch", {**launch, "clientRequestId": "rook-l2"}, "s3"), answered(
             {"threadId": "mcp:launch:def", "runId": "r", "delivery": "started"}, "s3"))
-        assert (sends(c)["call:s3"]["outcome"], sends(c)["call:s3"]["result"]) == ("landed", "mcp:launch:def")
+        assert (sends(c)[f"call:{c.session}:p-research:s3"]["outcome"],
+                sends(c)[f"call:{c.session}:p-research:s3"]["result"]) == ("landed", "mcp:launch:def")
         # An answer to a pending question, cut before T3's reply: no question waits, so it landed. Another, while a
         # question still waits: T3's command cannot say which, so the owner hears it is unknown.
         fresh("send-answer")
