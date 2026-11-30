@@ -21,7 +21,7 @@ Session interface (methods may be sync or async unless noted):
 Stored events carry an integer seq on Event(kind, data, seq). Live events leave seq as None.
 A command handler may raise CommandError(status, message) to choose a 4xx status code.
 
-Run the hermetic check: scripts/capped python desktop/server.py --check
+Run the hermetic check: scripts/release-checks server
 """
 
 from __future__ import annotations

@@ -2,14 +2,24 @@
 """Two checks that a self-check cannot reach the owner's real state.
 
   check_state_paths.py --paths PYTHON...   Paths are worked out when they are used. Each Python imports every module
-                                           in desktop/ with HOME and the XDG folders in scratch folder A, then moves
-                                           them to scratch folder B. Every path a module holds must now answer under
-                                           B. A path still under A was fixed when the module was imported.
-  check_state_paths.py --guard PYTHON...   The check guard. Every check that scripts/release-checks runs calls
-                                           desk.refuse_real_state() on its own entry point, and refuses to start with
-                                           HOME outside scratch, with CLAUDE_PROJECT_DIR set, or with a working folder
-                                           outside scratch. It refuses before it writes anything.
+                                           in desktop/, plugins/ and scripts/ with HOME and the XDG folders in scratch
+                                           folder A, then moves them to scratch folder B. Every path a module holds
+                                           must now answer under B. A path still under A was fixed at import. A module
+                                           that no Python here can import fails the check, unless SKIP names it.
+                                           It sees module names, class names, default arguments, and what tuples,
+                                           lists, sets and dicts hold. It cannot see a path held on an object made at
+                                           import (an instance's own attributes), in a closure, or in a cache filled
+                                           by a later call.
+  check_state_paths.py --guard PYTHON...   The check guard. It finds every check entry point: each one that
+                                           scripts/release-checks runs, each "--check..." flag a desktop module holds,
+                                           and each module whose __main__ block calls check(), _check() or
+                                           _self_check(). Each must call desk.refuse_real_state(), and refuse to start
+                                           with HOME outside scratch, with CLAUDE_PROJECT_DIR set, with a working
+                                           folder outside scratch, or with the owner's user bus. It refuses before it
+                                           writes anything. A self-check written inline in a __main__ block, as in the
+                                           icons_*.py files, is not found.
 """
+import ast
 import json
 import os
 from pathlib import Path
@@ -24,6 +34,20 @@ FOLDERS = {"HOME": "home", "XDG_STATE_HOME": "state", "XDG_CONFIG_HOME": "config
            "XDG_CACHE_HOME": "cache", "XDG_RUNTIME_DIR": "run", "CLAUDE_CONFIG_DIR": "claude", "CODEX_HOME": "codex",
            "PI_CODING_AGENT_DIR": "pi"}
 MARK = ".rook-check-scratch"  # desk.CHECK_SCRATCH_MARK: the file a check run leaves in the scratch folder it made.
+# Modules the path check may leave out when no Python here imports them, each with its reason.
+SKIP = {"render_tool": "it needs the mcp package, which only a Rook venv has"}
+# Check entry points the guard check leaves alone, each with its reason.
+EXEMPT = {"desktop/constellation.py": "its check is layout maths: it reads no file and no environment",
+          "desktop/filament.py": "its check is drawing maths: it reads no file and no environment"}
+
+
+def modules():
+    """Each (name, path) the path check imports: desktop/, scripts/ and every plugin's Python files."""
+    found = [(p.stem, p) for p in sorted(DESKTOP.glob("*.py"))]
+    found += [(f"scripts_{p.stem}", p) for p in sorted((ROOT / "scripts").glob("*.py"))]
+    found += [("plugins_" + "_".join(p.relative_to(ROOT / "plugins").with_suffix("").parts), p)
+              for p in sorted((ROOT / "plugins").rglob("*.py"))]
+    return found
 
 
 def point_at(base):
@@ -34,57 +58,63 @@ def point_at(base):
     os.environ.pop("PI_CODING_AGENT_SESSION_DIR", None)
 
 
-def held_paths(value, depth=0):
-    """Yield every str or path inside value, through containers a few levels down."""
+def held_paths(value, seen):
+    """Yield every str or path inside value, through every container it holds. seen stops a loop of containers."""
     if isinstance(value, (str, os.PathLike)):
         yield os.fspath(value) if isinstance(value, os.PathLike) else value
-    elif depth < 3 and isinstance(value, (tuple, list, set, frozenset)):
-        for item in value:
-            yield from held_paths(item, depth + 1)
-    elif depth < 3 and isinstance(value, dict):
-        for key, item in value.items():
-            yield from held_paths(key, depth + 1)
-            yield from held_paths(item, depth + 1)
+    elif isinstance(value, (tuple, list, set, frozenset, dict)) and id(value) not in seen:
+        seen.add(id(value))
+        for item in (value if not isinstance(value, dict) else [x for pair in value.items() for x in pair]):
+            yield from held_paths(item, seen)
 
 
 def scan():
     """Child: import every module under base A, move to base B, and print what still answers under A."""
-    import importlib
+    import importlib.util
     import types
     with tempfile.TemporaryDirectory(prefix="rk-a-") as a, tempfile.TemporaryDirectory(prefix="rk-b-") as b:
         point_at(a)
         os.chdir(a)
         sys.path.insert(0, str(DESKTOP))
         imported, missing = {}, {}
-        for path in sorted(DESKTOP.glob("*.py")):
+        for name, path in modules():
             try:
-                imported[path.stem] = importlib.import_module(path.stem)
-            except ModuleNotFoundError as error:  # A third-party module this Python lacks. Another Python covers it.
-                missing[path.stem] = str(error)
+                if path.parent == DESKTOP:
+                    imported[name] = importlib.import_module(name)
+                else:
+                    spec = importlib.util.spec_from_file_location(name, path)
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = module
+                    spec.loader.exec_module(module)
+                    imported[name] = module
+            except BaseException as error:  # Another Python may import it. The parent fails it if none does.
+                missing[name] = f"{type(error).__name__}: {error}"
         point_at(b)
         os.chdir(b)
-        fixed = []
+        fixed, unread = [], []
         for name, module in imported.items():
             values = []
             for attr, value in vars(module).items():
                 values.append((attr, value))
-                if isinstance(value, types.FunctionType) and value.__module__ == name:
+                if isinstance(value, types.FunctionType) and value.__module__ == module.__name__:
                     values += [(f"{attr}() default", d) for d in (value.__defaults__ or ())]
                     values += [(f"{attr}() default {k}", d) for k, d in (value.__kwdefaults__ or {}).items()]
-                elif isinstance(value, type) and value.__module__ == name:
+                elif isinstance(value, type) and value.__module__ == module.__name__:
                     values += [(f"{attr}.{k}", v) for k, v in vars(value).items()]
             for attr, value in values:
                 try:
-                    found = [text for text in held_paths(value) if a in text]
-                except Exception:  # A held path that cannot be worked out here is not one fixed under A.
+                    found = [text for text in held_paths(value, set()) if a in text]
+                except Exception as error:
+                    unread.append(f"{name}.{attr}: {type(error).__name__}: {error}")
                     continue
                 if found:
                     fixed.append(f"{name}.{attr} = {found[0].replace(a, '<A>')}")
-        print(json.dumps({"imported": sorted(imported), "missing": missing, "fixed": sorted(set(fixed))}))
+        print(json.dumps({"imported": sorted(imported), "missing": missing, "fixed": sorted(set(fixed)),
+                          "unread": sorted(set(unread))}))
 
 
 def check_paths(pythons):
-    imported, missing, fixed = set(), {}, set()
+    imported, missing, fixed, unread = set(), {}, set(), set()
     for python in pythons:
         done = subprocess.run([python, "-I", "-B", __file__, "--scan"], capture_output=True, text=True,
                               stdin=subprocess.DEVNULL)
@@ -92,18 +122,26 @@ def check_paths(pythons):
             sys.exit(f"The scan under {python} failed:\n{done.stderr[-2000:]}")
         out = json.loads(done.stdout.splitlines()[-1])
         imported |= set(out["imported"])
-        missing |= out["missing"]
+        missing |= {name: f"{error} (under {python})" for name, error in out["missing"].items()}
         fixed |= set(out["fixed"])
-    for name in sorted(set(missing) - imported):
-        print(f"not imported by any Python here, so not checked: {name} ({missing[name]})")
+        unread |= set(out["unread"])
+    failed = sorted(set(missing) - imported - set(SKIP))
+    for name in sorted(set(missing) & set(SKIP) - imported):
+        print(f"skipped: {name}, because {SKIP[name]} ({missing[name]})")
+    for name in failed:
+        print(f"NOT IMPORTED: {name}: {missing[name]}")
+    for line in sorted(unread):
+        print(f"COULD NOT READ: {line}")
     for line in sorted(fixed):
         print(f"FIXED AT IMPORT: {line}")
     assert imported, "no module imported"
+    assert not failed, f"{len(failed)} modules could not be imported, so their paths were not checked"
+    assert not unread, f"{len(unread)} values could not be read"
     assert not fixed, f"{len(fixed)} paths were fixed at import"
     print(f"State paths: {len(imported)} modules imported, and every path they hold is worked out when it is used.")
 
 
-def entry_points():
+def runner_entries():
     """Each (python, file, args) that scripts/release-checks runs, read from its run lines."""
     text = (ROOT / "scripts/release-checks").read_text()
     found = []
@@ -114,10 +152,30 @@ def entry_points():
     return found
 
 
+def entry_points():
+    """Every check entry point: the runner's, plus each one found by reading the desktop modules."""
+    found = runner_entries()
+    python_of = {file: python for python, file, _ in found}
+    for path in sorted(DESKTOP.glob("*.py")):
+        file = f"desktop/{path.name}"
+        tree = ast.parse(path.read_text())
+        flags = sorted({node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                        and isinstance(node.value, str) and re.fullmatch(r"--check[\w-]*", node.value)})
+        main = [node for node in tree.body if isinstance(node, ast.If) and "__main__" in ast.dump(node.test)]
+        calls_check = any(isinstance(node, ast.Name) and node.id in ("check", "_check", "_self_check")
+                          for block in main for node in ast.walk(block))
+        python = python_of.get(file, "SYS_PY")
+        found += [(python, file, [flag]) for flag in flags]
+        if calls_check and not flags and file not in python_of:
+            found.append((python, file, []))
+    unique = {(file, tuple(args)): (python, file, args) for python, file, args in found if file not in EXEMPT}
+    return list(unique.values())
+
+
 def check_guard(py, sys_py, only=()):
     """Run each check entry point started the wrong way, and see it refuse at once and write nothing."""
     entries = [e for e in entry_points() if not only or f"{e[1]} {' '.join(e[2])}".strip() in only]
-    assert entries, "no check entry point was found in scripts/release-checks"
+    assert entries, "no check entry point was found"
     unguarded = sorted({file for _, file, _ in entries
                         if "refuse_real_state()" not in (ROOT / file).read_text()})
     assert not unguarded or only, f"check entry points that do not call desk.refuse_real_state(): {unguarded}"
@@ -130,8 +188,12 @@ def check_guard(py, sys_py, only=()):
         os.chdir(good)
         for name in [n for n in os.environ if n.startswith("GIT_") or n == "CLAUDE_PROJECT_DIR"]:
             del os.environ[name]
+        os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        # The bus case names a socket that does not exist in the real runtime folder, so a check that fails to refuse
+        # cannot reach the owner's bus.
         cases = {"the real HOME": ("HOME", "decoy-home"), "CLAUDE_PROJECT_DIR set": ("CLAUDE_PROJECT_DIR", "decoy-project"),
-                 "a working folder outside scratch": ("cwd", "decoy-work")}
+                 "a working folder outside scratch": ("cwd", "decoy-work"),
+                 "the owner's user bus": ("DBUS_SESSION_BUS_ADDRESS", "decoy-bus")}
         for python, file, args in entries:
             for case, (name, decoy) in cases.items():
                 folder = Path(scratch, f"{decoy}-{Path(file).stem}-{'-'.join(args)}")
@@ -142,6 +204,8 @@ def check_guard(py, sys_py, only=()):
                     env["HOME"] = str(folder)
                 elif name == "CLAUDE_PROJECT_DIR":
                     env[name] = str(folder)
+                elif name == "DBUS_SESSION_BUS_ADDRESS":
+                    env[name] = f"unix:path=/run/user/{os.getuid()}/rook-check-decoy-bus-{os.getpid()}"
                 done = subprocess.run([py if python == "PY" else sys_py, str(ROOT / file), *args], env=env,
                                       cwd=folder if name == "cwd" else good, capture_output=True, text=True,
                                       stdin=subprocess.DEVNULL)
@@ -151,7 +215,7 @@ def check_guard(py, sys_py, only=()):
                 if done.returncode == 0 or not lines or not lines[-1].startswith("Check refused:"):
                     problems.append(f"{label} with {case} did not refuse (exit {done.returncode}): "
                                     f"{lines[-1] if lines else 'no output'}")
-                elif str(folder) not in lines[-1] and name != "CLAUDE_PROJECT_DIR":
+                elif name in ("HOME", "cwd") and str(folder) not in lines[-1]:
                     problems.append(f"{label} with {case} refused without naming {folder}: {lines[-1]}")
                 if wrote:
                     problems.append(f"{label} with {case} wrote {wrote[:3]} into the decoy")

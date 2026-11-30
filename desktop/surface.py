@@ -6,7 +6,7 @@ device cannot point Rook at another machine. Each call carries the token as a be
 Any failure answers None or False: a surface that is slow, gone or wrong costs a turn its screen context, never the
 turn. Nothing here logs, and the token never shows in a Surface's repr.
 
-The standard library only. Run the check: python desktop/surface.py --check
+The standard library only. Run the check: scripts/release-checks surface
 """
 
 from __future__ import annotations
