@@ -2750,9 +2750,9 @@ def work_command(argv):
                               "number: " + "; ".join(f"{e['id']}: {e.get('name') or e.get('wish')}" for e in mine) + ".")
                     entry = mine[0]
                 elif command == "update" and by.startswith("thread "):  # The name on its brief's first line.
-                    name = " ".join(words).strip().rstrip(".").strip().casefold()
+                    name = work.name_form(" ".join(words)).casefold()
                     mine = [e for e in data["entries"] if e["thread"] == thread and e["state"] != "dropped"]
-                    named = [e for e in mine if (e.get("name") or "").casefold() == name]
+                    named = [e for e in mine if work.name_form(e.get("name")).casefold() == name]
                     if len(named) != 1:
                         listed = [e for e in mine if work.is_open(e)]
                         leave(("This thread has no entry with that name." if not named else
@@ -5011,6 +5011,13 @@ def check():
             listed = work.load(named_state / "rook/work.json")["entries"]
             assert moved.returncode == 0 and [e["state"] for e in listed] == ["live", "drafted"], (moved, listed)
             assert as_thread(["no such name", "--state", "running"]).returncode
+            # A name ending in several periods is stored and looked up by one rule.
+            with work.changing(named_state / "rook/work.json") as data:
+                work.add(data, {"wish": "wait", "name": work.marked("New work on Rook's list: Wait for it..."),
+                                "project": "rook", "thread": test_fable}, "rook", time.time())
+            dotted = as_thread(["Wait for it...", "--state", "running"])
+            assert dotted.returncode == 0, dotted
+            listed = work.load(named_state / "rook/work.json")["entries"][:2]
             # relay.py status: four parts, each always shown, from the records alone.
             now = time.time()
             listed[1]["state"] = "running"

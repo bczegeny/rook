@@ -145,7 +145,7 @@ def change(entry, fields, by, now):
         if key == "link":
             entry["links"] = [link for link in entry.get("links") or () if link != value] + [value]
         elif key in ("brief", "name"):  # A name stays as written, so the thread's exact match still finds it.
-            entry[key] = value.strip() if key == "name" else value
+            entry[key] = name_form(value) if key == "name" else value
         else:
             entry[key] = one_line(value) if isinstance(value, str) else value
     if entry["state"] != "waiting" and "waits_on" not in fields:
@@ -189,14 +189,17 @@ SAID = re.compile(r"^[^\n]*?\bsaid: [\"“](.+)[\"”][ \t]*$", re.M | re.I)
 DONE_MEANS = re.compile(r"\bDone means: ([^\n]+)")
 
 
+def name_form(text):
+    """A work name in the one form it is kept and looked up by: as written, without the white space around it and the
+    periods that end it."""
+    return str(text or "").strip().rstrip(".").rstrip()
+
+
 def marked(message):
-    """The name on a brief's "New work on Rook's list: <name>." line, as written but for one trailing period: "" when
-    the line has none, None without the line."""
+    """The name on a brief's "New work on Rook's list: <name>." line, in name_form: "" when the line has none, None
+    without the line."""
     found = NEW_WORK.search(str(message or ""))
-    if not found:
-        return None
-    name = (found[1] or "").strip()
-    return name[:-1].rstrip() if name.endswith(".") else name
+    return None if not found else name_form(found[1])
 
 
 def handoff(message):
