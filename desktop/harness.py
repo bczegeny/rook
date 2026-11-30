@@ -308,9 +308,30 @@ class Harness(ABC):
     narrate_beats = False  # Opt-in: prompt allows brief spoken beats between later tool calls.
     heard = 0  # Monotonic timestamp of the last message received from the agent.
     rook_prefix = False  # True when the agent lists Rook's skills as rook:<name>. Otherwise they go by bare name.
+    rendered_skills = None  # Rook's skills folder as this agent reads it, set by command().
 
     def __init__(self, model=None, effort=None):
         self.model, self.effort = model or self.model, effort or self.effort
+
+    def preload(self):
+        """The setup turn's skill bodies: Rook's delegate skill as this agent reads it, and the person's own workspace
+        skill when there is one. A restart loses every skill body read, so the session starts with these two and the
+        agent saves a tool round trip. The frontmatter stays out: the agent's skill list already gives it. The
+        skills' reference files are not preloaded."""
+        skills = [(f"{'rook:' if self.rook_prefix else ''}delegate",
+                   self.rendered_skills and Path(self.rendered_skills) / "delegate/SKILL.md"),
+                  (f"{'rook-user:' if self.rook_prefix else ''}workspace", rook_skills_dir() / "workspace/SKILL.md")]
+        bodies = []
+        for name, path in skills:
+            try:
+                text = path.read_text() if path else None
+            except OSError:
+                text = None
+            if text:
+                body = re.sub(r"\A---\n.*?\n---\n", "", text, count=1, flags=re.S).strip()
+                bodies.append(f"--- The {name} skill, from {path.parent} ---\n{body}\n--- End of the {name} skill ---")
+        return ("\n\nThese skills are loaded already, so do not load them again.\n\n" + "\n\n".join(bodies)
+                if bodies else "")
 
     def ready(self):
         """Return None when the agent can start, or one short sentence on why it cannot."""
@@ -436,6 +457,8 @@ class Claude(Harness):
         except OSError as exc:
             print(f"claude: write_claude_files failed ({type(exc).__name__})", file=sys.stderr)
             settings_path, custom_plugin = None, None
+        owned = owned_plugin(plugin_dir)
+        self.rendered_skills = Path(owned) / "skills"
         return [
             "claude", "-p", "--model", self.model, "--effort", self.effort,
             # The overlay answers every permission request that the mode leaves.
@@ -451,7 +474,7 @@ class Claude(Harness):
             "--include-partial-messages",
             "--append-system-prompt", prompt, "--session-id", session,
             # Rook's own skills, from skills/ (with rook:wow added only when --wow is active), naming the owner.
-            "--plugin-dir", str(owned_plugin(plugin_dir)),
+            "--plugin-dir", str(owned),
             # The owner's custom skills live in ~/.config/rook/skills and load as rook-user:<name>.
             *(["--plugin-dir", str(custom_plugin)] if custom_plugin else []),
             # Hide user coding skills and plugins while keeping user hooks such as DCG.

@@ -501,6 +501,7 @@ class Antigravity(Harness):
         url = servers.get("t3", {}).get("url")
         self.t3_url = url if url and signed_in(url) else None
         home = antigravity_home.build(wow="wow" in self.servers)
+        self.rendered_skills = home / "config/plugins/rook/skills"
         eager = {spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers()}  # Active plugins' tool servers.
         clear()
         # Rook's servers go in the private mcp_config.json, the one place where agy takes which tools it declares

@@ -652,6 +652,7 @@ class Codex(Harness):
         if self.home is not None:
             clear(self.home)
         self.home = build_home(self.servers, denied=self.denied, mode=self.mode)
+        self.rendered_skills = self.home / "skills"
         return ["env", f"CODEX_HOME={self.home}", f"BROWSER={desk.false_exe()}",
                 "codex", "app-server", "--listen", "stdio://"]
 

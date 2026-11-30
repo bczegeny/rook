@@ -190,6 +190,7 @@ class Pi(Harness):
 
     def command(self, prompt, servers, session, plugin, denied):
         folders = skill_dirs(desk.runtime_dir() / "rook-pi/skills", wow="wow" in servers)
+        self.rendered_skills = folders[0]
         home = agent_home(desk.runtime_dir() / "rook-pi/agent")
         own = person_settings()
         model = self.chosen or (f"{own['defaultProvider']}/{own['defaultModel']}"

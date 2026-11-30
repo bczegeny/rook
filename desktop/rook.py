@@ -3155,7 +3155,7 @@ class Companion:
                  **{spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers() if spec["name"] in servers}}
         later = ((["the render tools show_diagram and clear_scene"] if uv else [])
                  + (["the other T3 tools"] if t3 else []) + (["the other wow game-data tools"] if game else []))
-        setup = self.name_skills(self.harness.setup(start, later, self.game))
+        setup = self.name_skills(self.harness.setup(start, later, self.game)) + self.harness.preload()
         if replay:
             setup += (f"\n\nYour recent conversation with {OWNER}, as text, oldest first, for continuity:\n\n"
                       + "\n\n".join(replay) + "\n\nThen reply ready.")
@@ -9938,6 +9938,39 @@ def check_agent():
                     await c.submit("Sixth turn.", source="spoken")
                     sixth = turn_text(kind, written)
                     assert "\n- Omarchy Agent | notes | m1 | t1 | snoozed\n" in sixth and "out of date" not in sixth, sixth
+                # The setup turn carries the delegate skill as each agent reads its own rendered copy, and the person's
+                # workspace skill, both with no frontmatter. No tool call loads them.
+                def strings(value):
+                    if isinstance(value, str):
+                        yield value
+                    elif isinstance(value, (dict, list)):
+                        for item in value.values() if isinstance(value, dict) else value:
+                            yield from strings(item)
+                workspace_md = harness.rook_skills_dir() / "workspace/SKILL.md"
+                workspace_md.parent.mkdir(parents=True, exist_ok=True)
+                workspace_md.write_text("---\nname: workspace\ndescription: Test Owner's setup, front.\n---\n\n"
+                                        "# Workspace\n\nMachine oak runs the dashboards project.\n")
+                antigravity_home.build = lambda wow=False: antigravity_home.skills(
+                    antigravity_home.HOME / "config/plugins/rook/skills", wow) or antigravity_home.HOME
+                own_words = {"claude": "select:mcp__t3__t3_thread_list", "antigravity": "`mcp_t3_t3_thread_list`",
+                             "codex": "on the `t3` MCP server", "pi": "from a codemode script by that name"}
+                for kind in ("claude", "antigravity", "codex", "pi"):
+                    c, _, _ = await start_session(kind)
+                    setup = "\n".join(strings(c.check_setup))
+                    rendered = (c.harness.rendered_skills / "delegate/SKILL.md").read_text()
+                    body = rendered.split("\n---\n", 1)[1].strip()
+                    assert body in setup and own_words[kind] in body, kind
+                    assert "\nname: delegate\n" not in setup and "Test Owner's setup, front." not in setup, kind
+                    assert "# Workspace\n\nMachine oak runs the dashboards project." in setup, kind
+                    assert ("--- The rook:delegate skill, from " in setup) is (kind == "claude"), kind
+                    assert "do not load them again" in setup and "--- End of the workspace skill" in setup.replace(
+                        "rook-user:", ""), kind
+                workspace_md.unlink()
+                c, _, _ = await start_session("antigravity")
+                setup = "\n".join(strings(c.check_setup))
+                assert "workspace skill, from" not in setup and "--- The delegate skill, from " in setup
+                antigravity_home.build = lambda wow=False: (antigravity_home.HOME / "config").mkdir(
+                    parents=True, exist_ok=True) or antigravity_home.HOME
                 # The roster's refresh waits while the owner uses Rook or the game has focus.
                 c.__dict__.update(pending_turns=set(), cut_waiting=None, voice_id=None, recording=False,
                                   talking=lambda: False, capture_finished=asyncio.Event(), stopping=lambda: False)
