@@ -197,8 +197,10 @@ relay.py restart [--timeout DURATION] [--reason TEXT]
                             shell timeout. It prints blockers at most once a minute and exits non-zero without
                             restarting after the limit (9m by default). A stopped Rook starts. A restart
                             asked for while another waits joins it, so Rook restarts once. On Linux, one asked
-                            for while Rook is already stopping or starting joins that restart too; on a Mac,
-                            which does not report that, it restarts Rook once more.
+                            for while Rook is already stopping joins that stop too. One asked for while Rook is
+                            starting waits for it, then asks for a restart of its own. On a Mac, which reports
+                            neither, it restarts Rook once more. A copy with no git checkout joins no other
+                            restart: it waits, then has its own.
 relay.py update --check     Print the installed version and the newest one on GitHub. It changes nothing.
 relay.py update [TAG|COMMIT]
                             Update an installed Rook: fetch its source, move the checkout to the newest
