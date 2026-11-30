@@ -30,8 +30,9 @@ PROCESSES = (
     ("wow/gamedata.py", "the game tool server", "restart"),
 )
 # Files that run as a new process for each use, so the next use loads the code on disk. relay.py loads the game part's
-# commands for each command, and plugin_loader reads both files' text afresh at each call.
-PER_USE = ("desktop/relay.py", "wow/relay_commands.py")
+# commands for each command, and plugin_loader reads both files' text afresh at each call. Antigravity runs
+# antigravity_home.py's guard as a new process for each tool call.
+PER_USE = ("desktop/relay.py", "wow/relay_commands.py", "desktop/antigravity_home.py")
 # Paths that are not modules, first match first. The step is a step, or the modules that cache those files, and then
 # the step is what each process that loads one of them needs. A path that matches no row needs a restart.
 FILES = (
@@ -469,7 +470,7 @@ def check():
             continue  # The game plugin is local; a checkout without it has no game tool server.
         found = reach(entry, base)
         for script in sorted(found.scripts):
-            imported = script.removesuffix(".py").replace("/", ".") in found.tried or script in found.reached
+            imported = script.removesuffix(".py").replace("/", ".") in found.tried  # Such as wow.game, a package module.
             if script not in known and not imported:
                 raise AssertionError(f"{label} names {script}, which PROCESSES and PER_USE do not list. Add it, with "
                                      "the step that loads its new code.")
