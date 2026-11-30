@@ -5711,12 +5711,12 @@ class Companion:
             self.clear_held_notice("focus")
         return {"held": self.held_items(mail), "mailbox": mail is not None}
 
-    def handing_over(self, event, urgent=False):
-        """After an await on a hand-over, delivery()'s answer with dark, a hold, a busy Rook and the speech gap read
-        again. None lets the turn go. Else what deliver() does with it: "dark" holds it with the rest, True tries it
-        again later."""
-        answer, reason = delivery(event, urgent, **self.dark_states(), busy=bool(self.busy_with(quiet=True)),
-                                  gap=bool(self.speech_gap()))
+    def handing_over(self, event, urgent=False, read=True):
+        """After an await on a hand-over, delivery()'s answer with dark and a hold read again, and after a read that
+        let the owner come in, a busy Rook and the speech gap too. None lets the turn go. Else what deliver() does with
+        it: "dark" holds it with the rest, True tries it again later."""
+        answer, reason = delivery(event, urgent, **self.dark_states(), **(
+            {"busy": bool(self.busy_with(quiet=True)), "gap": bool(self.speech_gap())} if read else {}))
         return None if answer == "deliver" else "dark" if reason == "dark" else True
 
     def dark_states(self):
@@ -8701,7 +8701,7 @@ class Companion:
         if items or back:
             text, told, owed = await self.news_turn(items, back)
         # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over.
-        if self.handing_over(batch[0][1][0]) is not None:
+        if self.handing_over(batch[0][1][0], read=read) is not None:
             self.inbox.requeue_first(rest)
             return "yield"
         if items or back:
@@ -8818,7 +8818,7 @@ class Companion:
             answer = await self.present(item["path"], item.get("title") or "", "thread")
             if not answer.get("ok"):
                 return False
-            if (stop := self.handing_over(event)) is not None:  # Dark or a hold began while the viewer opened.
+            if (stop := self.handing_over(event, read=False)) is not None:  # Dark or a hold began while it opened.
                 return stop
             what = f"\"{item['title']}\"" if item.get("title") else os.path.basename(item["path"])
             render = relay.settings.render  # Rook's own words fill in. The thread's title, path and note pass as they are.
@@ -8844,7 +8844,7 @@ class Companion:
                 delivered()
                 return False  # No turn was submitted, so no row may name the owner's last one.
             told, work_ids = await self.with_work(event, text, extra)
-            if (stop := self.handing_over(event)) is not None:  # The owner, dark or a hold came in meanwhile.
+            if (stop := self.handing_over(event, read=work_ids is not None)) is not None:  # Dark, a hold or the owner.
                 return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note)
             delivered()  # Only now is the outcome marked as reported, so a restart before this repeats it.
@@ -8876,7 +8876,7 @@ class Companion:
                     f"with one more short sentence that says so, and that {OWNER} can add it by running "
                     "install/install.sh --voice-model yes.")
             told, work_ids = await self.with_work(event, text, extra)
-            if (stop := self.handing_over(event, media.is_urgent(event, text, extra))) is not None:  # As above.
+            if (stop := self.handing_over(event, media.is_urgent(event, text, extra), work_ids is not None)) is not None:
                 return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note,
                               inbox_entries=[(arrived, event, text)] if arrived is not None else ())
