@@ -795,7 +795,7 @@ def starter_command(argv):
     if general and tool != "t3":
         sys.exit("A general starter set needs T3 Code. Give --orchestrator t3, or leave out --general.")
     folder = starter_folder(project, saved, exists=not dry)
-    general = projects_folder_in_force(saved)[0] if general else None
+    general = os.path.expanduser(projects_folder_in_force(saved)[0]) if general else None
     try:
         chosen = starter_pick(sid, have)
     except ValueError as error:
@@ -1073,7 +1073,7 @@ def onboard_command(argv):
         for m in (choices["main-project"] or "").split(",") if m.strip()))
     if general and (orchestrator != "t3" or not starters or len(mains) != 1):
         sys.exit("--general needs T3 Code, --starters and one --main-project, the project that holds the general set.")
-    general = (folder or projects_folder_in_force(saved)[0]) if general else None
+    general = os.path.expanduser(folder or projects_folder_in_force(saved)[0]) if general else None
     have = models.available(CATALOG)
     try:
         picks = {sid: starter_pick(sid, have) for sid in starters}
