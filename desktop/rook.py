@@ -1566,9 +1566,10 @@ def restart_cuts(started):
 def take_restart_note():
     """Read the restart note once and delete it. A note older than ten minutes would explain the wrong restart."""
     try:
-        fresh = time.time() - RESTART_NOTE.stat().st_mtime <= 600
-        note = RESTART_NOTE.read_text(errors="replace").strip()[:20000] if fresh else ""
-        RESTART_NOTE.unlink()
+        with relay.restart_note_lock():  # So a note written as this start reads is never read and deleted half done.
+            fresh = time.time() - RESTART_NOTE.stat().st_mtime <= 600
+            note = RESTART_NOTE.read_text(errors="replace").strip()[:20000] if fresh else ""
+            RESTART_NOTE.unlink()
     except OSError:
         note = ""
     return note
@@ -10212,6 +10213,40 @@ def check_restart():
                 for f in (cli_note, sys_log):
                     f.unlink()
                 await start_rook()
+                # Restart notes: a shorter note that occurs inside an earlier one is still a note of its own, and
+                # writers that run at the same moment each keep their note, with no error.
+                note_file.unlink(missing_ok=True)
+                relay.write_note("Deployed the viewer fix, then the overlay.")
+                relay.write_note("the overlay")
+                said = note_file.read_text()
+                assert said == "Deployed the viewer fix, then the overlay.\n\nthe overlay", said
+                note_file.unlink()
+                writers = [await asyncio.create_subprocess_exec(
+                    _desk.python_exe(), str(ROOT / "desktop/relay.py"), "note", f"Parallel note {i}.",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=cli_env()) for i in range(12)]
+                said = [await asyncio.wait_for(w.communicate(), 20) for w in writers]
+                assert all(w.returncode == 0 for w in writers), [(w.returncode, e.decode()) for w, (_, e) in zip(writers, said)]
+                text = cli_note.read_text()
+                assert all(text.count(f"Parallel note {i}.") == 1 for i in range(12)), text
+                cli_note.unlink()
+                # The same, closer together: eight writers at once, 25 notes each.
+                errors = []
+
+                def write_many(k):
+                    for n in range(25):
+                        try:
+                            relay.write_note(f"Writer {k} note {n}.")
+                        except BaseException as error:  # write_note leaves through sys.exit on an error.
+                            errors.append(repr(error))
+                busy_writers = [threading.Thread(target=write_many, args=(k,)) for k in range(8)]
+                for w in busy_writers:
+                    w.start()
+                for w in busy_writers:
+                    w.join()
+                text = note_file.read_text()
+                lost = [f"Writer {k} note {n}." for k in range(8) for n in range(25) if f"Writer {k} note {n}." not in text]
+                assert not errors and not lost, (errors[:3], len(lost))
+                note_file.unlink()
                 # A joined request that gives up leaves the restart alone, and is not reported.
                 ask_head = c.restart_request("ask", json.dumps({"id": "head", "who": "terminal", "reason": "r1"}))
                 quit_join = c.restart_request("ask", json.dumps({"id": "quits", "who": "terminal", "reason": "r2"}))

@@ -4114,22 +4114,40 @@ def check_herdr():
     print("Relay herdr and pi: all checks passed.")
 
 
+def restart_note_lock():
+    """Hold the restart note's lock, as work.changing does for the work list: relay.py note, a restart that joins and
+    Rook's own stop all write the note, and a start reads it. Use it in a with statement."""
+    import contextlib
+    import fcntl
+
+    @contextlib.contextmanager
+    def held():
+        desk.ensure_dir(RESTART_NOTE.parent)
+        with os.fdopen(os.open(RESTART_NOTE.with_name("rook-restart-note.lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+    return held()
+
+
 def write_note(text):
     """Leave the restart note atomically, private to the owner. A fresh note that no start has read yet is kept, and this
-    one is added after it."""
+    one is added after it, whole. One writer at a time, each through a temporary file of its own."""
+    import tempfile
+    temp = None
     try:
-        if time.time() - RESTART_NOTE.stat().st_mtime <= 600 and (unread := RESTART_NOTE.read_text().strip()):
-            text = unread if text.strip() in unread else f"{unread}\n\n{text}"  # A note is told once.
-    except OSError:
-        pass
-    temp = RESTART_NOTE.with_suffix(".tmp")
-    try:
-        desk.ensure_dir(RESTART_NOTE.parent)
-        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as note:
-            os.fchmod(note.fileno(), 0o600)
-            note.write(text)
-        temp.replace(RESTART_NOTE)
+        with restart_note_lock():
+            try:
+                if time.time() - RESTART_NOTE.stat().st_mtime <= 600 and (unread := RESTART_NOTE.read_text().strip()):
+                    text = f"{unread}\n\n{text}"
+            except OSError:
+                pass
+            fd, temp = tempfile.mkstemp(dir=RESTART_NOTE.parent, prefix=f".{RESTART_NOTE.name}.")  # Mode 0600.
+            with os.fdopen(fd, "w") as note:
+                note.write(text)
+            os.replace(temp, RESTART_NOTE)
     except OSError as error:
+        if temp:
+            Path(temp).unlink(missing_ok=True)
         sys.exit(f"Could not write the restart note at {RESTART_NOTE}: {error}")
 
 
@@ -4357,7 +4375,8 @@ def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None,
             if ask_rook("restart status", wait=5) is not None:
                 return "restarted", "Rook is back, and it started after this request, so it runs the new code."
             if unit_state("rook.service") in ("inactive", "failed") and not unit_queued("rook.service"):
-                return None, "Rook stopped, and no start follows, so restart starts it."  # A plain stop.
+                # A plain stop. "noted": this request's note is in the restart note already, so the caller adds no copy.
+                return "noted", "Rook stopped, and no start follows, so restart starts it."
             if time.monotonic() - started >= timeout:
                 sys.exit(f"Gave up after {span(timeout) if timeout >= 60 else f'{round(timeout)} seconds'}: Rook "
                          "stopped and did not answer again. Run relay.py restart again to start it.")
@@ -4656,7 +4675,7 @@ def restart_command(argv, note=None):
         utter(waited, flush=True)
         if token == "restarted":
             return
-        if note:
+        if note and token != "noted":
             write_note(note)
         if desk.IS_MAC:
             rc, detail = desk.service_restart(try_only=False)
@@ -4665,7 +4684,7 @@ def restart_command(argv, note=None):
             done = subprocess.run([SYSTEMCTL, "--user", "restart", "rook.service"], capture_output=True, text=True)
             rc, detail, mgr = done.returncode, (done.stderr or done.stdout or "").strip(), "systemctl"
         if rc:
-            if token:
+            if token and token != "noted":
                 ask_rook("restart cancel", json.dumps({"id": token}), wait=5)
                 active[0] = None
             leave(f"{mgr} could not restart Rook: {detail}" if detail else f"{mgr} could not restart Rook.")
