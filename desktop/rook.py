@@ -8200,6 +8200,8 @@ class Companion:
                 self.delivering = False
             if keep == "held":  # A focus holds a thread's show. Its kept entry stays, and release_shows queues it.
                 continue
+            if keep == "along":  # His own turn took it. Its kept row stays until he hears that turn, in heard_check.
+                continue
             if keep == "yield":  # An urgent turn or a blocked agent arrived while this routine turn waited.
                 self.inbox.requeue_first([(arrived, item)])
                 self.inbox.promote(ahead)
@@ -8346,7 +8348,7 @@ class Companion:
                     if why:
                         self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
                                  along=True)
-                    return False
+                    return "along"
                 if answer == "drop" and reason != "stale":  # A nudge: the next quiet moment brings it again.
                     return False
                 if reason == "stale":  # A game event that waited too long, itself or in the queue, never blocks the rest.
@@ -15008,16 +15010,23 @@ def check_mailbox():
         call[0] = []
         await until(lambda: "A note about the voice." in sent[-1])
         await answered()
-        # News he did not hear to its end, because a stop cut the answer, goes back and is told the usual way.
+        # News he did not hear to its end, because a stop cut the answer, goes back and is told the usual way. The turn
+        # delivery had went along, and its kept row stays until he hears it, so a restart before then still tells it.
         call[0] = [{"binary": "chromium"}]
         await c.request("tell t-cut", "The cut news.")
-        await until(by("microphone"))
+        await until(lambda: by("microphone")() and c.deliver_head[1][1] == "The cut news.")
         await c.submit("What's up?", source="spoken")
-        assert "The cut news." in sent[-1], sent[-1]
+        assert "The cut news." in sent[-1] and c.deliver_head is None, sent[-1]  # The head went along.
         await answered("The cut thread finished.\n\nDetails.", cut=True)
-        await until(lambda: [item[0] for _, item in [*([c.deliver_head] if c.deliver_head else []),
-                                                     *c.inbox.entries()]] == ["inbox"])
+        await until(lambda: by("microphone")() and c.deliver_head[1][1] == "The cut news.")  # Back, and held again.
         assert [entry["event"] for entry in c.inbox.kept] == ["inbox"], c.inbox.kept  # Its kept row stays.
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        c = companion()  # Rook restarts before the call ends.
+        c.microphone_busy, c.held_item_visible_seconds = mic, 0
+        c.show = lambda state, **fields: marks.append(fields["waiting"]) if "waiting" in fields else None
+        c.inbox.restore()
+        task = asyncio.create_task(c.deliver(), name="deliver")
         call[0] = []
         await until(lambda: "The cut news." in sent[-1] and "waited while a call held" not in sent[-1])
         await answered("The cut thread finished.")
