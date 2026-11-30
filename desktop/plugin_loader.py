@@ -20,7 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 BUNDLED = ROOT / "plugins"
 SCHEMA = 1
-SNAPSHOT_REVISION = 3  # The snapshot's own shape, apart from SCHEMA, which guard_policy.json shares.
+SNAPSHOT_REVISION = 4  # The snapshot's own shape, apart from SCHEMA, which guard_policy.json shares.
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}\Z")
 COMMAND = re.compile(r"[a-z][a-z0-9-]{0,39}\Z")
 SERVER = re.compile(r"[a-z][a-z0-9]{0,39}\Z")  # No underscore: the guard splits mcp_<server>_<tool> on it.
