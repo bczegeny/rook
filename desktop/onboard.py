@@ -98,7 +98,8 @@ BUILD_BRIEF = ("You are Rook's build thread, set up during onboarding. Rook is {
                "before a job that may run over a minute or load the graphics card. Keep tests headless: open no "
                "window, play no sound, and never use the microphone. Point every test at scratch folders, never at "
                "{owner}'s own settings or data, and delete the scratch files when done. After a change is live, "
-               "restart Rook safely with {python} {root}/desktop/relay.py restart, which waits for a quiet moment."
+               "restart Rook safely with {python} {root}/desktop/relay.py restart, which waits for a quiet moment. "
+               "For each request from Rook, report back as {root}/docs/build-thread.md says."
                "{subagents} Reply with one line that you are ready.")
 BUILDER_TITLE = "Rook builder"
 # The T3 Code providers a build thread can start on, and each one's effort option, from the catalog.

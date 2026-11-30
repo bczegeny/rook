@@ -131,11 +131,15 @@ relay.py work add WISH --project NAME [--machine NAME] [--thread ID] [--title TI
                             the watcher marks it sent when the send names the thread, or a new thread with the
                             same title. Prints the entry's number. A thread's own add needs no --thread. --role
                             also prints the model to launch with, as relay.py models pick does.
-relay.py work update [ID] [--state STATE] [--waits TEXT] [--news TEXT] [--link URL] [--commit HASH] [--try TEXT]
+relay.py status             What is in flight, in one call, from Rook's own records: what runs, what finished that
+                            ⟦owner⟧ has not heard, what waits on ⟦him⟧, and what Rook holds for delivery. Each part
+                            always prints. It reads no thread and no pull request: inbox does that.
+relay.py work update [ID|NAME] [--state STATE] [--waits TEXT] [--news TEXT] [--link URL] [--commit HASH] [--try TEXT]
                          [--thread ID] [--title TITLE] [--thread-link TEXT] [--done LINE]
                             Change an entry. States: drafted, sent, running, waiting (on ⟦owner⟧, or on --waits),
                             done, live (in use now), and dropped. --try says what ⟦owner⟧ should try or look at.
-                            A thread may leave out ID when it has one entry in progress.
+                            A thread may give the NAME on its brief's first line instead of ID, or leave both out
+                            when it has one entry in progress.
 relay.py work list [--all | --since today|12h|3d]
                             The open entries, in short lines to read aloud: what waits on ⟦owner⟧ first, then what
                             finished, then what runs. It reads no thread. --all lists every entry. --since lists
@@ -2741,8 +2745,20 @@ def work_command(argv):
                     mine = [e for e in data["entries"] if e["thread"] == thread and work.is_open(e) and e["state"] in work.OPEN]
                     if len(mine) != 1:
                         leave("This thread has no entry in progress. Add one with relay.py work add." if not mine else
-                                 f"This thread has entries in progress {', '.join(str(e['id']) for e in mine)}. Give the number.")
+                              "This thread has entries in progress. Give the name on the brief's first line, or the "
+                              "number: " + "; ".join(f"{e['id']}: {e.get('name') or e.get('wish')}" for e in mine) + ".")
                     entry = mine[0]
+                elif command == "update" and by.startswith("thread "):  # The name on its brief's first line.
+                    name = " ".join(words).strip().rstrip(".").strip().casefold()
+                    mine = [e for e in data["entries"] if e["thread"] == thread and e["state"] != "dropped"]
+                    named = [e for e in mine if (e.get("name") or "").casefold() == name]
+                    if len(named) != 1:
+                        listed = [e for e in mine if work.is_open(e)]
+                        leave(("This thread has no entry with that name." if not named else
+                               "This thread has entries with that name. Give the number.")
+                              + ("" if not (named or listed) else " Its entries: " + "; ".join(
+                                  f"{e['id']}: {e.get('name') or e.get('wish')}" for e in (named or listed)) + "."))
+                    entry = named[0]
                 else:
                     leave(f"Give the entry's number, such as relay.py work {command} 7.")
                 if command == "close":
@@ -2769,6 +2785,82 @@ def work_command(argv):
         print(f"{head} It leaves the list. [id {entry['id']}]")
     else:
         print(work.line(entry, now))
+
+
+def status_lines(data, items, roster, watched, builds, held, now):
+    """The four parts of relay.py status, as text. data is the work list, items the open mailbox items, roster the
+    running Rook's roster rows or None, watched the (machine, thread) pairs the watcher follows, builds the build
+    threads' ids, held the answer of Rook's held question as ask_rook gives it, or None when Rook is not running."""
+    def part(title, lines):
+        return f"{title} ({len(lines)}):\n" + "\n".join(lines) if lines else f"{title}: nothing."
+    asking = {(item["machine"], item["thread"]) for item in items if item.get("thread")}
+    rows = {(row["machine"], row["id"]): row for row in roster or ()}
+    shown = work.listing(data, now)
+    running, waiting = [], []
+    for entry in shown:
+        where = (entry["machine"], entry["thread"])
+        if entry["state"] in ("sent", "running") or entry["state"] == "waiting" and work.asks(
+                entry.get("waits_on")) and where not in asking:
+            text, _, number = work.line(entry, now).rpartition(" [id ")
+            if entry["state"] == "waiting":
+                text += " The mailbox holds no open question from its thread."
+            row = rows.get(where)
+            if row and row.get("status") and row["status"] not in watch.BUSY:
+                text += f" Its thread shows {row['status']} since {work.when(row.get('updated_at') or now, now)}."
+            if entry["thread"] and entry["thread"] not in builds and where not in watched:
+                text += " Rook's watcher does not watch its thread."
+            running.append(f"- {text} [id {number}")
+        elif entry["state"] in ("waiting", "drafted"):
+            waiting.append(f"- {work.line(entry, now)}")
+    open_threads = {(e["machine"], e["thread"]) for e in shown if e["state"] in work.OPEN}
+    running += [f"- No open work entry: {row['title'] or row['id']} ({row['project'] or 'no project'}, "
+                f"{row['machine']}), {row['status']}." for key, row in sorted(rows.items())
+                if row.get("status") in watch.BUSY and not row.get("settled") and key not in open_threads]
+    finished = [f"- {work.line(entry, now)}" for entry in sorted(work.unheard(data), key=lambda e: e["finished"])]
+    waiting = [mailbox_line(item, now) for item in items] + waiting
+    if isinstance(held, dict) and held.get("ok") and isinstance(held.get("held"), list):
+        held = held["held"]
+    if held is None:
+        holding = "Held for delivery: they cannot be read now, because Rook is not running."
+    elif isinstance(held, dict) and held.get("timeout"):
+        holding = "Held for delivery: they cannot be read now, because Rook did not answer in time."
+    elif not isinstance(held, list):
+        holding = "Held for delivery: they cannot be read now, because this Rook does not answer that question."
+    else:
+        holding = part("Held for delivery", [
+            f"- {item.get('summary') or item.get('kind') or 'A message'}, since "
+            f"{work.when(item.get('since') or now, now)}. It waits for this: {item.get('reason') or 'unknown'}."
+            for item in held if isinstance(item, dict)])
+    return "\n".join((part("Running", running), part(f"Finished, not yet told to {OWNER}", finished),
+                      part(f"Waiting on {OWNER}", waiting), holding))
+
+
+def mailbox_line(item, now):
+    import mailbox
+    return mailbox.format_line(item, now)
+
+
+def status_command(argv):
+    """What is in flight, from Rook's own records in one call. Each part always prints, so a "nothing" comes from a
+    look, never a guess."""
+    if argv:
+        leave("Usage: relay.py status")
+    import mailbox
+    now = time.time()
+    try:
+        data = work.load()
+    except work.Unreadable as error:
+        leave(str(error))
+    try:
+        items = mailbox.items(states=("open",), now=now)
+    except (mailbox.MailboxError, mailbox.Unavailable) as error:
+        leave(str(error))
+    answer = ask_rook("threads", wait=10)
+    roster = answer["threads"] if answer and answer.get("ok") else None
+    held = ask_rook("held", wait=10)  # Its answer as it came: status_lines tells a list, a time-out and a refusal apart.
+    utter(status_lines(data, items, roster, set(watch.load()), set(active_build_threads().values()), held, now))
+    if roster is None:
+        utter("The thread roster lives in the running Rook, so no thread status shows now.")
 
 
 SMART_TURN_FETCH_SECONDS = 120  # The most the switch-on download may take.
@@ -4820,6 +4912,59 @@ def check():
             assert shutil.which("t3", path=f"{queued_bin}:{os.environ.get('PATH', '')}") == str(queued_bin / "t3")
             went = run_cli(locked_state, ["handoff", "-"], brief_text, path_prefix=queued_bin, cfg_dir=test_cfg)
             assert went.returncode == 0 and went.stdout.startswith("Queued."), (went.stdout, went.stderr)
+            marked_brief = "New work on Rook's list: halo glow.\n\nTest Owner said: \"make the halo glow\"\n" + brief_text
+            went = run_cli(locked_state, ["handoff", "-"], marked_brief, path_prefix=queued_bin, cfg_dir=test_cfg)
+            assert went.returncode == 0 and went.stdout.startswith("Queued.") and "no entry" in went.stderr, went
+            # The fallback of a one-call send adds the entry its brief marks, and a thread keeps it by its name.
+            named_state = Path(folder) / "named"
+            went = run_cli(named_state, ["handoff", "-"], marked_brief, path_prefix=queued_bin, cfg_dir=test_cfg)
+            (entry,) = work.load(named_state / "rook/work.json")["entries"]
+            assert went.returncode == 0 and (entry["name"], entry["wish"], entry["thread"], entry["state"]) == (
+                "halo glow", "make the halo glow", test_fable, "sent"), (went, entry)
+
+            # A T3 send that failed left its draft: the fallback of the same wish takes it over, with no second entry.
+            failed_state = Path(folder) / "failed"
+            with work.changing(failed_state / "rook/work.json") as data:
+                lost = work.add(data, {"wish": "make the halo glow", "project": "rook", "thread": test_fable,
+                                       "machine": entry["machine"]}, "rook", time.time())  # As the child names it.
+                lost["send"], lost["failed"] = "call:s:t:1", True
+            went = run_cli(failed_state, ["handoff", "-"], marked_brief, path_prefix=queued_bin, cfg_dir=test_cfg)
+            (taken,) = work.load(failed_state / "rook/work.json")["entries"]
+            assert went.returncode == 0 and taken["state"] == "sent" and "failed" not in taken, (went, taken)
+
+            def as_thread(args):
+                env = {k: v for k, v in os.environ.items() if k != "ROOK_AGENT"}
+                env.update(XDG_STATE_HOME=str(named_state), T3CODE_THREAD_ID=test_fable, XDG_RUNTIME_DIR=str(iso / "run"),
+                           XDG_CONFIG_HOME=str(test_cfg), XDG_DATA_HOME=str(iso / "data"), XDG_CACHE_HOME=str(iso / "cache"))
+                return subprocess.run([sys.executable, str(SCRIPT), "work", "update", *args], text=True,
+                                      capture_output=True, env=env)
+            with work.changing(named_state / "rook/work.json") as data:
+                work.add(data, {"wish": "tune the dust", "name": "dust tune", "project": "rook", "thread": test_fable},
+                         "rook", time.time())
+            both = as_thread(["--state", "running"])
+            assert both.returncode and "halo glow" in both.stderr and "dust tune" in both.stderr, both
+            moved = as_thread(["Halo glow.", "--state", "live", "--commit", "abc1234"])
+            listed = work.load(named_state / "rook/work.json")["entries"]
+            assert moved.returncode == 0 and [e["state"] for e in listed] == ["live", "drafted"], (moved, listed)
+            assert as_thread(["no such name", "--state", "running"]).returncode
+            # relay.py status: four parts, each always shown, from the records alone.
+            now = time.time()
+            listed[1]["state"] = "running"
+            text = status_lines({"next_id": 3, "entries": listed}, [], [{
+                "machine": watch.local_machine(), "id": test_fable, "status": "completed", "updated_at": now,
+                "title": "Fable", "project": "rook", "settled": False}, {
+                "machine": "oak", "id": "t-x", "status": "running", "updated_at": now, "title": "Other",
+                "project": "dashboards", "settled": False}], set(), {test_fable}, None, now)
+            assert text.startswith("Running (2):\n- rook: tune the dust. Running.") and "Its thread shows completed" in text
+            assert "- No open work entry: Other (dashboards, oak), running." in text, text
+            assert re.search(r"Finished, not yet told to ⟦owner⟧ \(1\):\n- rook( on \S+)?: make the halo glow\. Live since", text), text
+            assert "Waiting on ⟦owner⟧: nothing." in text and "because Rook is not running" in text, text
+            assert "Held for delivery: nothing." in status_lines(work.empty(), [], None, set(), set(), [], now)
+            held = status_lines(work.empty(), [], None, set(), set(), [
+                {"kind": "inbox", "since": now, "reason": "microphone", "summary": "A tell from Designer"}], now)
+            assert "Held for delivery (1):\n- A tell from Designer, since " in held and "this: microphone." in held
+            assert "does not answer that question" in status_lines(work.empty(), [], None, set(), set(), {"ok": False, "error": "x"}, now)
+            assert "did not answer in time" in status_lines(work.empty(), [], None, set(), set(), {"ok": False, "timeout": True, "error": "x"}, now)
 
             # Restart, reload overlay, and daily-restart: guards, older-companion fallback, timeout, and failure cleanup.
             import threading
@@ -5252,7 +5397,7 @@ def handoff_command(argv):
     text = words[0] if words and words[0] != "-" else sys.stdin.read()
     if not (text := text.strip()):
         sys.exit("Give the text as an argument or on stdin.")
-    added_line = None
+    added_line = entry = None
     if wish is not None:
         _, by = work_actor()
         work_fields = {**fields, "wish": wish}
@@ -5268,6 +5413,21 @@ def handoff_command(argv):
             sys.exit(str(error))
         added_line = work_added_line(entry, name_in_brief=False)
         text = f"Work {entry['id']} on Rook's list.\n\n{text}"
+    elif not printed and work.marked(text) is not None and not work.named(text):
+        # The fallback of a one-call send: the brief marks itself new work, and no T3 call shows Rook the send.
+        _, by = work_actor()
+        try:
+            with work.changing() as data:
+                fields = {key: value for key, value in work.from_send(text).items() if value}
+                # The draft of the T3 send that failed just before, with this wish, is this send's: it moves, and no
+                # second entry stands beside it.
+                if entry := work.failed_draft(data, watch.local_machine(), build_thread, fields.get("wish")):
+                    entry.update(fields)
+                    entry.pop("failed")
+                else:
+                    entry = work.add(data, {**fields, "project": "rook", "thread": build_thread}, by, time.time())
+        except (work.Unreadable, OSError) as error:  # The send matters more than its entry: it goes all the same.
+            print(f"Rook's work list is unavailable ({type(error).__name__}), so this send has no entry.", file=sys.stderr)
     py = desk.python_exe()
     # Rook's own words around the brief fill in their owner tokens; the brief itself is the agent's, and stays.
     message = (settings.render(f"Request from Rook, {OWNER}'s desktop voice assistant. {OWNER_START} asked Rook for "
@@ -5280,15 +5440,15 @@ def handoff_command(argv):
                f'needs a restart, tell Rook with: {py} {SCRIPT} tell "<result>". Name the work in '
                "plain words and never write a work number in notes or tells that Rook reads. If the request "
                f"names a work number on Rook's list, keep it current: run {py} {SCRIPT} work update N --state "
-               f'running when you start, and work update N --state live --commit <hash> --try "<what {OWNER} should '
-               'try>" once it is in use.'))
+               "running when you start, work update N --state done --commit <hash> before the note or the tell, "
+               f'and work update N --state live --try "<what {OWNER} should try>" once it is in use.'))
     import journal
     key = journal.handoff_key()
     if not printed:  # The t3 command keys nothing itself, so this key only names the send in Rook's record.
         key = "cli-" + key.removeprefix("rook-")
     # Rook's record of the send, before it can go out: a restart before its outcome looks for it in the thread.
     record_send(journal.intend, journal.CLIENT, key, "handoff" if printed else "t3 thread send", watch.local_machine(), build_thread,
-                work=entry["id"] if wish is not None else work.named(text),
+                work=entry["id"] if wish is not None or entry else work.named(text),
                 description=handoff_description(wish or text), text_digest=journal.digest(message), brief=message)
     if not printed and (number := work.named(text)):  # The brief --print framed for this work goes this way instead.
         record_send(lambda conn: conn.execute(
@@ -5315,7 +5475,8 @@ def handoff_command(argv):
     record_send(journal.settle, journal.CLIENT, key, "landed", delivery or "sent")
     try:  # Rook sees no T3 send in this command, so its draft for the build thread is marked sent here.
         with work.changing() as data:
-            work.thread_sent(data, watch.local_machine(), build_thread, None, delivery, time.time(), work.named(text))
+            work.thread_sent(data, watch.local_machine(), build_thread, None, delivery, time.time(),
+                             entry["id"] if entry else work.named(text))
     except (work.Unreadable, OSError):  # The send went out: a work list that cannot be written must not hide that.
         pass
     print({"started": "Sent. The build thread was idle and started on it.",
@@ -6724,6 +6885,8 @@ def main():
         return mailbox_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "work":
         return work_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "status":
+        return status_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "ask":
         return ask_command(sys.argv[1:])
     if len(sys.argv) >= 2 and sys.argv[1] == "show":
