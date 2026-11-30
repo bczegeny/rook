@@ -5,6 +5,7 @@ import asyncio
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import hashlib
 import json
 import secrets
 import math
@@ -121,6 +122,11 @@ PERSONALITY_LIMIT = 20000  # Characters, the SOUL.md cap in OpenClaw and Hermes.
 # The owner's routing and model choices, placed in context at session start and again after the file changes.
 MODEL_PREFERENCES = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/model-preferences.md")
 MODEL_PREFERENCES_LIMIT = 8000  # Characters. Holds the preferences table many times over; more is cut.
+# The person's own instructions for Rook, an optional file. They join the system prompt at each session start.
+ROOK_AGENTS_MD = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/AGENTS.md")
+# Linux's limit on one command-line argument, its closing NUL included: MAX_ARG_STRLEN, 32 pages of 4 KiB
+# (include/uapi/linux/binfmts.h). Claude Code and Pi take the system prompt as one argument.
+MAX_ARG_STRLEN = 131072
 # The owner's own skills for Rook, beside personality.md and model-preferences.md. Empty until they add one.
 SKILLS = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/skills")
 # Ordered prompt slots spliced into the system prompt at launch; active plugins fill them via desktop/plugin_loader.py.
@@ -3060,10 +3066,11 @@ class Companion:
                   "Taking your time is never a reason to change a system on a guess.\n\n")
                   # The memory section holds the person's remembered facts, so it passes as it is.
                   + (memory.startup_prompt(_desk.python_exe(), ROOT / "desktop/relay.py") or render(
-                     "Your memory is the agent memory folder that your session start message names. Before "
+                     "Your memory is the agent memory folder that your session start message names, or that "
+                     f"{memory.agents_dir() / 'bin/memory-dir'} prints. Before "
                      f"you answer from memory, read the notes that relate. When {OWNER} states a goal or a "
-                     f"standing preference, or asks you to remind {pn('him')} of something, save it there, following "
-                     "your global instructions. Keep notes short.\n\n")) + render(
+                     f"standing preference, or asks you to remind {pn('him')} of something, save it with "
+                     f"{memory.agents_dir() / 'bin/remember'} \"<fact and why>\". Keep notes short.\n\n")) + render(
                   f"A setup message at the start of a session may contain your recent conversation with {OWNER} "
                   "as text. It is your memory of that conversation. Old screenshots are not kept. Anything "
                   "that should last longer than a few conversations belongs in your memory folder.\n\n"
@@ -3074,7 +3081,8 @@ class Companion:
                   "request, such as \"That goes to Opus: the halo should scatter.\" Your answer then confirms "
                   "it in a few words. Never "
                   "write filler such as \"let me check\" or \"one moment\". Write nothing between later "
-                  "tool calls. When you need no tools, start with the answer.\n\n"
+                  "tool calls. When you need no tools, start with the answer. When a task needs several files, "
+                  "read them all in one step.\n\n"
                   f"A topic in {OWNER}'s request may deserve more thought than one turn gives. When a deeper look "
                   "would likely improve your suggestion, you may start a dive: a research thread that digs into it. "
                   f"Start one only in a turn {OWNER} spoke or typed, and never while you are dark. Never start one for a "
@@ -3115,6 +3123,15 @@ class Companion:
             prompt = apply_beats_prompt(prompt)
         if await asyncio.to_thread(never_onboarded):  # A new install: the person's first press leads into setup.
             prompt += FIRST_RUN
+        try:  # The person's own instructions for Rook, in the fixed prompt, so the cache stays whole. They pass as they are.
+            own = ROOK_AGENTS_MD.read_text(errors="replace").strip()
+        except OSError:
+            own = ""
+        if "\0" in own:  # No command line takes a NUL byte, so the agent could not start with it.
+            print(f"rook: {ROOK_AGENTS_MD} holds a NUL byte, so this start leaves it out.", file=sys.stderr)
+            own = ""
+        if own:
+            own = render(f"\n\n{OWNER_START}'s own instructions for you follow, from {ROOK_AGENTS_MD}.\n\n") + own
         uv = shutil.which("uv")
         servers = {}
         if self.game and uv:  # --wow: the game-data tools.
@@ -3130,8 +3147,13 @@ class Companion:
             workspace = Path.home()
         self.harness.workspace = str(workspace)  # The agent's folder, for a harness on a system without /proc.
         try:
+            argv = self.harness.command(prompt + own, servers, self.session, ROOT / "plugin", T3_DENIED)
+            if own and _desk.IS_LINUX and any(len(os.fsencode(str(arg))) >= MAX_ARG_STRLEN for arg in argv):
+                print(f"rook: {ROOK_AGENTS_MD} makes the prompt too long for one command-line argument of "
+                      f"{self.harness.name}, so this start leaves it out.", file=sys.stderr)
+                argv = self.harness.command(prompt, servers, self.session, ROOT / "plugin", T3_DENIED)
             self.agent = await asyncio.create_subprocess_exec(
-                *self.harness.command(prompt, servers, self.session, ROOT / "plugin", T3_DENIED),
+                *argv,
                 cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 env={**os.environ, "ROOK_AGENT": "1"},  # relay.py ask refuses it: Rook does not ask itself.
             )
@@ -3155,10 +3177,13 @@ class Companion:
                  **{spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers() if spec["name"] in servers}}
         later = ((["the render tools show_diagram and clear_scene"] if uv else [])
                  + (["the other T3 tools"] if t3 else []) + (["the other wow game-data tools"] if game else []))
-        setup = self.name_skills(self.harness.setup(start, later, self.game))
+        preload = self.harness.preload()
+        setup = self.name_skills(self.harness.setup(start, later, self.game)) + preload
         if replay:
             setup += (f"\n\nYour recent conversation with {OWNER}, as text, oldest first, for continuity:\n\n"
                       + "\n\n".join(replay) + "\n\nThen reply ready.")
+        elif preload:
+            setup += "\n\nThen reply ready."
         self.warming = True
         self.harness.begin(self.agent, self.session, str(uuid4()), setup)
         if self.agent_name != "claude":
@@ -3300,7 +3325,9 @@ class Companion:
             shot = await self.grab("-T", window["stableId"], "-s", str(min(1, 2000 / (window["size"][0] * scale))))
         if not shot:
             return "Images: none. The focused window could not be captured.", []
-        return f"Images: 1 is the focused window ({window.get('class')}: {window.get('title')}).", [shot]
+        named = f"{window.get('class')}: {window.get('title')}"
+        self.window_shot = shot, named  # submit() leaves it out when the agent already has this exact frame.
+        return f"Images: 1 is the focused window ({named}).", [shot]
 
     def emit_turn_timing(self, timing):
         """Write the owner's finished turn stage timings to stderr once."""
@@ -3532,7 +3559,20 @@ class Companion:
             now += "\n" + prefs_update
         # Every part passes as it is: whoever made it filled the owner tokens in Rook's own words, and the data inside,
         # such as a thread's message, a mailbox line, the preferences file, a window title or game data, is never rendered.
-        self.harness.turn(self.agent, self.session, self.latest_turn, f"{label}\n{now}\n{text}", shots,
+        sent_label, sent_shots = label, shots
+        window_shot = getattr(self, "window_shot", None)
+        if shots and window_shot and shots[0] is window_shot[0]:  # The desk's capture of the focused window.
+            # The JPEG bytes, hashed: grim encodes the same pixels to the same bytes, so equal frames compare equal.
+            frame = (self.session, hashlib.blake2b(shots[0], digest_size=16).digest())
+            line = f"Images: 1 is the focused window ({window_shot[1]})."
+            if frame == getattr(self, "frame_sent", None) and line in label:  # The session's last image is this frame.
+                sent_label = label.replace(line, f"Images: none. The focused window ({window_shot[1]}) is unchanged "
+                                                 "since your last screenshot.", 1)  # Only the image line: a test stays one.
+                sent_shots = []
+            self.frame_sent = frame
+        elif shots:  # Any other image is now the agent's last one.
+            self.frame_sent = None
+        self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
                           steer)
         silent = (self.latest_turn, given, label, shots, source, once, client, report, time.monotonic())
         if not steer:
@@ -3577,6 +3617,8 @@ class Companion:
                 self.t3_status = next((server.get("status") for server in message.get("mcp_servers") or ()
                                        if server.get("name") == "t3"), None)
                 self.log("t3_tools", status=self.t3_status)
+            elif kind == "system" and message.get("subtype") == "compact_boundary":  # Older history, images too, is gone.
+                self.frame_sent = None
             elif kind == "result":
                 self.clear_thought_state()
                 completed = message.get("user_message_uuids") or [message.get("user_message_uuid")]
@@ -4229,6 +4271,7 @@ class Companion:
             self.pending_turns.clear()
             self.turn_clients = {}
             self.close_cards("stopped", deny=True)  # Shown and waiting alike: none of their tools runs.
+            self.frame_sent = None  # A cut or queued turn's screenshot may never reach the agent.
             self.harness.interrupt(self.agent)
 
     def speech(self, text, packed=False):
@@ -9938,6 +9981,158 @@ def check_agent():
                     await c.submit("Sixth turn.", source="spoken")
                     sixth = turn_text(kind, written)
                     assert "\n- Omarchy Agent | notes | m1 | t1 | snoozed\n" in sixth and "out of date" not in sixth, sixth
+                # The setup turn carries the delegate skill as each agent reads its own rendered copy, and the person's
+                # workspace skill, both with no frontmatter. No tool call loads them.
+                def strings(value):
+                    if isinstance(value, str):
+                        yield value
+                    elif isinstance(value, (dict, list)):
+                        for item in value.values() if isinstance(value, dict) else value:
+                            yield from strings(item)
+                workspace_md = harness.rook_skills_dir() / "workspace/SKILL.md"
+                workspace_md.parent.mkdir(parents=True, exist_ok=True)
+                workspace_md.write_text("---\nname: workspace\ndescription: Test Owner's setup, front.\n---\n\n"
+                                        "# Workspace\n\nMachine oak runs the dashboards project.\n")
+                antigravity_home.build = lambda wow=False: antigravity_home.skills(
+                    antigravity_home.HOME / "config/plugins/rook/skills", wow) or antigravity_home.HOME
+                own_words = {"claude": "select:mcp__t3__t3_thread_list", "antigravity": "`mcp_t3_t3_thread_list`",
+                             "codex": "on the `t3` MCP server", "pi": "from a codemode script by that name"}
+                for kind in ("claude", "antigravity", "codex", "pi"):
+                    c, _, _ = await start_session(kind)
+                    setup = "\n".join(strings(c.check_setup))
+                    rendered = (c.harness.rendered_skills / "delegate/SKILL.md").read_text()
+                    body = rendered.split("\n---\n", 1)[1].strip()
+                    assert body in setup and own_words[kind] in body, kind
+                    assert "\nname: delegate\n" not in setup and "Test Owner's setup, front." not in setup, kind
+                    assert "# Workspace\n\nMachine oak runs the dashboards project." in setup, kind
+                    assert ("--- The rook:delegate skill, from " in setup) is (kind == "claude"), kind
+                    assert "skills are loaded below. Never load either again." in setup and \
+                        "--- End of the workspace skill" in setup.replace("rook-user:", ""), kind
+                workspace_md.unlink()
+                c, _, _ = await start_session("antigravity")
+                setup = "\n".join(strings(c.check_setup))
+                assert "workspace skill, from" not in setup and "--- The delegate skill, from " in setup
+                antigravity_home.build = lambda wow=False: (antigravity_home.HOME / "config").mkdir(
+                    parents=True, exist_ok=True) or antigravity_home.HOME
+                # The memory lines: with the shared memory installed, the remember command and the memory folder, and no
+                # word of global instructions. Without it, Rook's own memory and none of the shared lines.
+                shared_hook = Path.home() / ".agents/hooks/memory-context.sh"
+                remember = str(Path.home() / ".agents/bin/remember")
+                shared_hook.parent.mkdir(parents=True, exist_ok=True)
+                shared_hook.write_text("#!/bin/sh\n")
+                for kind in ("claude", "antigravity", "codex", "pi"):
+                    _, sp, _ = await start_session(kind)
+                    assert f'{remember} "<fact and why>"' in sp and "global instructions" not in sp, (kind, sp)
+                    assert str(Path.home() / ".agents/bin/memory-dir") in sp and "agent memory folder that" in sp, kind
+                shared_hook.unlink()
+                for kind in ("claude", "antigravity", "codex", "pi"):
+                    _, sp, _ = await start_session(kind)
+                    assert remember not in sp and "memory-dir" not in sp and "relay.py remember" in sp, kind
+                # The person's own AGENTS.md in Rook's config folder joins the system prompt at its end. With no file,
+                # the prompt is byte for byte what it was.
+                for kind in ("claude", "antigravity", "codex", "pi"):
+                    _, bare, _ = await start_session(kind)
+                    ROOK_AGENTS_MD.write_text("Always answer in metric.\n")
+                    _, with_own, _ = await start_session(kind)
+                    ROOK_AGENTS_MD.unlink()
+                    _, again, _ = await start_session(kind)
+                    assert again == bare, kind
+                    end = with_own.index("Always answer in metric.") + len("Always answer in metric.")
+                    start = with_own.rindex("\n\n", 0, with_own.index("'s own instructions for you follow, from "))
+                    assert with_own[:start] + with_own[end:] == bare, kind  # Only the file's part, at the prompt's end.
+                    # A NUL byte, or a prompt past one command-line argument's limit on an agent that takes it as one,
+                    # leaves the file out for that start with one line saying why, never the file's words.
+                    for content, left_out in (("Metric.\0Never.\n", True),
+                                              ("Metric. " * 17000, kind in ("claude", "pi"))):
+                        ROOK_AGENTS_MD.write_text(content)
+                        import contextlib
+                        import io
+                        err = io.StringIO()
+                        with contextlib.redirect_stderr(err):
+                            _, sp, _ = await start_session(kind)
+                        ROOK_AGENTS_MD.unlink()
+                        assert (sp == bare) is left_out and ("Metric." in sp) is not left_out, kind
+                        assert (str(ROOK_AGENTS_MD) in err.getvalue()) is left_out and "Metric" not in err.getvalue()
+                # A workspace skill that is not UTF-8 still starts the session, its body read as the agent would.
+                workspace_md.write_bytes(b"---\nname: workspace\n---\n\nMachine \xff oak.\n")
+                c, _, _ = await start_session("claude")
+                setup = "\n".join(strings(c.check_setup))
+                assert "Machine � oak." in setup and setup.endswith("Then reply ready."), setup[-200:]
+                assert "The rook:delegate and rook-user:workspace skills are loaded below. Never load either again." in setup
+                # Claude Code gets the preloaded skills' allowed-tools, the grant a Skill load would give.
+                workspace_md.write_text("---\nname: workspace\nallowed-tools: Bash(t3 thread show *), Read(~/a, b.md)\n"
+                                        "---\n\nBody.\n")
+                argv = c.harness.command("p", {"t3": {}}, "s", ROOT / "plugin", ())
+                grants = argv[argv.index("--allowedTools") + 1:argv.index("--input-format")]
+                assert grants[:2] == ["mcp__t3__t3_pending_request", "mcp__t3__t3_environment_links"], grants
+                assert "Bash(t3 environment list)" in grants and grants[-2:] == ["Bash(t3 thread show *)",
+                                                                                 "Read(~/a, b.md)"], grants
+                workspace_md.unlink()
+                # A screenshot the agent already has, the same frame, is left out of the turn. A changed frame goes,
+                # and so does the first one of a new session. Any other image becomes the last one.
+                c, _, written = await start_session("claude")
+
+                def shot_turn(frame, name="kitty: notes", label=None):
+                    shot = bytes(bytearray(frame))  # A new object each time, as each capture is.
+                    c.window_shot = shot, name
+                    return c.submit("Look at this.", label or f"Images: 1 is the focused window ({name}).", [shot],
+                                    source="spoken")
+
+                def sent():
+                    content = written[-1]["message"]["content"]
+                    return [part for part in content if part["type"] == "image"], content[-1]["text"]
+
+                await shot_turn(b"\xff\xd8 frame A")
+                images, words = sent()
+                assert len(images) == 1 and words.startswith("Images: 1 is the focused window (kitty: notes)."), words
+                await shot_turn(b"\xff\xd8 frame A")
+                images, words = sent()
+                assert not images and words.startswith(
+                    "Images: none. The focused window (kitty: notes) is unchanged since your last screenshot.\n"), words
+                assert c.silent_turns[-1][3] and c.silent_turns[-1][2].startswith("Images: 1 is")  # Given again in full.
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1
+                c.session = "s-other"  # A new agent session always gets its first screenshot.
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1
+                await c.submit("And this photo.", "Images: 1 is a photo from the phone.", [bytes(bytearray(b"\xff\xd8 frame B"))],
+                               source="spoken")
+                assert len(sent()[0]) == 1  # A device's image is never left out.
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1  # The photo was the last image, so the window goes again.
+                # A test request keeps its test line when only its image line changes.
+                test_label = relay.settings.render(TEST_LABEL) + "\nImages: 1 is the focused window (kitty: notes)."
+                await shot_turn(b"\xff\xd8 frame B", label=test_label)
+                images, words = sent()
+                assert not images and words.startswith(relay.settings.render(TEST_LABEL) + "\nImages: none. The focused "
+                                                        "window (kitty: notes) is unchanged"), words
+                # A stop cuts the running and queued turns, whose image may never reach the agent: the frame goes again.
+                c.__dict__.update(stop_voice=lambda: None, end_listen_after=lambda: None, journal_write=lambda *a: None,
+                                  close_cards=lambda *a, **k: None, staged=None)
+                c.interrupt()
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1
+                # A compaction may drop earlier images, on each agent's own signal: the next frame goes again.
+
+                async def compacted(_):
+                    yield {"type": "system", "subtype": "compact_boundary"}
+                c.harness.read, c.agent.stdout = compacted, None
+                await c.read_stream()
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1
+                boundary = {"type": "system", "subtype": "compact_boundary"}
+                for kind, signals in (
+                        ("antigravity", [{"method": "session/update", "params": {"update": {
+                            "sessionUpdate": "usage_update", "used": used}}} for used in (90000, 120000, 30000)]),
+                        ("codex", [{"method": "thread/compacted", "params": {"threadId": "thr-1", "turnId": "t"}},
+                                   {"method": "item/completed", "params": {"threadId": "thr-1", "turnId": "t", "item": {
+                                       "type": "contextCompaction", "id": "cc"}}}]),
+                        ("pi", [{"type": "compaction_end", "reason": "threshold", "aborted": False},
+                                {"type": "auto_compaction_end"}])):
+                    other, _, _ = await start_session(kind)
+                    marks = [[message for message in other.harness.handle(signal) if message == boundary]
+                             for signal in signals]
+                    assert marks == ([[], [], [boundary]] if kind == "antigravity" else [[boundary]] * 2), (kind, marks)
                 # The roster's refresh waits while the owner uses Rook or the game has focus.
                 c.__dict__.update(pending_turns=set(), cut_waiting=None, voice_id=None, recording=False,
                                   talking=lambda: False, capture_finished=asyncio.Event(), stopping=lambda: False)
@@ -10814,6 +11009,13 @@ def check_agent():
             "clerk-api@skills-dir": False,
         }, data
         assert data["syncClaudeAiSkills"] is False, data
+        # The person's global coding instructions stay out: their user CLAUDE.md, also by its link's target, and rules.
+        (base / "agents").mkdir()
+        (base / "agents/AGENTS.md").write_text("Global rule.\n")
+        (fake_claude / "CLAUDE.md").symlink_to(base / "agents/AGENTS.md")
+        excluded = harness.claude_settings_data(fake_claude, ())["claudeMdExcludes"]
+        assert excluded == [str(fake_claude / "CLAUDE.md"), str((base / "agents/AGENTS.md").resolve()),
+                            str(fake_claude / "rules/**")], excluded
         # One unreadable skill folder is skipped without dropping the rest of the listing.
         if os.geteuid() != 0:
             locked = fake_claude / "skills/locked"

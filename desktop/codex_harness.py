@@ -399,11 +399,7 @@ def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_
     if rules_src.is_dir():
         (target / "rules").symlink_to(rules_src)
 
-    # Global instructions: copy (never symlink) so Codex cannot edit the owner's file.
-    for candidate in (agents / "AGENTS.md", real_home / "AGENTS.md"):
-        if candidate.is_file():
-            shutil.copyfile(candidate, target / "AGENTS.md")
-            break
+    # The person's global coding instructions, ~/.agents/AGENTS.md or ~/.codex/AGENTS.md, stay out of Rook's session.
 
     # Skills: render Rook's skills/ (plus wow/skills only with --wow), link ~/.config/rook/skills, and the
     # active plugins' allowed host skills.
@@ -652,6 +648,7 @@ class Codex(Harness):
         if self.home is not None:
             clear(self.home)
         self.home = build_home(self.servers, denied=self.denied, mode=self.mode)
+        self.rendered_skills = self.home / "skills"
         return ["env", f"CODEX_HOME={self.home}", f"BROWSER={desk.false_exe()}",
                 "codex", "app-server", "--listen", "stdio://"]
 
@@ -1114,6 +1111,9 @@ class Codex(Harness):
                 elif status in ("failed", "cancelled"):
                     self.mcp_statuses[name] = "failed"
             return
+        if method == "thread/compacted":  # Codex compacted the thread: earlier images may be gone.
+            yield {"type": "system", "subtype": "compact_boundary"}
+            return
         if method == "thread/tokenUsage/updated":
             usage = params.get("tokenUsage") or {}
             self.usage = usage
@@ -1170,6 +1170,8 @@ class Codex(Harness):
             yield from self._item_started(params.get("item") or {})
             return
         if method == "item/completed":
+            if (params.get("item") or {}).get("type") == "contextCompaction":  # The newer form of thread/compacted.
+                yield {"type": "system", "subtype": "compact_boundary"}
             if self._is_stale_turn(turn_id):
                 return
             yield from self._item_completed(params.get("item") or {})
@@ -1627,7 +1629,7 @@ def check():
                    host_skills=("omarchy",))
         assert (priv / "auth.json").is_symlink() and (priv / ".credentials.json").is_symlink()
         assert (priv / "rules").is_symlink()
-        assert (priv / "AGENTS.md").is_file() and not (priv / "AGENTS.md").is_symlink()
+        assert not (priv / "AGENTS.md").exists() and not (priv / "AGENTS.md").is_symlink()  # No global instructions.
         assert (priv / "skills/custom-one").is_symlink()
         assert (priv / "skills/delegate/SKILL.md").is_file()
         parsed = tomllib.loads((priv / "config.toml").read_text())

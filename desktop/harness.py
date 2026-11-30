@@ -19,6 +19,7 @@ below, and Rook reads nothing else. A key marked "required" is read with [] and 
 | {"type": "user", "message": {"content": [...]}} | tool_result blocks: tool_use_id, content (a string or a list of {"type": "text", "text"}), is_error | A kept call's result goes to watch.delegation, which adds the thread to the watch list. |
 | {"type": "control_request", "request_id", "request": {...}} | request (required): subtype "can_use_tool", tool_name (required), input; input.questions for AskUserQuestion | Shows the permission card. The answer comes back through permit() with this whole message. |
 | {"type": "control_cancel_request", "request_id"} | request_id | Drops the card of that ask. |
+| {"type": "system", "subtype": "compact_boundary"} | none | The agent compacted its history, so earlier screenshots may be gone: the next one goes again. |
 | {"type": "thought", "text"} | text | Optional opt-in live thought chunk (never answer text). Spoken only when `speak_thoughts` enables thought narration on an owner-initiated turn. |
 | The end of the stream | | The agent closed: Rook ends its turns and starts a new agent at the next turn. |
 
@@ -174,7 +175,13 @@ def claude_settings_data(claude_dir=None, host_skills=None):
         if isinstance(enabled, dict):
             for key in enabled:
                 plugins[key] = False
-    return {"skillOverrides": overrides, "enabledPlugins": plugins, "syncClaudeAiSkills": False}
+    # The person's global coding instructions stay out of Rook's session: their user CLAUDE.md, also through a link,
+    # and their user rules. Rook's own prompt carries what Rook needs, such as the memory lines. Proven on Claude Code
+    # 2.1.332 through --settings, naming both the link and its target: with it, the session no longer saw the file.
+    instructions = claude_dir / "CLAUDE.md"
+    excludes = list(dict.fromkeys((str(instructions), os.path.realpath(instructions), str(claude_dir / "rules/**"))))
+    return {"skillOverrides": overrides, "enabledPlugins": plugins, "syncClaudeAiSkills": False,
+            "claudeMdExcludes": excludes}
 
 
 def write_claude_files(runtime_dir=None, claude_dir=None, skills_dir=None, plugin_skills=None, host_skills=None):
@@ -280,6 +287,22 @@ def _write_wow_plugin(plugin, runtime_dir=None, wow=True):
     return target
 
 
+def skill_grants(*files):
+    """The allowed-tools entries of these SKILL.md files' frontmatter, as Claude Code reads that line: a missing or
+    unreadable file gives none."""
+    grants = []
+    for file in files:
+        try:
+            text = Path(file).read_text(errors="replace")
+        except OSError:
+            continue
+        front = text[4:].split("\n---", 1)[0] if text.startswith("---\n") else ""
+        found = re.search(r"(?m)^allowed-tools:[ \t]*(.+)$", front)
+        if found:  # Entries part at commas outside brackets, such as Bash(python3 x.py *), Read(~/notes.md).
+            grants += [entry.strip() for entry in re.findall(r"(?:[^,(]|\([^)]*\))+", found.group(1)) if entry.strip()]
+    return grants
+
+
 def bare_skill_names(text):
     """Rook's own text naming its skills by bare name, such as delegate for rook:delegate: how Antigravity, Codex and Pi
     list them. Only Claude Code lists plugin skills as rook:<name>. Only the name of a skill Rook ships changes, so
@@ -308,9 +331,34 @@ class Harness(ABC):
     narrate_beats = False  # Opt-in: prompt allows brief spoken beats between later tool calls.
     heard = 0  # Monotonic timestamp of the last message received from the agent.
     rook_prefix = False  # True when the agent lists Rook's skills as rook:<name>. Otherwise they go by bare name.
+    rendered_skills = None  # Rook's skills folder as this agent reads it, set by command().
 
     def __init__(self, model=None, effort=None):
         self.model, self.effort = model or self.model, effort or self.effort
+
+    def preload(self):
+        """The setup turn's skill bodies: Rook's delegate skill as this agent reads it, and the person's own workspace
+        skill when there is one. A restart loses every skill body read, so the session starts with these two and the
+        agent saves a tool round trip. The frontmatter stays out: the agent's skill list already gives it. The
+        skills' reference files are not preloaded."""
+        skills = [(f"{'rook:' if self.rook_prefix else ''}delegate",
+                   self.rendered_skills and Path(self.rendered_skills) / "delegate/SKILL.md"),
+                  (f"{'rook-user:' if self.rook_prefix else ''}workspace", rook_skills_dir() / "workspace/SKILL.md")]
+        bodies, names = [], []
+        for name, path in skills:
+            try:
+                text = path.read_text(errors="replace") if path else None
+            except OSError:
+                text = None
+            if text:
+                body = re.sub(r"\A---\n.*?\n---\n", "", text, count=1, flags=re.S).strip()
+                bodies.append(f"--- The {name} skill, from {path.parent} ---\n{body}\n--- End of the {name} skill ---")
+                names.append(name)
+        if not bodies:
+            return ""
+        loaded = (f"The {names[0]} skill is loaded below. Never load it again." if len(names) == 1 else
+                  f"The {names[0]} and {names[1]} skills are loaded below. Never load either again.")
+        return f"\n\n{loaded}\n\n" + "\n\n".join(bodies)
 
     def ready(self):
         """Return None when the agent can start, or one short sentence on why it cannot."""
@@ -436,6 +484,12 @@ class Claude(Harness):
         except OSError as exc:
             print(f"claude: write_claude_files failed ({type(exc).__name__})", file=sys.stderr)
             settings_path, custom_plugin = None, None
+        owned = owned_plugin(plugin_dir)
+        # Only Rook's runtime copy has its paths filled in, so the setup turn preloads nothing from anywhere else.
+        self.rendered_skills = Path(owned) / "skills" if plugin_dir is not plugin else None
+        # The preloaded skills' allowed-tools: the grant the Skill tool would give, as the agent may never load them.
+        grants = skill_grants(*(folder / "SKILL.md" for folder in (
+            *([self.rendered_skills / "delegate"] if self.rendered_skills else []), rook_skills_dir() / "workspace")))
         return [
             "claude", "-p", "--model", self.model, "--effort", self.effort,
             # The overlay answers every permission request that the mode leaves.
@@ -446,12 +500,12 @@ class Claude(Harness):
             *(f"mcp__{spec['name']}__{tool}" for spec in plugin_loader.servers() if spec["name"] in servers
               for tool in spec["denied_tools"]),
             # The owner's own answer to a thread's question goes through unreviewed: the prompt says it is always theirs.
-            *(["--allowedTools", "mcp__t3__t3_pending_request"] if t3 else []),
+            *(["--allowedTools", *(["mcp__t3__t3_pending_request"] if t3 else []), *grants] if t3 or grants else []),
             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages",
             "--append-system-prompt", prompt, "--session-id", session,
             # Rook's own skills, from skills/ (with rook:wow added only when --wow is active), naming the owner.
-            "--plugin-dir", str(owned_plugin(plugin_dir)),
+            "--plugin-dir", str(owned),
             # The owner's custom skills live in ~/.config/rook/skills and load as rook-user:<name>.
             *(["--plugin-dir", str(custom_plugin)] if custom_plugin else []),
             # Hide user coding skills and plugins while keeping user hooks such as DCG.
