@@ -326,17 +326,21 @@ class Harness(ABC):
         skills = [(f"{'rook:' if self.rook_prefix else ''}delegate",
                    self.rendered_skills and Path(self.rendered_skills) / "delegate/SKILL.md"),
                   (f"{'rook-user:' if self.rook_prefix else ''}workspace", rook_skills_dir() / "workspace/SKILL.md")]
-        bodies = []
+        bodies, names = [], []
         for name, path in skills:
             try:
-                text = path.read_text() if path else None
+                text = path.read_text(errors="replace") if path else None
             except OSError:
                 text = None
             if text:
                 body = re.sub(r"\A---\n.*?\n---\n", "", text, count=1, flags=re.S).strip()
                 bodies.append(f"--- The {name} skill, from {path.parent} ---\n{body}\n--- End of the {name} skill ---")
-        return ("\n\nThese skills are loaded already, so do not load them again.\n\n" + "\n\n".join(bodies)
-                if bodies else "")
+                names.append(name)
+        if not bodies:
+            return ""
+        loaded = (f"The {names[0]} skill is loaded below. Never load it again." if len(names) == 1 else
+                  f"The {names[0]} and {names[1]} skills are loaded below. Never load either again.")
+        return f"\n\n{loaded}\n\n" + "\n\n".join(bodies)
 
     def ready(self):
         """Return None when the agent can start, or one short sentence on why it cannot."""
@@ -463,7 +467,8 @@ class Claude(Harness):
             print(f"claude: write_claude_files failed ({type(exc).__name__})", file=sys.stderr)
             settings_path, custom_plugin = None, None
         owned = owned_plugin(plugin_dir)
-        self.rendered_skills = Path(owned) / "skills"
+        # Only Rook's runtime copy has its paths filled in, so the setup turn preloads nothing from anywhere else.
+        self.rendered_skills = Path(owned) / "skills" if plugin_dir is not plugin else None
         return [
             "claude", "-p", "--model", self.model, "--effort", self.effort,
             # The overlay answers every permission request that the mode leaves.

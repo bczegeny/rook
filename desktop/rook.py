@@ -3166,10 +3166,13 @@ class Companion:
                  **{spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers() if spec["name"] in servers}}
         later = ((["the render tools show_diagram and clear_scene"] if uv else [])
                  + (["the other T3 tools"] if t3 else []) + (["the other wow game-data tools"] if game else []))
-        setup = self.name_skills(self.harness.setup(start, later, self.game)) + self.harness.preload()
+        preload = self.harness.preload()
+        setup = self.name_skills(self.harness.setup(start, later, self.game)) + preload
         if replay:
             setup += (f"\n\nYour recent conversation with {OWNER}, as text, oldest first, for continuity:\n\n"
                       + "\n\n".join(replay) + "\n\nThen reply ready.")
+        elif preload:
+            setup += "\n\nThen reply ready."
         self.warming = True
         self.harness.begin(self.agent, self.session, str(uuid4()), setup)
         if self.agent_name != "claude":
@@ -9987,8 +9990,8 @@ def check_agent():
                     assert "\nname: delegate\n" not in setup and "Test Owner's setup, front." not in setup, kind
                     assert "# Workspace\n\nMachine oak runs the dashboards project." in setup, kind
                     assert ("--- The rook:delegate skill, from " in setup) is (kind == "claude"), kind
-                    assert "do not load them again" in setup and "--- End of the workspace skill" in setup.replace(
-                        "rook-user:", ""), kind
+                    assert "skills are loaded below. Never load either again." in setup and \
+                        "--- End of the workspace skill" in setup.replace("rook-user:", ""), kind
                 workspace_md.unlink()
                 c, _, _ = await start_session("antigravity")
                 setup = "\n".join(strings(c.check_setup))
@@ -10021,6 +10024,13 @@ def check_agent():
                     end = with_own.index("Always answer in metric.") + len("Always answer in metric.")
                     start = with_own.rindex("\n\n", 0, with_own.index("'s own instructions for you follow, from "))
                     assert with_own[:start] + with_own[end:] == bare, kind  # Only the file's part, at the prompt's end.
+                # A workspace skill that is not UTF-8 still starts the session, its body read as the agent would.
+                workspace_md.write_bytes(b"---\nname: workspace\n---\n\nMachine \xff oak.\n")
+                c, _, _ = await start_session("claude")
+                setup = "\n".join(strings(c.check_setup))
+                assert "Machine � oak." in setup and setup.endswith("Then reply ready."), setup[-200:]
+                assert "The rook:delegate and rook-user:workspace skills are loaded below. Never load either again." in setup
+                workspace_md.unlink()
                 # A screenshot the agent already has, the same frame, is left out of the turn. A changed frame goes,
                 # and so does the first one of a new session. Any other image becomes the last one.
                 c, _, written = await start_session("claude")
