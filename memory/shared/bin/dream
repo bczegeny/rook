@@ -40,6 +40,12 @@ STUB = re.compile(r"\s*MOVED TO \[\[[^\]]+\]\]\s*")
 NOTE_PATH = re.compile(r"(/[\w./~-]*?(?:\.agent-memory|\.agents/memory)/[\w.-]+\.md)")
 ANALYZE = ("Please dream over the transcript at {f}: check the memory directory at {mem} against it, and report what "
            "should be added, corrected, or removed. Change no file. Reply with your report only.")
+ARCS_NOTE = "ongoing-arcs.md"  # The voice assistant's arcs over several days: one more step after the writer, same model.
+ARCS_LINE = ("[[ongoing-arcs]] - The projects, plans and threads of talk that run over several days, rewritten "
+             "each night from the turn log and the work list.")
+ARCS = ("Tonight's part of the turn log, in time order: {parts}. The work list, its open entries and those that "
+        "changed since the last run: {work}. Today is {today}. Rewrite {mem}/" + ARCS_NOTE + " as your instructions "
+        "describe. Write no other file.")
 WRITE = ("{proposals} Files in the memory directory at {mem} that changed since the last run: {changed}. {extra}"
          "Decide on the proposals, write the memory, and tidy it as your instructions describe. Write only inside "
          "that directory.")
@@ -310,12 +316,15 @@ def claude(role, mem, brief, run, context):
         RUNS_USED += 1
     system = (BASE / "prompts" / f"{role.lower()}.md").read_text().replace("{mem_dir}", mem).replace("{context}", context)
     # An Edit rule covers every file-writing tool, Write included.
-    tools, may_edit = ("Read,Write,Edit,Glob,Grep", [f"Edit(/{mem}/**)"]) if role == "WRITER" else ("Read,Glob,Grep", [])
+    tools, may_edit = (("Read,Write,Edit,Glob,Grep", [f"Edit(/{mem}/**)"]) if role == "WRITER" else
+                       ("Read,Write,Edit,Glob,Grep", [f"Edit(/{mem}/{ARCS_NOTE})"]) if role == "ARCS" else
+                       ("Read,Glob,Grep", []))
+    model = "WRITER" if role == "ARCS" else role  # The arcs step runs on the writer's model and effort.
     cmd = [resolve_claude(), "-p", "--restricted", "--strict-mcp-config", "--tools", tools,
            "--permission-mode", "dontAsk", "--allowedTools", "Read", "Glob", "Grep", *may_edit,
            "--no-session-persistence", "--disable-slash-commands",
            "--add-dir", *[str(d) for d in (run, project_of(mem)) if d],
-           "--model", CONF[f"DREAM_{role}_MODEL"], "--effort", CONF[f"DREAM_{role}_EFFORT"],
+           "--model", CONF[f"DREAM_{model}_MODEL"], "--effort", CONF[f"DREAM_{model}_EFFORT"],
            "--system-prompt", system, "--output-format", "json", brief]
     try:
         r = subprocess.run(cmd, cwd=mem, capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
@@ -351,7 +360,9 @@ def write_memory(mem, proposals, run, context, since, unread, full, manual):
     Returns None when there is nothing to do, else whether it succeeded, its reply, its usage, and whether it
     did a full review."""
     # Sizes go in the brief because a model cannot measure a file.
-    changed = sorted(f"{f.name} ({f.stat().st_size / 1024:.1f} KB)" for f in Path(mem).glob("*.md") if f.stat().st_mtime > since)
+    # The arcs note changes every night by its own step, so it alone is no reason for the writer to run.
+    changed = sorted(f"{f.name} ({f.stat().st_size / 1024:.1f} KB)" for f in Path(mem).glob("*.md")
+                     if f.stat().st_mtime > since and f.name != ARCS_NOTE)
     index = Path(mem) / "MEMORY.md"
     text = index.read_text(errors="replace") if index.exists() else ""
     lines, kb = len(text.splitlines()), len(text.encode()) / KB
@@ -388,8 +399,54 @@ def write_memory(mem, proposals, run, context, since, unread, full, manual):
     return ok, text, spent, full is True and ok
 
 
+def work_list(run, since):
+    """Copy the voice assistant's work list, beside its turn log, into the run folder: the entries still open and the
+    ones that changed since the last run, so the arcs step sees what began and what ended. None when there is none."""
+    path = Path(ROOK_LOG).with_name("work.json")
+    try:
+        entries = json.loads(path.read_text()).get("entries") or []
+    except (OSError, ValueError, AttributeError):
+        return None
+
+    def day(at):
+        return time.strftime("%Y-%m-%d", time.localtime(at)) if isinstance(at, (int, float)) else None
+    keep = [e for e in entries if isinstance(e, dict) and (
+        not e.get("closed") and e.get("state") != "dropped" or (e.get("changed") or 0) > since)]
+    out = run / "rook-work-list.jsonl"
+    out.write_text("".join(json.dumps({
+        "id": e.get("id"), "state": e.get("state"), "closed": bool(e.get("closed")), "project": e.get("project"),
+        "wish": e.get("wish"), "waits_on": e.get("waits_on"), "news": e.get("news"),
+        "made": day(e.get("made")), "changed": day(e.get("changed")), "finished": day(e.get("finished"))}) + "\n"
+        for e in keep))
+    return out
+
+
+def write_arcs(mem, parts, run, context, since, manual):
+    """Rewrite the arcs note from tonight's turn log parts and the work list, then make sure the index names it.
+    The folder is backed up first, as for the writer, and the ledger gets the step's own row.
+    Returns whether it succeeded, its reply, and its usage."""
+    work = work_list(run, since)
+    backup(mem, manual)
+    before = snapshot(mem)
+    ok, text, spent = claude("ARCS", mem, ARCS.format(parts=", ".join(map(str, parts)), work=work or "none",
+                                                     today=time.strftime("%Y-%m-%d"), mem=mem), run, context)
+    index = Path(mem) / "MEMORY.md"
+    if ok and (Path(mem) / ARCS_NOTE).is_file():
+        current = index.read_text(errors="replace") if index.exists() else "# Memory index\n"
+        if "[[ongoing-arcs]]" not in current:  # The agent meets the note through the index, like every other note.
+            index.write_text(current.rstrip("\n") + "\n\n## Ongoing arcs\n" + ARCS_LINE + "\n")
+    after = snapshot(mem)
+    entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "project": mem, "arcs": "ok" if ok else "FAILED",
+             "added": sorted(after.keys() - before.keys()), "deleted": sorted(before.keys() - after.keys()),
+             "changed": sorted(f for f in before.keys() & after.keys() if before[f] != after[f])}
+    with open(SYS / "ledger.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+    return ok, text, spent
+
+
 def cap_jobs(jobs, max_runs):
-    """Admit sessions into the nightly model-run budget (analysts plus one writer per project).
+    """Admit sessions into the nightly model-run budget (analysts, one writer per project, and the arcs run when the
+    turn log comes in and room is left after its writer).
     Returns (admitted, deferred_paths, cut_notes). A cut session records only the line count of kept parts
     and stays in retry so the remainder runs on a later night."""
     max_runs = max(2, max_runs)
@@ -398,9 +455,10 @@ def cap_jobs(jobs, max_runs):
         for ts, p, first_line, total, part_items in jobs[mem]:
             writer_cost = 0 if mem in admitted else 1
             need = len(part_items) + writer_cost
+            arcs_cost = 1 if p == ROOK_LOG else 0  # The arcs run after the writer. With too little room, the writer goes first.
             if planned + need <= max_runs:
                 admitted.setdefault(mem, []).append((ts, p, total, [f for f, _ in part_items]))
-                planned += need
+                planned += need + (arcs_cost if planned + need + arcs_cost <= max_runs else 0)
             elif planned == 0 and len(part_items) + 1 > max_runs:
                 keep = max_runs - 1
                 kept_end = part_items[keep - 1][1]
@@ -589,7 +647,21 @@ def main():
                         retry.update(p for p, _ in read[mem])
                         failures += 1
                         continue
-                files.update(read[mem])
+                # The turn log counts as read once its arcs step is done too, below.
+                files.update(r for r in read[mem] if r[0] != ROOK_LOG)
+                turn_log = [r for r in read[mem] if r[0] == ROOK_LOG]
+                turn_parts = [f for _, p, _, outs in jobs[mem] if p == ROOK_LOG for f in outs]
+                if not turn_log:
+                    continue
+                # The arcs note, for the memory folder the voice assistant's turn log files into, after its writer.
+                ok, text, spent = write_arcs(mem, turn_parts, run, contexts[mem], since, manual)
+                cost = add(cost, spent)
+                log.append(f"{mem} | arcs {'ok' if ok else 'not rewritten' if spent[0] == 0 else 'FAILED'}: {flat(text, 400)}")
+                if ok or spent[0] == 0:  # The nightly cap refused it: the note waits, and the log moves on.
+                    files.update(turn_log)
+                else:  # A failed run: the next run reads tonight's turns again, so no night is lost to the note.
+                    retry.add(ROOK_LOG)
+                    failures += 1
 
     shutil.rmtree(run, ignore_errors=True)
     if not manual:

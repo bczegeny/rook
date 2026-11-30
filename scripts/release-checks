@@ -122,6 +122,7 @@ run relay-settings "$SYS_PY" desktop/relay.py --check-settings
 run relay-herdr "$SYS_PY" desktop/relay.py --check-herdr
 run relay-memory "$SYS_PY" desktop/relay.py --check-memory
 run relay-shared-memory "$SYS_PY" desktop/relay.py --check-shared-memory
+run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
 run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
 run relay-verify "$PY" desktop/relay.py --check-verify
 run models "$SYS_PY" desktop/models.py --check
@@ -139,6 +140,7 @@ run turn-end "$PY" desktop/turn_end.py --check
 run desk "$SYS_PY" desktop/desk.py
 run start-limit "$SYS_PY" desktop/start_limit.py --check
 run update-check "$SYS_PY" desktop/update_check.py --check
+run restart-needs "$SYS_PY" desktop/restart_needs.py --check
 run machine "$SYS_PY" desktop/machine.py
 run boundaries "$SYS_PY" scripts/check_boundaries.py
 run state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
