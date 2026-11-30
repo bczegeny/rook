@@ -5,6 +5,7 @@ import asyncio
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import hashlib
 import json
 import secrets
 import math
@@ -3310,7 +3311,9 @@ class Companion:
             shot = await self.grab("-T", window["stableId"], "-s", str(min(1, 2000 / (window["size"][0] * scale))))
         if not shot:
             return "Images: none. The focused window could not be captured.", []
-        return f"Images: 1 is the focused window ({window.get('class')}: {window.get('title')}).", [shot]
+        named = f"{window.get('class')}: {window.get('title')}"
+        self.window_shot = shot, named  # submit() leaves it out when the agent already has this exact frame.
+        return f"Images: 1 is the focused window ({named}).", [shot]
 
     def emit_turn_timing(self, timing):
         """Write the owner's finished turn stage timings to stderr once."""
@@ -3542,7 +3545,18 @@ class Companion:
             now += "\n" + prefs_update
         # Every part passes as it is: whoever made it filled the owner tokens in Rook's own words, and the data inside,
         # such as a thread's message, a mailbox line, the preferences file, a window title or game data, is never rendered.
-        self.harness.turn(self.agent, self.session, self.latest_turn, f"{label}\n{now}\n{text}", shots,
+        sent_label, sent_shots = label, shots
+        window_shot = getattr(self, "window_shot", None)
+        if shots and window_shot and shots[0] is window_shot[0]:  # The desk's capture of the focused window.
+            # The JPEG bytes, hashed: grim encodes the same pixels to the same bytes, so equal frames compare equal.
+            frame = (self.session, hashlib.blake2b(shots[0], digest_size=16).digest())
+            if frame == getattr(self, "frame_sent", None):  # The last image this session got is this same frame.
+                sent_label = f"Images: none. The focused window ({window_shot[1]}) is unchanged since your last screenshot."
+                sent_shots = []
+            self.frame_sent = frame
+        elif shots:  # Any other image is now the agent's last one.
+            self.frame_sent = None
+        self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
                           steer)
         silent = (self.latest_turn, given, label, shots, source, once, client, report, time.monotonic())
         if not steer:
@@ -10007,6 +10021,38 @@ def check_agent():
                     end = with_own.index("Always answer in metric.") + len("Always answer in metric.")
                     start = with_own.rindex("\n\n", 0, with_own.index("'s own instructions for you follow, from "))
                     assert with_own[:start] + with_own[end:] == bare, kind  # Only the file's part, at the prompt's end.
+                # A screenshot the agent already has, the same frame, is left out of the turn. A changed frame goes,
+                # and so does the first one of a new session. Any other image becomes the last one.
+                c, _, written = await start_session("claude")
+
+                def shot_turn(frame, name="kitty: notes", label=None):
+                    shot = bytes(bytearray(frame))  # A new object each time, as each capture is.
+                    c.window_shot = shot, name
+                    return c.submit("Look at this.", label or f"Images: 1 is the focused window ({name}).", [shot],
+                                    source="spoken")
+
+                def sent():
+                    content = written[-1]["message"]["content"]
+                    return [part for part in content if part["type"] == "image"], content[-1]["text"]
+
+                await shot_turn(b"\xff\xd8 frame A")
+                images, words = sent()
+                assert len(images) == 1 and words.startswith("Images: 1 is the focused window (kitty: notes)."), words
+                await shot_turn(b"\xff\xd8 frame A")
+                images, words = sent()
+                assert not images and words.startswith(
+                    "Images: none. The focused window (kitty: notes) is unchanged since your last screenshot.\n"), words
+                assert c.silent_turns[-1][3] and c.silent_turns[-1][2].startswith("Images: 1 is")  # Given again in full.
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1
+                c.session = "s-other"  # A new agent session always gets its first screenshot.
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1
+                await c.submit("And this photo.", "Images: 1 is a photo from the phone.", [bytes(bytearray(b"\xff\xd8 frame B"))],
+                               source="spoken")
+                assert len(sent()[0]) == 1  # A device's image is never left out.
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1  # The photo was the last image, so the window goes again.
                 # The roster's refresh waits while the owner uses Rook or the game has focus.
                 c.__dict__.update(pending_turns=set(), cut_waiting=None, voice_id=None, recording=False,
                                   talking=lambda: False, capture_finished=asyncio.Event(), stopping=lambda: False)
