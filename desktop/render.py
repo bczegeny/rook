@@ -104,8 +104,9 @@ the overlay that ran them for the old scene tool is gone, and the forge reads on
            up to 3.2 times; the part's other grains brighten up to 2.2 times. New in the engine: a shared clock per
            part and the pull toward the band.
 
-Run python desktop/render.py --check [folder of sample scenes] for the self-check, and python desktop/render.py
---author < scene.json to check a scene as the author would: it prints the summary.
+Run scripts/release-checks render for the self-check. render.py --check FOLDER also checks a folder of sample
+scenes, inside a check's scratch folder. Run python desktop/render.py --author < scene.json to check a scene as the
+author would: it prints the summary.
 """
 
 import json

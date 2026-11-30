@@ -6,7 +6,7 @@ tables only when they are missing, so an older Rook ignores them, and a rollback
 later change to these tables adds columns when they are missing, the same way, or gives them a version of their own
 then. This module keeps one long-lived connection, because a request's first write is on Rook's hot path. It knows nothing of the microphone,
 the overlay or this machine: the client is a column, so a phone or a remote laptop can write rows too.
-Run this file to check its logic: python desktop/journal.py
+Check its logic with scripts/release-checks journal
 """
 
 from contextlib import contextmanager

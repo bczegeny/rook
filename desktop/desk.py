@@ -1402,22 +1402,38 @@ CHECK_SCRATCH_MARK = ".rook-check-scratch"  # A check run leaves this file in ea
 CHECK_FOLDERS = ("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR")
 # The agents' own folders. Unset, they sit under HOME. Set, each must be scratch too.
 CHECK_AGENT_FOLDERS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR")
+# The variables that point git at a repository. Others, such as GIT_EDITOR, say how git behaves, not where.
+CHECK_GIT_LOCATORS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                      "GIT_ALTERNATE_OBJECT_DIRECTORIES")
 
 
 def refuse_real_state():
     """Stop a self-check at once, before it writes anything, if it could reach the owner's real state. HOME, every
     XDG folder, the folders Rook works out from them, and the working folder must each sit inside a scratch folder
-    that the check run made and marked. No variable that locates a project may be set. Every check calls this first."""
+    that the check run made and marked. No variable that locates a project may be set, and the owner's user bus may
+    not be named. Every check calls this first.
+
+    It does not cover HF_HOME, UV_CACHE_DIR, UV_PYTHON_INSTALL_DIR, or the recogniser and voice folders that
+    release-checks links into each scratch folder. They point at the real caches on purpose: they hold model files
+    that a check only reads, and a copy per check would cost hundreds of MB. A working folder inside a git repository
+    is refused even when that repository is the home folder itself, because git and the memory tools would then work
+    on that repository."""
     import pwd
 
     def refuse(problem):
         sys.exit(f"Check refused: {problem}. Run checks through scripts/release-checks.")
 
-    for name in sorted(os.environ):
-        if name == "CLAUDE_PROJECT_DIR" or name.startswith("GIT_"):
+    for name in ("CLAUDE_PROJECT_DIR", *CHECK_GIT_LOCATORS):
+        if name in os.environ:
             refuse(f"{name} is set, and it can lead a check to a real project")
     uid = os.getuid()
-    real = [Path(os.path.realpath(pwd.getpwuid(uid).pw_dir)), Path(f"/run/user/{uid}")]
+    real = [Path(f"/run/user/{uid}")]
+    if f"/run/user/{uid}/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""):
+        refuse(f"DBUS_SESSION_BUS_ADDRESS names the user bus in /run/user/{uid}, which reaches the owner's desktop")
+    try:
+        real.append(Path(os.path.realpath(pwd.getpwuid(uid).pw_dir)))
+    except KeyError:  # No passwd entry, as in some containers. HOME is the scratch one here, so it cannot stand in.
+        pass
     folders = {name: os.environ.get(name) for name in CHECK_FOLDERS}
     folders |= {name: os.environ[name] for name in CHECK_AGENT_FOLDERS if name in os.environ}
     folders |= {"the working folder": os.getcwd(), "the runtime folder": runtime_dir(), "the config folder": config_dir(),

@@ -2,8 +2,8 @@
 
 relay.py work adds, changes and lists the entries. The thread watcher moves an entry when its thread runs, asks, stops
 or finishes. The startup turn carries a few lines from it. The file holds the owner's words, so it stays private (mode 0600)
-and never leaves this machine. Standard library only, so watch.py and relay.py can use it. Run this file to check its
-logic: python desktop/work.py
+and never leaves this machine. Standard library only, so watch.py and relay.py can use it. Check its
+logic with scripts/release-checks work
 """
 
 from contextlib import contextmanager

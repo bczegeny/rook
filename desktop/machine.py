@@ -1,6 +1,6 @@
 """Small explicit state machine helper for Rook.
 
-Run `python3 desktop/machine.py` to check the table and log behaviour.
+Run `scripts/release-checks machine` to check the table and log behaviour.
 """
 from enum import Enum
 
