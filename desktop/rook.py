@@ -6260,18 +6260,31 @@ class Companion:
             return False
         if time.monotonic() >= grant["until"]:
             self.restart_grant = None
+            if self.restart_wait is None:  # Its caller never restarted: the requests that joined it wait on.
+                self.restart_wait = self.pass_lead(grant)
             return False
         return True
 
     def active_restart_wait(self):
-        """The waiting restart record, dropping it lazily if its caller stopped polling."""
+        """The waiting restart record. One whose caller stopped polling gives way, lazily, to the next waiter."""
         wait = self.restart_wait
         if wait is None:
             return None
         if time.monotonic() - wait["seen"] > RESTART_WAIT_STALE_SECONDS:
-            self.restart_wait = None
-            return None
+            self.restart_wait = wait = self.pass_lead(wait)
         return wait
+
+    def pass_lead(self, left):
+        """The wait that follows when a leading restart request leaves: the first request that joined it leads, and
+        the rest, with their reasons and notes, stay joined to that one. None when none joined."""
+        joined = dict(left.get("joined") or {})
+        if not joined:
+            return None
+        lead = next(iter(joined))
+        first = joined.pop(lead)
+        self.log("restart_lead_passed", who=first["who"], left=left["who"])
+        return {"id": lead, "who": first["who"], "reason": first["reason"], "kind": "restart", "since": left["since"],
+                "seen": time.monotonic(), "joined": joined}
 
     def planned_stop(self):
         """The stop row's fields for a stop under a restart grant, or {}. A grant that other requests joined leaves
@@ -6373,23 +6386,23 @@ class Companion:
             if not isinstance(self.restart_cancelled, set):
                 self.restart_cancelled = set(self.restart_cancelled)
             was = None
-            if token:
+            if token:  # One request leaves. A leader that leaves passes the lead on.
                 if self.stopping() and self.restart_grant["id"] == token:
                     was, self.restart_grant = dict(self.restart_grant), None
+                    if self.restart_wait is None:
+                        self.restart_wait = self.pass_lead(was)
                 if (wait := self.active_restart_wait()) and wait["id"] == token:
-                    was, self.restart_wait = was or dict(wait), None
+                    was, self.restart_wait = was or dict(wait), self.pass_lead(wait)
                 for pending in (self.restart_grant if self.stopping() else None, self.active_restart_wait()):
                     if pending and token in pending.get("joined", {}):  # A request that joined gives up alone.
                         was = was or {"id": token, **pending["joined"].pop(token), "kind": "restart"}
                 return {"ok": True, "cancelled": bool(was), "was": was}
-            if wait := self.active_restart_wait():
-                was, self.restart_wait = dict(wait), None
-                self.restart_cancelled.add(was["id"])
-            if self.stopping():
-                grant = dict(self.restart_grant)
-                self.restart_grant = None
-                self.restart_cancelled.add(grant["id"])
-                was = was or grant
+            # Every request: the waiting one, the granted one, and each that joined them, each told on its next ask.
+            for pending in (self.active_restart_wait(), self.restart_grant if self.stopping() else None):
+                if pending:
+                    was = was or dict(pending)
+                    self.restart_cancelled.update([pending["id"], *pending.get("joined", {})])
+            self.restart_wait = self.restart_grant = None
             if len(self.restart_cancelled) > 32:
                 self.restart_cancelled = set(list(self.restart_cancelled)[-16:])
             if was:
@@ -10247,6 +10260,97 @@ def check_restart():
                 lost = [f"Writer {k} note {n}." for k in range(8) for n in range(25) if f"Writer {k} note {n}." not in text]
                 assert not errors and not lost, (errors[:3], len(lost))
                 note_file.unlink()
+
+                # Joined requests under every way out, two and three callers: a cancel of all, the leader cancels,
+                # the leader's caller ends without a word, a joiner cancels, a joiner is killed; while they wait, once
+                # the leader holds the grant, and once Rook stops. Each caller polls as relay.py restart does, and the
+                # one granted restarts Rook after it writes its own note. Checked: how many restarts, what each caller
+                # is told, and that the note of every caller still waiting is told exactly once.
+                def scenario(n, action, point):
+                    c.restart_wait, c.restart_grant, c.restart_cancelled = None, None, set()
+                    note_file.unlink(missing_ok=True)
+                    tag = f"{n}/{action}/{point}"
+                    callers = [{"id": f"{tag}/{i}", "who": f"build thread c{i}", "reason": f"deploy {tag} {i}",
+                                "note": f"Note {tag} {i}.", "told": "waiting"} for i in range(n)]
+                    restarts = []
+
+                    def poll(caller):
+                        if caller["told"] in ("waiting", "joined"):
+                            said = c.restart_request("ask", json.dumps({**{k: caller[k] for k in ("id", "who", "reason",
+                                                                                                  "note")}, "kind": "restart"}))
+                            caller["told"] = ("cancelled" if said.get("cancelled") else "granted" if said.get("granted")
+                                              else "joined" if said.get("joined") else caller["told"])
+
+                    def restart(caller):  # relay.py restart after its grant: its own note, then the restart and the stop.
+                        relay.write_note(caller["note"])
+                        restarts.append(c.planned_stop())
+                        caller["told"] = "ran"
+                        for other in callers:
+                            if other["told"] in ("waiting", "joined"):
+                                other["told"] = "restarted"
+
+                    def act():
+                        lead, joiner = callers[0], callers[1]
+                        if point == "stopping":
+                            return  # Rook is gone: nothing reaches it.
+                        if action == "cancel all":
+                            assert c.restart_request("cancel", "")["cancelled"]
+                            for caller in callers[1:]:  # Each joined caller asks again and hears it.
+                                poll(caller)
+                        elif action == "leader cancels":
+                            c.restart_request("cancel", json.dumps({"id": lead["id"]}))
+                            lead["told"] = "left"
+                        elif action == "leader ends":  # Its wait goes stale, or its grant runs out.
+                            lead["told"] = "left"
+                            if c.restart_wait and c.restart_wait["id"] == lead["id"]:
+                                c.restart_wait["seen"] -= RESTART_WAIT_STALE_SECONDS + 1
+                            if c.restart_grant and c.restart_grant["id"] == lead["id"]:
+                                c.restart_grant["until"] = time.monotonic() - 1
+                        elif action == "joiner cancels":
+                            c.restart_request("cancel", json.dumps({"id": joiner["id"]}))
+                            joiner["told"] = "left"
+                        else:
+                            joiner["told"] = "killed"
+
+                    c.recording = True
+                    for caller in callers:
+                        poll(caller)
+                    assert [x["told"] for x in callers] == ["waiting"] + ["joined"] * (n - 1), callers
+                    if point != "waiting":
+                        c.recording = False
+                        poll(callers[0])
+                        assert callers[0]["told"] == "granted", callers[0]
+                        for caller in callers[1:]:
+                            poll(caller)
+                        if point == "stopping":
+                            restart(callers[0])
+                    act()
+                    c.recording = False
+                    for _ in range(4):  # The callers keep polling until one restarts Rook, at once on its grant.
+                        for caller in callers:
+                            if not restarts:
+                                poll(caller)
+                            if not restarts and caller["told"] == "granted":
+                                restart(caller)
+                    told = note_file.read_text() if note_file.exists() else ""
+                    expect = 0 if action == "cancel all" and point == "waiting" else 1
+                    assert len(restarts) == expect, (tag, restarts, callers)
+                    for caller in callers:
+                        if caller["told"] in ("ran", "restarted"):
+                            assert told.count(caller["note"]) == 1, (tag, caller, told)
+                        elif caller["told"] in ("left", "cancelled"):
+                            assert caller["note"] not in told, (tag, caller, told)
+                        else:
+                            assert caller["told"] == "killed", (tag, caller)
+                    if action == "cancel all" and point != "stopping":  # Every caller still asking is told so.
+                        assert all(x["told"] in ("cancelled", "ran") for x in callers), (tag, callers)
+                    note_file.unlink(missing_ok=True)
+
+                for n in (2, 3):
+                    for action in ("cancel all", "leader cancels", "leader ends", "joiner cancels", "joiner is killed"):
+                        for point in ("waiting", "granted", "stopping"):
+                            scenario(n, action, point)
+                c.restart_wait, c.restart_grant, c.restart_cancelled = None, None, set()
                 # A joined request that gives up leaves the restart alone, and is not reported.
                 ask_head = c.restart_request("ask", json.dumps({"id": "head", "who": "terminal", "reason": "r1"}))
                 quit_join = c.restart_request("ask", json.dumps({"id": "quits", "who": "terminal", "reason": "r2"}))
