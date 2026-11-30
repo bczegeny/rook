@@ -9123,12 +9123,14 @@ def check_restart():
             fake_bin.mkdir()
             sys_log = base / "systemctl.log"
             sys_fail = base / "systemctl.fail"
-            sys_stopping = base / "systemctl.stopping"  # While it exists, the stand-in says Rook is stopping.
+            sys_state = base / "systemctl.state"  # While it exists, the stand-in reports its words as Rook's state.
+            sys_job = base / "systemctl.job"  # While it exists, the stand-in says a job for Rook is queued.
             fake_systemctl = fake_bin / "systemctl"
             fake_systemctl.write_text(
                 "#!/bin/sh\n"
                 f"echo \"$*\" >> {sys_log}\n"
-                f'if [ "$2" = "show" ] && [ "$6" = "rook.service" ] && [ -f "{sys_stopping}" ]; then echo deactivating; exit 0; fi\n'
+                f'if [ "$2" = "show" ] && [ "$4" = "Job" ]; then if [ -f "{sys_job}" ]; then echo 7; fi; exit 0; fi\n'
+                f'if [ "$2" = "show" ] && [ "$6" = "rook.service" ] && [ -f "{sys_state}" ]; then cat "{sys_state}"; exit 0; fi\n'
                 'if [ "$2" = "show" ] && [ "$6" = "rook.service" ]; then echo active; exit 0; fi\n'
                 'if [ "$2" = "show" ] && [ "$6" = "agent-dream.service" ]; then echo inactive; exit 0; fi\n'
                 f'if [ -f "{sys_fail}" ]; then echo "unit failed" >&2; exit 1; fi\n'
@@ -9581,10 +9583,12 @@ def check_restart():
                     f.unlink()
                 # A request that arrives once Rook is already stopping joins that stop: no second restart, and its
                 # reason waits in the note for the new Rook.
-                sys_stopping.touch()
+                sys_state.write_text("deactivating\n")
                 fourth = await caller("deploy four")
                 await until(lambda: cli_note.exists() and "deploy four" in cli_note.read_text(), "the late request left no note")
-                sys_stopping.unlink()
+                sys_state.write_text("activating\n")  # Between the stop and the new Rook's socket: still the same restart.
+                await asyncio.sleep(1)
+                sys_state.unlink()
                 await start_rook()
                 out4, err4 = await asyncio.wait_for(fourth.communicate(), 10)
                 assert fourth.returncode == 0 and "already stopping for a restart" in out4.decode() \
@@ -9592,6 +9596,38 @@ def check_restart():
                 assert restarts() == 0 and cli_note.read_text().count("deploy four") == 1, (restarts(), cli_note.read_text())
                 assert not c.stopping() and c.active_restart_wait() is None, (c.restart_grant, c.restart_wait)
                 cli_note.unlink()
+                # One that comes while Rook is starting joins too.
+                server.close()
+                await server.wait_closed()
+                sock_path.unlink(missing_ok=True)
+                sys_state.write_text("activating\n")
+                fifth = await caller("deploy five")
+                await until(lambda: cli_note.exists() and "deploy five" in cli_note.read_text(), "the starting request left no note")
+                sys_state.unlink()
+                await start_rook()
+                out5, _ = await asyncio.wait_for(fifth.communicate(), 10)
+                assert fifth.returncode == 0 and "started after this request" in out5.decode() and restarts() == 0, out5
+                cli_note.unlink()
+                # A plain stop: Rook stopped and no start is queued, so the late request starts it, once, with its note.
+                server.close()
+                await server.wait_closed()
+                sock_path.unlink(missing_ok=True)
+                sys_state.write_text("deactivating\n")
+                sixth = await caller("deploy six")
+                await until(lambda: cli_note.exists() and "deploy six" in cli_note.read_text(), "the stopped request left no note")
+                sys_job.touch()
+                sys_state.write_text("inactive\n")  # Inactive with a start queued: the restart goes on, so it waits.
+                await asyncio.sleep(1)
+                assert sixth.returncode is None and restarts() == 0
+                sys_job.unlink()  # Inactive with nothing queued: a plain stop.
+                out6, err6 = await asyncio.wait_for(sixth.communicate(), 10)
+                assert sixth.returncode == 0 and "no start follows" in out6.decode() and "Restarted Rook." in out6.decode() \
+                    and restarts() == 1, (out6.decode(), err6.decode(), restarts())
+                assert cli_note.read_text().count("deploy six") == 1, cli_note.read_text()
+                sys_state.unlink()
+                for f in (cli_note, sys_log):
+                    f.unlink()
+                await start_rook()
                 # A joined request that gives up leaves the restart alone, and is not reported.
                 ask_head = c.restart_request("ask", json.dumps({"id": "head", "who": "terminal", "reason": "r1"}))
                 quit_join = c.restart_request("ask", json.dumps({"id": "quits", "who": "terminal", "reason": "r2"}))

@@ -191,7 +191,10 @@ relay.py restart [--timeout DURATION] [--reason TEXT]
                             Ask Rook to reserve a quiet moment and restart it for a deploy. Leave the note
                             first. It waits for a quiet moment and may take minutes, so run it with a long
                             shell timeout. It prints blockers at most once a minute and exits non-zero without
-                            restarting after the limit (9m by default). A stopped Rook starts.
+                            restarting after the limit (9m by default). A stopped Rook starts. A restart
+                            asked for while another waits joins it, so Rook restarts once. On Linux, one asked
+                            for while Rook is already stopping or starting joins that restart too; on a Mac,
+                            which does not report that, it restarts Rook once more.
 relay.py update --check     Print the installed version and the newest one on GitHub. It changes nothing.
 relay.py update [TAG|COMMIT]
                             Update an installed Rook: fetch its source, move the checkout to the newest
@@ -4015,7 +4018,7 @@ def write_note(text):
     one is added after it."""
     try:
         if time.time() - RESTART_NOTE.stat().st_mtime <= 600 and (unread := RESTART_NOTE.read_text().strip()):
-            text = f"{unread}\n\n{text}"
+            text = unread if text.strip() in unread else f"{unread}\n\n{text}"  # A note is told once.
     except OSError:
         pass
     temp = RESTART_NOTE.with_suffix(".tmp")
@@ -4069,6 +4072,14 @@ def unit_state(unit):
         return desk.service_state(unit)
     return subprocess.run([SYSTEMCTL, "--user", "show", "-p", "ActiveState", "--value", unit],
                           capture_output=True, text=True).stdout.strip()
+
+
+def unit_queued(unit):
+    """Whether systemd holds a job for a user unit, such as the start half of a restart. A Mac answers False."""
+    if desk.IS_MAC:
+        return False
+    return bool(subprocess.run([SYSTEMCTL, "--user", "show", "-p", "Job", "--value", unit],
+                               capture_output=True, text=True).stdout.strip())
 
 
 def unknown_restart_verb(answer):
@@ -4244,14 +4255,17 @@ def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None,
         if stopping:  # Only a status ask, so the new Rook holds no grant for a restart that already happened.
             if ask_rook("restart status", wait=5) is not None:
                 return "restarted", "Rook is back, and it started after this request, so it runs the new code."
+            if unit_state("rook.service") in ("inactive", "failed") and not unit_queued("rook.service"):
+                return None, "Rook stopped, and no start follows, so restart starts it."  # A plain stop.
             if time.monotonic() - started >= timeout:
                 sys.exit(f"Gave up after {span(timeout) if timeout >= 60 else f'{round(timeout)} seconds'}: Rook "
                          "stopped and did not answer again. Run relay.py restart again to start it.")
             time.sleep(RESTART_POLL_SECONDS)
             continue
         answer = ask_rook("restart ask", payload, wait=5)
-        if answer is None and not saw_rook and kind == "restart" and unit_state("rook.service") == "deactivating":
-            stopping = True  # Rook is stopping for a restart already under way: this request joins it.
+        if answer is None and not saw_rook and kind == "restart" and unit_state("rook.service") in (
+                "deactivating", "activating"):
+            stopping = True  # Rook is stopping or starting for a restart already under way: this request joins it.
             utter("Rook is already stopping for a restart, so this request joins it.", flush=True)
             write_note(f"Rook was already stopping when a restart was {asked_phrase(who)}, for {reason}, so that "
                        "request joined this restart." + (f"\n\n{note}" if note else ""))
