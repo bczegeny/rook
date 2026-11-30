@@ -4149,9 +4149,10 @@ class Companion:
             if self.phone:
                 self.phone.stop_device_speech(client)
         else:  # Only speech: it stops, and a notice it carried counts as heard, so it is not said again.
-            self.stop_voice()
+            self.stop_voice()  # News the turn took along goes back to the queue here.
             if (stamp := self.stamp) and stamp.get("turns"):
-                stamp.pop("ids", None)
+                # Nothing else of a cut turn is heard: its work entries, its mailbox items and its news stay as they were.
+                self.stamp = {key: stamp[key] for key in ("turn", "turns", "notices") if key in stamp}
                 self.spoke_turn = next(iter(stamp["turns"]))
                 self.heard_check()
         if kind == "bare":
@@ -15593,6 +15594,21 @@ def check_mailbox():
         assert len(filed) == 1 and not any(entry["text"] == "The video news." for entry in c.inbox.kept), filed
         await answered("Nothing new.")
         mailbox.done(filed[0]["id"])
+        # (n) A stop he says while only the answer's speech plays cuts that turn: what it carried is not heard, so its
+        # work entry stays open.
+        call[0] = []
+        with work.changing(STATE / "work.json") as data:
+            cut_work = work.add(data, {"wish": "tune the dust", "thread": "t-wk4", "state": "done"}, "rook", time.time())
+        await c.submit("How is the dust?", source="typed")
+        c.carry((), work_ids=[cut_work["id"]])
+        await agent(result("The dust is tuned.\n\nDetails."))
+        assert c.stamp and "turns" in c.stamp and c.voice_texts, c.stamp  # Its turn ended; its speech still plays.
+        await c.submit("stop", source="spoken")
+        await settle()
+        await asyncio.wrap_future(c.journal_writes.submit(lambda: None))  # The work list's worker ran what it was given.
+        assert not work.find(work.load(STATE / "work.json"), cut_work["id"]).get("closed"), \
+            work.find(work.load(STATE / "work.json"), cut_work["id"])
+        tick(30)
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
         for item in mailbox.items(("open", "snoozed")):
