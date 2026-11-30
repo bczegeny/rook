@@ -114,6 +114,7 @@ def changing(path=None):
         data = load(path)
         before = json.dumps(data)
         yield data
+        settle_waits(data, time.time())  # Every writer passes here, so a wait that later work answered closes.
         if json.dumps(data) != before:
             save(data, path)
 
@@ -189,6 +190,9 @@ SAID = re.compile(r"^[^\n]*?\bsaid: [\"“](.+)[\"”][ \t]*$", re.M | re.I)
 DONE_MEANS = re.compile(r"\bDone means: ([^\n]+)")
 # The brief template's line for new work in a continued thread that carries on the work above, not a new request.
 CONTINUES = re.compile(r"\bthis[ \t]+continues[ \t]+the[ \t]+work[ \t]+above\b", re.I)
+# Its line for a new request in a continued thread, which answers no wait of the thread's earlier work.
+NEW_REQUEST = re.compile(r"\bthis[ \t]+is[ \t]+a[ \t]+new[ \t]+request[ \t]+in[ \t]+this[ \t]+thread\b", re.I)
+SUPERSEDED = "answered, and later work on its thread carries it on"
 
 
 def name_form(text):
@@ -329,11 +333,37 @@ def thread_sent(data, machine, thread, title, delivery, now, number=None):
             change(entry, {"thread": thread, "state": "running" if delivery in ("started", "steered") else "sent"},
                    "watcher", now)
     if draft and draft["state"] != "drafted" and CONTINUES.search(draft.get("brief") or ""):
-        waits = [e for e in data["entries"] if e["id"] < draft["id"] and is_open(e) and e["state"] == "waiting"
+        waits = [e for e in data["entries"] if e["id"] < draft["id"] and owner_wait(e)
                  and (e["machine"], e["thread"]) == (draft["machine"], draft["thread"])]
         if waits:
-            change(waits[-1], {"state": "done"}, "watcher", now)
-            waits[-1]["closed"], waits[-1]["closed_by"] = now, "superseded"
+            supersede_wait(waits[-1], now)
+
+
+def owner_wait(entry):
+    """Whether an open entry waits on the owner in a way later work on its thread can answer: the thread's own wait
+    text, a decision, or a question that may have lapsed. A question still open in T3 Code waits for its own answer."""
+    return is_open(entry) and entry["state"] == "waiting" and not NEEDS_LINE.fullmatch(entry.get("waits_on") or "")
+
+
+def supersede_wait(entry, now):
+    """The owner answered the entry's wait, and later work on its thread carries it on: it closes as done."""
+    change(entry, {"state": "done", "news": SUPERSEDED}, "watcher", now)
+    entry["closed"], entry["closed_by"] = now, "superseded"
+
+
+def settle_waits(data, now):
+    """A later entry on the same machine and thread that finished or went live after an entry began to wait shows the
+    owner answered that wait, so the older entry closes as superseded. A later entry whose brief says it is a new
+    request in the thread shows nothing. It runs on every write of the list, in one pass from the newest entry back."""
+    latest = {}  # (machine, thread): when a later entry on it last finished or went live.
+    for entry in reversed(data["entries"]):
+        key = (entry["machine"], entry["thread"])
+        if not entry["thread"]:
+            continue
+        if owner_wait(entry) and latest.get(key, 0) > entry["changed"]:
+            supersede_wait(entry, now)
+        elif entry["state"] in FINISHED and not NEW_REQUEST.search(entry.get("brief") or ""):
+            latest[key] = max(latest.get(key, 0), entry.get("finished") or 0, entry.get("live_at") or 0)
 
 
 def thread_news(data, machine, thread, state, news, outcome, now):
@@ -591,6 +621,28 @@ def check():
     change(separate, {"state": "waiting", "waits_on": "Test Owner"}, "thread t-p", now + 6)
     thread_sent(plans, "oak", "t-p", None, "steered", now + 7, build["id"])  # A follow-up to the build, which runs.
     assert separate["state"] == "waiting" and not separate.get("closed"), separate
+    # A brief with neither line, as one made from the send itself is: the older wait closes only once newer work on
+    # the same thread finishes or goes live. An open question in T3 Code, and a wait on another thread, stay. So does a
+    # wait whose newer work is a new request in the thread.
+    for brief_line, closes in (("Go build it.", True), ("This is a new request in this thread.", False)):
+        plans = empty()
+        older = add(plans, {"wish": "plan it", "project": "rook", "thread": "t-r", "machine": "oak"}, "rook", now)
+        asked = add(plans, {"wish": "ask it", "project": "rook", "thread": "t-r", "machine": "oak"}, "rook", now)
+        elsewhere = add(plans, {"wish": "plan more", "project": "rook", "thread": "t-u", "machine": "oak"}, "rook", now)
+        for entry, waits_on in ((older, "Test Owner's five decisions"), (asked, settings.render(NEEDS)),
+                                (elsewhere, "Test Owner's two decisions")):
+            change(entry, {"state": "waiting", "waits_on": waits_on}, f"thread {entry['thread']}", now + 1)
+        newer = for_send(plans, "t3_thread_send", "oak", "t-r", None, f"New work on Rook's list: build it.\n{brief_line}",
+                         "call:40", "rook", now + 2)
+        thread_sent(plans, "oak", "t-r", None, "steered", now + 3, newer["id"])
+        settle_waits(plans, now + 4)
+        assert newer["state"] == "running" and older["state"] == "waiting" and not older.get("closed"), older
+        change(newer, {"state": "live"}, "thread t-r", now + 5)
+        settle_waits(plans, now + 6)
+        assert (older["state"], older.get("closed"), older.get("closed_by"), older["news"]) == (
+            ("done", now + 6, "superseded", SUPERSEDED) if closes else ("waiting", None, None, None)), (brief_line, older)
+        assert asked["state"] == elsewhere["state"] == "waiting" and not asked.get("closed"), (asked, elsewhere)
+        assert not elsewhere.get("closed") and older not in unheard(plans), elsewhere
     # A wish has one form on every path: a long one with runs of white space still finds its own failed draft, and a
     # draft a send takes over gets the same form.
     side = empty()  # Its own list, so the counts below stay as they are.
@@ -648,6 +700,12 @@ def check():
         with changing(path) as saved:
             add(saved, {"wish": "x", "project": "acme-demo"}, "terminal", now)
         assert path.stat().st_mode & 0o777 == 0o600 and load(path)["next_id"] == 2
+        with changing(path) as saved:  # Every write settles the waits that later work answered.
+            wait = add(saved, {"wish": "w", "project": "rook", "thread": "t-z", "machine": "oak"}, "rook", now)
+            change(wait, {"state": "waiting", "waits_on": "a decision"}, "thread t-z", now + 1)
+            later = add(saved, {"wish": "v", "project": "rook", "thread": "t-z", "machine": "oak"}, "rook", now + 2)
+            change(later, {"state": "live"}, "thread t-z", now + 3)
+        assert find(load(path), wait["id"])["closed_by"] == "superseded"
         path.write_text("{not json")
         try:
             with changing(path) as saved:
