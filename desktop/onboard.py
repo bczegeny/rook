@@ -122,7 +122,9 @@ STARTERS = ROOK_ROOT / "templates/starters"  # Rook's standing starter briefs. T
 OWN_STARTERS = desk.LazyPath(lambda: CONFIG.with_name("starters"))
 STARTER_TITLES = {"lead": "{project}", "architect": "Architect: {project}", "designer": "Designer: {project}"}
 STARTER_ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-STARTER_USAGE = "Usage: relay.py starter list | starter new ID --project FOLDER [--orchestrator t3|herdr] [--dry-run]"
+STARTER_USAGE = ("Usage: relay.py starter list | starter new ID --project FOLDER [--general] [--orchestrator t3|herdr] "
+                 "[--dry-run]")
+GENERAL = "All projects"  # A general starter's title word: one set that lives in one project and serves them all.
 
 
 class StepFailed(Exception):
@@ -530,9 +532,10 @@ def starter_ids():
     return sorted(found, key=lambda sid: (sid != "lead", sid))
 
 
-def starter_title(sid, folder):
+def starter_title(sid, folder, general=False):
     """A starter's thread title, by which T3 Code also tells whether it exists."""
-    return STARTER_TITLES.get(sid, sid.capitalize() + ": {project}").replace("{project}", Path(folder).name)
+    return STARTER_TITLES.get(sid, sid.capitalize() + ": {project}").replace("{project}",
+                                                                            GENERAL if general else Path(folder).name)
 
 
 def starter_pick(sid, have):
@@ -540,12 +543,18 @@ def starter_pick(sid, have):
     return models.lookup(CATALOG, sid if sid in CATALOG["roles"] else "build", have)
 
 
-def starter_brief(sid, folder, have):
+def starter_brief(sid, folder, have, general=None):
     """A starter's brief: the owner's template or Rook's, with its project and folder put in plainly, so a stray brace in
-    an edited template stays as it is, then the owner tokens filled, then the model routing block."""
+    an edited template stays as it is, then the owner tokens filled, then the model routing block. general is the
+    projects folder of a general set, whose thread lives in folder and serves every project."""
     own = OWN_STARTERS / f"{sid}.md"
     text = (own if own.is_file() else STARTERS / f"{sid}.md").read_text()
-    text = settings.render(text.replace("{project}", Path(folder).name).replace("{folder}", folder))
+    project, where = ("all of ⟦owner⟧'s projects", general) if general else (Path(folder).name, folder)
+    text = text.replace("{project}", project).replace("{folder}", where)
+    if general:
+        text = (text.rstrip() + f"\n\nYou are a general thread, not tied to one project. Your thread lives in the T3 Code "
+                f"project at {folder}. For work on any project, work in that project's own folder.")
+    text = settings.render(text)
     return text.rstrip() + "\n\n" + models.render_brief_block(CATALOG, have) + "\n"
 
 
@@ -555,8 +564,8 @@ def starter_folder(path, saved, projects=None, exists=True):
     folder = os.path.abspath(os.path.expanduser(path))
     roots = (Path.home(), Path(os.path.expanduser(projects or projects_folder_in_force(saved)[0])))
     if any(root.resolve().is_relative_to(Path(folder).resolve()) for root in roots):
-        sys.exit(f"{folder} holds the home folder or the projects folder, so a starter there would take over the threads "
-                 "of every project inside it. Give one project's own folder.")
+        sys.exit(f"{folder} holds the home folder or the projects folder, so a T3 project there would take over the "
+                 "threads of every project inside it. Give one project's own folder.")
     if exists and not os.path.isdir(folder):
         sys.exit(f"{folder} is not a folder. Give a project's folder.")
     return folder
@@ -593,7 +602,7 @@ def t3_started(proc, deadline):
     return thread
 
 
-def t3_starters(sids, folder, deadline, have):
+def t3_starters(sids, folder, deadline, have, general=None):
     """Add folder to T3 Code, then begin a start for each starter whose title its threads lack. Return the lines for
     the ones that exist, and (id, title, process) for each start begun. Raise StepFailed when T3 Code cannot list them."""
     subprocess.run(["t3", "project", "add", folder], capture_output=True, text=True,
@@ -605,21 +614,22 @@ def t3_starters(sids, folder, deadline, have):
     titles = {t.get("title"): t.get("threadId") for t in json.loads(listed.stdout)}
     lines, begun = [], []
     for sid in sids:
-        title = starter_title(sid, folder)
+        title = starter_title(sid, folder, general)
         if title in titles:
             lines.append(f"The {sid} starter thread {titles[title]} already exists, so I started no other.")
         else:
-            begun.append((sid, title, t3_launch(folder, title, starter_pick(sid, have), starter_brief(sid, folder, have))))
+            begun.append((sid, title, t3_launch(folder, title, starter_pick(sid, have),
+                                                starter_brief(sid, folder, have, general))))
     return lines, begun
 
 
-def starter_started(sid, title, folder, proc, deadline):
+def starter_started(sid, title, folder, proc, deadline, general=False):
     """The line for a starter start begun with t3_launch, once T3 Code answers."""
     try:
         thread = t3_started(proc, deadline)
     except subprocess.TimeoutExpired:
         raise StepFailed(f"T3 Code did not answer in time. It may still start: run relay.py starter new {sid} --project "
-                         f"{folder} in a few minutes, and it starts no second one") from None
+                         f"{folder}{' --general' if general else ''} in a few minutes, and it starts no second one") from None
     return f"Started the {sid} starter thread {thread}, titled \"{title}\", in T3 Code."
 
 
@@ -669,29 +679,91 @@ def research_project(deadline):
             f"The research project at {words[-1]} already exists.")
 
 
-def starter_line():
-    """The scan's starter thread lines: standing threads for the project the person works on most, on the models this
-    machine runs, one question per turn."""
+def starter_runs():
+    """The spoken models the starters run on here, and the turn that asks to set them up, or None with no model."""
     have = models.available(CATALOG)
     try:
         picks = {sid: starter_pick(sid, have) for sid in ("lead", "architect", "designer")}
     except ValueError:
-        return "Starter threads: no Claude Code, Antigravity or Codex is here to run one. Ask nothing, and give no --starters."
+        return None
     runs = ", ".join(f"the {sid.capitalize()} on {p['spoken']} at {p['effort']} effort" for sid, p in picks.items())
     costly = {p["spoken"] for p in picks.values() if p["note"]}
     notes = "".join(f" {spoken} costs more, so it stays for that one job." for spoken in sorted(costly))
+    return (f"  Then. Say: \"I'd run {runs}.{notes} You can change these any time in the models file in my settings "
+            "folder, or just by asking me.\" Name only the ones they chose. Ask: \"Shall I set them up?\"\n")
+
+
+# The offer of starters for one project, in its own turn.
+STARTER_OFFER = ("  Then. Say: \"I can give it a standing Project Lead thread, which I recommend if you're new to managing "
+                 "coding agents. I can add an Architect for planning and a Designer for visual work too. You can always "
+                 "ask me for them later.\" Ask: \"Which would you like?\"\n")
+NO_STARTERS = "Starter threads: no Claude Code, Antigravity or Codex is here to run one. Ask nothing, and give no --starters."
+
+
+def starter_line():
+    """The scan's starter thread lines: with Herdr, standing threads for the project the person works on most, on the
+    models this machine runs, one question per turn. With T3 Code, relay.py onboard --projects gives them."""
+    runs = starter_runs()
+    if runs is None:
+        return NO_STARTERS
     return ("Starter threads: only with T3 Code or Herdr from the coding tool step. With Pi or no tool, ask nothing and "
-            "give no --starters. With no project yet, give no --starters; with T3 Code, Say: \"I can also make a research "
-            "project, where my research threads live.\" Ask: \"Want it?\" On yes, give --research-project. Otherwise, "
-            "one question per turn.\n"
+            "give no --starters. With T3 Code, follow the Starter threads lines of relay.py onboard --projects. With "
+            "Herdr, one question per turn:\n"
             "  First. Ask: \"Which project do you work on most?\" Keep its folder for --main-project.\n"
-            "  Then. Say: \"I can give it a standing Project Lead thread, which I recommend if you're new to managing "
-            "coding agents. I can add an Architect for planning and a Designer for visual work too.\" With T3 Code, add: "
-            "\"And I'd make a research project for my research threads.\" Ask: \"Which would you like?\"\n"
-            f"  Then. Say: \"I'd run {runs}.{notes} You can change these any time in the models file in my settings "
-            "folder, or just by asking me.\" Name only the ones they chose. Ask: \"Shall I set them up?\"\n"
-            "  Values: --starters lead[,architect][,designer] --main-project <folder>, and with T3 Code "
-            "--research-project when they want it.")
+            + STARTER_OFFER + runs + "  Values: --starters lead[,architect][,designer] --main-project <folder>.")
+
+
+def project_root(folder):
+    """The folder a project lives in, as a person names it: the first folder under home, such as ~/Code, else its
+    parent."""
+    path, home = Path(os.path.abspath(os.path.expanduser(folder))), Path.home()
+    inside = path.relative_to(home).parts if path.is_relative_to(home) else ()
+    return home / inside[0] if len(inside) > 1 else path.parent
+
+
+def projects_lines(folders):
+    """The coding tool and starter thread lines from T3 Code's projects, the folders t3_project_list gave: how many
+    there are, and whether most live in one folder. While projects exist, onboarding makes no new project: the
+    starters go into projects the person picks, or one general set lives in one of them, never in the folder that
+    holds them. With none, the person chooses one main folder, and onboarding makes the first project there."""
+    runs = starter_runs()
+    if not folders:
+        return ("T3 Code projects: none yet, so T3 Code may be new here.\n"
+                "  Coding tool. Instead of its question, Say: \"You don't have any projects in T3 Code yet, so let's "
+                "choose one main folder for your coding and work projects, like a Code folder or a Work folder.\" Ask: "
+                "\"Where would you like it?\" Values: --orchestrator t3 --projects-folder <folder>.\n"
+                "Starter threads: first, one project in that folder. One question per turn.\n"
+                "  First. Ask: \"What should your first project be called? If nothing comes to mind, I'll make a "
+                "research project, where my research threads live.\" A name: give --first-project <projects "
+                "folder>/<name>. Nothing in mind: give --research-project, ask nothing more here, and give no --starters.\n"
+                + ("" if runs is None else STARTER_OFFER + runs +
+                   "  Values: --starters lead[,architect][,designer] --main-project <the first project's folder>."))
+    roots = [project_root(folder) for folder in folders]
+    top = max(dict.fromkeys(roots), key=roots.count)  # The most common, the first seen on a tie.
+    most = roots.count(top) * 2 > len(roots)
+    noticed = "your home folder" if top == Path.home() else f"your {top.name} folder"
+    new = Path.home() / "Code" if top == Path.home() else top  # New projects get a folder of their own, never home.
+    lines = [f"T3 Code projects: {len(folders)}. " + (f"Most live in {top}." if most else
+                                                      f"They live in {len(set(roots))} different folders."),
+             "  Coding tool. Say: \"" + (f"I notice most of your projects live in {noticed}." if most else
+                                         "I notice your projects live in a few different folders.") + "\" Ask: \"Shall I "
+             f"send work to T3 Code, and start new projects in your {new.name} folder?\" Values: --orchestrator t3 "
+             f"--projects-folder {new}, or the folder they name."]
+    if runs is None:
+        return "\n".join(lines + [NO_STARTERS])
+    lines += ["Starter threads: standing helper threads inside the projects they already have. Make no new project for "
+              "them, and give no --research-project unless they ask for a research project. One question per turn.",
+              "  First. Say: \"I can also set up standing helper threads: a Project Lead, which I recommend if you're "
+              "new to managing coding agents, an Architect for planning, and a Designer for visual work. They can live "
+              "in the projects you pick, or I can make one general set that works across all your projects. You can "
+              "always ask me for them later.\" Ask: \"Which projects would you like them in, or would you rather have "
+              "one general set?\" Keep each project's folder for --main-project.",
+              "  General set. Ask: \"Which of your projects should hold it?\" Keep that one project's folder for "
+              "--main-project, and give --general.",
+              "  Then. Ask: \"Which of them would you like?\"",
+              runs.rstrip("\n"),
+              "  Values: --starters lead[,architect][,designer] --main-project <folder>[,<folder>] [--general]."]
+    return "\n".join(lines)
 
 
 def starter_command(argv):
@@ -707,8 +779,8 @@ def starter_command(argv):
                 runs = "no model installed here"
             print(f"{sid}: from {where}, titled \"{starter_title(sid, 'PROJECT')}\", on {runs}.")
         return
-    args = [a for a in argv if a != "--dry-run"]
-    dry = len(args) != len(argv)
+    args = [a for a in argv if a not in ("--dry-run", "--general")]
+    dry, general = "--dry-run" in argv, "--general" in argv
     project = relay.take_option(args, "--project")
     tool = relay.take_option(args, "--orchestrator")
     if len(args) != 2 or args[0] != "new" or not project or tool not in (None, "t3", "herdr"):
@@ -720,12 +792,15 @@ def starter_command(argv):
     tool = (tool or saved.get("orchestrator") or settings.ORCHESTRATOR).lower()
     if tool not in ("t3", "herdr"):
         sys.exit(f"Starter threads need T3 Code or Herdr, and the coding tool now is {tool}. Give --orchestrator t3 or herdr.")
+    if general and tool != "t3":
+        sys.exit("A general starter set needs T3 Code. Give --orchestrator t3, or leave out --general.")
     folder = starter_folder(project, saved, exists=not dry)
+    general = os.path.expanduser(projects_folder_in_force(saved)[0]) if general else None
     try:
         chosen = starter_pick(sid, have)
     except ValueError as error:
         sys.exit(str(error))
-    title = starter_title(sid, folder)
+    title = starter_title(sid, folder, general)
     if dry:
         print("Dry run: nothing changed. A real start would " + (
             f"add {folder} to T3 Code with t3 project add {folder}, look for a thread titled \"{title}\", and if there is "
@@ -738,8 +813,8 @@ def starter_command(argv):
     deadline = time.monotonic() + T3_WAIT
     try:
         if tool == "t3":
-            lines, begun = t3_starters([sid], folder, deadline, have)
-            lines += [starter_started(s, t, folder, proc, deadline) for s, t, proc in begun]
+            lines, begun = t3_starters([sid], folder, deadline, have, general)
+            lines += [starter_started(s, t, folder, proc, deadline, bool(general)) for s, t, proc in begun]
             missed = []
         else:
             lines, missed = herdr_starters([sid], folder, deadline, have)
@@ -779,16 +854,21 @@ def onboard_scan(as_tool=None):
     # Each part's words for the person, so the skill says them as written.
     mode = saved.get("permission_mode")
     if agent == "pi":  # Pi has no permission modes, so Rook offers none. The person's own Pi extensions can ask.
-        print("Permissions now: Pi has no permission modes, so give no --permissions. Say: \"On Pi I act without "
-              "asking first. Pi's own extensions can add checks, if you want them.\"")
+        print("Permissions now: Pi has no permission modes, so give no --permissions. Say: \"On Pi I can take actions "
+              "automatically when you ask me to, because Pi has no permission settings. Pi's own extensions can add "
+              "checks, if you want them.\"")
     else:
+        later = " We can change that now or any time, if you'd rather "
+        automatic = ("Right now I can take actions on my own when you ask me to, and your coding agent's safety check "
+                     "stops risky ones." + later + "I ask first.")
         print(f"Permissions now: {mode or 'none saved, so full'}. Say: \"" + {
-            "careful": "Right now I check with you before I change files or run commands.",
-            "automatic": "Right now I act alone, and a safety check stops risky actions.",
-            "rook": "Right now I act alone, and a safety check stops risky actions.",
-            "inherit": "Right now I follow your coding agent's own settings."}.get(
-            mode, "Right now I act without asking first. If you'd rather I check with you before I change files or "
-                  "run commands, say so, now or any time.") + "\"")
+            "careful": "Right now I ask you first before I change files or run commands, through your coding agent."
+                       + later + "I act on my own.",
+            "automatic": automatic, "rook": automatic,
+            "inherit": "Right now I follow your coding agent's own permission settings. We can change that now or any "
+                       "time."}.get(
+            mode, "Right now I can take actions automatically when you ask me to, because I run with full permissions "
+                  "through your coding agent." + later + "I ask first.") + "\"")
     pick = RECOMMENDED.get(agent)
     if not pick:
         print(f"Model: {AGENT_NAMES.get(agent, agent)} picks its own, so give no --model or --effort.")
@@ -802,16 +882,13 @@ def onboard_scan(as_tool=None):
     # session's variables reached Rook, so the scan looks for the session itself.
     desk.find_session()
     capture = desk.PLATFORM.supports_capture and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
-    goes = ("It goes only to Claude, with your words, and I keep no copy on your computer." if agent == "claude" else
-            "It goes only to the model Pi runs on, with your words, and I keep no copy on your computer."
-            if agent == "pi" else
-            f"It goes only to {'OpenAI' if agent == 'codex' else 'Google'}, with your words. My agent keeps it in a "
-            "private folder until the session ends, and then I wipe that folder.")
+    # Each claim is true in the code: no harness keeps a session on disk (Antigravity's copy sits in the runtime
+    # folder, which is memory on Linux, the only system that captures, and is wiped at each launch and session end).
+    # The agent's session keeps each shot in its context, and Rook keeps the last one, until Rook restarts.
     print("Screenshots: " + (
-        "Rook can take one of the focused window here. Say: \"Here's how my screenshots work. When you talk to me, I "
-        f"take one screenshot of the window you're in, never the whole screen. {goes} I send nothing to the people who "
-        "made me. Say go dark any time, and I stop taking screenshots and hold my news until you call me back. To turn "
-        "them off for good, just say: turn off screenshots.\"" if capture else
+        "Rook can take one of the focused window here. Say: \"When you talk to me, I see a screenshot of your focused "
+        "window. It gives me the context I need. Screenshots aren't saved to disk, and I forget them when I "
+        "restart.\"" if capture else
         "Rook cannot take screenshots on this system yet. Say: \"On this computer I can't see your screen yet, so I "
         "work from your words. I send nothing to the people who made me.\" Give --screenshots on."))
     tidy, claude = agent in TIDY_AGENTS, bool(shutil.which("claude"))
@@ -825,6 +902,8 @@ def onboard_scan(as_tool=None):
     if as_tool:
         print(f"Rehearsal stand-in for {as_tool}, not this machine:")
         print("\n".join(STAND_INS[as_tool]))
+        if as_tool == "t3":  # The stand-in's projects, as relay.py onboard --projects reads them.
+            print(projects_lines([line.split(": ", 1)[1] for line in STAND_INS["t3"] if line.startswith("  ")]))
         if as_tool in ("pi", "none"):
             print(NO_ORCHESTRATOR)
         return
@@ -833,7 +912,8 @@ def onboard_scan(as_tool=None):
         try:
             pid = json.loads((Path.home() / ".t3/userdata/server-runtime.json").read_text()).get("pid")
             os.kill(int(pid), 0)
-            t3 = "installed and running. Read its projects with t3_project_list"
+            t3 = ("installed and running. In the coding tool step, read its projects with t3_project_list, then run "
+                  "relay.py onboard --projects with each project's folder, and follow what it prints")
         except (OSError, ValueError, TypeError):
             t3 = "installed, not running"
     print(f"T3 Code: {t3}.")
@@ -884,12 +964,15 @@ def onboard_command(argv):
     the permission mode at Rook's next start. A talk key or permission mode left out keeps a saved one. Then, as asked: the projects folder is made when missing, the shared
     memory is installed, and a build thread, the starter threads and the research project are started in T3 Code,
     side by side within one T3_WAIT, or the starters one at a time in Herdr. --dry-run prints what it would do and
-    changes nothing. --scan prints what onboarding detects, and --as KIND makes it a rehearsal stand-in."""
+    changes nothing. --scan prints what onboarding detects, and --as KIND makes it a rehearsal stand-in. --projects
+    FOLDER... prints the coding tool and starter lines for T3 Code's projects."""
     if argv[:1] == ["--scan"]:
         rest = argv[1:]
         if rest and (len(rest) != 2 or rest[0] != "--as" or rest[1] not in STAND_INS):
             sys.exit("Usage: relay.py onboard --scan [--as t3|herdr|pi|none]")
         return onboard_scan(rest[1] if rest else None)
+    if argv[:1] == ["--projects"]:  # T3 Code's project folders, from t3_project_list: reads nothing else.
+        return print(projects_lines(argv[1:]))
     if argv == ["--tour"]:
         print("Give one feature per turn in one sentence, with its \"Try it now\" when it has one, and ask \"More?\" "
               "between features. \"Stop\" ends the tour at once.")
@@ -899,18 +982,19 @@ def onboard_command(argv):
     choices = {"name": None, "assistant-name": None, "pronouns": None, "key": None, "permissions": None, "voice": OFFERED[0],
                "model": None, "effort": None, "orchestrator": None, "projects-folder": None, "memory": None, "screenshots": None,
                "builder": "skip", "subagents": None, "as": None, "everystate": "no", "shared-agents": "no",
-               "starters": None, "main-project": None}
+               "starters": None, "main-project": None, "first-project": None}
     dry = "--dry-run" in argv
     research = "--research-project" in argv
-    args = [a for a in argv if a not in ("--dry-run", "--research-project")]
+    general = "--general" in argv  # One general starter set, in the one --main-project.
+    args = [a for a in argv if a not in ("--dry-run", "--research-project", "--general")]
     while args:
         flag = args.pop(0)
         if flag[2:] not in choices or not flag.startswith("--") or not args:
             sys.exit("Usage: relay.py onboard [--name NAME] [--assistant-name NAME] [--pronouns he|she|they] [--key KEY[,KEY]] [--permissions MODE] "
                      "[--model MODEL] [--effort EFFORT] [--voice VOICE] [--orchestrator t3|herdr|pi|none] [--projects-folder PATH] [--memory shared|rook] "
                      "[--screenshots on|off] [--builder skip|THREAD|PROVIDER:MODEL:EFFORT] [--subagents MODEL] "
-                     "[--everystate yes|no] [--shared-agents yes|no] [--starters ID[,ID]] [--main-project FOLDER] "
-                     "[--research-project] [--as t3|herdr|pi|none] [--dry-run]")
+                     "[--everystate yes|no] [--shared-agents yes|no] [--starters ID[,ID]] [--main-project FOLDER[,FOLDER]] "
+                     "[--general] [--first-project FOLDER] [--research-project] [--as t3|herdr|pi|none] [--dry-run]")
         choices[flag[2:]] = args.pop(0).strip()
     saved = read_settings()[0]
     name = choices["name"]
@@ -980,7 +1064,16 @@ def onboard_command(argv):
         sys.exit(f"Starter threads need T3 Code or Herdr, so give no --starters with {orchestrator}.")
     if starters and not choices["main-project"]:
         sys.exit("--starters needs --main-project, the folder of the project the person works on most.")
-    main = starter_folder(choices["main-project"], saved, folder, exists=not dry) if choices["main-project"] else None
+    first = choices["first-project"]  # A fresh T3 Code's first project, made in the apply.
+    if first is not None and orchestrator != "t3":
+        sys.exit(f"A first project needs T3 Code, so give no --first-project with {orchestrator}.")
+    first = starter_folder(first, saved, folder, exists=False) if first else None
+    mains = list(dict.fromkeys(  # ponytail: a folder name with a comma cannot be given; none is expected.
+        starter_folder(m, saved, folder, exists=not dry and os.path.abspath(os.path.expanduser(m.strip())) != first)
+        for m in (choices["main-project"] or "").split(",") if m.strip()))
+    if general and (orchestrator != "t3" or not starters or len(mains) != 1):
+        sys.exit("--general needs T3 Code, --starters and one --main-project, the project that holds the general set.")
+    general = os.path.expanduser(folder or projects_folder_in_force(saved)[0]) if general else None
     have = models.available(CATALOG)
     try:
         picks = {sid: starter_pick(sid, have) for sid in starters}
@@ -1019,12 +1112,15 @@ def onboard_command(argv):
                      else f"{orchestrator} cannot start one with a chosen model yet"))
     elif builder != "skip":
         steps.append(f"record thread {builder} as Rook's build thread")
-    starting = ", ".join(f"the {sid} starter \"{starter_title(sid, main)}\" on {models.said(p)}" for sid, p in picks.items())
-    if starters and orchestrator == "t3":
+    if first:
+        steps.append(f"make the folder {first} if it is missing, and add it to T3 Code with t3 project add {first}")
+    for main in mains if starters else ():
+        starting = ", ".join(f"the {sid} starter \"{starter_title(sid, main, bool(general))}\" on {models.said(p)}"
+                             for sid, p in picks.items())
         steps.append(f"add {main} to T3 Code with t3 project add {main}, then start {starting} with t3 thread start, "
-                     f"beside the build thread and within {T3_WAIT} seconds in all, unless its title is there already")
-    elif starters:
-        steps.append(f"start {starting} in Herdr with relay.py herdr start, one at a time, unless its agent is there "
+                     f"beside the build thread and within {T3_WAIT} seconds in all, unless its title is there already"
+                     if orchestrator == "t3" else
+                     f"start {starting} in Herdr with relay.py herdr start, one at a time, unless its agent is there "
                      "already")
     if research:
         steps.append(f"make the research project with {py} project new research" if orchestrator == "t3" else
@@ -1153,18 +1249,28 @@ def onboard_command(argv):
         batch.append(("start the build thread", finish))
         return None
 
-    def start_starters():
-        lines, begun = t3_starters(starters, main, deadline, have)
+    def start_starters(main):
+        lines, begun = t3_starters(starters, main, deadline, have, general)
         batch.extend((f"start the {sid} starter thread", lambda row=(sid, title, proc): starter_started(
-            row[0], row[1], main, row[2], deadline)) for sid, title, proc in begun)
+            row[0], row[1], main, row[2], deadline, bool(general))) for sid, title, proc in begun)
         return " ".join(lines) or None
 
-    def start_herdr_starters():
+    def start_herdr_starters(main):
         lines, not_done = herdr_starters(starters, main, deadline, have)
         missed.extend(not_done)
         return " ".join(lines) or None
 
-    step("make the projects folder", make_folder)  # First: the research project goes inside it.
+    def make_first_project():
+        made = not os.path.isdir(first)
+        os.makedirs(first, exist_ok=True)
+        ran = subprocess.run(["t3", "project", "add", first], capture_output=True, text=True, timeout=left(deadline))
+        if ran.returncode and "already exists" not in ran.stdout + ran.stderr:
+            raise StepFailed("T3 Code refused it: " + ((ran.stderr or ran.stdout).strip()[:160] or "no reason given"))
+        return f"{'Made' if made else 'Added'} your first project, {first}, in T3 Code."
+
+    step("make the projects folder", make_folder)  # First: the first project and the research project go inside it.
+    if first:
+        step("make your first project", make_first_project)
     if t3_build and orchestrator == "t3":
         step("start the build thread", start_builder)
     elif t3_build:
@@ -1175,16 +1281,16 @@ def onboard_command(argv):
             record_builder({"thread": builder, "machine": watch.local_machine()})
             return f"Recorded thread {builder} as Rook's build thread."
         step("record the build thread", record_named)
-    if starters and orchestrator == "t3":
-        step("start the starter threads", start_starters)
+    for main in mains if starters and orchestrator == "t3" else ():
+        step("start the starter threads", lambda main=main: start_starters(main))
     if research and orchestrator == "t3":
         step("make the research project", lambda: research_project(deadline))
     elif research:
         done.append("Made no research project, because it needs T3 Code.")
     for what, finish in batch:  # Never written to build_threads: a starter is no build thread.
         step(what, finish)
-    if starters and orchestrator == "herdr":
-        step("start the starter agents", start_herdr_starters)
+    for main in mains if starters and orchestrator == "herdr" else ():
+        step("start the starter agents", lambda main=main: start_herdr_starters(main))
     if t3_build:
         step("save the build thread choice", lambda: write_build_preferences(parts, choices["subagents"]))
     if shared == "shared":

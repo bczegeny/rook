@@ -721,6 +721,7 @@ def check_settings():
                 assert scan.returncode == 0 and f"Rehearsal stand-in for {tool}" in scan.stdout and words in scan.stdout, \
                     (tool, scan.stdout, scan.stderr)
                 assert ("We highly recommend T3 Code" in scan.stdout) == (tool in ("pi", "none")), (tool, scan.stdout)
+                assert "Right now I ask you first before I change files or run commands" in scan.stdout, scan.stdout
             (base / "no-tools").mkdir()  # Neither T3 Code nor Herdr: the scan asks for one, T3 Code first.
             bare = run_cli("onboard", "--scan", PATH=str(base / "no-tools"), HOME=str(base / "no-tools"))
             assert bare.returncode == 0 and "T3 Code: not installed.\nHerdr: not installed." in bare.stdout \
@@ -776,8 +777,11 @@ def check_settings():
                                                                     **no_claude).stderr
             assert "needs Claude Code, which is not installed" in run_cli("onboard", "--scan", "--as", "t3",
                                                                          **no_claude).stdout
-            settings_path.write_text(json.dumps({**saved, "agent": "codex"}))
-            assert "Its nightly tidy runs with this agent" in run_cli("onboard", "--scan", "--as", "t3", HOME=str(home)).stdout
+            settings_path.write_text(json.dumps({**saved, "agent": "codex", "permission_mode": "full"}))
+            codex_scan = run_cli("onboard", "--scan", "--as", "t3", HOME=str(home)).stdout
+            assert "Its nightly tidy runs with this agent" in codex_scan and "Right now I can take actions automatically " \
+                "when you ask me to, because I run with full permissions through your coding agent. We can change that " \
+                "now or any time, if you'd rather I ask first." in codex_scan, codex_scan
             settings_path.write_text(json.dumps(saved))
             for value in ("off", "on"):  # The setting saves, and reads back.
                 done = run_cli("set", "screenshots", value)
@@ -821,6 +825,9 @@ def check_settings():
             scan = run_cli("onboard", "--scan", "--as", "t3")
             assert "Starter threads: only with T3 Code or Herdr" in scan.stdout and "the Lead on Opus 5.5 at high effort, " \
                 "the Architect on Neon at high effort, the Designer on Opus 5.5 at high effort" in scan.stdout, scan.stdout
+            # The t3 stand-in's projects all live in ~/Code: the scan notices it and offers no new project.
+            assert "I notice most of your projects live in your Code folder." in scan.stdout \
+                and "Make no new project for them" in scan.stdout and "--first-project" not in scan.stdout, scan.stdout
             apply = ("onboard", "--voice", "none", "--orchestrator", "t3", "--projects-folder", str(projects),
                      "--builder", "claudeAgent:claude-opus-5-5:high", "--starters", "lead,architect",
                      "--main-project", str(demo), "--research-project")
@@ -879,6 +886,91 @@ def check_settings():
             assert starts()["thread-reviewer-demo"]["brief"].startswith(f"Review demo in {demo}. Keep {{this}} as it is.")
             assert "--model claude-opus-5-5" in " ".join(starts()["thread-reviewer-demo"]["args"])  # The build role.
             assert list(json.loads(settings_path.read_text())["build_threads"]) == ["builder"]
+
+            # T3 Code's projects, as t3_project_list gives their folders. With projects, the lines notice where they
+            # live and offer starters in them or one general set in one of them, never a new project. With none, the
+            # person chooses one main folder and gets one first project there.
+            here = Path.home()
+            common = run_cli("onboard", "--projects", str(here / "Code/a"), str(here / "Code/b"), str(here / "Work/c"))
+            assert common.returncode == 0 and f"T3 Code projects: 3. Most live in {here / 'Code'}." in common.stdout \
+                and "I notice most of your projects live in your Code folder." in common.stdout \
+                and f"--projects-folder {here / 'Code'}" in common.stdout \
+                and "or I can make one general set that works across all your projects" in common.stdout \
+                and "Make no new project for them, and give no --research-project unless they ask" in common.stdout \
+                and "--first-project" not in common.stdout and "I'll make a research project" not in common.stdout, \
+                common.stdout
+            spread = run_cli("onboard", "--projects", str(here / "Code/a"), str(here / "Work/b"), "/srv/c")
+            assert "T3 Code projects: 3. They live in 3 different folders." in spread.stdout \
+                and "I notice your projects live in a few different folders." in spread.stdout \
+                and "Most live" not in spread.stdout and "Make no new project for them" in spread.stdout \
+                and "--first-project" not in spread.stdout, spread.stdout
+            fresh = run_cli("onboard", "--projects")
+            assert "T3 Code projects: none yet" in fresh.stdout and "let's choose one main folder for your coding and " \
+                "work projects" in fresh.stdout and "give --first-project <projects folder>/<name>" in fresh.stdout \
+                and "I'll make a research project" in fresh.stdout and "general set" not in fresh.stdout, fresh.stdout
+
+            def project_marks():  # The projects the stand-in t3 holds.
+                return {p.name for p in (t3_bin / "projects").iterdir()}
+
+            # Starters in projects that exist: no research project, and no project added but the ones picked.
+            other = projects / "other"
+            other.mkdir()
+            (t3_bin / "projects" / re.sub(r"[^a-z0-9]+", "-", str(other).lower()).strip("-")).touch()  # A T3 project.
+            calls, marks = len(t3_calls()), project_marks()
+            picked = run_cli("onboard", "--voice", "none", "--orchestrator", "t3", "--starters", "lead",
+                             "--main-project", f"{demo},{other}", **fake_path)
+            assert picked.returncode == 0 and "Not done" not in picked.stdout and "titled \"other\"" in picked.stdout \
+                and "The lead starter thread thread-demo already exists" in picked.stdout \
+                and "research" not in picked.stdout, (picked.stdout, picked.stderr)
+            adds = [c for c in t3_calls()[calls:] if c[:2] == ["project", "add"]]
+            assert sorted(adds) == [["project", "add", str(demo)], ["project", "add", str(other)]], adds
+            assert project_marks() == marks, "Starters in existing projects make no new project."
+            # One general set: it lives in one project the person names, never in the projects folder that holds them.
+            for args, words in ((("--main-project", f"{demo},{other}"), "--general needs T3 Code"),
+                                (("--main-project", str(projects)), "holds the home folder or the projects folder"),
+                                (("--main-project", str(demo), "--orchestrator", "herdr"), "--general needs T3 Code")):
+                bad = run_cli("onboard", "--voice", "none", "--orchestrator", "t3", "--starters", "lead", "--general",
+                              *args, **fake_path)
+                assert bad.returncode != 0 and words in bad.stderr, (args, bad.stdout, bad.stderr)
+            assert "needs T3 Code" in run_cli("starter", "new", "lead", "--project", str(demo), "--general",
+                                              "--orchestrator", "herdr", **fake_path).stderr
+            calls = len(t3_calls())
+            general = ("onboard", "--voice", "none", "--orchestrator", "t3", "--starters", "lead,architect",
+                       "--main-project", str(other), "--general")
+            dry = run_cli(*general, "--dry-run", **fake_path)
+            assert "the lead starter \"All projects\"" in dry.stdout and len(t3_calls()) == calls, dry.stdout
+            made = run_cli(*general, **fake_path)
+            assert made.returncode == 0 and "titled \"All projects\"" in made.stdout \
+                and "titled \"Architect: All projects\"" in made.stdout and "Not done" not in made.stdout, \
+                (made.stdout, made.stderr)
+            lead = starts()["thread-all-projects"]
+            assert lead["args"][2] == str(other) and "You are a general thread" in lead["brief"] \
+                and f"lives in the T3 Code project at {other}" in lead["brief"] \
+                and f"The project is the folder {projects}." in lead["brief"] and "⟦" not in lead["brief"], lead
+            assert project_marks() == marks, "A general set makes no new project."
+            again = run_cli(*general, **fake_path)
+            assert "already exists, so I started no other" in again.stdout and "Started" not in again.stdout, again.stdout
+            dry = run_cli("starter", "new", "designer", "--project", str(other), "--general", "--orchestrator", "t3",
+                          "--dry-run", **fake_path)
+            assert "--title \"Designer: All projects\"" in dry.stdout, dry.stdout
+            # A fresh T3 Code: the main folder the person chose, and one first project in it, with its starters.
+            first = projects / "first"
+            for args, words in ((("--orchestrator", "pi"), "A first project needs T3 Code"),
+                                (("--first-project", str(projects)), "holds the home folder or the projects folder")):
+                bad = run_cli("onboard", "--voice", "none", "--orchestrator", "t3", "--first-project", str(first),
+                              *args, **fake_path)
+                assert bad.returncode != 0 and words in bad.stderr, (args, bad.stdout, bad.stderr)
+            fresh_apply = ("onboard", "--voice", "none", "--orchestrator", "t3", "--projects-folder", str(projects),
+                           "--first-project", str(first), "--starters", "lead", "--main-project", str(first))
+            calls = len(t3_calls())
+            dry = run_cli(*fresh_apply, "--dry-run", **fake_path)
+            assert dry.returncode == 0 and f"make the folder {first} if it is missing, and add it to T3 Code" in \
+                dry.stdout and not first.exists() and len(t3_calls()) == calls, (dry.stdout, dry.stderr)
+            made = run_cli(*fresh_apply, **fake_path)
+            assert made.returncode == 0 and f"Made your first project, {first}, in T3 Code." in made.stdout \
+                and "titled \"first\"" in made.stdout and first.is_dir() and "Not done" not in made.stdout \
+                and "research" not in made.stdout, (made.stdout, made.stderr)
+            assert len(project_marks() - marks) == 1, project_marks() - marks  # One project: the first.
             (cfg_home / "rook/models.toml").unlink()
 
             # One shared setup, in fresh scratch homes: nothing is ever lost or replaced.
