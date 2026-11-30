@@ -124,6 +124,9 @@ MODEL_PREFERENCES = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME"
 MODEL_PREFERENCES_LIMIT = 8000  # Characters. Holds the preferences table many times over; more is cut.
 # The person's own instructions for Rook, an optional file. They join the system prompt at each session start.
 ROOK_AGENTS_MD = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/AGENTS.md")
+# Linux's limit on one command-line argument, its closing NUL included: MAX_ARG_STRLEN, 32 pages of 4 KiB
+# (include/uapi/linux/binfmts.h). Claude Code and Pi take the system prompt as one argument.
+MAX_ARG_STRLEN = 131072
 # The owner's own skills for Rook, beside personality.md and model-preferences.md. Empty until they add one.
 SKILLS = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/skills")
 # Ordered prompt slots spliced into the system prompt at launch; active plugins fill them via desktop/plugin_loader.py.
@@ -3124,8 +3127,11 @@ class Companion:
             own = ROOK_AGENTS_MD.read_text(errors="replace").strip()
         except OSError:
             own = ""
+        if "\0" in own:  # No command line takes a NUL byte, so the agent could not start with it.
+            print(f"rook: {ROOK_AGENTS_MD} holds a NUL byte, so this start leaves it out.", file=sys.stderr)
+            own = ""
         if own:
-            prompt += render(f"\n\n{OWNER_START}'s own instructions for you follow, from {ROOK_AGENTS_MD}.\n\n") + own
+            own = render(f"\n\n{OWNER_START}'s own instructions for you follow, from {ROOK_AGENTS_MD}.\n\n") + own
         uv = shutil.which("uv")
         servers = {}
         if self.game and uv:  # --wow: the game-data tools.
@@ -3141,8 +3147,13 @@ class Companion:
             workspace = Path.home()
         self.harness.workspace = str(workspace)  # The agent's folder, for a harness on a system without /proc.
         try:
+            argv = self.harness.command(prompt + own, servers, self.session, ROOT / "plugin", T3_DENIED)
+            if own and _desk.IS_LINUX and any(len(os.fsencode(str(arg))) >= MAX_ARG_STRLEN for arg in argv):
+                print(f"rook: {ROOK_AGENTS_MD} makes the prompt too long for one command-line argument of "
+                      f"{self.harness.name}, so this start leaves it out.", file=sys.stderr)
+                argv = self.harness.command(prompt, servers, self.session, ROOT / "plugin", T3_DENIED)
             self.agent = await asyncio.create_subprocess_exec(
-                *self.harness.command(prompt, servers, self.session, ROOT / "plugin", T3_DENIED),
+                *argv,
                 cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 env={**os.environ, "ROOK_AGENT": "1"},  # relay.py ask refuses it: Rook does not ask itself.
             )
@@ -10024,6 +10035,19 @@ def check_agent():
                     end = with_own.index("Always answer in metric.") + len("Always answer in metric.")
                     start = with_own.rindex("\n\n", 0, with_own.index("'s own instructions for you follow, from "))
                     assert with_own[:start] + with_own[end:] == bare, kind  # Only the file's part, at the prompt's end.
+                    # A NUL byte, or a prompt past one command-line argument's limit on an agent that takes it as one,
+                    # leaves the file out for that start with one line saying why, never the file's words.
+                    for content, left_out in (("Metric.\0Never.\n", True),
+                                              ("Metric. " * 17000, kind in ("claude", "pi"))):
+                        ROOK_AGENTS_MD.write_text(content)
+                        import contextlib
+                        import io
+                        err = io.StringIO()
+                        with contextlib.redirect_stderr(err):
+                            _, sp, _ = await start_session(kind)
+                        ROOK_AGENTS_MD.unlink()
+                        assert (sp == bare) is left_out and ("Metric." in sp) is not left_out, kind
+                        assert (str(ROOK_AGENTS_MD) in err.getvalue()) is left_out and "Metric" not in err.getvalue()
                 # A workspace skill that is not UTF-8 still starts the session, its body read as the agent would.
                 workspace_md.write_bytes(b"---\nname: workspace\n---\n\nMachine \xff oak.\n")
                 c, _, _ = await start_session("claude")
