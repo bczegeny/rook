@@ -6047,8 +6047,9 @@ class Companion:
     def end_dark(self, reason, brief=False):
         """Come back online: show the swarm, start the game watcher again, and queue every held turn in order, then
         the one that says Rook is back. They go out by the usual rules, so a call or the owner's absence still holds them.
-        With brief, the held news (BATCHED) is returned with (since, ended, hold) instead, for dark_off to tell at once;
-        the rest, such as a thread's show, still queues, and no back turn follows."""
+        With brief, the held news (BATCHED) and the startup report are returned with (since, ended, hold) instead, for
+        dark_off to tell at once as one brief; the rest, such as a thread's show, still queues, and no back turn follows.
+        A startup report that delivery holds for the owner's turn goes in the brief too, as his turn takes it in submit."""
         since, ended, hold = self.dark["since"], time.time(), self.dark.get("hold", False)
         self.dark = None
         if self.phone:
@@ -6060,11 +6061,15 @@ class Companion:
         held, self.dark_held = self.dark_held, []
         if brief:
             # News still queued, such as behind a task timer that runs now, is told too. Timers stay queued.
-            held = sorted(held + self.inbox.take(tuple({entry[1][0] for entry in self.inbox.entries()} - {"timer"})),
-                          key=lambda entry: entry[0])
+            held += self.inbox.take(tuple({entry[1][0] for entry in self.inbox.entries()} - {"timer"}))
+            if self.deliver_head and self.deliver_head[1][0] == "startup" and self.held_note is not None:
+                held.append(self.deliver_head)  # deliver_one finds the note gone and lets the report go.
+                self.held_note = None
+            held.sort(key=lambda entry: entry[0])
             self.dark_ended = None  # A back turn from an earlier dark, held since, is told in this brief too.
-            self.inbox.requeue_first([entry for entry in held if entry[1][0] not in (*BATCHED, "back")])
-            return [entry for entry in held if entry[1][0] in BATCHED], (since, ended, hold)
+            told = (*BATCHED, "startup")
+            self.inbox.requeue_first([entry for entry in held if entry[1][0] not in (*told, "back")])
+            return [entry for entry in held if entry[1][0] in told], (since, ended, hold)
         self.dark_ended = (since, ended, hold)
         self.inbox.requeue_first(held + [(ended, ("back", ""))])
 
@@ -8333,19 +8338,21 @@ class Companion:
             return item["id"]
         return None
 
-    def startup_mail(self):
+    def startup_mail(self, along=()):
         """The startup report's mailbox part: (text, item ids, whether every source was read), or None. None means
         the refresh failed, or is still running: then the report goes as before, and a late refresh follows as its
-        own note. An item whose message still waits in the queue is left out, since that message tells it."""
+        own note. An item whose message still waits in the queue, or goes along in the same turn as one of along's
+        (arrived, event, text, extra), is left out, since that message tells it."""
         if not self.recap or not self.recap.done():
             if self.recap:
                 self.loop.create_task(self.late_recap())
             return None
-        return self.recap.result() and self.recap_text(self.recap.result())
+        return self.recap.result() and self.recap_text(self.recap.result(), along)
 
-    def recap_text(self, recap):
+    def recap_text(self, recap, along=()):
         waiting, failed, focus = recap
-        queued = set(item_ids([(at, item[0], item[1], item[2:]) for at, item in self.inbox.entries() + self.dark_held]))
+        queued = set(item_ids([(at, item[0], item[1], item[2:]) for at, item in self.inbox.entries() + self.dark_held])
+                     + item_ids(along))
         waiting = [item for item in waiting if item["id"] not in queued]
         listed = [item for item in waiting if mailbox.related(item, focus)] if focus else waiting
         text = mailbox.format_list(listed, focus=focus, now=time.time(), failed_sources=failed,
@@ -8379,6 +8386,9 @@ class Companion:
                 continue
             if answer == "hold":  # Held until dark ends; a kept turn stays in its file meanwhile.
                 self.dark_held.append((arrived, item))
+                continue
+            if event == "startup" and self.dark_ended and self.inbox.has_urgent(lambda e: e[1][0] == "back"):
+                self.inbox.requeue(arrived, item)  # Behind the back turn, which takes it along: one brief.
                 continue
             self.delivering = True
             try:
@@ -8660,8 +8670,10 @@ class Companion:
                             # It waited behind a call, itself or in the queue, and is dropped as stale below. The owner's next
                             # request mentions the count.
                             self.missed_events += 1
-                        # News that waited, or that came in with other news at one moment, goes as one turn.
-                        others = self.inbox.take((*BATCHED, "back")) if event == "back" or event in BATCHED else []
+                        # News that waited, or that came in with other news at one moment, goes as one turn. With a
+                        # back turn waiting, so does the startup report that dark held.
+                        others = (self.inbox.take((*BATCHED, "back", *(("startup",) if self.dark_ended else ())))
+                                  if event == "back" or event in BATCHED else [])
                         # A focus lock holds each message from another track on its own, the first one too.
                         first = (arrived, (event, text, *extra))
                         batch = await self.hold_unrelated([first, *others])
@@ -8810,9 +8822,19 @@ class Companion:
     async def news_turn(self, items, back):
         """Return (text, told, owed) for messages that waited: the words that say how to tell them, then each message as
         it came; the report the owner is still owed, when Rook comes back; and its notices. back is (since, ended, hold)
-        when dark or a hold on updates ended, else None."""
+        when dark or a hold on updates ended, else None. A startup report among the items becomes the startup turn's
+        text in its place, with every notice owed, and its extra becomes (mailbox item ids, work ids) for news_told."""
         now = time.time()
         count = len(items)
+        reports = [at for at, item in enumerate(items) if item[1] == "startup"]
+        owed = await self.owed(offered=not reports) if back or reports else None
+        if reports:
+            mail = self.startup_mail(items)  # Never waits: a refresh still running follows later as its own note.
+            held = (f"{'You held updates' if back[2] else 'You were dark'} until just now" if back else None)
+            for at in reports:
+                arrived, event, text, _ = items[at]
+                text = startup_turn(self.started, text, held, self.agent_note, self.log, mail, owed)
+                items[at] = (arrived, event, text, [mail[1] if mail else [], work.finished_ids(text)])
         body = news_body(items, now)
         if back:
             span = f"from {relay.time_of_day(back[0])} to {relay.time_of_day(back[1])}"
@@ -8823,8 +8845,12 @@ class Companion:
                     f"{began}. {relay.words(count).capitalize()} "
                     f"message{'s' if count != 1 else ''} came in while {was} or waited for it, what "
                     f"needs {OWNER} first, then oldest first. Give {OWNER} one summary: first what needs {pn('him')}, then the "
-                    "updates. Say nothing about what is already settled. When none still matters, say in a few "
-                    f"words that {ok} needs {pn('him')}.")
+                    "updates. Say nothing about what is already settled. Each message gives the time it came in, and "
+                    "a later one replaces what an earlier one said about the same work, so give its current state, "
+                    "never the stale one. "
+                    + ("Your report after a restart is part of this brief: give it in this one summary, never as a "
+                       "second answer. " if reports else "")
+                    + f"When none still matters, say in a few words that {ok} needs {pn('him')}.")
         elif all(now - arrived <= BATCH_AFTER_SECONDS for arrived, *_ in items):  # Fresh news that came together.
             lead = (f"{relay.words(count).capitalize()} messages came in together just now, what needs {OWNER} first. "
                     f"Give {OWNER} one answer about all of them: first what needs {pn('him')}, then the updates.")
@@ -8835,11 +8861,11 @@ class Companion:
                         f"tell {OWNER} first about each agent that still waits on {pn('him')}: it still waits, as a "
                         "fresh read shows." if any(media.is_blocked_agent(event, text, extra) for _, event, text, extra
                                                    in items) else "answer PASS when none still matters."))
-        owed = await self.owed(offered=True) if back else None
-        # The owed report rides as a note, outside this turn's row, so a cut of this turn cannot tell it twice.
+        # The owed report rides as a note, outside this turn's row, so a cut of this turn cannot tell it twice. A startup
+        # report in this turn carries every owed notice itself.
         told = ("Your report after your last restart was not heard to its end. Give it now, in a few short "
                 "sentences:\n" + "\n\n".join(part for part in (owed[0], owed[4], *owed[1], *owed[2]) if part)
-                if owed and owed[3] else None)
+                if owed and owed[3] and not reports else None)
         return relay.settings.render(lead) + ("\n\n" + body if items else ""), told, owed
 
     def news_told(self, items, owed):
@@ -8848,6 +8874,9 @@ class Companion:
         for _, event, _, extra in items:
             if event == "watch":
                 extra[1]()  # Only now is the outcome marked as reported, as for a watcher message alone.
+            elif event == "startup":  # As a startup turn of its own carries its report.
+                self.carry(extra[0], work_ids=extra[1])
+                self.record_agent_told()
         ids = item_ids(items)
         # Heard to its end, a batch or a dark brief counts one mention of each item, so no nudge repeats it at once.
         self.carry(ids, ids[0] if len(items) == 1 and ids else None, notices=owed[3] if owed else (), checkin=ids)

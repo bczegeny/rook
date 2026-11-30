@@ -50,6 +50,6 @@ Durations are written as for timers: 30m, 1h, 1h30m, up to 24h. A clock time is 
 
 ## Coming back
 
-The output of `relay.py dark off` is the brief. Give one summary: first what needs ⟦owner⟧, then the updates. Leave out what is already settled. When nothing came in, say only a short "I'm back", or for a hold, that nothing came in. A thread's picture or video still follows on its own.
+The output of `relay.py dark off` is the brief. Give one summary: first what needs ⟦owner⟧, then the updates. Leave out what is already settled. The brief also holds the report of a restart that dark held, in its time order. When a later message changes what an earlier one said, such as a fix after a flag, give only the current state. When nothing came in, say only a short "I'm back", or for a hold, that nothing came in. A thread's picture or video still follows on its own.
 
 When dark or a hold ends by its end time, a turn says so and lists what came in. Give the same summary then.

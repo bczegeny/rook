@@ -7,6 +7,7 @@ Rook's work list holds each wish ⟦owner⟧ hands to a thread. It survives rest
 - Rook adds one entry from each send and launch by itself. Begin the brief of each new piece of work with `New work on Rook's list: <a name of three to six words>.` A thread on this machine updates its entry by that name.
 - Quote ⟦owner⟧'s words on the brief's said line, and give its `Done means:` line. The entry takes its wish and its done line from them.
 - A follow-up, a correction or an answer goes without that line. It joins the thread's entry.
+- New work that carries ⟦owner⟧'s answer to the thread's wait, such as a build after a plan ⟦owner⟧ approved, says `This continues the work above.` as the template does. Once it lands, the entry that waited closes. A new request in the thread says `This is a new request in this thread.`, and the waiting entry stays.
 - For a launch, `work add --role` still picks the model. Pass `--title` with the launch's title, and the launch takes that entry.
 - `relay.py handoff --print --work` still works by hand. Its brief names `Work N on Rook's list.`, and the send joins that entry.
 - When a send fails, its entry stays a draft. Say so.

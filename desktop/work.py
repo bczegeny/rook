@@ -187,6 +187,8 @@ NEW_WORK = re.compile(r"\bnew[ \t]+work[ \t]+on[ \t]+rook['’]s[ \t]+list\b[ \t
 WORK_LINE = re.compile(r"\bwork[ \t]+\d+[ \t]+on[ \t]+rook['’]s[ \t]+list\b", re.I)
 SAID = re.compile(r"^[^\n]*?\bsaid: [\"“](.+)[\"”][ \t]*$", re.M | re.I)
 DONE_MEANS = re.compile(r"\bDone means: ([^\n]+)")
+# The brief template's line for new work in a continued thread that carries on the work above, not a new request.
+CONTINUES = re.compile(r"\bthis[ \t]+continues[ \t]+the[ \t]+work[ \t]+above\b", re.I)
 
 
 def name_form(text):
@@ -312,7 +314,12 @@ def thread_sent(data, machine, thread, title, delivery, now, number=None):
     """The watcher saw a send to a thread work. A draft for that thread, or for a new thread with that title, is
     sent: running when the send started or steered a run, else sent. So is an entry that waits on a question the
     thread asked, since Rook carried the owner's answer. number, from the brief, limits that to the one entry it names.
-    Without it, a draft that one send owns is left to that send's own result, so a failed send's draft stays a draft."""
+    Without it, a draft that one send owns is left to that send's own result, so a failed send's draft stays a draft.
+    When this send starts the named draft, and its brief continues the work above, the brief carries the owner's answer
+    to that work: the thread's newest older entry that still waits closes as done, superseded. A brief of a new
+    request in the thread answers nothing, so that entry keeps waiting."""
+    draft = find(data, number) if number is not None else None
+    draft = draft if draft and draft["state"] == "drafted" else None
     for entry in data["entries"]:
         if number is not None and entry["id"] != number or number is None and entry.get("send"):
             continue
@@ -321,6 +328,12 @@ def thread_sent(data, machine, thread, title, delivery, now, number=None):
                 entry["thread"] == thread or not entry["thread"] and title and entry["title"] == title))):
             change(entry, {"thread": thread, "state": "running" if delivery in ("started", "steered") else "sent"},
                    "watcher", now)
+    if draft and draft["state"] != "drafted" and CONTINUES.search(draft.get("brief") or ""):
+        waits = [e for e in data["entries"] if e["id"] < draft["id"] and is_open(e) and e["state"] == "waiting"
+                 and (e["machine"], e["thread"]) == (draft["machine"], draft["thread"])]
+        if waits:
+            change(waits[-1], {"state": "done"}, "watcher", now)
+            waits[-1]["closed"], waits[-1]["closed_by"] = now, "superseded"
 
 
 def thread_news(data, machine, thread, state, news, outcome, now):
@@ -555,6 +568,29 @@ def check():
     assert failed_draft(data, "oak", "t-5", e["wish"]) is e
     supersede(data, retry, now + 1)
     assert (e["state"], e["closed"], e["closed_by"]) == ("dropped", now + 1, "sent again") and second["state"] == "drafted"
+    # A plan's entry that the thread itself set waiting on the owner. A new request to its thread leaves it waiting, and
+    # so does one on another thread. New work that continues the work above carries the owner's answer: once it lands,
+    # the plan's entry closes as done, and a later send to that work closes nothing more.
+    plans = empty()
+    plan = add(plans, {"wish": "plan the halo", "project": "rook", "thread": "t-p", "machine": "oak"}, "rook", now)
+    elsewhere = add(plans, {"wish": "plan the dust", "project": "rook", "thread": "t-q", "machine": "oak"}, "rook", now)
+    for entry, thread in ((plan, "t-p"), (elsewhere, "t-q")):
+        thread_sent(plans, "oak", thread, None, "started", now, entry["id"])
+        change(entry, {"state": "waiting", "waits_on": "Test Owner's five decisions"}, f"thread {thread}", now + 1)
+    separate = for_send(plans, "t3_thread_send", "oak", "t-p", None, "New work on Rook's list: logs.\nThis is a new "
+                        "request in this thread.\nRotate the logs.", "call:30", "rook", now + 2)
+    thread_sent(plans, "oak", "t-p", None, "steered", now + 3, separate["id"])
+    assert separate["state"] == "running" and plan["state"] == "waiting" and not plan.get("closed"), plan
+    build = for_send(plans, "t3_thread_send", "oak", "t-p", None, "New work on Rook's list: build the halo.\nThis "
+                     "continues the work above.\nTest Owner said: \"yes to all five, build it\"", "call:31", "rook", now + 4)
+    assert build is not plan and plan["state"] == "waiting"  # Not until the send lands.
+    thread_sent(plans, "oak", "t-p", None, "steered", now + 5, build["id"])
+    assert (plan["state"], plan["closed"], plan["closed_by"]) == ("done", now + 5, "superseded"), plan
+    assert elsewhere["state"] == "waiting" and not elsewhere.get("closed") and plan not in unheard(plans), elsewhere
+    assert build["state"] == "running" and not separate.get("closed") and listing(plans, now + 5) == [elsewhere, separate, build]
+    change(separate, {"state": "waiting", "waits_on": "Test Owner"}, "thread t-p", now + 6)
+    thread_sent(plans, "oak", "t-p", None, "steered", now + 7, build["id"])  # A follow-up to the build, which runs.
+    assert separate["state"] == "waiting" and not separate.get("closed"), separate
     # A wish has one form on every path: a long one with runs of white space still finds its own failed draft, and a
     # draft a send takes over gets the same form.
     side = empty()  # Its own list, so the counts below stay as they are.

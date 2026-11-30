@@ -3361,6 +3361,24 @@ def check_dark():
         # A dark off with nothing held says so in its brief.
         c.dark_request("on", json.dumps({"until": None}))
         assert "nothing came in" in (await c.dark_off())["brief"] and not queued()
+        # A startup report that dark or a hold held goes in the same brief as the news, in time order, with its restart
+        # note, and its kept entry is settled: no startup turn follows, and a restart gives it no second time.
+        c.__dict__.update(started=time.time(), agent_note=None)
+        for command in ("on", "hold"):
+            c.dark_request(command, json.dumps({"until": None}))
+            await hold_news(("inbox", f"The export work is flagged ({command})."),
+                            ("startup", f"Fixed the export, and it passed review ({command})."),
+                            ("status", f"Release 1.4 went out ({command})."))
+            assert kept() == ["inbox", "startup", "status"], kept()
+            answer = await c.dark_off()
+            brief = answer["brief"]
+            at = [brief.index(f"{what} ({command}).") for what in ("The export work is flagged",
+                                                                     "Fixed the export, and it passed review",
+                                                                     "Release 1.4 went out")]
+            assert at == sorted(at) and brief.count("Fixed the export") == 1 and "part of this brief" in brief, brief
+            assert ("You held updates" if command == "hold" else "You were dark") + " until just now" in brief, brief
+            assert "a later one replaces what an earlier one said" in brief, brief
+            assert queued() == [] and kept() == [] and not c.dark_held, (queued(), kept())
         # News queued behind a task timer that runs now is in the brief too; the timer stays queued.
         c.dark_request("on", json.dumps({"until": None}))
         c.inbox.put_nowait(("timer", "Task: water the plants."))
@@ -7124,6 +7142,48 @@ def check_journal():
         crash(c)
         text = await report(await start())
         assert text.count("Fixed the dust colours.") == 1, text
+        # Dark overnight: a thread flags work, a release note comes, and a restart while dark says the work is fixed. The
+        # owner's dark off gives one brief in time order, with the restart's report in it, and a timed end gives one back
+        # turn the same way. No startup turn follows, and the next start tells none of it again.
+        for end in ("owner", "time"):
+            fresh(f"dark-brief-{end}")
+            c = await start()
+            await report(c)
+            assert c.dark_request("on", json.dumps({"until": None}))["ok"]
+            c.inbox.put_nowait(("inbox", f"The export thread flags the rounding work ({end})."))
+            c.inbox.put_nowait(("status", f"Release 1.4 went out ({end})."))
+            stop(c)
+            c = await start(f"Fixed the export rounding, and it passed review ({end}).")
+            c.inbox.restore()
+            assert c.dark, "A restart stays dark."
+            delivery = asyncio.create_task(c.deliver())
+            while len(c.dark_held) < 3:
+                await asyncio.sleep(0.01)
+            before = len(sent)
+            if end == "owner":
+                await c.submit("Good morning, I'm up.", source="spoken")
+                c.dark_call = c.latest_turn
+                brief = (await c.dark_off())["brief"]
+            else:
+                c.end_dark("time")
+                while len(sent) == before:
+                    await asyncio.sleep(0.01)
+                brief = sent[-1]
+            at = [brief.index(f"{what} ({end}).") for what in (
+                "The export thread flags the rounding work", "Release 1.4 went out",
+                "Fixed the export rounding, and it passed review")]
+            assert at == sorted(at) and brief.count("Fixed the export rounding") == 1, brief
+            assert "part of this brief" in brief and "You were dark until just now" in brief, brief
+            await agent(c, result(c, "Morning. The export rounding is fixed and passed review.\n\nDetails."))
+            await voice(c)
+            await asyncio.sleep(0.3)  # Delivery runs on: nothing is left to say.
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+            assert len(sent) == before + 1 and c.inbox.empty() and not c.dark_held, sent[before + 1:]
+            assert not (await c.owed())[3]  # Its notices were told once.
+            crash(c)
+            text = await report(await start())
+            assert "Fixed the export rounding" not in text and "flags the rounding" not in text, text
         # A Stop during the report: owed, and short the second time.
         fresh("stop")
         c = await start("Moved the overlay.")
