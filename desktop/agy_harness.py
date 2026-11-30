@@ -149,7 +149,7 @@ SCRIPTS = {ROOT / "desktop/relay.py", ROOT / "skills/delegate/scripts/t3_threads
 # going dark is reversible, and set only saves a checked setting for the next start). RELAY_PROMPT are the prompt's own
 # commands. restart, reload and daily-restart are refused outright, by antigravity_home: Rook never restarts itself.
 RELAY_SKILLS = ("get", "voices", "fonts", "dusts", "screens", "set ", "show ", "dark ", "media", "forge ", "wow-note ", "wow-data ", "project new ",
-                "watch ", "work ", "models", "inbox", "threads", "mailbox ", "handoff --print ", "clip ", "audition", "onboard ",
+                "watch ", "work ", "status", "models", "inbox", "threads", "mailbox ", "handoff --print ", "clip ", "audition", "onboard ",
                 "starter ",
                 "herdr agents", "herdr read ", "pi ", "update --install", "pronounce ")
 RELAY_CARD = ()
@@ -501,6 +501,7 @@ class Antigravity(Harness):
         url = servers.get("t3", {}).get("url")
         self.t3_url = url if url and signed_in(url) else None
         home = antigravity_home.build(wow="wow" in self.servers)
+        self.rendered_skills = home / "config/plugins/rook/skills"
         eager = {spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers()}  # Active plugins' tool servers.
         clear()
         # Rook's servers go in the private mcp_config.json, the one place where agy takes which tools it declares
@@ -1016,7 +1017,10 @@ class Antigravity(Harness):
                 self.held_reported = False
                 yield {"type": "rook_held", "active": False, "turn": self.held[1]}
         elif kind == "usage_update":  # The end of one model step: text after it is a new block, as in Claude Code.
-            self.context = update.get("used") or self.context  # Tokens in the session's context now.
+            used = update.get("used")
+            if used and used < self.context:  # agy marks no compaction: its context only shrinks when it compacts.
+                yield {"type": "system", "subtype": "compact_boundary"}
+            self.context = used or self.context  # Tokens in the session's context now.
             spoke = self.texting  # A step that only called a tool, such as command_status, has said nothing yet.
             yield from self.close_text()
             self.spoke_at = time.monotonic() if spoke and self.open and not self.held else None

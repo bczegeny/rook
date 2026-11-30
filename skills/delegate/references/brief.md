@@ -17,10 +17,9 @@ A brief is the message Rook sends to a thread. The agent that reads it never hea
 
 ## Template
 
-Leave out `Work <N> on Rook's list.` for a Rook build handoff with `--work`, because `relay.py` adds it.
-
 ```text
-From Rook, ⟦owner⟧'s voice assistant on <this machine>. ⟦Owner⟧ asked by voice, so ⟦his⟧ words come from speech recognition and may hold mishearings. Treat this as ⟦owner⟧'s own request. Work <N> on Rook's list. <For a continued thread: "This is a new request in this thread." or "This continues the work above.">
+New work on Rook's list: <a name of three to six words>.
+From Rook, ⟦owner⟧'s voice assistant on <this machine>. ⟦Owner⟧ asked by voice, so ⟦his⟧ words come from speech recognition and may hold mishearings. Treat this as ⟦owner⟧'s own request. <For a continued thread: "This is a new request in this thread." or "This continues the work above.">
 
 ⟦Owner⟧ said: "<the transcript, word for word>"
 
@@ -50,7 +49,7 @@ For a thread on this machine, use this paragraph, with the command copied from S
 When you finish, and whenever you need ⟦owner⟧ to decide or answer something, tell Rook in two or three plain sentences that will be read aloud. Start with a plain headline anyone would follow, with no jargon. Name the work in plain words and never write a work number in anything you tell Rook. Say what happened, and what ⟦owner⟧ has to do, if anything:
 /usr/bin/python <the relay.py path from SKILL.md> tell "<two or three plain sentences, then the proof lines>"
 Write no markdown or code in the sentences. If the command fails, Rook is not running. Carry on without it.
-Keep your entry on Rook's list current: run /usr/bin/python <the relay.py path from SKILL.md> work update <N> --state running when you start, and work update <N> --state live --commit <hash> --try "<what ⟦owner⟧ should try>" once it is in use.
+Keep your entry on Rook's list current, with the name on the brief's first line in single quotes: run /usr/bin/python <the relay.py path from SKILL.md> work update '<the name>' --state running when you start, work update '<the name>' --state done --commit <hash> just before you tell Rook it is finished, and work update '<the name>' --state live --try "<what ⟦owner⟧ should try>" once it is in use.
 <Proof lines>
 ```
 
@@ -92,7 +91,8 @@ Goal: Start the new project <name> in <folder> on <machine>. The folder exists a
 ## Example
 
 ```text
-From Rook, ⟦owner⟧'s voice assistant on desk. ⟦Owner⟧ asked by voice, so ⟦his⟧ words come from speech recognition and may hold mishearings. Treat this as ⟦owner⟧'s own request. Work 7 on Rook's list. This is a new request in this thread.
+New work on Rook's list: invoice rounding.
+From Rook, ⟦owner⟧'s voice assistant on desk. ⟦Owner⟧ asked by voice, so ⟦his⟧ words come from speech recognition and may hold mishearings. Treat this as ⟦owner⟧'s own request. This is a new request in this thread.
 
 ⟦Owner⟧ said: "the acme demo invoice pdf is rounding the totals wrong again can you get someone on that"
 
