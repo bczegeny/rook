@@ -478,14 +478,19 @@ WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content
                "notebook_edit"}
 
 
-def rook_path(word, cwd=None):
+def rook_path(word, cwd=None, roots=None):
     """Whether a word names a path inside Rook's code or a protected root, also through a link, a file:// URI, ~ or
-    $HOME. A relative path counts from cwd; with no cwd, only an absolute one counts."""
+    $HOME. A relative path counts from cwd; with no cwd, only an absolute one counts. roots is _roots(), worked out
+    once by a caller that checks many words."""
     word = re.sub(r"^\$(HOME\b|\{HOME\})", str(Path.home()), re.sub(r"^file://", "", word))
     if not word or "\n" in word or not (word.startswith(("/", "~")) or cwd):
         return False
     path = Path(os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(word))))
-    return any(path == root or root in path.parents for root in _rook_code_roots() + _protected_roots())
+    return any(path == root or root in path.parents for root in (roots if roots is not None else _roots()))
+
+
+def _roots():
+    return _rook_code_roots() + _protected_roots()
 
 
 def strings_in(value):
@@ -500,7 +505,8 @@ def strings_in(value):
 def writes_rook(args, cwd=None):
     """Whether a file tool's arguments name a path inside Rook's code or a protected root. Every path counts, whatever
     its key or nesting."""
-    return any(rook_path(value, cwd) for value in strings_in(args))
+    roots = _roots()
+    return any(rook_path(value, cwd, roots) for value in strings_in(args))
 
 
 # Shell programs that write: any path they name, or for the second set only the last, their destination.
@@ -534,6 +540,7 @@ def git_reads(verb, args):
 def shell_writes_rook(command, cwd=None):
     """Whether a shell command writes in Rook's code: a writing program, sed -i, a git command that changes the
     checkout, or a > redirect, on a path in it. A cd in the line moves where relative paths count from."""
+    roots = _roots()
     for name, args in commands(command_line(command)):
         paths = [arg for arg in args if not arg.startswith("-") and arg not in (">", ">>")]
         if name == "cd" and paths:
@@ -541,12 +548,12 @@ def shell_writes_rook(command, cwd=None):
             continue
         verb = next((arg for at, arg in enumerate(args)  # git's verb: past its options and their values.
                      if not arg.startswith("-") and (at == 0 or args[at - 1] not in ("-C", "-c"))), "")
-        if (any(args[at] in (">", ">>") and rook_path(args[at + 1], cwd) for at in range(len(args) - 1))
+        if (any(args[at] in (">", ">>") and rook_path(args[at + 1], cwd, roots) for at in range(len(args) - 1))
                 or (name in WRITERS or name == "sed" and any(a.startswith("-i") or a == "--in-place" for a in args))
-                and any(rook_path(arg, cwd) for arg in paths)
-                or name in DESTINATION_WRITERS and paths and rook_path(paths[-1], cwd)
+                and any(rook_path(arg, cwd, roots) for arg in paths)
+                or name in DESTINATION_WRITERS and paths and rook_path(paths[-1], cwd, roots)
                 or name == "git" and not git_reads(verb, args)
-                and (any(rook_path(arg, cwd) for arg in args) or cwd and rook_path(".", cwd))):
+                and (any(rook_path(arg, cwd, roots) for arg in args) or cwd and rook_path(".", cwd, roots))):
             return True
     return False
 
