@@ -519,7 +519,8 @@ SHORT_TIMER_SECONDS = 120
 SHORT_TIMER_STALE_SECONDS = 5 * 60
 HOLD_REASONS = {"away": f"{OWNER} is away", "busy": "Rook is busy", "microphone": "on a call", "video": "a video is playing",
                 "plugin": "a plugin's hold", "dark": "dark or holding updates", "focus": "a focus lock",
-                "queue": "behind another update that waits"}
+                "queue": "behind another update that waits",
+                "along": f"told in a turn {OWNER} has not heard to its end yet"}
 # The waiting mark's words by hold reason: the overlay's label, then the end of the phone's and the panel's sentence. A
 # plugin's hold carries no words of its own, and "the fight" is true only for the game's, so it shows the plain words.
 # Dark has its own look on every surface and no waiting mark, so it has no row.
@@ -2084,6 +2085,25 @@ def held_mail(now, touch=False):
     return mailbox.focus_touch(now=now) if touch else mailbox.focus_get(now=now), mailbox.items(("open",), now=now)
 
 
+def work_source(event, extra):
+    """(machine, thread) of a tell or a watcher message, as its source names them, or None. machine may be None."""
+    source = (extra[2] if len(extra) > 2 else None) if event == "watch" else (extra[0] if extra else None) \
+        if event == "inbox" else None
+    if not isinstance(source, dict) or not source.get("thread"):
+        return None
+    return source.get("machine"), source["thread"]
+
+
+def work_told(text, entries, given=()):
+    """(text, ids): a thread's report with one line for each of these finished entries that given does not hold."""
+    entries = [e for e in entries if e["id"] not in given]
+    if not entries:
+        return text, []
+    now = time.time()
+    return (text + "\n\n" + relay.settings.render("Rook's work list marks this work of that thread finished:\n")
+            + "\n".join(f"- {work.line(e, now)}" for e in entries), [e["id"] for e in entries])
+
+
 def news_body(items, now):
     """Each message that waited, as it came, with the time it came in: (arrived, event, text, extra) entries."""
     return "\n\n".join(  # Each message passes as it is.
@@ -3518,6 +3538,12 @@ class Companion:
             seen["call"] = await self.microphone_busy(TURN_PROBE_SECONDS)
             if self.hold_seen is not None:
                 self.hold_seen["call"] = seen["call"]
+            seen["work"] = {}  # The finished work of each thread whose news may go along, read before the take.
+            for _, item in [*([self.deliver_head] if self.deliver_head else []),
+                            *(inbox.entries() if isinstance(inbox, Inbox) else ())]:
+                if (key := work_source(item[0], item[2:])) and key not in seen["work"]:
+                    seen["work"][key] = await asyncio.to_thread(self.unheard_work, key[0] or watch.local_machine(),
+                                                                key[1])
         # A device's request takes none of what waits for the desk: the held report, the check-in, the focus line.
         if source in ("spoken", "typed") and not self.dark and not client:
             # Every await of the mailbox comes before the turn is registered, so nothing can come between the two.
@@ -3571,6 +3597,11 @@ class Companion:
         riding = (self.take_along(seen["call"], not seen.get("mail") or bool(seen["mail"][0]))
                   if source in ("spoken", "typed") and not self.dark and not client and "call" in seen
                   and self.voice and self.voice.returncode is None else [])
+        along_told, along_work = [], []  # Each finish names its finished work entries, read above, once.
+        for at, event, item_text, extra in riding:
+            told, ids = work_told(item_text, seen["work"].get(work_source(event, extra), ()), along_work)
+            along_told.append((at, event, told, extra))
+            along_work += ids
         if client and self.pending_turns:  # A spoken turn or an event started in an await above.
             if prefs_update:  # The next turn carries the preferences update instead.
                 self.prefs_stamp = prefs_before
@@ -3684,7 +3715,7 @@ class Companion:
                 f"voice, and {'go' if count != 1 else 'goes'} with {OWNER}'s request now. Answer {pn('his')} request, the "
                 f"last part of this turn, first. Then tell {pn('him')} in a sentence or two what still needs {pn('him')} "
                 f"from {'them' if count != 1 else 'it'}, first what needs {pn('him')}, then the updates. Say nothing "
-                "about what is already settled.") + "\n\n" + news_body(riding, time.time()) + "\n"
+                "about what is already settled.") + "\n\n" + news_body(along_told, time.time()) + "\n"
         on_hold = self.held_items(seen.get("mail"), not client) if source in ("spoken", "typed") else []
         if on_hold or source in ("spoken", "typed") and "mail" in seen and seen["mail"] is None:  # Only when it says something.
             now += "\n" + relay.settings.render(  # Dark's own line above says what to do with them while dark.
@@ -3712,8 +3743,12 @@ class Companion:
             self.frame_sent = frame
         elif shots:  # Any other image is now the agent's last one.
             self.frame_sent = None
-        self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
-                          steer)
+        try:
+            self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
+                              steer)
+        except BaseException:  # The turn never reached the agent, so what it took along goes back.
+            self.unheard({"turn": self.latest_turn, "along": riding})
+            raise
         silent = (self.latest_turn, given, label, shots, source, once, client, report, time.monotonic())
         if not steer:
             self.silent_turns = [silent]
@@ -3726,7 +3761,7 @@ class Companion:
                    work_ids=work.finished_ids(text) if report is not None else ())
         if riding:  # Heard to its end, it is told and counts one mention of each item, as a batch does.
             ids = item_ids(riding)
-            self.carry(ids, ids[0] if len(riding) == 1 and ids else None, checkin=ids, along=riding)
+            self.carry(ids, ids[0] if len(riding) == 1 and ids else None, checkin=ids, along=riding, work_ids=along_work)
             self.log("held_along", turn=self.latest_turn, items=[{"event": event, "arrived": round(at)}
                                                                  for at, event, _, _ in riding])
         if source == "startup" or report is not None:
@@ -3861,7 +3896,8 @@ class Companion:
                              and self.silenced_turn not in completed and not muted)
                 # Its speech still to play may open a listen window at its end. PASS, silenced, or dark opens none.
                 self.answered = self.latest_turn if speaking and self.voice_id else None
-                self.settle_stamp(completed, speaking)
+                # Only a running voice can play the answer to its end, as settle_request says too.
+                self.settle_stamp(completed, speaking and self.voice is not None and self.voice.returncode is None)
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and self.voice is not None and self.voice.returncode is None)
                 self.finish_turn_timing(completed)
@@ -4087,6 +4123,8 @@ class Companion:
         if self.pending_turns and not self.exit.is_set():  # The owner sees the error card for these.
             self.journal_write("close", list(self.pending_turns), "interrupted",
                                "stop" if stopped else "stalled" if stall else "agent")
+        if self.stamp and self.stamp["turn"] in self.pending_turns:  # Its turn ended unanswered, so it is never heard.
+            self.unheard(self.stamp)
         self.pending_turns.clear()
         self.turn_clients = {}  # No turn runs, so no device is in use.
         self.silent_turns = ()
@@ -4142,9 +4180,10 @@ class Companion:
             if self.phone:
                 self.phone.stop_device_speech(client)
         else:  # Only speech: it stops, and a notice it carried counts as heard, so it is not said again.
-            self.stop_voice()
+            self.stop_voice()  # News the turn took along goes back to the queue here.
             if (stamp := self.stamp) and stamp.get("turns"):
-                stamp.pop("ids", None)
+                # Nothing else of a cut turn is heard: its work entries, its mailbox items and its news stay as they were.
+                self.stamp = {key: stamp[key] for key in ("turn", "turns", "notices") if key in stamp}
                 self.spoke_turn = next(iter(stamp["turns"]))
                 self.heard_check()
         if kind == "bare":
@@ -4423,6 +4462,8 @@ class Companion:
             if not self.exit.is_set():  # The owner pressed Stop. A stop of Rook leaves the rows for the next start.
                 self.journal_write("close", list(self.pending_turns), "interrupted", "stop")
                 self.journal_write("clear_wait")
+            if self.stamp and self.stamp["turn"] in self.pending_turns:  # The cut turn is never heard.
+                self.unheard(self.stamp)
             self.latest_turn = None
             self.pending_turns.clear()
             self.turn_clients = {}
@@ -4996,6 +5037,8 @@ class Companion:
             self.restore_media_duck()
         if voice is self.voice and (self.voice_id is not None or self.stream_ended is not None):
             self.voice_id = self.stream_ended = self.spoke_turn = None
+            if self.stamp and "turns" in self.stamp:  # Its speech will never end: the turn is not heard.
+                self.unheard(self.stamp)
             self.end_steps()
             self.log("speech", turn=self.latest_turn, error="The speech worker closed.")
             self.show("result", details=self.last_reply.get("details"))
@@ -5669,6 +5712,14 @@ class Companion:
             self.clear_held_notice("focus")
         return {"held": self.held_items(mail), "mailbox": mail is not None}
 
+    def handing_over(self, event, urgent=False, read=True):
+        """After an await on a hand-over, delivery()'s answer with dark and a hold read again, and after a read that
+        let the owner come in, a busy Rook and the speech gap too. None lets the turn go. Else what deliver() does with
+        it: "dark" holds it with the rest, True tries it again later."""
+        answer, reason = delivery(event, urgent, **self.dark_states(), **(
+            {"busy": bool(self.busy_with(quiet=True)), "gap": bool(self.speech_gap())} if read else {}))
+        return None if answer == "deliver" else "dark" if reason == "dark" else True
+
     def dark_states(self):
         """Dark and an explicit hold on updates, as delivery() takes them."""
         return {"dark": self.gone_dark(), "hold": bool(self.dark) and bool(self.dark.get("hold"))}
@@ -5707,6 +5758,8 @@ class Companion:
                 entries.append((at, item, reason or "queue"))
         entries += [(at, item, "dark") for at, item in getattr(self, "dark_held", ())]
         entries += [(at, item, "focus") for at, item in self.shows_held]
+        stamp = self.stamp if isinstance(self.stamp, dict) else {}  # Taken along by a turn he has not heard yet.
+        entries += [(at, (event, text, *extra), "along") for at, event, text, extra in stamp.get("along", ())]
         rows = [(at, item[0], self.held_summary(*item[:2], item[2:]), reason) for at, item, reason in entries]
         rows += [(timer["due"], "timer", f"Timer \"{timer['label']}\"" if timer.get("label") else "A timer", "microphone")
                  for timer in getattr(self, "timers", ()) if timer.get("call")]
@@ -7761,17 +7814,11 @@ class Companion:
         thread that the owner has not heard, so the turn says what closes once the owner hears it to its end. given
         holds entries an earlier report of the same turn named already, which are named once. ids is None when nothing
         was read, so no await came between the caller's last check and its hand-over."""
-        source = (extra[2] if len(extra) > 2 else None) if event == "watch" else (extra[0] if extra else None) \
-            if event == "inbox" else None
-        if not isinstance(source, dict) or not source.get("thread"):
+        source = work_source(event, extra)
+        if not source:
             return text, None
-        entries = [e for e in await asyncio.to_thread(self.unheard_work, source.get("machine") or watch.local_machine(),
-                                                      source["thread"]) if e["id"] not in given]
-        if not entries:
-            return text, []
-        now = time.time()
-        return (text + "\n\n" + relay.settings.render("Rook's work list marks this work of that thread finished:\n")
-                + "\n".join(f"- {work.line(e, now)}" for e in entries), [e["id"] for e in entries])
+        return work_told(text, await asyncio.to_thread(self.unheard_work, source[0] or watch.local_machine(), source[1]),
+                         given)
 
     def close_stale_work(self):
         """On the record's worker, at a start: once per work list, close each finished entry no heard turn closed, as
@@ -8080,8 +8127,11 @@ class Companion:
                     extra[1]()
 
     def unheard(self, stamp):
-        """The owner did not hear the turn that took this stamp's news along, to its end: it failed, or a stop, a
-        silence or a new turn cut it. That news goes back to the front of the queue, to be told the usual way."""
+        """The owner did not hear the turn that took this stamp's news along, to its end. That news goes back to the
+        front of the queue, to be told the usual way. Every way a stamp ends without heard_check passing comes here:
+        settle_stamp of a turn not heard (an error, PASS, silenced, muted, a dead voice), a new turn or a new stamp that
+        replaces it, a focus account that replaces it, stop_voice and the voice worker's exit after its turn ended,
+        interrupt() and read_agent() for a turn cut or left unanswered, and a turn the harness failed to send."""
         if stamp and stamp.get("along"):
             self.inbox.requeue_first([(arrived, (event, text, *extra)) for arrived, event, text, extra in stamp["along"]])
             self.log("along_unheard", turn=stamp["turn"], items=len(stamp["along"]))
@@ -8395,6 +8445,11 @@ class Companion:
                     return False
                 if event == "startup" and self.held_note is None:
                     return False  # The owner's request took the report along.
+                if self.deliver_head is None:  # His own turn took it along while this slept: no read, no pause for it.
+                    if why:
+                        self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
+                                 along=True)
+                    return "along"
                 # delivery() decides from the values read so far. Each value is read only while it could change the
                 # answer, so no read runs for a turn that already waits. hold_seen keeps the latest of each.
                 self.deliver_handing = False
@@ -8506,9 +8561,11 @@ class Companion:
                     # A blocked agent waits for the video to pause, or the owner to speak, and never expires into
                     # a held update.
                     if not blocked and video_waited >= self.video_hold_seconds and now_mono >= expire_next_at:
+                        self.deliver_handing = True  # It is being filed: one owner at a time, so his turn leaves it.
                         if await self.expire_video_hold(arrived, event, text, extra, video_waited,
                                                         log_failure=not expire_fail_logged):
                             return False
+                        self.deliver_handing = False
                         expire_fail_logged = True
                         expire_backoff = min(30.0, 1.0 if expire_backoff <= 0.0 else expire_backoff * 2.0)
                         expire_next_at = time.monotonic() + expire_backoff
@@ -8655,11 +8712,13 @@ class Companion:
         for at, (arrived, event, text, extra) in enumerate(items):
             told, ids = await self.with_work(event, text, extra, work_ids)
             items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
-        if read and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in during that read.
+        if items or back:
+            text, told, owed = await self.news_turn(items, back)
+        # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over.
+        if self.handing_over(batch[0][1][0], read=read) is not None:
             self.inbox.requeue_first(rest)
             return "yield"
         if items or back:
-            text, told, owed = await self.news_turn(items, back)
             kind = "back" if back and not back[2] else "batch"  # The end of a hold is told as messages that waited.
             try:
                 await self.submit(text, relay.settings.render(LABELS[kind]), source=kind, note=told,
@@ -8773,6 +8832,8 @@ class Companion:
             answer = await self.present(item["path"], item.get("title") or "", "thread")
             if not answer.get("ok"):
                 return False
+            if (stop := self.handing_over(event, read=False)) is not None:  # Dark or a hold began while it opened.
+                return stop
             what = f"\"{item['title']}\"" if item.get("title") else os.path.basename(item["path"])
             render = relay.settings.render  # Rook's own words fill in. The thread's title, path and note pass as they are.
             await self.submit(f"Thread {item.get('thread') or 'unknown'} showed " + render(f"{OWNER} ") + f"{what} in "
@@ -8797,8 +8858,8 @@ class Companion:
                 delivered()
                 return False  # No turn was submitted, so no row may name the owner's last one.
             told, work_ids = await self.with_work(event, text, extra)
-            if work_ids is not None and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in meanwhile.
-                return True
+            if (stop := self.handing_over(event, read=work_ids is not None)) is not None:  # Dark, a hold or the owner.
+                return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note)
             delivered()  # Only now is the outcome marked as reported, so a restart before this repeats it.
             ids = item_ids([(0, event, text, extra)])
@@ -8829,8 +8890,8 @@ class Companion:
                     f"with one more short sentence that says so, and that {OWNER} can add it by running "
                     "install/install.sh --voice-model yes.")
             told, work_ids = await self.with_work(event, text, extra)
-            if work_ids is not None and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in meanwhile.
-                return True
+            if (stop := self.handing_over(event, media.is_urgent(event, text, extra), work_ids is not None)) is not None:
+                return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note,
                               inbox_entries=[(arrived, event, text)] if arrived is not None else ())
             if event == "startup" and extra:
@@ -15419,7 +15480,8 @@ def check_mailbox():
         assert await held() == [("inbox", "microphone", "A message from thread t-hx")], await held()
         await c.submit("What's the weather like?", source="spoken")
         assert "waited while a call held your voice" in sent[-1] and "Ship the helix?" in sent[-1], sent[-1]
-        assert "Held, not yet told" not in sent[-1] and await held() == [], sent[-1]
+        assert "Held, not yet told" not in sent[-1], sent[-1]
+        assert [row[:2] for row in await held()] == [("inbox", "along")], await held()  # Riding, not yet heard.
         await answered("Sunny. The helix thread asks whether to ship it.\n\nDetails.")
         assert mailbox.get(helix["id"])["checkin_count"] == 1, mailbox.get(helix["id"])  # Heard, as a batch is.
         assert not any(entry["event"] == "inbox" for entry in c.inbox.kept), c.inbox.kept  # Told once heard.
@@ -15541,7 +15603,8 @@ def check_mailbox():
         c.inbox.put_nowait(("status", "A note while you talk."))
         await until(lambda: by("busy")() and c.deliver_head[1][1] == "A note while you talk.")
         await asyncio.sleep(0.3)
-        assert marks[-1:] == ["FINISHING FIRST"] and await held() == [], (marks, await held())
+        assert marks[-1:] == ["FINISHING FIRST"], marks
+        assert await held() == [("inbox", "along", "A message from thread t-hs")], await held()  # Only what rides.
         await answered("The first held news came in.\n\nDetails.")
         await until(lambda: "A note while you talk." in sent[-1])
         await answered()
@@ -15623,6 +15686,131 @@ def check_mailbox():
         mailbox.focus_clear()  # Outside Rook, as relay.py does: the next read finds it ended, and the mark goes.
         await c.request("held", "")
         assert marks[-1] == "", marks
+        # (k) News that went along is never stranded: each way a turn ends unheard gives it back, and held lists it
+        # while it rides. Stop pressed mid-turn, the agent closing, the voice dying mid-turn or mid-speech, and a turn
+        # the harness failed to send.
+        c.harness.interrupt, c.harness.name = (lambda *_: None), "Stand-in"
+
+        async def rides(name):
+            call[0] = [{"binary": "chromium"}]
+            await c.request(f"tell t-{name}", f"The {name} news.")
+            await until(lambda: by("microphone")() and c.deliver_head[1][1] == f"The {name} news.")
+            await c.submit(f"About {name}?", source="spoken")
+            assert f"The {name} news." in sent[-1], sent[-1]
+            assert [row[:2] for row in await held()] == [("inbox", "along")], await held()
+
+        async def back(name):  # It waits again, and goes out the usual way once the call ends.
+            await until(lambda: by("microphone")() and c.deliver_head[1][1] == f"The {name} news.")
+            call[0] = []
+            await until(lambda: f"The {name} news." in sent[-1] and "waited while a call held" not in sent[-1])
+            await answered()
+        await rides("stop")
+        c.interrupt()
+        await back("stop")
+        await rides("crash")
+
+        async def closed(_):
+            return
+            yield
+        c.harness.read = closed
+        await c.read_agent()
+        await back("crash")
+        await rides("dies")
+        c.voice.returncode = 1
+        await agent(result("The dies thread finished.\n\nDetails."))
+        c.voice.returncode = None
+        await back("dies")
+        await rides("speech")
+        await agent(result("The speech thread finished.\n\nDetails."))
+        old, dead = c.voice, asyncio.StreamReader()
+        dead.feed_eof()
+        old.stdout = dead
+        closing = asyncio.create_task(c.read_voice(old))
+        await asyncio.sleep(0.2)
+        c.voice = SimpleNamespace(returncode=None, stdin=old.stdin)  # Rook's own restart of the voice, stood in.
+        await closing
+        await back("speech")
+        call[0] = [{"binary": "chromium"}]
+        await c.request("tell t-raise", "The raise news.")
+        await until(lambda: by("microphone")() and c.deliver_head[1][1] == "The raise news.")
+        real_turn = c.harness.turn
+
+        def broken(*_):
+            raise OSError("The agent's pipe broke.")
+        c.harness.turn = broken
+        with contextlib.suppress(OSError):
+            await c.submit("Hello?", source="spoken")
+        c.harness.turn = real_turn
+        c.pending_turns.clear()  # The failed turn never reaches the agent, so nothing answers it.
+        await back("raise")
+        # (l) An explicit hold that begins while a hand-over reads the work list holds that turn: it is never told under
+        # it, and waits with the rest for his release.
+        call[0], real_unheard = [], c.unheard_work
+
+        def darkens(_machine, _thread):
+            c.dark = {"since": time.time(), "until": None, "hold": True}
+            return []
+        c.unheard_work = darkens
+        told_before = len(sent)
+        await c.request("tell t-dk", "The darkening news.")
+        await until(lambda: len(c.dark_held) == 1 or len(sent) > told_before)
+        c.unheard_work = real_unheard
+        assert len(sent) == told_before and [item[1] for _, item in c.dark_held] == ["The darkening news."], sent[-1]
+        c.dark_call = None
+        await c.dark_off()  # From outside: what it held goes out the usual way.
+        await until(lambda: "The darkening news." in sent[-1])
+        await answered()
+        # (m) One owner at a time: a video hold that runs out while his turn could take the same news along files it in
+        # the mailbox once, and his turn does not take it too.
+        call[0], playing = [], {"videos": [{"name": "mpv", "can_pause": True}], "music": [], "players": []}
+        real_media, real_expire, c.video_hold_seconds = c.media_attention, c.expire_video_hold, 0
+        gate, expiring = asyncio.Event(), asyncio.Event()
+
+        async def slow_expire(*args, **kwargs):
+            expiring.set()
+            await gate.wait()
+            return await real_expire(*args, **kwargs)
+        c.media_attention, c.expire_video_hold = (lambda *_args, **_kwargs: asyncio.sleep(0, playing)), slow_expire
+        await c.request("tell t-vid", "The video news.")
+        await until(expiring.is_set)
+        call[0] = [{"binary": "chromium"}]  # A call begins, and he speaks, while the hold runs out.
+        await c.submit("What's on?", source="spoken")
+        assert "The video news." not in sent[-1], sent[-1]
+        gate.set()
+        await until(lambda: c.deliver_head is None and c.inbox.empty() and not c.delivering)
+        c.media_attention, c.expire_video_hold, c.video_hold_seconds = real_media, real_expire, VIDEO_HOLD_LIMIT_SECONDS
+        filed = [item for item in mailbox.items(("open",)) if "The video news." in item["detail"]]
+        assert len(filed) == 1 and not any(entry["text"] == "The video news." for entry in c.inbox.kept), filed
+        await answered("Nothing new.")
+        mailbox.done(filed[0]["id"])
+        # (n) A stop he says while only the answer's speech plays cuts that turn: what it carried is not heard, so its
+        # work entry stays open.
+        call[0] = []
+        with work.changing(STATE / "work.json") as data:
+            cut_work = work.add(data, {"wish": "tune the dust", "thread": "t-wk4", "state": "done"}, "rook", time.time())
+        await c.submit("How is the dust?", source="typed")
+        c.carry((), work_ids=[cut_work["id"]])
+        await agent(result("The dust is tuned.\n\nDetails."))
+        assert c.stamp and "turns" in c.stamp and c.voice_texts, c.stamp  # Its turn ended; its speech still plays.
+        await c.submit("stop", source="spoken")
+        await settle()
+        await asyncio.wrap_future(c.journal_writes.submit(lambda: None))  # The work list's worker ran what it was given.
+        assert not work.find(work.load(STATE / "work.json"), cut_work["id"]).get("closed"), \
+            work.find(work.load(STATE / "work.json"), cut_work["id"])
+        tick(30)
+        # (o) A thread's finish that goes along names its finished work entry, which closes once he hears that turn.
+        with work.changing(STATE / "work.json") as data:
+            along_work = work.add(data, {"wish": "make the halo glow", "thread": "t-wf", "state": "done"}, "rook",
+                                  time.time())
+        call[0] = [{"binary": "chromium"}]
+        await c.request("tell t-wf", "The halo glows now.")
+        await until(lambda: by("microphone")() and c.deliver_head[1][1] == "The halo glows now.")
+        await c.submit("Is it done?", source="spoken")
+        assert "The halo glows now." in sent[-1] and "make the halo glow" in sent[-1], sent[-1]
+        await answered("The halo is done.\n\nDetails.")
+        await asyncio.wrap_future(c.journal_writes.submit(lambda: None))
+        assert work.find(work.load(STATE / "work.json"), along_work["id"]).get("closed_by") == "heard", \
+            work.find(work.load(STATE / "work.json"), along_work["id"])
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
         for item in mailbox.items(("open", "snoozed")):
