@@ -2084,6 +2084,25 @@ def held_mail(now, touch=False):
     return mailbox.focus_touch(now=now) if touch else mailbox.focus_get(now=now), mailbox.items(("open",), now=now)
 
 
+def work_source(event, extra):
+    """(machine, thread) of a tell or a watcher message, as its source names them, or None. machine may be None."""
+    source = (extra[2] if len(extra) > 2 else None) if event == "watch" else (extra[0] if extra else None) \
+        if event == "inbox" else None
+    if not isinstance(source, dict) or not source.get("thread"):
+        return None
+    return source.get("machine"), source["thread"]
+
+
+def work_told(text, entries, given=()):
+    """(text, ids): a thread's report with one line for each of these finished entries that given does not hold."""
+    entries = [e for e in entries if e["id"] not in given]
+    if not entries:
+        return text, []
+    now = time.time()
+    return (text + "\n\n" + relay.settings.render("Rook's work list marks this work of that thread finished:\n")
+            + "\n".join(f"- {work.line(e, now)}" for e in entries), [e["id"] for e in entries])
+
+
 def news_body(items, now):
     """Each message that waited, as it came, with the time it came in: (arrived, event, text, extra) entries."""
     return "\n\n".join(  # Each message passes as it is.
@@ -3518,6 +3537,12 @@ class Companion:
             seen["call"] = await self.microphone_busy(TURN_PROBE_SECONDS)
             if self.hold_seen is not None:
                 self.hold_seen["call"] = seen["call"]
+            seen["work"] = {}  # The finished work of each thread whose news may go along, read before the take.
+            for _, item in [*([self.deliver_head] if self.deliver_head else []),
+                            *(inbox.entries() if isinstance(inbox, Inbox) else ())]:
+                if (key := work_source(item[0], item[2:])) and key not in seen["work"]:
+                    seen["work"][key] = await asyncio.to_thread(self.unheard_work, key[0] or watch.local_machine(),
+                                                                key[1])
         # A device's request takes none of what waits for the desk: the held report, the check-in, the focus line.
         if source in ("spoken", "typed") and not self.dark and not client:
             # Every await of the mailbox comes before the turn is registered, so nothing can come between the two.
@@ -3571,6 +3596,11 @@ class Companion:
         riding = (self.take_along(seen["call"], not seen.get("mail") or bool(seen["mail"][0]))
                   if source in ("spoken", "typed") and not self.dark and not client and "call" in seen
                   and self.voice and self.voice.returncode is None else [])
+        along_told, along_work = [], []  # Each finish names its finished work entries, read above, once.
+        for at, event, item_text, extra in riding:
+            told, ids = work_told(item_text, seen["work"].get(work_source(event, extra), ()), along_work)
+            along_told.append((at, event, told, extra))
+            along_work += ids
         if client and self.pending_turns:  # A spoken turn or an event started in an await above.
             if prefs_update:  # The next turn carries the preferences update instead.
                 self.prefs_stamp = prefs_before
@@ -3684,7 +3714,7 @@ class Companion:
                 f"voice, and {'go' if count != 1 else 'goes'} with {OWNER}'s request now. Answer {pn('his')} request, the "
                 f"last part of this turn, first. Then tell {pn('him')} in a sentence or two what still needs {pn('him')} "
                 f"from {'them' if count != 1 else 'it'}, first what needs {pn('him')}, then the updates. Say nothing "
-                "about what is already settled.") + "\n\n" + news_body(riding, time.time()) + "\n"
+                "about what is already settled.") + "\n\n" + news_body(along_told, time.time()) + "\n"
         on_hold = self.held_items(seen.get("mail"), not client) if source in ("spoken", "typed") else []
         if on_hold or source in ("spoken", "typed") and "mail" in seen and seen["mail"] is None:  # Only when it says something.
             now += "\n" + relay.settings.render(  # Dark's own line above says what to do with them while dark.
@@ -3730,7 +3760,7 @@ class Companion:
                    work_ids=work.finished_ids(text) if report is not None else ())
         if riding:  # Heard to its end, it is told and counts one mention of each item, as a batch does.
             ids = item_ids(riding)
-            self.carry(ids, ids[0] if len(riding) == 1 and ids else None, checkin=ids, along=riding)
+            self.carry(ids, ids[0] if len(riding) == 1 and ids else None, checkin=ids, along=riding, work_ids=along_work)
             self.log("held_along", turn=self.latest_turn, items=[{"event": event, "arrived": round(at)}
                                                                  for at, event, _, _ in riding])
         if source == "startup" or report is not None:
@@ -7770,17 +7800,11 @@ class Companion:
         thread that the owner has not heard, so the turn says what closes once the owner hears it to its end. given
         holds entries an earlier report of the same turn named already, which are named once. ids is None when nothing
         was read, so no await came between the caller's last check and its hand-over."""
-        source = (extra[2] if len(extra) > 2 else None) if event == "watch" else (extra[0] if extra else None) \
-            if event == "inbox" else None
-        if not isinstance(source, dict) or not source.get("thread"):
+        source = work_source(event, extra)
+        if not source:
             return text, None
-        entries = [e for e in await asyncio.to_thread(self.unheard_work, source.get("machine") or watch.local_machine(),
-                                                      source["thread"]) if e["id"] not in given]
-        if not entries:
-            return text, []
-        now = time.time()
-        return (text + "\n\n" + relay.settings.render("Rook's work list marks this work of that thread finished:\n")
-                + "\n".join(f"- {work.line(e, now)}" for e in entries), [e["id"] for e in entries])
+        return work_told(text, await asyncio.to_thread(self.unheard_work, source[0] or watch.local_machine(), source[1]),
+                         given)
 
     def close_stale_work(self):
         """On the record's worker, at a start: once per work list, close each finished entry no heard turn closed, as
@@ -15609,6 +15633,19 @@ def check_mailbox():
         assert not work.find(work.load(STATE / "work.json"), cut_work["id"]).get("closed"), \
             work.find(work.load(STATE / "work.json"), cut_work["id"])
         tick(30)
+        # (o) A thread's finish that goes along names its finished work entry, which closes once he hears that turn.
+        with work.changing(STATE / "work.json") as data:
+            along_work = work.add(data, {"wish": "make the halo glow", "thread": "t-wf", "state": "done"}, "rook",
+                                  time.time())
+        call[0] = [{"binary": "chromium"}]
+        await c.request("tell t-wf", "The halo glows now.")
+        await until(lambda: by("microphone")() and c.deliver_head[1][1] == "The halo glows now.")
+        await c.submit("Is it done?", source="spoken")
+        assert "The halo glows now." in sent[-1] and "make the halo glow" in sent[-1], sent[-1]
+        await answered("The halo is done.\n\nDetails.")
+        await asyncio.wrap_future(c.journal_writes.submit(lambda: None))
+        assert work.find(work.load(STATE / "work.json"), along_work["id"]).get("closed_by") == "heard", \
+            work.find(work.load(STATE / "work.json"), along_work["id"])
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
         for item in mailbox.items(("open", "snoozed")):
