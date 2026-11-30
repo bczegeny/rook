@@ -3917,9 +3917,13 @@ class Companion:
                 # Its speech still to play may open a listen window at its end. PASS, silenced, or dark opens none.
                 self.answered = self.latest_turn if speaking and self.voice_id else None
                 # Only a running voice can play the answer to its end, as settle_request says too.
-                # With no running voice, the answer showed as text, shown above: its news is used up too.
+                # With no running voice, or a voice he silenced, the answer showed as text above: its news is used up.
+                if (self.silenced_turn in completed and self.stamp and self.stamp["turn"] in completed
+                        and self.stamp.get("notices")):  # He chose silence: its notices settle with its news, not apart.
+                    self.journal_write("clear", self.stamp["notices"])
                 self.settle_stamp(completed, speaking and self.voice is not None and self.voice.returncode is None,
-                                  quiet or self.voice is None or self.voice.returncode is not None)
+                                  quiet or self.voice is None or self.voice.returncode is not None
+                                  or self.silenced_turn in completed)
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and self.voice is not None and self.voice.returncode is None)
                 self.finish_turn_timing(completed)
@@ -4203,11 +4207,9 @@ class Companion:
                 self.phone.stop_device_speech(client)
         else:  # Only speech: it stops, and a notice it carried counts as heard, so it is not said again.
             self.stop_voice()  # News the turn took along goes back to the queue here.
-            if (stamp := self.stamp) and stamp.get("turns"):
-                # Nothing else of a cut turn is heard: its work entries, its mailbox items and its news stay as they were.
-                self.stamp = {key: stamp[key] for key in ("turn", "turns", "notices") if key in stamp}
-                self.spoke_turn = next(iter(stamp["turns"]))
-                self.heard_check()
+            # Nothing else of a cut turn is heard: its work entries and mailbox items stay as they were. What it told
+            # itself is settled with its notices, so it is not given again.
+            self.settle_cut()
         if kind == "bare":
             self.show("hidden")
         changed = [call for call in calls if tool_changes(call[0], call[1])]
@@ -4448,6 +4450,8 @@ class Companion:
         self.stop_voice()
         if self.latest_turn in self.pending_turns:
             self.silenced_turn = self.latest_turn
+        elif spoke:  # Only the speech of a turn that ended played: he chose not to hear it, as with the stop word.
+            self.settle_cut()
         if spoke or self.latest_turn in self.pending_turns:
             self.silenced_at = time.time()
 
@@ -8218,7 +8222,7 @@ class Companion:
         replaces it, a focus account that replaces it, stop_voice and the voice worker's exit after its turn ended,
         interrupt() and read_agent() for a turn cut or left unanswered, and a turn the harness failed to send. The news
         an unprompted turn told itself goes back the same way, unless quiet: an answer with nothing to say aloud used it
-        up untold, so it is not given again."""
+        up untold, so it is not given again. An explicit stop or silence then settles it, in settle_cut."""
         if stamp and quiet:
             for arrived, event, text, extra in stamp.get("news", ()):
                 self.inbox.done(arrived, event, text)
@@ -8226,6 +8230,7 @@ class Companion:
                     extra[1]()
             stamp["news"] = []
         if stamp and stamp.get("back") and not quiet:  # The end of dark or a hold is told again, with its news.
+            stamp.setdefault("dark_before", self.dark_ended)  # So a stop that settles it can put dark_ended back.
             self.dark_ended = self.dark_ended or stamp["back"]
             stamp["news"] = [*stamp.get("news", ()), (stamp["back"][1], "back", "", [])]
         if stamp:
@@ -8236,7 +8241,35 @@ class Companion:
             self.inbox.keep_again(again)  # A row its hand-over ended is kept again, so a restart gives it too.
             self.inbox.requeue_first(again)
             self.log("along_unheard", turn=stamp["turn"], items=len(again))
+            # What the turn told itself, as it went back: a stop that settles the cut takes these exact entries back.
+            stamp["gave_back"] = [*stamp.get("gave_back", ()), *again[len(stamp.get("along", ())):]]
             stamp["along"], stamp["news"] = [], []
+
+    def settle_cut(self):
+        """The owner said stop, or silenced the voice, while only the speech of a turn that ended played: he chose not
+        to hear it. Its notices count as heard, as before, and so what it told itself is settled with them in the same
+        step, never split from them: the news, the startup report and the back turn its cut gave back leave the queue
+        and the kept store, a watcher outcome is reported, and dark_ended is as it was. Its work entries, mailbox items
+        and what went along with his own turn stay as they were."""
+        stamp = self.stamp
+        if not (stamp and stamp.get("turns")):
+            return
+        if gave := stamp.get("gave_back", ()):
+            keys = {(arrived, item[0], item[1]) for arrived, item in gave}
+            head = self.deliver_head
+            if head and not self.deliver_handing and (head[0], head[1][0], head[1][1]) in keys:
+                self.deliver_head = None  # deliver_one sees it gone and lets it go.
+            self.inbox.take_where(lambda entry: (entry[0], entry[1][0], entry[1][1]) in keys)
+            for arrived, item in gave:
+                self.inbox.done(arrived, item[0], item[1])
+                if item[0] == "watch":
+                    item[3]()
+            self.log("cut_settled", turn=stamp["turn"], items=len(gave))
+        if "dark_before" in stamp:
+            self.dark_ended = stamp["dark_before"]
+        self.stamp = {key: stamp[key] for key in ("turn", "turns", "notices") if key in stamp}
+        self.spoke_turn = next(iter(stamp["turns"]))
+        self.heard_check()
 
     async def hold_unrelated(self, batch):
         """While a focus lock is set, keep each thread message from another track out of this hand-over. A held

@@ -7237,6 +7237,61 @@ def check_journal():
             crash(c)
             text = await report(await start())
             assert "Fixed the export rounding" not in text and "flags the rounding" not in text, text
+        # The morning brief of a timed end plays, and the owner cuts it. A real question takes his turn and gives the
+        # brief back whole, with the startup report and the back turn. The stop word, or a silence while the brief is
+        # still written, settles it with its restart note: nothing of it plays again, and the next start tells none of it.
+        for cut in ("question", "stop", "hushed"):
+            fresh(f"brief-cut-{cut}")
+            c = await start()
+            await report(c)
+            assert c.dark_request("on", json.dumps({"until": None}))["ok"]
+            c.inbox.put_nowait(("inbox", f"The export thread flags the rounding work ({cut})."))
+            stop(c)
+            c = await start(f"Fixed the export rounding ({cut}).")
+            c.inbox.restore()
+            delivery = asyncio.create_task(c.deliver())
+            for _ in range(500):
+                if len(c.dark_held) >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            c.end_dark("time")
+            before = len(sent)
+            for _ in range(500):
+                if len(sent) > before:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(sent) == before + 1 and f"Fixed the export rounding ({cut})." in sent[-1], sent[before:]
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+            if cut == "hushed":  # His key press with nothing said, while the brief is still written.
+                c.silence(False)
+            await agent(c, result(c, "Morning. The export rounding is fixed.\n\nDetails."))
+            if cut != "hushed":
+                await voice(c, end=False)  # The brief starts to play.
+                c.stop_voice()  # His talk key starts a recording, as record() does.
+                c.playing.clear()  # The stand-in voice says nothing more once stopped.
+            if cut == "question":
+                await c.submit("What else came in?", source="spoken")
+                queued = sorted(item[0] for _, item in c.inbox.entries())
+                assert queued == ["back", "inbox", "startup"] and c.dark_ended, queued
+                await agent(c, result(c, "Nothing else.\n\nDetails."))
+                await voice(c)
+                c.inbox.get_nowait(), c.inbox.get_nowait(), c.inbox.get_nowait()
+                c.dark_ended = None
+                continue
+            if cut == "stop":
+                assert await c.submit("stop", source="spoken") == "stopped"
+            assert c.inbox.empty() and c.dark_ended is None and not c.inbox.kept, c.inbox.entries()
+            assert not (await c.owed())[3]  # Its restart note was settled with it, in the same step.
+            c.spoke_at, told = None, len(sent)
+            delivery = asyncio.create_task(c.deliver())
+            await asyncio.sleep(0.5)
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+            assert len(sent) == told, sent[told:]  # Nothing plays again.
+            crash(c)
+            text = await report(await start())
+            assert "flags the rounding" not in text and "Fixed the export rounding" not in text, text
         # A watcher turn that reads two threads, then answers, speaks its answer, and only then is its news told. An
         # answer that is never voiced keeps the news pending, and it comes back; a PASS tells nothing and keeps nothing.
         fresh("watch-speech")
@@ -7256,7 +7311,7 @@ def check_journal():
             yield {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "u1",
                                                             "content": "The thread merged."}]}}
 
-        async def watch_turn(name, answer, hear=True, talk=False, queue=True):
+        async def watch_turn(name, answer, hear=True, talk=False, queue=True, thinking=None):
             said.clear()
             c.spoke_at = None  # No pause after the last speech: the turn goes at once.
             if queue:
@@ -7274,6 +7329,8 @@ def check_journal():
             assert name not in reported and f"\"{name}\"" in sent[-1], reported  # Not told at the hand-over.
             if talk:  # The owner starts to talk while the thread reads run: the answer is not spoken over him.
                 c.capture_finished.clear()
+            if thinking:  # Something the owner does while the turn still runs.
+                thinking()
             await agent(c, tool("mcp__t3__t3_thread_read"), read_result(), tool("mcp__t3__t3_thread_read"),
                         read_result(), streamed(answer), result(c, answer))
             c.capture_finished.set()
@@ -7298,6 +7355,31 @@ def check_journal():
         assert await watch_turn("talk", "The talk thread merged.\n\nDetails.", queue=False) and reported[-1] == "talk"
         # A PASS tells nothing: the news is used up, not told again, and nothing is spoken.
         assert await watch_turn("quiet", "PASS") == [] and reported[-1:] == ["quiet"] and c.inbox.empty(), reported
+        # He silences the voice while the turn thinks: the answer shows as text, and its news is used up, not played.
+        assert await watch_turn("hushed", "The hushed thread merged.\n\nDetails.", thinking=lambda: c.silence(False)) == []
+        assert reported[-1] == "hushed" and c.inbox.empty(), c.inbox.entries()
+        # He silences it while it speaks, with no turn running: the news is settled, and nothing plays again.
+        await watch_turn("quieted", "The quieted thread merged.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        c.silence(True)
+        c.playing.clear()
+        assert reported[-1] == "quieted" and c.inbox.empty(), c.inbox.entries()
+        # A tell, silenced while it speaks: its kept row is not written back, so a restart does not give it either.
+        assert (await c.request("tell t-sh", "The sh thread merged."))["ok"]
+        c.spoke_at, before = None, len(sent)
+        delivery = asyncio.create_task(c.deliver())
+        for _ in range(500):
+            if len(sent) > before:
+                break
+            await asyncio.sleep(0.01)
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+        await agent(c, result(c, "The sh thread merged.\n\nDetails."))
+        await voice(c, end=False)
+        c.silence(True)
+        c.playing.clear()
+        assert c.inbox.empty() and not c.inbox.kept, (c.inbox.entries(), c.inbox.kept)
+        c.silenced_at = None
         # He talks over the answer while the voice worker is down: nothing showed it, so the news still comes back.
         c.voice.returncode = 1
         assert await watch_turn("deadtalk", "The deadtalk thread merged.\n\nDetails.", talk=True, hear=False) == []
