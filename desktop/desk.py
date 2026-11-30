@@ -1360,6 +1360,45 @@ def cache_dir():
     return PLATFORM.cache_dir()
 
 
+class LazyPath(os.PathLike):
+    """A module's path, worked out from the environment each time it is used, never once at import. Code uses it as
+    a Path: it passes to open() and Path(), joins with /, and reads any Path attribute. A self-check that points HOME
+    or an XDG folder at scratch after the import gets the scratch path. A real run gets the same path as before."""
+
+    __slots__ = ("_make",)
+
+    def __init__(self, make):
+        self._make = make
+
+    def __fspath__(self):
+        return os.fspath(self._make())
+
+    def __getattr__(self, name):
+        return getattr(self._make(), name)
+
+    def __str__(self):
+        return str(self._make())
+
+    def __repr__(self):
+        return repr(self._make())
+
+    def __format__(self, spec):
+        return format(self._make(), spec)
+
+    def __truediv__(self, other):
+        return self._make() / other
+
+    def __rtruediv__(self, other):
+        return other / self._make()
+
+    def __eq__(self, other):
+        return self._make() == (other._make() if isinstance(other, LazyPath) else other)
+
+    def __hash__(self):
+        return hash(self._make())
+
+
+
 def python_exe():
     return PLATFORM.python_exe()
 

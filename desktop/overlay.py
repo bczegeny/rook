@@ -3945,8 +3945,8 @@ DISPATCH_GRAINS = 70     # Dust grains per strand
 DISPATCH_RAW_CAP = 200   # Hard cap on raw thread title characters before layout
 # Each send's window trace (Overlay._trace_send): where it goes, how many lines it keeps, how long it runs on after the
 # fan, and for how long after a width change it also asks Hyprland where the layer is.
-SEND_TRACE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "rook",
-                          "overlay-send-trace.jsonl")
+SEND_TRACE = desk.LazyPath(lambda: os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                                              "rook", "overlay-send-trace.jsonl"))
 SEND_TRACE_LINES, SEND_TRACE_AFTER, SEND_TRACE_HYPR = 2000, 2.0, 0.25
 # The trace is a diagnostic: off unless ROOK_SEND_TRACE=1, so a send makes no Hyprland requests and writes no file.
 SEND_TRACE_ON = os.environ.get("ROOK_SEND_TRACE") == "1"

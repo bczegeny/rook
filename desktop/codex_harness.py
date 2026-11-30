@@ -51,8 +51,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # Optional override for tests; when None, resolve_home() picks $XDG_RUNTIME_DIR/rook-codex (or /run/user/<uid>)
 # on Linux, or a private 0700 temp folder when no runtime directory is available (e.g. macOS).
 HOME = None
-AGENTS = plugin_loader.host_skill_dirs()["agents"].parent
-GEMINI_SKILLS = plugin_loader.host_skill_dirs()["gemini"]
+AGENTS = desk.LazyPath(lambda: plugin_loader.host_skill_dirs()["agents"].parent)
+GEMINI_SKILLS = desk.LazyPath(lambda: plugin_loader.host_skill_dirs()["gemini"])
 
 # Rook's effort names (settings.EFFORTS) map 1:1 to Codex reasoningEffort levels.
 EFFORTS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}

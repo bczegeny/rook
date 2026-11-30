@@ -313,9 +313,9 @@ def active_build_threads():
     return build_threads() or dict(BUILD_THREADS)
 SCRIPT = Path(__file__).resolve()
 ROOT = SCRIPT.parent.parent
-INBOX = desk.runtime_dir() / "rook.sock"
+INBOX = desk.LazyPath(lambda: desk.runtime_dir() / "rook.sock")
 # Memory-backed, so the note never reaches the disk. Rook ignores a note older than ten minutes.
-RESTART_NOTE = INBOX.with_name("rook-restart-note")
+RESTART_NOTE = desk.LazyPath(lambda: INBOX.with_name("rook-restart-note"))
 # The first line of a request on Rook's socket, such as a settings change, a watch, or a typed request.
 # Rook answers it with one JSON line. The name predates the other requests and stays for older Rooks.
 REQUEST = "rook-settings:"

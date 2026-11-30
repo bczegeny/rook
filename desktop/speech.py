@@ -170,7 +170,7 @@ RESPELL = ((re.compile(r"\bBiS\b", re.IGNORECASE), "biss"),
 LIVE_SPELLING = {"small": "lyve", "medium": "lighve"}
 # The owner's own respellings, for speech only: {"words": {WORD: SPELLING}, "small": {...}, "medium": {...}}.
 # An engine's entries win over "words". A missing or broken file gives no entries.
-PRONUNCIATIONS = desk.config_dir() / "rook/pronunciations.json"
+PRONUNCIATIONS = desk.LazyPath(lambda: desk.config_dir() / "rook/pronunciations.json")
 _pronounced = [None, {}]  # The file's (mtime, size) and its compiled entries per engine.
 LIVE_VERB_BEFORE = frozenset((
     "i", "you", "we", "they", "can", "could", "will", "would", "should",
@@ -722,7 +722,7 @@ def check_words():
     import io
     import tempfile
     scratch = tempfile.TemporaryDirectory()  # Never the owner's file. It is removed at exit, also after a failure.
-    saved, PRONUNCIATIONS = PRONUNCIATIONS, type(PRONUNCIATIONS)(scratch.name) / "pronunciations.json"
+    saved, PRONUNCIATIONS = PRONUNCIATIONS, type(desk.config_dir())(scratch.name) / "pronunciations.json"
     assert respell("Best BiS in WoW: Forever and WoW.") == "Best biss in Wow Forever and Wow."
     assert respell("WOW and WoW's bags.") == "Wow and Wow's bags."
     # Every spelling of WoW Friend (plain, possessive, plural) reaches speech as "wow friend(s)".

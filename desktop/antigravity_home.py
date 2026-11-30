@@ -31,11 +31,11 @@ if _HERE not in sys.path:
 import desk  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-HOME = desk.runtime_dir() / "rook-antigravity"
-AGENTS = Path.home() / ".agents"
-ROOK_SKILLS = desk.config_dir() / "rook/skills"
-GEMINI_SKILLS = Path.home() / ".gemini/config/skills"
-DCG = Path.home() / ".local/bin/dcg"  # The same command as the DCG hook in ~/.claude/settings.json.
+HOME = desk.LazyPath(lambda: desk.runtime_dir() / "rook-antigravity")
+AGENTS = desk.LazyPath(lambda: Path.home() / ".agents")
+ROOK_SKILLS = desk.LazyPath(lambda: desk.config_dir() / "rook/skills")
+GEMINI_SKILLS = desk.LazyPath(lambda: Path.home() / ".gemini/config/skills")
+DCG = desk.LazyPath(lambda: Path.home() / ".local/bin/dcg")  # The same command as the DCG hook in ~/.claude/settings.json.
 
 # skills/: file, Claude's text, Antigravity's text. Antigravity names a tool from Rook's servers
 # mcp_<server>_<tool>, or reaches it through call_mcp_tool.
@@ -88,7 +88,7 @@ _OPTIONAL_SERVERS = {
 }
 _ACTIVE_OPTIONAL_SERVERS = {name: info for name, info in _OPTIONAL_SERVERS.items() if (ROOT / info[0]).is_file()}
 ROOK_SERVERS = ("render", *_ACTIVE_OPTIONAL_SERVERS, "t3")  # rook.py's tool servers; check() compares them.
-GUARD_POLICY = HOME / "config/guard_policy.json"
+GUARD_POLICY = desk.LazyPath(lambda: HOME / "config/guard_policy.json")
 # The active plugins' part of the policy: their tool servers with denied tools, relay commands that pass with no card,
 # and programs that only read when run with no arguments. Empty is today's static policy. build() fills it in Rook's
 # process, and guard() from GUARD_POLICY. Never import plugin_loader.py or plugin code here: the hook runs under -I.
@@ -301,7 +301,7 @@ FORGE_INTERPRETERS = {"python", "python3", "uv"}
 
 def _own_forge_dirs():
     dirs = {Path(os.path.realpath(ROOT / "themes/forge"))}
-    for base in ROOK_CODE:
+    for base in _rook_code_roots():
         dirs.add(Path(os.path.realpath(base / "themes/forge")))
     return dirs
 
@@ -463,14 +463,16 @@ def _rook_code_roots():
     return tuple(dict.fromkeys(Path(os.path.realpath(path)) for path in roots))
 
 
-ROOK_CODE = _rook_code_roots()
 # Nor the guard, keys, agent settings or global instructions: Rook's private agy home (with this hook's own file), the
 # command guard DCG, SSH and GPG keys, the agents' settings and global instructions and skills (a thread changes those
 # through agents-sync), and user services and their environment. Those are the owner's to do, or a thread's.
-PROTECTED_ROOTS = tuple(dict.fromkeys(Path(os.path.realpath(path)) for path in (
-    HOME, DCG, shutil.which("dcg") or DCG, Path.home() / ".config/dcg", Path.home() / ".ssh", Path.home() / ".gnupg",
-    Path.home() / ".claude", Path.home() / ".codex", Path.home() / ".gemini", Path.home() / ".agents",
-    Path.home() / ".config/systemd", Path.home() / ".config/environment.d")))
+def _protected_roots():
+    return tuple(dict.fromkeys(Path(os.path.realpath(path)) for path in (
+        HOME, DCG, shutil.which("dcg") or DCG, Path.home() / ".config/dcg", Path.home() / ".ssh", Path.home() / ".gnupg",
+        Path.home() / ".claude", Path.home() / ".codex", Path.home() / ".gemini", Path.home() / ".agents",
+        Path.home() / ".config/systemd", Path.home() / ".config/environment.d")))
+
+
 # agy 1.5 names them write_file and edit_file; the others are older agy's names, kept for an older install.
 WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file",
                "notebook_edit"}
@@ -483,7 +485,7 @@ def rook_path(word, cwd=None):
     if not word or "\n" in word or not (word.startswith(("/", "~")) or cwd):
         return False
     path = Path(os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(word))))
-    return any(path == root or root in path.parents for root in ROOK_CODE + PROTECTED_ROOTS)
+    return any(path == root or root in path.parents for root in _rook_code_roots() + _protected_roots())
 
 
 def strings_in(value):
@@ -1149,7 +1151,7 @@ def check():
         assert words in json.loads(done.stdout)["reason"], (name, done.stdout)
     # Review of t3/neon-file-tools, B1: each protected root is refused through both file tools and the shell guard;
     # Rook's own places pass.
-    for root in PROTECTED_ROOTS:
+    for root in _protected_roots():
         target = str(root if root.name == "dcg" else root / "x.txt")
         for tool in ("write_file", "edit_file"):
             assert allowed_tool(tool) and tool in WRITE_TOOLS and writes_rook({"TargetFile": target}), (tool, target)

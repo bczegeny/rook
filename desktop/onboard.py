@@ -47,7 +47,7 @@ SAMPLES = ("Good morning! The build passed overnight, and it seemed rather proud
 AUDITION_WAIT = 15
 TALK_KEYS = ("RightAlt", "RightCtrl", "CapsLock", "RightMeta", "F13", "F14", "F15")  # The first is the onboarding default.
 PERMISSION_MODES = ("inherit", "careful", "automatic", "full")  # inherit keeps the agent's own settings.
-ONBOARDING = CONFIG.with_name("onboarding.json")  # A record of the last onboarding's choices.
+ONBOARDING = desk.LazyPath(lambda: CONFIG.with_name("onboarding.json"))  # A record of the last onboarding's choices.
 ROOK_ROOT = SCRIPT.parent.parent  # Rook's repository, where its build thread works.
 CODE_FOLDERS = ("Code", "code", "Projects", "projects", "src", "dev", "Developer", "repos", "git", "Work")
 # Rehearsal stand-ins for onboard --scan --as, so each orchestrator's path can be walked with none installed. Each
@@ -109,16 +109,16 @@ BUILDERS = {agent: (CATALOG["providers"][row["provider"]]["cli"], f"{row['provid
                     f"newest {family.capitalize()}")
             for agent, family in {"claude": "opus", "antigravity": "neon", "codex": "sol"}.items()
             for row in [CATALOG["families"][family]]}
-PREFERENCES = CONFIG.with_name("model-preferences.md")  # The person's model choices; rook:delegate reads it.
+PREFERENCES = desk.LazyPath(lambda: CONFIG.with_name("model-preferences.md"))  # The person's model choices; rook:delegate reads it.
 PREFERENCES_SECTION = "## Build thread from setup"
 PREFERENCES_TEMPLATE = ("# Rook's model preferences\n\nYour choices for the threads Rook starts in T3 Code. Rook reads this "
                         "before every launch, and changes it when you state a standing or temporary preference by "
                         "voice.\n\n")
-BUILDER_STARTING = CONFIG.with_name("builder-starting")  # Written before a build thread start, removed once it is known.
+BUILDER_STARTING = desk.LazyPath(lambda: CONFIG.with_name("builder-starting"))  # Written before a build thread start, removed once it is known.
 STARTING_STALE = 600  # Seconds after which a start that left no thread in T3 Code counts as failed.
 T3_WAIT = 75  # Seconds every thread start of one apply may take together, so it stays under the 120 s shell limit.
 STARTERS = ROOK_ROOT / "templates/starters"  # Rook's standing starter briefs. The owner's own, by the same id, win.
-OWN_STARTERS = CONFIG.with_name("starters")
+OWN_STARTERS = desk.LazyPath(lambda: CONFIG.with_name("starters"))
 STARTER_TITLES = {"lead": "{project}", "architect": "Architect: {project}", "designer": "Designer: {project}"}
 STARTER_ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 STARTER_USAGE = "Usage: relay.py starter list | starter new ID --project FOLDER [--orchestrator t3|herdr] [--dry-run]"
@@ -383,7 +383,7 @@ EVERYSTATE_SKILL = {  # Each skill file at that commit, with its SHA-256, taken 
     "example/charge-ok.jsonl": "da1affe8df755f9b336aed0c03439c8b6c3196dc5c99c6c2b6dd1785e7c2adba",
     "example/observe.ts": "948b4a878ee19930f55a5b104e73dd3487825042f09bb7391a2b8c6e1f72f828",
 }
-INSTALLED = CONFIG.with_name("installed.json")  # What Rook installed outside itself, so it can be removed.
+INSTALLED = desk.LazyPath(lambda: CONFIG.with_name("installed.json"))  # What Rook installed outside itself, so it can be removed.
 
 
 def build_skills_folder():

@@ -24,7 +24,7 @@ import work
 OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
 
 ROOT = Path(__file__).resolve().parent.parent
-PROJECTS_FILE = settings.CONFIG.with_name("skills") / "workspace/SKILL.md"  # The owner's private projects table.
+PROJECTS_FILE = desk.LazyPath(lambda: settings.CONFIG.with_name("skills") / "workspace/SKILL.md")  # The owner's private projects table.
 PROJECT_ROW = re.compile(r"^\|\s*([^|`]+?)\s*\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|\s*([^|]*)\|", re.M)
 TIMEOUT_SECONDS = 15.0
 SHOW_TIMEOUT_SECONDS = 10.0

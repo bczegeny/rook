@@ -50,7 +50,7 @@ APP = "antigravity-acp"  # agy's data folder, conversations included, under --ge
 # The owner's own agy sign-in to T3's tool server: agy keeps each tool server's OAuth sign-in here, keyed by its URL. They
 # sign in once in interactive agy (/mcp, Authenticate). A Rook session uses it through a link in its private data
 # folder, so the token stays in this one file (mode 0600), and no copy can go stale.
-T3_TOKENS = Path.home() / ".gemini/antigravity-cli/mcp_oauth_tokens.json"
+T3_TOKENS = desk.LazyPath(lambda: Path.home() / ".gemini/antigravity-cli/mcp_oauth_tokens.json")
 # When T3 rejects that sign-in, agy drops it, and the T3 tools vanish with no error. Neon is told what that means.
 T3_LOST = (f"\n\nYour T3 tools come from {OWNER}'s own Antigravity sign-in to T3. If they are gone, or a T3 tool says it "
            f"is not authorized, tell {OWNER} in one sentence that the T3 sign-in for Antigravity has ended, then use the "
@@ -85,7 +85,7 @@ PERMISSIONS = "full"
 # also starts agy with --dangerously-skip-permissions, agy's always-proceed.
 AGY_MODES = {"rook": MODE, "careful": "default", "automatic": "auto", "full": "default"}
 # The person's own agy settings that decide how it asks, copied into Rook's private agy folder for inherit.
-OWN_SETTINGS = Path.home() / ".gemini/antigravity-cli/settings.json"
+OWN_SETTINGS = desk.LazyPath(lambda: Path.home() / ".gemini/antigravity-cli/settings.json")
 OWN_KEYS = ("agentMode", "toolPermission", "enableTerminalSandbox", "allowNonWorkspaceAccess", "permissions")
 
 # agy's tool names, as Rook's reader knows them from Claude Code. Others keep agy's name.

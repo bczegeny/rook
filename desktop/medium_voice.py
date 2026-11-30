@@ -24,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
+import desk
+
 VOICE_DIR = Path(__file__).resolve().parent.parent / "assets/voices/medium"
 # Every voice reference says this line. The voices were designed with Qwen3-TTS VoiceDesign.
 REF_TEXT = ("Morning. I went through the overnight logs and nothing is on fire. "
@@ -42,7 +44,7 @@ MAC = sys.platform == "darwin"
 QUANT = os.environ.get("ROOK_MEDIUM_QUANT", "8bit" if MAC else "BF16")
 MODEL_NAME = MODELS[QUANT][0] if MAC else f"{GGUF[0]}:{QUANT}"
 SAMPLE_RATE = 24000
-CACHE = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "rook/medium-voice/models"
+CACHE = desk.LazyPath(lambda: Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "rook/medium-voice/models")
 PORT = int(os.environ.get("ROOK_MEDIUM_PORT", "8090"))
 CHUNK_SECONDS = 0.32  # 4 codec steps per chunk, as on the remote server.
 MAX_TEXT = 2000
@@ -52,10 +54,10 @@ TEMPERATURE = {"default": 0.9, "min": 0.5, "max": 1.2}  # The same limits as the
 def model_path(download=False):
     from huggingface_hub import hf_hub_download, snapshot_download
     if not MAC:  # The talker and the codec, as two GGUF files.
-        return [Path(hf_hub_download(GGUF[0], name, revision=GGUF[1], cache_dir=CACHE, local_files_only=not download))
+        return [Path(hf_hub_download(GGUF[0], name, revision=GGUF[1], cache_dir=str(CACHE), local_files_only=not download))
                 for name in (f"qwen-talker-0.6b-base-{QUANT}.gguf", f"qwen-tokenizer-12hz-{QUANT}.gguf")]
     repo, revision = MODELS[QUANT]
-    return Path(snapshot_download(repo, revision=revision, cache_dir=CACHE, local_files_only=not download))
+    return Path(snapshot_download(repo, revision=revision, cache_dir=str(CACHE), local_files_only=not download))
 
 
 def load_ggml():

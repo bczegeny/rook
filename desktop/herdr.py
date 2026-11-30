@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import desk
 import settings
 
 OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
@@ -26,8 +27,8 @@ KEEP = 50  # Intent records kept, newest last.
 # Herdr's error codes that prove a prompt was never written, and exit status 2, a syntax error.
 NOT_SENT = {"agent_blocked", "agent_not_found", "agent_not_ready", "server_not_running", "not_installed"}
 # Where Pi keeps its sessions, by Pi's own variables.
-PI_SESSIONS = Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR")
-                   or Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent") / "sessions")
+PI_SESSIONS = desk.LazyPath(lambda: Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+                   or Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent") / "sessions"))
 
 
 class Failed(Exception):

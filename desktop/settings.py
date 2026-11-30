@@ -21,7 +21,7 @@ import desk
 # The settings Rook may change itself, with the range each number must stay in. Everything else is a
 # change to Rook, and goes to the build thread. Pace works from about -0.5 to 0.5: negative is faster.
 # Temperature is how freely the voice varies: lower is steadier, higher more varied. Above 1 words start to slip.
-CONFIG = desk.config_dir() / "rook/settings.json"
+CONFIG = desk.LazyPath(lambda: desk.config_dir() / "rook/settings.json")
 RANGES = {
     "voice_pace": (-0.5, 0.5),
     "voice_volume": (0.0, 1.5),
@@ -116,7 +116,7 @@ MEDIUM_VOICE_URL = os.environ.get("ROOK_MEDIUM_VOICE_URL", "").strip().rstrip("/
 # The two speech-to-text models a public install offers, by AirType model name. Unset keeps AirType's own choice.
 RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-tdt-0.6b-v3-int8"}
 MEDIUM_VOICES = ("late-night-architect", "velvet-wit", "jarvis-poe", "observatory-keeper")  # The first is the default. The server's /health lists its own.
-MACHINES_CONFIG = CONFIG.with_name("machines.json")
+MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
@@ -133,7 +133,7 @@ DISPLAY_SETTINGS = tuple(POINT_SETTINGS[k][0] if k in POINT_SETTINGS else k for 
 FONTS = Path(__file__).resolve().with_name("fonts.json")
 # The light theme's dust looks live in the overlay's LIGHT_LOOKS, and its LIGHT_LOOK is the default.
 OVERLAY = Path(__file__).resolve().with_name("overlay.py")
-DATA = desk.data_dir()
+DATA = desk.LazyPath(desk.data_dir)
 
 # Process cache for light_dusts(), keyed by (path, mtime_ns).
 _LIGHT_DUSTS_CACHE = None

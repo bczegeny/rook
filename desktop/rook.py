@@ -103,20 +103,20 @@ except Exception:
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "rook"
-STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rook"
+DATA = _desk.LazyPath(lambda: Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "rook")
+STATE = _desk.LazyPath(lambda: Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rook")
 # relay.py tell writes messages from T3 threads, such as the build thread, to this socket.
-INBOX = _desk.runtime_dir() / "rook.sock"
+INBOX = _desk.LazyPath(lambda: _desk.runtime_dir() / "rook.sock")
 # relay.py note leaves the reason for a restart here, and the next start reads it once.
-RESTART_NOTE = INBOX.with_name("rook-restart-note")
+RESTART_NOTE = _desk.LazyPath(lambda: INBOX.with_name("rook-restart-note"))
 # The owner's notes on how Rook talks, read into the system prompt at every launch. Rook edits it only when they ask.
-PERSONALITY = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/personality.md"
+PERSONALITY = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/personality.md")
 PERSONALITY_LIMIT = 20000  # Characters, the SOUL.md cap in OpenClaw and Hermes. Past it, the middle is cut with a marker.
 # The owner's routing and model choices, placed in context at session start and again after the file changes.
-MODEL_PREFERENCES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/model-preferences.md"
+MODEL_PREFERENCES = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/model-preferences.md")
 MODEL_PREFERENCES_LIMIT = 8000  # Characters. Holds the preferences table many times over; more is cut.
 # The owner's own skills for Rook, beside personality.md and model-preferences.md. Empty until they add one.
-SKILLS = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/skills"
+SKILLS = _desk.LazyPath(lambda: Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rook/skills")
 # Ordered prompt slots spliced into the system prompt at launch; active plugins fill them via desktop/plugin_loader.py.
 PROMPT_SLOTS = (
     "identity_desktop",
@@ -382,7 +382,7 @@ LOG_LIMIT = 2 * 1024 * 1024
 REPLAY_TAIL = 512 * 1024
 # T3 Code's tool server. Its port is read at each launch. The owner signs Rook in once with
 # claude mcp login t3, and the sign-in belongs to the server name t3 at that URL.
-T3_RUNTIME = Path.home() / ".t3/userdata/server-runtime.json"
+T3_RUNTIME = _desk.LazyPath(lambda: Path.home() / ".t3/userdata/server-runtime.json")
 # What to do when the T3 tools are not signed in, by agent: one plain sentence.
 T3_SIGN_IN = {"claude": "run claude mcp login t3 in a terminal, then restart Rook.",
               "codex": "run codex mcp login t3 in a terminal, then restart Rook.",
@@ -424,11 +424,11 @@ SPEECH_GAP_SECONDS = 6
 QUESTION_GAP_SECONDS = 20
 # The media viewer: a file from another machine is copied here first. The runtime folder is memory, not disk, and Rook
 # removes each copy when the viewer closes it. A copy may be this large at most.
-MEDIA_DIR = INBOX.with_name("rook-media")
+MEDIA_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-media"))
 # Rendered speech clips for remote clients land briefly here, mode 0600, and are deleted as soon as Rook reads them.
-RENDER_DIR = INBOX.with_name("rook-render")
+RENDER_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-render"))
 # Uploaded phone recordings land briefly here, mode 0600, are transcribed, and are deleted in every outcome.
-AUDIO_DIR = INBOX.with_name("rook-phone-audio")
+AUDIO_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-phone-audio"))
 RENDER_TEXT_LIMIT = 2000  # Characters after spoken_lead's SPOKEN_SENTENCES cap.
 RENDER_SPEECH_SECONDS = 60  # Bound on one render_speech() wait.
 # Phone audio transcription through the live recogniser: bounds on size, decoded length, chunk, and total wait.
@@ -438,7 +438,7 @@ TRANSCRIBE_CHUNK_SECONDS = 15  # Long clips release the recogniser lock between 
 TRANSCRIBE_DEADLINE_SECONDS = 90
 # Antigravity's session files, screenshots included, from a Rook that was killed. Every start removes them, whichever
 # agent it runs, so they never outlast a stop for long.
-AGY_SESSIONS = INBOX.with_name("rook-antigravity") / "antigravity-acp"
+AGY_SESSIONS = _desk.LazyPath(lambda: INBOX.with_name("rook-antigravity") / "antigravity-acp")
 MEDIA_LIMIT = 200 * 1024 * 1024
 # What a copied file must start with to be shown: (bytes, where they start, the file ending the copy gets).
 MEDIA_MAGIC = ((b"\x89PNG\r\n\x1a\n", 0, ".png"), (b"\xff\xd8\xff", 0, ".jpg"), (b"GIF87a", 0, ".gif"),

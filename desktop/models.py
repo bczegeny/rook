@@ -7,13 +7,14 @@ import shutil
 import sys
 import tomllib
 
+import desk
 import settings
 from settings import CONFIG, atomic_write_text
 
 SHIPPED = Path(__file__).resolve().with_name("models.toml")  # Rook's defaults, updated by releases. Never written.
-OWN = CONFIG.with_name("models.toml")  # The owner's overrides, key by key.
+OWN = desk.LazyPath(lambda: CONFIG.with_name("models.toml"))  # The owner's overrides, key by key.
 RELAY = Path(__file__).resolve().with_name("relay.py")
-ACP = Path.home() / ".t3/tools/antigravity-acp"  # T3 Code's own Antigravity bridge, which runs without agy on PATH.
+ACP = desk.LazyPath(lambda: Path.home() / ".t3/tools/antigravity-acp")  # T3 Code's own Antigravity bridge, which runs without agy on PATH.
 # The roles whose pick must differ from the family of the role that did the work, when another family is here.
 DIFFERS = {"checker": "build", "pr_review": "build", "plan_review": "plan_lead"}
 EXTRA_EFFORTS = {"claudeAgent": ("ultrathink",), "codex": ("ultra",)}  # Above max, as models.md's voice rules name them.
