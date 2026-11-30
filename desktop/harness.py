@@ -285,6 +285,22 @@ def _write_wow_plugin(plugin, runtime_dir=None, wow=True):
     return target
 
 
+def skill_grants(*files):
+    """The allowed-tools entries of these SKILL.md files' frontmatter, as Claude Code reads that line: a missing or
+    unreadable file gives none."""
+    grants = []
+    for file in files:
+        try:
+            text = Path(file).read_text(errors="replace")
+        except OSError:
+            continue
+        front = text[4:].split("\n---", 1)[0] if text.startswith("---\n") else ""
+        found = re.search(r"(?m)^allowed-tools:[ \t]*(.+)$", front)
+        if found:  # Entries part at commas outside brackets, such as Bash(python3 x.py *), Read(~/notes.md).
+            grants += [entry.strip() for entry in re.findall(r"(?:[^,(]|\([^)]*\))+", found.group(1)) if entry.strip()]
+    return grants
+
+
 def bare_skill_names(text):
     """Rook's own text naming its skills by bare name, such as delegate for rook:delegate: how Antigravity, Codex and Pi
     list them. Only Claude Code lists plugin skills as rook:<name>. Only the name of a skill Rook ships changes, so
@@ -469,6 +485,9 @@ class Claude(Harness):
         owned = owned_plugin(plugin_dir)
         # Only Rook's runtime copy has its paths filled in, so the setup turn preloads nothing from anywhere else.
         self.rendered_skills = Path(owned) / "skills" if plugin_dir is not plugin else None
+        # The preloaded skills' allowed-tools: the grant the Skill tool would give, as the agent may never load them.
+        grants = skill_grants(*(folder / "SKILL.md" for folder in (
+            *([self.rendered_skills / "delegate"] if self.rendered_skills else []), rook_skills_dir() / "workspace")))
         return [
             "claude", "-p", "--model", self.model, "--effort", self.effort,
             # The overlay answers every permission request that the mode leaves.
@@ -479,7 +498,7 @@ class Claude(Harness):
             *(f"mcp__{spec['name']}__{tool}" for spec in plugin_loader.servers() if spec["name"] in servers
               for tool in spec["denied_tools"]),
             # The owner's own answer to a thread's question goes through unreviewed: the prompt says it is always theirs.
-            *(["--allowedTools", "mcp__t3__t3_pending_request"] if t3 else []),
+            *(["--allowedTools", *(["mcp__t3__t3_pending_request"] if t3 else []), *grants] if t3 or grants else []),
             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages",
             "--append-system-prompt", prompt, "--session-id", session,

@@ -10054,6 +10054,14 @@ def check_agent():
                 setup = "\n".join(strings(c.check_setup))
                 assert "Machine � oak." in setup and setup.endswith("Then reply ready."), setup[-200:]
                 assert "The rook:delegate and rook-user:workspace skills are loaded below. Never load either again." in setup
+                # Claude Code gets the preloaded skills' allowed-tools, the grant a Skill load would give.
+                workspace_md.write_text("---\nname: workspace\nallowed-tools: Bash(t3 thread show *), Read(~/a, b.md)\n"
+                                        "---\n\nBody.\n")
+                argv = c.harness.command("p", {"t3": {}}, "s", ROOT / "plugin", ())
+                grants = argv[argv.index("--allowedTools") + 1:argv.index("--input-format")]
+                assert grants[:2] == ["mcp__t3__t3_pending_request", "mcp__t3__t3_environment_links"], grants
+                assert "Bash(t3 environment list)" in grants and grants[-2:] == ["Bash(t3 thread show *)",
+                                                                                 "Read(~/a, b.md)"], grants
                 workspace_md.unlink()
                 # A screenshot the agent already has, the same frame, is left out of the turn. A changed frame goes,
                 # and so does the first one of a new session. Any other image becomes the last one.
