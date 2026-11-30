@@ -21639,6 +21639,8 @@ def main():
     except BlockingIOError:
         print("Rook is already running.", flush=True)
         return
+    import restart_needs  # The commit this start runs, beside the lock, so relay.py needs knows FROM.
+    restart_needs.record_start()
     try:  # A broken settings file reads as empty everywhere, so say once why the owner's settings are not in force.
         relay.settings.read_settings(strict=True)
     except (OSError, ValueError) as error:

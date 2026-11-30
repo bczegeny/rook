@@ -216,12 +216,13 @@ relay.py reload overlay [--timeout DURATION] [--reason TEXT]
                             panel closes and forgets where it was dragged. A Rook dragged aside goes home.
                             It gives up without reloading after the limit (9m by default).
                             relay.py needs says which step a change takes.
-relay.py needs FROM [TO] | needs --files PATH...
+relay.py needs [FROM [TO]] | needs --files PATH...
                             Say in one line what a deploy needs: nothing, reload overlay, or restart, and why.
-                            FROM is the commit the running Rook started from, and TO the commit about to go live
-                            (HEAD by default). It reads the code at both and finds what each running process
-                            loads and uses. With --files, every listed file counts as wholly changed. It changes
-                            nothing. When in doubt, it says restart.
+                            FROM is the commit the running Rook started from: by default, the one it recorded as
+                            it started. TO is the commit about to go live (HEAD by default). It reads the code at
+                            both and finds what each running process loads and uses. With --files, every listed
+                            file counts as wholly changed. With no record, or a local game part changed since
+                            Rook started, it says restart. It changes nothing. When in doubt, it says restart.
 relay.py timer cancel ID|LABEL|all
                             Cancel one timer, or every timer with all.
 relay.py dark on [--for DURATION | --until TIME]

@@ -11,10 +11,13 @@ Standard library only. Run this file with --check to check it.
 import ast
 from collections import deque
 from fnmatch import fnmatch
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -367,49 +370,109 @@ def _list(names):
     return shown + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
-def _git(*args, data=None):
-    done = subprocess.run(["git", "-C", str(ROOT), *args], input=data, capture_output=True)
+GIT_SECONDS = 5  # The limit update_check's git calls have.
+RECORD = "rook-started.json"  # Beside the socket and the lock: the commit, time and process of the running Rook's start.
+
+
+def _git(*args, data=None, root=ROOT):
+    try:
+        done = subprocess.run(["git", "-C", str(root), *args], input=data, capture_output=True, timeout=GIT_SECONDS,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"git {args[0]} took over {GIT_SECONDS} seconds.") from None
     if done.returncode:
         raise ValueError((done.stderr or b"").decode(errors="replace").strip() or f"git {args[0]} failed")
     return done.stdout
 
 
-def local_modules():
+def record_path():
+    import desk  # Only for the runtime folder: the analysis itself needs nothing beyond the standard library.
+    return desk.runtime_dir() / RECORD
+
+
+def record_start(root=ROOT, path=None):
+    """Rook calls this once as it starts: it notes its checkout's commit, or None outside a git checkout."""
+    path = record_path() if path is None else Path(path)
+    try:
+        commit = _git("rev-parse", "HEAD", root=root).decode().strip() or None
+    except (OSError, ValueError):
+        commit = None
+    try:
+        temp = path.with_suffix(".tmp")
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
+            json.dump({"commit": commit, "at": time.time(), "pid": os.getpid()}, out)
+        temp.replace(path)
+    except OSError:
+        pass  # No record: relay.py needs then says restart.
+
+
+def started(path=None):
+    """The running Rook's start record, or None when there is none or its process has ended."""
+    try:
+        facts = json.loads((record_path() if path is None else Path(path)).read_text())
+        os.kill(int(facts["pid"]), 0)
+    except PermissionError:
+        return facts
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return facts
+
+
+def game_changed(facts, root=ROOT):
+    """The local game part is not in git, so its files' times tell whether it changed after Rook started."""
+    folder = root / "wow"
+    if not facts or not folder.is_dir():
+        return None
+    return next((str(f.relative_to(root)) for f in sorted(folder.rglob("*")) if f.is_file()
+                 and "__pycache__" not in f.parts and f.stat().st_mtime > facts["at"]), None)
+
+
+def local_modules(root=ROOT):
     """The modules on disk in this checkout, including the local game plugin, which git does not track."""
-    return {str(p.relative_to(ROOT)): p.read_text(errors="replace")
-            for folder in ("desktop", "wow") for p in sorted((ROOT / folder).glob("*.py"))}
+    return {str(p.relative_to(root)): p.read_text(errors="replace")
+            for folder in ("desktop", "wow") for p in sorted((root / folder).glob("*.py"))}
 
 
-def tree_at(rev):
+def tree_at(rev, root=ROOT):
     """Every module at a commit, as {path: source}, read in one git cat-file run. The local game plugin's files are
     not in git, so they come from disk."""
-    names = [n for n in _git("ls-tree", "-r", "--name-only", rev).decode().splitlines() if is_module(n)]
-    out = _git("cat-file", "--batch", data="".join(f"{rev}:{n}\n" for n in names).encode())
+    names = [n for n in _git("ls-tree", "-r", "--name-only", rev, root=root).decode().splitlines() if is_module(n)]
+    out = _git("cat-file", "--batch", data="".join(f"{rev}:{n}\n" for n in names).encode(), root=root)
     tree, at = {}, 0
     for name in names:
         header_end = out.index(b"\n", at)
         size = int(out[at:header_end].split()[2])
         tree[name] = out[header_end + 1:header_end + 1 + size].decode(errors="replace")
         at = header_end + 1 + size + 1
-    return {**{p: s for p, s in local_modules().items() if p.startswith("wow/")}, **tree}
+    return {**{p: s for p, s in local_modules(root).items() if p.startswith("wow/")}, **tree}
 
 
-def answer(argv):
-    """The one line relay.py needs prints, from its arguments. Raises ValueError on a wrong argument."""
+def answer(argv, root=ROOT, record=None):
+    """The one line relay.py needs prints, from its arguments. With no FROM, the running Rook's start record gives
+    it, and with no record the answer is restart. Raises ValueError on a wrong argument."""
+    facts = started(record)
+    if changed_game := game_changed(facts, root):
+        return "restart", f"{changed_game} changed after Rook started, and git does not track the local game part"
     if argv[:1] == ["--files"]:
-        files = [str(Path(f).resolve().relative_to(ROOT)) if Path(f).is_absolute() else f for f in argv[1:]]
+        files = [str(Path(f).resolve().relative_to(root)) if Path(f).is_absolute() else f for f in argv[1:]]
         if not files:
             raise ValueError("Give the changed files after --files.")
-        new = local_modules()
+        new = local_modules(root)
         old = {**new, **{f: "" for f in files if is_module(f)}}  # Without the old text, every part counts as changed.
         if missing := next((f for f in files if is_module(f) and f not in new), None):
             return "restart", f"{missing} is not on disk, so what loaded it cannot be checked"
         return needs(files, old, new)
-    if not 1 <= len(argv) <= 2:
-        raise ValueError("Usage: relay.py needs FROM [TO] | needs --files PATH...")
+    if len(argv) > 2:
+        raise ValueError("Usage: relay.py needs [FROM [TO]] | needs --files PATH...")
+    if not argv:
+        if not facts:
+            return "restart", "no running Rook left a record of the commit it started from"
+        if not facts.get("commit"):
+            return "restart", "the running Rook did not start from a git checkout, so what it runs is unknown"
+        argv = [facts["commit"]]
     start, end = argv[0], argv[1] if len(argv) == 2 else "HEAD"
-    changed = _git("diff", "--name-only", "--no-renames", start, end).decode().splitlines()
-    return needs(changed, tree_at(start), tree_at(end))
+    changed = _git("diff", "--name-only", "--no-renames", start, end, root=root).decode().splitlines()
+    return needs(changed, tree_at(start, root), tree_at(end, root))
 
 
 def check():
@@ -462,6 +525,60 @@ def check():
     case(["desktop/work.py"], {**base, "desktop/work.py": "def broken(:\n"}, "restart", ["does not parse"])
     # Themes: the overlay keeps packs it loaded.
     case(["themes/devs/manifest.json"], base, "reload overlay", ["the overlay"])
+
+    # The start record gives FROM. A scratch repository: Rook started at c0, a deploy to c1 changed rook.py and its
+    # restart was cancelled, and the next deploy, c2, changes docs only. From the record the answer is still restart;
+    # from the last deploy's commit, a guess, it would be nothing and Rook would keep old code.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=os.getcwd()) as folder:
+        repo, record = Path(folder) / "repo", Path(folder) / RECORD
+        for path, source in base.items():
+            if path.startswith("desktop/"):
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text(source)
+        (repo / "docs").mkdir()
+        (repo / "docs/notes.md").write_text("One.\n")
+
+        def commit(message):
+            _git("add", "-A", root=repo)
+            _git("-c", "user.name=Test Owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", message,
+                 root=repo)
+            return _git("rev-parse", "HEAD", root=repo).decode().strip()
+        _git("init", "-q", root=repo)
+        c0 = commit("c0")
+        record_start(root=repo, path=record)
+        assert json.loads(record.read_text())["commit"] == c0 and oct(record.stat().st_mode & 0o777) == "0o600"
+        (repo / "desktop/rook.py").write_text(base["desktop/rook.py"].replace(
+            "    def child_died(self, child):\n", "    def child_died(self, child):\n        pass\n"))
+        c1 = commit("c1")
+        (repo / "docs/notes.md").write_text("Two.\n")
+        c2 = commit("c2")
+        step, reason = answer([], root=repo, record=record)
+        assert step == "restart" and "desktop/rook.py" in reason, (step, reason)
+        print(f"needs (from the record, after a cancelled restart): {step}: {reason}")
+        assert answer([c1, c2], root=repo, record=record)[0] == "nothing"  # The guess the record replaces.
+        assert answer([c0, c0], root=repo, record=record)[0] == "nothing"
+        # No record, a record whose process ended, and a Rook outside a git checkout: each says restart.
+        assert answer([], root=repo, record=Path(folder) / "none.json") == (
+            "restart", "no running Rook left a record of the commit it started from")
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        record.write_text(json.dumps({"commit": c2, "at": time.time(), "pid": ended.pid}))  # c2 alone: nothing.
+        assert answer([], root=repo, record=record) == (
+            "restart", "no running Rook left a record of the commit it started from")
+        record_start(root=Path(folder), path=record)
+        assert answer([], root=repo, record=record) == (
+            "restart", "the running Rook did not start from a git checkout, so what it runs is unknown")
+        # The local game part is not in git: a file of it newer than the start says restart, an older one does not.
+        record_start(root=repo, path=record)
+        (repo / "wow").mkdir()
+        (repo / "wow/game.py").write_text("X = 1\n")
+        at = json.loads(record.read_text())["at"]
+        os.utime(repo / "wow/game.py", (at + 5, at + 5))
+        step, reason = answer([c0, c0], root=repo, record=record)
+        assert step == "restart" and "wow/game.py" in reason and "local game part" in reason, (step, reason)
+        os.utime(repo / "wow/game.py", (at - 5, at - 5))
+        assert answer([c0, c0], root=repo, record=record)[0] == "nothing"
 
     # PROCESSES stays whole: every Python file a long-lived process names, as a script it may start, is in the table.
     known = {entry for entry, _, _ in PROCESSES} | set(PER_USE)
