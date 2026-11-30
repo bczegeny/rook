@@ -390,13 +390,31 @@ def record_path():
     return desk.runtime_dir() / RECORD
 
 
+def head(root=ROOT):
+    """A checkout's commit, or None outside a git checkout."""
+    try:
+        return _git("rev-parse", "HEAD", root=root).decode().strip() or None
+    except (OSError, ValueError):
+        return None
+
+
+def runs(commit, facts, root=ROOT):
+    """Whether the Rook of a start record runs commit: it started from that commit or from a later one."""
+    if not commit or not facts or not facts.get("commit"):
+        return False
+    if facts["commit"] == commit:
+        return True
+    try:
+        _git("merge-base", "--is-ancestor", commit, facts["commit"], root=root)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def record_start(root=ROOT, path=None):
     """Rook calls this once as it starts: it notes its checkout's commit, or None outside a git checkout."""
     path = record_path() if path is None else Path(path)
-    try:
-        commit = _git("rev-parse", "HEAD", root=root).decode().strip() or None
-    except (OSError, ValueError):
-        commit = None
+    commit = head(root)
     try:
         temp = path.with_suffix(".tmp")
         with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
