@@ -2977,7 +2977,9 @@ class Companion:
                   " Before anything "
                   "that deletes data, cannot be undone, or reaches outside this machine, say what you "
                   f"will do and ask {pn('him')} first. Never save screenshots, and never take one except when "
-                  f"{pn('he asks', 'they ask')} you to look at something." + (self.game.NO_INPUT if self.game else "")
+                  f"{pn('he asks', 'they ask')} you to look at something. Never speak, show or write a secret, "
+                  "such as a password, token, key or pairing code; say only that you have it or where it is."
+                  + (self.game.NO_INPUT if self.game else "")
                   + _slot("safety_inputs") + "\n\n"  # Additive inline sentence slot: fragment must start with " ".
                   "Claim only what you checked. After any change, check the result with a command and "
                   "report what the check showed, as in \"I changed this, and the check shows that.\" Never "
@@ -10495,6 +10497,8 @@ def check_agent():
                 for kind in ("claude", "antigravity", "codex", "pi"):
                     _, sp, _ = await start_session(kind)
                     assert remember not in sp and "memory-dir" not in sp and "relay.py remember" in sp, kind
+                    assert " Never speak, show or write a secret, such as a password, token, key or pairing code; say " \
+                        "only that you have it or where it is." in sp, kind  # Every person, every agent.
                 # The person's own AGENTS.md in Rook's config folder joins the system prompt at its end. With no file,
                 # the prompt is byte for byte what it was.
                 for kind in ("claude", "antigravity", "codex", "pi"):
@@ -11317,7 +11321,9 @@ def check_agent():
                     assert "reversible, and small. Before anything " in base_plain
                     assert "For how your own code or keys behave," in base_plain
                     assert "For how your own code, keys, or the mock add-on behave," in base_game
-                    assert " you to look at something. Never send keys to the mock game.\n\n" in base_game
+                    SECRET_LINE = (" Never speak, show or write a secret, such as a password, token, key or pairing "
+                                   "code; say only that you have it or where it is.")
+                    assert " you to look at something." + SECRET_LINE + " Never send keys to the mock game.\n\n" in base_game
                     assert "went off since your last turn. Mock game events note.\n\nMock game mode paragraph.\n\n" in base_game
 
                     # 2. All 11 slots populated via fragments(): exact positions, verbatim whitespace,
@@ -11352,7 +11358,8 @@ def check_agent():
                     # Leading/trailing whitespace preserved verbatim and exact splice boundaries hold.
                     assert f"the question needs one.\n\n  Control slot with {py_s} and {{0}}.\n\nWhen " in filled_plain
                     assert "reversible, and small. Extra confirmation {braces}. Before anything " in filled_plain
-                    assert " you to look at something. Extra safety input {k}.\n\nClaim only what you checked." in filled_plain
+                    assert (" you to look at something." + SECRET_LINE
+                            + " Extra safety input {k}.\n\nClaim only what you checked.") in filled_plain
                     assert f" it in T3 Code.\n\nDelegation slot {py_s}.\n\nYou do not change yourself." in filled_plain
                     assert ".\n\nThread messages slot.\n\nMessages that had to wait," in filled_plain
                     assert "went off since your last turn. Extra unspoken note.\n\nExtra mode paragraph {brace}.\n\nTo show " in filled_plain
@@ -11360,7 +11367,8 @@ def check_agent():
                     assert "Settle the thread either way.\n\nExtra research dives paragraph.\n\nA text-to-speech voice reads" in filled_plain
                     # With mock_game: additive game slots stay before plugin slot; code_check replacement still wins.
                     _, filled_game, _ = await start_session("claude", game=mock_game, log_rows=slot_logs)
-                    assert " you to look at something. Never send keys to the mock game. Extra safety input {k}.\n\n" in filled_game
+                    assert (" you to look at something." + SECRET_LINE
+                            + " Never send keys to the mock game. Extra safety input {k}.\n\n") in filled_game
                     assert f"For how your own code, keys, or {root_s} plug-in behave," in filled_game
                     assert "went off since your last turn. Mock game events note. Extra unspoken note.\n\nMock game mode paragraph.\n\nExtra mode paragraph {brace}.\n\nTo show " in filled_game
 
