@@ -5923,7 +5923,7 @@ class Companion:
             return {"ok": False, "error": f"Unknown timer request {command!r}."}
         try:
             data = json.loads(body)
-            seconds, label = data.get("seconds"), " ".join(str(data.get("label") or "").split())[:relay.TIMER_LABEL]
+            seconds, label = data.get("seconds"), relay.timer_label(data.get("label"))
             due = time.time() + seconds if seconds else float(data["due"])
             clock = re.fullmatch(r"\d\d:\d\d", data.get("clock") or "") and data["clock"]
             task = str(data.get("task") or "").strip()[:2000]
@@ -9455,7 +9455,7 @@ def main():
     parser.add_argument("--voice-model", help="Default: phonon-31m-en. Takes hf://owner/name or a local folder.")
     parser.add_argument("--voice", help="A Phonon catalog voice (default Miles).")
     parser.add_argument("--voice-volume", type=float, default=0.5, help="Speech volume for pw-play. 0 is silent.")
-    parser.add_argument("--voice-temperature", type=float, default=0.8,
+    parser.add_argument("--voice-temperature", type=float, default=0.65,
                         help="How freely the voice varies, from 0 to 1. Lower is steadier, higher is more varied.")
     parser.add_argument("--wow", action="store_true",
                         help="World of Warcraft mode: Rook is also the game companion while the game has focus.")

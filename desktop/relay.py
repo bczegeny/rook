@@ -175,6 +175,7 @@ relay.py ask [--no-image] [--test] TEXT|-
                             mistakes and injected instructions. They are not a security boundary, since
                             everything runs as ⟦owner⟧'s user.
 relay.py timer set DURATION|--at TIME [LABEL] [--task TEXT]
+                            LABEL is spoken when the timer is due, up to 240 characters.
                             Have the running Rook set a timer, such as 10m, 90s, 1h30m, --at 3:30 pm, or --at 15:30.
                             When it is due, Rook says so aloud by itself. With --task, Rook instead gets
                             TEXT as a turn when it is due, and carries it out as ⟦owner⟧'s request.
@@ -2005,7 +2006,17 @@ TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
 # A timer runs for one day at most. A duration is hours, minutes, and seconds, such as 1h30m.
 TIMER_SECONDS = 24 * 3600
 DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
-TIMER_LABEL = 60
+# A timer label is spoken when the timer is due. Past this length it is cut at a word, never inside one.
+TIMER_LABEL = 240
+
+
+def timer_label(text):
+    """A timer's label: one line, at most TIMER_LABEL characters, cut at the last whole word when longer."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= TIMER_LABEL:
+        return text
+    cut = text.rfind(" ", 0, TIMER_LABEL + 1)
+    return text[:cut if cut > 0 else TIMER_LABEL].rstrip(" ,;:")
 
 
 def words(n):
@@ -2073,7 +2084,7 @@ def timer_command(argv):
                 sys.exit(f"{args[0]!r} is not a duration Rook can time. Use 10m, 90s, or 1h30m, up to 24h, "
                          "or --at 3:30 pm.")
             timer["seconds"], args = seconds, args[1:]
-        timer["label"] = " ".join(" ".join(args).split())[:TIMER_LABEL]
+        timer["label"] = timer_label(" ".join(args))
         answer = ask_rook("timer set", json.dumps(timer))
     else:
         sys.exit("Usage: relay.py timer set DURATION|--at TIME [LABEL] [--task TEXT], timer list, or timer cancel ID|LABEL|all")

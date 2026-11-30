@@ -132,6 +132,12 @@ def check_settings():
     assert engine_to_points("voice_pace", -0.15) == 65
     assert engine_to_points("voice_volume", 0.7) == 47
     assert engine_to_points("voice_temperature", 0.65) == 65
+    # A timer label keeps up to TIMER_LABEL characters and is cut at a whole word, never inside one.
+    assert timer_label("  decide  for\npurchase ") == "decide for purchase"
+    words = "decide on the purchase " * 20
+    assert len(timer_label(words)) <= TIMER_LABEL and timer_label(words).split() == words.split()[:len(timer_label(words).split())]
+    assert words.startswith(timer_label(words)) and not timer_label(words).endswith(" ")
+    assert timer_label("x" * 300) == "x" * TIMER_LABEL and timer_label(None) == ""
     for key, (_, low, _) in POINT_SETTINGS.items():
         for pts in range(low, 101):
             eng = points_to_engine(key, pts)
