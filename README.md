@@ -81,6 +81,14 @@ Edit your personality file to change how Rook talks. You can also tell Rook, suc
 
 Run `scripts/release-checks` before you send a change.
 
+## Plugins in development
+
+Plugins are optional. Each one lives in its own repo and installs separately from Rook, so install Rook first, then follow the plugin's own README. When people build more, they get added to this table.
+
+| Plugin | What it does | Status | Repo |
+|---|---|---|---|
+| Rook WoW Helper | Helps you play WoW: Forever from data the game writes itself: add-on saved data, the game's own chat and combat logs, and TradeSkillMaster's public prices. It never sends keys or reads game memory. | In development | [topmass/rook-wow-helper](https://github.com/topmass/rook-wow-helper) |
+
 ## Licence
 
 Rook is released under the MIT licence. See [LICENSE](LICENSE). The speech models it downloads have their own licences, listed in [INSTALL.md](INSTALL.md#models-and-licences).
