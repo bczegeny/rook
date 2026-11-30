@@ -1186,11 +1186,19 @@ class Roster:
                       key=lambda row: (row["settled"], row["machine"], row["project"], row["title"]))
 
 
-def directory_line(key, entry):
+def build_names():
+    """{thread id: name} of the build threads the settings name, so the directory marks them for a send."""
+    return {(value.get("thread") if isinstance(value, dict) else value): name
+            for name, value in settings.build_thread_details().items()}
+
+
+def directory_line(key, entry, builds=None):
     orchestrator, machine, thread = key
     title, project, snoozed = entry
     parts = [title, project, machine, thread] if orchestrator == "t3" else [f"{orchestrator} agent {title}", project, machine]
-    return " | ".join(part for part in parts if part) + (" | snoozed" if snoozed else "")
+    build = (builds or {}).get(thread) if orchestrator == "t3" else None
+    return (" | ".join(part for part in parts if part) + (f" | build thread {build.capitalize()}" if build else "")
+            + (" | snoozed" if snoozed else ""))
 
 
 def directory_text(entries, confirmed=True):
@@ -1200,18 +1208,20 @@ def directory_text(entries, confirmed=True):
             "lookup; look up only a thread it lacks. Later turns carry only its changes."
             + (f" T3 environment ids: {ids}." if ids else "")
             + ("" if confirmed else " Saved before Rook's restart, so it may be out of date until its first refresh."))
-    lines = [f"- {directory_line(key, entry)}" for key, entry in sorted(entries.items(), key=lambda item: (
+    builds = build_names()
+    lines = [f"- {directory_line(key, entry, builds)}" for key, entry in sorted(entries.items(), key=lambda item: (
         item[0][1], item[1][1].lower(), item[1][0].lower()))]
     return "\n".join([head, *(lines or ["- no open threads"])])
 
 
 def directory_changes(before, after, rows):
     """The directory's changes since the last turn, or "" when none."""
-    lines = []
+    lines, builds = [], None
     for key, entry in after.items():
         old = before.get(key)
         if old is None:
-            lines.append(f"- added: {directory_line(key, entry)}")
+            builds = build_names() if builds is None else builds  # Read only when a thread was added.
+            lines.append(f"- added: {directory_line(key, entry, builds)}")
             continue
         if old[0] != entry[0]:
             lines.append(f"- renamed: \"{old[0]}\" is now \"{entry[0]}\" ({key[1]}, {key[2]})")
@@ -2145,6 +2155,9 @@ def _check():
             # LOCAL_ROSTER_SECONDS. Saved rows are unconfirmed until a refresh runs.
             assert not Roster([{"machine": "m", "id": "x"}]).confirmed and roster.confirmed
             assert "may be out of date" in directory_text({}, False) and "may be out of date" not in directory_text({})
+            # A build thread is marked by its name, so a send to it needs no lookup of its id.
+            assert directory_line(("t3", "oak", "t-b"), ("Builder", "rook", False), {"t-b": "fable"}) == (
+                "Builder | rook | oak | t-b | build thread Fable")
             saved = ROSTER_FIRST_SECONDS, ROSTER_BUSY_SECONDS, ROSTER_SECONDS, refresh_roster
             busy, ran = [True, True, False, False, False], []
 
