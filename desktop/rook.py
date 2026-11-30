@@ -5680,6 +5680,14 @@ class Companion:
             self.clear_held_notice("focus")
         return {"held": self.held_items(mail), "mailbox": mail is not None}
 
+    def handing_over(self, event, urgent=False):
+        """After an await on a hand-over, delivery()'s answer with dark, a hold, a busy Rook and the speech gap read
+        again. None lets the turn go. Else what deliver() does with it: "dark" holds it with the rest, True tries it
+        again later."""
+        answer, reason = delivery(event, urgent, **self.dark_states(), busy=bool(self.busy_with(quiet=True)),
+                                  gap=bool(self.speech_gap()))
+        return None if answer == "deliver" else "dark" if reason == "dark" else True
+
     def dark_states(self):
         """Dark and an explicit hold on updates, as delivery() takes them."""
         return {"dark": self.gone_dark(), "hold": bool(self.dark) and bool(self.dark.get("hold"))}
@@ -8658,11 +8666,13 @@ class Companion:
         for at, (arrived, event, text, extra) in enumerate(items):
             told, ids = await self.with_work(event, text, extra, work_ids)
             items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
-        if read and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in during that read.
+        if items or back:
+            text, told, owed = await self.news_turn(items, back)
+        # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over.
+        if self.handing_over(batch[0][1][0]) is not None:
             self.inbox.requeue_first(rest)
             return "yield"
         if items or back:
-            text, told, owed = await self.news_turn(items, back)
             kind = "back" if back and not back[2] else "batch"  # The end of a hold is told as messages that waited.
             try:
                 await self.submit(text, relay.settings.render(LABELS[kind]), source=kind, note=told,
@@ -8776,6 +8786,8 @@ class Companion:
             answer = await self.present(item["path"], item.get("title") or "", "thread")
             if not answer.get("ok"):
                 return False
+            if (stop := self.handing_over(event)) is not None:  # Dark or a hold began while the viewer opened.
+                return stop
             what = f"\"{item['title']}\"" if item.get("title") else os.path.basename(item["path"])
             render = relay.settings.render  # Rook's own words fill in. The thread's title, path and note pass as they are.
             await self.submit(f"Thread {item.get('thread') or 'unknown'} showed " + render(f"{OWNER} ") + f"{what} in "
@@ -8800,8 +8812,8 @@ class Companion:
                 delivered()
                 return False  # No turn was submitted, so no row may name the owner's last one.
             told, work_ids = await self.with_work(event, text, extra)
-            if work_ids is not None and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in meanwhile.
-                return True
+            if (stop := self.handing_over(event)) is not None:  # The owner, dark or a hold came in meanwhile.
+                return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note)
             delivered()  # Only now is the outcome marked as reported, so a restart before this repeats it.
             ids = item_ids([(0, event, text, extra)])
@@ -8832,8 +8844,8 @@ class Companion:
                     f"with one more short sentence that says so, and that {OWNER} can add it by running "
                     "install/install.sh --voice-model yes.")
             told, work_ids = await self.with_work(event, text, extra)
-            if work_ids is not None and (not self.idle(quiet=True) or self.speech_gap()):  # The owner came in meanwhile.
-                return True
+            if (stop := self.handing_over(event, media.is_urgent(event, text, extra))) is not None:  # As above.
+                return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note,
                               inbox_entries=[(arrived, event, text)] if arrived is not None else ())
             if event == "startup" and extra:
@@ -15534,6 +15546,23 @@ def check_mailbox():
         c.harness.turn = real_turn
         c.pending_turns.clear()  # The failed turn never reaches the agent, so nothing answers it.
         await back("raise")
+        # (l) An explicit hold that begins while a hand-over reads the work list holds that turn: it is never told under
+        # it, and waits with the rest for his release.
+        call[0], real_unheard = [], c.unheard_work
+
+        def darkens(_machine, _thread):
+            c.dark = {"since": time.time(), "until": None, "hold": True}
+            return []
+        c.unheard_work = darkens
+        told_before = len(sent)
+        await c.request("tell t-dk", "The darkening news.")
+        await until(lambda: len(c.dark_held) == 1 or len(sent) > told_before)
+        c.unheard_work = real_unheard
+        assert len(sent) == told_before and [item[1] for _, item in c.dark_held] == ["The darkening news."], sent[-1]
+        c.dark_call = None
+        await c.dark_off()  # From outside: what it held goes out the usual way.
+        await until(lambda: "The darkening news." in sent[-1])
+        await answered()
         # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
         # watcher gives again.
         for item in mailbox.items(("open", "snoozed")):
