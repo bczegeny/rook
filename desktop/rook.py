@@ -14064,6 +14064,136 @@ def check_mailbox():
         herdr_seen.update(agent_status="working", state_change_seq=9)
         clock[0] += 60 * 60
         assert await c.nudge() is None and mine(agent_id) == []  # The fresh read found it over, and closed it.
+        # (j) News for the owner is never held where neither the owner nor Rook can see it.
+        for item in mailbox.items(("open", "snoozed")):
+            mailbox.done(item["id"])
+        c = companion()
+        call = [[{"binary": "chromium"}]]  # A browser's voice chat holds the microphone.
+
+        async def mic(*_args):
+            return call[0]
+        marks = []
+        c.microphone_busy, c.held_item_visible_seconds = mic, 0
+        c.show = lambda state, **fields: marks.append(fields["waiting"]) if "waiting" in fields else None
+        delivery = asyncio.create_task(c.deliver(), name="deliver")
+
+        def turn_lines(text):  # A turn's text without its two lines the clock changes.
+            return [line for line in text.split("\n") if not line.startswith(("Local time:", "Your voice "))]
+
+        async def answered(words="PASS"):
+            await agent(result(words))
+            await hear()
+        # The four-hour case: a tell comes in during a call. The owner's own turn takes it along and he hears it, once.
+        await c.request("tell t-hx", "The helix glides now.\nDecision needed: Ship the helix?")
+        await until(lambda: c.deliver_held_by == "microphone")
+        helix = decisions("t-hx")[0]
+        assert await c.request("held", "") == [{"kind": "inbox", "since": c.deliver_head[0], "reason": "microphone",
+                                                "summary": "A message from thread t-hx"}], await c.request("held", "")
+        await c.submit("What's the weather like?", source="spoken")
+        assert "waited while a call held your voice" in sent[-1] and "Ship the helix?" in sent[-1], sent[-1]
+        assert "Held, not yet told" not in sent[-1] and await c.request("held", "") == [], sent[-1]
+        await answered("Sunny. The helix thread asks whether to ship it.\n\nDetails.")
+        assert mailbox.get(helix["id"])["checkin_count"] == 1, mailbox.get(helix["id"])  # Heard, as a batch is.
+        assert not any(entry["event"] == "inbox" for entry in c.inbox.kept), c.inbox.kept  # Delivered with the turn.
+        call[0] = []  # The call ends: nothing is told a second time.
+        await asyncio.sleep(1.2)
+        assert sum("The helix glides now." in text for text in sent) == 1 and c.inbox.empty(), sent
+        mailbox.done(helix["id"])
+        # Under dark and under a hold on updates the owner hears nothing of it, and it still waits for his release.
+        call[0] = [{"binary": "chromium"}]
+        for command in ("on", "hold"):
+            assert c.dark_request(command, json.dumps({"until": None}))["ok"]
+            await c.request(f"tell t-d{command}", f"Dark news {command}.")
+            await until(lambda: len(c.dark_held) == 1)
+            await c.submit("Anything new?", source="typed")
+            assert f"Dark news {command}." not in sent[-1], sent[-1]
+            assert f"- A message from thread t-d{command}, since " in sent[-1] and "dark or holding updates." in sent[-1]
+            assert len(c.dark_held) == 1 and [entry["event"] for entry in c.inbox.kept] == ["inbox"], c.inbox.kept
+            c.dark_call = c.latest_turn
+            assert f"Dark news {command}." in (await c.dark_off())["brief"]
+            await answered("One update came in.\n\nDetails.")
+        # The held line is there only when something is held. With nothing held the turn is the same, byte for byte.
+        call[0] = []
+        await c.submit("Status?", source="typed")
+        plain = turn_lines(sent[-1])
+        assert not any(line.startswith("Held, not yet told") for line in plain), plain
+        await answered("All quiet.")
+        call[0] = [{"binary": "chromium"}]
+        c.inbox.put_nowait(("timer", "Task: water the plants."))  # A task timer never goes along.
+        await until(lambda: c.deliver_held_by == "microphone")
+        await c.submit("Status?", source="typed")
+        lines = turn_lines(sent[-1])
+        at = next(n for n, line in enumerate(lines) if line.startswith("Held, not yet told"))
+        assert lines[at + 1].startswith("- A task timer, since ") and lines[at + 1].endswith(": on a call."), lines
+        assert lines[:at] + lines[at + 2:] == plain, (lines, plain)
+        await answered("All quiet.")
+        call[0] = []
+        await until(lambda: "Task: water the plants." in sent[-1])
+        await answered("Watered.")
+        await c.submit("Status?", source="typed")
+        assert turn_lines(sent[-1]) == plain, (turn_lines(sent[-1]), plain)
+        await answered("All quiet.")
+        # The mark follows the current reason, and clears when the hold ends. held answers what the queue holds.
+        call[0], marks[:] = [{"binary": "chromium"}], []
+        c.inbox.put_nowait(("status", "A note waits."))
+        await until(lambda: marks[-1:] == ["WAITING FOR YOUR CALL"])
+        assert c.held_waiting["label"] == "An update is waiting until your call ends.", c.held_waiting
+        c.voice_id = "v-busy"
+        await until(lambda: marks[-1:] == ["FINISHING FIRST"])
+        assert c.held_waiting["label"] == "An update is waiting until I finish this.", c.held_waiting
+        c.voice_id = None
+        await until(lambda: marks[-1:] == ["WAITING FOR YOUR CALL"])
+        c.inbox.put_nowait(("watch", "The docs thread finished.", time.time(), lambda: None,
+                            {"machine": "oak", "thread": "t-docs"}))
+        queue = [c.deliver_head, *c.inbox.entries()]
+        assert await c.request("held", "") == [
+            {"kind": "status", "since": queue[0][0], "reason": "microphone", "summary": "A note from Rook about its own parts"},
+            {"kind": "watch", "since": queue[1][0], "reason": "microphone", "summary": "News of thread t-docs"}]
+        call[0] = []
+        await until(lambda: marks[-1:] == [""] and "The docs thread finished." in sent[-1])
+        await answered()
+        # A game event gone stale while it waits leaves the queue at once, and the turn behind it goes out.
+        c.game = SimpleNamespace(EVENT_STALE_SECONDS=30, EVENT_LABEL="A game event.")
+        call[0] = [{"binary": "chromium"}]
+        c.inbox.put_nowait(("event", "The boss pulled.", [], time.time()))
+        c.inbox.put_nowait(("status", "Behind the event."))
+        await until(lambda: c.deliver_head and c.deliver_head[1][0] == "event" and c.deliver_held_by == "microphone")
+        tick(31)
+        await until(lambda: c.deliver_head and c.deliver_head[1][0] == "status")
+        assert any(event == "event_dropped" for event, _ in rows) and c.missed_events == 1, rows[-4:]
+        call[0] = []
+        await until(lambda: "Behind the event." in sent[-1])
+        assert not any("The boss pulled." in text for text in sent)
+        await answered()
+        c.missed_events = 0
+        # A focus lock keeps an unrelated thread's message out of the owner's turn, even during a call.
+        mailbox.focus_set([("oak", "t-main")], topic="the website")
+        call[0] = [{"binary": "chromium"}]
+        await c.request("tell t-off", "Off-track news.")
+        await until(lambda: c.deliver_held_by == "microphone")
+        await c.submit("How is the website?", source="spoken")
+        assert "Off-track news." not in sent[-1] and "- A message from thread t-off, since " in sent[-1], sent[-1]
+        await answered("Fine.")
+        mailbox.focus_clear()
+        # A restart with news held keeps what it kept before: a tell's kept row, not the watcher's news, which the
+        # watcher gives again.
+        await c.request("tell t-rs", "Held across a restart.")
+        c.inbox.put_nowait(("watch", "Watcher news before the restart.", time.time(), lambda: None,
+                            {"machine": "oak", "thread": "t-w"}))
+        await until(lambda: len(c.inbox.entries()) == 2)
+        assert [row["kind"] for row in await c.request("held", "")] == ["inbox", "inbox", "watch"]
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+        c = companion()
+        c.microphone_busy = mic
+        c.inbox.restore()
+        delivery = asyncio.create_task(c.deliver(), name="deliver")
+        await until(lambda: c.deliver_held_by == "microphone")
+        assert [row["summary"] for row in await c.request("held", "")] == [
+            "A message from thread t-off", "A message from thread t-rs"], await c.request("held", "")
+        delivery.cancel()
+        for item in mailbox.items(("open", "snoozed")):
+            mailbox.done(item["id"])
     c = None
     # The check's threads live on "oak": with no machines.json, this host is "oak" whatever its real name is.
     real_host, socket.gethostname = socket.gethostname, lambda: "oak"
