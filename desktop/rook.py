@@ -4267,6 +4267,7 @@ class Companion:
             self.pending_turns.clear()
             self.turn_clients = {}
             self.close_cards("stopped", deny=True)  # Shown and waiting alike: none of their tools runs.
+            self.frame_sent = None  # A cut or queued turn's screenshot may never reach the agent.
             self.harness.interrupt(self.agent)
 
     def speech(self, text, packed=False):
@@ -10095,6 +10096,12 @@ def check_agent():
                 assert len(sent()[0]) == 1  # A device's image is never left out.
                 await shot_turn(b"\xff\xd8 frame B")
                 assert len(sent()[0]) == 1  # The photo was the last image, so the window goes again.
+                # A stop cuts the running and queued turns, whose image may never reach the agent: the frame goes again.
+                c.__dict__.update(stop_voice=lambda: None, end_listen_after=lambda: None, journal_write=lambda *a: None,
+                                  close_cards=lambda *a, **k: None, staged=None)
+                c.interrupt()
+                await shot_turn(b"\xff\xd8 frame B")
+                assert len(sent()[0]) == 1
                 # The roster's refresh waits while the owner uses Rook or the game has focus.
                 c.__dict__.update(pending_turns=set(), cut_waiting=None, voice_id=None, recording=False,
                                   talking=lambda: False, capture_finished=asyncio.Event(), stopping=lambda: False)
