@@ -13296,7 +13296,8 @@ class Overlay(Gtk.Application):
 
     def _carry_update(self, _gesture, dx, dy):
         """Move Rook with the pointer once it has moved DRAG_START pixels. A new drag cancels the wait or the flight
-        home. In the game and without Hyprland's placement Rook stays put, and the press is only a click."""
+        home. In the game too, so the owner can move Rook off a button under it. Without Hyprland's placement Rook
+        stays put, and the press is only a click."""
         start, (x0, y0), _, moving = self.carry
         if not moving:
             if math.hypot(dx, dy) < DRAG_START:
@@ -13309,7 +13310,7 @@ class Overlay(Gtk.Application):
                 self.left, self._dispatch_cx = self.left - off, WIDTH / 2.0 + off
                 self.carry[1] = (self.left, self.top)
                 x0 = self.left
-        if self.in_game or self.left is None or getattr(self, "companion_stage", None) is not None:
+        if self.left is None or getattr(self, "companion_stage", None) is not None:
             return  # The companion stage stays where its monitor has it.
         now = _hypr_socket("j/cursorpos") if start else None
         if now:
@@ -13347,6 +13348,9 @@ class Overlay(Gtk.Application):
         if self._centred:  # Off its home, the left margin places the window.
             self._centred = False
             LayerShell.set_anchor(self.win, LayerShell.Edge.LEFT, True)
+        if self.scene.game_origin is not None:  # The game stays put: its corner moves the other way in the scene.
+            ox, oy = self.scene.game_origin
+            self.scene.game_origin = (ox - (x - self.left), oy - (y - self.top))
         self.left, self.top = x, y
         LayerShell.set_margin(self.win, LayerShell.Edge.LEFT, x)
         LayerShell.set_margin(self.win, LayerShell.Edge.TOP, y)
@@ -15650,6 +15654,58 @@ def _check_placement():
                             ov.scene.handle({"state": "thinking"}, 1.0)
                         assert ov._check_focus() is True and ov._follow_focus() is False
                         assert ov.monitor.get_connector() == focus["name"] and not ov.in_game, (turn, ov.monitor)
+                    ov.scene = Scene(0.0)
+                    # Dragging Rook aside while it thinks, on the desktop and in the game window: the presence takes the
+                    # press, a drag moves it, and it flies home RETURN_SECONDS after the release; beside it the pointer
+                    # still reaches the windows below.
+                    del ov._away
+                    ov.reader_ready, ov.answer, ov.details = True, None, ""
+                    ov.card = types.SimpleNamespace(get_visible=lambda: False)
+                    ov._viewer_drawing = lambda: False
+                    ov.column.get_width = lambda: ov._win_width
+                    ov.area.compute_bounds = lambda _win: (True, types.SimpleNamespace(
+                        get_x=lambda: (ov._win_width - ORB_W) / 2, get_y=lambda: 0, get_width=lambda: ORB_W,
+                        get_height=lambda: ov.scene.lift + ORB_H))
+
+                    def takes(x, y):
+                        return any(rx <= x < rx + rw and ry <= y < ry + rh for rx, ry, rw, rh in ov._input_rects())
+
+                    for game in (False, True):
+                        ov.wow = ov.game_focused = game
+                        hypr_state["clients"] = [{"title": GAME_TITLE, "monitor": 0, "at": [0, 0],
+                                                  "size": [1920, 1080]}] if game else []
+                        m_d1["focused"], m_d2["focused"] = True, False
+                        write_state()
+                        ov.scene, ov.carry, ov.flight, ov.return_at = Scene(0.0), None, None, None
+                        ov._place("Rook started")
+                        assert ov.in_game is game and not ov._away(), (game, ov.in_game)
+                        ov.scene.handle({"state": "thinking"}, 1.0)
+                        home, corner = ov.home_xy, ov.scene.game_origin
+                        # The press: on the working form it is Rook's, beside it the game's or the desktop's.
+                        cx, cy = (ov._win_width - ORB_W) / 2 + ov._canvas_cx(ORB_W), ov.scene.lift + ORB / 2
+                        assert takes(cx, cy) and takes(cx - ORB / 2 + 2, cy - ORB / 2 + 2), (game, ov._input_rects())
+                        assert not takes(cx - ORB / 2 - 20, cy) and not takes(cx + ORB / 2 + 20, cy), game
+                        assert not takes(cx, ov.scene.lift + ORB_H + 20), game
+                        # The drag moves the window with the pointer, past DRAG_START.
+                        ov._carry_begin(None, cx, cy)
+                        ov._carry_update(None, DRAG_START / 2, 0.0)
+                        assert ov.home_xy == home and not ov._away(), game
+                        ov._carry_update(None, 300.0, 120.0)
+                        assert (ov.left, ov.top) == (home[0] + 300, home[1] + 120) and ov._away(), (game, ov.left)
+                        if game:  # The game window stays put on the screen while Rook moves over it.
+                            assert ov.scene.game_origin == (corner[0] - 300, corner[1] - 120), ov.scene.game_origin
+                        # The release: Rook waits RETURN_SECONDS aside, then goes home.
+                        ov._carry_end(None, 300.0, 120.0)
+                        back = ov.return_at
+                        assert ov.carry is None and back is not None and abs(back - time.monotonic() - RETURN_SECONDS) < 0.5
+                        ov._step_home(back - 0.1)
+                        assert ov._away() and ov.flight is None, game
+                        ov._step_home(back)
+                        assert (ov.left, ov.top) == home and not ov._away() and ov.flight is not None, (game, ov.left)
+                    ov.wow = ov.game_focused = False
+                    ov.flight = None
+                    hypr_state["clients"] = []
+                    ov._away = lambda: False
                     ov.scene = Scene(0.0)
                     # _monitors_changed coalesces bursts into one 300ms timer calling _monitors_settled -> _replace.
                     timers.clear()
