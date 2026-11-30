@@ -6202,6 +6202,145 @@ def check_memory():
     print("Relay memory: all checks passed.")
 
 
+# The stand-in for the nightly model in check_dream_arcs. It records each run, answers as each role, and as the arcs
+# step keeps the note by fixed rules: an "ARC name: status" line adds or moves an arc, "ENDED name" ends one, and a
+# work entry that is done, closed or dropped ends the arc its project names. CALLS is filled in by the check.
+_ARCS_STAND_IN = r'''import json, pathlib, re, sys
+args = sys.argv[1:]
+system, brief = args[args.index("--system-prompt") + 1], args[-1]
+role = "ARCS" if "You keep one note" in system else "ANALYZER" if "memory analyst" in system else "WRITER"
+allowed = args[args.index("--allowedTools") + 1:args.index("--no-session-persistence")]
+record = {"role": role, "allowed": allowed, "model": args[args.index("--model") + 1], "cwd": str(pathlib.Path.cwd())}
+result = "NO PROPOSALS\nNothing to keep." if role == "ANALYZER" else json.dumps({"accepted": 0})
+if role == "ARCS":
+    parts = re.search(r"in time order: (.*?)\. The work list", brief)[1].split(", ")
+    work = re.search(r"since the last run: (.*?)\. Today", brief)[1]
+    record["parts"] = [pathlib.Path(p).read_text() for p in parts]
+    note = pathlib.Path.cwd() / "ongoing-arcs.md"
+    arcs = dict(re.findall(r"^## (.+)\n- Where it stands: (.+)$", note.read_text(), re.M)) if note.exists() else {}
+    for text in record["parts"]:
+        for line in text.splitlines():
+            if found := re.match(r"ARC (\w+): (.+?)\.", line):
+                arcs[found[1]] = found[2]
+            elif found := re.match(r"ENDED (\w+)", line):
+                arcs.pop(found[1], None)
+    for line in (open(work) if work != "none" else ()):
+        entry = json.loads(line)
+        if entry["closed"] or entry["state"] in ("done", "live", "dropped"):
+            arcs.pop(entry["project"], None)
+        else:
+            arcs[entry["project"]] = entry["wish"]
+    note.write_text("---\nname: ongoing-arcs\ndescription: Arcs.\n---\n# Ongoing arcs\n"
+                    + "".join(f"\n## {k}\n- Where it stands: {v}\n" for k, v in arcs.items()))
+    result = json.dumps({"arcs": len(arcs)})
+with open(CALLS, "a") as out:
+    out.write(json.dumps(record) + "\n")
+print(json.dumps({"is_error": False, "result": result, "modelUsage": {}}))
+'''
+
+
+def check_dream_arcs():
+    """Self-check the nightly arcs note: made-up turns and work entries in scratch, a stand-in for the model, the note
+    written, rewritten the next night, an ended arc gone, and nothing written without the shared memory system."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder)
+        home, state, calls = base / "home", base / "state", base / "calls.jsonl"
+        agents, work_dir = home / ".agents", home / "Work"
+        mem = work_dir / ".agent-memory"
+        for d in (agents / "bin", agents / "hooks", agents / "prompts", state / "rook", mem, base / "cache"):
+            d.mkdir(parents=True)
+        for rel, mode in memory.SHARED_FILES:
+            (agents / rel).write_bytes((memory.SHARED_SOURCE / rel).read_bytes())
+            (agents / rel).chmod(mode)
+        turns = state / "rook/turns.jsonl"
+        claude = base / "claude"
+        claude.write_text(f"#!{sys.executable}\nCALLS = {str(calls)!r}\n" + _ARCS_STAND_IN)
+        claude.chmod(0o755)
+        conf = (memory.SHARED_SOURCE / "memory.conf").read_text()
+        writer_model = re.search(r"(?m)^DREAM_WRITER_MODEL=(.*)$", conf)[1]
+        conf = re.sub(r"(?m)^CLAUDE_BIN=.*$", f"CLAUDE_BIN={claude}", conf)
+        conf = re.sub(r"(?m)^ROOK_TURN_LOG=.*$", f"ROOK_TURN_LOG={turns}", conf)
+        conf = re.sub(r"(?m)^ROOK_START_DIR=.*$", f"ROOK_START_DIR={work_dir}", conf)
+        (agents / "memory.conf").write_text(conf)
+        (mem / "MEMORY.md").write_text("# Memory index\n\n## Rook\n[[prefs]] - What Test Owner likes.\n")
+        (mem / "prefs.md").write_text("---\nname: prefs\ndescription: What Test Owner likes.\n---\nTea.\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "ANTHROPIC_", "XDG_")) and k not in (
+            "CLAUDE_PROJECT_DIR", "PROJECT_ROOTS", "NO_MEMORY", "ROOK_DREAM_COMMAND")}
+        env.update(HOME=str(home), XDG_STATE_HOME=str(state), XDG_CACHE_HOME=str(base / "cache"), PATH="/usr/bin:/bin")
+
+        def say(text, ago, source="spoken"):
+            at = datetime.fromtimestamp(time.time() - ago).astimezone().isoformat()
+            pad = " Some more plain words about the day." * 40  # The dream skips a night under 2 KB of text.
+            return [json.dumps({"at": at, "event": "request", "source": source, "turn": f"t{ago}", "text": text + "." + pad}),
+                    json.dumps({"at": at, "event": "response", "turns": [f"t{ago}"], "text": "Noted."})]
+
+        def work(*entries):
+            (state / "rook/work.json").write_text(json.dumps({"next_id": 9, "entries": [
+                {"id": i, "state": st, "closed": closed, "project": project, "wish": wish, "machine": "oak",
+                 "thread": None, "changed": time.time() - ago, "made": time.time() - 3 * 86400}
+                for i, st, closed, project, wish, ago in entries]}))
+
+        def night():
+            done = subprocess.run([str(agents / "bin/dream")], cwd=base, env=env, capture_output=True, text=True)
+            assert done.returncode == 0, (done.stdout, done.stderr)
+            ran = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+            calls.unlink(missing_ok=True)
+            return done.stdout, ran
+
+        # Night one: two arcs from the person's words, one from an open work entry. A closed entry from long ago is out.
+        turns.write_text("\n".join(say("ARC garden: beds dug for the spring", 7200)
+                                   + say("ARC trip: tickets to oak booked", 3600)) + "\n")
+        work((1, "running", None, "dashboards", "the dashboards page loads faster", 600),
+             (2, "done", 1.0, "oldthing", "an old wish", 40 * 86400))
+        out, ran = night()
+        assert [r["role"] for r in ran] == ["ANALYZER", "WRITER", "ARCS"], (ran, out)  # One more model run a night.
+        arcs_run = ran[-1]
+        assert arcs_run["cwd"] == str(mem) and arcs_run["model"] == writer_model, arcs_run
+        assert f"Edit(/{mem}/ongoing-arcs.md)" in arcs_run["allowed"] and not any("**" in a for a in arcs_run["allowed"]), arcs_run
+        note = (mem / "ongoing-arcs.md").read_text()
+        assert "## garden" in note and "## trip" in note and "## dashboards" in note and "oldthing" not in note, note
+        index = (mem / "MEMORY.md").read_text()
+        assert index.count("[[ongoing-arcs]]") == 1 and index.startswith("# Memory index\n\n## Rook\n[[prefs]]"), index
+        assert "arcs ok" in (agents / "dream/dream.log").read_text()
+        # Night two: only the new turns are read. The garden moves on, the trip ends in the person's words, and the
+        # dashboards entry is done and closed, so its arc leaves.
+        with open(turns, "a") as log:
+            log.write("\n".join(say("ARC garden: seeds in the ground", 600) + say("ENDED trip", 300)) + "\n")
+        work((1, "done", time.time(), "dashboards", "the dashboards page loads faster", -1))  # Closed after night one.
+        out, ran = night()
+        arcs_run = next(r for r in ran if r["role"] == "ARCS")
+        assert len(arcs_run["parts"]) == 1 and "seeds in the ground" in arcs_run["parts"][0] \
+            and "beds dug" not in arcs_run["parts"][0], arcs_run["parts"]
+        note = (mem / "ongoing-arcs.md").read_text()
+        assert "seeds in the ground" in note and "## trip" not in note and "## dashboards" not in note, note
+        assert (mem / "MEMORY.md").read_text().count("[[ongoing-arcs]]") == 1
+        # Night three: no new turns, so no model runs, and the note stays as it was.
+        out, ran = night()
+        assert ran == [] and "nothing to dream" in out and (mem / "ongoing-arcs.md").read_text() == note, (out, ran)
+        # A memory with no notes yet: the dream never starts a project's memory, so it writes no arcs note either.
+        for f in mem.iterdir():
+            f.unlink()
+        with open(turns, "a") as log:
+            log.write("\n".join(say("ARC garden: watered", 60)) + "\n")
+        out, ran = night()
+        assert ran == [] and not (mem / "ongoing-arcs.md").exists(), (out, ran)
+
+        # Without the shared memory system: Rook's own nightly tidy runs, writes no arcs note, and says no error.
+        bare = base / "bare"
+        (bare / "state/rook").mkdir(parents=True)
+        (bare / "home").mkdir()
+        (bare / "state/rook/turns.jsonl").write_text("\n".join(say("ARC garden: beds dug", 60)) + "\n")
+        bare_env = {**env, "HOME": str(bare / "home"), "XDG_STATE_HOME": str(bare / "state"),
+                    "XDG_DATA_HOME": str(bare / "data"), "XDG_CONFIG_HOME": str(bare / "config"),
+                    "XDG_RUNTIME_DIR": str(bare), "ROOK_DREAM_COMMAND": "true"}
+        own = subprocess.run([sys.executable, str(SCRIPT), "dream"], cwd=bare, env=bare_env, capture_output=True, text=True)
+        assert own.returncode == 0 and "Tidied memory" in own.stdout and not own.stderr, (own.stdout, own.stderr)
+        assert not list(bare.rglob("ongoing-arcs*")) and not (bare / "home/.agents").exists()
+    print("Relay dream arcs: all checks passed.")
+
+
 def check_shared_memory():
     """Self-check shared memory install, partial-failure recovery, hook merge, note moves, cap, and removal."""
     import plistlib
@@ -6391,7 +6530,7 @@ def check_shared_memory():
             assert claude_settings.is_symlink()
             assert preexisting_file.read_text() == "user custom remember prompt\n"
             for rel in ("bin/dream", "bin/remember", "bin/memory-dir", "hooks/memory-context.sh",
-                        "prompts/analyzer.md", "prompts/writer.md", "memory.conf"):
+                        "prompts/analyzer.md", "prompts/writer.md", "prompts/arcs.md", "memory.conf"):
                 p = fake_home / ".agents" / rel
                 assert p.is_file() and not p.is_symlink(), p
             conf_text = (fake_home / ".agents/memory.conf").read_text()
@@ -6539,7 +6678,7 @@ def check_shared_memory():
             assert not memory.is_shared()
             assert not (fake_home / ".agents/rook-shared-manifest.json").exists()
             for rel in ("bin/dream", "bin/remember", "bin/memory-dir", "hooks/memory-context.sh",
-                        "prompts/analyzer.md", "prompts/writer.md"):
+                        "prompts/analyzer.md", "prompts/writer.md", "prompts/arcs.md"):
                 assert not (fake_home / ".agents" / rel).exists(), rel
             # Edited memory.conf and pre-existing remember.md must NOT be deleted.
             assert (fake_home / ".agents/memory.conf").read_text() == edited_conf
@@ -6682,6 +6821,8 @@ def main():
         return check_memory()
     if sys.argv[1:] == ["--check-shared-memory"]:
         return check_shared_memory()
+    if sys.argv[1:] == ["--check-dream-arcs"]:
+        return check_dream_arcs()
     if len(sys.argv) >= 2 and sys.argv[1] == "remember":
         return remember_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "dream":

@@ -40,6 +40,12 @@ STUB = re.compile(r"\s*MOVED TO \[\[[^\]]+\]\]\s*")
 NOTE_PATH = re.compile(r"(/[\w./~-]*?(?:\.agent-memory|\.agents/memory)/[\w.-]+\.md)")
 ANALYZE = ("Please dream over the transcript at {f}: check the memory directory at {mem} against it, and report what "
            "should be added, corrected, or removed. Change no file. Reply with your report only.")
+ARCS_NOTE = "ongoing-arcs.md"  # The voice assistant's arcs over several days: one more step after the writer, same model.
+ARCS_LINE = ("[[ongoing-arcs]] - The projects, plans and threads of talk that run over several days, rewritten "
+             "each night from the turn log and the work list.")
+ARCS = ("Tonight's part of the turn log, in time order: {parts}. The work list, its open entries and those that "
+        "changed since the last run: {work}. Today is {today}. Rewrite {mem}/" + ARCS_NOTE + " as your instructions "
+        "describe. Write no other file.")
 WRITE = ("{proposals} Files in the memory directory at {mem} that changed since the last run: {changed}. {extra}"
          "Decide on the proposals, write the memory, and tidy it as your instructions describe. Write only inside "
          "that directory.")
@@ -310,12 +316,15 @@ def claude(role, mem, brief, run, context):
         RUNS_USED += 1
     system = (BASE / "prompts" / f"{role.lower()}.md").read_text().replace("{mem_dir}", mem).replace("{context}", context)
     # An Edit rule covers every file-writing tool, Write included.
-    tools, may_edit = ("Read,Write,Edit,Glob,Grep", [f"Edit(/{mem}/**)"]) if role == "WRITER" else ("Read,Glob,Grep", [])
+    tools, may_edit = (("Read,Write,Edit,Glob,Grep", [f"Edit(/{mem}/**)"]) if role == "WRITER" else
+                       ("Read,Write,Edit,Glob,Grep", [f"Edit(/{mem}/{ARCS_NOTE})"]) if role == "ARCS" else
+                       ("Read,Glob,Grep", []))
+    model = "WRITER" if role == "ARCS" else role  # The arcs step runs on the writer's model and effort.
     cmd = [resolve_claude(), "-p", "--restricted", "--strict-mcp-config", "--tools", tools,
            "--permission-mode", "dontAsk", "--allowedTools", "Read", "Glob", "Grep", *may_edit,
            "--no-session-persistence", "--disable-slash-commands",
            "--add-dir", *[str(d) for d in (run, project_of(mem)) if d],
-           "--model", CONF[f"DREAM_{role}_MODEL"], "--effort", CONF[f"DREAM_{role}_EFFORT"],
+           "--model", CONF[f"DREAM_{model}_MODEL"], "--effort", CONF[f"DREAM_{model}_EFFORT"],
            "--system-prompt", system, "--output-format", "json", brief]
     try:
         r = subprocess.run(cmd, cwd=mem, capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
@@ -386,6 +395,42 @@ def write_memory(mem, proposals, run, context, since, unread, full, manual):
     with open(SYS / "ledger.jsonl", "a") as f:
         f.write(json.dumps(entry) + "\n")
     return ok, text, spent, full is True and ok
+
+
+def work_list(run, since):
+    """Copy the voice assistant's work list, beside its turn log, into the run folder: the entries still open and the
+    ones that changed since the last run, so the arcs step sees what began and what ended. None when there is none."""
+    path = Path(ROOK_LOG).with_name("work.json")
+    try:
+        entries = json.loads(path.read_text()).get("entries") or []
+    except (OSError, ValueError, AttributeError):
+        return None
+
+    def day(at):
+        return time.strftime("%Y-%m-%d", time.localtime(at)) if isinstance(at, (int, float)) else None
+    keep = [e for e in entries if isinstance(e, dict) and (
+        not e.get("closed") and e.get("state") != "dropped" or (e.get("changed") or 0) > since)]
+    out = run / "rook-work-list.jsonl"
+    out.write_text("".join(json.dumps({
+        "id": e.get("id"), "state": e.get("state"), "closed": bool(e.get("closed")), "project": e.get("project"),
+        "wish": e.get("wish"), "waits_on": e.get("waits_on"), "news": e.get("news"),
+        "made": day(e.get("made")), "changed": day(e.get("changed")), "finished": day(e.get("finished"))}) + "\n"
+        for e in keep))
+    return out
+
+
+def write_arcs(mem, parts, run, context, since):
+    """Rewrite the arcs note from tonight's turn log parts and the work list, then make sure the index names it.
+    Returns whether it succeeded, its reply, and its usage."""
+    work = work_list(run, since)
+    ok, text, spent = claude("ARCS", mem, ARCS.format(parts=", ".join(map(str, parts)), work=work or "none",
+                                                     today=time.strftime("%Y-%m-%d"), mem=mem), run, context)
+    index = Path(mem) / "MEMORY.md"
+    if ok and (Path(mem) / ARCS_NOTE).is_file():
+        current = index.read_text(errors="replace") if index.exists() else "# Memory index\n"
+        if "[[ongoing-arcs]]" not in current:  # The agent meets the note through the index, like every other note.
+            index.write_text(current.rstrip("\n") + "\n\n## Ongoing arcs\n" + ARCS_LINE + "\n")
+    return ok, text, spent
 
 
 def cap_jobs(jobs, max_runs):
@@ -590,6 +635,18 @@ def main():
                         failures += 1
                         continue
                 files.update(read[mem])
+            # The arcs note, for the memory folder the voice assistant's turn log files into, after its writer.
+            for mem, sessions in jobs.items():
+                turn_parts = [f for _, p, _, outs in sessions if p == ROOK_LOG for f in outs]
+                if not turn_parts or not any(p == ROOK_LOG for p, _ in read[mem]):
+                    continue
+                ok, text, spent = write_arcs(mem, turn_parts, run, contexts[mem], since)
+                cost = add(cost, spent)
+                if spent[0] == 0:  # The nightly cap refused the run: the note stays as it was.
+                    log.append(f"{mem} | arcs note not rewritten: {flat(text, 300)}")
+                    continue
+                log.append(f"{mem} | arcs {'ok' if ok else 'FAILED'}: {flat(text, 400)}")
+                failures += 0 if ok else 1
 
     shutil.rmtree(run, ignore_errors=True)
     if not manual:

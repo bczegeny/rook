@@ -121,6 +121,7 @@ run relay-settings "$SYS_PY" desktop/relay.py --check-settings
 run relay-herdr "$SYS_PY" desktop/relay.py --check-herdr
 run relay-memory "$SYS_PY" desktop/relay.py --check-memory
 run relay-shared-memory "$SYS_PY" desktop/relay.py --check-shared-memory
+run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
 run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
 run relay-verify "$PY" desktop/relay.py --check-verify
 run models "$SYS_PY" desktop/models.py --check
