@@ -5,7 +5,6 @@ HOME/config, and the owner's own ~/.gemini stays untouched. Nothing private is c
 or named by path.
 
   config/plugins/rook/  skills/, rendered for Antigravity. They go by bare name, such as delegate, as agy lists them.
-  config/AGENTS.md      a copy of the owner's global instructions, ~/.agents/AGENTS.md. A copy, so agy cannot change them.
   config/skills.json    Rook's own skills in ~/.config/rook/skills, and the active plugins' allowed host skills.
   config/hooks.json     `guard` below: Rook's denied tools and commands, then DCG on every run_command call.
   config/guard_policy.json  Plain data from the active plugins, which the guard reads with json alone.
@@ -591,12 +590,6 @@ def skills(target, wow=False):
         raise ValueError(f"skills/ has no {sorted(edits)}. Update SKILLS in {__file__}.")
 
 
-def copy(path, source):
-    """Copy source to path. The old file goes first: a link left by an older Rook would take the copy to its target."""
-    path.unlink(missing_ok=True)
-    shutil.copyfile(source, path)
-
-
 _WARNED = set()
 
 
@@ -647,13 +640,8 @@ def build(wow=False):
         shutil.rmtree(plugin)  # The render from Rook's last start.
     skills(plugin / "skills", wow=wow)
     shutil.copyfile(ROOT / "plugin/.claude-plugin/plugin.json", plugin / "plugin.json")
-    agents_md = AGENTS / "AGENTS.md"
-    if agents_md.is_file():
-        copy(config / "AGENTS.md", agents_md)
-    else:
-        (config / "AGENTS.md").unlink(missing_ok=True)
-        if AGENTS.is_dir():  # Said only to a person who keeps a shared setup there.
-            warn_once("agents_md", f"antigravity: {agents_md} is missing, skipping global instructions.")
+    # The owner's global coding instructions stay out of Rook's session. An older Rook copied them here.
+    (config / "AGENTS.md").unlink(missing_ok=True)
     (config / "skills.json").write_text(json.dumps({"entries": skills_entries()}))
     # agy reads its default project on every request and logs an error when it is missing. The same file agy
     # writes for the owner's own CLI, which holds no setting.
@@ -959,30 +947,27 @@ def check():
     for command in (f"git -C {qroot} stash", f"git -C {qroot} branch -D old", f"git -C {qroot} remote add x y",
                     f"git -C {qroot} worktree add /tmp/w"):
         assert shell_writes_rook(command, work), command
-    global HOME, AGENTS  # build() copies ~/.agents/AGENTS.md when present, and replaces any stale symlink.
+    global HOME, AGENTS  # build() never copies ~/.agents/AGENTS.md, and removes the copy or link an older Rook left.
     real_home, HOME = HOME, Path(tempfile.mkdtemp())
     try:
         (HOME / "config").mkdir()
         (HOME / "config/AGENTS.md").symlink_to(HOME / "owners.md")
         (HOME / "owners.md").write_text("The owner's own.")
-        build()
         made = HOME / "config/AGENTS.md"
-        if (AGENTS / "AGENTS.md").is_file():
-            assert not made.is_symlink() and made.read_text() == (AGENTS / "AGENTS.md").read_text()
-        else:
-            assert not made.exists()
-        assert (HOME / "owners.md").read_text() == "The owner's own."
-        # Always verify copying when AGENTS.md exists, even on a machine without ~/.agents.
         real_agents_for_copy = AGENTS
         try:
             with tempfile.TemporaryDirectory() as sample_agents:
                 AGENTS = Path(sample_agents)
                 (AGENTS / "AGENTS.md").write_text("Sample global instructions.\n")
-                made.unlink(missing_ok=True)
-                made.symlink_to(HOME / "owners.md")
                 build()
-                assert not made.is_symlink() and made.read_text() == "Sample global instructions.\n"
+                assert not made.exists() and not made.is_symlink()
                 assert (HOME / "owners.md").read_text() == "The owner's own."
+                assert (AGENTS / "AGENTS.md").read_text() == "Sample global instructions.\n"
+                made.write_text("Sample global instructions.\n")  # A copy an older Rook made.
+                build()
+                assert not made.exists()
+                assert "Sample global" not in "".join(file.read_text() for file in (HOME / "config").rglob("*")
+                                                       if file.is_file())
         finally:
             AGENTS = real_agents_for_copy
             build()
@@ -1040,12 +1025,11 @@ def check():
             assert skills_entries(missing, (a, b), (), ("omarchy", "extra")) == [
                 {"path": str(missing)}, {"path": str(a), "include_only": ["omarchy", "extra"]}]
             assert skills_entries(missing, (base / "none1", base / "none2"), (), ("omarchy",)) == [{"path": str(missing)}]
-        # build() succeeds without ~/.agents/AGENTS.md, removes any stale copy, and logs once.
+        # build() succeeds without ~/.agents/AGENTS.md, and says nothing about it.
         import contextlib
         import io
         real_agents = AGENTS
         saved_warned = set(_WARNED)
-        _WARNED.discard("agents_md")
         try:
             with tempfile.TemporaryDirectory() as empty_agents:
                 AGENTS = Path(empty_agents)
@@ -1054,8 +1038,7 @@ def check():
                     build()
                     build()
                 assert not (HOME / "config/AGENTS.md").exists()
-                lines = [line for line in err.getvalue().splitlines() if "AGENTS.md" in line]
-                assert len(lines) == 1, err.getvalue()
+                assert "AGENTS.md" not in err.getvalue(), err.getvalue()
                 # memory() runs memory-context.sh when machine-context.sh is absent, prefers machine-context.sh when both exist.
                 hooks_dir = AGENTS / "hooks"
                 hooks_dir.mkdir()

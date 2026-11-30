@@ -399,11 +399,7 @@ def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_
     if rules_src.is_dir():
         (target / "rules").symlink_to(rules_src)
 
-    # Global instructions: copy (never symlink) so Codex cannot edit the owner's file.
-    for candidate in (agents / "AGENTS.md", real_home / "AGENTS.md"):
-        if candidate.is_file():
-            shutil.copyfile(candidate, target / "AGENTS.md")
-            break
+    # The person's global coding instructions, ~/.agents/AGENTS.md or ~/.codex/AGENTS.md, stay out of Rook's session.
 
     # Skills: render Rook's skills/ (plus wow/skills only with --wow), link ~/.config/rook/skills, and the
     # active plugins' allowed host skills.
@@ -1628,7 +1624,7 @@ def check():
                    host_skills=("omarchy",))
         assert (priv / "auth.json").is_symlink() and (priv / ".credentials.json").is_symlink()
         assert (priv / "rules").is_symlink()
-        assert (priv / "AGENTS.md").is_file() and not (priv / "AGENTS.md").is_symlink()
+        assert not (priv / "AGENTS.md").exists() and not (priv / "AGENTS.md").is_symlink()  # No global instructions.
         assert (priv / "skills/custom-one").is_symlink()
         assert (priv / "skills/delegate/SKILL.md").is_file()
         parsed = tomllib.loads((priv / "config.toml").read_text())

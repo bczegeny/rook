@@ -3060,10 +3060,11 @@ class Companion:
                   "Taking your time is never a reason to change a system on a guess.\n\n")
                   # The memory section holds the person's remembered facts, so it passes as it is.
                   + (memory.startup_prompt(_desk.python_exe(), ROOT / "desktop/relay.py") or render(
-                     "Your memory is the agent memory folder that your session start message names. Before "
+                     "Your memory is the agent memory folder that your session start message names, or that "
+                     f"{memory.agents_dir() / 'bin/memory-dir'} prints. Before "
                      f"you answer from memory, read the notes that relate. When {OWNER} states a goal or a "
-                     f"standing preference, or asks you to remind {pn('him')} of something, save it there, following "
-                     "your global instructions. Keep notes short.\n\n")) + render(
+                     f"standing preference, or asks you to remind {pn('him')} of something, save it with "
+                     f"{memory.agents_dir() / 'bin/remember'} \"<fact and why>\". Keep notes short.\n\n")) + render(
                   f"A setup message at the start of a session may contain your recent conversation with {OWNER} "
                   "as text. It is your memory of that conversation. Old screenshots are not kept. Anything "
                   "that should last longer than a few conversations belongs in your memory folder.\n\n"
@@ -9972,6 +9973,20 @@ def check_agent():
                 assert "workspace skill, from" not in setup and "--- The delegate skill, from " in setup
                 antigravity_home.build = lambda wow=False: (antigravity_home.HOME / "config").mkdir(
                     parents=True, exist_ok=True) or antigravity_home.HOME
+                # The memory lines: with the shared memory installed, the remember command and the memory folder, and no
+                # word of global instructions. Without it, Rook's own memory and none of the shared lines.
+                shared_hook = Path.home() / ".agents/hooks/memory-context.sh"
+                remember = str(Path.home() / ".agents/bin/remember")
+                shared_hook.parent.mkdir(parents=True, exist_ok=True)
+                shared_hook.write_text("#!/bin/sh\n")
+                for kind in ("claude", "antigravity", "codex", "pi"):
+                    _, sp, _ = await start_session(kind)
+                    assert f'{remember} "<fact and why>"' in sp and "global instructions" not in sp, (kind, sp)
+                    assert str(Path.home() / ".agents/bin/memory-dir") in sp and "agent memory folder that" in sp, kind
+                shared_hook.unlink()
+                for kind in ("claude", "antigravity", "codex", "pi"):
+                    _, sp, _ = await start_session(kind)
+                    assert remember not in sp and "memory-dir" not in sp and "relay.py remember" in sp, kind
                 # The roster's refresh waits while the owner uses Rook or the game has focus.
                 c.__dict__.update(pending_turns=set(), cut_waiting=None, voice_id=None, recording=False,
                                   talking=lambda: False, capture_finished=asyncio.Event(), stopping=lambda: False)
@@ -10848,6 +10863,13 @@ def check_agent():
             "clerk-api@skills-dir": False,
         }, data
         assert data["syncClaudeAiSkills"] is False, data
+        # The person's global coding instructions stay out: their user CLAUDE.md, also by its link's target, and rules.
+        (base / "agents").mkdir()
+        (base / "agents/AGENTS.md").write_text("Global rule.\n")
+        (fake_claude / "CLAUDE.md").symlink_to(base / "agents/AGENTS.md")
+        excluded = harness.claude_settings_data(fake_claude, ())["claudeMdExcludes"]
+        assert excluded == [str(fake_claude / "CLAUDE.md"), str((base / "agents/AGENTS.md").resolve()),
+                            str(fake_claude / "rules/**")], excluded
         # One unreadable skill folder is skipped without dropping the rest of the listing.
         if os.geteuid() != 0:
             locked = fake_claude / "skills/locked"

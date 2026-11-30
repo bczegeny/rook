@@ -174,7 +174,12 @@ def claude_settings_data(claude_dir=None, host_skills=None):
         if isinstance(enabled, dict):
             for key in enabled:
                 plugins[key] = False
-    return {"skillOverrides": overrides, "enabledPlugins": plugins, "syncClaudeAiSkills": False}
+    # The person's global coding instructions stay out of Rook's session: their user CLAUDE.md, also through a link,
+    # and their user rules. Rook's own prompt carries what Rook needs, such as the memory lines.
+    instructions = claude_dir / "CLAUDE.md"
+    excludes = list(dict.fromkeys((str(instructions), os.path.realpath(instructions), str(claude_dir / "rules/**"))))
+    return {"skillOverrides": overrides, "enabledPlugins": plugins, "syncClaudeAiSkills": False,
+            "claudeMdExcludes": excludes}
 
 
 def write_claude_files(runtime_dir=None, claude_dir=None, skills_dir=None, plugin_skills=None, host_skills=None):
