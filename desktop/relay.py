@@ -4661,6 +4661,35 @@ def update_command(argv):
     print("Rook restarts at the next quiet moment, once this turn ends, and reports the new version when it is back.")
 
 
+def restart_status_line(answer):
+    """relay.py restart --status's words for a waiting or granted restart or overlay reload: what rides with it, what
+    waits after it for a restart of its own, and what waits after a reload, each by its real kind."""
+    def kind_of(kind):
+        return "an overlay reload" if kind == "reload" else "a restart"
+
+    def items(entries, kind="restart"):
+        return "; ".join(f"{kind_of(kind)} {asked_phrase(e.get('who'))} for {e.get('reason')}" for e in entries)
+
+    def members(record, that):
+        words = f" Riding with {that}: {items(record['with'])}." if record.get("with") else ""
+        if record.get("alone"):
+            words += f" Waiting after {that}, each for a restart of its own: {items(record['alone'])}."
+        return words
+    kind = answer.get("kind")
+    since = time_of_day(answer["since"]) if answer.get("since") else "unknown time"
+    who = answer.get("who") or "an unknown caller"
+    reason = answer.get("reason") or ("an overlay reload" if kind == "reload" else "a deploy")
+    head = "An overlay reload" if kind == "reload" else "A restart"
+    if answer.get("state") == "granted":
+        words = f"{head} is granted since {since}, {asked_phrase(who)} for {reason}." + members(answer, "it")
+        if after := answer.get("after"):
+            words += f" Waiting after it: {items([after], after.get('kind'))}." + members(after, "that one")
+        return words
+    busy = answer.get("busy") or []
+    blocker = f"Blocked by {blocker_text(busy)}." if busy else "Ready to go."
+    return f"{head} waits since {since}, {asked_phrase(who)} for {reason}. {blocker}" + members(answer, "it")
+
+
 def restart_command(argv, note=None):
     """Handle relay.py restart, restart --status, and restart --cancel. note is the restart note of update --install,
     left once the grant holds: that is the one restart Rook's agent may ask for, and only through that command."""
@@ -4678,19 +4707,7 @@ def restart_command(argv, note=None):
         if state == "none":
             utter("No restart is waiting.")
             return
-        subject = "An overlay reload" if answer.get("kind") == "reload" else "A restart"
-        since = time_of_day(answer["since"]) if answer.get("since") else "unknown time"
-        who = answer.get("who") or "an unknown caller"
-        reason = answer.get("reason") or ("an overlay reload" if answer.get("kind") == "reload" else "a deploy")
-        others = answer.get("behind") or []
-        more = (f" {len(others)} more restart request{' waits' if len(others) == 1 else 's wait'} with it: "
-                + "; ".join(f"{asked_phrase(o.get('who'))} for {o.get('reason')}" for o in others) + ".") if others else ""
-        if state == "granted":
-            utter(f"{subject} is granted since {since}, {asked_phrase(who)} for {reason}.{more}")
-            return
-        busy = answer.get("busy") or []
-        blocker = f"Blocked by {blocker_text(busy)}." if busy else "Ready to go."
-        utter(f"{subject} waits since {since}, {asked_phrase(who)} for {reason}. {blocker}{more}")
+        utter(restart_status_line(answer))
         return
     if os.environ.get("ROOK_AGENT") and note is None:
         leave(f"Rook never restarts, reloads, or cancels restarts for itself. Only {OWNER} or the build thread runs this command.")
