@@ -126,4 +126,6 @@ def check():
 if __name__ == "__main__":
     if sys.argv[1:] != ["--check"]:
         sys.exit("Usage: python3 start_limit.py --check")
+    import desk
+    desk.refuse_real_state()
     check()

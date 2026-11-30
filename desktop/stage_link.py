@@ -205,6 +205,7 @@ def _check():
         assert xvfb, "The check needs xvfb-run for a private display."
         env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}
         scratch = tempfile.mkdtemp(prefix="rook-stage-link-")
+        Path(scratch, desk.CHECK_SCRATCH_MARK).touch()  # The check below runs again in here, and its guard looks for it.
         try:
             # No shader cache: nothing of the check writes to scratch late, after its processes have gone.
             env.update(ROOK_STAGE_CHECK_DISPLAY="1", ROOK_STAGE_IDLE="2", GDK_BACKEND="x11", MESA_SHADER_CACHE_DISABLE="true",
@@ -336,6 +337,7 @@ def _descendants(root):
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
+        desk.refuse_real_state()
         _check()
     else:
         sys.exit(__doc__)

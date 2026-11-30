@@ -2956,6 +2956,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the hermetic check for Rook's HTTP server.")
     parser.add_argument("--check", action="store_true", help="Run the hermetic server check.")
     parser.parse_args()
+    import desk
+    desk.refuse_real_state()
     print(asyncio.run(_run_check()))
     print(asyncio.run(_run_lan_check()))
 

@@ -2786,4 +2786,6 @@ def _run_check_body(root, now, relay_script):
         assert get(r_open["id"], now=now + 8100, path=db_rem)["resolution"] == settings.render(f"told {OWNER}")
 
 if __name__ == "__main__":
+    import desk
+    desk.refuse_real_state()
     check()

@@ -361,6 +361,7 @@ def check_install(base, env):
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
+        desk.refuse_real_state()
         check()
     else:
         sys.exit("Usage: update_check.py --check")

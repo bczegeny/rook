@@ -1897,4 +1897,5 @@ def check():
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--check"]:
+    desk.refuse_real_state()
     check()

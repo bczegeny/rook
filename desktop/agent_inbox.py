@@ -1139,6 +1139,7 @@ def check():
 
 def main():
     if sys.argv[1:] == ["--check"]:
+        desk.refuse_real_state()
         return check()
     data = gather()
     if sys.argv[1:] == ["--json"]:

@@ -343,6 +343,8 @@ def main():
     parser = argparse.ArgumentParser(description="Run the hermetic check for a thin client's surface.")
     parser.add_argument("--check", action="store_true", help="Run the hermetic surface check.")
     parser.parse_args()
+    import desk
+    desk.refuse_real_state()
     print(asyncio.run(_run_check()))
 
 

@@ -6647,6 +6647,8 @@ def check_shared_memory():
 
 
 def main():
+    if sys.argv[1:2] and sys.argv[1].startswith("--check"):
+        desk.refuse_real_state()
     if sys.argv[1:] in (["-h"], ["--help"], ["help"]):
         print(_usage())
         return

@@ -5180,6 +5180,8 @@ def _self_check(folder=None):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--check"]:
+        import desk
+        desk.refuse_real_state()
         _self_check(sys.argv[2] if len(sys.argv) > 2 else None)
     elif sys.argv[1:2] == ["--author"]:
         try:

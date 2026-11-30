@@ -1353,6 +1353,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.check:
+        desk.refuse_real_state()
         with tempfile.TemporaryDirectory(prefix="rook-turn-check-") as scratch:
             prev_env = {k: os.environ.get(k) for k in (
                 "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",

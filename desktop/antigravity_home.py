@@ -1220,4 +1220,6 @@ def check():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["check"]:
+        desk.refuse_real_state()
     {"guard": guard, "check": check}[sys.argv[1]]()

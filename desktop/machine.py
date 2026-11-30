@@ -61,4 +61,6 @@ def check():
 
 
 if __name__ == "__main__":
+    import desk
+    desk.refuse_real_state()
     check()

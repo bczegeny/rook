@@ -804,4 +804,5 @@ if busy:
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--check-pi"]:
+    desk.refuse_real_state()
     check()

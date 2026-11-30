@@ -34,6 +34,10 @@ import start_limit  # Before Rook's own modules: on a Mac, a start that dies, ev
 if __name__ == "__main__" and not sys.argv[1:2] or __name__ == "__main__" and not sys.argv[1].startswith("--check"):
     start_limit.install()  # A real start, not a self-check. It does nothing on Linux.
 
+if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1].startswith("--check"):
+    import desk as _desk
+    _desk.refuse_real_state()  # Before anything below writes, and before the scratch folders below replace these.
+
 # The self-checks run on empty scratch folders, whatever the environment holds, so they never read or write the owner's
 # real state, data, config, cache, or runtime files. Set before the imports below, which read these paths.
 if __name__ == "__main__" and sys.argv[1:2] in (["--check-steps"], ["--check-replay"], ["--check-restart"],
@@ -44,6 +48,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--check-steps"], ["--check-rep
     import tempfile as _check_tempfile
     _check_dir = "/tmp" if len(os.environ.get("TMPDIR", "")) > 40 else None
     CHECK_SCRATCH = _check_tempfile.TemporaryDirectory(prefix="rk-", dir=_check_dir)  # Removed at exit.
+    Path(CHECK_SCRATCH.name, _desk.CHECK_SCRATCH_MARK).touch()  # A check started again in here passes the guard.
     os.environ.update({f"XDG_{name}_HOME": f"{CHECK_SCRATCH.name}/{name.lower()}"
                        for name in ("STATE", "DATA", "CONFIG", "CACHE")}, XDG_RUNTIME_DIR=CHECK_SCRATCH.name,
                       ROOK_NO_MODEL_DOWNLOAD="1")
@@ -54,6 +59,7 @@ elif __name__ == "__main__" and sys.argv[1:2] == ["--check-phone-voice"]:
     import tempfile as _check_tempfile
     _check_dir = "/tmp" if len(os.environ.get("TMPDIR", "")) > 40 else None
     CHECK_SCRATCH = _check_tempfile.TemporaryDirectory(prefix="rk-", dir=_check_dir)  # Removed at exit.
+    Path(CHECK_SCRATCH.name, _desk.CHECK_SCRATCH_MARK).touch()  # A check started again in here passes the guard.
     os.environ.update(XDG_STATE_HOME=f"{CHECK_SCRATCH.name}/state", XDG_CONFIG_HOME=f"{CHECK_SCRATCH.name}/config",
                       XDG_RUNTIME_DIR=CHECK_SCRATCH.name, HF_HUB_OFFLINE="1", ROOK_DISABLE_MEDIA="1",
                       ROOK_NO_MODEL_DOWNLOAD="1")

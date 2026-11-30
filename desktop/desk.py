@@ -1398,6 +1398,42 @@ class LazyPath(os.PathLike):
         return hash(self._make())
 
 
+CHECK_SCRATCH_MARK = ".rook-check-scratch"  # A check run leaves this file in each scratch folder it makes.
+CHECK_FOLDERS = ("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR")
+# The agents' own folders. Unset, they sit under HOME. Set, each must be scratch too.
+CHECK_AGENT_FOLDERS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR")
+
+
+def refuse_real_state():
+    """Stop a self-check at once, before it writes anything, if it could reach the owner's real state. HOME, every
+    XDG folder, the folders Rook works out from them, and the working folder must each sit inside a scratch folder
+    that the check run made and marked. No variable that locates a project may be set. Every check calls this first."""
+    import pwd
+
+    def refuse(problem):
+        sys.exit(f"Check refused: {problem}. Run checks through scripts/release-checks.")
+
+    for name in sorted(os.environ):
+        if name == "CLAUDE_PROJECT_DIR" or name.startswith("GIT_"):
+            refuse(f"{name} is set, and it can lead a check to a real project")
+    uid = os.getuid()
+    real = [Path(os.path.realpath(pwd.getpwuid(uid).pw_dir)), Path(f"/run/user/{uid}")]
+    folders = {name: os.environ.get(name) for name in CHECK_FOLDERS}
+    folders |= {name: os.environ[name] for name in CHECK_AGENT_FOLDERS if name in os.environ}
+    folders |= {"the working folder": os.getcwd(), "the runtime folder": runtime_dir(), "the config folder": config_dir(),
+                "the state folder": state_dir(), "the data folder": data_dir(), "the cache folder": cache_dir()}
+    for label, folder in folders.items():
+        if not folder:
+            refuse(f"{label} is not set")
+        path = Path(os.path.realpath(folder))
+        base = next((p for p in (path, *path.parents) if (p / CHECK_SCRATCH_MARK).is_file()), None)
+        if base is None or base.stat().st_uid != uid or any(r == base or base in r.parents for r in real):
+            refuse(f"{label} {path} is not inside a check's scratch folder")
+    work = Path(os.path.realpath(os.getcwd()))
+    for folder in (work, *work.parents):
+        if (folder / ".git").exists() or (folder / ".agent-memory").exists():
+            refuse(f"the working folder {work} is inside the project {folder}")
+
 
 def python_exe():
     return PLATFORM.python_exe()
@@ -2075,4 +2111,5 @@ def _check_setup_helpers():
 
 
 if __name__ == "__main__":
+    refuse_real_state()
     _check()

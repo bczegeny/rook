@@ -2049,6 +2049,7 @@ def check():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
+        desk.refuse_real_state()
         check()
     else:
         sys.exit("Run with --check for the self-check.")

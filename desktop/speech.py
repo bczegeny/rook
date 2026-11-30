@@ -1145,6 +1145,8 @@ def main():
                         help="Phonon and qwen. Lower is steadier, higher is more varied. 0 is the same every time on Phonon.")
     parser.add_argument("--volume", type=float, default=0.5, help="Speech volume for pw-play. 0 is silent.")
     args = parser.parse_args()
+    if args.check_words or args.check_warm:
+        desk.refuse_real_state()
     if args.check_words:
         return check_words()
     if args.check_warm:

@@ -17461,6 +17461,8 @@ def _check_card():
 
 def main():
     args = sys.argv[1:]
+    if any(arg.startswith("--check") for arg in args):
+        desk.refuse_real_state()
     if "--listen" in args:
         at = args.index("--listen") + 1
         styles = (args[at] if at < len(args) else "").split(",")

@@ -2189,4 +2189,5 @@ def _check():
 
 
 if __name__ == "__main__":
+    desk.refuse_real_state()
     _check()
