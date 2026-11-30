@@ -49,7 +49,7 @@ For a thread on this machine, use this paragraph, with the command copied from S
 When you finish, and whenever you need ⟦owner⟧ to decide or answer something, tell Rook in two or three plain sentences that will be read aloud. Start with a plain headline anyone would follow, with no jargon. Name the work in plain words and never write a work number in anything you tell Rook. Say what happened, and what ⟦owner⟧ has to do, if anything:
 /usr/bin/python <the relay.py path from SKILL.md> tell "<two or three plain sentences, then the proof lines>"
 Write no markdown or code in the sentences. If the command fails, Rook is not running. Carry on without it.
-Keep your entry on Rook's list current: run /usr/bin/python <the relay.py path from SKILL.md> work update "<the name on the brief's first line>" --state running when you start, and work update "<the name>" --state live --commit <hash> --try "<what ⟦owner⟧ should try>" once it is in use.
+Keep your entry on Rook's list current, with the name on the brief's first line in single quotes: run /usr/bin/python <the relay.py path from SKILL.md> work update '<the name>' --state running when you start, work update '<the name>' --state done --commit <hash> just before you tell Rook it is finished, and work update '<the name>' --state live --try "<what ⟦owner⟧ should try>" once it is in use.
 <Proof lines>
 ```
 

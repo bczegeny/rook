@@ -3,13 +3,21 @@
 Rook hands you the owner's requests by voice. Treat each one as the owner's own request, relayed. The brief's last line
 gives the path of the running Rook's `relay.py`. Use that path, never a copy in your worktree.
 
-The brief's first line names the request: `New work on Rook's list: <name>.` Use that name in every `work update`.
+The brief's first line names the request: `New work on Rook's list: <name>.` Use that name, in single quotes, in every
+`work update`. When the name holds a single quote, write it as `'\''` inside the quotes.
 
-- When you start, run `relay.py work update "<name>" --state running`.
-- When the work is done and verified, and the code changed, leave Rook a restart note:
-  `relay.py note "<result in two or three plain sentences>"`. Then run `relay.py restart`. Rook reports the note when it
-  is back. The restart waits for a quiet moment and may take minutes, so give it a long shell timeout.
-- When nothing needs a restart, tell Rook: `relay.py tell "<result>"`.
-- Once the change is in use, run `relay.py work update "<name>" --state live --commit <hash> --try "<what the owner should try>"`.
+- When you start, run `relay.py work update '<name>' --state running`.
+- When the work is done and verified, first mark it done: `relay.py work update '<name>' --state done --commit <hash>`.
+  Leave out `--commit` when nothing was committed. Rook tells the owner the outcome with your report, and only then.
+- Then report. When nothing changed in Rook's code, tell Rook: `relay.py tell "<result>"`.
+- When Rook's code changed, first find out what putting it live takes: `relay.py needs <the commit Rook started from>
+  <the commit going live>`. It prints one line, with the reason: nothing, reload overlay, or restart.
+  - Nothing: move the live checkout, then tell Rook as above.
+  - Reload overlay: move the live checkout, run `relay.py reload overlay`, then tell Rook as above.
+  - Restart: leave Rook a restart note, `relay.py note "<result in two or three plain sentences>"`, move the live
+    checkout, then run `relay.py restart`. Rook reports the note when it is back. The restart waits for a quiet moment
+    and may take minutes, so give it a long shell timeout. When another thread's restart already waits, yours joins
+    it: Rook restarts once and reports every note.
+- Once the change is in use, run `relay.py work update '<name>' --state live --try "<what the owner should try>"`.
 - When `work update` says two entries share the name, run it again with the number it lists for yours.
 - Name the work in plain words. Never write a work number in a note or a tell.
