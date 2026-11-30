@@ -12645,8 +12645,8 @@ class Overlay(Gtk.Application):
     def _follow_focus(self):
         """Focus has stayed on another monitor. At rest Rook moves there. During a turn the swarm dissolves here and
         gathers there, as it does when Rook appears. The state, the label and the captions carry over. In a turn Rook
-        stays put while the viewer or the answer panel is open, while it is dragged aside or flying home, and in the
-        game; it is placed when the turn ends, as before."""
+        stays put while the viewer or the answer panel is open, while it is dragged aside or flying home, and while the
+        game has focus; it is placed when the turn ends, as before."""
         self._focus_move = None
         now = time.monotonic()
         old = self.monitor.get_connector() if self.monitor is not None else None
@@ -12657,7 +12657,7 @@ class Overlay(Gtk.Application):
         if self.scene.is_home(now, self._held()):
             self._place(f"at rest, {self._focus_why}")
             return False
-        if not (self.wow and (self.in_game or self.game_focused)):
+        if not (self.wow and self.game_focused):
             self._regather(f"during a turn, {self._focus_why}")
         return False
 
@@ -12676,7 +12676,8 @@ class Overlay(Gtk.Application):
         """game is True while the WoW window is focused. In WoW mode the answer panel closes when the game loses
         focus, as WoWFriend's did, and Rook moves between the game and the desktop at rest (_tick places it again when
         a turn ends); the look moves with it (see _place). In a turn, a scene shown on the desktop follows the game
-        when it takes focus. Without WoW mode, game focus changes nothing."""
+        when it takes focus, and Rook leaves the game window for the focused monitor when the game loses focus.
+        Without WoW mode, game focus changes nothing."""
         if not self.wow:
             return
         if game != self.game_focused:
@@ -12689,6 +12690,9 @@ class Overlay(Gtk.Application):
                   and not self._pinned()):
                 # A scene that showed on the desktop follows the owner back into the game, where they are looking.
                 self._regather("a scene followed the game's focus")
+            elif not game and self.in_game:
+                # The owner left the game mid-turn: Rook gathers on the focused monitor now, and _place clears in_game.
+                self._regather("the game lost focus")
         self._apply_state()
 
     def _button(self, label, handler):
@@ -15589,6 +15593,64 @@ def _check_placement():
                     # Off: the window, the captions and the presence are as they were before the stage.
                     assert ov.companion_stage is None and ov.widths[-1] == WIDTH and ov.captions_shown[0]
                     assert not CAPTION_LEFT and not ov.scene.companion_hud and ov.scene.diagram_room is None
+                    # WoW mode: while the game on DP-1 has focus Rook stays in its window; once the game loses focus
+                    # Rook follows the focused monitor again, at rest and mid-turn.
+                    ov.wow = True
+                    hypr_state["clients"] = [{"title": GAME_TITLE, "monitor": 0, "at": [0, 0], "size": [1920, 1080]}]
+
+                    def into_game(turn):
+                        ov.scene, ov.game_focused, ov.carry = Scene(0.0), False, None
+                        m_d1["focused"], m_d2["focused"] = True, False
+                        write_state()
+                        ov._set_focus(True)
+                        assert ov.in_game and ov.monitor.get_connector() == "DP-1", (ov.in_game, ov.monitor)
+                        if turn:
+                            ov.scene.handle({"state": "thinking"}, 1.0)
+                        m_d1["focused"], m_d2["focused"] = False, True  # The pointer is on DP-2 now.
+                        write_state()
+
+                    # The game keeps focus: Rook stays in the game window, at rest and mid-turn, as before.
+                    for turn in (False, True):
+                        into_game(turn)
+                        ov._follow("DP-2", "Hyprland reported focus there")
+                        assert ov._follow_focus() is False and ov.in_game and ov.monitor.get_connector() == "DP-1", turn
+                    # A window on DP-2 takes focus from the game: Rook moves there at once, at rest and mid-turn.
+                    for turn in (False, True):
+                        into_game(turn)
+                        ov._set_focus(False)
+                        assert not ov.in_game and ov.monitor.get_connector() == "DP-2", (turn, ov.in_game, ov.monitor)
+                    # Mid-turn, a hold kept Rook in the game window as the game lost focus (here a press on Rook): the
+                    # old in_game flag never holds it there when focus moves on.
+                    into_game(True)
+                    ov.carry = [None, (ov.left, ov.top), (0, 0), False]
+                    ov._set_focus(False)
+                    assert ov.in_game and ov.monitor.get_connector() == "DP-1"
+                    ov.carry = None
+                    ov._follow("DP-2", "Hyprland reported focus there")
+                    assert ov._follow_focus() is False and not ov.in_game and ov.monitor.get_connector() == "DP-2"
+                    # Companion Screen still pins in WoW mode: the game's focus never moves Rook off its screen.
+                    into_game(False)
+                    ov._set_companion_screen("graphica")
+                    assert ov.monitor.get_connector() == "DP-2" and not ov.in_game and ov.companion_stage is not None
+                    ov.scene.handle({"state": "thinking"}, 1.0)
+                    m_d1["focused"], m_d2["focused"] = True, False
+                    write_state()
+                    ov._set_focus(False)
+                    ov._set_focus(True)
+                    ov._follow("DP-1", "Hyprland reported focus there")
+                    assert ov._follow_focus() is False and ov.monitor.get_connector() == "DP-2" and not ov.in_game
+                    ov._set_companion_screen(None)
+                    # Without WoW mode Rook follows focus as before, at rest and mid-turn.
+                    ov.wow, ov.game_focused, ov.scene = False, False, Scene(0.0)
+                    hypr_state["clients"] = []
+                    for turn, (focus, other) in ((False, (m_d2, m_d1)), (True, (m_d1, m_d2))):
+                        focus["focused"], other["focused"] = True, False
+                        write_state()
+                        if turn:
+                            ov.scene.handle({"state": "thinking"}, 1.0)
+                        assert ov._check_focus() is True and ov._follow_focus() is False
+                        assert ov.monitor.get_connector() == focus["name"] and not ov.in_game, (turn, ov.monitor)
+                    ov.scene = Scene(0.0)
                     # _monitors_changed coalesces bursts into one 300ms timer calling _monitors_settled -> _replace.
                     timers.clear()
                     ov._monitors_changed()
