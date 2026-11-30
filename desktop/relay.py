@@ -2790,7 +2790,7 @@ def work_command(argv):
 def status_lines(data, items, roster, watched, builds, held, now):
     """The four parts of relay.py status, as text. data is the work list, items the open mailbox items, roster the
     running Rook's roster rows or None, watched the (machine, thread) pairs the watcher follows, builds the build
-    threads' ids, held the answer of Rook's held question, or None when Rook is not running."""
+    threads' ids, held the answer of Rook's held question as ask_rook gives it, or None when Rook is not running."""
     def part(title, lines):
         return f"{title} ({len(lines)}):\n" + "\n".join(lines) if lines else f"{title}: nothing."
     asking = {(item["machine"], item["thread"]) for item in items if item.get("thread")}
@@ -2813,13 +2813,17 @@ def status_lines(data, items, roster, watched, builds, held, now):
         elif entry["state"] in ("waiting", "drafted"):
             waiting.append(f"- {work.line(entry, now)}")
     open_threads = {(e["machine"], e["thread"]) for e in shown if e["state"] in work.OPEN}
-    running += [f"- Not on the work list: {row['title'] or row['id']} ({row['project'] or 'no project'}, "
+    running += [f"- No open work entry: {row['title'] or row['id']} ({row['project'] or 'no project'}, "
                 f"{row['machine']}), {row['status']}." for key, row in sorted(rows.items())
                 if row.get("status") in watch.BUSY and not row.get("settled") and key not in open_threads]
     finished = [f"- {work.line(entry, now)}" for entry in sorted(work.unheard(data), key=lambda e: e["finished"])]
     waiting = [mailbox_line(item, now) for item in items] + waiting
+    if isinstance(held, dict) and held.get("ok") and isinstance(held.get("held"), list):
+        held = held["held"]
     if held is None:
         holding = "Held for delivery: they cannot be read now, because Rook is not running."
+    elif isinstance(held, dict) and held.get("timeout"):
+        holding = "Held for delivery: they cannot be read now, because Rook did not answer in time."
     elif not isinstance(held, list):
         holding = "Held for delivery: they cannot be read now, because this Rook does not answer that question."
     else:
@@ -2853,11 +2857,7 @@ def status_command(argv):
         leave(str(error))
     answer = ask_rook("threads", wait=10)
     roster = answer["threads"] if answer and answer.get("ok") else None
-    held = ask_rook("held", wait=10)
-    if isinstance(held, dict) and held.get("ok") and isinstance(held.get("held"), list):
-        held = held["held"]
-    elif held is not None and not isinstance(held, list):
-        held = False  # This Rook does not know the question.
+    held = ask_rook("held", wait=10)  # Its answer as it came: status_lines tells a list, a time-out and a refusal apart.
     utter(status_lines(data, items, roster, set(watch.load()), set(active_build_threads().values()), held, now))
     if roster is None:
         utter("The thread roster lives in the running Rook, so no thread status shows now.")
@@ -4922,6 +4922,16 @@ def check():
             assert went.returncode == 0 and (entry["name"], entry["wish"], entry["thread"], entry["state"]) == (
                 "halo glow", "make the halo glow", test_fable, "sent"), (went, entry)
 
+            # A T3 send that failed left its draft: the fallback of the same wish takes it over, with no second entry.
+            failed_state = Path(folder) / "failed"
+            with work.changing(failed_state / "rook/work.json") as data:
+                lost = work.add(data, {"wish": "make the halo glow", "project": "rook", "thread": test_fable,
+                                       "machine": entry["machine"]}, "rook", time.time())  # As the child names it.
+                lost["send"], lost["failed"] = "call:s:t:1", True
+            went = run_cli(failed_state, ["handoff", "-"], marked_brief, path_prefix=queued_bin, cfg_dir=test_cfg)
+            (taken,) = work.load(failed_state / "rook/work.json")["entries"]
+            assert went.returncode == 0 and taken["state"] == "sent" and "failed" not in taken, (went, taken)
+
             def as_thread(args):
                 env = {k: v for k, v in os.environ.items() if k != "ROOK_AGENT"}
                 env.update(XDG_STATE_HOME=str(named_state), T3CODE_THREAD_ID=test_fable, XDG_RUNTIME_DIR=str(iso / "run"),
@@ -4946,14 +4956,15 @@ def check():
                 "machine": "oak", "id": "t-x", "status": "running", "updated_at": now, "title": "Other",
                 "project": "dashboards", "settled": False}], set(), {test_fable}, None, now)
             assert text.startswith("Running (2):\n- rook: tune the dust. Running.") and "Its thread shows completed" in text
-            assert "- Not on the work list: Other (dashboards, oak), running." in text, text
+            assert "- No open work entry: Other (dashboards, oak), running." in text, text
             assert re.search(r"Finished, not yet told to ⟦owner⟧ \(1\):\n- rook( on \S+)?: make the halo glow\. Live since", text), text
             assert "Waiting on ⟦owner⟧: nothing." in text and "because Rook is not running" in text, text
             assert "Held for delivery: nothing." in status_lines(work.empty(), [], None, set(), set(), [], now)
             held = status_lines(work.empty(), [], None, set(), set(), [
                 {"kind": "inbox", "since": now, "reason": "microphone", "summary": "A tell from Designer"}], now)
             assert "Held for delivery (1):\n- A tell from Designer, since " in held and "this: microphone." in held
-            assert "does not answer that question" in status_lines(work.empty(), [], None, set(), set(), False, now)
+            assert "does not answer that question" in status_lines(work.empty(), [], None, set(), set(), {"ok": False, "error": "x"}, now)
+            assert "did not answer in time" in status_lines(work.empty(), [], None, set(), set(), {"ok": False, "timeout": True, "error": "x"}, now)
 
             # Restart, reload overlay, and daily-restart: guards, older-companion fallback, timeout, and failure cleanup.
             import threading
@@ -5407,8 +5418,14 @@ def handoff_command(argv):
         _, by = work_actor()
         try:
             with work.changing() as data:
-                entry = work.add(data, {**{key: value for key, value in work.from_send(text).items() if value},
-                                        "project": "rook", "thread": build_thread}, by, time.time())
+                fields = {key: value for key, value in work.from_send(text).items() if value}
+                # The draft of the T3 send that failed just before, with this wish, is this send's: it moves, and no
+                # second entry stands beside it.
+                if entry := work.failed_draft(data, watch.local_machine(), build_thread, fields.get("wish")):
+                    entry.update(fields)
+                    entry.pop("failed")
+                else:
+                    entry = work.add(data, {**fields, "project": "rook", "thread": build_thread}, by, time.time())
         except (work.Unreadable, OSError) as error:  # The send matters more than its entry: it goes all the same.
             print(f"Rook's work list is unavailable ({type(error).__name__}), so this send has no entry.", file=sys.stderr)
     py = desk.python_exe()
@@ -5423,8 +5440,8 @@ def handoff_command(argv):
                f'needs a restart, tell Rook with: {py} {SCRIPT} tell "<result>". Name the work in '
                "plain words and never write a work number in notes or tells that Rook reads. If the request "
                f"names a work number on Rook's list, keep it current: run {py} {SCRIPT} work update N --state "
-               f'running when you start, and work update N --state live --commit <hash> --try "<what {OWNER} should '
-               'try>" once it is in use.'))
+               "running when you start, work update N --state done --commit <hash> before the note or the tell, "
+               f'and work update N --state live --try "<what {OWNER} should try>" once it is in use.'))
     import journal
     key = journal.handoff_key()
     if not printed:  # The t3 command keys nothing itself, so this key only names the send in Rook's record.
