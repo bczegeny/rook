@@ -197,8 +197,10 @@ relay.py restart [--timeout DURATION] [--reason TEXT]
                             shell timeout. It prints blockers at most once a minute and exits non-zero without
                             restarting after the limit (9m by default). A stopped Rook starts. A restart
                             asked for while another waits joins it, so Rook restarts once. On Linux, one asked
-                            for while Rook is already stopping or starting joins that restart too; on a Mac,
-                            which does not report that, it restarts Rook once more.
+                            for while Rook is already stopping joins that stop too. One asked for while Rook is
+                            starting waits for it, then asks for its own, unless a later start already runs
+                            its commit. On a Mac, which reports neither, it restarts Rook once more. A copy
+                            with no git checkout joins no other restart: it waits, then has its own.
 relay.py update --check     Print the installed version and the newest one on GitHub. It changes nothing.
 relay.py update [TAG|COMMIT]
                             Update an installed Rook: fetch its source, move the checkout to the newest
@@ -4382,6 +4384,8 @@ def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None,
     if kind == "restart":
         import restart_needs  # To compare the commit a new Rook recorded with this request's own.
         asked = restart_needs.head()
+        if not asked:  # No commit to compare, so no way to know another restart carries this one: it joins none.
+            payload = json.dumps({**json.loads(payload), "alone": True})
 
     def new_code():
         """The words that Rook runs this request's code, or None. A gap on the socket proves nothing: only a start
@@ -4408,10 +4412,13 @@ def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None,
         answer = ask_rook("restart ask", payload, wait=5)
         if answer is None and not saw_rook and kind == "restart":
             state = unit_state("rook.service")
+            if state == "deactivating" and not asked:  # It cannot know that stop carries it: no note, a restart of its own.
+                stopping = True
+                utter(f"Rook is already stopping for a restart. {NO_CHECKOUT}", flush=True)
+                continue
             if state == "deactivating":  # The next start loads the code on disk, and reads the note this leaves.
                 stopping = True
-                utter("Rook is already stopping for a restart, so this request joins it." if asked else NO_CHECKOUT,
-                      flush=True)
+                utter("Rook is already stopping for a restart, so this request joins it.", flush=True)
                 write_note(f"Rook was already stopping when a restart was {asked_phrase(who)}, for {reason}, so that "
                            "request joined this restart." + (f"\n\n{note}" if note else ""))
                 if active is not None:
@@ -4675,12 +4682,15 @@ def restart_command(argv, note=None):
         since = time_of_day(answer["since"]) if answer.get("since") else "unknown time"
         who = answer.get("who") or "an unknown caller"
         reason = answer.get("reason") or ("an overlay reload" if answer.get("kind") == "reload" else "a deploy")
+        others = answer.get("behind") or []
+        more = (f" {len(others)} more restart request{' waits' if len(others) == 1 else 's wait'} with it: "
+                + "; ".join(f"{asked_phrase(o.get('who'))} for {o.get('reason')}" for o in others) + ".") if others else ""
         if state == "granted":
-            utter(f"{subject} is granted since {since}, {asked_phrase(who)} for {reason}.")
+            utter(f"{subject} is granted since {since}, {asked_phrase(who)} for {reason}.{more}")
             return
         busy = answer.get("busy") or []
         blocker = f"Blocked by {blocker_text(busy)}." if busy else "Ready to go."
-        utter(f"{subject} waits since {since}, {asked_phrase(who)} for {reason}. {blocker}")
+        utter(f"{subject} waits since {since}, {asked_phrase(who)} for {reason}. {blocker}{more}")
         return
     if os.environ.get("ROOK_AGENT") and note is None:
         leave(f"Rook never restarts, reloads, or cancels restarts for itself. Only {OWNER} or the build thread runs this command.")
