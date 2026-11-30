@@ -123,6 +123,12 @@ def one_line(text):
     return text if len(text) <= LINE else text[:LINE - 3] + "..."
 
 
+def wish_form(text):
+    """A wish in the one form the list keeps, as add() saves it, or None when it is empty. Every path compares wishes
+    in this form, so a send's own draft is always found."""
+    return one_line(text) if str(text or "").strip() else None
+
+
 def find(data, number):
     return next((e for e in data["entries"] if e["id"] == number), None)
 
@@ -204,7 +210,7 @@ def from_send(message):
     said = SAID.search(text)
     line = next((rest for part in NEW_WORK.sub("", text, count=1).splitlines() if (rest := part.strip())), "")
     first = re.split(r"(?<=[.!?])\s", line, maxsplit=1)[0]  # Without a said line: the first sentence after the marker.
-    fields = {"wish": said[1] if said else first, "brief": text if len(text) <= BRIEF else None}
+    fields = {"wish": wish_form(said[1] if said else first), "brief": text if len(text) <= BRIEF else None}
     if done := DONE_MEANS.search(text):
         fields["done_means"] = done[1]
     if name := marked(text):
@@ -252,17 +258,21 @@ def send_failed(data, key):
 
 
 def failed_draft(data, machine, thread, wish):
-    """The open draft whose own send failed with this wish to this thread, which a retry takes over, or None."""
+    """The open draft whose own send failed with this wish to this thread, which a retry takes over, or None. An empty
+    wish matches nothing."""
+    if not (wish := wish_form(wish)):
+        return None
     return next((e for e in reversed(data["entries"]) if e.get("failed") and e["state"] == "drafted" and is_open(e)
-                 and (e["machine"], e["thread"], e.get("wish")) == (machine, thread, wish)), None)
+                 and (e["machine"], e["thread"], wish_form(e.get("wish"))) == (machine, thread, wish)), None)
 
 
 def supersede(data, kept, now):
     """A send that landed took over the drafts whose own sends failed with the same wish to the same thread: an exact
-    retry. Each is dropped and closed, so it stays in the file but not in the list."""
+    retry. Each is dropped and closed, so it stays in the file but not in the list. An empty wish matches nothing."""
+    wish = wish_form(kept.get("wish"))
     for entry in data["entries"]:
-        if (entry is not kept and entry.get("failed") and entry["state"] == "drafted" and is_open(entry)
-                and (entry["machine"], entry["thread"], entry.get("wish")) == (kept["machine"], kept["thread"], kept.get("wish"))):
+        if (wish and entry is not kept and entry.get("failed") and entry["state"] == "drafted" and is_open(entry)
+                and (entry["machine"], entry["thread"], wish_form(entry.get("wish"))) == (kept["machine"], kept["thread"], wish)):
             change(entry, {"state": "dropped", "news": "sent again"}, "rook", now)
             entry["closed"], entry["closed_by"] = now, "sent again"
 
@@ -542,6 +552,22 @@ def check():
     assert failed_draft(data, "oak", "t-5", e["wish"]) is e
     supersede(data, retry, now + 1)
     assert (e["state"], e["closed"], e["closed_by"]) == ("dropped", now + 1, "sent again") and second["state"] == "drafted"
+    # A wish has one form on every path: a long one with runs of white space still finds its own failed draft, and a
+    # draft a send takes over gets the same form.
+    side = empty()  # Its own list, so the counts below stay as they are.
+    spaced = "New work on Rook's list: wide.\nTest Owner said: \"make  the   halo " + "glow " * 80 + "\""
+    wide = for_send(side, "t3_thread_send", "oak", "t-8", None, spaced, "call:20", "rook", now)
+    send_failed(side, "call:20")
+    assert failed_draft(side, "oak", "t-8", from_send(spaced)["wish"]) is wide, (wide["wish"], from_send(spaced)["wish"])
+    bare = add(side, {"project": "zz-shop", "thread": "t-9", "machine": "oak"}, "rook", now)
+    assert for_send(side, "t3_thread_send", "oak", "t-9", None, spaced, "call:21", "rook", now) is bare
+    assert bare["wish"] == wide["wish"] and len(bare["wish"]) <= LINE, bare["wish"]
+    # An empty wish matches nothing: a later brief that is only the marker never drops another failed draft.
+    lone = for_send(side, "t3_thread_send", "oak", "t-10", None, "New work on Rook's list: one.", "call:22", "rook", now)
+    send_failed(side, "call:22")
+    other = for_send(side, "t3_thread_send", "oak", "t-10", None, "New work on Rook's list: two.", "call:23", "rook", now)
+    supersede(side, other, now + 1)
+    assert lone["state"] == "drafted" and failed_draft(side, "oak", "t-10", None) is None, lone
     # Closing on heard: only finished entries close, state stays, and the entry stays in the file.
     change(second, {"state": "live"}, "thread t-5", now + 2)
     change(retry, {"state": "running"}, "watcher", now + 2)

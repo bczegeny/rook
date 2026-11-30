@@ -4975,6 +4975,26 @@ def check():
             went = run_cli(failed_state, ["handoff", "-"], marked_brief, path_prefix=queued_bin, cfg_dir=test_cfg)
             (taken,) = work.load(failed_state / "rook/work.json")["entries"]
             assert went.returncode == 0 and taken["state"] == "sent" and "failed" not in taken, (went, taken)
+            # The same with a long wish full of white space, as the draft keeps it in its one form: no second entry.
+            spaced_state = Path(folder) / "spaced"
+            said = "make  the   halo " + "glow " * 80
+            spaced_brief = f"New work on Rook's list: wide glow.\n\nTest Owner said: \"{said}\"\n" + brief_text
+            with work.changing(spaced_state / "rook/work.json") as data:
+                lost = work.add(data, {"wish": said, "project": "rook", "thread": test_fable, "machine": entry["machine"]},
+                                "rook", time.time())
+                lost["send"], lost["failed"] = "call:s:t:2", True
+            went = run_cli(spaced_state, ["handoff", "-"], spaced_brief, path_prefix=queued_bin, cfg_dir=test_cfg)
+            listed = work.load(spaced_state / "rook/work.json")["entries"]
+            assert went.returncode == 0 and len(listed) == 1 and listed[0]["state"] == "sent", (went, listed)
+            # A fallback that fails too leaves the draft saying its send failed.
+            twice_state = Path(folder) / "twice"
+            with work.changing(twice_state / "rook/work.json") as data:
+                lost = work.add(data, {"wish": "make the halo glow", "project": "rook", "thread": test_fable,
+                                       "machine": entry["machine"]}, "rook", time.time())
+                lost["send"], lost["failed"] = "call:s:t:3", True
+            went = run_cli(twice_state, ["handoff", "-"], marked_brief, path_prefix=fake_bin, cfg_dir=test_cfg)
+            (kept,) = work.load(twice_state / "rook/work.json")["entries"]
+            assert went.returncode and kept["state"] == "drafted" and kept.get("failed") is True, (went, kept)
 
             def as_thread(args):
                 env = {k: v for k, v in os.environ.items() if k != "ROOK_AGENT"}
@@ -5483,10 +5503,9 @@ def handoff_command(argv):
             with work.changing() as data:
                 fields = {key: value for key, value in work.from_send(text).items() if value}
                 # The draft of the T3 send that failed just before, with this wish, is this send's: it moves, and no
-                # second entry stands beside it.
+                # second entry stands beside it. It says its send failed until this one lands.
                 if entry := work.failed_draft(data, watch.local_machine(), build_thread, fields.get("wish")):
                     entry.update(fields)
-                    entry.pop("failed")
                 else:
                     entry = work.add(data, {**fields, "project": "rook", "thread": build_thread}, by, time.time())
         except (work.Unreadable, OSError) as error:  # The send matters more than its entry: it goes all the same.
@@ -5540,6 +5559,8 @@ def handoff_command(argv):
         with work.changing() as data:
             work.thread_sent(data, watch.local_machine(), build_thread, None, delivery, time.time(),
                              entry["id"] if entry else work.named(text))
+            if entry and (sent_entry := work.find(data, entry["id"])):
+                sent_entry.pop("failed", None)  # This send landed, so the draft's failed send is behind it.
     except (work.Unreadable, OSError):  # The send went out: a work list that cannot be written must not hide that.
         pass
     print({"started": "Sent. The build thread was idle and started on it.",
