@@ -179,7 +179,8 @@ def claude_settings_data(claude_dir=None, host_skills=None):
     # and their user rules. Rook's own prompt carries what Rook needs, such as the memory lines. Proven on Claude Code
     # 2.1.332 through --settings, naming both the link and its target: with it, the session no longer saw the file.
     instructions = claude_dir / "CLAUDE.md"
-    excludes = list(dict.fromkeys((str(instructions), os.path.realpath(instructions), str(claude_dir / "rules/**"))))
+    excludes = list(dict.fromkeys((str(instructions), os.path.realpath(instructions), str(claude_dir / "rules/**"),
+                                   os.path.join(os.path.realpath(claude_dir / "rules"), "**"))))
     return {"skillOverrides": overrides, "enabledPlugins": plugins, "syncClaudeAiSkills": False,
             "claudeMdExcludes": excludes}
 
