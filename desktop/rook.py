@@ -3560,8 +3560,10 @@ class Companion:
                 carried = mail[1] + carried
         # News a call holds goes along too, taken with no await, as the report is. It counts as told once he hears this
         # turn to its end, and goes back to the queue otherwise. Unread, a focus lock counts as set.
+        # With no voice running, the turn cannot be heard, so nothing goes along to come straight back.
         riding = (self.take_along(seen["call"], not seen.get("mail") or bool(seen["mail"][0]))
-                  if source in ("spoken", "typed") and not self.dark and not client and "call" in seen else [])
+                  if source in ("spoken", "typed") and not self.dark and not client and "call" in seen
+                  and self.voice and self.voice.returncode is None else [])
         if client and self.pending_turns:  # A spoken turn or an event started in an await above.
             if prefs_update:  # The next turn carries the preferences update instead.
                 self.prefs_stamp = prefs_before
