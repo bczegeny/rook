@@ -376,8 +376,10 @@ RECORD = "rook-started.json"  # Beside the socket and the lock: the commit, time
 
 def _git(*args, data=None, root=ROOT):
     try:
+        # No inherited GIT_ variable may point git anywhere but root, as in release-checks.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         done = subprocess.run(["git", "-C", str(root), *args], input=data, capture_output=True, timeout=GIT_SECONDS,
-                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                              env={**env, "GIT_TERMINAL_PROMPT": "0"})
     except subprocess.TimeoutExpired:
         raise ValueError(f"git {args[0]} took over {GIT_SECONDS} seconds.") from None
     if done.returncode:
@@ -396,6 +398,18 @@ def head(root=ROOT):
         return _git("rev-parse", "HEAD", root=root).decode().strip() or None
     except (OSError, ValueError):
         return None
+
+
+def scratch_checkout(folder, root=ROOT):
+    """For checks: a git repository in folder that holds a copy of root's desktop/ in one commit, whether root is a
+    git checkout or a plain copy. Returns its path and that commit."""
+    import shutil
+    repo = Path(folder) / "checkout"
+    shutil.copytree(root / "desktop", repo / "desktop", ignore=shutil.ignore_patterns("__pycache__"))
+    _git("init", "-q", root=repo)
+    _git("add", "-A", root=repo)
+    _git("-c", "user.name=Test Owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "scratch", root=repo)
+    return repo, head(repo)
 
 
 def runs(commit, facts, root=ROOT):

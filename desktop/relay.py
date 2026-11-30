@@ -4358,6 +4358,12 @@ def wait_until_quiet():
         time.sleep(0.5)
 
 
+# A copy installed from an archive has no commit to compare, so a restart request there never takes another's restart
+# for its own.
+NO_CHECKOUT = ("This copy of Rook is no git checkout, so this request cannot tell what code a new Rook runs. Once Rook "
+               "is back, it asks for a restart of its own.")
+
+
 def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None, note=None):
     """Ask Rook for a quiet-moment reservation and wait until granted, cancelled, restarted, or timed out. A restart
     asked for while another one waits joins it, and Rook carries its note; one asked for while Rook is already
@@ -4404,7 +4410,8 @@ def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None,
             state = unit_state("rook.service")
             if state == "deactivating":  # The next start loads the code on disk, and reads the note this leaves.
                 stopping = True
-                utter("Rook is already stopping for a restart, so this request joins it.", flush=True)
+                utter("Rook is already stopping for a restart, so this request joins it." if asked else NO_CHECKOUT,
+                      flush=True)
                 write_note(f"Rook was already stopping when a restart was {asked_phrase(who)}, for {reason}, so that "
                            "request joined this restart." + (f"\n\n{note}" if note else ""))
                 if active is not None:
@@ -4429,7 +4436,9 @@ def wait_for_grant(kind, reason, timeout, *, require_running=False, active=None,
         if answer.get("joined") and not joined:
             joined = answer.get("with") or "another caller"
             utter(f"Joined the restart {asked_phrase(joined)}, so Rook restarts once for every request that joined, "
-                  "and the new Rook hears this request's reason.", flush=True)
+                  "and the new Rook hears this request's reason." if kind != "restart" or asked else
+                  f"Joined the restart {asked_phrase(joined)}, so the new Rook hears this request's reason. "
+                  + NO_CHECKOUT, flush=True)
         if unknown_restart_verb(answer):
             if active is not None:
                 active[0] = None
@@ -5250,8 +5259,10 @@ def check():
                 assert asked_phrase("build thread neon") == "asked by build thread Neon"
 
                 # If Rook restarts while a second caller waits, restart and reload overlay exit 0 without re-running.
-                # The restart caller knows it from the new Rook's start record, at this checkout's commit.
+                # The restart caller knows it from the new Rook's start record, at its checkout's commit. It runs from
+                # a scratch git repository with this tree's desktop/, so the check holds in a plain copy too.
                 import restart_needs
+                checkout, _ = restart_needs.scratch_checkout(rt_dir.parent / "restart-checkout")
                 for subcmd, want_text in (
                     (["restart", "--timeout", "5s"], "which holds this request's commit"),
                     (["reload", "overlay", "--timeout", "5s"], "fresh overlay"),
@@ -5271,14 +5282,15 @@ def check():
                     env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
                     env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(plain_state),
                                PATH=f"{fake_sys_bin}:{env.get('PATH', '')}")
-                    proc = subprocess.Popen([sys.executable, str(SCRIPT), *subcmd],
+                    script = checkout / "desktop/relay.py" if subcmd[0] == "restart" else SCRIPT
+                    proc = subprocess.Popen([sys.executable, str(script), *subcmd],
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
                     deadline = time.monotonic() + 5
                     while mode["polls"] < 1 and time.monotonic() < deadline:
                         time.sleep(0.02)
                     assert mode["polls"] >= 1
                     if subcmd[0] == "restart":  # What the new Rook's main() writes first, as the old one stops.
-                        restart_needs.record_start(ROOT, rt_dir / restart_needs.RECORD)
+                        restart_needs.record_start(checkout, rt_dir / restart_needs.RECORD)
                     stop_srv.set()
                     srv.close()
                     thread.join(2)
