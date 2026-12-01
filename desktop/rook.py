@@ -1807,6 +1807,7 @@ def focus_held(item):
     return item["kind"] == "review" and is_held(item["detail"]) and not str(item["run"] or "").startswith(
         ("video:", "startup:"))
 MAILBOX_SECONDS = 2  # How long the owner's turn waits for its mailbox lines.
+LIST_UNREAD = object()  # submit()'s listed when its caller read no list: only the owner's own turn reads it there.
 RECAP_SECONDS = 30  # How long after a start the report waits for the mailbox to refresh from T3 and GitHub.
 
 
@@ -3583,7 +3584,7 @@ class Companion:
             self.emit_turn_timing(timing)
 
     async def submit(self, text, label="Images: none.", shots=(), source=None, note=None, timing=None,
-                     inbox_entries=(), turn=None, client=None):
+                     inbox_entries=(), turn=None, client=None, listed=LIST_UNREAD):
         """Send one turn to Claude. source names who it came from, and the replay labels it by that alone: only
         "spoken" and "typed" are the owner. A turn with no source is never taken for their words. note is one more first
         line for this turn only, such as when a held turn came in. client is the device that sent it, such as
@@ -3646,10 +3647,11 @@ class Companion:
             # Read before the turn is registered, so nothing can come between registration and send.
             self.prefs_stamp = stamp
             self.prefs_stamp, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
-        # The list of what waits on the owner, for every turn: a pure read, off the loop, before the take.
-        listed = None
-        with contextlib.suppress(TimeoutError):
-            listed = await asyncio.wait_for(self.mail(mailbox.waiting), MAILBOX_SECONDS)
+        # The list of what waits on the owner: the owner's own turn reads it here, among its other reads before the
+        # take. Every other turn's caller read it before its own last check of delivery and passed it as listed, so an
+        # unprompted turn waits here no more than it did before the list.
+        if listed is LIST_UNREAD and source in ("spoken", "typed"):
+            listed = await self.list_read()
         # The finished work of every thread, read once as the last await before the take, so each finish that goes
         # along names its work entries, also one that came in during the awaits above. Only while news can go along.
         seen["work"] = {}
@@ -3851,6 +3853,13 @@ class Companion:
                                                                  for at, event, _, _ in riding])
         if source == "startup" or report is not None:
             self.record_agent_told()
+
+    async def list_read(self):
+        """The list of what waits on the owner for one turn: mailbox.waiting off the event loop, or None when the
+        mailbox could not be read within MAILBOX_SECONDS. A caller on a hand-over checks delivery again after it."""
+        with contextlib.suppress(TimeoutError):
+            return await asyncio.wait_for(self.mail(mailbox.waiting), MAILBOX_SECONDS)
+        return None
 
     def t3_unread(self):
         """{machine: since, or None when only a failed scan says so}: where the watcher's last read of T3 failed, from
@@ -4389,7 +4398,8 @@ class Companion:
             self.redone = self.redone | {turn}
             if report is not None and self.held_note is None:  # The held report goes along as it did, not as words.
                 self.held_note = report
-            await self.submit(text, label, shots, source=source, note=note or None, turn=turn)
+            listed = LIST_UNREAD if source in ("spoken", "typed") else await self.list_read()
+            await self.submit(text, label, shots, source=source, note=note or None, turn=turn, listed=listed)
 
     def answer_permission(self, allowed, answers=None, card=None):
         """Answer the shown card. card is the id of the card the answer was given to, on every client: an answer
@@ -5818,12 +5828,13 @@ class Companion:
             self.clear_held_notice("focus")
         return {"held": self.held_items(mail), "mailbox": mail is not None}
 
-    def handing_over(self, event, urgent=False, read=True):
+    def handing_over(self, event, urgent=False, read=True, gap=True):
         """After an await on a hand-over, delivery()'s answer with dark and a hold read again, and after a read that
-        let the owner come in, a busy Rook and the speech gap too. None lets the turn go. Else what deliver() does with
-        it: "dark" holds it with the rest, True tries it again later."""
+        let the owner come in, a busy Rook and, unless gap is False, the speech gap too. None lets the turn go. Else
+        what deliver() does with it: "dark" holds it with the rest, True tries it again later."""
         answer, reason = delivery(event, urgent, **self.dark_states(), **(
-            {"busy": bool(self.busy_with(quiet=True)), "gap": bool(self.speech_gap())} if read else {}))
+            {"busy": bool(self.busy_with(quiet=True)), **({"gap": bool(self.speech_gap())} if gap else {})}
+            if read else {}))
         return None if answer == "deliver" else "dark" if reason == "dark" else True
 
     def dark_states(self):
@@ -6698,12 +6709,13 @@ class Companion:
                 else:
                     label, shots = await self.bounded_shots(
                         self.game_screenshots(window) if in_game else self.screenshot(window), in_game)
+                listed = await self.list_read()  # Before the idle check below: nothing waits between it and the send.
                 if self.idle():  # The owner may have spoken while the window was captured.
                     break
             if test:
                 label = f"{relay.settings.render(TEST_LABEL)}\n{label}"
             sent = await self.submit(text, label, shots, source="test" if test else "typed",
-                                     timing={"queue_ms": round(queue_seconds * 1000)})
+                                     timing={"queue_ms": round(queue_seconds * 1000)}, listed=listed)
             if sent == "replayed":
                 return {"ok": True, "answer": self.replay_tape["reply"].get("details"),
                         "spoken": self.replay_tape["reply"].get("spoken")}
@@ -8916,16 +8928,17 @@ class Companion:
             items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
         if items or back:
             text, told, owed = await self.news_turn(items, back)
-        # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over. A
-        # turn that ends dark or a hold read the notices it is owed (news_turn), so it counts as a read too.
-        if self.handing_over(batch[0][1][0], read=read or bool(back)) is not None:
+        listed = await self.list_read()
+        # Every read above awaited, the list's too: the owner may have come in, or dark or a hold begun. Then nothing is
+        # handed over.
+        if self.handing_over(batch[0][1][0]) is not None:
             self.inbox.requeue_first(rest)
             return "yield"
         if items or back:
             kind = "back" if back and not back[2] else "batch"  # The end of a hold is told as messages that waited.
             try:
                 await self.submit(text, relay.settings.render(LABELS[kind]), source=kind, note=told,
-                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch])
+                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch], listed=listed)
             except Exception as exc:  # Nothing was handed over: the batch comes back whole, in order, the back turn too.
                 self.log("deliver_error", item="batch", error=repr(exc))
                 self.loop.call_later(RETRY_SECONDS, lambda: [self.inbox.requeue(*entry) for entry in batch])
@@ -9045,8 +9058,11 @@ class Companion:
             if self.event_stale(seen):
                 self.log("event_dropped", reason="stale", waited=round(age, 1))
                 return False
+            listed = await self.list_read()
+            if (stop := self.handing_over(event, media.is_urgent(event, text, extra))) is not None:  # After the read.
+                return stop
             await self.submit(text, relay.settings.render(getattr(self.game, "EVENT_LABEL", LABELS["event"])), shots,
-                              source=event, note=note)
+                              source=event, note=note, listed=listed)
         elif event == "show":
             try:
                 item = json.loads(text)
@@ -9054,6 +9070,9 @@ class Companion:
             except (ValueError, TypeError, KeyError):
                 self.log("media_error", error="A kept show was damaged.")
                 return False
+            listed = await self.list_read()
+            if (stop := self.handing_over(event, gap=False)) is not None:  # After the read, before the viewer opens.
+                return stop
             answer = await self.present(item["path"], item.get("title") or "", "thread")
             if not answer.get("ok"):
                 return False
@@ -9071,7 +9090,7 @@ class Companion:
                                   f"Pass on what {OWNER} needs from the note, such as a question for {pn('him')}, in a "
                                   "sentence or two. The thread sends no other message about this file.")
                                  if item.get("note") else ""),
-                              render(LABELS[event]), source=event, note=note,
+                              render(LABELS[event]), source=event, note=note, listed=listed,
                               inbox_entries=[(arrived, event, text)] if arrived is not None else ())
             if arrived is not None:
                 await self.mail(close_held_show, show_run(arrived, text), text)
@@ -9083,9 +9102,10 @@ class Companion:
                 delivered()
                 return False  # No turn was submitted, so no row may name the owner's last one.
             told, work_ids = await self.with_work(event, text, extra)
-            if (stop := self.handing_over(event, read=work_ids is not None)) is not None:  # Dark, a hold or the owner.
+            listed = await self.list_read()
+            if (stop := self.handing_over(event)) is not None:  # Dark, a hold or the owner, after both reads.
                 return stop
-            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note)
+            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed)
             # The outcome is marked as reported once the owner hears the answer to its end, so a restart before that, or
             # an answer he never hears, repeats it.
             ids = item_ids([(0, event, text, extra)])
@@ -9116,9 +9136,10 @@ class Companion:
                     f"with one more short sentence that says so, and that {OWNER} can add it by running "
                     "install/install.sh --voice-model yes.")
             told, work_ids = await self.with_work(event, text, extra)
-            if (stop := self.handing_over(event, media.is_urgent(event, text, extra), work_ids is not None)) is not None:
+            listed = await self.list_read()
+            if (stop := self.handing_over(event, media.is_urgent(event, text, extra))) is not None:  # After both reads.
                 return stop
-            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note,
+            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed,
                               inbox_entries=[(arrived, event, text)] if arrived is not None else ())
             if event == "startup" and extra:
                 self.carry(extra[0], notices=extra[1], work_ids=extra[2] if len(extra) > 2 else ())

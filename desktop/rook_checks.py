@@ -3548,7 +3548,8 @@ def check_dark():
             pending_turns=set(), latest_turn=None, log=lambda event, **fields: rows.append((event, fields)),
             mail=no_mail, loop=asyncio.get_running_loop(), inbox=Inbox(STATE / "check-plugin-events-inbox.json"),
             show=lambda state, **fields: None, tasks={}, task_failures={}, task_retries={}, exit=asyncio.Event(),
-            submit=submit, screenshot=screenshot, hyprctl=hyprctl)
+            submit=submit, screenshot=screenshot, hyprctl=hyprctl,
+            busy_with=lambda quiet=False: [], speech_gap=lambda: 0)  # Idle: the check after the list's read lets it go.
         real = plugin_loader.event_commands, _desk.python_exe, KEEP_BACKOFF
         plugin_loader.event_commands, _desk.python_exe = (lambda: ["fixture-events"]), (lambda: str(command))
         KEEP_BACKOFF = 0.5
@@ -5099,10 +5100,20 @@ def check_mailbox():
     import textwrap
     source = textwrap.dedent(inspect.getsource(Companion.submit))
     line_of = lambda text: next(at for at, line in enumerate(source.split("\n"), 1) if text in line)  # noqa: E731
-    read, spend, send = line_of("self.mail(mailbox.waiting)"), line_of("for act in spend:"), line_of("self.harness.turn(")
+    read, spend, send = line_of("listed = await self.list_read()"), line_of("for act in spend:"), line_of("self.harness.turn(")
     waits = [node.lineno for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Await)]
     assert read < spend < line_of("report, self.held_note = self.held_note, None") < send, (read, spend, send)
     assert not [at for at in waits if spend <= at <= send], f"an await between the take and the send: {waits}"
+    # Every caller of submit but the owner's spoken turn passes the list it read before its own last check of delivery,
+    # so submit reads it only for the owner. A new caller that forgets it fails here.
+    calls = [node for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(Companion))))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "submit"
+             and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"]
+    spoken = [call for call in calls if any(k.arg == "source" and isinstance(k.value, ast.Constant)
+                                            and k.value.value == "spoken" for k in call.keywords)]
+    assert len(calls) == 9 and len(spoken) == 2, len(calls)
+    assert all(any(k.arg == "listed" for k in call.keywords) for call in calls if call not in spoken), [
+        call.lineno for call in calls if call not in spoken and not any(k.arg == "listed" for k in call.keywords)]
     # delivery() against every gate as arch/next (8b471d1) wrote it. The "before" answers below are those gates'
     # conditions copied from that commit's deliver(), deliver_one(), its turn-lock and batch re-checks, hold_unrelated,
     # run_timers and nudge(), with deliver_one's stale drop at the hand-over. The only answers that may differ are the
@@ -6321,7 +6332,7 @@ def check_mailbox():
         for item in (inside, outside, later):
             mailbox.done(item["id"])
 
-        # 17h. Video-held review item closes once spoken in a check-in; a regular review item stays open.
+        # 17j. Video-held review item closes once spoken in a check-in; a regular review item stays open.
         clock[0] = start + 3000 * 60
         vid_rev = mailbox.observe("review", "Update waited during video: build finished.",
                                   detail=f"{HELD}\nBuild finished.", run="video:status:3000")
