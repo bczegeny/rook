@@ -7723,7 +7723,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                     db.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
                 db.execute("COMMIT")
 
-        held = ("call_names", "cli_closes", "send_closes")  # What a Rook holds in memory about named items, by any of its names.
+        held = ("call_names",)  # What Rook holds in memory about named items: nothing else outlives a stop.
 
         def snapshot(model):
             return (db_rows("items"), db_rows("sends"), clock[0], dict(c.delegating),
@@ -7786,7 +7786,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                     + (f"\n{(line or 'Closes: {}').format(', '.join(ids))}" if ids else ""))
 
         def apply_strike(model):
-            """What strike_landed does by the design: each landed send's named items that still wait on T close."""
+            """The one close by the design: each landed send's named items that still wait on T close."""
             for names in model["due"]:
                 for n in names:
                     if n in ("1", "2", "3") and model["asks"][n]["how"] is None:
@@ -8039,12 +8039,82 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             if second == "1" and not said(f"{model['asks']['1']['id']}: it was closed already"):
                 return "the second send to name a closed ask said nothing"
 
-        async def stop_before_result(model):  # Rook stops before the result: a start that finds it in T3, then another.
+        async def stop_before_result(model):  # The owner's Stop before the result, by the real interrupt(): then starts.
             await send(model, "mcp", ["1"])
-            await restart(model, "reached")
+            text = model["sends"][0]["text"]
+            c.interrupt()
+            await settle_all()
+            if not said("gave no result"):
+                return "a send that a stop cut off before its result said nothing"
+            await restart(model, "reached", shown=[text])
             await restart(model, "plain")
 
-        async def write_fails(model):  # The strike cannot write the mailbox: the close waits, and the journal keeps it.
+        async def turn_ends_first(model):  # The agent's turn ends, by its real result, with a send that gave no result.
+            await send(model, "mcp", ["1"])
+            await result_now()
+            if not said("gave no result"):
+                return "a send whose turn ended before its result said nothing"
+
+        async def one_command(model, command, failed=False):
+            """One shell call of the owner's turn that is not one t3 thread send alone: it lands, by its output."""
+            owner_turn()
+            count[0] += 1
+            await _walk_agent(c, call("Bash", {"command": command}, f"sh{count[0]}"),
+                              answered(json.dumps({"runId": "run:ordinal:9", "delivery": "started"}),
+                                       f"sh{count[0]}", failed=failed))
+            await settle_all()
+            if said("failed") or not said("only a command that is one t3 thread send"):
+                return f"a shell command that is not one send was not told truly: {c.strike_notes}"
+
+        def closes_one(model):
+            return f"Closes: {model['asks']['1']['id']}"
+
+        async def wrong_notes(model):  # relay.py handoff that mentions t3 thread, and --print: no false note.
+            owner_turn()
+            for flag in ("", "--print "):
+                count[0] += 1
+                await _walk_agent(c, call("Bash", {"command": f"{_desk.python_exe()} {ROOT}/desktop/relay.py handoff "
+                                                              f"{flag}- <<'BRIEF'\nAsk it to use t3 thread send.\n"
+                                                              f"{closes_one(model)}\nBRIEF"}, f"rh{count[0]}"))
+            await settle_all()
+            if said("Your shell command") or said("Your t3 command") or len(c.strike_notes) != 1:
+                return f"a relay.py handoff got a false note: {c.strike_notes}"
+
+        async def no_close_calls(model):  # Calls that cannot close items, with a Closes line: told so.
+            owner_turn()
+            for name, args in (("mcp__t3__t3_thread_send_attachments", {"threadId": T, "message": closes_one(model)}),
+                               ("mcp__t3__t3_pending_request", {"action": "respond", "threadId": T, "requestId": "r",
+                                                                "answers": {"q": f"Yes.\n{closes_one(model)}"}})):
+                count[0] += 1
+                await _walk_agent(c, call(name, args, f"nc{count[0]}"))
+            await settle_all()
+            if not (said("t3_thread_send_attachments cannot close") and said("t3_pending_request cannot close")):
+                return f"a call that cannot close items was not told: {c.strike_notes}"
+
+        async def waits_for_owner(model):  # A note waits through an unprompted turn, and rides the owner's next one.
+            given = []
+            real_turn = c.harness.turn
+
+            def turn(*args):
+                given.append(args[3])
+                return real_turn(*args)
+            c.harness.turn = turn
+            try:
+                c.latest_turn = f"walk-turn-own-{count[0]}"
+                c.pending_turns, c.matt_turn = {c.latest_turn}, False
+                await send(model, "mcp", ["1"], owner=False)
+                await outcome(model, 0, "land")
+                await result_now()
+                await c.submit("Thread news.", source="watch")
+                await result_now()
+                await c.submit("What waits?", source="spoken")
+                await result_now()
+            finally:
+                c.harness.turn = real_turn
+            if len(given) < 2 or "did not start" in given[-2] or "did not start" not in given[-1]:
+                return "a strike note did not wait for the owner's own turn"
+
+        async def write_fails(model):  # The strike cannot write the mailbox: nothing closes, and Rook is told.
             real = mailbox.strike
 
             def busy(*args, **kwargs):
@@ -8126,7 +8196,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             await _walk_agent(c, call("Bash", {"command": f"printf '{ANSWER}\\nCloses: {ids}\\n' | t3 thread send {T} - "
                                                           "--json"}, "pipe-1"))
             await settle_all()
-            if not said("cannot read as the last line of its brief"):
+            if not said("only a command that is one t3 thread send"):
                 return "a t3 send by a pipe with a Closes line said nothing"
 
         async def vague(model):
@@ -8460,6 +8530,17 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             "a row whose later time is no number": no_number_time,
             "reviewer trace 1": trace_one,
             "reviewer trace 2": trace_two,
+            "the agent's turn ends before a send's result": turn_ends_first,
+            "two sends in one command, the first failing": lambda m: one_command(m, (
+                f"t3 thread send {T} - --json <<'A'\n{ANSWER}\n{closes_one(m)}\nA\n"
+                f"t3 thread send {U} - --json <<'B'\nOther words.\nB")),
+            "inline words, then a heredoc fed to cat": lambda m: one_command(m, (
+                f"t3 thread send {T} \"inline words\" --json\ncat <<'X'\n{closes_one(m)}\nX")),
+            "a command after the send that fails": lambda m: one_command(m, (
+                f"t3 thread send {T} - --json <<'A'\n{ANSWER}\n{closes_one(m)}\nA\nfalse"), failed=True),
+            "a relay.py handoff that mentions t3 thread": wrong_notes,
+            "calls that cannot close items": no_close_calls,
+            "a note waits for the owner's own turn": waits_for_owner,
             **{f"3 a reused {prior} key, then {variant}": (lambda prior, variant: lambda m: reuse(m, prior, variant))(
                 prior, variant) for prior in ("landed", "failed", "missing", "unknown", "pending", "superseded",
                                               "pruned") for variant in ("owner", "nothing", "own")},
