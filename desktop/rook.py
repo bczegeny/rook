@@ -2650,7 +2650,7 @@ class Companion:
     listen_cancelled = False  # Whether what stopped the listen window cancels it, so nothing is sent.
     restart_grant = None  # Active restart or overlay-reload reservation, until monotonic "until".
     first_output_seconds = FIRST_OUTPUT_SECONDS  # Checks set a short bound here.
-    silent_turns = ()  # (turn, text, label, shots, source, note, client, handed) sent since the agent last spoke.
+    silent_turns = ()  # (turn, text, label, shots, source, note, client, report, startup, handed) sent since the agent last spoke.
     stall_cut = None  # (silent turns, give them again) while the first-output watchdog ends a stalled agent.
     redone = frozenset()  # Turns the watchdog gave again: they are never given a second time.
     turn_calls = None  # Tool calls of the running turn, by id: [name, input, finished]. Inputs never leave memory.
@@ -3856,7 +3856,7 @@ class Companion:
         except BaseException:  # The turn never reached the agent, so what it took along goes back.
             self.unheard({"turn": self.latest_turn, "along": riding})
             raise
-        silent = (self.latest_turn, given, label, shots, source, once, client, report, time.monotonic())
+        silent = (self.latest_turn, given, label, shots, source, once, client, report, startup, time.monotonic())
         if not steer:
             self.silent_turns = [silent]
             asyncio.get_running_loop().call_later(self.first_output_seconds, self.watch_first_output, self.latest_turn)
@@ -4413,13 +4413,15 @@ class Companion:
 
     async def resubmit(self, stuck):
         """Give a stalled agent's silent requests to a new agent, through submit like any request, with a new turn."""
-        for _, text, label, shots, source, note, _, report, _ in stuck:
+        for _, text, label, shots, source, note, _, report, startup, _ in stuck:
+            # Before anything changes for this turn: resubmit has no delivery check, and submit may launch the agent.
+            listed = LIST_UNREAD if source in ("spoken", "typed") else await self.list_read()
             turn = str(uuid4())
             self.redone = self.redone | {turn}
             if report is not None and self.held_note is None:  # The held report goes along as it did, not as words.
                 self.held_note = report
-            listed = LIST_UNREAD if source in ("spoken", "typed") else await self.list_read()
-            await self.submit(text, label, shots, source=source, note=note or None, turn=turn, listed=listed)
+            await self.submit(text, label, shots, source=source, note=note or None, turn=turn, listed=listed,
+                              recap_turn=startup)
 
     def answer_permission(self, allowed, answers=None, card=None):
         """Answer the shown card. card is the id of the card the answer was given to, on every client: an answer
@@ -5848,13 +5850,12 @@ class Companion:
             self.clear_held_notice("focus")
         return {"held": self.held_items(mail), "mailbox": mail is not None}
 
-    def handing_over(self, event, urgent=False, read=True, gap=True):
+    def handing_over(self, event, urgent=False, read=True):
         """After an await on a hand-over, delivery()'s answer with dark and a hold read again, and after a read that
-        let the owner come in, a busy Rook and, unless gap is False, the speech gap too. None lets the turn go. Else
-        what deliver() does with it: "dark" holds it with the rest, True tries it again later."""
+        let the owner come in, a busy Rook and the speech gap too. None lets the turn go. Else what deliver() does with
+        it: "dark" holds it with the rest, True tries it again later."""
         answer, reason = delivery(event, urgent, **self.dark_states(), **(
-            {"busy": bool(self.busy_with(quiet=True)), **({"gap": bool(self.speech_gap())} if gap else {})}
-            if read else {}))
+            {"busy": bool(self.busy_with(quiet=True)), "gap": bool(self.speech_gap())} if read else {}))
         return None if answer == "deliver" else "dark" if reason == "dark" else True
 
     def dark_states(self):
@@ -8818,6 +8819,9 @@ class Companion:
                 aborted = False
                 async with self.turn_lock:  # Held from the last checks to the submit, so no other turn slips in.
                     await self.ensure_agent()
+                    # The list of what waits on the owner, read before the checks below and before this turn takes or
+                    # changes anything, so whatever comes during the read stops the turn there, as any change does.
+                    listed = await self.list_read()
                     probed_at, locked = time.monotonic(), await self.screen_locked()
                     if delivery(event, urgent, **self.dark_states(), away=not self.matt_here(locked),
                                 busy=bool(self.busy_with(quiet=True)), gap=bool(self.speech_gap()))[0] != "deliver":
@@ -8873,9 +8877,10 @@ class Companion:
                             others = batch[1:]
                             if event == "back" or others or event in BATCHED and (
                                     time.time() - arrived > BATCH_AFTER_SECONDS or self.dark_ended):
-                                return await self.hand_over_batch([(arrived, (event, text, *extra))] + others, away)
+                                return await self.hand_over_batch([(arrived, (event, text, *extra))] + others, away,
+                                                                  listed)
                             try:
-                                return await self.hand_over(event, text, extra, note, away, arrived)
+                                return await self.hand_over(event, text, extra, note, away, arrived, listed)
                             except Exception as exc:  # One message that cannot be handed over must not end delivery.
                                 self.log("deliver_error", item=event, error=repr(exc))
                                 return False
@@ -8928,9 +8933,10 @@ class Companion:
             return 0
         return max(0.0, (QUESTION_GAP_SECONDS if self.asked else SPEECH_GAP_SECONDS) - (time.time() - self.spoke_at))
 
-    async def hand_over_batch(self, batch, away=0.0):
+    async def hand_over_batch(self, batch, away=0.0, listed=LIST_UNREAD):
         """Submit messages that waited as one turn, oldest first, each with the time it came in, for Claude to judge:
-        it speaks once about what still needs the owner, or answers PASS. batch is [(arrived, (event, text, *extra))]. Its
+        it speaks once about what still needs the owner, or answers PASS. batch is [(arrived, (event, text, *extra))], and
+        listed the list deliver_one read before its last checks. Its
         first entry is the one delivery took from the queue, which deliver() forgets; this forgets the rest once they
         are handed over. A failed hand-over comes back whole, in order, in one try a little later, and "kept" tells
         deliver() so."""
@@ -8949,10 +8955,9 @@ class Companion:
             items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
         if items or back:
             text, told, owed = await self.news_turn(items, back)
-        listed = await self.list_read()
-        # Every read above awaited, the list's too: the owner may have come in, or dark or a hold begun. Then nothing is
-        # handed over.
-        if self.handing_over(batch[0][1][0]) is not None:
+        # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over. A
+        # turn that ends dark or a hold read the notices it is owed (news_turn), so it counts as a read too.
+        if self.handing_over(batch[0][1][0], read=read or bool(back)) is not None:
             self.inbox.requeue_first(rest)
             return "yield"
         if items or back:
@@ -9067,8 +9072,9 @@ class Companion:
                    news=[entry for entry in (items if news is None else news) if entry[1] in (*BATCHED, "startup")],
                    back=back)
 
-    async def hand_over(self, event, text, extra, note=None, away=0.0, arrived=None):
+    async def hand_over(self, event, text, extra, note=None, away=0.0, arrived=None, listed=LIST_UNREAD):
         """Submit one unprompted turn. note is the line that says it came in while the owner was away, for this turn only.
+        listed is the list of what waits on the owner that deliver_one read before its last checks.
         away is how long the owner was away while it waited, which the watcher's staleness limit does not count. Return
         True when the turn must stay queued, such as a show the overlay refused while the game has focus. A thread's,
         the watcher's or Rook's own news rides in the turn's stamp: told once the owner hears the turn, and given back,
@@ -9080,9 +9086,6 @@ class Companion:
             if self.event_stale(seen):
                 self.log("event_dropped", reason="stale", waited=round(age, 1))
                 return False
-            listed = await self.list_read()
-            if (stop := self.handing_over(event, media.is_urgent(event, text, extra))) is not None:  # After the read.
-                return stop
             await self.submit(text, relay.settings.render(getattr(self.game, "EVENT_LABEL", LABELS["event"])), shots,
                               source=event, note=note, listed=listed)
         elif event == "show":
@@ -9092,9 +9095,6 @@ class Companion:
             except (ValueError, TypeError, KeyError):
                 self.log("media_error", error="A kept show was damaged.")
                 return False
-            listed = await self.list_read()
-            if (stop := self.handing_over(event, gap=False)) is not None:  # After the read, before the viewer opens.
-                return stop
             answer = await self.present(item["path"], item.get("title") or "", "thread")
             if not answer.get("ok"):
                 return False
@@ -9124,8 +9124,7 @@ class Companion:
                 delivered()
                 return False  # No turn was submitted, so no row may name the owner's last one.
             told, work_ids = await self.with_work(event, text, extra)
-            listed = await self.list_read()
-            if (stop := self.handing_over(event)) is not None:  # Dark, a hold or the owner, after both reads.
+            if (stop := self.handing_over(event, read=work_ids is not None)) is not None:  # Dark, a hold or the owner.
                 return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed)
             # The outcome is marked as reported once the owner hears the answer to its end, so a restart before that, or
@@ -9158,8 +9157,7 @@ class Companion:
                     f"with one more short sentence that says so, and that {OWNER} can add it by running "
                     "install/install.sh --voice-model yes.")
             told, work_ids = await self.with_work(event, text, extra)
-            listed = await self.list_read()
-            if (stop := self.handing_over(event, media.is_urgent(event, text, extra))) is not None:  # After both reads.
+            if (stop := self.handing_over(event, media.is_urgent(event, text, extra), work_ids is not None)) is not None:
                 return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed,
                               inbox_entries=[(arrived, event, text)] if arrived is not None else (),

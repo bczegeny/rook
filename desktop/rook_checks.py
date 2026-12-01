@@ -2588,7 +2588,7 @@ def check_agent():
                 await until(lambda: not c.pending_turns)
                 given = []
                 c.submit = lambda *args, **kwargs: asyncio.sleep(0, given.append((c.held_note, args, kwargs)))
-                await c.resubmit([("t", "Words.", "Images: none.", (), "spoken", "", None, "Report.", 0.0)])
+                await c.resubmit([("t", "Words.", "Images: none.", (), "spoken", "", None, "Report.", True, 0.0)])
                 assert given[0][0] == "Report." and given[0][1] == ("Words.", "Images: none.", ())
                 assert given[0][2]["note"] is None and given[0][2]["source"] == "spoken", given
                 for proc in made:  # No reader is left waiting on a stand-in agent when the loop closes.
@@ -3548,8 +3548,7 @@ def check_dark():
             pending_turns=set(), latest_turn=None, log=lambda event, **fields: rows.append((event, fields)),
             mail=no_mail, loop=asyncio.get_running_loop(), inbox=Inbox(STATE / "check-plugin-events-inbox.json"),
             show=lambda state, **fields: None, tasks={}, task_failures={}, task_retries={}, exit=asyncio.Event(),
-            submit=submit, screenshot=screenshot, hyprctl=hyprctl,
-            busy_with=lambda quiet=False: [], speech_gap=lambda: 0)  # Idle: the check after the list's read lets it go.
+            submit=submit, screenshot=screenshot, hyprctl=hyprctl)
         real = plugin_loader.event_commands, _desk.python_exe, KEEP_BACKOFF
         plugin_loader.event_commands, _desk.python_exe = (lambda: ["fixture-events"]), (lambda: str(command))
         KEEP_BACKOFF = 0.5
@@ -5138,14 +5137,34 @@ def check_mailbox():
         or any(k.arg == "client" for k in call.keywords)]
     assert sorted({name for name, _, _ in calls}) == ["rook.py", "session.py"] and len(calls) == 10, calls
     assert len(owner) == 3, owner  # Two spoken turns at the desk, and the device's turn in session.py.
-    for name, scope, call in calls:
-        if (name, call.lineno) in owner:
-            continue
-        given = [k.value for k in call.keywords if k.arg == "listed"]
+    trees = {path.name: ast.parse(path.read_text()) for path in product}
+
+    def handed(call, scope, index, seen=()):
+        """Whether the list this call hands over at keyword listed, or at its position index, was read on the path:
+        assigned in its own function from a read, or a parameter that every product caller hands over so."""
+        given = [k.value for k in call.keywords if k.arg == "listed"] or (
+            call.args[index:index + 1] if index is not None else [])
+        if not given or ast.unparse(given[0]) != "listed":
+            return False
+        if "listed" in [arg.arg for arg in scope.args.args]:  # A parameter: each caller of this function must read it.
+            position = [arg.arg for arg in scope.args.args].index("listed") - 1  # Less self.
+            callers = [(inner, outer) for tree in trees.values() for inner, outer in method_calls(tree, scope.name)]
+            return bool(callers) and scope.name not in seen and all(
+                handed(outer, inner, position, (*seen, scope.name)) for inner, outer in callers)
         assigned = [node.value for node in ast.walk(scope) if isinstance(node, ast.Assign)
                     and any(ast.unparse(target) == "listed" for target in node.targets)]
-        assert given and ast.unparse(given[0]) == "listed" and assigned and all(map(read_on_path, assigned)), (
-            name, call.lineno, [ast.unparse(value) for value in assigned])
+        return bool(assigned) and all(map(read_on_path, assigned))
+
+    def method_calls(tree, method, scope=None):  # (innermost function, call) for each self.<method>( call.
+        for child in ast.iter_child_nodes(tree):
+            inner = child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
+            if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == method
+                    and ast.unparse(child.func.value) == "self"):
+                yield scope, child
+            yield from method_calls(child, method, inner)
+    for name, scope, call in calls:
+        if (name, call.lineno) not in owner:
+            assert handed(call, scope, None), (name, call.lineno)
     # delivery() against every gate as arch/next (8b471d1) wrote it. The "before" answers below are those gates'
     # conditions copied from that commit's deliver(), deliver_one(), its turn-lock and batch re-checks, hold_unrelated,
     # run_timers and nudge(), with deliver_one's stale drop at the hand-over. The only answers that may differ are the
@@ -7086,69 +7105,276 @@ def check_mailbox():
         await agent(result("No.\n\nDone."))
         await hear()
 
-        # 19. An unprompted turn reads the list before its last check of delivery, so nothing that comes while the read
-        # waits slips past that check: dark, the talk key, or the owner's own turn.
-        c = companion()
-        tick(60)
-        gate, entered = threading.Event(), threading.Event()
-        real_waiting = mailbox.waiting
+        async def delivery_walk(c):
+            """Drive every unprompted kind through the real deliver -> deliver_one -> hand_over or hand_over_batch ->
+            submit, once clean and then once for each interruption at each point where that code really suspends, as
+            sys.monitoring sees it. After each run: (a) no unprompted turn went while dark, on hold, while the owner
+            records or has a turn pending, but a timer, as delivery() allows; (b) nothing was lost or half taken: sent
+            once, or held or queued again with all it came with (a timer's entry, the startup note), or dropped by a rule
+            that says so; (c) a nudge is never held for dark; (d) deliver_one returns only what it returns for that
+            kind on dev; (e) the turn shows the list once. And each kind's clean trace, from the turn lock to the hand-
+            over, equals dev's with the one list read added first, so a new wait or check fails here. Return (problems,
+            how many runs)."""
+            import linecache
+            real_waiting = mailbox.waiting
 
-        def held_read(**kw):  # The first read waits for the gate, as a slow database would.
-            if not entered.is_set():
-                entered.set()
-                gate.wait(10)
-            return real_waiting(**kw)
+            def unreadable():
+                raise mailbox.Unavailable("The mailbox is unavailable: the walk breaks it.")
+            mon = sys.monitoring
+            tool = next(t for t in (5, 4, 3, 2) if mon.get_tool(t) is None)
+            watched = {Companion.deliver.__code__: "deliver", Companion.deliver_one.__code__: "deliver_one",
+                       Companion.hand_over.__code__: "hand_over", Companion.hand_over_batch.__code__: "hand_over_batch",
+                       Companion.submit.__code__: "submit"}
+            line_at = {}
+            for code in watched:
+                line_at[code] = {off: line for start, stop, line in code.co_lines() for off in range(start, stop, 2)}
+            labels = {}
 
-        def handing(path):  # One unprompted hand-over of this path, and the kind delivery() judges it by.
-            at, words = time.time(), f"The {path} news for t-race."
-            watch_extra = [at, lambda: None, {"machine": "oak", "thread": "t-race"}]
-            if path == "batch":
-                return "watch", words, lambda: c.hand_over_batch([(at, ("watch", words, *watch_extra))])
-            extra = {"watch": watch_extra, "event": [[], at]}.get(path, [])
-            return path, words, lambda: c.hand_over(path, words, extra, arrived=at)
+            def label(code, offset):
+                key = (code, offset)
+                if key not in labels:
+                    text = linecache.getline(code.co_filename, line_at[code].get(offset) or code.co_firstlineno)
+                    found = re.search(r"await\s+([\w.]+)", text) or re.search(r"async with\s+([\w.]+)", text)
+                    labels[key] = f"{watched[code]}:{found[1] if found else text.strip()[:40]}"
+                return labels[key]
+            real_sleep, real_delivery, real_retry = asyncio.sleep, globals()["delivery"], globals()["RETRY_SECONDS"]
+            real_one, real_turn, real_startup_mail = c.deliver_one, c.harness.turn, c.startup_mail
+            state = {"run": None, "frames": [], "points": [], "target": None, "fault": None, "trace": None,
+                     "traces": [], "snaps": [], "returns": [], "active": False, "startup_mail": 0, "drops": []}
 
-        async def unprompted(path, change):
-            kind, words, hand = handing(path)
-            entered.clear()
-            gate.clear()
-            mailbox.waiting, before = held_read, len(whole)
-            try:
-                task = asyncio.create_task(hand())
-                await until(entered.is_set)
-                await change()
-                gate.set()
-                stop = await task
-            finally:
-                gate.set()
+            def on_yield(code, offset, _):
+                if code not in watched or state["run"] is None or asyncio.current_task() is not state["run"]:
+                    return
+                state["frames"].append((code, offset))
+                if watched[code] != "deliver":
+                    return
+                point, state["frames"] = label(*state["frames"][0]), []
+                if point == "deliver:self.inbox.get":  # Idle between turns: not a point of a hand-over.
+                    return
+                state["points"].append(point)
+                if state["trace"] is not None:
+                    state["trace"].append(point)
+                if len(state["points"]) - 1 == state["target"]:
+                    asyncio.get_running_loop().call_soon(interrupt, state["fault"])
+
+            def interrupt(fault):
+                state["active"] = fault in ("key", "owner", "gap", "away")
+                if fault in ("dark", "hold"):
+                    c.dark = {"since": time.time(), "until": None, "hold": fault == "hold"}
+                elif fault == "key":
+                    c.recording = True
+                elif fault == "owner":
+                    c.pending_turns.add("walk-owner")
+                elif fault == "gap":
+                    c.spoke_at = time.time()
+                elif fault == "away":
+                    c.last_key = c.last_request = 0.0
+                elif fault == "unread":
+                    mailbox.waiting = unreadable
+
+            def calm():  # A passing interruption passes once the turn waits for it.
+                state["active"] = False
+                c.recording, c.spoke_at, c.last_key = False, None, time.monotonic()
+                c.pending_turns.discard("walk-owner")
+
+            async def walk_sleep(delay, result=None):
+                if delay and state["active"] and asyncio.current_task() is state["run"]:
+                    calm()
+                return await real_sleep(0, result)
+
+            def traced_delivery(*args, **kwargs):
+                if state["trace"] is not None and asyncio.current_task() is state["run"]:
+                    state["trace"].append("check")
+                return real_delivery(*args, **kwargs)
+
+            async def marked_agent(*_):  # ensure_agent is the first await inside the turn lock: the trace starts there.
+                if asyncio.current_task() is state["run"]:
+                    state["trace"] = ["lock"]
+                return []
+
+            async def one(*args):
+                result = await real_one(*args)
+                state["returns"].append((args[1], result, c.held_note, dict(c.held_timers)))
+                return result
+
+            def turn(*args):
+                if state["trace"] is not None:
+                    state["traces"].append(state["trace"] + ["turn"])
+                    state["trace"] = None
+                state["snaps"].append({"source": c.turn_source, "dark": c.gone_dark(), "text": args[3],
+                                       "hold": bool(c.dark) and bool(c.dark.get("hold")), "recording": c.recording,
+                                       "owner": "walk-owner" in c.pending_turns})
+                return real_turn(*args)
+
+            def startup_mail(*args):
+                state["startup_mail"] += 1
+                return real_startup_mail(*args)
+
+            def done(arrived, event, text, real=c.inbox.done):
+                state["drops"].append((event, text))
+                return real(arrived, event, text)
+            count = [0]
+
+            def make(kind):
+                """Queue one turn of this kind as Rook queues it, and return (words that mark it, its entries)."""
+                count[0] += 1
+                words, now = f"Walk {kind} news number {count[0]}.", time.time()
+                source = {"machine": "oak", "thread": "t-walk"}
+                if kind in ("startup", "late"):
+                    c.recap = asyncio.get_running_loop().create_future()
+                    c.recap.set_result(([], {}, None))
+                if kind == "back":
+                    c.dark = {"since": now - 60, "until": None, "hold": False}
+                    c.end_dark("walk")
+                    return "You are back online", [entry for entry in c.inbox.entries()]
+                items = {"watch": [("watch", words, now, lambda: None, source)],
+                         "batch": [("watch", words + " One.", now, lambda: None, source),
+                                   ("watch", words + " Two.", now, lambda: None, source)],
+                         "inbox": [("inbox", words, source)], "status": [("status", words)],
+                         "late": [("status", words, {"recap": True})], "startup": [("startup", words)],
+                         "event": [("event", words, [], now)],
+                         "show": [("show", json.dumps({"path": "/tmp/walk.png", "title": words, "thread": "t-walk"}))],
+                         "nudge": [("nudge", words, {"item": mailbox.observe(
+                             "decision", f"Walk ask {count[0]}?", machine="oak", thread="t-walk-ask")["id"]})],
+                         "timer short": [("timer", words)], "timer long": [("timer", words)]}[kind]
+                if kind.startswith("timer"):
+                    c.held_timers[(now, words)] = {"id": str(count[0]), "label": words, "due": now, "clock": None,
+                                                   "seconds": 60 if kind == "timer short" else 3600, "task": None,
+                                                   "call": False, "away": False}
+                for item in items:
+                    c.inbox.put_nowait(item)
+                return words, [entry for entry in c.inbox.entries()]
+
+            async def walk_run(kind, target=None, fault=None, point=None):
+                state.update(run=None, frames=[], points=[], target=target, fault=fault, trace=None, traces=[],
+                             snaps=[], returns=[], active=False, startup_mail=0, drops=[])
+                words, entries = make(kind)
+                run = asyncio.create_task(c.deliver(), name="deliver")
+                state["run"] = run
+                ended = None
+                for _ in range(400):
+                    await real_sleep(0.002)
+                    if any(snap["source"] not in ("spoken", "typed") for snap in state["snaps"]) and not c.deliver_head:
+                        ended = "sent"
+                    elif any(entry[1] in [e[1] for e in entries] for entry in c.dark_held):
+                        ended = "held"
+                    elif state["returns"] and state["returns"][-1][1] in (False, "along", "held") or state["drops"]:
+                        ended = "settled"
+                    if ended:
+                        break
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+                state["run"] = None
+                sent = [snap["text"] for snap in state["snaps"] if snap["source"] not in ("spoken", "typed")]
+                found, where = [], f"{kind}, {fault or 'clean'} at point {target}"
+                for snap in state["snaps"]:
+                    if snap["source"] in ("spoken", "typed"):
+                        continue
+                    quiet = (snap["dark"] or snap["hold"]) and real_delivery(kind.split()[0] if kind != "late" else
+                                                                             "status", dark=True)[0] != "deliver"
+                    # Dev's show opens the viewer, then checks only dark and a hold: the picture is on screen, and a
+                    # turn held then would show it twice. So a talk key or the owner's turn during that one wait lets
+                    # it go, on dev too.
+                    shown = kind == "show" and point == "hand_over:self.present"
+                    if quiet or not shown and (snap["recording"] or snap["owner"]):  # (a)
+                        found.append(f"{where}: sent while " + ", ".join(name for name in ("dark", "hold", "recording",
+                                                                                           "owner") if snap[name]))
+                    if sum(snap["text"].startswith(head) or f"\n{head}" in snap["text"] for head in (
+                            "The mailbox now", "The mailbox could not be read just now")) != 1:  # (e)
+                        found.append(f"{where}: the turn does not show the list exactly once")
+                held = [entry for entry in c.dark_held if entry[1] in [e[1] for e in entries]]
+                if kind == "nudge" and held:  # (c)
+                    found.append(f"{where}: a nudge was held for dark")
+                if len(sent) > 1:  # (b)
+                    found.append(f"{where}: sent {len(sent)} times")
+                if not sent and not held and not (kind == "nudge" and (c.dark or fault == "away")) and ended != "settled":
+                    found.append(f"{where}: neither sent, held nor dropped by a rule ({ended})")
+                allowed = {"watch": {False, True, "dark", "along", "yield"}, "inbox": {False, True, "dark", "along", "yield"},
+                           "batch": {False, "dark", "along", "yield", "kept"}, "back": {False, "dark", "along", "yield"},
+                           "nudge": {False, "along", "yield", "yield_timer"}, "timer short": {False, "along", "yield_timer"},
+                           "timer long": {False, "along", "yield_timer"}, "startup": {False, "dark", "along"},
+                           "show": {False, "dark", "along", "held", "yield"}}.get(kind, {False, "dark", "along", "yield"})
+                for event, got, note, timers in state["returns"]:  # (d)
+                    if got not in allowed:
+                        found.append(f"{where}: deliver_one returned {got!r}, which it never returns for this kind")
+                    if got is True and event == "startup" and note is None:
+                        found.append(f"{where}: the startup report waits to go again with its held note gone")
+                    if got is True and event == "timer" and not any(key[1] == words for key in timers):
+                        found.append(f"{where}: the timer waits to go again with its id, label and due time gone")
+                if state["startup_mail"] > 1:
+                    found.append(f"{where}: the startup report's mailbox part was taken {state['startup_mail']} times")
+                if kind.startswith("timer") and not sent and not any(key[1] == words for key in c.held_timers):
+                    found.append(f"{where}: the timer was not sent and its entry is gone")
+                # Back to a quiet Rook for the next run.
                 mailbox.waiting = real_waiting
-            return kind, words, stop, whole[before:]
-
-        owner_turn = []
-
-        async def go_dark():
-            c.dark = {"since": time.time(), "until": None, "hold": False}
-
-        async def talk_key():
-            c.recording = True
-
-        async def owner_speaks():
-            owner_turn.append(asyncio.create_task(c.submit("Hi there.", source="spoken")))
-            await until(lambda: c.pending_turns)
-        for path in ("watch", "batch", "inbox", "nudge", "startup", "status", "timer", "event"):
-            for change in (go_dark, talk_key, owner_speaks):
-                kind, words, stop, given = await unprompted(path, change)
-                if owner_turn:
-                    await owner_turn.pop()
-                ours = [text for text in given if words in text]
-                # Dark lets only what delivery() lets through while dark, a timer; the talk key and the owner hold all.
-                goes = change is go_dark and globals()["delivery"](kind, dark=True)[0] == "deliver"  # A task hides it.
-                assert (bool(ours), bool(stop)) == (goes, not goes), (path, change.__name__, stop, given)
-                if change is owner_speaks:
-                    assert len(given) == 1 and "Hi there." in given[0], (path, given)
-                c.dark, c.recording = None, False
+                c.dark, c.dark_held, c.dark_ended = None, [], None
+                calm()
                 if c.pending_turns:
                     await agent(result("PASS"))
                     await hear()
+                c.pending_turns.clear()
+                c.held_note = None
+                c.held_timers.clear()
+                while not c.inbox.empty():
+                    c.inbox.get_nowait()
+                c.inbox.kept.clear()
+                return found, list(state["points"]), state["traces"][-1] if state["traces"] else None
+
+            # Each kind's trace from the turn lock to the hand-over on dev, with the list read first. A "check" is one
+            # call of delivery(); every other entry is a point where the code really waits.
+            lock = ["lock", "deliver_one:self.list_read", "deliver_one:self.screen_locked", "check"]
+            thread_news = ["deliver_one:self.hold_unrelated", "check", "hand_over:self.with_work", "check", "turn"]
+            own_news = ["check", "check", "turn"]
+            expected = {"watch": lock + thread_news, "inbox": lock + thread_news, "status": lock + own_news,
+                        "late": lock + own_news, "nudge": lock + own_news, "startup": lock + own_news,
+                        "timer short": lock + own_news, "timer long": lock + own_news,
+                        "event": lock + ["check", "turn"],
+                        "show": lock + ["deliver_one:self.hold_unrelated", "check", "hand_over:self.present", "check",
+                                        "turn"],
+                        "batch": lock + ["deliver_one:self.hold_unrelated", "check", "hand_over_batch:self.with_work",
+                                         "hand_over_batch:self.with_work", "check", "turn"],
+                        "back": lock + own_news}
+            problems, runs = [], 0
+            mon.use_tool_id(tool, "rook delivery walk")
+            mon.register_callback(tool, mon.events.PY_YIELD, on_yield)
+            for code in watched:
+                mon.set_local_events(tool, code, mon.events.PY_YIELD)
+            globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = traced_delivery, 0.001, walk_sleep
+            c.deliver_one, c.ensure_agent, c.startup_mail, c.inbox.done = one, marked_agent, startup_mail, done
+            c.harness.turn = turn
+            c.present = lambda path, title, source=None: real_sleep(0, {"ok": True})
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    for kind in expected:
+                        found, points, trace = await walk_run(kind)
+                        runs += 1
+                        problems += found
+                        if trace != expected[kind]:
+                            problems.append(f"{kind}: its clean trace is {trace}, not dev's with the list read first, "
+                                            f"{expected[kind]}")
+                        for target in range(len(points)):
+                            for fault in ("dark", "hold", "key", "owner", "gap", "away", "unread"):
+                                found, _, _ = await walk_run(kind, target, fault, points[target])
+                                runs += 1
+                                problems += [f"{line} ({points[target]})" for line in found]
+            finally:
+                globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = real_delivery, real_retry, real_sleep
+                c.harness.turn = real_turn
+                for code in watched:
+                    mon.set_local_events(tool, code, 0)
+                mon.register_callback(tool, mon.events.PY_YIELD, None)
+                mon.free_tool_id(tool)
+            return problems, runs
+
+        # 19. The delivery walk: every unprompted kind through the real delivery code, with each interruption injected
+        # at each point where that code really suspends. delivery_walk below says what it asserts.
+        c = companion()
+        tick(60)
+        real_waiting = mailbox.waiting
+        walk_began = time.monotonic()
+        problems, walk_size = await delivery_walk(c)
+        print(f"Delivery walk: {walk_size} runs in {time.monotonic() - walk_began:.1f} s, {len(problems)} problems.")
+        assert not problems, "The delivery walk found:\n" + "\n".join(problems)
         # Steady state, an unprompted turn given its list reaches the agent with no wait inside submit, as before the
         # list: its coroutine runs to the hand-over without once yielding to the event loop.
         for source in ("watch", "inbox", "nudge", "startup", "show", "event", "timer", "batch", "back", "status",
@@ -7176,7 +7402,7 @@ def check_mailbox():
         mailbox.waiting = unreadable  # As in 17h.
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                await c.hand_over("status", item[1], list(item[2:]), arrived=arrived)
+                await c.hand_over("status", item[1], list(item[2:]), arrived=arrived, listed=None)
         finally:
             mailbox.waiting = real_waiting
         assert f"Renew the passport. [id {later['id']}]" in whole[-1], whole[-1]
@@ -7187,7 +7413,7 @@ def check_mailbox():
         mailbox.waiting = unreadable
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                await c.hand_over_batch([(arrived, item), (time.time(), ("status", "The backup finished."))])
+                await c.hand_over_batch([(arrived, item), (time.time(), ("status", "The backup finished."))], 0.0, None)
         finally:
             mailbox.waiting = real_waiting
         assert "The backup finished." in whole[-1] and f"Renew the passport. [id {later['id']}]" in whole[-1], whole[-1]
@@ -7208,6 +7434,21 @@ def check_mailbox():
         assert "failed in this start's refresh" not in whole[-1], whole[-1]
         await agent(result("No.\n\nDone."))
         await hear()
+        # A stalled late startup note that goes again keeps its flag, so the refresh's read still stands in for it.
+        later = mailbox.observe("reminder", "Book the boiler service.")
+        c.recap = asyncio.get_running_loop().create_future()
+        c.recap.set_result(([later], {}, None))
+        mailbox.waiting = unreadable
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                await c.resubmit([("t-stalled", "Your mailbox finished its refresh.", "A note.", (), "status", "", None,
+                                   None, True, 0.0)])
+        finally:
+            mailbox.waiting = real_waiting
+        assert f"Book the boiler service. [id {later['id']}]" in whole[-1], whole[-1]
+        await agent(result("PASS"))
+        await hear()
+        mailbox.done(later["id"])
     c = None
     # The check's threads live on "oak": with no machines.json, this host is "oak" whatever its real name is.
     real_host, socket.gethostname = socket.gethostname, lambda: "oak"
