@@ -947,11 +947,28 @@ def items(states=("open",), focus=None, now=None, *, path=None):
 
 
 def waiting(*, path=None):
-    """Every item that still waits on the owner, open or snoozed, in display order. A pure read: it wakes no due snooze,
-    ends no focus and creates no database, so seeing the list changes nothing. A missing database holds nothing."""
-    with _connect(path, create=False) as conn:
-        rows = conn.execute("SELECT * FROM items WHERE state IN ('open', 'snoozed')").fetchall() if conn else []
+    """Every item that still waits on the owner, open or snoozed, in display order. A read-only connection, so it can
+    never write: it wakes no due snooze, ends no focus and migrates nothing. A missing database holds nothing. Another
+    schema version raises Unavailable, as an unreadable file does."""
+    target = _db_path(path)
+    if not target.exists():
+        return []
+    conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise Unavailable(f"The mailbox is unavailable: schema version {version} is not version {SCHEMA_VERSION}.")
+        rows = conn.execute("SELECT * FROM items WHERE state IN ('open', 'snoozed')").fetchall()
+    finally:
+        conn.close()
     return sorted(map(_row_to_item, rows), key=_item_sort_key)
+
+
+def summary_cut(text):
+    """Whether _one_line cut these stored words: only its cut leaves exactly SUMMARY_LIMIT characters that end in
+    "...". The store keeps no other mark, so words a thread wrote to exactly that shape read as cut too."""
+    return len(text or "") == SUMMARY_LIMIT and str(text).endswith("...")
 
 
 def get(item_id, *, now=None, path=None):
@@ -2399,6 +2416,26 @@ def _run_check_body(root, now, relay_script):
         v1.execute("PRAGMA user_version = 1")
         v1.commit()
         v1.close()
+        # The list's read never writes: a version 1 file, or a newer one, reads nothing and stays byte for byte.
+        before = db_v1.read_bytes()
+        try:
+            waiting(path=db_v1)
+            raise AssertionError("waiting() read a version 1 mailbox")
+        except Unavailable:
+            pass
+        assert db_v1.read_bytes() == before and sorted(p.name for p in db_v1.parent.iterdir()) == ["mailbox.db"]
+        db_new = root / "v3/mailbox.db"
+        observe("reminder", "From a newer Rook", observed_at=now, path=db_new)
+        with sqlite3.connect(db_new) as newer:
+            newer.execute("PRAGMA user_version = 3")
+        newer.close()
+        before = db_new.read_bytes()
+        try:
+            waiting(path=db_new)
+            raise AssertionError("waiting() read a newer mailbox")
+        except Unavailable:
+            pass
+        assert db_new.read_bytes() == before
         migrated = {item["id"]: item for item in items(path=db_v1, now=now + hour)}
         assert set(migrated) == {"mb-aaaa", "mb-bbbb"} and focus_get(now=now, path=db_v1)["topic"] == "the build"
         assert (migrated["mb-aaaa"]["checkin_count"], migrated["mb-aaaa"]["checkin_from"]) == (1, now + hour)
