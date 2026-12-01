@@ -1911,9 +1911,14 @@ def check():
             assert run_cli(cd_state, ["work", "add", "fix the halo", "--project", "rook"], cfg_dir=test_cfg).returncode == 0
             assert run_cli(cd_state, ["work", "add", "export rounding", "--project", "acme-demo",
                                       "--machine", "nimbus-pc"], cfg_dir=test_cfg).returncode == 0
+            # An entry that waits on the owner closes by hand too.
+            assert run_cli(cd_state, ["work", "update", "1", "--state", "waiting", "--waits", "a decision"],
+                           cfg_dir=test_cfg).returncode == 0
             closed = run_cli(cd_state, ["work", "close", "1"], cfg_dir=test_cfg)
             dropped = run_cli(cd_state, ["work", "drop", "2"], cfg_dir=test_cfg)
             assert closed.returncode == 0 and closed.stdout.strip() == "Closed rook: fix the halo. It leaves the list. [id 1]", closed.stdout
+            first = work.load(cd_state / "rook/work.json")["entries"][0]
+            assert (first["state"], first["waits_on"], bool(first["closed"])) == ("done", None, True), first
             assert dropped.returncode == 0 and dropped.stdout.strip() == "Dropped acme-demo on nimbus-pc: export rounding. It leaves the list. [id 2]", dropped.stdout
             # work add --role prints the model in the same call; a wrong role adds nothing.
             role_state = Path(folder) / "role"

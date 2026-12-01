@@ -1787,7 +1787,8 @@ def check_agent():
         made = [key for key in c.send_works if key.startswith("call:s:t-f:rook-")]
         assert len(made) == 2 and len(work.load(STATE / "work.json")["entries"]) == before + 2, c.send_works
         # A new request to a thread leaves its older waits as they are: an open question in T3 Code, and a wait on the
-        # owner with no text. Its finish lapses the question, and the owner's answer then moves it on.
+        # owner with no text. Its finish lapses the question and leaves the wait as it is. The owner's answer joins the
+        # wait, which runs again, and closes the lapsed question as superseded.
         needs = relay.settings.render(work.NEEDS)
         with work.changing(STATE / "work.json") as data:
             asked, bare = (work.add(data, {"wish": wish, "project": "rook", "thread": "t-g", "machine": here}, "rook",
@@ -1800,9 +1801,14 @@ def check_agent():
         assert ([(e["state"], e["waits_on"]) for e in entries if e["id"] in (asked, bare)] == [
             ("waiting", needs), ("waiting", None)] and entries[-1]["state"] == "running"), entries
         c.watcher.keep_work(work.thread_news, here, "t-g", "finished", "Rotated.", "finished its turn")
+        entries = work.load(STATE / "work.json")["entries"]
+        assert [(e["state"], e["waits_on"]) for e in entries if e["id"] in (asked, bare)] == [
+            ("waiting", work.LAPSED), ("waiting", None)], entries
         entries = await seen({"type": "assistant", "message": {"content": [use("w10", "t-g", "Yes, ship it.")]}},
                              {"type": "user", "message": {"content": [came("w10", "t-g")]}})
-        assert work.find({"entries": entries}, asked)["state"] == "running", entries
+        assert c.send_works["call:s:t-g:w10"] == bare, c.send_works
+        assert [(e["state"], e.get("closed_by")) for e in entries if e["id"] in (asked, bare)] == [
+            ("done", "superseded"), ("running", None)], entries
         c.journal = None
         (STATE / "work.json").unlink()
         c, rows[:], SETUP_SECONDS = companion(), [], 0.01
