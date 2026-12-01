@@ -1631,7 +1631,7 @@ def startup_turn(started, note, held=None, agent=None, log=None, mail=None, owed
             + (render(f"Your work list, the record of what {OWNER} asked for, holds this. Give it first among the open "
                       "items, each in one short sentence:\n") + f"{listed}\n\n" if listed else "")
             + render(f"Tell {OWNER} you are back online in a few short spoken sentences. Say what changed, "
-            + (f"if the note says. Your mailbox below lists what still needs {OWNER}. Give it and the work list as one "
+            + (f"if the note says. Your mailbox lists what still needs {OWNER}. Give it and the work list as one "
                f"account: name each item once, and lead with the first one that needs {pn('him')}. Read a thread only when "
                "an item needs a closer look. Open items also come from the recent conversation in " if read_all
                else f"if the note says. Run `{_desk.python_exe()} " + str(ROOT / "desktop/relay.py") + " inbox` and mention "
@@ -2126,7 +2126,7 @@ def checkin_line(due, more, now):
     has_repeat = any(item["checkin_count"] and item["kind"] != "reminder" for item in due)
     has_reminder = any(item["kind"] == "reminder" for item in due)
     return (relay.settings.render(f"Still waiting for {OWNER}: ") + named + (f" {more} more {'waits' if more == 1 else 'wait'}, not named "
-                                                       "here." if more else "")
+                                                       "in this line." if more else "")
             + " After your answer, say in one sentence that these still wait."
             + (" Say a reminder as a reminder, with how long it has waited, not as news." if has_repeat else "")
             + (" A reminder closes once spoken; put it in the first paragraph, plainly, without how long it has waited."
@@ -2143,6 +2143,48 @@ def inline_detail(item):
 def item_lines(items, now, failed=None):
     """Items as one compact line each: where it comes from, age, its summary, and bracketed id."""
     return "\n".join(mailbox.format_line(item, now, failed_sources=failed) for item in items)
+
+
+def waiting_line(item, now, title=None, unread=None):
+    """One item of the list in every turn, whole: its kind, mailbox.format_line's spelling, its thread, and its marks.
+    A stacked decision row names each of its asks below it."""
+    t3 = mailbox.place(item.get("thread")) != "Herdr"  # A failed read of T3 says nothing of a Herdr agent.
+    line = f"- {item['kind']} | " + mailbox.format_line(item, now, failed_sources=unread if t3 else None)[2:]
+    if item.get("thread"):
+        name = title(item.get("machine"), item["thread"]) if title else None
+        line += f" | thread \"{name}\" {item['thread']}" if name else f" | thread {item['thread']}"
+    if item["state"] == "snoozed":
+        until = item.get("snoozed_until")
+        line += (relay.settings.render(f" | later, until {OWNER} says") if until is None else
+                 f" | later, until {time.strftime('%a %-d %b', time.localtime(until))}, {relay.time_of_day(until)}"
+                 if until > now else " | its later time has passed, so it waits again")
+    if item["kind"] == "needs" and t3:
+        line += " | T3 gives only a count, so its words are not read yet"
+    asks = item.get("request")
+    if item["kind"] == "decision" and isinstance(asks, list) and len(asks) > 1:
+        line += (f" | one row with {len(asks)} asks, and answer, done and snooze act on all of them:"
+                 + "".join(f"\n    - {ask}" for ask in asks))
+    return line
+
+
+def waiting_block(items, now, title=None, unread=None):
+    """The list of what waits on the owner, for every turn's own text: every open and later item, whole. items is
+    mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title
+    or None. unread is {machine: since, or None}, where a read of T3 failed. It reads and writes nothing."""
+    render = relay.settings.render
+    if items is None:
+        lines = [render(f"The mailbox could not be read just now, so this turn has no list of what waits on {OWNER}. "
+                        "An earlier list may be out of date.")]
+    elif items:
+        lines = [render(f"The mailbox now, every item that waits on {OWNER}. This list replaces any earlier one:"),
+                 *(waiting_line(item, now, title, unread) for item in items)]
+    else:
+        lines = [render(f"The mailbox now: nothing waits on {OWNER}.")]
+    for machine, since in sorted((unread or {}).items()):
+        lines.append(f"A read of T3 on {machine} has failed "
+                     + (f"since {relay.time_of_day(since)}" if since is not None else "in its last scan")
+                     + ", so what waits there may be missing from this list.")
+    return "\n".join(lines)
 
 
 def card_summary(request, short_name):
@@ -3155,9 +3197,14 @@ class Companion:
                   f"rook:delegate skill's mailbox steps for it. They cover what needs {pn('him')}, {pn('his')} answers, reminders, and "
                   "staying on one track. A line in a request may name items that still wait, or a focus lock. Follow "
                   f"what it says. Never say a work number or a mailbox id to {OWNER}, and use bracketed ids for commands "
-                  "only. Name each item by its project and what it is. Mention a waiting agent or mailbox item only "
-                  "when the current turn's input explicitly names it. Never bring up waiting items from earlier "
-                  "conversation history while talking about another topic.\n\n"
+                  "only. Name each item by its project and what it is.\n\n"
+                  f"You always see what needs {OWNER}. Every turn carries the mailbox list, and the newest turn's list "
+                  "is the current one. An item marked later stays on it until its time. Do not bring the list up "
+                  f"unasked in {pn('his')} turn. Use it for three things. When {pn('he decides', 'they decide')} an item, "
+                  f"hand it off or close it. A send of {pn('his')} own turn to its thread closes its decision, and "
+                  "mailbox answer or done closes the rest. Before you add an item, check that it is not on the list. "
+                  f"When {pn('he asks', 'they ask')} what needs {pn('him')}, answer from the list. When the turn says a "
+                  f"read failed, never say that nothing needs {pn('him')}.\n\n"
                   f"When {OWNER} asks you to go dark, write one short line first, such as \"Going dark for thirty "
                   f"minutes.\" Then run {_desk.python_exe()} {ROOT}/desktop/relay.py dark on, with --for 30m or --until "
                   f"3:30pm when {pn('he names', 'they name')} an end. Then end your turn and write nothing more, even if {pn('he repeats', 'they repeat')} "
@@ -3588,6 +3635,10 @@ class Companion:
             # Read before the turn is registered, so nothing can come between registration and send.
             self.prefs_stamp = stamp
             self.prefs_stamp, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
+        # The list of what waits on the owner, for every turn: a pure read, off the loop, before the take.
+        listed = None
+        with contextlib.suppress(TimeoutError):
+            listed = await asyncio.wait_for(self.mail(mailbox.waiting), MAILBOX_SECONDS)
         # The finished work of every thread, read once as the last await before the take, so each finish that goes
         # along names its work entries, also one that came in during the awaits above. Only while news can go along.
         seen["work"] = {}
@@ -3741,6 +3792,8 @@ class Companion:
                 f"\n- {row['summary']}, since {held_since(row['since'])}: {row['why']}." for row in on_hold) + (
                 "\n- The mailbox could not be read just now, so what it holds back is not in this list."
                 if seen.get("mail", ()) is None else "")
+        roster = getattr(self, "roster", None)
+        now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread())
         if lines:
             now += "\n" + lines
         if prefs_update:
@@ -3783,6 +3836,16 @@ class Companion:
                                                                  for at, event, _, _ in riding])
         if source == "startup" or report is not None:
             self.record_agent_told()
+
+    def t3_unread(self):
+        """{machine: since, or None when only a failed scan says so}: where the watcher's last read of T3 failed, from
+        what it already keeps. It reads nothing."""
+        watcher = getattr(self, "watcher", None)
+        down = dict.fromkeys(getattr(watcher, "scan_errors", None) or {})
+        for (machine, thread), entry in (getattr(watcher, "entries", None) or {}).items():
+            if (since := entry.get("failed_since")) and not thread.startswith(watch.HERDR):
+                down[machine] = min(since, down.get(machine) or since)
+        return down
 
     def roster_lines(self):
         """The thread directory for this turn: whole on a conversation's first turn, then only its changes, each once.
@@ -8413,9 +8476,15 @@ class Companion:
                      + item_ids(along))
         waiting = [item for item in waiting if item["id"] not in queued]
         listed = [item for item in waiting if mailbox.related(item, focus)] if focus else waiting
-        text = mailbox.format_list(listed, focus=focus, now=time.time(), failed_sources=failed,
-                                   errors=list(failed.values()), held_count=len(waiting) - len(listed))
-        return text, [item["id"] for item in listed], not failed
+        ids = [item["id"] for item in listed]  # The list itself rides in the turn's own text, once.
+        stale = [item["id"] for item in listed if mailbox.item_source_failed(item, failed)]
+        lines = ["It is the list in this turn. " + (f"Report only these items from it: {', '.join(ids)}." if ids
+                                                    else "Report nothing from it now."),
+                 *([mailbox.format_focus(focus)] if focus else []),
+                 *(f"A read at this start failed: {error}" for error in failed.values())]
+        if stale:
+            lines.append(f"Last known waiting, since its source could not be read: {', '.join(stale)}.")
+        return "\n".join(lines), ids, not failed
 
     async def late_recap(self):
         """A refresh that ended after the startup report went: what it found follows as one note."""
@@ -8425,7 +8494,7 @@ class Companion:
             return
         if (recap := self.recap.result()) and (part := self.recap_text(recap))[1]:
             # Requeue skips inbox.json: a restart runs its own refresh instead of replaying a stale list.
-            self.inbox.requeue(time.time(), ("status", "Your mailbox finished its refresh after your startup report. It holds:\n"
+            self.inbox.requeue(time.time(), ("status", "Your mailbox finished its refresh after your startup report.\n"
                                              f"{part[0]}\n" + relay.settings.render(
                                                  f"Tell {OWNER} in a sentence or two only what your report missed. When "
                                                  "it missed nothing, answer exactly PASS.")))

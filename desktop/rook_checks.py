@@ -2054,6 +2054,11 @@ def check_agent():
                     assert remember not in sp and "memory-dir" not in sp and "relay.py remember" in sp, kind
                     assert " Never speak, show or write a secret, such as a password, token, key or pairing code; say " \
                         "only that you have it or where it is." in sp, kind  # Every person, every agent.
+                    # Every agent always sees the mailbox list, and keeps it for when it is asked or used.
+                    assert relay.settings.render(f"You always see what needs {OWNER}. Every turn carries the mailbox "
+                                                 "list") in sp and "Before you add an item, check that it is not on " \
+                        "the list." in sp and "read failed, never say that nothing needs " in sp, kind
+                    assert "explicitly names it" not in sp and "Never bring up waiting items" not in sp, kind
                 # The person's own AGENTS.md in Rook's config folder joins the system prompt at its end. With no file,
                 # the prompt is byte for byte what it was.
                 for kind in ("claude", "antigravity", "codex", "pi"):
@@ -5021,6 +5026,18 @@ def check_timing():
     print("Turn stage timings: all checks passed.")
 
 
+def without_list(text):
+    """A turn's text without its mailbox list, so a check of the news reads only the news."""
+    out, inside = [], False
+    for line in text.split("\n"):
+        if line.startswith(("The mailbox now", "The mailbox could not be read just now")):
+            inside = True
+        elif not (inside and line.startswith(("- ", "    - ", "A read of T3 on "))):
+            inside = False
+            out.append(line)
+    return "\n".join(out)
+
+
 def check_mailbox():
     """Self-check of the mailbox in the companion, with a stand-in agent, voice and T3, a fake clock, and scratch
     state. Run it with Rook's Python: ~/.local/share/rook/venv/bin/python desktop/rook.py --check-mailbox"""
@@ -5035,6 +5052,51 @@ def check_mailbox():
     long = checkin_line([{**base, "id": "r2", "detail": "word " * 400}], 0, 60)
     assert "(show r2 has the rest)" in long and len(long) < len(short) + mailbox.INLINE_DETAIL_LIMIT + 50, long
     assert "Detail:" not in checkin_line([{**base, "id": "r3", "detail": ""}], 0, 60)
+    # The list in every turn: every open and later item whole, with its kind, thread and marks, and one line when none.
+    render = relay.settings.render
+    long_ask = "Pick the host, " + "and keep every word of this ask, " * 60 + "to the end."
+    row = {"state": "open", "created": 0, "asked_at": None, "pr": None, "project": None, "request": None}
+    listed = [
+        {**row, "id": "mb-a", "kind": "decision", "summary": "Ship it? (+1 earlier)", "machine": "oak", "thread": "t-1",
+         "project": "dashboards", "request": ["Ship it?", long_ask]},
+        {**row, "id": "mb-b", "kind": "needs", "summary": "Builder waits in T3", "machine": "nimbus-pc", "thread": "t-2"},
+        {**row, "id": "mb-c", "kind": "reminder", "summary": "Call the vet", "state": "snoozed", "snoozed_until": 7200},
+        {**row, "id": "mb-d", "kind": "decision", "summary": "Pick a venue?", "state": "snoozed", "snoozed_until": None,
+         "machine": "oak", "thread": "t-3"},
+        {**row, "id": "mb-e", "kind": "review", "summary": "Look at the chart", "state": "snoozed", "snoozed_until": 30},
+        {**row, "id": "mb-f", "kind": "needs", "summary": "A Herdr agent is blocked", "machine": "oak",
+         "thread": "herdr:local:agent-1"},
+    ]
+    block = waiting_block(listed, 60, lambda machine, thread: "Chart work" if thread == "t-1" else None,
+                          {"nimbus-pc": 0, "oak": None})
+    lines = block.split("\n")
+    assert lines[0] == render(f"The mailbox now, every item that waits on {OWNER}. This list replaces any earlier one:")
+    assert [line[:13] for line in lines if line.startswith("- ")] == [
+        "- decision | ", "- needs | nim", "- reminder | ", "- decision | ", "- review | ge", "- needs | oak"], block
+    assert ('- decision | oak/dashboards | 1m ago | Ship it? (+1 earlier) [id mb-a] | thread "Chart work" t-1 | one row '
+            "with 2 asks, and answer, done and snooze act on all of them:\n    - Ship it?\n    - " + long_ask) in block
+    assert ("- needs | nimbus-pc/t-2 | 1m ago | Builder waits in T3 [check in T3, last known waiting] [id mb-b] | thread "
+            "t-2 | T3 gives only a count, so its words are not read yet") in lines, block
+    assert (f"- reminder | general | 1m ago | Call the vet [id mb-c] | later, until "
+            f"{time.strftime('%a %-d %b', time.localtime(7200))}, {relay.time_of_day(7200)}") in lines, block
+    assert render(f"[id mb-d] | thread t-3 | later, until {OWNER} says") in block, block
+    assert "Look at the chart [id mb-e] | its later time has passed, so it waits again" in block, block
+    assert "[check in Herdr] [id mb-f] | thread herdr:local:agent-1" in block and block.count("not read yet") == 1
+    assert lines[-2:] == [f"A read of T3 on nimbus-pc has failed since {relay.time_of_day(0)}, so what waits there "
+                          "may be missing from this list.", "A read of T3 on oak has failed in its last scan, so what "
+                          "waits there may be missing from this list."], lines
+    assert waiting_block([], 60) == render(f"The mailbox now: nothing waits on {OWNER}.")
+    assert waiting_block(None, 60).startswith("The mailbox could not be read just now"), waiting_block(None, 60)
+    # The turn path: the list is read before the held report is taken, and nothing waits from the take to the send.
+    import ast
+    import inspect
+    import textwrap
+    source = textwrap.dedent(inspect.getsource(Companion.submit))
+    line_of = lambda text: next(at for at, line in enumerate(source.split("\n"), 1) if text in line)  # noqa: E731
+    read, spend, send = line_of("self.mail(mailbox.waiting)"), line_of("for act in spend:"), line_of("self.harness.turn(")
+    waits = [node.lineno for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Await)]
+    assert read < spend < line_of("report, self.held_note = self.held_note, None") < send, (read, spend, send)
+    assert not [at for at in waits if spend <= at <= send], f"an await between the take and the send: {waits}"
     # delivery() against every gate as arch/next (8b471d1) wrote it. The "before" answers below are those gates'
     # conditions copied from that commit's deliver(), deliver_one(), its turn-lock and batch re-checks, hold_unrelated,
     # run_timers and nudge(), with deliver_one's stale drop at the hand-over. The only answers that may differ are the
@@ -5115,7 +5177,7 @@ def check_mailbox():
     def tick(seconds):
         clock[0] += seconds
 
-    sent, said, rows = [], [], []
+    sent, said, rows, whole = [], [], [], []  # whole: each turn's text as sent, with its mailbox list.
     threads = {}  # (machine, thread id): the fake T3's thread, as t3 thread show gives it.
 
     def thread(tid, count=0, status="running", run=1, title=None, words=""):
@@ -5139,7 +5201,8 @@ def check_mailbox():
         assert c.watcher.capture == c.capture_item and callable(c.watcher.capture)
 
         def turn(*args):
-            sent.append(args[3])
+            whole.append(args[3])
+            sent.append(without_list(args[3]))  # The news checks below read the news, not the mailbox list.
             turns.append((args[2], args[3]))
         c.__dict__.update(
             agent=SimpleNamespace(returncode=None, stdout=None), turn_tools=[], step_task=None, step_lit=False,
@@ -5312,6 +5375,9 @@ def check_mailbox():
         await c.watcher.poll()
         await until(lambda: len(sent) == 5)
         assert "t-q1" in sent[-1] and "t-fin" in sent[-1], sent[-1]
+        # The news turn carries the whole list once, with every item that waits.
+        assert whole[-1].count("The mailbox now") == 1, whole[-1]
+        assert mailbox.waiting() and all(f"[id {item['id']}]" in whole[-1] for item in mailbox.waiting()), whole[-1]
         await agent(result("The q1 thread asks a question. Which way?\n\nDetails."))
         await hear()
         assert mine("t-q1")[0]["asked_at"] is None and mine("t-q1")[0]["offered"] == 1
@@ -5326,7 +5392,7 @@ def check_mailbox():
         c = companion()
         q_done = mailbox.observe("question", "Keep the old colours?", machine="oak", thread="t-r1", request_id="X")
         q_open = mailbox.observe("question", "Which port?", machine="oak", thread="t-r2", request_id="Y")
-        mailbox.observe("reminder", "Call the bank about the card.")
+        bank = mailbox.observe("reminder", "Call the bank about the card.")
         await c.request("tell t-r3", "Done with the export.\nDecision needed: Ship it tonight?")
         sent.clear()
         c = companion()  # The restart: a new companion on the same scratch state.
@@ -5348,7 +5414,12 @@ def check_mailbox():
         await asyncio.sleep(0.1)
         report = sent[-1]
         # The report names only what no queued message tells: the reminder. T3's answer closed X before it.
-        assert len(sent) == 1 and "Keep the old colours" not in report and "Call the bank" in report, report
+        assert len(sent) == 1 and "Keep the old colours" not in report and "Call the bank" not in report, report
+        assert f"Report only these items from it: {bank['id']}." in report, report
+        # The startup turn carries the whole list once: what its report names and what queued messages tell.
+        assert whole[-1].count("The mailbox now") == 1 and whole[-1].count("Call the bank") == 1, whole[-1]
+        assert "Which port?" in whole[-1] and "Ship it tonight?" in whole[-1], whole[-1]
+        assert "Keep the old colours" not in whole[-1], whole[-1]
         assert "Which port?" not in report and "Ship it tonight?" not in report, report
         assert "relay.py inbox" not in report and mailbox.get(q_done["id"])["state"] == "done", report
         await agent(result("I'm back. The bank call still waits.\n\nDetails."))
@@ -5373,7 +5444,8 @@ def check_mailbox():
         c.recap = asyncio.create_task(c.mail(mailbox_recap))
         await c.recap
         mail = c.startup_mail()
-        assert "Builder on nimbus-pc" in mail[0] and "last known waiting" in mail[0] and not mail[2], mail
+        assert f"Last known waiting, since its source could not be read: {nb['id']}." in mail[0] and not mail[2], mail
+        assert nb["id"] in mail[1], mail
         report = startup_turn(time.time(), "", mail=mail)  # A partial refresh keeps main's own look as well.
         assert "relay.py inbox` and mention only" in report and "could not reach" in report, report
         assert mine("t-nb")[0]["state"] == "open"  # No false closure.
@@ -5382,7 +5454,8 @@ def check_mailbox():
         c.recap = asyncio.create_task(c.mail(mailbox_recap))
         await c.recap
         mail = c.startup_mail()  # Nothing open, but a source failed: it says so, and never "nothing waits" alone.
-        assert "No open items" in mail[0] and "nimbus-pc: could not reach" in mail[0] and not mail[2], mail
+        assert "Report nothing from it now." in mail[0] and not mail[2], mail
+        assert "A read at this start failed: nimbus-pc: could not reach" in mail[0], mail
         thread("t-2", count=2)
         c.watcher.add("t-2", "oak", "t-2", 1, "started")
         await c.watcher.poll()
@@ -5565,6 +5638,7 @@ def check_mailbox():
             delivery = asyncio.create_task(c.deliver(), name="deliver")
             await until(lambda: len(sent) == 2)
             delivery.cancel()
+        assert all("The mailbox could not be read just now" in text for text in whole[-2:]), whole[-2:]
         assert err.getvalue().count("the mailbox failed") == 1, err.getvalue()
         assert "Still waiting" not in sent[0] and "focus" not in sent[0]
         # The tell waited past a minute, so it goes as a batch of one, as on main, with nothing from the mailbox.
@@ -5593,7 +5667,7 @@ def check_mailbox():
         await agent(result("Yes, I'm back.\n\nDone."))
         assert not c.pending_turns
         notes = [item for _, item in c.inbox.entries() if item[0] == "status"]
-        assert len(notes) == 1 and "Pick up the parcel." in notes[0][1], notes
+        assert len(notes) == 1 and f"Report only these items from it: {parcel['id']}." in notes[0][1], notes
         assert not c.inbox.kept, c.inbox.kept  # The late recap note does not survive a restart.
         restarted = Inbox(STATE / "inbox.json")
         restarted.restore()
@@ -6189,7 +6263,7 @@ def check_mailbox():
         c.held_note = "Restart note."
         clock[0] = start + 2905 * 60
         await c.submit("Are you back?", source="spoken")
-        assert "Review the lease." in sent[-1]
+        assert f"Report only these items from it: {rem_start['id']}." in sent[-1] and "Review the lease." in whole[-1]
         await agent(result("Back online. You have a lease reminder.\n\nDetails."))
         await hear()
         assert mailbox.get(rem_start["id"])["state"] == "open" and mailbox.get(rem_start["id"])["offered"] == 1
@@ -6861,6 +6935,47 @@ def check_mailbox():
         task.cancel()
         for item in mailbox.items(("open", "snoozed")):
             mailbox.done(item["id"])
+
+        # 18. Seeing is not telling: building the list changes no row, no file and no mark, even with a snooze whose
+        # time has passed and a focus whose end has passed, which other reads would wake and end.
+        import sqlite3
+        c = companion()
+        clock[0] += 3600
+        plants = mailbox.observe("reminder", "Water the plants.")
+        mailbox.snooze(plants["id"], clock[0] - 60, now=clock[0] - 120)
+        venue = mailbox.observe("decision", "Pick the venue?", machine="oak", thread="t-venue")
+        mailbox.snooze(venue["id"])
+        mailbox.focus_set(topic="the venue", until=clock[0] - 1)
+
+        def snapshot():
+            with contextlib.closing(sqlite3.connect(f"file:{mailbox.MAILBOX}?mode=ro", uri=True)) as db:
+                tables = [db.execute(f"SELECT * FROM {name} ORDER BY 1").fetchall()
+                          for name in ("items", "focus", "checkin_state")]
+            files = {path.name: path.read_bytes() for path in mailbox.MAILBOX.parent.iterdir()
+                     if path.name.startswith("mailbox.db") and not path.name.endswith("-shm")}
+            return tables, files, dict(c.nudged), c.focus_was, dict(c.held_notices), c.flow_closed_at
+        before = snapshot()
+        block = waiting_block(await c.mail(mailbox.waiting), time.time(), c.roster.title, c.t3_unread())
+        assert snapshot() == before, "building the list changed the mailbox"
+        assert "Water the plants. [id" in block and "its later time has passed, so it waits again" in block, block
+        assert relay.settings.render(f"Pick the venue? [id {venue['id']}] | thread t-venue | later, until {OWNER} "
+                                     "says") in block, block
+        # The owner's own turn carries the list once, and a failed scan of T3 is named in it.
+        c.watcher.scan_errors["nimbus-pc"] = "nimbus-pc: could not reach"
+        mailbox.focus_clear()
+        await c.submit("What's new?", source="spoken")
+        assert whole[-1].count("The mailbox now") == 1 and "Pick the venue?" in whole[-1], whole[-1]
+        assert "A read of T3 on nimbus-pc has failed in its last scan" in whole[-1], whole[-1]
+        await agent(result("Nothing new.\n\nDone."))
+        await hear()
+        del c.watcher.scan_errors["nimbus-pc"]
+        for item in mailbox.items(("open", "snoozed")):
+            mailbox.done(item["id"])
+        await c.submit("Anything else?", source="spoken")
+        assert relay.settings.render(f"\nThe mailbox now: nothing waits on {OWNER}.\n") in whole[-1], whole[-1]
+        assert "A read of T3" not in whole[-1], whole[-1]
+        await agent(result("No.\n\nDone."))
+        await hear()
     c = None
     # The check's threads live on "oak": with no machines.json, this host is "oak" whatever its real name is.
     real_host, socket.gethostname = socket.gethostname, lambda: "oak"

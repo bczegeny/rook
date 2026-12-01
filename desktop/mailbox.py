@@ -946,6 +946,14 @@ def items(states=("open",), focus=None, now=None, *, path=None):
     return result
 
 
+def waiting(*, path=None):
+    """Every item that still waits on the owner, open or snoozed, in display order. A pure read: it wakes no due snooze,
+    ends no focus and creates no database, so seeing the list changes nothing. A missing database holds nothing."""
+    with _connect(path, create=False) as conn:
+        rows = conn.execute("SELECT * FROM items WHERE state IN ('open', 'snoozed')").fetchall() if conn else []
+    return sorted(map(_row_to_item, rows), key=_item_sort_key)
+
+
 def get(item_id, *, now=None, path=None):
     """Return one mailbox item by id, or None when missing."""
     ts = float(time.time() if now is None else now)
