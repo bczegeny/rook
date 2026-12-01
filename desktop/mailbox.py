@@ -966,14 +966,16 @@ def waiting(*, path=None):
         if version != SCHEMA_VERSION:
             raise Unavailable(f"The mailbox is unavailable: schema version {version} is not version {SCHEMA_VERSION}.")
         rows = conn.execute("SELECT * FROM items WHERE state IN ('open', 'snoozed')").fetchall()
+        return sorted(map(_row_to_item, rows), key=_item_sort_key)
     except sqlite3.Error as exc:  # Corrupt, unreadable, busy past its wait, or gone since the stat: as _connect says.
         lower = str(exc).lower()
         raise Unavailable("The mailbox is unavailable: the database is busy." if "locked" in lower or "busy" in lower
                           else "The mailbox is unavailable: the database cannot be read.") from None
+    except (LookupError, TypeError, ValueError):  # A row with a missing column, or values that do not sort.
+        raise Unavailable("The mailbox is unavailable: an item in the database cannot be read.") from None
     finally:
         if conn is not None:
             conn.close()
-    return sorted(map(_row_to_item, rows), key=_item_sort_key)
 
 
 def summary_cut(text):
@@ -2496,6 +2498,19 @@ def _run_check_body(root, now, relay_script):
             globals()["BUSY_TIMEOUT_MS"] = real_busy
             locked.execute("ROLLBACK")
             locked.close()
+        thin = sqlite3.connect(bad / "thin.db")  # A version 2 file whose items lack columns: a row does not decode.
+        thin.execute("CREATE TABLE items (id TEXT, kind TEXT, state TEXT)")
+        thin.execute("INSERT INTO items VALUES ('mb-thin', 'reminder', 'open')")
+        thin.execute("PRAGMA user_version = 2")
+        thin.commit()
+        thin.close()
+        assert unavailable(bad / "thin.db")
+        odd = observe("reminder", "First", observed_at=now, path=bad / "odd.db")  # Times that do not sort.
+        observe("reminder", "Second", observed_at=now, path=bad / "odd.db")
+        with _connect(bad / "odd.db") as conn:
+            with _write_tx(conn, bad / "odd.db"):
+                conn.execute("UPDATE items SET created = 'soon' WHERE id = ?", (odd["id"],))
+        assert unavailable(bad / "odd.db")
         if os.geteuid() != 0:  # Root reads past file and folder permissions.
             unreadable = bad / "unreadable.db"
             observe("reminder", "Hidden", observed_at=now, path=unreadable)
