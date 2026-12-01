@@ -659,8 +659,10 @@ class Watcher:
         done = (ordinal(run) or 0) + 1
         entry["sends"] = entry.get("sends", 1) - max(1, done - (entry.get("since") or done - 1))
         entry["since"] = done
-        if entry["sends"] <= 0:
-            del self.entries[key]  # Every run Rook started has been reported. The owner's own runs are not news.
+        if entry["sends"] <= 0 and not entry.get("subagents"):
+            # Every run Rook started has been reported. The owner's own runs are not news. While a subagent or
+            # background task is out, the thread may wake for a run of its own, which continues Rook's: keep watching.
+            del self.entries[key]
 
     async def herdr(self, machine, *args, raw=False):
         """Return (one herdr call's result, None) or (None, an error), like show."""
@@ -820,6 +822,11 @@ class Watcher:
         parent = parent_of(thread, entry["machine"])
         state, run = classify(thread), thread.get("latestRunId")
         entry["pending"] = thread.get("pendingRequestCount") or 0
+        # A subagent or background task wakes the thread when it ends. A pull request monitor runs for days.
+        entry["subagents"] = any(isinstance(task, dict) and task.get("kind") != "monitor"
+                                 for task in thread.get("pendingBackgroundTasks") or ())
+        # Waiting with no run active: the last run ended, and the thread waits only on its background work.
+        between = state == "busy" and thread.get("status") == "waiting" and not thread.get("activeRunId")
         if thread.get("pendingRequestCount") == 0:
             # The wait ended, so a later question in the same run is news again.
             entry["announced"] = [mark for mark in entry["announced"] if not mark.endswith(":needs")]
@@ -837,7 +844,10 @@ class Watcher:
         if entry.get("since") is None:
             # A send T3 confirmed is the latest run, even when it already ended. For any other send, the run
             # that is busy now carries it, else the next run will.
-            entry["since"] = (ordinal(run) or 0) + (0 if state == "busy" or entry.pop("latest_is_ours", False) else 1)
+            entry["since"] = (ordinal(run) or 0) + (0 if state == "busy" and not between
+                                                    or entry.pop("latest_is_ours", False) else 1)
+        if between and (ordinal(run) or 0) >= entry["since"] and f"{run}:finished" not in entry["announced"]:
+            state = "finished"  # Rook's run ended. Its outcome is news once, though the thread still waits.
         if state == "busy":
             entry["finished_at"] = None
             asked = entry.pop("asked", False)
@@ -854,7 +864,12 @@ class Watcher:
         entry["quiet_since"] = None
         messages, missing = detail.get("messages"), "none"
         ours = [n for n in entry.get("runs", []) if n >= entry["since"]]
-        if ours and state != "needs" and (ordinal(run) or 0) > max(ours):
+        # A run with no user message of its own is the thread waking itself, as when a subagent ends: it continues the
+        # run before it. ponytail: only the last few messages are read, so a long run's own message may scroll out.
+        own_user = any(m.get("role") == "user" and ordinal(m.get("runId")) == ordinal(run) for m in messages or ())
+        woke = not any(m.get("role") == "user" and (ordinal(m.get("runId")) or 0) > max(ours or [0])
+                       for m in messages or ())
+        if ours and state != "needs" and (ordinal(run) or 0) > max(ours) and not woke:
             # A later run, such as one the owner started, is the thread's latest, so Rook's own run already ended. Its
             # outcome is told with its own words: every message names the run it belongs to.
             run, state = re.sub(r":ordinal:\d+$", f":ordinal:{max(ours)}", run), "finished"
@@ -910,7 +925,9 @@ class Watcher:
                                else "news", f"A child thread {OUTCOMES[state]}: {said}", asks or OUTCOMES[state])
             else:
                 self.keep_work(work.thread_news, *key, "decision" if asks else state, said, asks or OUTCOMES[state])
-            settled = state != "needs" and (thread.get("settled") or entry.get("settled"))
+            # With every send reported, a watch kept for a subagent reports only the thread's own wake-up runs.
+            settled = state != "needs" and (thread.get("settled") or entry.get("settled")
+                                            or entry.get("sends", 1) <= 0 and own_user)
             if settled or told and (updated(thread) or now) - reported["at"] <= TELL_COVERS_SECONDS:
                 # The thread's own tell already said this, or the thread is settled. Hide this one outcome, and only
                 # this one. A wait on the owner is never hidden: another thread may wake a settled one and block it.
@@ -942,7 +959,8 @@ class Watcher:
             self.log("watch_announced", thread=entry["thread"], machine=entry["machine"], state=state, run=run)
         if state != "needs" and key in self.entries:
             entry["finished_at"] = entry.get("finished_at") or now
-            if now - entry["finished_at"] > KEEP_SECONDS and not any(q[:2] == key for q in self.queued):
+            if (now - entry["finished_at"] > KEEP_SECONDS and not entry.get("subagents")
+                    and not any(q[:2] == key for q in self.queued)):
                 del self.entries[key]
 
     def milestone(self, entry, thread, messages, now):
@@ -1703,6 +1721,7 @@ def _check():
             assert len(herdr_announced) == 1 and herdr_announced[0][2]["report"] == "Q" * 6000, len(herdr_announced[0][2]["report"])
             herdr_announced[0][1]()
             await milestone_check()
+            await subagent_check()
             await attention_check()
 
         async def attention_check():
@@ -1949,9 +1968,68 @@ def _check():
             (bin_dir / "herdr").unlink()
             os.environ["PATH"] = str(bin_dir)
 
+        async def subagent_check():
+            """A run of Rook's that ends while the thread still waits on a subagent is told, and the watch stays until
+            the subagent is done: the run the thread wakes itself for is told too. The owner's own run is not."""
+            told = []
+            watcher = Watcher(state / "rook/subagents.json", lambda text, done, source=None: told.append((text, done)),
+                              lambda event, **fields: None)
+            tid = "mcp:dddddddd-dddd-dddd-dddd-dddddddddddd"
+            task = [{"taskId": "a1", "kind": "subagent", "childThreadId": "thread:subagent:1"}]
+            monitor = [{"taskId": "pull-request-watch:x#1", "kind": "monitor"}]
+
+            async def poll(status, latest, said, tasks=(), active=None):
+                run = f"run:thread:{tid}:ordinal:"
+                set_replies({tid: {"rc": 0, "data": {
+                    "thread": {"id": tid, "title": "Helper", "status": status, "activeRunId": active and run + str(active),
+                               "latestRunId": run + str(latest), "pendingRequestCount": 0,
+                               "pendingBackgroundTasks": list(tasks)},
+                    "messages": [{"role": role, "runId": run + str(n), "text": text} for n, role, text in said]}}})
+                told.clear()
+                await watcher.poll()
+                return [text for text, _ in told]
+
+            def deliver():
+                for _, done in told:
+                    done()
+            key = ("host-a", tid)
+            # The run Rook started ends, and the thread goes back to waiting on a subagent from before.
+            watcher.add(tid, machine="host-a", title="Helper", since=7, delivery="started")
+            sent = [(7, "user", "Approve it."), (7, "assistant", "For Rook: The seat is active.")]
+            news = await poll("waiting", 7, sent, task)
+            assert len(news) == 1 and "The seat is active." in news[0] and "finished" in news[0], news
+            deliver()
+            assert key in watcher.entries and await poll("waiting", 7, sent, task) == []
+            # The subagent ends and wakes the thread for a run with no user message: it is told with its own words.
+            assert await poll("running", 8, sent, active=8) == []
+            news = await poll("completed", 8, sent + [(8, "assistant", "For Rook: The frontend fix merged.")])
+            assert len(news) == 1 and "The frontend fix merged." in news[0] and "seat" not in news[0], news
+            deliver()
+            assert key not in watcher.entries
+            # A run that completes with its subagent out: told, then the wake-up run that ends the work is told too,
+            # even when it ends before the next poll.
+            watcher.add(tid, machine="host-a", title="Helper", since=358, delivery="started")
+            sent = [(358, "user", "Plan it."), (358, "assistant", "For Rook: Fable is reviewing.")]
+            news = await poll("completed", 358, sent, task + monitor)
+            assert len(news) == 1 and "Fable is reviewing." in news[0], news
+            deliver()
+            assert key in watcher.entries
+            # The owner's own run while the watch waits is not news.
+            assert await poll("completed", 359, sent + [(359, "user", "Mine."), (359, "assistant", "Owner's.")], task) == []
+            news = await poll("completed", 360, sent + [(360, "assistant", "For Rook: The plan converged.")], monitor)
+            assert len(news) == 1 and "The plan converged." in news[0], news
+            deliver()
+            assert key not in watcher.entries  # A monitor alone never keeps a watch.
+            # Before the fix: a later run was always the owner's, so Rook's send was told with its old words.
+            watcher.add(tid, machine="host-a", title="Helper", since=20, delivery="started")
+            news = await poll("completed", 21, [(20, "user", "Go."), (20, "assistant", "Started a subagent."),
+                                                (21, "assistant", "For Rook: All done.")])
+            assert len(news) == 1 and "All done." in news[0], news
+            deliver()
+
         async def milestone_check():
-            """thread_milestones: a waiting thread's new "For Rook:" message is told once when on, at most once per
-            MILESTONE_SECONDS, and never when off. Finishes and questions are told the same in both modes."""
+            """thread_milestones: a busy thread's new "For Rook:" message from an ended run is told once when on, at most
+            once per MILESTONE_SECONDS, and never when off. Finishes and questions are told the same in both modes."""
             announced, settings_file = [], cfg / "rook/settings.json"
             watcher = Watcher(state / "rook/milestones.json", lambda text, done, source=None: announced.append(
                 (text, source)), lambda event, **fields: None)
@@ -1973,25 +2051,26 @@ def _check():
                 return [text for text, _ in announced]
             old = [(4, "For Rook: From before Rook's send.")]
             watcher.add(tid, machine="host-a", title="Long batch", since=5, delivery="started")
-            # Off, the default: a waiting thread stays silent, and its watch entry gains nothing.
+            # Off, the default: a busy thread stays silent, and its watch entry gains nothing.
             settings_file.unlink(missing_ok=True)
-            reply(old + [(5, "For Rook: Phase one merged.")])
+            at_work = {"status": "running", "active": 6, "latest": 6}  # Run 5 ended, and the batch's run 6 is at work.
+            reply(old + [(5, "For Rook: Phase one merged.")], **at_work)
             assert await news() == []
             entry = watcher.entries[("host-a", tid)]
             assert not {"milestones", "milestone_at"} & set(entry), entry
             # On: a brand-new message from Rook's run is told once, as a milestone Rook may pass over.
             mode("on")
-            reply(old + [(5, "For Rook: Phase one merged.\nTested: unit checks")])
+            reply(old + [(5, "For Rook: Phase one merged.\nTested: unit checks")], **at_work)
             told = await news()
             assert len(told) == 1 and told[0].startswith(MILESTONE) and "Phase one merged." in told[0], told
             assert "Tested: unit checks" in told[0] and "PASS" in told[0] and "From before" not in told[0], told
             assert not needs_owner(told[0]), told
             assert await news() == []
             # Within MILESTONE_SECONDS, new ones wait, and join the next.
-            reply([(5, "For Rook: Phase one merged.\nTested: unit checks"), (5, "For Rook: Phase three merged.")])
+            reply([(5, "For Rook: Phase one merged.\nTested: unit checks"), (5, "For Rook: Phase three merged.")], **at_work)
             assert await news() == []
             reply([(5, "For Rook: Phase three merged."), (5, "For Rook: Phase four merged."),
-                   (5, "Plain progress, not for Rook.")])
+                   (5, "Plain progress, not for Rook.")], **at_work)
             assert await news() == []
             watcher.entries[("host-a", tid)]["milestone_at"] -= MILESTONE_SECONDS
             told = await news()
@@ -2004,7 +2083,7 @@ def _check():
             # Off again: silent.
             mode("off")
             watcher.entries[("host-a", tid)]["milestone_at"] -= MILESTONE_SECONDS
-            reply([(6, "For Rook: Phase five merged.")])
+            reply([(6, "For Rook: Phase five merged.")], "running", active=7, latest=7)
             assert await news() == []
             # A finish and a question read the same in both modes. Off, a waiting thread's news and watch entry match a
             # watcher with no milestone code at all.
@@ -2015,7 +2094,7 @@ def _check():
                 watcher.entries.clear()
                 watcher.queued.clear()
                 watcher.add(tid, machine="host-a", title="Long batch", since=5, delivery="started")
-                reply([(5, "For Rook: Phase one merged.")])
+                reply([(5, "For Rook: Phase one merged.")], **at_work)
                 waiting = await news()
                 entry = {k: v for k, v in watcher.entries[("host-a", tid)].items() if k not in ("watched_at", "active_at")}
                 reply([(5, "For Rook: Asking.")], "running", active=5, pending=1)
