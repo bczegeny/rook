@@ -317,17 +317,19 @@ def close_stale(data, keep, now):
 def thread_sent(data, machine, thread, title, delivery, now, number=None):
     """The watcher saw a send to a thread work. A draft for that thread, or for a new thread with that title, is
     sent: running when the send started or steered a run, else sent. So is an entry that waits on a question the
-    thread asked, since Rook carried the owner's answer. number, from the brief, limits that to the one entry it names.
-    Without it, a draft that one send owns is left to that send's own result, so a failed send's draft stays a draft.
-    When this send starts the named draft, and its brief continues the work above, the brief carries the owner's answer
-    to that work: the thread's newest older entry that still waits closes as done, superseded. A brief of a new
-    request in the thread answers nothing, so that entry keeps waiting."""
+    thread asked, or on the owner with no text, since Rook carried the owner's answer. number, from the brief, limits
+    that to the one entry it names. Without it, a draft that one send owns is left to that send's own result, so a
+    failed send's draft stays a draft. When this send starts the named draft, and its brief continues the work above,
+    the brief carries the owner's answer to that work: the thread's newest older entry that still waits closes as
+    done, superseded. A brief of a new request in the thread answers nothing, so that entry keeps waiting."""
     draft = find(data, number) if number is not None else None
     draft = draft if draft and draft["state"] == "drafted" else None
     for entry in data["entries"]:
-        if number is not None and entry["id"] != number or number is None and entry.get("send"):
+        if (number is not None and entry["id"] != number
+                or number is None and entry.get("send") and entry["state"] == "drafted"):
             continue
-        asked = entry["state"] == "waiting" and asks(entry.get("waits_on")) and entry["thread"] == thread
+        asked = (entry["state"] == "waiting" and (asks(entry.get("waits_on")) or not entry.get("waits_on"))
+                 and entry["thread"] == thread)
         if (is_open(entry) and entry["machine"] == machine and (asked or entry["state"] == "drafted" and (
                 entry["thread"] == thread or not entry["thread"] and title and entry["title"] == title))):
             change(entry, {"thread": thread, "state": "running" if delivery in ("started", "steered") else "sent"},
@@ -653,6 +655,26 @@ def check():
     supersede_wait(wait_two, now + 5)
     settle_waits(plans, now + 6)
     assert wait_one["state"] == "waiting" and not wait_one.get("closed"), wait_one
+    # An unnumbered send answers the wait of an entry an earlier send joined, and a wait on the owner with no text, as
+    # work update --state waiting leaves it. A draft its own send owns stays a draft, a wait with its own text stays
+    # for settle_waits, and a wait on another thread stays.
+    answers = empty()
+    joined = for_send(answers, "t3_thread_send", "oak", "t-s", None, "Fix the halo.", "call:50", "rook", now)
+    thread_sent(answers, "oak", "t-s", None, "started", now, joined["id"])
+    change(joined, {"state": "waiting", "waits_on": settings.render(NEEDS)}, "watcher", now + 1)
+    bare_wait, decided, owned, other = (
+        add(answers, {"wish": wish, "project": "rook", "thread": thread, "machine": "oak"}, "rook", now)
+        for wish, thread in (("w", "t-s"), ("d", "t-s"), ("o", "t-s"), ("x", "t-o")))
+    for entry in (bare_wait, other):
+        change(entry, {"state": "waiting"}, "rook", now + 1)
+    change(decided, {"state": "waiting", "waits_on": "a decision"}, "thread t-s", now + 1)
+    owned["send"] = "call:51"
+    thread_sent(answers, "oak", "t-s", None, "steered", now + 2)
+    assert (joined["state"], bare_wait["state"], decided["state"], owned["state"], other["state"]) == (
+        "running", "running", "waiting", "drafted", "waiting"), answers["entries"]
+    change(bare_wait, {"state": "waiting"}, "rook", now + 3)  # A follow-up that joins it, as for_send numbers it.
+    thread_sent(answers, "oak", "t-s", None, "steered", now + 4, bare_wait["id"])
+    assert bare_wait["state"] == "running" and decided["state"] == "waiting", bare_wait
     # A wish has one form on every path: a long one with runs of white space still finds its own failed draft, and a
     # draft a send takes over gets the same form.
     side = empty()  # Its own list, so the counts below stay as they are.
