@@ -8913,6 +8913,30 @@ def check_journal():
         c.journal.write("UPDATE sends SET at = at - ?", (journal.SEND_RETRY_SECONDS + 60,))
         c = await restart(c)
         assert sends(c)[stop_key]["outcome"] == "unknown" and "could not check" not in await report(c)
+        # A named close across real starts: Rook stops between a send's intent and its result, a start cannot read
+        # T3, and the next start finds the send there. Its named ask closes at that start, once. The other one stays.
+        fresh("named-close")
+        c = await start()
+        sent_before = (fake / "sent.log").read_text() if (fake / "sent.log").exists() else ""
+        named = mailbox.observe("decision", "Thread r: Ship it?", machine="oak", thread="thread-r", run="r1")
+        other = mailbox.observe("decision", "Thread r: Keep the cache?", machine="oak", thread="thread-r", run="r2")
+        await c.submit("Ship it.", source="spoken")
+        shipped = f"Ship it.\nCloses: {named['id']}"
+        await agent(c, call("mcp__t3__t3_thread_send", {"threadId": "thread-r", "environmentId": "env-oak",
+                                                        "message": shipped}))
+        ship_key = f"call:{c.session}:thread-r:s1"
+        assert json.loads(sends(c)[ship_key]["closes"]) == {"ids": [named["id"]], "answer": "Ship it."}
+        t3_down()
+        c = await restart(c)
+        assert mailbox.get(named["id"])["state"] == "open" and sends(c)[ship_key]["closes"] is not None
+        t3_shows("An older message.", shipped)
+        c = await restart(c)
+        done_ship = mailbox.get(named["id"])
+        assert (done_ship["state"], done_ship["answer"]) == ("answered", "Ship it."), done_ship
+        assert sends(c)[ship_key]["closes"] is None and mailbox.get(other["id"])["state"] == "open"
+        c = await restart(c)
+        assert mailbox.get(named["id"]) == done_ship  # It closed once.
+        assert ((fake / "sent.log").read_text() if (fake / "sent.log").exists() else "") == sent_before  # Never sent again.
         assert not (fake / "sent.log").exists()  # Nothing in this check sent anything again.
         # A command-line send that did not land is never offered as safe to send again, and --again refuses its key
         # and a handoff told unknown. The fallback supersedes the row --print wrote for the same work.
