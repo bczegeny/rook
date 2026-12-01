@@ -5381,7 +5381,8 @@ def check_mailbox():
         assert "t-q1" in sent[-1] and "t-fin" in sent[-1], sent[-1]
         # The news turn carries the whole list once, with every item that waits.
         assert whole[-1].count("The mailbox now") == 1, whole[-1]
-        assert mailbox.waiting() and all(f"[id {item['id']}]" in whole[-1] for item in mailbox.waiting()), whole[-1]
+        inserted = [item for tid in ("t-p1", "t-p2", "t-old", "t-c", "t-q1") for item in mine(tid)]
+        assert len(inserted) >= 5 and all(f"[id {item['id']}]" in whole[-1] for item in inserted), whole[-1]
         await agent(result("The q1 thread asks a question. Which way?\n\nDetails."))
         await hear()
         assert mine("t-q1")[0]["asked_at"] is None and mine("t-q1")[0]["offered"] == 1
@@ -5642,7 +5643,8 @@ def check_mailbox():
             delivery = asyncio.create_task(c.deliver(), name="deliver")
             await until(lambda: len(sent) == 2)
             delivery.cancel()
-        assert all("The mailbox could not be read just now" in text for text in whole[-2:]), whole[-2:]
+        assert all(relay.settings.render(f"The mailbox could not be read just now, so this turn has no list of what "
+                                         f"waits on {OWNER}.") in text for text in whole[-2:]), whole[-2:]
         assert err.getvalue().count("the mailbox failed") == 1, err.getvalue()
         assert "Still waiting" not in sent[0] and "focus" not in sent[0]
         # The tell waited past a minute, so it goes as a batch of one, as on main, with nothing from the mailbox.
