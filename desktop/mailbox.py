@@ -124,6 +124,9 @@ SCHEMA_STATEMENTS = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS mailbox_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)
+    """,
+    """
     CREATE TABLE checkin_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         offered_ids TEXT NOT NULL,
@@ -646,9 +649,7 @@ def _decision_slot(conn, summary, detail, machine, thread, parent, project, run,
     return {**_row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (row["id"],)).fetchone()), "ask": "repeat"}
 
 
-# Stacked rows the pass could not split in this process. Each stays as it is, and is said once.
-UNSPLIT = set()
-SAID = set()
+SAID = set()  # What this process said once on stderr.
 
 
 def _say_once(line):
@@ -657,30 +658,42 @@ def _say_once(line):
         print(line, file=sys.stderr)
 
 
+def _unsplit(conn):
+    """The ids of the stacked rows the pass could not split, as the store keeps them in mailbox_meta."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mailbox_meta'").fetchone():
+        return set()
+    row = conn.execute("SELECT value FROM mailbox_meta WHERE key = 'unsplit'").fetchone()
+    return set(json.loads(row[0])) if row else set()
+
+
 def _split_stacked(conn, now):
     """One pass in the caller's write transaction: each waiting decision row that holds more than one ask becomes one
     row per ask. The newest ask keeps the row, its id, key and run. Each older ask gets a new row and id, with the
     row's state, snooze time, thread, times, schedule and told marks. A closed row stays as it is. The stack kept one
     set of times for all its asks, and only the newest ask's run, so each split row says so in its detail. A row with
     one ask is left alone, so the pass may run any number of times. A row it cannot split, such as one with an ask
-    that is not words, stays as it is, whole, and is said once. Return the ids it made."""
-    made = []
+    that is not words or a time that is no date, stays as it is, whole. The store keeps its id in mailbox_meta, so it
+    is said once and never tried again. Return the ids it made."""
+    made, unsplit = [], _unsplit(conn)
     for row in conn.execute("SELECT * FROM items WHERE kind = 'decision' AND state IN ('open', 'snoozed') AND "
                             "request LIKE '[%'").fetchall():
         asks = _asks_of(row)
-        if len(asks) < 2 or row["id"] in UNSPLIT:
+        if len(asks) < 2 or row["id"] in unsplit:
             continue
         conn.execute("SAVEPOINT split_row")
         try:
             made += _split_row(conn, row, asks, now)
             conn.execute("RELEASE split_row")
-        except (sqlite3.IntegrityError, sqlite3.InterfaceError, ValueError, TypeError) as exc:  # This row's alone.
-            # A stop or a busy file is no fault of the row: it ends the whole pass, which the next open runs again.
+        except (sqlite3.IntegrityError, sqlite3.InterfaceError, ValueError, TypeError, OverflowError,
+                OSError) as exc:  # This row's alone. A busy file is no fault of the row: it ends the whole pass.
             conn.execute("ROLLBACK TO split_row")
             conn.execute("RELEASE split_row")
-            UNSPLIT.add(row["id"])
-            _say_once(f"mailbox: item {row['id']} holds asks the split cannot make rows of ({type(exc).__name__}), "
-                      "so it stays one item, as it was.")
+            unsplit.add(row["id"])
+            conn.execute("CREATE TABLE IF NOT EXISTS mailbox_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT OR REPLACE INTO mailbox_meta (key, value) VALUES ('unsplit', ?)",
+                         (json.dumps(sorted(unsplit)),))
+            print(f"mailbox: item {row['id']} holds asks the split cannot make rows of ({type(exc).__name__}), so it "
+                  "stays one item, as it was.", file=sys.stderr)
     return made
 
 
@@ -724,7 +737,8 @@ def _single_asks(conn, target):
     def due():
         if "cut" not in {row[1] for row in conn.execute("PRAGMA table_info(items)")}:
             return True
-        return any(len(_asks_of(row)) > 1 and row["id"] not in UNSPLIT for row in conn.execute(
+        unsplit = _unsplit(conn)
+        return any(len(_asks_of(row)) > 1 and row["id"] not in unsplit for row in conn.execute(
             "SELECT id, summary, request FROM items WHERE kind = 'decision' AND state IN ('open', 'snoozed') AND "
             "request LIKE '[%'").fetchall())
     if not due():
@@ -1200,7 +1214,8 @@ def closes_named(text):
     return list(dict.fromkeys(re.findall(r"mb-[0-9a-z]+", found[1]))) if found else []
 
 
-CLOSES_ANYWHERE = re.compile(r"closes\W{0,4}\s*[:\-]?[^\n]*?\bmb-[0-9a-z]{4,}", re.I)
+# The word itself, not "encloses", though a printf's "\nCloses" escape may stand before it, then its colon and an id.
+CLOSES_ANYWHERE = re.compile(r"(?:(?<![a-z])|(?<=\\n))closes\b[*_ \t]*:[^\n]*?\bmb-[0-9a-z]{4,}", re.I)
 
 
 def closes_unread(text):
@@ -1209,7 +1224,7 @@ def closes_unread(text):
     names nothing."""
     text = str(text or "")
     last = text.rstrip().rpartition("\n")[2].strip()
-    return not closes_named(text) and (bool(CLOSES_ANYWHERE.search(text)) or last.lower().startswith("closes"))
+    return not closes_named(text) and bool(CLOSES_ANYWHERE.search(text) or re.match(r"closes\b", last, re.I))
 
 
 HANDOFF_CLOSE = f"closed by {OWNER}'s handoff to its thread"
@@ -1218,13 +1233,14 @@ HANDOFF_CLOSE = f"closed by {OWNER}'s handoff to its thread"
 def strike(ids, machine, thread, text, *, send=None, now=None, path=None):
     """Close the items a landed send of the owner's own turn named, in one transaction. An id closes when it is an open
     or snoozed decision, review or reminder of the send's thread, or of a child of that thread, on the send's machine,
-    or of no thread. It closes as answered, with text as the owner's answer, by the owner's handoff. Any other id
+    or of no thread. It closes as answered, by the owner's handoff, with text as the owner's own words when the send
+    holds them, else with no answer. Any other id
     closes nothing. Return {id: why}: "closed"; "unknown"; "closed already"; "another thread", which a grandchild's
     ask is too; "question" or "waits in T3", which T3 closes; or "pull request", which GitHub closes. send is the
     send journal's (client, key): its names are cleared in the same transaction, so a stop can never leave items
     closed while the journal still owes their close. A second call changes nothing."""
     ts = float(time.time() if now is None else now)
-    said = _short_answer(text or "Sent to its thread.")
+    said = _short_answer(text) if text else None
     target = _db_path(path)
     found = {}
     with _connect(target) as conn:
@@ -2258,18 +2274,14 @@ def _run_check_body(root, now, relay_script):
         before = rows_of(db_old)
         real_allocate, calls = _allocate_id, []
 
-        def broken(conn, key):  # A stop part way through the pass: after its first new row.
+        def broken(conn, key):  # The file fails part way through the pass: after its first new row.
             calls.append(key)
             if len(calls) > 1:
-                raise OSError("the pass stops")
+                raise sqlite3.OperationalError("disk I/O error")
             return real_allocate(conn, key)
         globals()["_allocate_id"] = broken
         try:
-            try:
-                items(path=db_old, now=now)
-                raise AssertionError("the broken pass must stop")
-            except OSError:
-                pass
+            assert len(items(states=None, path=db_old, now=now)) == len(before)  # It opens all the same, as it was.
         finally:
             globals()["_allocate_id"] = real_allocate
         assert rows_of(db_old) == before, "a stopped pass changed the file"
@@ -2309,19 +2321,37 @@ def _run_check_body(root, now, relay_script):
         db_odd = root / "odd/mailbox.db"
         observe("reminder", "x", observed_at=now, path=db_odd)
         with _connect(db_odd) as conn:
-            for item_id, asks in (("mb-o1", [None, "T: Real ask?"]), ("mb-o2", ["T: Fine one?", "T: Fine two?"])):
-                conn.execute(
+            for item_id, asks, made in (("mb-o1", [None, "T: Real ask?"], now), ("mb-o2", ["T: Fine one?", "T: Fine two?"],
+                                                                                    now), ("mb-o3", ["T: A?", "T: B?"], 1e20)):
+                conn.execute(  # mb-o3 holds a time that is no date.
                     "INSERT INTO items (id, kind, source_key, state, summary, detail, machine, thread, request, "
                     "created, updated, observed_at) VALUES (?, 'decision', ?, 'open', ?, '', 'oak', 't-odd', ?, ?, ?, ?)",
-                    (item_id, f"decision:odd:{item_id}", "T: stacked (+1 earlier)", json.dumps(asks), now, now, now))
+                    (item_id, f"decision:odd:{item_id}", "T: stacked (+1 earlier)", json.dumps(asks), made, now, now))
         import io
         from contextlib import redirect_stderr
         said = io.StringIO()
         with redirect_stderr(said):
             odd = {item["id"]: item for item in items(path=db_odd, now=now) if item["thread"] == "t-odd"}
             items(path=db_odd, now=now)
-        assert odd["mb-o1"]["request"] == [None, "T: Real ask?"] and len(odd) == 3, odd
-        assert said.getvalue().count("mb-o1 holds asks the split cannot make rows of") == 1, said.getvalue()        # A list of snoozed items never looks empty.
+        assert odd["mb-o1"]["request"] == [None, "T: Real ask?"] and odd["mb-o3"]["request"] == ["T: A?", "T: B?"], odd
+        assert len(odd) == 4 and all(said.getvalue().count(f"{item_id} holds asks the split cannot") == 1
+                                     for item_id in ("mb-o1", "mb-o3")), said.getvalue()
+        # The store keeps what the pass could not split: a later open, as in another process, writes nothing, takes no
+        # write lock and says nothing. Here another connection holds the write lock the whole time.
+        with _connect(db_odd) as conn:
+            assert json.loads(conn.execute("SELECT value FROM mailbox_meta WHERE key = 'unsplit'").fetchone()[0]) == [
+                "mb-o1", "mb-o3"]
+        holder = sqlite3.connect(str(db_odd), isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            said = io.StringIO()
+            with redirect_stderr(said):
+                assert len(items(path=db_odd, now=now)) == len(odd) + 1
+            assert said.getvalue() == "", said.getvalue()
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+        # A list of snoozed items never looks empty.
         assert format_list([], now=now, snoozed_count=2).endswith("No open items in the mailbox.\n\nPlus 2 snoozed items.")
 
         # 5b. A Herdr agent's wait reads as Herdr's, and sync never asks t3 thread show about it.
