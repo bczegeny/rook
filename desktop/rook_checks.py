@@ -1809,6 +1809,11 @@ def check_agent():
         assert c.send_works["call:s:t-g:w10"] == bare, c.send_works
         assert [(e["state"], e.get("closed_by")) for e in entries if e["id"] in (asked, bare)] == [
             ("done", "superseded"), ("running", None)], entries
+        # relay.py watch only watches a thread: it answers no wait there.
+        with work.changing(STATE / "work.json") as data:
+            work.change(work.find(data, bare), {"state": "waiting", "waits_on": "a decision"}, "thread t-g", time.time())
+        assert (await c.request("watch", json.dumps({"thread": "t-g", "machine": here})))["ok"]
+        assert work.find(work.load(STATE / "work.json"), bare)["state"] == "waiting"
         c.journal = None
         (STATE / "work.json").unlink()
         c, rows[:], SETUP_SECONDS = companion(), [], 0.01

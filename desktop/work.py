@@ -222,6 +222,8 @@ def from_send(message):
         fields["done_means"] = done[1]
     if name := marked(text):
         fields["name"] = name
+    if NEW_REQUEST.search(text):  # Kept apart, since a brief too long to keep would lose it.
+        fields["new_request"] = True
     return fields
 
 
@@ -316,11 +318,15 @@ def thread_sent(data, machine, thread, title, delivery, now, number=None):
     """A send to a thread worked. A draft for that thread, or for a new thread with that title, is sent: running when
     the send started or steered a run, else sent. number, from the brief, limits that to the one entry it names.
     Without it, a draft that one send owns is left to that send's own result, so a failed send's draft stays a draft.
-    The send is the owner's answer to the thread, unless the brief of the entry it names says it is a new request in
-    the thread. It answers each entry of the thread that waits on the owner: the entry it names, or with no number
-    every such entry, runs again, and each other one closes as done, superseded, since newer work carries it on."""
+    The send is the owner's answer to the thread, unless it starts the draft of a new request in the thread. It
+    answers each entry of the thread that waits on the owner: the entry it names, or with no number every such entry,
+    runs again, and each other one closes as done, superseded, since newer work carries it on. A number whose entry is
+    gone or closed changes nothing, since a late look at an old send answers nothing now."""
     own = find(data, number) if number is not None else None
-    answers = not (own and NEW_REQUEST.search(own.get("brief") or ""))
+    if number is not None and not (own and is_open(own)):
+        return
+    answers = not (own and own["state"] == "drafted" and (
+        own.get("new_request") or NEW_REQUEST.search(own.get("brief") or "")))
     for entry in data["entries"]:
         if not is_open(entry) or entry["machine"] != machine:
             continue
@@ -644,6 +650,31 @@ def check():
     assert (decided["state"], decided["waits_on"], question["state"]) == ("running", None, "waiting"), answers
     thread_news(answers, "oak", "t-t", "busy", None, None, now + 4)  # T3 took the answer: the thread runs again.
     assert question["state"] == "running", question
+    # A new request is new only as its draft starts: once it runs and waits, the owner's follow-up that joins it answers
+    # it. Its line counts even in a brief too long to keep.
+    for text in ("Rotate the logs.", "x" * BRIEF):
+        fresh = empty()
+        older = add(fresh, {"wish": "plan", "project": "rook", "thread": "t-n", "machine": "oak"}, "rook", now)
+        change(older, {"state": "waiting", "waits_on": "a decision"}, "thread t-n", now + 1)
+        new = for_send(fresh, "t3_thread_send", "oak", "t-n", None, "New work on Rook's list: logs.\nThis is a new "
+                       f"request in this thread.\n{text}", "call:70", "rook", now + 2)
+        thread_sent(fresh, "oak", "t-n", None, "started", now + 3, new["id"])
+        assert (new["state"], older["state"], new.get("brief") is None) == ("running", "waiting", len(text) == BRIEF), new
+        change(new, {"state": "waiting", "waits_on": settings.render(DECISION) + "Daily or weekly?"}, "watcher", now + 4)
+        joined = for_send(fresh, "t3_thread_send", "oak", "t-n", None, "Daily.", "call:71", "rook", now + 5)
+        assert joined is new, joined
+        thread_sent(fresh, "oak", "t-n", None, "steered", now + 6, joined["id"])
+        assert (new["state"], older.get("closed_by")) == ("running", "superseded"), (new, older)
+    # A number whose entry is closed, or gone, changes nothing: a late look at an old send answers no wait now.
+    stale = empty()
+    gone, kept = (add(stale, {"wish": wish, "project": "rook", "thread": "t-m", "machine": "oak"}, "rook", now)
+                  for wish in ("gone", "kept"))
+    change(kept, {"state": "waiting", "waits_on": "a decision"}, "thread t-m", now + 1)
+    change(gone, {"state": "done"}, "rook", now + 1)
+    gone["closed"] = now + 1
+    for number in (gone["id"], 999):
+        thread_sent(stale, "oak", "t-m", None, "steered", now + 2, number)
+    assert kept["state"] == "waiting" and not kept.get("closed"), kept
     # An unnumbered send answers each wait of its thread, and runs it again. A draft its own send owns stays a draft,
     # and a wait on another thread stays.
     answers = empty()

@@ -5408,7 +5408,7 @@ class Companion:
                 err = watch.machines_error()
                 note = f" ({err})" if err else ""
                 return {"ok": False, "error": f"No machine named {machine}. Machines: {', '.join(watch.machines())}.{note}"}
-            self.watcher.add(thread, machine, data.get("title"))
+            self.watcher.add(thread, machine, data.get("title"), mark_work=False)  # Watching a thread answers nothing.
             if thread.startswith(watch.HERDR):  # relay.py herdr sent to or started this agent.
                 where, agent = watch.herdr_target(thread)
                 self.roster.put({"orchestrator": "herdr", "machine": where or machine, "id": agent, "title": agent,
