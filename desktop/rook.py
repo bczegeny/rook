@@ -211,8 +211,12 @@ SEND_LOOKUP_MESSAGES = 30
 SEND_TOOLS = ("mcp__t3__t3_thread_send", "mcp__t3__t3_thread_launch", "mcp__t3__t3_pending_request")
 # Why mailbox.strike left a named item open, in Rook's next turn.
 STRIKE_MISSES = {"unknown": "no item has that id", "closed already": "it was closed already",
-                 "another thread": "it belongs to another thread",
-                 "answered in T3": "it is answered in T3, not by a send"}
+                 "another thread": "it belongs to another thread, and only a send to its own thread or its parent "
+                                   "closes it",
+                 "question": "it is a T3 question, which closes when it is answered in T3 or by t3_pending_request "
+                             "respond",
+                 "waits in T3": f"{OWNER} answers it in T3 Code or Herdr, not by a send",
+                 "pull request": "it is a pull request, which closes on GitHub or with mailbox pr ignore"}
 HANDOFF_KEY = re.compile(r"rook-[0-9a-f]{24}")  # journal.handoff_key()'s form: a key relay.py printed with a brief.
 ROSTER_TOOLS = ("mcp__t3__t3_thread_organize", "mcp__t3__t3_thread_update")  # Calls only the thread roster follows.
 # A typed request, from relay.py ask, waits at most this long for Rook to be free, and as long again for
@@ -1822,7 +1826,10 @@ def observe_item(kind, summary, source):
     For a decision, summary is its question. The title line names the thread; the detail holds the report and the
     owner's wish. The mailbox keeps one item per ask: its item says whether this ask is new or a repeat. kind None
     means the thread's pending count is zero, which closes its waits. kind "open" reads the thread's newest decision
-    that still waits, open or snoozed, and writes nothing. Return the item, or None."""
+    that still waits, open or snoozed, and kind "waiting" every one, newest first. Neither writes an item of its own,
+    though the read may wake a snooze whose time passed, or run the mailbox's one-time pass on an older store. A
+    decision keeps its own words, without the thread's name, so a renamed thread files no second item. Return the
+    item, or None, or the list."""
     machine, thread = source.get("machine"), source.get("thread")
     if kind is None:
         if any(item["kind"] in ("needs", "question") and (item["machine"], item["thread"]) == (machine, thread)
@@ -1830,10 +1837,11 @@ def observe_item(kind, summary, source):
             mailbox.sync({"all_threads": [{"machine": machine, "thread_id": thread, "pending_count": 0}]},
                          now=source.get("observed_at"))
         return None
-    if kind == "open":
-        return max((item for item in mailbox.items(("open", "snoozed")) if item["kind"] == "decision" and thread
-                    and (item["machine"], item["thread"]) == (machine, thread)), key=lambda item: item["created"],
-                   default=None)
+    if kind in ("open", "waiting"):
+        waiting = sorted((item for item in mailbox.items(("open", "snoozed")) if item["kind"] == "decision" and thread
+                          and (item["machine"], item["thread"]) == (machine, thread)),
+                         key=lambda item: item["created"], reverse=True)
+        return waiting if kind == "waiting" else (waiting[0] if waiting else None)
     entry = work_entry(machine, thread) or {}
     project = source.get("project") or work_project(machine, thread)
     label = thread_name(source.get("title"), entry, project, thread, source.get("listed"))
@@ -1842,12 +1850,12 @@ def observe_item(kind, summary, source):
         summary = mailbox.needs_summary(label, thread=thread)
         detail = mailbox.needs_detail(source.get("pending_count"), machine, thread, report=report)
     elif kind == "decision":
-        summary = f"{label}: {summary}"
         # Only a wish the thread still works on: an old finished wish of the same thread is not this decision's.
         wish = entry.get("wish") if entry.get("state") in WISH_STATES else None
         detail = "\n".join(part for part in (report, wish and f"{OWNER_START}'s wish: {wish}") if part)
-    return mailbox.observe(kind, summary, detail=detail or None, machine=machine, thread=thread,
-                           parent_thread=source.get("parent_thread"), project=project, run=source.get("run"),
+    return mailbox.observe(kind, f"{label}: {summary}" if kind == "decision" else summary, detail=detail or None,
+                           machine=machine, thread=thread, parent_thread=source.get("parent_thread"), project=project,
+                           run=source.get("run"), request={"ask": summary} if kind == "decision" else None,
                            pending_count=source.get("pending_count"), observed_at=source.get("observed_at"))
 
 
@@ -2179,9 +2187,13 @@ def waiting_line(item, now, title=None, unread=None):
     asks = item.get("request")
     if item["kind"] == "needs" and t3 and item.get("thread") and isinstance(asks, dict) and "count" in asks:
         line += " | T3 gives only a count, so its words are not read yet"
-    if item.get("cut"):  # An older store cut these words. Nothing cuts them now.
-        line += (f" | cut when stored at {mailbox.SUMMARY_LIMIT} characters: relay.py mailbox show {item['id']} shows "
-                 "its detail, which may hold the rest")
+    cut = (f"cut when stored at {mailbox.SUMMARY_LIMIT} characters: relay.py mailbox show {item['id']} shows its "
+           "detail, which may hold the rest")
+    if item["kind"] == "decision" and isinstance(asks, list) and len(asks) > 1:  # A row the split could not split.
+        line += (f" | one row with {len(asks)} asks, and answer, done and snooze act on all of them:"
+                 + "".join(f"\n    - {ask}" + (f" ({cut})" if mailbox.summary_cut(ask) else "") for ask in asks))
+    elif item.get("cut"):  # An older store cut these words. Nothing cuts them now.
+        line += f" | {cut}"
     return line
 
 
@@ -4149,6 +4161,12 @@ class Companion:
                     if block.get("type") == "tool_use" and re.search(
                             r"relay\.py media (pause|play|toggle)", str((block.get("input") or {}).get("command"))):
                         self.hush_paused = []  # The owner asked for a media change, so Rook resumes nothing it paused.
+                    if (block.get("type") == "tool_use" and block.get("name") == "Bash"
+                            and re.search(r"relay\.py handoff\b(?!.*--print)", handed := str(
+                                (block.get("input") or {}).get("command") or ""))
+                            and mailbox.CLOSES_ANYWHERE.search(handed)):
+                        self.strike_note("relay.py handoff sends by itself, so the Closes line in it closed nothing. "
+                                         "Close each item with mailbox answer.")
                     if block.get("type") == "tool_use" and closing_call(block.get("name"), block.get("input")):
                         self.closing_calls = {*getattr(self, "closing_calls", ()), block.get("id")}
                     # A call that may hand work to a T3 thread. Its result, in the next user message, says.
@@ -4192,6 +4210,8 @@ class Companion:
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
                             if call[0] == "mcp__t3__t3_thread_send" and outcome and outcome[0] == "landed":
                                 self.work_job(self.strike_landed)  # After its settle, on the same worker.
+                            if (named := self.__dict__.get("send_closes", {}).pop(key, None)) and not outcome:
+                                self.unknown_note(*named)
                         if cli_key := self.__dict__.get("cli_closes", {}).pop(block.get("tool_use_id"), None):
                             # A t3 command's send that names mailbox items: landed when T3's reply shows its run or
                             # delivery, failed on an error that is no time-out, else unknown until a start looks.
@@ -4203,6 +4223,9 @@ class Companion:
                                                                          watch.text_of(block.get("content")), re.I):
                                 self.journal_write("send_settle", cli_key, "failed",
                                                    watch.text_of(block.get("content")).strip()[:200])
+                            elif named := self.__dict__.get("send_closes", {}).get(cli_key):
+                                self.unknown_note(*named)
+                            self.__dict__.get("send_closes", {}).pop(cli_key, None)
                         if roster := getattr(self, "roster", None):  # Stand-ins in the checks may have none.
                             watch.note_tool(roster, *call, block.get("content"), block.get("is_error"))
                         if call[0] in ROSTER_TOOLS:  # Only the roster follows these, and a settle quiets the watch.
@@ -5532,7 +5555,8 @@ class Companion:
                         source["item"] = item["id"]
                     note = "" if fresh else watch.waiting_line(item)
                 elif thread:  # A report from a thread whose decision still waits names it.
-                    note = watch.waiting_line(await self.capture_item("open", None, source) or {})
+                    note = "\n".join(watch.waiting_line(item)
+                                      for item in await self.capture_item("waiting", None, source) or ())
                 text += f"\n{note}" if note else ""
                 await self.inbox.put_kept(("inbox", text, source))
                 if thread:
@@ -7930,6 +7954,8 @@ class Companion:
                       args.get("title") or "" if tool == "t3_thread_launch" else "",
                       args.get("message") if tool == "t3_thread_send" else None, args.get("projectId"))
             closes = self.named_closes(args.get("threadId"), args.get("message")) if tool == "t3_thread_send" else None
+            if closes:  # Its result says whether they close now, or wait for a start to look the send up.
+                self.__dict__.setdefault("send_closes", {})[key] = (args.get("threadId"), closes["ids"])
             self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent,
                           closes)
             self.fan_send(key, tool, args)
@@ -7941,10 +7967,12 @@ class Companion:
         ids, message = mailbox.closes_named(message), str(message or "")
         if not ids:
             if mailbox.closes_unread(message):
-                self.strike_note(f"Your send to thread {thread} ended with a Closes line Rook could not read, so it "
-                                 "closed nothing. Write it as Closes: mb-1a2b, mb-3c4d.")
+                self.strike_note(f"Your send to thread {thread} had a Closes line that is not its plain last line, so "
+                                 "it closed nothing. Put it alone on the last line, as Closes: mb-1a2b, mb-3c4d, or "
+                                 "close the items with mailbox answer.")
             return None
-        if not getattr(self, "matt_turn", False):
+        # A step the agent takes after its turn ended, such as on a background task's news, is no turn of the owner.
+        if not (getattr(self, "matt_turn", False) and self.latest_turn in getattr(self, "pending_turns", ())):
             self.log("mailbox_close_refused", thread=thread, items=ids, why="not the owner's turn")
             self.strike_note(relay.settings.render(
                 f"Your send to thread {thread} named {', '.join(ids)} in a turn {OWNER} did not start, so it closed "
@@ -7956,40 +7984,57 @@ class Companion:
         """A t3 command's send, as its call starts: when it names mailbox items in the owner's own turn, record its
         intent with them, as journal_send does for the T3 tool, keyed as cli_work keys it. Return the key, or None."""
         sent = cli_send(command)
-        closes = sent and self.named_closes(*sent)
+        if not sent:
+            if mailbox.CLOSES_ANYWHERE.search(command):
+                words = watch.t3_thread_command(command) or []
+                self.strike_note(f"Your t3 command's send to {f'thread {words[1]}' if len(words) > 1 else 'a thread'} "
+                                 "had a Closes line Rook cannot read as the last line of its brief, so it closed "
+                                 "nothing. Send the brief as a heredoc that ends with that line, or close the items "
+                                 "with mailbox answer.")
+            return None
+        closes = self.named_closes(*sent)
         if not closes:
             return None
         key = send_key(call_id or os.urandom(6).hex(), "Bash", {"threadId": sent[0]},
                        getattr(self, "session", "") or "")
         self.journal_write("send_intent", key, "t3 thread send", watch.local_machine(), sent[0], self.session,
                            self.latest_turn, "", sent[1], None, None, closes)
+        self.__dict__.setdefault("send_closes", {})[key] = (sent[0], closes["ids"])
         return key
 
     def strike_note(self, line):
         """A line for Rook's next turn: why a send's Closes line closed nothing. Safe from the record's worker."""
         self.loop.call_soon_threadsafe(self.strike_notes.append, line)
 
+    def unknown_note(self, thread, ids):
+        self.strike_note(f"The outcome of your send to thread {thread} is not known yet, so {', '.join(ids)} stay "
+                         "open. They close if a later start finds that the send landed.")
+
     def strike_landed(self):
         """On the record's worker, after a send's settle: close the items each landed send of the owner's own turn
-        named, then clear its names, so they close once. A stop between the two closes nothing twice: an item
-        closed already stays as it is. A mailbox that cannot be written keeps the names for the next try."""
+        named, and clear its names in the same transaction, so they close once. A mailbox that cannot be written
+        keeps the names for the next landed send or start, and the next turn says so."""
         if not getattr(self, "journal", None):
             return
         for row in self.recorded("closes_due", ()) or ():
             named = json.loads(row["closes"])
             try:
-                found = mailbox.strike(named["ids"], row["thread"], named["answer"])
-            except mailbox.MailboxError as exc:
+                found = mailbox.strike(named["ids"], row["machine"], row["thread"], named["answer"],
+                                       send=(self.journal.client, row["key"]))
+            except Exception as exc:  # The names stay in the journal, which keeps them until they close.
                 print(f"rook: a named close waits, the mailbox failed: {type(exc).__name__}", file=sys.stderr)
+                self.strike_note(f"Your send to thread {row['thread']} landed, but Rook could not close "
+                                 f"{', '.join(named['ids'])} now: the mailbox could not be written. They stay open, "
+                                 "and close at the next landed send or start.")
                 return
-            self.recorded("closes_done", (row["key"],))
             closed = [item for item, what in found.items() if what == "closed"]
             if closed:
                 self.log("mailbox_answered", items=closed, thread=row["thread"])
             if missed := {item: what for item, what in found.items() if what != "closed"}:
                 self.log("mailbox_close_refused", thread=row["thread"], items=missed)
-                self.strike_note(f"Your send to thread {row['thread']} landed, but closed nothing for "
-                                 + "; ".join(f"{item}: {STRIKE_MISSES[what]}" for item, what in missed.items()) + ".")
+                self.strike_note(relay.settings.render(
+                    f"Your send to thread {row['thread']} landed, but closed nothing for "
+                    + "; ".join(f"{item}: {STRIKE_MISSES[what]}" for item, what in missed.items()) + "."))
 
     def call_key(self, call_id, name, args, done=False):
         """send_key for one call of this session. A call the agent gave no id gets one Rook makes as the call starts,

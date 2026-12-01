@@ -403,7 +403,11 @@ def _connect(path=None, *, create=True):
             raise Unavailable("The mailbox is unavailable: the database schema is incomplete.")
         if version < SCHEMA_VERSION:
             _migrate(conn, version)
-        _single_asks(conn, target)
+        try:
+            _single_asks(conn, target)
+        except (sqlite3.Error, MailboxError) as exc:  # A tidy-up only: the mailbox opens, and the next open tries again.
+            _say_once(f"mailbox: the one-time pass to single asks did not finish ({type(exc).__name__}). It tries again "
+                      "at the next open.")
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
         if mode != "wal":
             conn.execute("PRAGMA journal_mode = WAL")
@@ -604,18 +608,28 @@ def _asks_of(row):
     return saved if isinstance(saved, list) and saved else [row["summary"]]
 
 
-def _decision_slot(conn, summary, detail, machine, thread, parent, project, run, obs_at):
+def _same_source_ask(row, summary, ask):
+    """Whether a row holds this ask: by the ask's own words when both have them, else by the summary's words."""
+    saved = _decode_request(row["request"])
+    if ask and isinstance(saved, dict) and isinstance(saved.get("ask"), str):
+        return " ".join(saved["ask"].split()).lower() == " ".join(ask.split()).lower()
+    return any(_same_ask(one, summary) for one in _asks_of(row))
+
+
+def _decision_slot(conn, summary, detail, machine, thread, parent, project, run, obs_at, ask=None):
     """The row a thread already filed for this ask, when its source proves a repeat: the same run's ask in the same
     words, which is the same report read again; the finish of a tell's own run, in the tell's words, within
     TELL_COVERS_SECONDS of the tell; or a tell's words again while that ask waits. Each other ask is a row of its own,
     so one ask is struck alone. Words alone never join a later run's ask to an earlier one: when in doubt, the ask
-    files apart, since a duplicate shows and a lost ask does not. A repeat of a waiting row takes the newer words,
-    report and run, and changes no schedule. A repeat of a closed row, or an older observation, changes nothing, so a
-    replay never reopens an ask. Return the row with "ask" set to "repeat", or None when the ask is new."""
+    files apart, since a duplicate shows and a lost ask does not. ask is the ask's own words, without the thread's
+    name, when the caller has them: they decide, so a renamed thread is no new ask. A repeat of a waiting row takes the
+    newer report and run, keeps its words as filed, and changes no schedule. A repeat of a closed row, or an older
+    observation, changes nothing, so a replay never reopens an ask. Return the row with "ask" set to "repeat", or
+    None when the ask is new."""
     run = (run or "").strip()
     rows = [row for row in conn.execute("SELECT * FROM items WHERE kind = 'decision' AND machine = ? AND thread = ? "
                                         "ORDER BY created DESC", (machine, thread)).fetchall()
-            if any(_same_ask(ask, summary) for ask in _asks_of(row))]
+            if _same_source_ask(row, summary, ask)]
     row = (next((row for row in rows if run and row["run"] == run), None)
            or next((row for row in rows if run and not row["run"]
                     and obs_at - row["observed_at"] <= watch.TELL_COVERS_SECONDS), None)
@@ -625,12 +639,22 @@ def _decision_slot(conn, summary, detail, machine, thread, parent, project, run,
     if row["state"] in CLOSED_STATES or obs_at < row["observed_at"]:
         return {**_row_to_item(row), "ask": "repeat"}
     conn.execute(
-        "UPDATE items SET summary = ?, cut = 0, detail = COALESCE(?, detail), "
-        "parent_thread = COALESCE(?, parent_thread), project = COALESCE(?, project), run = ?, updated = ?, "
-        "observed_at = ? WHERE id = ?",
-        (summary, None if detail is None else _whole_detail(detail), parent, project, run or row["run"],
+        "UPDATE items SET detail = COALESCE(?, detail), parent_thread = COALESCE(?, parent_thread), "
+        "project = COALESCE(?, project), run = ?, updated = ?, observed_at = ? WHERE id = ?",
+        (None if detail is None else _whole_detail(detail), parent, project, run or row["run"],
          max(row["updated"], obs_at), obs_at, row["id"]))
     return {**_row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (row["id"],)).fetchone()), "ask": "repeat"}
+
+
+# Stacked rows the pass could not split in this process. Each stays as it is, and is said once.
+UNSPLIT = set()
+SAID = set()
+
+
+def _say_once(line):
+    if line not in SAID:
+        SAID.add(line)
+        print(line, file=sys.stderr)
 
 
 def _split_stacked(conn, now):
@@ -638,37 +662,57 @@ def _split_stacked(conn, now):
     row per ask. The newest ask keeps the row, its id, key and run. Each older ask gets a new row and id, with the
     row's state, snooze time, thread, times, schedule and told marks. A closed row stays as it is. The stack kept one
     set of times for all its asks, and only the newest ask's run, so each split row says so in its detail. A row with
-    one ask is left alone, so the pass may run any number of times. Return the ids it made."""
+    one ask is left alone, so the pass may run any number of times. A row it cannot split, such as one with an ask
+    that is not words, stays as it is, whole, and is said once. Return the ids it made."""
     made = []
     for row in conn.execute("SELECT * FROM items WHERE kind = 'decision' AND state IN ('open', 'snoozed') AND "
                             "request LIKE '[%'").fetchall():
         asks = _asks_of(row)
-        if len(asks) < 2:
+        if len(asks) < 2 or row["id"] in UNSPLIT:
             continue
-        report = row["detail"].partition("\n\n")[2] if row["detail"].startswith(ASKS_HEAD + "\n") else row["detail"]
-        filed = datetime.fromtimestamp(row["created"]).strftime("%Y-%m-%d %H:%M")
-        note = (f"Split on {datetime.fromtimestamp(now).strftime('%Y-%m-%d')} from item {row['id']}, which held "
-                f"{len(asks)} asks of this thread. That item kept one set of times for all of them: it was filed "
-                f"{filed}, so this ask came then or later. The report below is the latest on that item, and may be "
-                "about another of its asks.")
-        for at, ask in enumerate(asks):
-            detail = "\n\n".join(part for part in (note, report) if part)
-            if at == 0:
-                conn.execute("UPDATE items SET summary = ?, detail = ?, request = NULL, cut = ? WHERE id = ?",
-                             (ask, detail, int(summary_cut(ask)), row["id"]))
-                continue
-            key = f"{row['source_key']}:split:{at}:{now!r}"  # Unique even when a rollback stacked it again.
-            item_id = _allocate_id(conn, key)
-            conn.execute(
-                "INSERT INTO items (id, kind, source_key, state, summary, detail, machine, thread, parent_thread, "
-                "project, run, request, pr, created, updated, seen, offered, asked_at, snoozed_until, provisional, "
-                "observed_at, checkin_count, checkin_from, cut) VALUES (?, 'decision', ?, ?, ?, ?, ?, ?, ?, ?, '', "
-                "NULL, NULL, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
-                (item_id, key, row["state"], ask, detail, row["machine"], row["thread"], row["parent_thread"],
-                 row["project"], row["created"], row["updated"], row["seen"], row["offered"], row["asked_at"],
-                 row["snoozed_until"], row["observed_at"], row["checkin_count"], row["checkin_from"],
-                 int(summary_cut(ask))))
-            made.append(item_id)
+        conn.execute("SAVEPOINT split_row")
+        try:
+            made += _split_row(conn, row, asks, now)
+            conn.execute("RELEASE split_row")
+        except (sqlite3.IntegrityError, sqlite3.InterfaceError, ValueError, TypeError) as exc:  # This row's alone.
+            # A stop or a busy file is no fault of the row: it ends the whole pass, which the next open runs again.
+            conn.execute("ROLLBACK TO split_row")
+            conn.execute("RELEASE split_row")
+            UNSPLIT.add(row["id"])
+            _say_once(f"mailbox: item {row['id']} holds asks the split cannot make rows of ({type(exc).__name__}), "
+                      "so it stays one item, as it was.")
+    return made
+
+
+def _split_row(conn, row, asks, now):
+    """Split one stacked row, as _split_stacked says. Return the ids it made."""
+    made = []
+    if any(not isinstance(ask, str) or not ask.strip() for ask in asks):
+        raise ValueError("an ask that is not words")
+    report = row["detail"].partition("\n\n")[2] if row["detail"].startswith(ASKS_HEAD + "\n") else row["detail"]
+    filed = datetime.fromtimestamp(row["created"]).strftime("%Y-%m-%d %H:%M")
+    note = (f"Split on {datetime.fromtimestamp(now).strftime('%Y-%m-%d')} from item {row['id']}, which held "
+            f"{len(asks)} asks of this thread. That item kept one set of times for all of them: it was filed "
+            f"{filed}, so this ask came then or later. The report below is the latest on that item, and may be "
+            "about another of its asks.")
+    for at, ask in enumerate(asks):
+        detail = "\n\n".join(part for part in (note, report) if part)
+        if at == 0:
+            conn.execute("UPDATE items SET summary = ?, detail = ?, request = NULL, cut = ? WHERE id = ?",
+                         (ask, detail, int(summary_cut(ask)), row["id"]))
+            continue
+        key = f"{row['source_key']}:split:{at}:{now!r}"  # Unique even when a rollback stacked it again.
+        item_id = _allocate_id(conn, key)
+        conn.execute(
+            "INSERT INTO items (id, kind, source_key, state, summary, detail, machine, thread, parent_thread, "
+            "project, run, request, pr, created, updated, seen, offered, asked_at, snoozed_until, provisional, "
+            "observed_at, checkin_count, checkin_from, cut) VALUES (?, 'decision', ?, ?, ?, ?, ?, ?, ?, ?, '', "
+            "NULL, NULL, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+            (item_id, key, row["state"], ask, detail, row["machine"], row["thread"], row["parent_thread"],
+             row["project"], row["created"], row["updated"], row["seen"], row["offered"], row["asked_at"],
+             row["snoozed_until"], row["observed_at"], row["checkin_count"], row["checkin_from"],
+             int(summary_cut(ask))))
+        made.append(item_id)
     return made
 
 
@@ -680,8 +724,8 @@ def _single_asks(conn, target):
     def due():
         if "cut" not in {row[1] for row in conn.execute("PRAGMA table_info(items)")}:
             return True
-        return any(len(_asks_of(row)) > 1 for row in conn.execute(
-            "SELECT summary, request FROM items WHERE kind = 'decision' AND state IN ('open', 'snoozed') AND "
+        return any(len(_asks_of(row)) > 1 and row["id"] not in UNSPLIT for row in conn.execute(
+            "SELECT id, summary, request FROM items WHERE kind = 'decision' AND state IN ('open', 'snoozed') AND "
             "request LIKE '[%'").fetchall())
     if not due():
         return
@@ -753,7 +797,7 @@ def _observe_in_tx(
     slot = kind == "decision" and resolved_machine and clean_thread
     if slot:  # One row per ask, and a proven repeat joins its row. A threadless decision never joins another.
         found = _decision_slot(conn, clean_summary, detail, resolved_machine, clean_thread, clean_parent, clean_project,
-                               run, obs_at)
+                               run, obs_at, (request_data or {}).get("ask") if isinstance(request_data, dict) else None)
         if found is not None:
             return found
 
@@ -792,8 +836,10 @@ def _observe_in_tx(
             max(existing["seen"] or 0.0, seen_ts) if seen_ts is not None else existing["seen"]
         )
         # Never change state, snooze, answer, resolution, closed_at, asked_at, offered, or created.
+        if "cut" in existing.keys() and existing["summary"] != clean_summary:  # The old cut's mark goes with its words.
+            conn.execute("UPDATE items SET cut = 0 WHERE id = ?", (existing["id"],))
         conn.execute(
-            "UPDATE items SET summary = ?, cut = 0, detail = ?, parent_thread = ?, project = ?, run = ?, "
+            "UPDATE items SET summary = ?, detail = ?, parent_thread = ?, project = ?, run = ?, "
             "request = ?, pr = ?, seen = ?, updated = ?, observed_at = ? WHERE id = ?",
             (
                 clean_summary,
@@ -932,12 +978,12 @@ def revise(item_id, summary, detail=None, *, now=None, path=None):
             row = conn.execute("SELECT * FROM items WHERE id = ?", (str(item_id).strip(),)).fetchone()
             if row is None:
                 raise NotFound(f"No mailbox item {item_id}.")
+            if "cut" in row.keys() and _one_line(summary):  # The old cut's mark goes with its words.
+                conn.execute("UPDATE items SET cut = 0 WHERE id = ?", (row["id"],))
             conn.execute(
-                "UPDATE items SET summary = ?, cut = cut AND ? = '', detail = COALESCE(?, detail), updated = ?, "
-                "observed_at = ? WHERE id = ?",
-                (_one_line(summary) or row["summary"], _one_line(summary),
-                 None if detail is None else _whole_detail(detail), max(row["updated"], ts),
-                 max(row["observed_at"], ts), row["id"]),
+                "UPDATE items SET summary = ?, detail = COALESCE(?, detail), updated = ?, observed_at = ? WHERE id = ?",
+                (_one_line(summary) or row["summary"], None if detail is None else _whole_detail(detail),
+                 max(row["updated"], ts), max(row["observed_at"], ts), row["id"]),
             )
             return _row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (row["id"],)).fetchone())
 
@@ -1154,18 +1200,29 @@ def closes_named(text):
     return list(dict.fromkeys(re.findall(r"mb-[0-9a-z]+", found[1]))) if found else []
 
 
+CLOSES_ANYWHERE = re.compile(r"closes\W{0,4}\s*[:\-]?[^\n]*?\bmb-[0-9a-z]{4,}", re.I)
+
+
 def closes_unread(text):
-    """Whether a send's last line starts as a Closes line but does not match it, so it names nothing."""
-    last = str(text or "").rstrip().rpartition("\n")[2].strip()
-    return last.lower().startswith("closes") and not closes_named(text)
+    """Whether a send holds a Closes line with an item id, or a last line that starts as one, that is not the plain
+    last line closes_named reads, such as **Closes: mb-1a2b**, a quoted or listed one, or one above a sign-off. It
+    names nothing."""
+    text = str(text or "")
+    last = text.rstrip().rpartition("\n")[2].strip()
+    return not closes_named(text) and (bool(CLOSES_ANYWHERE.search(text)) or last.lower().startswith("closes"))
 
 
-def strike(ids, thread, text, *, now=None, path=None):
+HANDOFF_CLOSE = f"closed by {OWNER}'s handoff to its thread"
+
+
+def strike(ids, machine, thread, text, *, send=None, now=None, path=None):
     """Close the items a landed send of the owner's own turn named, in one transaction. An id closes when it is an open
-    or snoozed item of the send's thread, of a child of that thread, or of no thread, and of a kind the owner answers
-    through Rook. It closes as answered, with text as the owner's answer, by the owner's handoff. Any other id closes
-    nothing. Return {id: "closed", "unknown", "closed already", "another thread" or "answered in T3"}. A second call
-    with the same ids closes nothing more and changes no answer."""
+    or snoozed decision, review or reminder of the send's thread, or of a child of that thread, on the send's machine,
+    or of no thread. It closes as answered, with text as the owner's answer, by the owner's handoff. Any other id
+    closes nothing. Return {id: why}: "closed"; "unknown"; "closed already"; "another thread", which a grandchild's
+    ask is too; "question" or "waits in T3", which T3 closes; or "pull request", which GitHub closes. send is the
+    send journal's (client, key): its names are cleared in the same transaction, so a stop can never leave items
+    closed while the journal still owes their close. A second call changes nothing."""
     ts = float(time.time() if now is None else now)
     said = _short_answer(text or "Sent to its thread.")
     target = _db_path(path)
@@ -1178,18 +1235,23 @@ def strike(ids, thread, text, *, now=None, path=None):
                     found[item_id] = "unknown"
                 elif row["state"] in CLOSED_STATES:
                     found[item_id] = "closed already"
-                elif row["kind"] in ("question", "needs", "pr") or _is_permission(row["kind"],
-                                                                                   _decode_request(row["request"])):
-                    found[item_id] = "answered in T3"
-                elif row["thread"] and thread not in (row["thread"], row["parent_thread"]):
+                elif row["kind"] == "pr":
+                    found[item_id] = "pull request"
+                elif row["kind"] == "question":
+                    found[item_id] = "question"
+                elif row["kind"] == "needs" or _is_permission(row["kind"], _decode_request(row["request"])):
+                    found[item_id] = "waits in T3"
+                elif row["thread"] and (thread not in (row["thread"], row["parent_thread"])
+                                        or row["machine"] and machine and row["machine"] != machine):
                     found[item_id] = "another thread"
                 else:
                     conn.execute(
                         "UPDATE items SET state = 'answered', answer = ?, resolution = ?, snoozed_until = NULL, "
                         "closed_at = ?, updated = ?, observed_at = ? WHERE id = ?",
-                        (said, settings.render(f"closed by {OWNER}'s handoff to its thread"), ts, ts,
-                         max(row["observed_at"], ts), item_id))
+                        (said, settings.render(HANDOFF_CLOSE), ts, ts, max(row["observed_at"], ts), item_id))
                     found[item_id] = "closed"
+            if send:  # The send journal's own row, in the same file.
+                conn.execute("UPDATE sends SET closes = NULL WHERE client = ? AND key = ?", send)
     return found
 
 
@@ -1858,12 +1920,11 @@ def format_list(
     failed_sources=None,
     held_count=0,
     show_all=False,
-    details=False,
     snoozed_count=0,
 ):
-    """Format mailbox items grouped by priority, plus focus and source error lines. details adds each item's
-    short description under its line, for relay.py mailbox list. snoozed_count names how many snoozed items wait, so
-    a mailbox of snoozed items never looks empty."""
+    """Format mailbox items grouped by priority, plus focus and source error lines: each item's words, whole, with its
+    id, and no detail, which relay.py mailbox show gives. snoozed_count names how many snoozed items wait, so a
+    mailbox of snoozed items never looks empty."""
     ts = float(time.time() if now is None else now)
     sections = []
     if focus:
@@ -1874,8 +1935,7 @@ def format_list(
     for index, title in enumerate(GROUP_TITLES):
         rows = grouped[index]
         if rows:
-            lines = [format_line(item, ts, failed_sources=failed_sources, show_state=show_all)
-                     + (format_description(item) if details else "") for item in rows]
+            lines = [format_line(item, ts, failed_sources=failed_sources, show_state=show_all) for item in rows]
             sections.append(f"{title} ({len(rows)}):\n" + "\n".join(lines))
     if not item_list:
         if focus and not show_all:
@@ -2062,8 +2122,15 @@ def _run_check_body(root, now, relay_script):
             return observe("decision", summary, machine="oak", thread=thread, run=run, observed_at=now + at, path=db_fold)
         d_known = dec("Use SQLite?", 0, "run:1")
         d_reword = dec("Importer: Use SQLite?", 1, "run:1")
-        assert d_known["id"] == d_reword["id"] and d_reword["summary"] == "Importer: Use SQLite?", d_reword
+        assert d_known["id"] == d_reword["id"] and d_reword["summary"] == "Use SQLite?", d_reword  # Words kept.
         assert (d_known["ask"], d_reword["ask"], d_reword["provisional"]) == ("new", "repeat", False)
+        # The same run read again after its thread was renamed to a name that holds ": ": the ask's own words join it.
+        first_name = observe("decision", "Build: fable: Ship it?", machine="oak", thread="t-name", run="run:7",
+                             request={"ask": "Ship it?"}, observed_at=now, path=db_fold)
+        renamed = observe("decision", "The Fable build thread: Ship it?", machine="oak", thread="t-name", run="run:7",
+                          request={"ask": "Ship it?"}, observed_at=now + 1, path=db_fold)
+        assert renamed["id"] == first_name["id"] and renamed["ask"] == "repeat", renamed
+        assert renamed["summary"] == "Build: fable: Ship it?", renamed  # Once filed, an ask's words never change.
         d_other = dec("Use SQLite or JSON?", 2, "run:1")  # Same run, other words: not proven the same, so apart.
         d_unk = dec("Ship tonight?", 3)
         d_known2 = dec("Ship tonight?", 4, "run:2")  # The finish of the tell's own run, in its words: the same ask.
@@ -2071,7 +2138,7 @@ def _run_check_body(root, now, relay_script):
         assert d_known2["id"] == d_unk["id"] and d_known2["ask"] == "repeat" and d_known2["run"] == "run:2"
         assert len({d_known["id"], d_other["id"], d_unk["id"], d_again["id"]}) == 4 and d_again["ask"] == "new"
         assert [(item["summary"], item["request"]) for item in items(path=db_fold, now=now + 3605)
-                if item["thread"] == "t-dec"] == [("Importer: Use SQLite?", None), ("Use SQLite or JSON?", None),
+                if item["thread"] == "t-dec"] == [("Use SQLite?", None), ("Use SQLite or JSON?", None),
                                                   ("Ship tonight?", None), ("Ship tonight?", None)]
 
         # 5a. Tells and the watcher, as relay.py mailbox add and Rook both file them.
@@ -2237,7 +2304,24 @@ def _run_check_body(root, now, relay_script):
         again = sorted(item["summary"] for item in items(states=("snoozed", "open"), path=db_old, now=now + 300)
                        if item["thread"] == "t-old")
         assert again == sorted(["T: Newer?", "T: Ship it?", cut_words, "T: Newest?", "T: Keep it?", "T: Alone?"]), again
-        # A list of snoozed items never looks empty.
+        # A stacked row the pass cannot split, such as one with an ask that is not words, stays as it was, and every
+        # other row splits. The mailbox opens all the same, and the row says why once.
+        db_odd = root / "odd/mailbox.db"
+        observe("reminder", "x", observed_at=now, path=db_odd)
+        with _connect(db_odd) as conn:
+            for item_id, asks in (("mb-o1", [None, "T: Real ask?"]), ("mb-o2", ["T: Fine one?", "T: Fine two?"])):
+                conn.execute(
+                    "INSERT INTO items (id, kind, source_key, state, summary, detail, machine, thread, request, "
+                    "created, updated, observed_at) VALUES (?, 'decision', ?, 'open', ?, '', 'oak', 't-odd', ?, ?, ?, ?)",
+                    (item_id, f"decision:odd:{item_id}", "T: stacked (+1 earlier)", json.dumps(asks), now, now, now))
+        import io
+        from contextlib import redirect_stderr
+        said = io.StringIO()
+        with redirect_stderr(said):
+            odd = {item["id"]: item for item in items(path=db_odd, now=now) if item["thread"] == "t-odd"}
+            items(path=db_odd, now=now)
+        assert odd["mb-o1"]["request"] == [None, "T: Real ask?"] and len(odd) == 3, odd
+        assert said.getvalue().count("mb-o1 holds asks the split cannot make rows of") == 1, said.getvalue()        # A list of snoozed items never looks empty.
         assert format_list([], now=now, snoozed_count=2).endswith("No open items in the mailbox.\n\nPlus 2 snoozed items.")
 
         # 5b. A Herdr agent's wait reads as Herdr's, and sync never asks t3 thread show about it.
@@ -2267,10 +2351,10 @@ def _run_check_body(root, now, relay_script):
         snooze(u1["id"], until=now + 3600, now=now + 5, path=db_up)
         observe("decision", "Ops: Deploy now?", machine="oak", thread="t-u", run="r1", observed_at=now + 10, path=db_up)
         u1_after = get(u1["id"], now=now + 11, path=db_up)
-        assert u1_after["state"] == "snoozed" and u1_after["snoozed_until"] == now + 3600 and u1_after["summary"] == "Ops: Deploy now?"
+        assert u1_after["state"] == "snoozed" and u1_after["snoozed_until"] == now + 3600 and u1_after["summary"] == "Deploy now?"
         # Older observation rejected completely.
         observe("decision", "Stale: Deploy now?", machine="oak", thread="t-u", run="r1", observed_at=now + 2, path=db_up)
-        assert get(u1["id"], now=now + 12, path=db_up)["summary"] == "Ops: Deploy now?"
+        assert get(u1["id"], now=now + 12, path=db_up)["summary"] == "Deploy now?"
         # Dismissed PR stays dismissed after 35 days and fresh updatedAt, reopens only via wake/reopen.
         pr_item = observe("pr", "Old PR", pr="mariusflorescu/pstack-t3#1", observed_at=now, path=db_up)
         dismiss(pr_item["id"], "ignore", now=now + 1, path=db_up)
@@ -2707,13 +2791,15 @@ def _run_check_body(root, now, relay_script):
         long_item = observe("reminder", long_words, detail="word " * 1000 + "end", observed_at=now, path=db_text)
         assert long_item["summary"] == long_words and long_item["detail"] == ("word " * 1000 + "end").strip()
         assert not long_item["cut"] and len(long_words) > 5000
-        # The list prints the whole detail under each title, on one line.
-        listed = format_list([get(long_item["id"], path=db_text)], now=now, details=True)
-        title_line, description = listed.splitlines()[1:3]
+        # A list shows each item's words whole, with its id, and no detail. show gives the whole item.
+        listed = format_list([get(long_item["id"], path=db_text)], now=now)
+        title_line = listed.splitlines()[1]
         assert long_words in title_line and title_line.endswith(f" [id {long_item['id']}]"), title_line
-        assert not title_line.startswith(f"- {long_item['id']}") and description == "  " + "word " * 1000 + "end"
+        assert not title_line.startswith(f"- {long_item['id']}") and "word word" not in listed, listed
+        assert format_item(get(long_item["id"], path=db_text)).endswith("detail:\n" + "word " * 1000 + "end")
         assert "\n  " not in format_list([long_item], now=now)  # The context lines stay one line per item.
-        # A later observation of the same source improves the text and changes nothing else.
+        # A later observation of the same source brings its newer report and changes nothing else: the ask's words stay
+        # as filed.
         d1 = observe("decision", "t-q: Ship?", detail="Old.", machine="oak", thread="t-q", run="r1", observed_at=now,
                      path=db_text)
         snooze(d1["id"], until=now + 3600, now=now + 1, path=db_text)
@@ -2721,7 +2807,7 @@ def _run_check_body(root, now, relay_script):
         before = get(d1["id"], path=db_text)
         d2 = observe("decision", "Importer: Ship?", detail="Tested: all.\nLinks: https://x", machine="oak",
                      thread="t-q", run="r1", observed_at=now + 3, path=db_text)
-        assert (d2["summary"], d2["detail"]) == ("Importer: Ship?", "Tested: all.\nLinks: https://x")
+        assert (d2["summary"], d2["detail"]) == ("t-q: Ship?", "Tested: all.\nLinks: https://x")
         assert all(d2[key] == before[key] for key in ("id", "state", "snoozed_until", "asked_at", "answer",
                                                       "checkin_count", "checkin_from", "created", "offered"))
         # Sync names a waiting thread and its kind, and never replaces a richer detail the watcher stored.

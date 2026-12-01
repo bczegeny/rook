@@ -797,8 +797,11 @@ class Journal:
                     work=None, closes=None):
         """A send to a T3 thread, seen as its tool call starts, with the work entry Rook linked it to. A row relay.py
         wrote first keeps its brief. closes is {"ids": [...], "answer": "..."} for a send of the owner's own turn that
-        names mailbox items, written in the same transaction."""
+        names mailbox items, written in the same transaction. A send again under the key of one that failed is a new
+        send: its row opens again, so its outcome and its names count."""
         with self.lock, self.transaction():
+            self.conn.execute("UPDATE sends SET outcome = NULL, result = NULL, settled = NULL, told = NULL WHERE "
+                              "client = ? AND key = ? AND outcome = 'failed'", (self.client, key))
             intend(self.conn, self.client, key, tool, machine, thread, conversation=conversation, turn=turn,
                    description=description, text_digest=None if text is None else digest(text), project=project,
                    work=work)
@@ -828,11 +831,8 @@ class Journal:
 
     def closes_due(self):
         """The landed sends whose named items have not closed yet."""
-        return self.read("SELECT key, thread, closes FROM sends WHERE client = ? AND outcome = 'landed' AND closes IS "
-                         "NOT NULL ORDER BY id", (self.client,))
-
-    def closes_done(self, key):
-        self.write("UPDATE sends SET closes = NULL WHERE client = ? AND key = ?", (self.client, key))
+        return self.read("SELECT key, machine, thread, closes FROM sends WHERE client = ? AND outcome = 'landed' AND "
+                         "closes IS NOT NULL ORDER BY id", (self.client,))
 
     def send_told(self, key, outcome):
         self.write("UPDATE sends SET told = ? WHERE client = ? AND key = ?", (outcome, self.client, key))
@@ -847,7 +847,9 @@ class Journal:
             self.conn.execute("UPDATE sends SET outcome = coalesce(told, 'unknown'), settled = ?, brief = NULL, "
                               "closes = NULL WHERE client = ? AND outcome IS NULL AND at < ?",
                               (now, self.client, now - SEND_RETRY_SECONDS))
-            self.conn.execute("DELETE FROM sends WHERE client = ? AND settled < ?", (self.client, now - SEND_KEEP_SECONDS))
+            # A landed send whose named items could not close yet stays until they do.
+            self.conn.execute("DELETE FROM sends WHERE client = ? AND settled < ? AND closes IS NULL",
+                              (self.client, now - SEND_KEEP_SECONDS))
         return untold
 
     def roster(self):
