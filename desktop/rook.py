@@ -2075,6 +2075,11 @@ def item_ids(entries):
     return ids
 
 
+def late_recap_note(item):
+    """Whether a queued (event, text, *extra) is the note a late startup refresh sent: its flag rides in extra."""
+    return any(isinstance(part, dict) and part.get("recap") for part in item[2:])
+
+
 def held_since(at):
     """When a held item came in: the clock today, with the day and date before it on any other day."""
     same_day = time.strftime("%Y%m%d", time.localtime(at)) == time.strftime("%Y%m%d", time.localtime())
@@ -2182,7 +2187,7 @@ def waiting_block(items, now, title=None, unread=None, from_start=False, start_f
     render = relay.settings.render
     failed = {**(start_failed or {}), **(unread or {})}  # Each source a read failed on, for the items' own marks.
     if from_start:
-        lines = [render("The mailbox could not be read just now. The read for this startup report found ")
+        lines = [render("The mailbox could not be read just now. The startup refresh found ")
                  + (render(f"every item that waited on {OWNER}:") if items else render(f"nothing waiting on {OWNER}."))]
         lines += [waiting_line(item, now, title, failed) for item in items]
     elif items is None:
@@ -2616,7 +2621,6 @@ class Companion:
     focus_was = None  # The focus lock as Rook last saw it, so the owner hears what waited when it ends.
     shows_held = ()  # (time, item) of threads' shows a focus held. Their kept entries stay in inbox.json.
     recap = None  # The startup refresh of the mailbox, started at once by run().
-    recap_note = None  # The text of the note a late refresh queued, so its turn is known as the report's.
     prefs_stamp = None  # Last stat stamp of MODEL_PREFERENCES sent in this agent session, or None before launch.
     stream_prefix = None  # The first sentence already queued from the open text block.
     stream_ended = None  # The end report of that first sentence if it finished before the paragraph closed.
@@ -3591,7 +3595,7 @@ class Companion:
             self.emit_turn_timing(timing)
 
     async def submit(self, text, label="Images: none.", shots=(), source=None, note=None, timing=None,
-                     inbox_entries=(), turn=None, client=None, listed=LIST_UNREAD):
+                     inbox_entries=(), turn=None, client=None, listed=LIST_UNREAD, recap_turn=False):
         """Send one turn to Claude. source names who it came from, and the replay labels it by that alone: only
         "spoken" and "typed" are the owner. A turn with no source is never taken for their words. note is one more first
         line for this turn only, such as when a held turn came in. client is the device that sent it, such as
@@ -3816,8 +3820,8 @@ class Companion:
         roster, from_start = getattr(self, "roster", None), False
         recap = self.recap.result() if self.recap and self.recap.done() and not self.recap.cancelled() else None
         # The startup report's own turn, or the note that follows a late refresh: its read stands in, with words.
-        startup = report is not None or source == "startup" or any(
-            entry[1] == "startup" or entry[2] == self.recap_note for entry in inbox_entries)
+        startup = report is not None or source == "startup" or recap_turn or any(
+            entry[1] == "startup" for entry in inbox_entries)
         if listed is None and recap and startup:
             listed, from_start = recap[0], True
         # What the startup refresh could not read: all of it in the report's turn, and in any other turn each machine
@@ -8539,12 +8543,12 @@ class Companion:
         except TimeoutError:
             return
         if (recap := self.recap.result()) and (part := self.recap_text(recap))[1]:
-            # Requeue skips inbox.json: a restart runs its own refresh instead of replaying a stale list. Its turn knows
-            # the note by its text, so the refresh's read stands in when the list cannot be read then.
-            self.recap_note = ("Your mailbox finished its refresh after your startup report.\n" f"{part[0]}\n"
-                               + relay.settings.render(f"Tell {OWNER} in a sentence or two only what your report "
-                                                       "missed. When it missed nothing, answer exactly PASS."))
-            self.inbox.requeue(time.time(), ("status", self.recap_note))
+            # Requeue skips inbox.json: a restart runs its own refresh instead of replaying a stale list. Its flag lets
+            # the refresh's read stand in when the list cannot be read on its turn.
+            self.inbox.requeue(time.time(), ("status", "Your mailbox finished its refresh after your startup report.\n"
+                                             f"{part[0]}\n" + relay.settings.render(
+                                                 f"Tell {OWNER} in a sentence or two only what your report missed. When "
+                                                 "it missed nothing, answer exactly PASS."), {"recap": True}))
 
     async def deliver(self):
         """Give Claude the startup turn and each unprompted message in order, only while the owner is there and not using
@@ -8955,7 +8959,8 @@ class Companion:
             kind = "back" if back and not back[2] else "batch"  # The end of a hold is told as messages that waited.
             try:
                 await self.submit(text, relay.settings.render(LABELS[kind]), source=kind, note=told,
-                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch], listed=listed)
+                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch], listed=listed,
+                                  recap_turn=any(map(late_recap_note, (item for _, item in batch))))
             except Exception as exc:  # Nothing was handed over: the batch comes back whole, in order, the back turn too.
                 self.log("deliver_error", item="batch", error=repr(exc))
                 self.loop.call_later(RETRY_SECONDS, lambda: [self.inbox.requeue(*entry) for entry in batch])
@@ -9157,7 +9162,8 @@ class Companion:
             if (stop := self.handing_over(event, media.is_urgent(event, text, extra))) is not None:  # After both reads.
                 return stop
             await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed,
-                              inbox_entries=[(arrived, event, text)] if arrived is not None else ())
+                              inbox_entries=[(arrived, event, text)] if arrived is not None else (),
+                              recap_turn=late_recap_note((event, text, *extra)))
             if event == "startup" and extra:
                 self.carry(extra[0], notices=extra[1], work_ids=extra[2] if len(extra) > 2 else ())
             elif event == "inbox":

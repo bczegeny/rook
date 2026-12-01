@@ -6314,7 +6314,7 @@ def check_mailbox():
             mailbox.waiting = real_waiting
         assert f"Report only these items from it: {rem_words['id']}." in sent[-1], sent[-1]
         assert f"Renew the domain. [id {rem_words['id']}]" in whole[-1], whole[-1]
-        assert "The mailbox could not be read just now. The read for this startup report found " in whole[-1], whole[-1]
+        assert "The mailbox could not be read just now. The startup refresh found " in whole[-1], whole[-1]
         await agent(result("Back online. Renew the domain.\n\nDetails."))
         await hear()
         mailbox.done(rem_words["id"])
@@ -6327,7 +6327,7 @@ def check_mailbox():
             mailbox.waiting = real_waiting
         assert relay.settings.render(f"The mailbox could not be read just now, so this turn has no list of what waits on "
                                      f"{OWNER}. An earlier list may be out of date.") in whole[-1], whole[-1]
-        assert "Renew the domain." not in whole[-1] and "startup report found" not in whole[-1], whole[-1]
+        assert "Renew the domain." not in whole[-1] and "startup refresh found" not in whole[-1], whole[-1]
         await agent(result("Nothing new.\n\nDetails."))
         await hear()
         # 17i. A startup under a focus reports its related open items and still counts the others, as before.
@@ -7139,7 +7139,7 @@ def check_mailbox():
         c.recap.set_result(([later], {}, None))
         await c.late_recap()
         arrived, item = c.inbox.get_nowait()
-        assert item[0] == "status" and item[1] == c.recap_note, item
+        assert item[0] == "status" and item[2:] == ({"recap": True},), item
         mailbox.waiting = unreadable  # As in 17h.
         try:
             with contextlib.redirect_stderr(io.StringIO()):
@@ -7147,8 +7147,19 @@ def check_mailbox():
         finally:
             mailbox.waiting = real_waiting
         assert f"Renew the passport. [id {later['id']}]" in whole[-1], whole[-1]
-        assert "The read for this startup report found every item" in whole[-1], whole[-1]
+        assert "The startup refresh found every item" in whole[-1], whole[-1]
         await agent(result("Your report missed the passport.\n\nDone."))
+        await hear()
+        # In a batch with other news, the note still keeps its words, and the words say only what is true there.
+        mailbox.waiting = unreadable
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                await c.hand_over_batch([(arrived, item), (time.time(), ("status", "The backup finished."))])
+        finally:
+            mailbox.waiting = real_waiting
+        assert "The backup finished." in whole[-1] and f"Renew the passport. [id {later['id']}]" in whole[-1], whole[-1]
+        assert "The startup refresh found every item" in whole[-1] and "this startup report" not in whole[-1], whole[-1]
+        await agent(result("PASS"))
         await hear()
         mailbox.done(later["id"])
         # A machine the startup refresh could not read shows in the owner's turn until a scan reads it.
