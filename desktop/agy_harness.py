@@ -587,11 +587,13 @@ class Antigravity(Harness):
                "is_error": False, "errors": []}
 
     def turn_line(self, began, first, usage):
-        """One journal line a turn: speed and size, never content. A slowdown shows here before the owner feels it."""
+        """One journal line a turn: speed and size, never content. A slowdown shows here before the owner feels it.
+        A turn whose uncached input is over half the context is tagged cache cold, so a prompt-cache miss stands out."""
+        cold = "; cache cold" if self.context and (usage.get("inputTokens") or 0) > self.context / 2 else ""
         print(f"antigravity: turn {round(time.monotonic() - began, 1)} s, first output "
               f"{'none' if first is None else round(first, 1)} s; context {self.context} tokens; input "
               f"{usage.get('inputTokens')}, cached {usage.get('cachedReadTokens')}, thinking {usage.get('thoughtTokens')}, "
-              f"output {usage.get('outputTokens')}", file=sys.stderr)
+              f"output {usage.get('outputTokens')}{cold}", file=sys.stderr)
 
     def flush(self):
         """What Rook's side asked for since the last message: cards taken back, and a held turn to end."""

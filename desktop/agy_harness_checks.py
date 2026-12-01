@@ -480,6 +480,12 @@ def check():
     with contextlib.redirect_stderr(journal):
         assert [m["user_message_uuids"] for m in agy.flush() if m["type"] == "result"] == [["silent"]]
     assert journal.getvalue().count("antigravity: turn") == 1  # The held turn gets its line too.
+    journal, context, agy.context = io.StringIO(), agy.context, 120000
+    with contextlib.redirect_stderr(journal):  # Uncached input over half the context is a cold prompt cache.
+        for uncached in (4553, 60001):
+            agy.turn_line(time.monotonic(), None, {"inputTokens": uncached, "cachedReadTokens": 1000})
+    agy.context = context
+    assert [line.endswith("cache cold") for line in journal.getvalue().splitlines()] == [False, True], journal.getvalue()
     out({"id": agy.open[-1], "result": {"stopReason": "end_turn"}})
     # Fix 4: a wake whose first step only calls a tool keeps the turn held until agy says something.
     hold("wake", "c14")
