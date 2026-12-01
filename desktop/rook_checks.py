@@ -7144,7 +7144,8 @@ def check_mailbox():
             real_one, real_turn, real_startup_mail = c.deliver_one, c.harness.turn, c.startup_mail
             state = {"run": None, "frames": [], "points": [], "target": None, "fault": None, "trace": None,
                      "traces": [], "snaps": [], "returns": [], "active": False, "startup_mail": 0, "drops": [],
-                     "locks": 0, "read_locked": False}
+                     "locks": 0, "read_locked": False, "reads": 0, "sleeps": 0, "calm_after": 1, "blip": False,
+                     "aborted": False, "after_abort": None, "handing": [], "plugin": False, "mic": False}
 
             def on_yield(code, offset, _):
                 if code not in watched or state["run"] is None or asyncio.current_task() is not state["run"]:
@@ -7155,6 +7156,15 @@ def check_mailbox():
                 point, state["frames"] = label(*state["frames"][0]), []
                 if point == "deliver:self.inbox.get":  # Idle between turns: not a point of a hand-over.
                     return
+                # Dev clears deliver_handing at the top of each pass with no await before it: only the blocked-watch read,
+                # the turn lock and what runs inside it, and a video hold's filing may wait while it is set.
+                if (c.deliver_handing and not c.turn_lock.locked() and point.startswith("deliver_one:") and point not in (
+                        "deliver_one:self.watcher.still_blocked", "deliver_one:self.turn_lock",
+                        "deliver_one:self.expire_video_hold")):
+                    state["handing"].append(point)
+                if point == "deliver_one:self.list_read" and state["aborted"] and state["after_abort"]:
+                    asyncio.get_running_loop().call_soon(state["after_abort"])  # During the read after the abort.
+                    state["after_abort"] = None
                 state["points"].append(point)
                 if state["trace"] is not None:
                     state["trace"].append(point)
@@ -7162,7 +7172,10 @@ def check_mailbox():
                     asyncio.get_running_loop().call_soon(interrupt, state["fault"])
 
             def interrupt(fault):
-                state["active"] = fault in ("key", "owner", "gap", "away")
+                state["active"] = fault in ("key", "owner", "gap", "away", "plugin", "mic")
+                state["plugin"], state["mic"] = fault == "plugin", fault == "mic"
+                if fault == "blip":  # Seen by the next check inside the turn lock only, which then aborts.
+                    c.recording = state["blip"] = True
                 if fault in ("dark", "hold"):
                     c.dark = {"since": time.time(), "until": None, "hold": fault == "hold"}
                 elif fault == "key":
@@ -7177,19 +7190,38 @@ def check_mailbox():
                     mailbox.waiting = unreadable
 
             def calm():  # A passing interruption passes once the turn waits for it.
-                state["active"] = False
+                state["active"] = state["plugin"] = state["mic"] = False
                 c.recording, c.spoke_at, c.last_key = False, None, time.monotonic()
                 c.pending_turns.discard("walk-owner")
 
             async def walk_sleep(delay, result=None):
                 if delay and state["active"] and asyncio.current_task() is state["run"]:
-                    calm()
+                    state["sleeps"] += 1
+                    if state["sleeps"] >= state["calm_after"]:
+                        calm()
                 return await real_sleep(0, result)
 
             def traced_delivery(*args, **kwargs):
                 if state["trace"] is not None and asyncio.current_task() is state["run"]:
                     state["trace"].append("check")
-                return real_delivery(*args, **kwargs)
+                answer = real_delivery(*args, **kwargs)
+                if state["blip"] and c.turn_lock.locked() and asyncio.current_task() is state["run"]:
+                    c.recording = state["blip"] = False  # Gone again: the next pass is clear.
+                    state["aborted"] = True
+                return answer
+
+            real_list_read, real_plugin, real_mic = c.list_read, c.plugin_hold, c.microphone_busy
+
+            async def counted_read():
+                if asyncio.current_task() is state["run"]:
+                    state["reads"] += 1
+                return await real_list_read()
+
+            async def plugin_hold():
+                return True if state["plugin"] else await real_plugin()
+
+            async def microphone_busy(*args):
+                return ["walk call"] if state["mic"] else await real_mic(*args)
 
             async def marked_agent(*_):  # ensure_agent is the first await inside the turn lock: the trace starts there.
                 if asyncio.current_task() is state["run"]:
@@ -7260,15 +7292,20 @@ def check_mailbox():
             def listing(text):  # The lines of a turn's list, as without_list takes them out.
                 return [line for line in text.split("\n") if line not in without_list(text).split("\n")]
 
-            async def walk_run(kind, target=None, fault=None, point=None, clean=()):
+            async def walk_run(kind, target=None, fault=None, point=None, clean=(), calm_after=1, after_abort=None):
                 state.update(run=None, frames=[], points=[], target=target, fault=fault, trace=None, traces=[],
-                             snaps=[], returns=[], active=False, startup_mail=0, drops=[], locks=0, read_locked=False)
+                             snaps=[], returns=[], active=False, startup_mail=0, drops=[], locks=0, read_locked=False,
+                             reads=0, sleeps=0, calm_after=calm_after, blip=False, aborted=False,
+                             after_abort=after_abort, handing=[], plugin=False, mic=False)
                 words, entries = make(kind)
                 if fault in ("slow", "stall"):  # Past dev's half second of media freshness, or the read's whole wait.
                     mailbox.waiting = slow_read(0.6 if fault == "slow" else MAILBOX_SECONDS + 0.3)
+                if target is None and fault in ("dark", "away", "key", "gap", "plugin", "mic"):
+                    interrupt(fault)  # A hold from the start, through several polls.
                 run = asyncio.create_task(c.deliver(), name="deliver")
                 state["run"] = run
-                ended, deadline = None, time.monotonic() + (6 if fault in ("slow", "stall") else 0.8)
+                # A bound only for a run that hangs: every run must settle, and one that does not is a problem.
+                ended, deadline = None, time.monotonic() + (10 if fault in ("slow", "stall") else 3)
                 while time.monotonic() < deadline:
                     await real_sleep(0.002)
                     if any(snap["source"] not in ("spoken", "typed") for snap in state["snaps"]) and not c.deliver_head:
@@ -7284,6 +7321,23 @@ def check_mailbox():
                 state["run"] = None
                 sent = [snap["text"] for snap in state["snaps"] if snap["source"] not in ("spoken", "typed")]
                 found, where = [], f"{kind}, {fault or 'clean'} at point {target}"
+                if ended is None:
+                    found.append(f"{where}: the run did not settle")
+                if state["handing"]:
+                    found.append(f"{where}: deliver_handing was set during {sorted(set(state['handing']))}")
+                if fault is None and state["reads"] != 1:  # A turn that goes on its first pass reads the list once.
+                    found.append(f"{where}: {state['reads']} list reads for a turn that went on its first pass")
+                if target is None and fault in ("dark", "away", "key", "gap", "plugin", "mic"):
+                    want = 0 if fault == "dark" else 1  # Dark holds it before deliver_one; the rest read only to go.
+                    if state["reads"] != want or fault != "dark" and state["sleeps"] < calm_after:
+                        found.append(f"{where}: {state['reads']} list reads across {state['sleeps']} polls of a hold")
+                if after_abort is not None:  # Dev's result: his turn takes it along, or the stop settles it.
+                    taken = "along" in [got for _, got, _, _ in state["returns"]] or any(
+                        text == words for _, text in state["drops"])  # Taken along, or settled by the stop.
+                    if not state["aborted"] or sent or not taken:
+                        found.append(f"{where}: after an abort, the read let it go as its own turn "
+                                     f"(aborted {state['aborted']}, sent {len(sent)}, returns "
+                                     f"{[got for _, got, _, _ in state['returns']]}, {ended})")
                 for snap in state["snaps"]:
                     if snap["source"] in ("spoken", "typed"):
                         continue
@@ -7344,6 +7398,7 @@ def check_mailbox():
                 mailbox.waiting = real_waiting
                 c.dark, c.dark_held, c.dark_ended = None, [], None
                 calm()
+                c.stamp = None
                 if c.pending_turns:
                     await agent(result("PASS"))
                     await hear()
@@ -7376,6 +7431,7 @@ def check_mailbox():
                 mon.set_local_events(tool, code, mon.events.PY_YIELD)
             globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = traced_delivery, 0.001, walk_sleep
             c.deliver_one, c.ensure_agent, c.startup_mail, c.inbox.done = one, marked_agent, startup_mail, done
+            c.list_read, c.plugin_hold, c.microphone_busy = counted_read, plugin_hold, microphone_busy
             c.harness.turn = turn
             c.present = lambda path, title, source=None: real_sleep(0, {"ok": True})
             try:
@@ -7396,6 +7452,27 @@ def check_mailbox():
                             found, _, _ = await walk_run(kind, None, fault)
                             runs += 1
                             problems += found
+                    for fault in ("dark", "away", "key", "gap", "plugin", "mic"):  # Holds across several polls.
+                        found, _, _ = await walk_run("watch", None, fault, calm_after=5)
+                        runs += 1
+                        problems += found
+                    # An abort inside the turn lock, then, during the next pass's read, the owner's turn takes the news
+                    # along, or his stop settles it, as each does on dev.
+                    _, points, _ = await walk_run("watch")
+                    in_lock = max(at for at, name in enumerate(points) if name == "deliver_one:self.screen_locked")
+
+                    def along_now():
+                        c.take_along(True, False)
+
+                    def cut_now():
+                        c.stamp = {"turn": "walk-cut", "turns": {"walk-cut"},
+                                   "gave_back": [c.deliver_head] if c.deliver_head else []}
+                        c.settle_cut()
+                    for action in (along_now, cut_now):
+                        found, _, _ = await walk_run("watch", in_lock, "blip", points[in_lock], points,
+                                                     after_abort=action)
+                        runs += 1
+                        problems += [f"{line} ({action.__name__})" for line in found]
             finally:
                 globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = real_delivery, real_retry, real_sleep
                 c.harness.turn = real_turn
