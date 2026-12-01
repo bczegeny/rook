@@ -2057,7 +2057,7 @@ def check_agent():
                     # Every agent always sees the mailbox list, and keeps it for when it is asked or used.
                     assert relay.settings.render(f"You always see what needs {OWNER}. Every turn carries the mailbox "
                                                  "list") in sp and "Before you add an item, check that it is not on " \
-                        "the list." in sp and "read failed, never say that nothing needs " in sp, kind
+                        "the list." in sp and "mailbox or T3 could not be read, never say that nothing needs " in sp, kind
                     assert "but a new request there closes nothing." in sp and "An item marked later stays on it, and " \
                         "waits again once its time passes." in sp, kind
                     assert "explicitly names it" not in sp and "Never bring up waiting items" not in sp, kind
@@ -5092,12 +5092,11 @@ def check_mailbox():
                           "may be missing from this list.", "A read of T3 on oak has failed in its last scan, so what "
                           "waits there may be missing from this list."], lines
     assert held_since(0) != relay.time_of_day(0) and time.strftime("%A", time.localtime(0)) in held_since(0)  # Its day.
-    # What the startup refresh could not read: GitHub, a machine no scan has read since, and one a scan read since.
-    block = waiting_block([{**row, "id": "mb-h", "kind": "pr", "summary": "dashboards#7", "pr": "o/dashboards#7"}], 60,
-                          start_failed={"github": False, "nimbus-pc": False, "oak": True})
-    assert "dashboards#7 [last known waiting] [id mb-h]" in block, block
-    assert block.split("\n")[-3:] == [
-        "A read of GitHub failed in this start's refresh, so what waits there may be missing from this list.",
+    # Machines whose T3 the startup refresh could not read: one no scan has read since, and one a scan read since.
+    block = waiting_block([{**row, "id": "mb-h", "kind": "needs", "summary": "Fix login waits", "machine": "nimbus-pc",
+                            "thread": "t-9", "request": {"count": 1}}], 60, start_failed={"nimbus-pc": False, "oak": True})
+    assert "Fix login waits [check in T3, last known waiting] [id mb-h]" in block, block
+    assert block.split("\n")[-2:] == [
         "A read of T3 on nimbus-pc failed in this start's refresh, and no scan has read it since, so what waits there "
         "may be missing from this list.",
         "A read of T3 on oak failed in this start's refresh, so what waits there may be missing from this list."], block
@@ -5524,7 +5523,7 @@ def check_mailbox():
         await c.recap
         mail = c.startup_mail()  # Nothing open, but a source failed: it says so, and never "nothing waits" alone.
         assert "Report nothing from it now." in mail[0] and not mail[2], mail
-        assert "A read at this start failed: nimbus-pc: could not reach" in mail[0], mail
+        assert "nimbus-pc: could not reach" in mail[0], mail
         thread("t-2", count=2)
         c.watcher.add("t-2", "oak", "t-2", 1, "started")
         await c.watcher.poll()
@@ -7423,10 +7422,13 @@ def check_mailbox():
         mailbox.done(later["id"])
         # A machine the startup refresh could not read shows in the owner's turn until a scan reads it.
         c.recap = asyncio.get_running_loop().create_future()
-        c.recap.set_result(([], {"nimbus-pc": "nimbus-pc: could not reach"}, None))
+        c.recap.set_result(([], {"nimbus-pc": "nimbus-pc: could not reach", "work": "work: work.json is unreadable",
+                                 "github": "github: gh failed"}, None))
         await c.submit("Anything new?", source="spoken")
         assert ("A read of T3 on nimbus-pc failed in this start's refresh, and no scan has read it since, so what waits "
                 "there may be missing from this list.") in whole[-1], whole[-1]
+        # The work list and GitHub hold no mailbox item that a failed read could hide: they never show as T3.
+        assert "T3 on work" not in whole[-1] and "T3 on github" not in whole[-1], whole[-1]
         await agent(result("No.\n\nDone."))
         await hear()
         c.watcher.scanned.add("nimbus-pc")

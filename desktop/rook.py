@@ -1807,6 +1807,7 @@ def focus_held(item):
     return item["kind"] == "review" and is_held(item["detail"]) and not str(item["run"] or "").startswith(
         ("video:", "startup:"))
 MAILBOX_SECONDS = 2  # How long the owner's turn waits for its mailbox lines.
+NOT_T3_SOURCES = ("github", "work")  # agent_inbox.gather_for_sync's failed_sources keys that name no machine.
 LIST_UNREAD = object()  # submit()'s listed when its caller read no list: only the owner's own turn reads it there.
 RECAP_SECONDS = 30  # How long after a start the report waits for the mailbox to refresh from T3 and GitHub.
 
@@ -2182,8 +2183,9 @@ def waiting_block(items, now, title=None, unread=None, from_start=False, start_f
     """The list of what waits on the owner, for every turn's own text: every open and later item, whole. items is
     mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title
     or None. unread is {machine: since, or None}, where a read of T3 failed. from_start says the fresh read failed in
-    the turn that carries the startup report, and items come from that report's own read. start_failed is {source:
-    whether a scan read it since}, for each source the startup refresh could not read. It reads and writes nothing."""
+    the turn that carries the startup report, and items come from that report's own read. start_failed is {machine:
+    whether a scan read it since}, for each machine whose T3 the startup refresh could not read. It reads and writes
+    nothing."""
     render = relay.settings.render
     failed = {**(start_failed or {}), **(unread or {})}  # Each source a read failed on, for the items' own marks.
     if from_start:
@@ -2203,8 +2205,8 @@ def waiting_block(items, now, title=None, unread=None, from_start=False, start_f
                      + (f"since {held_since(since)}" if since is not None else "in its last scan")
                      + ", so what waits there may be missing from this list.")
     for source, scanned in sorted((start_failed or {}).items()):
-        lines.append(f"A read of {'GitHub' if source == 'github' else f'T3 on {source}'} failed in this start's refresh"
-                     + ("" if scanned or source == "github" else ", and no scan has read it since")
+        lines.append(f"A read of T3 on {source} failed in this start's refresh"
+                     + ("" if scanned else ", and no scan has read it since")
                      + ", so what waits there may be missing from this list.")
     return "\n".join(lines)
 
@@ -3226,8 +3228,8 @@ class Companion:
                   f"{pn('he decides', 'they decide')} an item, hand it off or close it. Sending {pn('his')} answer to "
                   "its thread closes its decision, but a new request there closes nothing. mailbox answer or done "
                   "closes the rest. Before you add an item, check that it is not on the list. "
-                  f"When {pn('he asks', 'they ask')} what needs {pn('him')}, answer from the list. When the turn says a "
-                  f"read failed, never say that nothing needs {pn('him')}.\n\n"
+                  f"When {pn('he asks', 'they ask')} what needs {pn('him')}, answer from the list. When the list says the "
+                  f"mailbox or T3 could not be read, never say that nothing needs {pn('him')}.\n\n"
                   f"When {OWNER} asks you to go dark, write one short line first, such as \"Going dark for thirty "
                   f"minutes.\" Then run {_desk.python_exe()} {ROOT}/desktop/relay.py dark on, with --for 30m or --until "
                   f"3:30pm when {pn('he names', 'they name')} an end. Then end your turn and write nothing more, even if {pn('he repeats', 'they repeat')} "
@@ -3824,11 +3826,12 @@ class Companion:
             entry[1] == "startup" for entry in inbox_entries)
         if listed is None and recap and startup:
             listed, from_start = recap[0], True
-        # What the startup refresh could not read: all of it in the report's turn, and in any other turn each machine
-        # that no scan has read since.
+        # Each machine whose T3 the startup refresh could not read: in the report's turn, and in any other turn until a
+        # scan reads it. Only a machine's T3 can hide a mailbox item. GitHub only closes pull request overlays, and the
+        # work list holds no item, so their failures stay in the report's own words and never reach the list.
         scanned = getattr(getattr(self, "watcher", None), "scanned", None) or set()
         start_failed = {source: source in scanned for source in (recap[1] if recap else {})
-                        if startup or source != "github" and source not in scanned}
+                        if source not in NOT_T3_SOURCES and (startup or source not in scanned)}
         now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread(), from_start,
                                     start_failed)
         if lines:
@@ -8529,7 +8532,7 @@ class Companion:
         lines = ["It is the list in this turn. " + (f"Report only these items from it: {', '.join(ids)}." if ids
                                                     else "Report nothing from it now."),
                  *([mailbox.format_focus(focus)] if focus else []),
-                 *(f"A read at this start failed: {error}" for error in failed.values())]
+                 *failed.values()]
         if len(waiting) > len(listed):
             outside = len(waiting) - len(listed)
             lines.append(f"{outside} other open {'item' if outside == 1 else 'items'} outside this focus.")
