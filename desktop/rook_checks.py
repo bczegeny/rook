@@ -2058,6 +2058,8 @@ def check_agent():
                     assert relay.settings.render(f"You always see what needs {OWNER}. Every turn carries the mailbox "
                                                  "list") in sp and "Before you add an item, check that it is not on " \
                         "the list." in sp and "read failed, never say that nothing needs " in sp, kind
+                    assert "but a new request there closes nothing." in sp and "An item marked later stays on it, and " \
+                        "waits again once its time passes." in sp, kind
                     assert "explicitly names it" not in sp and "Never bring up waiting items" not in sp, kind
                 # The person's own AGENTS.md in Rook's config folder joins the system prompt at its end. With no file,
                 # the prompt is byte for byte what it was.
