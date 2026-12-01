@@ -1,6 +1,19 @@
-"""Reading and prism icons: three Devs concepts for reading a file (Read), read3_a to read3_c, and a refined prism
-for searching files (Grep, Glob and find), prism2. Today's forms are devs_pack's scan and prism, and ACTIVITY_FORMS
-still maps the tools to them, so none of these shows live.
+"""Reading and prism icons for the owner to pick from: reading a file (Read) and searching files (Grep, Glob and
+find). Today's forms are devs_pack's scan and prism, and ACTIVITY_FORMS still maps the tools to them, so none of
+these shows live.
+
+Round three, at a calmer craft bar (no overshoot, bounce or flash; every place and glow eased and continuous; no
+target faster than the overlay's springs carry the dust as one, which the self-check measures):
+- read4_a, Light: a page held still but for a faint breath. A soft band of light reads along its lines in order;
+  read, the page holds, dims back from the top line down, and the reading begins again.
+- read4_b, Stream: a long file on one page. Its lines step up one at a time, and each is read where it comes to
+  rest on the reading line. Read lines fade out at the top as fresh ones fade in at the foot.
+- read4_c, Gather: the text starts as loose dust about its lines. The reading light gathers it into crisp words;
+  read, the words loosen back into dust from the top line down.
+- prism3, Built: today's nested prism, built in order. The inner crystal forms out of the resting loop, the cage
+  draws itself round it two edges at a time, and the connectors beam in from the cage's corners to the core.
+
+Round two:
 
 - read3_a, Lean in: a page lies tipped back, as on a desk. It lifts toward the viewer, as a reader brings a page
   close, and its lines light word by word in reading order. Then it is put down, and the read lines fade.
@@ -395,11 +408,260 @@ def _prism2():
 
 
 # ---------------------------------------------------------------------------
+# Round three, after the owner found round two's motion cheesy: no overshoot, bounce or per-word flash. Every place
+# and every glow is a smooth function of time, and nothing moves faster than the overlay's springs can carry the dust
+# as one (the self-check measures it). The reading light is a soft gradient that travels along the lines in reading
+# order, as a band of the text's own grains brightening.
+# ---------------------------------------------------------------------------
+
+R4_W, R4_H, R4_EAR = 64.0, 78.0, 14.0  # The page.
+R4_ROWS = ((-21.0, -15.0, 24.0), (-6.0, -24.0, 24.0), (9.0, -24.0, 21.0), (24.0, -24.0, 2.0))  # y, start, end.
+R4_RETURN = 18.0  # Reading distance from one line's end to the next line's start: the eye's return.
+R4_V, R4_SOFT = 34.0, 18.0  # The light's mean speed, and its soft front, both in reading distance.
+R4_UNREAD, R4_READ, R4_BAND = 0.26, 0.95, 0.34  # A text grain's glow unread, read, and extra in the band.
+R4_BAND_W, R4_BAND_LAG = 11.0, 7.0  # The band's width (a Gaussian's) and how far it trails the front.
+R4_WAIT, R4_HOLD, R4_DIM, R4_REST = 0.9, 1.2, 2.0, 0.8  # Before the read; read; the page dims; before the next.
+R4_GATHER = 60.0  # Gather: the reading distance over which a word's dust gathers.
+
+
+def _travel(u, a=0.25):
+    """Eased travel from 0 to 1: speed rises smoothly over the first share a, holds, and falls over the last a, so
+    both speed and acceleration are continuous."""
+    u = min(1.0, max(0.0, u))
+    v = 1.0 / (1.0 - a)
+    if u < a:
+        x = u / a
+        return v * a * (x ** 3 - x ** 4 / 2)
+    if u > 1.0 - a:
+        x = (1.0 - u) / a
+        return 1.0 - v * a * (x ** 3 - x ** 4 / 2)
+    return v * (a / 2 + u - a)
+
+
+def _bump(x):
+    return exp(-x * x)
+
+
+class _Reading:
+    """One page's reading: the rows, each text grain's reading distance s from the first word, and the reading light's
+    front R(c), c seconds into the cycle. It starts R4_SOFT before the first word and ends R4_SOFT past the last."""
+
+    def __init__(self, seed):
+        self.rows, self.starts, s = [], [], 0.0
+        for r, (y, x0, x1) in enumerate(R4_ROWS):
+            self.rows.append((y, iw._words(seed + r, x0, x1)))
+            self.starts.append(s - x0)
+            s += x1 - x0 + R4_RETURN
+        self.total = s - R4_RETURN + 2 * R4_SOFT
+        self.read = self.total / R4_V
+        self.dim = R4_WAIT + self.read + R4_HOLD  # When the page starts to dim.
+        self.period = self.dim + R4_DIM + R4_REST
+
+    def s(self, g):
+        return self.starts[g[8]] + g[0]
+
+    def front(self, c):
+        return -R4_SOFT + self.total * _travel((c - R4_WAIT) / self.read)
+
+    def light(self, g, c):
+        """(how far it is read, 0 to 1; the band's extra glow; how far past it the front is; how much of the reading
+        it keeps), the first two eased out again as the page dims, top line first."""
+        d = self.front(c) - self.s(g)
+        lit = _smooth((d + R4_SOFT / 2) / R4_SOFT)
+        band = R4_BAND * _bump((d - R4_BAND_LAG) / R4_BAND_W) * _smooth((d + R4_SOFT) / R4_SOFT)
+        keep = 1.0 - _smooth((c - self.dim - 0.35 * g[8]) / (R4_DIM - 1.05))
+        return lit * keep, band * keep, d, keep
+
+
+def _breath(T):
+    """The held page's only motion: a slow, faint tilt, as a page in a hand is never quite still."""
+    return _pose(_mm(_rx(0.016 * sin(TAU * T / 9.0)), _ry(0.022 * sin(TAU * T / 13.0))))
+
+
+def _read4(kind):
+    """read4_a, Light: a page held still, its lines lit in reading order by a soft travelling band. Read, it holds,
+    dims back from the top line down, and the reading begins again.
+    read4_c, Gather: the page's text starts as loose dust about its lines. The reading light gathers it into crisp
+    words, which brighten as they settle; read, the words loosen back into dust from the top line down."""
+    arrive = (0.0, 0.1)  # The page, its text.
+    lock = _lock(arrive)
+    start = lock + 0.1
+    page = _Reading(41)
+    gather = kind == "c"
+
+    def parts(rng):
+        text = _text(440, page.rows, rng)
+        if gather:  # Each grain's place in the dust about its word, and its own slow drift.
+            text = [(*g, max(-8.0, min(8.0, rng.gauss(0, 4.0))), max(-5.0, min(5.0, rng.gauss(0, 2.6))),
+                     rng.uniform(0, TAU)) for g in text]
+        return [iw._page(200, R4_W, R4_H, R4_EAR, rng), text]
+
+    def frame(T):
+        c = _cycle(T, start, period=page.period)
+        c = c if c >= 0.0 else 0.0
+        pose = _breath(T)
+
+        def word(rec):
+            g = rec[3]
+            lit, band, d, keep = page.light(g, c)
+            glow = R4_UNREAD + (R4_READ - R4_UNREAD) * lit + band
+            if not gather:
+                return _at(pose, g, 0.0, glow)
+            # The dust starts to gather as the light's soft front reaches it, and settles into its word slowly, so
+            # nothing moves faster than the springs carry the dust as one.
+            loose = 1.0 - _smooth((d + R4_SOFT) / R4_GATHER) * keep
+            dx = g[12] + 1.3 * sin(0.8 * T + g[14])
+            dy = g[13] + 1.0 * sin(0.6 * T + 2.0 * g[14])
+            p = (g[0] + loose * dx, g[1] + loose * dy, g[2] + 1.5 * loose * sin(0.7 * T + g[14]), *g[3:])
+            return _at(pose, p, 0.0, glow * (1.0 - 0.2 * loose))
+        return _view(-0.16, -0.1), (pose, word), None
+    return _Sketch({"a": "Light", "c": "Gather"}[kind], arrive, parts, frame)
+
+
+# read4_b, Stream: a long file read on one page. The lines step up the page one at a time, eased, and each is read
+# where it comes to rest on the reading line, by the same soft band as Light. A read line goes on up and fades out
+# at the page's top; a fresh one fades in at its foot. Five lines turn round the page, so the loop closes.
+ST_ROWS = ((-24.0, 24.0), (-24.0, 19.0), (-24.0, 24.0), (-24.0, 13.0), (-24.0, 22.0))  # Each line's start and end.
+ST_STEP, ST_LINE = 15.0, -3.0  # From line to line; the reading line's y.
+ST_MOVE, ST_READ, ST_PAUSE = 1.4, 1.9, 0.2  # A step up; one line's read; the pause after it.
+ST_EDGE = 36.0  # The lines fade out by this far above and below the page's middle.
+
+
+def _read4_stream():
+    arrive = (0.0, 0.1)  # The page, its text.
+    lock = _lock(arrive)
+    start = lock + 0.1
+    rows = [(0.0, iw._words(71 + r, x0, x1)) for r, (x0, x1) in enumerate(ST_ROWS)]
+    step = ST_MOVE + ST_READ + ST_PAUSE
+    n = len(rows)
+    period = n * step
+    lo, hi = 0.0, 1.0
+    for _ in range(40):  # How far into a step a line, two above the reading line, passes the page's top edge.
+        mid = (lo + hi) / 2
+        top = ST_LINE - 2 * ST_STEP - ST_STEP * _travel(mid, 0.3)
+        lo, hi = (mid, hi) if top > -ST_EDGE - 2.25 else (lo, mid)
+    gone = 3 * step - ST_MOVE + lo * ST_MOVE  # Its read light goes out then, unseen, ready for its next turn.
+
+    def offset(c):
+        k, f = divmod(c, step)
+        return ST_STEP * (k + _travel(f / ST_MOVE, 0.3))
+
+    def parts(rng):
+        return [iw._page(200, R4_W, R4_H, R4_EAR, rng), _text(440, rows, rng)]
+
+    def frame(T):
+        # The cycle starts as the first line comes to rest, so the page lands still and reads before it moves.
+        c = (max(0.0, _cycle(T, start, period)) + ST_MOVE) % period
+        o, pose = offset(c), _breath(T)
+        span = 2 * ST_EDGE + 3.0  # Lines wrap round where both fades are dark.
+
+        def word(rec):
+            g = rec[3]
+            r = g[8]
+            y = (r * ST_STEP + ST_LINE + ST_STEP - o + span / 2) % (n * ST_STEP) - span / 2
+            window = _smooth((y + ST_EDGE) / 10.0) * _smooth((ST_EDGE - y) / 10.0)
+            phase = (c - r * step - ST_MOVE) % period  # Seconds since this line's read began.
+            lit = band = 0.0
+            if phase < gone:
+                x0, x1 = ST_ROWS[r]
+                d = -R4_SOFT + (x1 - x0 + 2 * R4_SOFT) * _travel(phase / ST_READ) - (g[0] - x0)
+                lit = _smooth((d + R4_SOFT / 2) / R4_SOFT)
+                band = R4_BAND * _bump((d - R4_BAND_LAG) / R4_BAND_W) * _smooth((d + R4_SOFT) / R4_SOFT)
+            glow = (R4_UNREAD + (R4_READ - R4_UNREAD) * lit + band) * window
+            return _at(pose, (g[0], y + g[1], *g[2:]), 0.0, glow)
+        return _view(-0.16, -0.1), (pose, word), None
+    return _Sketch("Stream", arrive, parts, frame)
+
+
+# prism3: today's nested prism, built in a sequence. The small inner crystal forms first, out of the resting loop.
+# The cage's grains leave the loop as it dissolves and wait dark on their edges; then the cage draws itself, two
+# edges at a time, each a line of light running from one corner to the next. Last, the connectors beam in from the
+# cage's corners to the inner crystal's, and the core brightens softly as each arrives. Then it turns calmly.
+P3_OUT, P3_IN = (52.0, 42.0), (26.0, 20.5)  # Each crystal's half height and girdle radius, as today's prism.
+P3_SPIN, P3_TILT, P3_SPIN_UP = 0.32, 0.32, 2.0  # Its turn (rad/s), the view's pitch, and how long the turn eases in.
+P3_GAP = (5.0, 2.6, 3.0)  # How far short of its corners an edge stops: cage, inner crystal, connector.
+P3_PAIR, P3_DRAW, P3_HEAD = 0.45, 1.5, 0.45  # Between edge pairs; one edge's draw; the share its soft head spans.
+P3_BEAM, P3_BEAM_GAP, P3_BEAM_HEAD = 1.4, 0.22, 0.6  # One connector's beam; between beams; its soft head's share.
+
+
+def _p3_verts(h, r, turn):
+    eq = [(r * cos(turn + k * math.pi / 2), 0.0, r * sin(turn + k * math.pi / 2)) for k in range(4)]
+    return (0.0, -h, 0.0), (0.0, h, 0.0), eq
+
+
+def _p3_lines():
+    """Every line as (kind, order, from, to): kind 0 the inner crystal, 1 the cage (order is its draw slot), 2 a
+    connector (its beam slot). A cage edge and a connector run in the way they draw."""
+    top, bot, eq = _p3_verts(*P3_OUT, 0.0)
+    itop, ibot, ieq = _p3_verts(*P3_IN, math.pi / 4)
+    lines = [(0, 0, a, b) for a, b in [(itop, v) for v in ieq] + [(ibot, v) for v in ieq]
+             + [(ieq[k], ieq[(k + 1) % 4]) for k in range(4)]]
+    cage = [(top, eq[0]), (top, eq[2]), (top, eq[1]), (top, eq[3]), (eq[0], eq[1]), (eq[2], eq[3]),
+            (eq[1], eq[2]), (eq[3], eq[0]), (eq[0], bot), (eq[2], bot), (eq[1], bot), (eq[3], bot)]
+    lines += [(1, k // 2, a, b) for k, (a, b) in enumerate(cage)]
+    beams = [(top, itop), (eq[0], ieq[0]), (eq[2], ieq[2]), (eq[1], ieq[1]), (eq[3], ieq[3]), (bot, ibot)]
+    lines += [(2, k, a, b) for k, (a, b) in enumerate(beams)]
+    return lines
+
+
+def _prism3():
+    arrive = (0.0, 0.0, 0.0)  # The inner crystal, the cage, the connectors: all leave the loop together.
+    lock = _lock(arrive)
+    draw0 = lock - 0.2  # The first edges start as the inner crystal settles.
+    beam0 = draw0 + 5 * P3_PAIR + P3_DRAW - 0.5
+    done = beam0 + 5 * P3_BEAM_GAP + P3_BEAM
+
+    def parts(rng):
+        lines = _p3_lines()
+        share = {0: 170, 1: 350, 2: 120}
+        out = {0: [], 1: [], 2: []}
+        for kind in out:
+            mine = [ln for ln in lines if ln[0] == kind]
+            for (_, order, a, b), n in zip(mine, w2._split(share[kind], [math.dist(a, b) for *_, a, b in mine])):
+                ln, gap = math.dist(a, b), P3_GAP[kind]
+                for k in range(n):
+                    d = gap + (ln - 2 * gap) * (k + 0.5 + rng.uniform(-0.15, 0.15)) / n
+                    w = 1.15 * (0.6 + 0.4 * _smooth(min(d, ln - d) / (gap + 6.0)))  # Dimmer toward its corners.
+                    out[kind].append((*_mix(a, b, d / ln), 0.0, 0.0, 0.0, w, d / ln, kind, order))
+        return [out[0], out[1], out[2]]
+
+    def front(t, t0, length, head):
+        """How far a line has drawn: its soft head runs from its start past its end, eased."""
+        return (1.0 + head) * _travel((t - t0) / length)
+
+    def frame(T):
+        x = min(1.0, T / P3_SPIN_UP)  # The turn eases in from still, with no jerk.
+        turn = P3_SPIN * (P3_SPIN_UP * (x ** 3 - x ** 4 / 2) + max(0.0, T - P3_SPIN_UP))
+        V = _view(turn, P3_TILT)
+        arrived = sum(_smooth((T - beam0 - k * P3_BEAM_GAP - P3_BEAM * 0.85) / 0.9) for k in range(6))
+        life = _smooth((T - done) / 2.0)
+        core = (0.82 + 0.07 * arrived) * (1.0 + 0.05 * life * sin(TAU * (T - done) / 4.5))
+
+        def grain(rec):
+            g = rec[3]
+            kind, order, u = g[8], g[9], g[7]
+            if kind == 0:
+                glow = core
+            elif kind == 1:
+                glow = _smooth((front(T, draw0 + order * P3_PAIR, P3_DRAW, P3_HEAD) - u) / P3_HEAD)
+            else:
+                d = front(T, beam0 + order * P3_BEAM_GAP, P3_BEAM, P3_BEAM_HEAD) - u
+                glow = 0.9 * _smooth(d / P3_BEAM_HEAD) + 0.25 * _bump((d - 0.18) / 0.2)
+            zv = V[6] * g[0] + V[7] * g[1] + V[8] * g[2]  # Far lines dim, as today's prism shades by depth.
+            return (*g[:6], glow * (0.55 + 0.45 * _smooth((zv + 45.0) / 90.0)))
+        return V, (grain, grain, grain), None
+    return _Sketch("Built", arrive, parts, frame)
+
+
+# ---------------------------------------------------------------------------
 # The registry, in devs_pack's contract, through icons_wow2's machinery (its build, evaluation and fit).
 # ---------------------------------------------------------------------------
 
-SKETCHES = {"read3_a": _read3_a, "read3_b": _read3_b, "read3_c": _read3_c, "prism2": _prism2}
-SPANS = {"read3_a": 6.5, "read3_b": 7.0, "read3_c": 5.5, "prism2": 13.0}  # A full cycle of each (the prism's sway).
+SKETCHES = {"read3_a": _read3_a, "read3_b": _read3_b, "read3_c": _read3_c, "prism2": _prism2,
+            "read4_a": lambda: _read4("a"), "read4_b": _read4_stream, "read4_c": lambda: _read4("c"),
+            "prism3": _prism3}
+SPANS = {"read3_a": 6.5, "read3_b": 7.0, "read3_c": 5.5, "prism2": 13.0,  # A full cycle of each (the prism's sway).
+         "read4_a": 12.0, "read4_b": 17.5, "read4_c": 12.0, "prism3": 14.0}
 
 
 def _fit(name):
@@ -445,6 +707,42 @@ def register():
     dp.eval_targets = eval_targets
 
 
+# The overlay's springs (Scene._move) pull each grain with omega from 7.5 to 10 rad/s and damping 1.1 omega, so a
+# grain trails a target moving at v by 1.1 v / omega, and grains of the fastest and slowest springs part by
+# 0.037 v. Kept under 1 px, the dust moves as one: v under 27 px/s. Under acceleration a they part by about
+# a (1 / 7.5^2 - 1 / 10^2), under 1 px for a under 128 px/s^2. Glow is not smoothed at all, so no grain's glow may
+# change by more than 0.1 in a 60th of a second: a full rise then takes at least a quarter second, a fade, not a pop.
+MOTION = ("read4_a", "read4_b", "read4_c", "prism3")
+MAX_V, MAX_A, MAX_DB = 27.0, 128.0, 0.1
+
+
+def _motion(name, pts, t0, t1, fps=60):
+    """The most any lit grain's target moves, in px/s, accelerates, in px/s^2, and changes its glow in one frame,
+    from t0 to t1 seconds into the form, each with its time: ((v, t), (a, t), (db, t))."""
+    import types
+    scene, prev, prev_v = types.SimpleNamespace(form_at=0.0), None, None
+    best = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+    for f in range(int(t0 * fps), int(t1 * fps)):
+        t = f / fps
+        tx, ty, tb, _ = dp.eval_targets(name, pts, scene, t)
+        if prev is not None:
+            px, py, pb = prev
+            vel = [((x - x0) * fps, (y - y0) * fps) for x, y, x0, y0 in zip(tx, ty, px, py)]
+            lit = [b > 0.02 or b0 > 0.02 for b, b0 in zip(tb, pb)]
+            v = max((math.hypot(*w) for w, on in zip(vel, lit) if on), default=0.0)
+            db = max(abs(b - b0) for b, b0 in zip(tb, pb))
+            a = 0.0
+            if prev_v is not None:
+                a = max((math.hypot(w[0] - w0[0], w[1] - w0[1]) * fps for w, w0, on in zip(vel, prev_v, lit) if on),
+                        default=0.0)
+            for k, x in enumerate((v, a, db)):
+                if x > best[k][0]:
+                    best[k] = (x, t)
+            prev_v = vel
+        prev = (tx, ty, tb)
+    return best
+
+
 if __name__ == "__main__":
     # Every sketch has the Devs grain count and a manifest entry, finite targets, no grain past the bright cap (so no
     # knot of light can bloom into an orb), stays in the Devs form box over 12 s, and ends each cycle where the next
@@ -473,5 +771,16 @@ if __name__ == "__main__":
               f"y {box[2]:6.1f} .. {box[3]:5.1f}   brightest grain {top:4.2f}")
         if not (-72 < box[0] and box[1] < 72 and -66 < box[2] and box[3] < 64) or top > CAP:
             trouble.append(name)
-    assert not trouble, f"outside the form box or past the bright cap: {trouble}"
+    for name in MOTION:
+        # From the moment every part has landed (the shared send morph before it is the same for every Devs form)
+        # through two whole cycles, or the prism's build and six seconds of its turn.
+        sk = w2.SKETCHES[name]
+        pts = BUILDERS[name](640, random.Random(sum(map(ord, name))))
+        t0 = _lock(sk.arrive) - w2.ALIGN + 0.2
+        (v, tv), (a, ta), (db, tdb) = _motion(name, pts, t0, t0 + 2 * SPANS[name])
+        print(f"{name:8s} fastest {v:5.1f} px/s at {tv:5.2f} s   hardest turn {a:6.1f} px/s^2 at {ta:5.2f} s   "
+              f"glow step {db:4.3f} at {tdb:5.2f} s")
+        if v > MAX_V or a > MAX_A or db > MAX_DB:
+            trouble.append(name)
+    assert not trouble, f"outside the form box, past the bright cap, or faster than the springs carry: {trouble}"
     print("ok")
