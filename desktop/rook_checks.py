@@ -7139,7 +7139,8 @@ def check_mailbox():
             real_sleep, real_delivery, real_retry = asyncio.sleep, globals()["delivery"], globals()["RETRY_SECONDS"]
             real_one, real_turn, real_startup_mail = c.deliver_one, c.harness.turn, c.startup_mail
             state = {"run": None, "frames": [], "points": [], "target": None, "fault": None, "trace": None,
-                     "traces": [], "snaps": [], "returns": [], "active": False, "startup_mail": 0, "drops": []}
+                     "traces": [], "snaps": [], "returns": [], "active": False, "startup_mail": 0, "drops": [],
+                     "locks": 0, "read_locked": False}
 
             def on_yield(code, offset, _):
                 if code not in watched or state["run"] is None or asyncio.current_task() is not state["run"]:
@@ -7188,7 +7189,7 @@ def check_mailbox():
 
             async def marked_agent(*_):  # ensure_agent is the first await inside the turn lock: the trace starts there.
                 if asyncio.current_task() is state["run"]:
-                    state["trace"] = ["lock"]
+                    state["trace"], state["locks"] = ["lock"], state["locks"] + 1
                 return []
 
             async def one(*args):
@@ -7202,7 +7203,8 @@ def check_mailbox():
                     state["trace"] = None
                 state["snaps"].append({"source": c.turn_source, "dark": c.gone_dark(), "text": args[3],
                                        "hold": bool(c.dark) and bool(c.dark.get("hold")), "recording": c.recording,
-                                       "owner": "walk-owner" in c.pending_turns})
+                                       "owner": "walk-owner" in c.pending_turns, "gap": bool(c.speech_gap()),
+                                       "away": not c.matt_here(False)})
                 return real_turn(*args)
 
             def startup_mail(*args):
@@ -7244,14 +7246,26 @@ def check_mailbox():
                     c.inbox.put_nowait(item)
                 return words, [entry for entry in c.inbox.entries()]
 
-            async def walk_run(kind, target=None, fault=None, point=None):
+            def slow_read(seconds):  # A list read that takes this long, as a busy database or a full pool would.
+                def read(**kw):
+                    state["read_locked"] = state["read_locked"] or c.turn_lock.locked()
+                    time.sleep(seconds)
+                    return real_waiting(**kw)
+                return read
+
+            def listing(text):  # The lines of a turn's list, as without_list takes them out.
+                return [line for line in text.split("\n") if line not in without_list(text).split("\n")]
+
+            async def walk_run(kind, target=None, fault=None, point=None, clean=()):
                 state.update(run=None, frames=[], points=[], target=target, fault=fault, trace=None, traces=[],
-                             snaps=[], returns=[], active=False, startup_mail=0, drops=[])
+                             snaps=[], returns=[], active=False, startup_mail=0, drops=[], locks=0, read_locked=False)
                 words, entries = make(kind)
+                if fault in ("slow", "stall"):  # Past dev's half second of media freshness, or the read's whole wait.
+                    mailbox.waiting = slow_read(0.6 if fault == "slow" else MAILBOX_SECONDS + 0.3)
                 run = asyncio.create_task(c.deliver(), name="deliver")
                 state["run"] = run
-                ended = None
-                for _ in range(400):
+                ended, deadline = None, time.monotonic() + (6 if fault in ("slow", "stall") else 0.8)
+                while time.monotonic() < deadline:
                     await real_sleep(0.002)
                     if any(snap["source"] not in ("spoken", "typed") for snap in state["snaps"]) and not c.deliver_head:
                         ended = "sent"
@@ -7269,17 +7283,27 @@ def check_mailbox():
                 for snap in state["snaps"]:
                     if snap["source"] in ("spoken", "typed"):
                         continue
-                    quiet = (snap["dark"] or snap["hold"]) and real_delivery(kind.split()[0] if kind != "late" else
-                                                                             "status", dark=True)[0] != "deliver"
+                    as_kind = {"late": "status", "batch": "watch", "timer short": "timer", "timer long": "timer"}.get(
+                        kind, kind)
+                    quiet = (snap["dark"] or snap["hold"]) and real_delivery(as_kind, dark=True)[0] != "deliver"
                     # Dev's show opens the viewer, then checks only dark and a hold: the picture is on screen, and a
-                    # turn held then would show it twice. So a talk key or the owner's turn during that one wait lets
-                    # it go, on dev too.
+                    # turn held then would show it twice. So a talk key, the owner's turn or a speech gap during that
+                    # one wait lets it go, on dev too.
                     shown = kind == "show" and point == "hand_over:self.present"
-                    if quiet or not shown and (snap["recording"] or snap["owner"]):  # (a)
-                        found.append(f"{where}: sent while " + ", ".join(name for name in ("dark", "hold", "recording",
-                                                                                           "owner") if snap[name]))
-                    if sum(snap["text"].startswith(head) or f"\n{head}" in snap["text"] for head in (
-                            "The mailbox now", "The mailbox could not be read just now")) != 1:  # (e)
+                    gap = snap["gap"] and not shown and real_delivery(as_kind, gap=True)[0] != "deliver"
+                    # Dev reads the owner's presence last in the turn lock, before the turn takes anything. An absence
+                    # that begins after it does not hold the turn, on dev too.
+                    locked_read = max((at for at, name in enumerate(clean) if name == "deliver_one:self.screen_locked"),
+                                      default=-1)
+                    away = (snap["away"] and target is not None and target <= locked_read
+                            and real_delivery(as_kind, away=True)[0] != "deliver")
+                    if quiet or gap or away or not shown and (snap["recording"] or snap["owner"]):  # (a)
+                        found.append(f"{where}: sent while " + ", ".join(name for name in (
+                            "dark", "hold", "recording", "owner", "gap", "away") if snap[name]))
+                    lines = listing(snap["text"])
+                    heads = sum(snap["text"].count(head) for head in ("The mailbox now", "The mailbox could not be read just now"))
+                    ids = re.findall(r"\[id (mb-\w+)\]", "\n".join(lines))
+                    if heads != 1 or len(ids) != len(set(ids)) or len(lines) != len(set(lines)):  # (e)
                         found.append(f"{where}: the turn does not show the list exactly once")
                 held = [entry for entry in c.dark_held if entry[1] in [e[1] for e in entries]]
                 if kind == "nudge" and held:  # (c)
@@ -7304,6 +7328,14 @@ def check_mailbox():
                     found.append(f"{where}: the startup report's mailbox part was taken {state['startup_mail']} times")
                 if kind.startswith("timer") and not sent and not any(key[1] == words for key in c.held_timers):
                     found.append(f"{where}: the timer was not sent and its entry is gone")
+                if fault in ("slow", "stall"):  # A slow read costs its own wait before the pass, and nothing else.
+                    if not sent or state["locks"] != 1:
+                        found.append(f"{where}: the turn went out after {state['locks']} passes of the turn lock, "
+                                     f"{'sent' if sent else 'not sent'}")
+                    if state["read_locked"]:
+                        found.append(f"{where}: the list was read while the turn lock was held")
+                    if fault == "stall" and sent and "The mailbox could not be read just now" not in sent[0]:
+                        found.append(f"{where}: a read that took its whole wait did not say the mailbox was unread")
                 # Back to a quiet Rook for the next run.
                 mailbox.waiting = real_waiting
                 c.dark, c.dark_held, c.dark_ended = None, [], None
@@ -7319,9 +7351,9 @@ def check_mailbox():
                 c.inbox.kept.clear()
                 return found, list(state["points"]), state["traces"][-1] if state["traces"] else None
 
-            # Each kind's trace from the turn lock to the hand-over on dev, with the list read first. A "check" is one
-            # call of delivery(); every other entry is a point where the code really waits.
-            lock = ["lock", "deliver_one:self.list_read", "deliver_one:self.screen_locked", "check"]
+            # Each kind's trace from the turn lock to the hand-over on dev: the list is read before the lock, so nothing
+            # is added. A "check" is one call of delivery(); every other entry is a point where the code really waits.
+            lock = ["lock", "deliver_one:self.screen_locked", "check"]
             thread_news = ["deliver_one:self.hold_unrelated", "check", "hand_over:self.with_work", "check", "turn"]
             own_news = ["check", "check", "turn"]
             expected = {"watch": lock + thread_news, "inbox": lock + thread_news, "status": lock + own_news,
@@ -7349,13 +7381,17 @@ def check_mailbox():
                         runs += 1
                         problems += found
                         if trace != expected[kind]:
-                            problems.append(f"{kind}: its clean trace is {trace}, not dev's with the list read first, "
-                                            f"{expected[kind]}")
+                            problems.append(f"{kind}: its clean trace is {trace}, not dev's {expected[kind]}")
                         for target in range(len(points)):
                             for fault in ("dark", "hold", "key", "owner", "gap", "away", "unread"):
-                                found, _, _ = await walk_run(kind, target, fault, points[target])
+                                found, _, _ = await walk_run(kind, target, fault, points[target], points)
                                 runs += 1
                                 problems += [f"{line} ({points[target]})" for line in found]
+                    for kind in ("watch", "timer short"):  # A routine turn and an urgent one, with a slow list read.
+                        for fault in ("slow", "stall"):
+                            found, _, _ = await walk_run(kind, None, fault)
+                            runs += 1
+                            problems += found
             finally:
                 globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = real_delivery, real_retry, real_sleep
                 c.harness.turn = real_turn

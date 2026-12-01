@@ -3661,8 +3661,8 @@ class Companion:
             self.prefs_stamp = stamp
             self.prefs_stamp, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
         # The list of what waits on the owner: the owner's own turn reads it here, among its other reads before the
-        # take. Every other turn's caller read it before its own last check of delivery and passed it as listed, so an
-        # unprompted turn waits here no more than it did before the list.
+        # take. Every other turn's caller read it before its checks of delivery and passed it as listed, so an unprompted
+        # turn waits here no more than it did before the list.
         if listed is LIST_UNREAD and source in ("spoken", "typed"):
             listed = await self.list_read()
         # The finished work of every thread, read once as the last await before the take, so each finish that goes
@@ -8673,6 +8673,11 @@ class Companion:
 
         try:
             while True:
+                # The list of what waits on the owner, read first in each pass, outside the turn lock: before this pass
+                # reads any fact or checks anything, and before the turn takes or changes anything. Every check below,
+                # the media check and its freshness test too, then runs as it always has. A pass that holds or aborts
+                # reads it again on the next one.
+                listed = await self.list_read()
                 if event == "timer" and isinstance(self.cancelled_inbox, set) and (arrived, text) in self.cancelled_inbox:
                     self.cancelled_inbox.discard((arrived, text))
                     if isinstance(self.held_timers, dict):
@@ -8822,9 +8827,6 @@ class Companion:
                 aborted = False
                 async with self.turn_lock:  # Held from the last checks to the submit, so no other turn slips in.
                     await self.ensure_agent()
-                    # The list of what waits on the owner, read before the checks below and before this turn takes or
-                    # changes anything, so whatever comes during the read stops the turn there, as any change does.
-                    listed = await self.list_read()
                     probed_at, locked = time.monotonic(), await self.screen_locked()
                     if delivery(event, urgent, **self.dark_states(), away=not self.matt_here(locked),
                                 busy=bool(self.busy_with(quiet=True)), gap=bool(self.speech_gap()))[0] != "deliver":
