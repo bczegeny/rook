@@ -5089,9 +5089,19 @@ def check_mailbox():
     assert "[check in Herdr] [id mb-f] | thread herdr:local:agent-1" in block and block.count("not read yet") == 1
     assert "- needs | general | 1m ago | Sign the lease in person [check in T3] [id mb-g]" in lines, block  # Its words.
     assert "cut when stored" not in block, block
-    assert lines[-2:] == [f"A read of T3 on nimbus-pc has failed since {relay.time_of_day(0)}, so what waits there "
+    assert lines[-2:] == [f"A read of T3 on nimbus-pc has failed since {held_since(0)}, so what waits there "
                           "may be missing from this list.", "A read of T3 on oak has failed in its last scan, so what "
                           "waits there may be missing from this list."], lines
+    assert held_since(0) != relay.time_of_day(0) and time.strftime("%A", time.localtime(0)) in held_since(0)  # Its day.
+    # What the startup refresh could not read: GitHub, a machine no scan has read since, and one a scan read since.
+    block = waiting_block([{**row, "id": "mb-h", "kind": "pr", "summary": "dashboards#7", "pr": "o/dashboards#7"}], 60,
+                          start_failed={"github": False, "nimbus-pc": False, "oak": True})
+    assert "dashboards#7 [last known waiting] [id mb-h]" in block, block
+    assert block.split("\n")[-3:] == [
+        "A read of GitHub failed in this start's refresh, so what waits there may be missing from this list.",
+        "A read of T3 on nimbus-pc failed in this start's refresh, and no scan has read it since, so what waits there "
+        "may be missing from this list.",
+        "A read of T3 on oak failed in this start's refresh, so what waits there may be missing from this list."], block
     assert waiting_block([], 60) == render(f"The mailbox now: nothing waits on {OWNER}.")
     assert waiting_block(None, 60).startswith("The mailbox could not be read just now"), waiting_block(None, 60)
     # The turn path: the list is read before the held report is taken, and nothing waits from the take to the send.
@@ -7051,6 +7061,107 @@ def check_mailbox():
         await c.submit("Anything else?", source="spoken")
         assert relay.settings.render(f"\nThe mailbox now: nothing waits on {OWNER}.\n") in whole[-1], whole[-1]
         assert "A read of T3" not in whole[-1], whole[-1]
+        await agent(result("No.\n\nDone."))
+        await hear()
+
+        # 19. An unprompted turn reads the list before its last check of delivery, so nothing that comes while the read
+        # waits slips past that check: dark, the talk key, or the owner's own turn.
+        c = companion()
+        tick(60)
+        gate, entered = threading.Event(), threading.Event()
+        real_waiting = mailbox.waiting
+
+        def held_read(**kw):  # The first read waits for the gate, as a slow database would.
+            if not entered.is_set():
+                entered.set()
+                gate.wait(10)
+            return real_waiting(**kw)
+
+        async def unprompted(change):
+            entered.clear()
+            gate.clear()
+            mailbox.waiting, before = held_read, len(whole)
+            try:
+                task = asyncio.create_task(c.hand_over("watch", "The build on t-race finished.", [
+                    time.time(), lambda: None, {"machine": "oak", "thread": "t-race"}], arrived=time.time()))
+                await until(entered.is_set)
+                await change()
+                gate.set()
+                stop = await task
+            finally:
+                gate.set()
+                mailbox.waiting = real_waiting
+            return stop, whole[before:]
+
+        async def go_dark():
+            c.dark = {"since": time.time(), "until": None, "hold": False}
+        stop, given = await unprompted(go_dark)
+        assert stop == "dark" and not given, (stop, given)
+        c.dark = None
+
+        async def talk_key():
+            c.recording = True
+        stop, given = await unprompted(talk_key)
+        assert stop is True and not given, (stop, given)
+        c.recording = False
+
+        owner_turn = []
+
+        async def owner_speaks():
+            owner_turn.append(asyncio.create_task(c.submit("Hi there.", source="spoken")))
+            await until(lambda: c.pending_turns)
+        stop, given = await unprompted(owner_speaks)
+        await owner_turn[0]
+        assert stop is True and len(given) == 1 and "Hi there." in given[0], (stop, given)
+        assert not any("t-race finished" in text for text in given), given
+        await agent(result("Hello.\n\nDone."))
+        await hear()
+        # Steady state, an unprompted turn given its list reaches the agent with no wait inside submit, as before the
+        # list: its coroutine runs to the hand-over without once yielding to the event loop.
+        for source in ("watch", "inbox", "nudge", "startup", "show", "event", "timer", "batch", "back", "status",
+                       "test"):
+            before = len(whole)
+            step = c.submit(f"A {source} turn.", source=source, listed=[])
+            try:
+                step.send(None)
+            except StopIteration:
+                pass
+            else:
+                step.close()
+                raise AssertionError(f"submit waited for something in a {source} turn")
+            assert len(whole) == before + 1 and f"A {source} turn." in whole[-1], source
+            await agent(result("PASS"))
+            await hear()
+
+        # The note after a late refresh keeps its words when the list cannot be read on its turn.
+        later = mailbox.observe("reminder", "Renew the passport.")
+        c.recap = asyncio.get_running_loop().create_future()
+        c.recap.set_result(([later], {}, None))
+        await c.late_recap()
+        arrived, item = c.inbox.get_nowait()
+        assert item[0] == "status" and item[1] == c.recap_note, item
+        mailbox.waiting = unreadable  # As in 17h.
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                await c.hand_over("status", item[1], list(item[2:]), arrived=arrived)
+        finally:
+            mailbox.waiting = real_waiting
+        assert f"Renew the passport. [id {later['id']}]" in whole[-1], whole[-1]
+        assert "The read for this startup report found every item" in whole[-1], whole[-1]
+        await agent(result("Your report missed the passport.\n\nDone."))
+        await hear()
+        mailbox.done(later["id"])
+        # A machine the startup refresh could not read shows in the owner's turn until a scan reads it.
+        c.recap = asyncio.get_running_loop().create_future()
+        c.recap.set_result(([], {"nimbus-pc": "nimbus-pc: could not reach"}, None))
+        await c.submit("Anything new?", source="spoken")
+        assert ("A read of T3 on nimbus-pc failed in this start's refresh, and no scan has read it since, so what waits "
+                "there may be missing from this list.") in whole[-1], whole[-1]
+        await agent(result("No.\n\nDone."))
+        await hear()
+        c.watcher.scanned.add("nimbus-pc")
+        await c.submit("Anything else?", source="spoken")
+        assert "failed in this start's refresh" not in whole[-1], whole[-1]
         await agent(result("No.\n\nDone."))
         await hear()
     c = None

@@ -2173,27 +2173,33 @@ def waiting_line(item, now, title=None, unread=None):
     return line
 
 
-def waiting_block(items, now, title=None, unread=None, from_start=False):
+def waiting_block(items, now, title=None, unread=None, from_start=False, start_failed=None):
     """The list of what waits on the owner, for every turn's own text: every open and later item, whole. items is
     mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title
     or None. unread is {machine: since, or None}, where a read of T3 failed. from_start says the fresh read failed in
-    the turn that carries the startup report, and items come from that report's own read. It reads and writes nothing."""
+    the turn that carries the startup report, and items come from that report's own read. start_failed is {source:
+    whether a scan read it since}, for each source the startup refresh could not read. It reads and writes nothing."""
     render = relay.settings.render
+    failed = {**(start_failed or {}), **(unread or {})}  # Each source a read failed on, for the items' own marks.
     if from_start:
         lines = [render("The mailbox could not be read just now. The read for this startup report found ")
                  + (render(f"every item that waited on {OWNER}:") if items else render(f"nothing waiting on {OWNER}."))]
-        lines += [waiting_line(item, now, title, unread) for item in items]
+        lines += [waiting_line(item, now, title, failed) for item in items]
     elif items is None:
         lines = [render(f"The mailbox could not be read just now, so this turn has no list of what waits on {OWNER}. "
                         "An earlier list may be out of date.")]
     elif items:
         lines = [render(f"The mailbox now, every item that waits on {OWNER}. This list replaces any earlier one:"),
-                 *(waiting_line(item, now, title, unread) for item in items)]
+                 *(waiting_line(item, now, title, failed) for item in items)]
     else:
         lines = [render(f"The mailbox now: nothing waits on {OWNER}.")]
     for machine, since in sorted((unread or {}).items()):
         lines.append(f"A read of T3 on {machine} has failed "
-                     + (f"since {relay.time_of_day(since)}" if since is not None else "in its last scan")
+                     + (f"since {held_since(since)}" if since is not None else "in its last scan")
+                     + ", so what waits there may be missing from this list.")
+    for source, scanned in sorted((start_failed or {}).items()):
+        lines.append(f"A read of {'GitHub' if source == 'github' else f'T3 on {source}'} failed in this start's refresh"
+                     + ("" if scanned or source == "github" else ", and no scan has read it since")
                      + ", so what waits there may be missing from this list.")
     return "\n".join(lines)
 
@@ -2610,6 +2616,7 @@ class Companion:
     focus_was = None  # The focus lock as Rook last saw it, so the owner hears what waited when it ends.
     shows_held = ()  # (time, item) of threads' shows a focus held. Their kept entries stay in inbox.json.
     recap = None  # The startup refresh of the mailbox, started at once by run().
+    recap_note = None  # The text of the note a late refresh queued, so its turn is known as the report's.
     prefs_stamp = None  # Last stat stamp of MODEL_PREFERENCES sent in this agent session, or None before launch.
     stream_prefix = None  # The first sentence already queued from the open text block.
     stream_ended = None  # The end report of that first sentence if it finished before the paragraph closed.
@@ -3805,12 +3812,21 @@ class Companion:
                 f"\n- {row['summary']}, since {held_since(row['since'])}: {row['why']}." for row in on_hold) + (
                 "\n- The mailbox could not be read just now, so what it holds back is not in this list."
                 if seen.get("mail", ()) is None else "")
+        listed = None if listed is LIST_UNREAD else listed
         roster, from_start = getattr(self, "roster", None), False
         recap = self.recap.result() if self.recap and self.recap.done() and not self.recap.cancelled() else None
-        startup = report is not None or source == "startup" or any(entry[1] == "startup" for entry in inbox_entries)
-        if listed is None and recap and startup:  # Only the startup report's own turn: its read stands in, with words.
+        # The startup report's own turn, or the note that follows a late refresh: its read stands in, with words.
+        startup = report is not None or source == "startup" or any(
+            entry[1] == "startup" or entry[2] == self.recap_note for entry in inbox_entries)
+        if listed is None and recap and startup:
             listed, from_start = recap[0], True
-        now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread(), from_start)
+        # What the startup refresh could not read: all of it in the report's turn, and in any other turn each machine
+        # that no scan has read since.
+        scanned = getattr(getattr(self, "watcher", None), "scanned", None) or set()
+        start_failed = {source: source in scanned for source in (recap[1] if recap else {})
+                        if startup or source != "github" and source not in scanned}
+        now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread(), from_start,
+                                    start_failed)
         if lines:
             now += "\n" + lines
         if prefs_update:
@@ -8523,11 +8539,12 @@ class Companion:
         except TimeoutError:
             return
         if (recap := self.recap.result()) and (part := self.recap_text(recap))[1]:
-            # Requeue skips inbox.json: a restart runs its own refresh instead of replaying a stale list.
-            self.inbox.requeue(time.time(), ("status", "Your mailbox finished its refresh after your startup report.\n"
-                                             f"{part[0]}\n" + relay.settings.render(
-                                                 f"Tell {OWNER} in a sentence or two only what your report missed. When "
-                                                 "it missed nothing, answer exactly PASS.")))
+            # Requeue skips inbox.json: a restart runs its own refresh instead of replaying a stale list. Its turn knows
+            # the note by its text, so the refresh's read stands in when the list cannot be read then.
+            self.recap_note = ("Your mailbox finished its refresh after your startup report.\n" f"{part[0]}\n"
+                               + relay.settings.render(f"Tell {OWNER} in a sentence or two only what your report "
+                                                       "missed. When it missed nothing, answer exactly PASS."))
+            self.inbox.requeue(time.time(), ("status", self.recap_note))
 
     async def deliver(self):
         """Give Claude the startup turn and each unprompted message in order, only while the owner is there and not using

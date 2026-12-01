@@ -469,6 +469,7 @@ class Watcher:
         self.milestones = False  # The thread_milestones setting, read from the file at each poll.
         self.roster = None  # Rook sets this: the global scan reads projects the roster knows by id too.
         self.scan_errors = {}  # machine: the last scan error, logged once.
+        self.scanned = set()  # Each machine a scan has tried since this start, read or not.
 
     def _check_machines_error(self):
         err = machines_error()
@@ -1035,6 +1036,7 @@ class Watcher:
         py = sys.executable if machine == local_machine() else "python3"
         output, error = await output_of(on_quietly(machine, py, "-c", SCAN_SCRIPT, entry["t3"], *scopes),
                                         LIST_SECONDS)
+        self.scanned.add(machine)
         try:
             found = json.loads((output or "").strip().splitlines()[-1])["threads"]
         except (ValueError, IndexError, KeyError, TypeError):
