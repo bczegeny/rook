@@ -947,12 +947,17 @@ def items(states=("open",), focus=None, now=None, *, path=None):
 
 
 def waiting(*, path=None):
-    """Every item that still waits on the owner, open or snoozed, in display order. A read-only connection, so it can
-    never write: it wakes no due snooze, ends no focus and migrates nothing. A missing database holds nothing. Another
-    schema version raises Unavailable, as an unreadable file does."""
+    """Every item that still waits on the owner, open or snoozed, in display order. A read-only connection never
+    changes the database file's bytes: it wakes no due snooze, ends no focus and migrates nothing. On a WAL database
+    with no -wal or -shm file, SQLite creates those two empty files and leaves them. Only a database that is truly
+    absent holds nothing. Any other error, and another schema version, raise Unavailable."""
     target = _db_path(path)
-    if not target.exists():
+    try:
+        os.stat(target)
+    except FileNotFoundError:
         return []
+    except OSError:
+        raise Unavailable("The mailbox is unavailable: cannot read the database file.") from None
     conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
     try:
         conn.row_factory = sqlite3.Row
@@ -2436,6 +2441,17 @@ def _run_check_body(root, now, relay_script):
         except Unavailable:
             pass
         assert db_new.read_bytes() == before
+        # A folder that cannot be searched is no empty mailbox: only a database that is truly absent holds nothing.
+        assert waiting(path=root / "absent/mailbox.db") == []
+        if os.geteuid() != 0:  # Root reads past folder permissions.
+            db_new.parent.chmod(0o600)
+            try:
+                waiting(path=db_new)
+                raise AssertionError("waiting() read a folder it cannot search as an empty mailbox")
+            except Unavailable:
+                pass
+            finally:
+                db_new.parent.chmod(0o700)
         migrated = {item["id"]: item for item in items(path=db_v1, now=now + hour)}
         assert set(migrated) == {"mb-aaaa", "mb-bbbb"} and focus_get(now=now, path=db_v1)["topic"] == "the build"
         assert (migrated["mb-aaaa"]["checkin_count"], migrated["mb-aaaa"]["checkin_from"]) == (1, now + hour)
