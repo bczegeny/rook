@@ -42,9 +42,11 @@ relay.py set KEY VALUE [--say TEXT]
                             With --say, Rook speaks TEXT as part of the change: a new voice says it, and a
                             new font shows it as a caption. agent, agent_model, and agent_effort only save:
                             they take effect at Rook's next start.
-relay.py pronounce list|add WORD SPELLING [--voice small|medium]|remove WORD [--voice small|medium]
+relay.py pronounce list|add WORD SPELLING [--voice small|medium]|remove WORD [--voice small|medium]|medium-fixes on|off
                             List, add or remove a word the voice says by another spelling, in
                             ~/.config/rook/pronunciations.json. Captions keep the word. It applies from the next sentence.
+                            medium-fixes off stops Rook's built-in respellings on the medium voice, for a larger
+                            model that says the words right. The owner's own entries still apply.
 relay.py audition           Play two medium voices, Late-Night Architect then Velvet Wit, through the running
                             Rook. Without the medium voice it plays two small voices. It saves nothing.
 relay.py onboard --scan [--as t3|herdr|pi|none]
@@ -2399,7 +2401,8 @@ CLIP_WAIT = 1.0
 def pronounce_command(argv):
     """List, add or remove an entry of the pronunciations file. Other keys in the file are kept as they are."""
     import speech
-    usage = "Usage: relay.py pronounce list|add WORD SPELLING [--voice small|medium]|remove WORD [--voice small|medium]"
+    usage = ("Usage: relay.py pronounce list|add WORD SPELLING [--voice small|medium]|remove WORD [--voice small|medium]"
+             "|medium-fixes on|off")
     path, argv, group = speech.PRONUNCIATIONS, list(argv), "words"
     if "--voice" in argv:
         at = argv.index("--voice")
@@ -2411,9 +2414,12 @@ def pronounce_command(argv):
         data = speech.read_pronunciations(path)
         rows = [f'"{w}" is said like "{s}"' + ("" if g == "words" else f" on the {g} voice")
                 for g in ("words", "small", "medium") if group in ("words", g) for w, s in sorted(data.get(g, {}).items())]
+        if data.get("medium_fixes") is False and group in ("words", "medium"):
+            rows.append("Rook's built-in fixes are off on the medium voice.")
         print("\n".join(rows) or "No pronunciations yet.")
         return
-    if not (argv[:1] == ["add"] and len(argv) == 3 or argv[:1] == ["remove"] and len(argv) == 2):
+    fixes = argv[:1] == ["medium-fixes"] and argv[1:] in (["on"], ["off"]) and group == "words"  # No --voice.
+    if not (fixes or argv[:1] == ["add"] and len(argv) == 3 or argv[:1] == ["remove"] and len(argv) == 2):
         sys.exit(usage)
     word = argv[1].strip()
     if not word or "\n" in word or argv[0] == "add" and (not argv[2].strip() or "\n" in argv[2]):
@@ -2425,7 +2431,13 @@ def pronounce_command(argv):
     if not isinstance(data, dict) or not all(isinstance(data.get(g, {}), dict) for g in ("words", "small", "medium")):
         sys.exit(f"{path} is not a pronunciations file, so nothing changed. Fix or delete it first.")
     on = "" if group == "words" else f" on the {group} voice"
-    if argv[0] == "add":
+    if fixes and argv[1] == "on":
+        data.pop("medium_fixes", None)
+        told = "The medium voice uses Rook's built-in pronunciation fixes again."
+    elif fixes:
+        data["medium_fixes"] = False
+        told = "The medium voice now skips Rook's built-in pronunciation fixes. Your own pronunciations still apply."
+    elif argv[0] == "add":
         data.setdefault(group, {})[word] = argv[2].strip()
         told = f'Rook now says "{word}" like "{argv[2].strip()}"{on}. Captions keep "{word}".'
     else:
