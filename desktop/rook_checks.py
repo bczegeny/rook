@@ -7312,7 +7312,8 @@ def check_mailbox():
                         ended = "sent"
                     elif any(entry[1] in [e[1] for e in entries] for entry in c.dark_held):
                         ended = "held"
-                    elif state["returns"] and state["returns"][-1][1] in (False, "along", "held") or state["drops"]:
+                    elif state["returns"] and state["returns"][-1][1] in (False, "along", "held") or (
+                            state["drops"] and after_abort is None):  # After an abort, wait for what deliver_one does.
                         ended = "settled"
                     if ended:
                         break
