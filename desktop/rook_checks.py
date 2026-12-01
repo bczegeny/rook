@@ -7792,11 +7792,11 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             c.latest_turn = f"walk-turn-{count[0]}"
             c.pending_turns, c.matt_turn = {c.latest_turn}, True
 
-        async def send(model, via, names, owner=True, key=None, line=None):
+        async def send(model, via, names, owner=True, key=None, line=None, text=None):
             """A send's tool call, as the agent makes it. owner: the turn is the owner's own, as submit() sets it;
             None keeps the turn as it is."""
             count[0] += 1  # Each call its own id, as the agent gives it.
-            text, call_id = message(names, model, via, line), f"w{count[0]}"
+            text, call_id = text or message(names, model, via, line), f"w{count[0]}"
             if owner:
                 owner_turn()
             if via == "mcp":
@@ -7818,10 +7818,10 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 content = ({"threadId": T, "messageId": f"m-{n}", "runId": "run:ordinal:9", "delivery": "started"}
                            if sent["via"] == "mcp" else json.dumps({"runId": "run:ordinal:9", "delivery": "started"}))
             else:
-                content = "T3 refused the send." if kind == "fail" else ""
-            await _walk_agent(c, answered(content, sent["call"], failed=kind == "fail"))
+                content = {"fail": "T3 refused the send.", "cut": "[Request interrupted by user for tool use]"}.get(kind, "")
+            await _walk_agent(c, answered(content, sent["call"], failed=kind in ("fail", "cut")))
             await settle_all()  # Its settle and its strike ran on the journal's worker.
-            if kind == "vague":
+            if kind in ("vague", "cut"):
                 sent["phase"] = "open"  # No outcome: its row stays open for a start to look up.
                 return
             model["sends"].pop(at)
@@ -7920,7 +7920,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 await send(model, "mcp", wait[:1], owner=False)
                 await outcome(model, 0, "land")
                 await settle_all()
-                if not said("did not start"):
+                if not said("did not start" if kind == "own" else "turn had ended"):
                     problems.append((f"a send in {kind} said nothing of its Closes line", c.strike_notes))
             elif kind in ("answer", "done", "dismiss"):
                 wait = waiting_asks(model)
@@ -7955,7 +7955,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 if row["state"] not in want:
                     problems.append(("a row is in the wrong state", name, ask["how"], row["state"], row["resolution"]))
                 if ask["how"] == "handoff" and (row["answer"], row["resolution"]) != (
-                        ANSWER, relay.settings.render(f"closed by {OWNER}'s handoff to its thread")):
+                        ask.get("answer", ANSWER), relay.settings.render(f"closed by {OWNER}'s handoff to its thread")):
                     problems.append(("a handoff close lacks the owner's answer", name, row["answer"]))
             closed = {key: tuple(row) for key, row in rows.items() if row["state"] in mailbox.CLOSED_STATES}
             for key, was in closed_before.items():
@@ -8114,8 +8114,8 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             await send(model, "mcp", ["1"], owner=None)
             await outcome(model, 0, "land")
             await settle_all()
-            if not said("did not start"):
-                return "a send after the owner's turn ended said nothing of its Closes line"
+            if not said("after") or not said("turn had ended") or said("did not start"):
+                return "a send after the owner's turn ended was not told so truly"
 
         async def decorated(model, line):  # A Closes line Rook cannot read closes nothing, and says why.
             await send(model, "mcp", ["1"], line=line)
@@ -8166,6 +8166,89 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             await settle_all()
             if not said(f"{far['id']}: it belongs to another thread"):
                 return "an ask of the other machine was not called another thread's"
+        async def printed(model, quote):  # relay.py handoff --print, then its brief sent with a Closes line added.
+            kept = relay.BUILD_THREADS
+            relay.BUILD_THREADS = {"fable": T}
+            try:
+                brief = (f"{relay.settings.render(OWNER_START)} said: \"Use the second option.\"\n\nGoal: ship it."
+                         if quote else "Goal: ship the option the owner picked.")
+                with contextlib.redirect_stdout(out := io.StringIO()):
+                    relay.handoff_command(["--print", brief])
+            finally:
+                relay.BUILD_THREADS = kept
+            first, framed = out.getvalue().split("\n", 1)
+            key = first.rsplit(" ", 1)[1].rstrip(".")
+            owner_turn()
+            await _walk_agent(c, call("mcp__t3__t3_thread_send", {
+                "threadId": T, "environmentId": "env-oak", "clientRequestId": key, "mode": "auto",
+                "message": f"{framed.strip()}\nCloses: {model['asks']['1']['id']}"}, "printed-1"),
+                answered({"threadId": T, "messageId": "m-printed", "delivery": "started"}, "printed-1"))
+            await settle_all()
+            model["asks"]["1"].update(how="handoff", answer="Use the second option." if quote else None)
+
+        async def old_unknown(model):  # An unknown send with names, a day old: a start looks it up before any prune.
+            await send(model, "mcp", ["1"])
+            await outcome(model, 0, "vague")
+            c.journal.write("UPDATE sends SET at = at - ?", (journal.SEND_RETRY_SECONDS + 60,))
+            await restart(model, "reached")
+
+        async def cut_short(model):  # A stop cuts the call short: it may have landed, so its outcome is unknown.
+            await send(model, "mcp", ["1"])
+            await outcome(model, 0, "cut")
+            await settle_all()
+            if not said("is not known yet"):
+                return "a send a stop cut short said nothing"
+            await restart(model, "reached")
+
+        async def landed_key(model):  # A second send under the key of one that landed: its names are not recorded.
+            key = "rook-" + "cd" * 12
+            await send(model, "mcp", ["1"], key=key)
+            await outcome(model, 0, "land")
+            await send(model, "mcp", ["2"], key=key)
+            model["sends"][-1]["records"] = False
+            await outcome(model, 0, "land")
+            await settle_all()
+            if not said("already landed"):
+                return "a send under a landed key said nothing"
+
+        async def no_record(model):  # Without the record of sends, a Closes line closes nothing, and says so.
+            kept = c.journal
+            c.journal = None
+            try:
+                await send(model, "mcp", ["1"])
+                model["sends"][-1]["records"] = False
+                await outcome(model, 0, "land")
+                await settle_all()
+            finally:
+                c.journal = kept
+            if not said("record of sends is unavailable"):
+                return "a Closes line with no record of sends said nothing"
+
+        async def in_passing(model):  # Words that only mention closing, or enclose, name nothing and say nothing.
+            await send(model, "mcp", [], text=f"{ANSWER}\n\nThis closes the socket; see {model['asks']['1']['id']}. "
+                                               "It encloses the rest, and discloses nothing.")
+            await outcome(model, 0, "land")
+            await settle_all()
+            if c.strike_notes:
+                return f"a send that names nothing got a note: {c.strike_notes}"
+
+        async def printed_on_next_line(model):  # relay.py handoff with --print on its next line sends nothing itself.
+            owner_turn()
+            await _walk_agent(c, call("Bash", {"command": f"{_desk.python_exe()} {ROOT}/desktop/relay.py handoff \\\n"
+                                                          f"  --print - <<'BRIEF'\n{ANSWER}\nCloses: "
+                                                          f"{model['asks']['1']['id']}\nBRIEF"}, "print-2"))
+            await settle_all()
+            if c.strike_notes:
+                return f"a printed handoff got a note: {c.strike_notes}"
+
+        async def thread_start(model):  # A new thread names a project, and starting it closes nothing.
+            owner_turn()
+            await _walk_agent(c, call("Bash", {"command": "t3 thread start /home/alice/dashboards - --json --title "
+                                                          f"\"Walk start\" <<'BRIEF'\n{ANSWER}\nCloses: "
+                                                          f"{model['asks']['1']['id']}\nBRIEF"}, "start-1"))
+            await settle_all()
+            if not said("Starting a new thread closes nothing") or said("/home/alice"):
+                return f"a thread start was not told truly: {c.strike_notes}"
         CASES = {
             "two sends, different asks": lambda m: two_sends(m, "2"),
             "two sends, the same ask": lambda m: two_sends(m, "1"),
@@ -8188,10 +8271,21 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             "an unknown outcome": vague,
             "a named pull request": pull_request,
             "an ask on the other machine": other_machine,
+            "a printed handoff that quotes the owner": lambda m: printed(m, True),
+            "a printed handoff with no words of the owner": lambda m: printed(m, False),
+            "an unknown send a day old": old_unknown,
+            "a send a stop cut short": cut_short,
+            "a send under a key that landed": landed_key,
+            "no record of sends": no_record,
+            "words that mention closing": in_passing,
+            "a printed handoff with --print on its next line": printed_on_next_line,
+            "a t3 thread start": thread_start,
         }
         expected = {"an event steered into the owner's turn": ["1"], "the owner's turn steered by an event": ["2"],
                     "a resubmitted owner's turn": ["1"], "a send again under a failed key": ["1"],
-                    "two sends, different asks": ["1", "2"], "two sends, the same ask": ["1"]}
+                    "two sends, different asks": ["1", "2"], "two sends, the same ask": ["1"],
+                    "an unknown send a day old": ["1"], "a send a stop cut short": ["1"],
+                    "a send under a key that landed": ["1"]}
         for name, case in CASES.items():
             model = restore(start)
             for key in ("s", "p", "f"):
