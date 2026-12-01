@@ -700,8 +700,12 @@ RETURN_SECONDS = 4.0
 # During a turn Rook follows the focused monitor once focus has stayed there this long, so a brief pass of the pointer
 # over the other screen does not move it.
 FOLLOW_SETTLE_MS = 600
-# At rest it waits this long too, so the dust does not hop between displays each time the pointer crosses.
-FOLLOW_REST_MS = 700
+# At rest it waits this long too, so the dust does not hop between displays each time the pointer crosses. It is no
+# shorter than GAME_LEAVE_MS, so a follow never moves Rook out of the game before the game's own wait ends.
+FOLLOW_REST_MS = 2500
+# In WoW mode at rest, Rook leaves the game window only once the game has stayed unfocused this long, so a brief focus
+# change does not move it out and back. It enters the game window at once.
+GAME_LEAVE_MS = 2500
 TERM_W = 900  # The widest it gets; a narrower monitor or game window gets less.
 TERM_SHARE = 0.7  # The tallest it gets, as a share of the monitor's (or the game window's) height.
 TERM_MARGIN = 16  # It always stays this far inside the monitor or the game window.
@@ -11108,6 +11112,7 @@ class Overlay(Gtk.Application):
         self._focus_name = None
         self._focus_why = ""
         self._focus_move = None
+        self._game_leave = None  # The GAME_LEAVE_MS timer after the game lost focus at rest, or None.
         self.companion_screen = None  # The companion_screen setting: the monitor Rook lives on alone, or None to follow focus.
         # While it is connected, its stage (CompanionStage): the window covers it, and the presence and the panel live in it.
         self.companion_stage, self._panel_gl, self._hud = None, None, {}
@@ -12417,6 +12422,7 @@ class Overlay(Gtk.Application):
         if pin == self.companion_screen:
             return
         self.companion_screen = pin
+        self._cancel_game_leave()
         if self.scene.is_home(time.monotonic(), self._held()):
             self._place("the companion_screen setting changed")
         else:
@@ -12675,7 +12681,8 @@ class Overlay(Gtk.Application):
     def _set_focus(self, game):
         """game is True while the WoW window is focused. In WoW mode the answer panel closes when the game loses
         focus, as WoWFriend's did, and Rook moves between the game and the desktop at rest (_tick places it again when
-        a turn ends); the look moves with it (see _place). In a turn, a scene shown on the desktop follows the game
+        a turn ends): into the game at once, and out of it once the game stays unfocused for GAME_LEAVE_MS. The look
+        moves with it (see _place). In a turn, a scene shown on the desktop follows the game
         when it takes focus, and Rook leaves the game window for the focused monitor when the game loses focus.
         Without WoW mode, game focus changes nothing."""
         if not self.wow:
@@ -12684,8 +12691,12 @@ class Overlay(Gtk.Application):
             if not game:
                 self._close_answer()
             self.game_focused = game
+            self._cancel_game_leave()
             if self.scene.is_home(time.monotonic(), self._held()):
-                self._place("the game's focus changed")
+                if game:
+                    self._place("the game's focus changed")
+                else:  # Rook leaves the game window only once the game stays unfocused (see _leave_game).
+                    self._game_leave = GLib.timeout_add(GAME_LEAVE_MS, self._leave_game)
             elif (game and not self.in_game and self.scene.render is not None and self.scene.render_end is None
                   and not self._pinned()):
                 # A scene that showed on the desktop follows the owner back into the game, where they are looking.
@@ -12694,6 +12705,23 @@ class Overlay(Gtk.Application):
                 # The owner left the game mid-turn: Rook gathers on the focused monitor now, and _place clears in_game.
                 self._regather("the game lost focus")
         self._apply_state()
+
+    def _cancel_game_leave(self):
+        if self._game_leave is not None:
+            GLib.source_remove(self._game_leave)
+            self._game_leave = None
+
+    def _leave_game(self):
+        """The game has stayed unfocused for GAME_LEAVE_MS: Rook leaves its window for the focused monitor, at rest
+        or, if a turn began meanwhile, as _set_focus does mid-turn."""
+        self._game_leave = None
+        if self.quitting:
+            return False
+        if self.scene.is_home(time.monotonic(), self._held()):
+            self._place("the game lost focus")
+        elif self.in_game:
+            self._regather("the game lost focus")
+        return False
 
     def _button(self, label, handler):
         button = Gtk.Button(label=label, focusable=False, focus_on_click=False)
@@ -13676,6 +13704,7 @@ class Overlay(Gtk.Application):
         if not show and self.opacity < 0.01:
             self.opacity = 0.0
             if self.quitting:
+                self._cancel_game_leave()
                 self._drop_media()
                 self.quit()
                 return False
@@ -15347,6 +15376,7 @@ def _check_placement():
                 ov._focus_name = None
                 ov._focus_why = ""
                 ov._focus_move = None
+                ov._game_leave = None
                 ov.companion_screen = None
                 ov._region_key = None
                 ov._surface = object()
@@ -15521,7 +15551,8 @@ def _check_placement():
                     while not ev_clients and time.monotonic() < deadline:
                         time.sleep(0.01)
                     assert ev_clients, "stand-in socket2 did not accept client"
-                    # At rest: focusedmon>> schedules FOLLOW_REST_MS (700 ms).
+                    # At rest: focusedmon>> schedules FOLLOW_REST_MS, no sooner than the game's leave wait.
+                    assert FOLLOW_REST_MS >= GAME_LEAVE_MS
                     ev_clients[-1].sendall(b"focusedmon>>DP-2,2\n")
                     time.sleep(0.02)
                     assert ov._on_focus_events(ov._focus_sock.fileno(), None) is True
@@ -15628,11 +15659,41 @@ def _check_placement():
                         into_game(turn)
                         ov._follow("DP-2", "Hyprland reported focus there")
                         assert ov._follow_focus() is False and ov.in_game and ov.monitor.get_connector() == "DP-1", turn
-                    # A window on DP-2 takes focus from the game: Rook moves there at once, at rest and mid-turn.
-                    for turn in (False, True):
-                        into_game(turn)
-                        ov._set_focus(False)
-                        assert not ov.in_game and ov.monitor.get_connector() == "DP-2", (turn, ov.in_game, ov.monitor)
+                    # A window on DP-2 takes focus from the game. Mid-turn Rook moves there at once.
+                    into_game(True)
+                    ov._set_focus(False)
+                    assert not ov.in_game and ov.monitor.get_connector() == "DP-2" and ov._game_leave is None
+                    # At rest Rook stays in the game window for GAME_LEAVE_MS, then moves there.
+                    into_game(False)
+                    timers.clear()
+                    ov._set_focus(False)
+                    assert ov.in_game and ov.monitor.get_connector() == "DP-1", (ov.in_game, ov.monitor)
+                    assert timers == [[ov._game_leave, GAME_LEAVE_MS, ov._leave_game, (), True]], timers
+                    assert ov._leave_game() is False and ov._game_leave is None
+                    assert not ov.in_game and ov.monitor.get_connector() == "DP-2", (ov.in_game, ov.monitor)
+                    # The game takes focus back: Rook enters its window at once, with no wait.
+                    timers.clear()
+                    ov._set_focus(True)
+                    assert ov.in_game and ov.monitor.get_connector() == "DP-1" and not timers, timers
+                    # The game takes focus back inside the wait, once or in a quick double toggle: each wait is
+                    # cancelled, and Rook never moves.
+                    into_game(False)
+                    spot = (ov.monitor.get_connector(), ov.left, ov.top, ov.in_game)
+                    timers.clear()
+                    for game in (False, True, False, True):
+                        ov._set_focus(game)
+                        assert (ov.monitor.get_connector(), ov.left, ov.top, ov.in_game) == spot, (game, ov.monitor)
+                    assert ov._game_leave is None and len(timers) == 2 and not any(t[4] for t in timers), timers
+                    # A change of the companion_screen setting, or shutdown, leaves no wait to fire later.
+                    ov._set_focus(False)
+                    ov.companion_screen = "graphica"  # So the setting changes back to None below.
+                    ov._set_companion_screen(None)
+                    assert ov._game_leave is None and not timers[-1][4], timers[-1]
+                    into_game(False)
+                    ov._set_focus(False)
+                    ov.quitting = True
+                    assert ov._leave_game() is False and ov.in_game and ov.monitor.get_connector() == "DP-1"
+                    ov.quitting = False
                     # Mid-turn, a hold kept Rook in the game window as the game lost focus (here a press on Rook): the
                     # old in_game flag never holds it there when focus moves on.
                     into_game(True)
@@ -15744,8 +15805,8 @@ def _check_placement():
                     ov._step_home(time.monotonic())
                     assert not ov._away() and ov.flight is not None
                     ov.flight = None
-                    # A press on Rook in the game, held as the game loses focus to a window on the same monitor:
-                    # at rest it leaves the game window at once; mid-turn the press holds it there until the release.
+                    # A press on Rook in the game, held as the game loses focus to a window on the same monitor: the
+                    # leave wait at rest, and the press mid-turn, hold it there until the release.
                     ov.area.get_width = lambda: ORB_W
                     for turn in (False, True):
                         ov.scene, ov.game_focused = Scene(0.0), True
@@ -15755,9 +15816,10 @@ def _check_placement():
                             ov.scene.handle({"state": "thinking"}, 1.0)
                         ov._carry_begin(None, 0.0, 0.0)
                         ov._set_focus(False)
-                        assert ov.in_game is turn and ov.monitor.get_connector() == "DP-1", turn
+                        assert ov.in_game and ov.monitor.get_connector() == "DP-1", turn
                         ov._carry_end(None, 0.0, 0.0)
                         assert not ov.in_game and ov.monitor.get_connector() == "DP-1" and not ov._away(), turn
+                        ov._cancel_game_leave()
                     ov.wow = ov.game_focused = False
                     ov.flight = None
                     hypr_state["clients"] = []
