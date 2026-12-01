@@ -2158,21 +2158,30 @@ def waiting_line(item, now, title=None, unread=None):
         line += (relay.settings.render(f" | later, until {OWNER} says") if until is None else
                  f" | later, until {time.strftime('%a %-d %b', time.localtime(until))}, {relay.time_of_day(until)}"
                  if until > now else " | its later time has passed, so it waits again")
-    if item["kind"] == "needs" and t3:
-        line += " | T3 gives only a count, so its words are not read yet"
     asks = item.get("request")
+    if item["kind"] == "needs" and t3 and item.get("thread") and isinstance(asks, dict) and "count" in asks:
+        line += " | T3 gives only a count, so its words are not read yet"
+    cut = (f"cut when stored at {mailbox.SUMMARY_LIMIT} characters: relay.py mailbox show {item['id']} shows its "
+           "detail, which may hold the rest")
     if item["kind"] == "decision" and isinstance(asks, list) and len(asks) > 1:
         line += (f" | one row with {len(asks)} asks, and answer, done and snooze act on all of them:"
-                 + "".join(f"\n    - {ask}" for ask in asks))
+                 + "".join(f"\n    - {ask}" + (f" ({cut})" if mailbox.summary_cut(ask) else "") for ask in asks))
+    elif mailbox.summary_cut(item["summary"]):
+        line += f" | {cut}"
     return line
 
 
-def waiting_block(items, now, title=None, unread=None):
+def waiting_block(items, now, title=None, unread=None, read_at=None):
     """The list of what waits on the owner, for every turn's own text: every open and later item, whole. items is
     mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title
-    or None. unread is {machine: since, or None}, where a read of T3 failed. It reads and writes nothing."""
+    or None. unread is {machine: since, or None}, where a read of T3 failed. read_at, when given, says the fresh read
+    failed and items come from the read at Rook's start, at that time. It reads and writes nothing."""
     render = relay.settings.render
-    if items is None:
+    if read_at is not None:
+        lines = [render(f"The mailbox could not be read just now. At this start, at {relay.time_of_day(read_at)}, ")
+                 + (render(f"every item that waited on {OWNER} was:") if items else render(f"nothing waited on {OWNER}."))]
+        lines += [waiting_line(item, now, title, unread) for item in items]
+    elif items is None:
         lines = [render(f"The mailbox could not be read just now, so this turn has no list of what waits on {OWNER}. "
                         "An earlier list may be out of date.")]
     elif items:

@@ -5054,16 +5054,17 @@ def check_mailbox():
     assert "Detail:" not in checkin_line([{**base, "id": "r3", "detail": ""}], 0, 60)
     # The list in every turn: every open and later item whole, with its kind, thread and marks, and one line when none.
     render = relay.settings.render
-    long_ask = "Pick the host, " + "and keep every word of this ask, " * 60 + "to the end."
     row = {"state": "open", "created": 0, "asked_at": None, "pr": None, "project": None, "request": None}
     listed = [
         {**row, "id": "mb-a", "kind": "decision", "summary": "Ship it? (+1 earlier)", "machine": "oak", "thread": "t-1",
-         "project": "dashboards", "request": ["Ship it?", long_ask]},
-        {**row, "id": "mb-b", "kind": "needs", "summary": "Builder waits in T3", "machine": "nimbus-pc", "thread": "t-2"},
+         "project": "dashboards", "request": ["Ship it?", "Keep the old API?"]},
+        {**row, "id": "mb-b", "kind": "needs", "summary": "Builder waits in T3", "machine": "nimbus-pc", "thread": "t-2",
+         "request": {"count": 1}},
         {**row, "id": "mb-c", "kind": "reminder", "summary": "Call the vet", "state": "snoozed", "snoozed_until": 7200},
         {**row, "id": "mb-d", "kind": "decision", "summary": "Pick a venue?", "state": "snoozed", "snoozed_until": None,
          "machine": "oak", "thread": "t-3"},
         {**row, "id": "mb-e", "kind": "review", "summary": "Look at the chart", "state": "snoozed", "snoozed_until": 30},
+        {**row, "id": "mb-g", "kind": "needs", "summary": "Sign the lease in person"},
         {**row, "id": "mb-f", "kind": "needs", "summary": "A Herdr agent is blocked", "machine": "oak",
          "thread": "herdr:local:agent-1"},
     ]
@@ -5072,9 +5073,10 @@ def check_mailbox():
     lines = block.split("\n")
     assert lines[0] == render(f"The mailbox now, every item that waits on {OWNER}. This list replaces any earlier one:")
     assert [line[:13] for line in lines if line.startswith("- ")] == [
-        "- decision | ", "- needs | nim", "- reminder | ", "- decision | ", "- review | ge", "- needs | oak"], block
+        "- decision | ", "- needs | nim", "- reminder | ", "- decision | ", "- review | ge", "- needs | gen",
+        "- needs | oak"], block
     assert ('- decision | oak/dashboards | 1m ago | Ship it? (+1 earlier) [id mb-a] | thread "Chart work" t-1 | one row '
-            "with 2 asks, and answer, done and snooze act on all of them:\n    - Ship it?\n    - " + long_ask) in block
+            "with 2 asks, and answer, done and snooze act on all of them:\n    - Ship it?\n    - Keep the old API?") in block
     assert ("- needs | nimbus-pc/t-2 | 1m ago | Builder waits in T3 [check in T3, last known waiting] [id mb-b] | thread "
             "t-2 | T3 gives only a count, so its words are not read yet") in lines, block
     assert (f"- reminder | general | 1m ago | Call the vet [id mb-c] | later, until "
@@ -5082,6 +5084,8 @@ def check_mailbox():
     assert render(f"[id mb-d] | thread t-3 | later, until {OWNER} says") in block, block
     assert "Look at the chart [id mb-e] | its later time has passed, so it waits again" in block, block
     assert "[check in Herdr] [id mb-f] | thread herdr:local:agent-1" in block and block.count("not read yet") == 1
+    assert "- needs | general | 1m ago | Sign the lease in person [check in T3] [id mb-g]" in lines, block  # Its words.
+    assert "cut when stored" not in block, block
     assert lines[-2:] == [f"A read of T3 on nimbus-pc has failed since {relay.time_of_day(0)}, so what waits there "
                           "may be missing from this list.", "A read of T3 on oak has failed in its last scan, so what "
                           "waits there may be missing from this list."], lines
@@ -6951,8 +6955,8 @@ def check_mailbox():
             with contextlib.closing(sqlite3.connect(f"file:{mailbox.MAILBOX}?mode=ro", uri=True)) as db:
                 tables = [db.execute(f"SELECT * FROM {name} ORDER BY 1").fetchall()
                           for name in ("items", "focus", "checkin_state")]
-            files = {path.name: path.read_bytes() for path in mailbox.MAILBOX.parent.iterdir()
-                     if path.name.startswith("mailbox.db") and not path.name.endswith("-shm")}
+            wal = Path(f"{mailbox.MAILBOX}-wal")
+            files = (mailbox.MAILBOX.read_bytes(), wal.read_bytes() if wal.exists() else b"")
             return tables, files, dict(c.nudged), c.focus_was, dict(c.held_notices), c.flow_closed_at
         before = snapshot()
         block = waiting_block(await c.mail(mailbox.waiting), time.time(), c.roster.title, c.t3_unread())
@@ -6960,6 +6964,20 @@ def check_mailbox():
         assert "Water the plants. [id" in block and "its later time has passed, so it waits again" in block, block
         assert relay.settings.render(f"Pick the venue? [id {venue['id']}] | thread t-venue | later, until {OWNER} "
                                      "says") in block, block
+        # Words the store cut say so, and name the command for the item's detail. Words it kept whole say nothing.
+        long_ask = "Pick the host, " + "and keep every word of this ask, " * 20 + "to the end."
+        kept = long_ask[:mailbox.SUMMARY_LIMIT - 3] + "..."  # What the store's cut keeps.
+        stacked = mailbox.observe("decision", long_ask, machine="oak", thread="t-long")
+        mailbox.observe("decision", "Ship it tonight?", machine="oak", thread="t-long")
+        long_reminder = mailbox.observe("reminder", long_ask)
+        assert mailbox.get(stacked["id"])["request"] == ["Ship it tonight?", kept]
+        block = waiting_block(mailbox.waiting(), time.time(), c.roster.title, c.t3_unread())
+        cut = "cut when stored at 300 characters: relay.py mailbox show {} shows its detail, which may hold the rest"
+        assert f"\n    - Ship it tonight?\n    - {kept} ({cut.format(stacked['id'])})\n" in block, block
+        assert f"{kept} [id {long_reminder['id']}] | {cut.format(long_reminder['id'])}" in block, block
+        assert long_ask not in block and block.count("cut when stored") == 2, block
+        mailbox.done(stacked["id"])
+        mailbox.done(long_reminder["id"])
         # The owner's own turn carries the list once, and a failed scan of T3 is named in it.
         c.watcher.scan_errors["nimbus-pc"] = "nimbus-pc: could not reach"
         mailbox.focus_clear()
