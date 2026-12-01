@@ -460,8 +460,9 @@ ACTIVITY_FORMS = {"find_npc": "figure2_a", "find_quest": "exclaim2_a", "find_ite
                   "screenshot": "eye2_c", "media": ("film2_b", "film3_c"), "git": "branch3_a",
                   "windows": ("tiles2_a", "tiles2_c"), "service": "power2_a",
                   "timer": "hourglass", "background": ("spinner2_b", "spinner2_c")}
-# Finding something shows the prism: file search, search commands, and WoW waypoints.
-ACTIVITY_FORMS.update(dict.fromkeys(pack_player.FIND_ACTIVITIES, "prism"))
+# Finding something shows the prism. File search and search commands show it built, the inner crystal first and its
+# cage round it (prism3, icons_read.py, the owner's pick of 2026-12-01); a WoW waypoint keeps today's prism.
+ACTIVITY_FORMS.update(dict.fromkeys(pack_player.FIND_ACTIVITIES, "prism3"), waypoint="prism")
 # rook.py sends one of these in place of "Bash" when it knows what the command runs.
 BASH_ACTIVITIES = ("screenshot", "media", "git", "windows", "service", "timer", "handoff", "threads", "background")
 BASH_ACTIVITIES += ("find", "waypoint")
@@ -1319,6 +1320,7 @@ SHAPES = {"figure": _shape_figure, "exclaim": _shape_exclaim, "chest": _shape_ch
           "tiles2_a": _shape_tiles, "tiles2_c": _shape_tiles, "power2_a": _shape_power,
           "pickaxe3_e": _shape_pickaxe, "coins2_a": _shape_coins, "coins2_c": _shape_coins,
           "pickaxe2_a": _shape_pickaxe,
+          "prism3": _shape_magnifier,  # File search's flat shape, for a variant without the Devs forms.
           "quill": _shape_quill, "writing2_a": _shape_quill, "writing2_b": _shape_quill, "prompt": _shape_prompt, "cog": _shape_cog, "book": _shape_book,
           "message": _shape_message, "overlook": _shape_overlook, "eye": _shape_eye,
           "film": _shape_film, "branch": _shape_branch, "tiles": _shape_tiles, "power": _shape_power,
@@ -15894,9 +15896,11 @@ def _check_render():
             scene.step(clock[0])
             clock[0] += TICK_MS / 1000
 
-    # Finding shows the prism, plain thinking never does, and a pack with no find icon thinks instead.
-    for tool in ("Grep", "Glob", "find", "waypoint"):
-        assert _simulate(_thinking_on(tool), 3.0, lift=0)[0].form == "prism", tool
+    # Finding shows the prism, plain thinking never does, and a pack with no find icon thinks instead. File search
+    # shows the built prism (prism3); a WoW waypoint keeps today's.
+    for tool, name in (("Grep", "prism3"), ("Glob", "prism3"), ("find", "prism3"), ("waypoint", "prism")):
+        seeker = _simulate(_thinking_on(tool), 3.0, lift=0)[0]
+        assert seeker.form == name and devs_pack.eval_targets(name, _form(name), seeker, 3.0) is not None, tool
     assert "prism" not in devs_pack.THINK_OTHERS
     flip = pack_player.FlipbookPresence({"icons": {}, "states": {"thinking": {"rook": "rook"}}})
     flip.set_state("find", 0.0)
@@ -16470,7 +16474,7 @@ def _check_render():
         assert "flash" in by_ic and all(not q["additive"] and abs(q["dy"]) < 1e-6 for q in by_ic["flash"]), by_ic
         s_nv_d.step(0.95)
         assert not s_nv_d.flipbook.changing(0.95)
-        # Search state: WebSearch & WebFetch -> Nova 'search' (Devs 'globe'); find -> Nova 'find' (Devs 'prism');
+        # Search state: WebSearch & WebFetch -> Nova 'search' (Devs 'globe'); find -> Nova 'find' (Devs 'prism3');
         # write (Edit/Write/NotebookEdit) -> Nova 'quill' (Devs 'quill'); missing state falls back to thinking.
         s_nv_d.handle({"state": "thinking", "activity": "Grep"}, 0.96)
         s_nv_d.step(0.97)
