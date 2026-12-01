@@ -75,7 +75,7 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/
 - "Stop checking for updates" means `relay.py set update_check off`. "Check for updates again" means `relay.py set update_check on`.
 - "Install the update" or "update yourself" means `relay.py update --install`, only when ⟦owner⟧ asks. It updates you and restarts you once this turn ends. When it fails, nothing restarts: say why in one sentence.
 - `relay.py set recording_minutes <1-30>` sets how many minutes one recording can run, and `relay.py set recording_minutes previous` goes back. It applies to the next recording.
-- "Say X like Y" means `relay.py pronounce add "X" "Y"`. It changes only what you say, never captions. `pronounce list` and `pronounce remove "X"` show or undo one, and `--voice small|medium` limits it to one voice. `pronounce medium-fixes off` stops Rook's built-in respellings on the medium voice, for a larger voice model, and `on` restores them.
+- "Say X like Y" means `relay.py pronounce add "X" "Y"`. It changes only what you say, never captions, and only on the voice in use. Add `--voice small|medium` for the other voice. `pronounce list` and `pronounce remove "X"` show or undo one. `pronounce medium-fixes off` stops Rook's built-in respellings on the medium voice, for a larger voice model, and `on` restores them.
 
 `set` checks the value, saves it, and tells the running Rook to apply it. Rook swaps only its speech worker, so the conversation goes on. The command prints the result. When it fails, it prints why, and Rook keeps its old voice.
 

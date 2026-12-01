@@ -339,6 +339,11 @@ def check_settings():
         assert "voice_engine: small (default)" in run_cli("get", "voice_engine").stdout
         assert "voice_medium: late-night-architect (default)" in run_cli("get", "voice_medium").stdout
         assert "Saved voice_engine = medium." in run_cli("set", "voice_engine", "Medium").stdout
+        # A new pronunciation is for the voice in use: medium here, small with no medium server, or the one --voice names.
+        assert "on the medium voice" in run_cli("pronounce", "add", "Rook", "rook").stdout
+        assert "on the small voice" in run_cli("pronounce", "add", "Rook", "rook", med_url=None).stdout
+        assert "on the small voice" in run_cli("pronounce", "add", "WoW", "wow", "--voice", "small").stdout
+        assert set(json.loads((cfg_home / "rook/pronunciations.json").read_text())) == {"small", "medium"}
         assert "Saved voice_medium = velvet-wit." in run_cli("set", "voice_medium", "Velvet Wit").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "previous").stdout
         assert "Saved voice_medium = observatory-keeper." in run_cli("set", "voice_medium", "Observatory Keeper").stdout

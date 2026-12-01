@@ -45,6 +45,8 @@ relay.py set KEY VALUE [--say TEXT]
 relay.py pronounce list|add WORD SPELLING [--voice small|medium]|remove WORD [--voice small|medium]|medium-fixes on|off
                             List, add or remove a word the voice says by another spelling, in
                             ~/.config/rook/pronunciations.json. Captions keep the word. It applies from the next sentence.
+                            add is for the voice in use unless --voice names one. Older entries for both voices still
+                            apply. remove without --voice removes the word from every voice.
                             medium-fixes off stops Rook's built-in respellings on the medium voice, for a larger
                             model that says the words right. The owner's own entries still apply.
 relay.py audition           Play two medium voices, Late-Night Architect then Velvet Wit, through the running
@@ -2412,7 +2414,7 @@ def pronounce_command(argv):
             sys.exit("--voice takes small or medium.")
     if argv == ["list"]:
         data = speech.read_pronunciations(path)
-        rows = [f'"{w}" is said like "{s}"' + ("" if g == "words" else f" on the {g} voice")
+        rows = [f'"{w}" is said like "{s}"' + (" on both voices" if g == "words" else f" on the {g} voice")
                 for g in ("words", "small", "medium") if group in ("words", g) for w, s in sorted(data.get(g, {}).items())]
         if data.get("medium_fixes") is False and group in ("words", "medium"):
             rows.append("Rook's built-in fixes are off on the medium voice.")
@@ -2421,6 +2423,9 @@ def pronounce_command(argv):
     fixes = argv[:1] == ["medium-fixes"] and argv[1:] in (["on"], ["off"]) and group == "words"  # No --voice.
     if not (fixes or argv[:1] == ["add"] and len(argv) == 3 or argv[:1] == ["remove"] and len(argv) == 2):
         sys.exit(usage)
+    if argv[0] == "add" and group == "words":  # A new spelling is for the voice in use, unless --voice names one.
+        saved, _ = read_settings()
+        group = "medium" if saved.get("voice_engine") == "medium" and medium_voice_url(saved) else "small"
     word = argv[1].strip()
     if not word or "\n" in word or argv[0] == "add" and (not argv[2].strip() or "\n" in argv[2]):
         sys.exit("Give a word and a spelling, each on one line.")
