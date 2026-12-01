@@ -798,16 +798,21 @@ class Journal:
         """A send to a T3 thread, seen as its tool call starts, with the work entry Rook linked it to. A row relay.py
         wrote first keeps its brief. closes is {"ids": [...], "answer": "..."} for a send of the owner's own turn that
         names mailbox items, written in the same transaction. A send again under the key of one that failed is a new
-        send: its row opens again, so its outcome and its names count."""
+        send: its row opens again, so its outcome and its names count. Return "landed" when its names are refused
+        because a send under its key landed already."""
         with self.lock, self.transaction():
             self.conn.execute("UPDATE sends SET outcome = NULL, result = NULL, settled = NULL, told = NULL WHERE "
                               "client = ? AND key = ? AND outcome = 'failed'", (self.client, key))
+            landed = closes is not None and self.conn.execute(
+                "SELECT 1 FROM sends WHERE client = ? AND key = ? AND outcome = 'landed'", (self.client, key)).fetchone()
             intend(self.conn, self.client, key, tool, machine, thread, conversation=conversation, turn=turn,
                    description=description, text_digest=None if text is None else digest(text), project=project,
                    work=work)
-            if closes is not None:
+            if closes is not None and not landed:
                 self.conn.execute("UPDATE sends SET closes = ? WHERE client = ? AND key = ? AND outcome IS NULL",
                                   (json.dumps(closes), self.client, key))
+        # Under the key of a send that landed, T3 may not deliver this one: its names are not recorded.
+        return "landed" if landed else None
 
     def send_settle(self, key, outcome, result):
         """A send's outcome. A send that landed also settles an open handoff row of the same text to the same thread:

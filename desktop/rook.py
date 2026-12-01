@@ -1434,11 +1434,14 @@ def send_key(call_id, name, args, session=""):
     return f"call:{session or ''}:{args.get('threadId') or args.get('projectId') or ''}:{call_id}"
 
 
+CUT_SHORT = re.compile(r"time[ds]? ?out|interrupt|cancel", re.I)  # An error after which the send may have landed.
+
+
 def send_outcome(name, content, failed):
     """A send's outcome from its tool result, as (outcome, result), or None when the result cannot say, such as an
-    empty result or a call that timed out on the way, which may have landed."""
+    empty result, a call that timed out on the way, or one a stop cut short, which may have landed."""
     text = watch.text_of(content).strip()
-    if not text or failed and re.search(r"time[ds]? ?out", text, re.I):
+    if not text or failed and CUT_SHORT.search(text):
         return None
     if failed:
         return "failed", text.splitlines()[0][:200]
@@ -2034,12 +2037,22 @@ def nudge_text(item, others):
                      f"mailbox snooze {item['id']} --until 2h, or the time {pn('he names', 'they name')}."))
 
 
+# Rook's own heading of a handoff: relay.py's frame or the brief template's first line. It is never the owner's answer.
+ROOK_HEADING = re.compile(r"(request from rook\b|from rook\b|new work on rook['’]s list|work \d+ on rook['’]s list)",
+                          re.I)
+
+
 def handed_answer(message):
-    """The owner's answer a send carries, for the items its Closes line names: its first paragraph, without that
-    line."""
+    """The owner's own words a send carries, for the items its Closes line names: the transcript a brief quotes on its
+    "<owner> said:" line; else, for a send that does not open with Rook's own heading, its first paragraph, without
+    the Closes line; else None, since the send does not hold his words."""
     text = str(message or "")
     body = text.rstrip().rpartition("\n")[0] if mailbox.closes_named(text) else text
-    return body.strip().split("\n\n")[0].strip()
+    quoted = re.search("^" + re.escape(relay.settings.render(f"{OWNER_START} said: ")) + r'"(.+)"\s*$', body, re.M)
+    if quoted:
+        return quoted[1].strip()
+    first = body.strip().split("\n\n")[0].strip()
+    return None if not first or ROOK_HEADING.match(first) else first
 
 
 def cli_send(command):
@@ -4162,8 +4175,9 @@ class Companion:
                             r"relay\.py media (pause|play|toggle)", str((block.get("input") or {}).get("command"))):
                         self.hush_paused = []  # The owner asked for a media change, so Rook resumes nothing it paused.
                     if (block.get("type") == "tool_use" and block.get("name") == "Bash"
-                            and re.search(r"relay\.py handoff\b(?!.*--print)", handed := str(
+                            and re.search(r"relay\.py handoff\b", handed := str(
                                 (block.get("input") or {}).get("command") or ""))
+                            and "--print" not in handed.partition("<<")[0]  # Its options, on any line before the brief.
                             and mailbox.CLOSES_ANYWHERE.search(handed)):
                         self.strike_note("relay.py handoff sends by itself, so the Closes line in it closed nothing. "
                                          "Close each item with mailbox answer.")
@@ -4219,8 +4233,7 @@ class Companion:
                             if found and (found[3] is not None or found[4]):
                                 self.journal_write("send_settle", cli_key, "landed", found[4] or "")
                                 self.work_job(self.strike_landed)
-                            elif block.get("is_error") and not re.search(r"time[ds]? ?out",
-                                                                         watch.text_of(block.get("content")), re.I):
+                            elif block.get("is_error") and not CUT_SHORT.search(watch.text_of(block.get("content"))):
                                 self.journal_write("send_settle", cli_key, "failed",
                                                    watch.text_of(block.get("content")).strip()[:200])
                             elif named := self.__dict__.get("send_closes", {}).get(cli_key):
@@ -7954,6 +7967,9 @@ class Companion:
                       args.get("title") or "" if tool == "t3_thread_launch" else "",
                       args.get("message") if tool == "t3_thread_send" else None, args.get("projectId"))
             closes = self.named_closes(args.get("threadId"), args.get("message")) if tool == "t3_thread_send" else None
+            if tool == "t3_thread_launch" and mailbox.CLOSES_ANYWHERE.search(str(args.get("message") or "")):
+                self.strike_note("Starting a new thread closes nothing, so the Closes line in it closed nothing. "
+                                 "Close the items with mailbox answer.")
             if closes:  # Its result says whether they close now, or wait for a start to look the send up.
                 self.__dict__.setdefault("send_closes", {})[key] = (args.get("threadId"), closes["ids"])
             self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent,
@@ -7973,10 +7989,17 @@ class Companion:
             return None
         # A step the agent takes after its turn ended, such as on a background task's news, is no turn of the owner.
         if not (getattr(self, "matt_turn", False) and self.latest_turn in getattr(self, "pending_turns", ())):
-            self.log("mailbox_close_refused", thread=thread, items=ids, why="not the owner's turn")
+            ended = getattr(self, "matt_turn", False)
+            self.log("mailbox_close_refused", thread=thread, items=ids,
+                     why="the owner's turn had ended" if ended else "not the owner's turn")
             self.strike_note(relay.settings.render(
-                f"Your send to thread {thread} named {', '.join(ids)} in a turn {OWNER} did not start, so it closed "
-                f"nothing. Only a send in {pn('his')} own turn closes an item."))
+                f"Your send to thread {thread} named {', '.join(ids)} "
+                + (f"after {OWNER}'s turn had ended" if ended else f"in a turn {OWNER} did not start")
+                + f", so it closed nothing. Only a send in {pn('his')} own running turn closes an item."))
+            return None
+        if not getattr(self, "journal", None):  # The close needs the send journal: without it, nothing closes.
+            self.strike_note(f"Rook's record of sends is unavailable, so your send to thread {thread} closed nothing. "
+                             "Close the items with mailbox answer.")
             return None
         return {"ids": ids, "answer": handed_answer(message)}
 
@@ -7987,10 +8010,12 @@ class Companion:
         if not sent:
             if mailbox.CLOSES_ANYWHERE.search(command):
                 words = watch.t3_thread_command(command) or []
-                self.strike_note(f"Your t3 command's send to {f'thread {words[1]}' if len(words) > 1 else 'a thread'} "
-                                 "had a Closes line Rook cannot read as the last line of its brief, so it closed "
-                                 "nothing. Send the brief as a heredoc that ends with that line, or close the items "
-                                 "with mailbox answer.")
+                self.strike_note(
+                    "Starting a new thread closes nothing, so the Closes line in it closed nothing. Close the items "
+                    "with mailbox answer." if words[:1] == ["start"] else
+                    f"Your t3 command's send to {f'thread {words[1]}' if len(words) > 1 else 'a thread'} had a "
+                    "Closes line Rook cannot read as the last line of its brief, so it closed nothing. Send the brief "
+                    "as a heredoc that ends with that line, or close the items with mailbox answer.")
             return None
         closes = self.named_closes(*sent)
         if not closes:
@@ -8008,7 +8033,8 @@ class Companion:
 
     def unknown_note(self, thread, ids):
         self.strike_note(f"The outcome of your send to thread {thread} is not known yet, so {', '.join(ids)} stay "
-                         "open. They close if a later start finds that the send landed.")
+                         "open. Rook looks the send up in T3 at its next start, and closes them if it landed. If you "
+                         "see in T3 that it landed, close them with mailbox answer.")
 
     def strike_landed(self):
         """On the record's worker, after a send's settle: close the items each landed send of the owner's own turn
@@ -8089,8 +8115,11 @@ class Companion:
             str(args.get("message") or ""), key, "rook", now, "rook" if build else project)))
         number = found[0]["id"] if found and found[0] else None
         self.__dict__.setdefault("send_works", {})[key] = number
-        if intent and getattr(self, "journal", None):
-            self.recorded("send_intent", (*intent, number, closes))
+        if intent and getattr(self, "journal", None) and self.recorded(
+                "send_intent", (*intent, number, closes)) == "landed":
+            self.strike_note(f"Your send to thread {thread} used the key of a send that already landed, so T3 may not "
+                             "deliver it again, and its Closes line closed nothing. Send it with a new clientRequestId, "
+                             "or close the items with mailbox answer.")
         return number
 
     def sent_work(self, key, machine, thread, title, delivery):
@@ -8198,8 +8227,8 @@ class Companion:
         is sent again here."""
         try:
             self.work_job(self.strike_landed)  # Sends that landed before the stop, whose named items did not close.
-            for row in await asyncio.wrap_future(self.journal_write("sends_prune")) or ():
-                await asyncio.wrap_future(self.journal_writes.submit(self.tell_send, row, "unknown"))
+            # Each open send is looked up before the prune settles the old ones as unknown, so a send that names items
+            # gets its last look first.
             for row in await asyncio.wrap_future(self.journal_write("sends_open", self.started)) or ():
                 found = await asyncio.to_thread(send_receipt, row)
                 outcome = found[0] if found else "unknown"
@@ -8215,6 +8244,8 @@ class Companion:
                 elif outcome == "missing":  # T3 never got it: its draft says the send failed.
                     self.work_job(self.failed_work, row["key"])
                 await asyncio.wrap_future(self.journal_writes.submit(self.tell_send, row, outcome))
+            for row in await asyncio.wrap_future(self.journal_write("sends_prune")) or ():
+                await asyncio.wrap_future(self.journal_writes.submit(self.tell_send, row, "unknown"))
         except RuntimeError:  # Rook stopped, and the record's worker with it. The next start looks again.
             pass
 
