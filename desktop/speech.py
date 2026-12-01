@@ -170,6 +170,8 @@ RESPELL = ((re.compile(r"\bBiS\b", re.IGNORECASE), "biss"),
 LIVE_SPELLING = {"small": "lyve", "medium": "lighve"}
 # The owner's own respellings, for speech only: {"words": {WORD: SPELLING}, "small": {...}, "medium": {...}}.
 # An engine's entries win over "words". A missing or broken file gives no entries.
+# "medium_fixes": false turns RESPELL and LIVE_SPELLING off on the medium voice, for a larger model that needs none.
+# Clock times and the owner's own entries still apply.
 PRONUNCIATIONS = desk.LazyPath(lambda: desk.config_dir() / "rook/pronunciations.json")
 _pronounced = [None, {}]  # The file's (mtime, size) and its compiled entries per engine.
 LIVE_VERB_BEFORE = frozenset((
@@ -211,16 +213,18 @@ def clock_words(match):
 
 
 def read_pronunciations(path=None):
-    """Return the pronunciations file as {"words"|"small"|"medium": {WORD: SPELLING}}, or {} when missing or broken."""
+    """Return the pronunciations file as {"words"|"small"|"medium": {WORD: SPELLING}}, or {} when missing or broken.
+    It holds "medium_fixes": False too when the file turns the built-in medium fixes off."""
     try:
         data = json.loads((path or PRONUNCIATIONS).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
-    return {group: {w.strip(): s.strip() for w, s in entries.items()
-                    if isinstance(w, str) and isinstance(s, str) and w.strip() and s.strip()}
-            for group, entries in data.items() if group in ("words", "small", "medium") and isinstance(entries, dict)}
+    groups = {group: {w.strip(): s.strip() for w, s in entries.items()
+                      if isinstance(w, str) and isinstance(s, str) and w.strip() and s.strip()}
+              for group, entries in data.items() if group in ("words", "small", "medium") and isinstance(entries, dict)}
+    return groups | ({"medium_fixes": False} if data.get("medium_fixes") is False else {})
 
 
 def pronunciations(engine):
@@ -238,6 +242,7 @@ def pronunciations(engine):
             entries = {**data.get("words", {}), **data.get(name, {})}
             compiled[name] = [(re.compile(rf"(?<!\w){re.escape(w)}(?!\w)", 0 if w != w.lower() else re.IGNORECASE), s)
                               for w, s in sorted(entries.items(), key=lambda item: -len(item[0]))]
+        compiled["medium_fixes"] = data.get("medium_fixes", True)
         _pronounced[:] = [key, compiled]
     return _pronounced[1].get(engine, ())
 
@@ -248,6 +253,8 @@ def respell(text, engine="small"):
     for pattern, spelling in pronunciations(engine):
         text = pattern.sub(lambda m: spelling[:1].upper() + spelling[1:]
                            if m.group(0)[:1].isupper() and spelling[:1].islower() else spelling, text)
+    if engine == "medium" and not _pronounced[1].get("medium_fixes", True):
+        return text
     for pattern, replacement in RESPELL:
         text = pattern.sub(replacement, text)
 
@@ -927,6 +934,10 @@ def check_words():
     for broken in (b"{not json", b"[1, 2]", b'{"words": "nginx"}', b"\xff\xfe"):
         PRONUNCIATIONS.write_bytes(broken)
         assert respell("SQL us live") == "SQL us lyve", broken
+    PRONUNCIATIONS.write_text(json.dumps({"medium": {"WoW": "wow"}, "medium_fixes": False}))
+    assert respell("WoW is live at 6:05.", "medium") == "Wow is live at six oh five."
+    assert respell("BiS is live.", "small") == "biss is lyve."  # The small voice keeps its fixes.
+    assert read_pronunciations()["medium_fixes"] is False
     PRONUNCIATIONS.unlink()
     assert respell("SQL us") == "SQL us" and not pronunciations("medium")
     PRONUNCIATIONS = saved
