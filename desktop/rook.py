@@ -2172,15 +2172,15 @@ def waiting_line(item, now, title=None, unread=None):
     return line
 
 
-def waiting_block(items, now, title=None, unread=None, read_at=None):
+def waiting_block(items, now, title=None, unread=None, from_start=False):
     """The list of what waits on the owner, for every turn's own text: every open and later item, whole. items is
     mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title
-    or None. unread is {machine: since, or None}, where a read of T3 failed. read_at, when given, says the fresh read
-    failed and items come from the read at Rook's start, at that time. It reads and writes nothing."""
+    or None. unread is {machine: since, or None}, where a read of T3 failed. from_start says the fresh read failed in
+    the turn that carries the startup report, and items come from that report's own read. It reads and writes nothing."""
     render = relay.settings.render
-    if read_at is not None:
-        lines = [render(f"The mailbox could not be read just now. At this start, at {relay.time_of_day(read_at)}, ")
-                 + (render(f"every item that waited on {OWNER} was:") if items else render(f"nothing waited on {OWNER}."))]
+    if from_start:
+        lines = [render("The mailbox could not be read just now. The read for this startup report found ")
+                 + (render(f"every item that waited on {OWNER}:") if items else render(f"nothing waiting on {OWNER}."))]
         lines += [waiting_line(item, now, title, unread) for item in items]
     elif items is None:
         lines = [render(f"The mailbox could not be read just now, so this turn has no list of what waits on {OWNER}. "
@@ -3803,11 +3803,12 @@ class Companion:
                 f"\n- {row['summary']}, since {held_since(row['since'])}: {row['why']}." for row in on_hold) + (
                 "\n- The mailbox could not be read just now, so what it holds back is not in this list."
                 if seen.get("mail", ()) is None else "")
-        roster, read_at = getattr(self, "roster", None), None
+        roster, from_start = getattr(self, "roster", None), False
         recap = self.recap.result() if self.recap and self.recap.done() and not self.recap.cancelled() else None
-        if listed is None and recap:  # The fresh read failed: the read at this start stands in, so words still go.
-            listed, read_at = recap[0], self.started
-        now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread(), read_at)
+        startup = report is not None or source == "startup" or any(entry[1] == "startup" for entry in inbox_entries)
+        if listed is None and recap and startup:  # Only the startup report's own turn: its read stands in, with words.
+            listed, from_start = recap[0], True
+        now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread(), from_start)
         if lines:
             now += "\n" + lines
         if prefs_update:

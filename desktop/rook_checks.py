@@ -6293,10 +6293,22 @@ def check_mailbox():
             mailbox.waiting = real_waiting
         assert f"Report only these items from it: {rem_words['id']}." in sent[-1], sent[-1]
         assert f"Renew the domain. [id {rem_words['id']}]" in whole[-1], whole[-1]
-        assert "The mailbox could not be read just now. At this start, at " in whole[-1], whole[-1]
+        assert "The mailbox could not be read just now. The read for this startup report found " in whole[-1], whole[-1]
         await agent(result("Back online. Renew the domain.\n\nDetails."))
         await hear()
         mailbox.done(rem_words["id"])
+        # A later turn whose read fails never takes the startup's old list: it says only that the read failed.
+        mailbox.waiting = unreadable
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                await c.submit("What's new?", source="spoken")
+        finally:
+            mailbox.waiting = real_waiting
+        assert relay.settings.render(f"The mailbox could not be read just now, so this turn has no list of what waits on "
+                                     f"{OWNER}. An earlier list may be out of date.") in whole[-1], whole[-1]
+        assert "Renew the domain." not in whole[-1] and "startup report found" not in whole[-1], whole[-1]
+        await agent(result("Nothing new.\n\nDetails."))
+        await hear()
         # 17i. A startup under a focus reports its related open items and still counts the others, as before.
         inside = mailbox.observe("decision", "Merge the build?", machine="oak", thread="t-in")
         outside = mailbox.observe("reminder", "Call the vet again.")
