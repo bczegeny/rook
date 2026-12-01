@@ -11353,6 +11353,8 @@ class Overlay(Gtk.Application):
             # The look changes with the place, so a turn that ends after focus moved keeps one look throughout.
             self.in_game = in_game
             self._set_theme(self._theme_now())
+        if not in_game:  # Out of the game by any path: a wait to leave it must not move Rook later.
+            self._cancel_game_leave()
         if monitor is not None:
             LayerShell.set_monitor(self.win, monitor)
         LayerShell.set_anchor(self.win, LayerShell.Edge.TOP, True)
@@ -12695,7 +12697,7 @@ class Overlay(Gtk.Application):
             if self.scene.is_home(time.monotonic(), self._held()):
                 if game:
                     self._place("the game's focus changed")
-                else:  # Rook leaves the game window only once the game stays unfocused (see _leave_game).
+                elif self.in_game:  # Rook leaves the game window only once the game stays unfocused (see _leave_game).
                     self._game_leave = GLib.timeout_add(GAME_LEAVE_MS, self._leave_game)
             elif (game and not self.in_game and self.scene.render is not None and self.scene.render_end is None
                   and not self._pinned()):
@@ -12715,7 +12717,7 @@ class Overlay(Gtk.Application):
         """The game has stayed unfocused for GAME_LEAVE_MS: Rook leaves its window for the focused monitor, at rest
         or, if a turn began meanwhile, as _set_focus does mid-turn."""
         self._game_leave = None
-        if self.quitting:
+        if self.quitting or not self.in_game:  # Rook already left the game by another path, such as a release.
             return False
         if self.scene.is_home(time.monotonic(), self._held()):
             self._place("the game lost focus")
@@ -15671,6 +15673,11 @@ def _check_placement():
                     assert timers == [[ov._game_leave, GAME_LEAVE_MS, ov._leave_game, (), True]], timers
                     assert ov._leave_game() is False and ov._game_leave is None
                     assert not ov.in_game and ov.monitor.get_connector() == "DP-2", (ov.in_game, ov.monitor)
+                    # Rook is already out of the game as the game loses focus, as when a flight kept it on the
+                    # desktop: there is nothing to wait for.
+                    ov.game_focused = True
+                    ov._set_focus(False)
+                    assert ov._game_leave is None and not ov.in_game
                     # The game takes focus back: Rook enters its window at once, with no wait.
                     timers.clear()
                     ov._set_focus(True)
@@ -15817,9 +15824,23 @@ def _check_placement():
                         ov._carry_begin(None, 0.0, 0.0)
                         ov._set_focus(False)
                         assert ov.in_game and ov.monitor.get_connector() == "DP-1", turn
+                        leave = ov._game_leave
+                        assert (leave is not None) is not turn, (turn, leave)  # Mid-turn there is no wait.
                         ov._carry_end(None, 0.0, 0.0)
                         assert not ov.in_game and ov.monitor.get_connector() == "DP-1" and not ov._away(), turn
-                        ov._cancel_game_leave()
+                        # The release took Rook out of the game, so its wait ends with it.
+                        assert ov._game_leave is None and (leave is None or leave in removed_timers), turn
+                        if not turn:
+                            # Dragged aside on the desktop at once: when the 2.5 s pass, Rook stays aside until its
+                            # own time to fly home.
+                            ov._carry_begin(None, 0.0, 0.0)
+                            ov._carry_update(None, 300.0, 120.0)
+                            ov._carry_end(None, 300.0, 120.0)
+                            aside, back = (ov.left, ov.top), ov.return_at
+                            assert ov._away() and back is not None
+                            assert ov._leave_game() is False and (ov.left, ov.top) == aside and ov.return_at == back
+                            ov._step_home(back)
+                            ov.flight = None
                     ov.wow = ov.game_focused = False
                     ov.flight = None
                     hypr_state["clients"] = []
