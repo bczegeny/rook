@@ -946,6 +946,44 @@ def items(states=("open",), focus=None, now=None, *, path=None):
     return result
 
 
+def waiting(*, path=None):
+    """Every item that still waits on the owner, open or snoozed, in display order. A read-only connection never
+    changes the database file's bytes: it wakes no due snooze, ends no focus and migrates nothing. On a WAL database
+    with no -wal or -shm file, SQLite creates those two empty files and leaves them. Only a database that is truly
+    absent holds nothing. Any other error, and another schema version, raise Unavailable."""
+    target = _db_path(path)
+    try:
+        os.stat(target)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise Unavailable("The mailbox is unavailable: cannot read the database file.") from None
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
+        conn.row_factory = sqlite3.Row
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise Unavailable(f"The mailbox is unavailable: schema version {version} is not version {SCHEMA_VERSION}.")
+        rows = conn.execute("SELECT * FROM items WHERE state IN ('open', 'snoozed')").fetchall()
+        return sorted(map(_row_to_item, rows), key=_item_sort_key)
+    except sqlite3.Error as exc:  # Corrupt, unreadable, busy past its wait, or gone since the stat: as _connect says.
+        lower = str(exc).lower()
+        raise Unavailable("The mailbox is unavailable: the database is busy." if "locked" in lower or "busy" in lower
+                          else "The mailbox is unavailable: the database cannot be read.") from None
+    except (LookupError, TypeError, ValueError):  # A row with a missing column, or values that do not sort.
+        raise Unavailable("The mailbox is unavailable: an item in the database cannot be read.") from None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def summary_cut(text):
+    """Whether _one_line cut these stored words: only its cut leaves exactly SUMMARY_LIMIT characters that end in
+    "...". The store keeps no other mark, so words a thread wrote to exactly that shape read as cut too."""
+    return len(text or "") == SUMMARY_LIMIT and str(text).endswith("...")
+
+
 def get(item_id, *, now=None, path=None):
     """Return one mailbox item by id, or None when missing."""
     ts = float(time.time() if now is None else now)
@@ -2391,6 +2429,104 @@ def _run_check_body(root, now, relay_script):
         v1.execute("PRAGMA user_version = 1")
         v1.commit()
         v1.close()
+        # The list's read never writes: a version 1 file, or a newer one, reads nothing and stays byte for byte.
+        before = db_v1.read_bytes()
+        try:
+            waiting(path=db_v1)
+            raise AssertionError("waiting() read a version 1 mailbox")
+        except Unavailable:
+            pass
+        assert db_v1.read_bytes() == before and sorted(p.name for p in db_v1.parent.iterdir()) == ["mailbox.db"]
+        db_new = root / "v3/mailbox.db"
+        observe("reminder", "From a newer Rook", observed_at=now, path=db_new)
+        with sqlite3.connect(db_new) as newer:
+            newer.execute("PRAGMA user_version = 3")
+        newer.close()
+        before = db_new.read_bytes()
+        try:
+            waiting(path=db_new)
+            raise AssertionError("waiting() read a newer mailbox")
+        except Unavailable:
+            pass
+        assert db_new.read_bytes() == before
+        # A folder that cannot be searched is no empty mailbox: only a database that is truly absent holds nothing.
+        assert waiting(path=root / "absent/mailbox.db") == []
+        if os.geteuid() != 0:  # Root reads past folder permissions.
+            db_new.parent.chmod(0o600)
+            try:
+                waiting(path=db_new)
+                raise AssertionError("waiting() read a folder it cannot search as an empty mailbox")
+            except Unavailable:
+                pass
+            finally:
+                db_new.parent.chmod(0o700)
+        # Every other failure of the list's read is Unavailable too, never a raw SQLite error.
+        bad = root / "bad"
+        bad.mkdir(mode=0o700)
+
+        def unavailable(target):
+            try:
+                waiting(path=target)
+            except Unavailable:
+                return True
+            return False
+        (bad / "corrupt.db").write_bytes(b"This is not a database. " * 200)
+        assert unavailable(bad / "corrupt.db")
+        (bad / "folder.db").mkdir()
+        assert unavailable(bad / "folder.db")
+        empty = sqlite3.connect(bad / "empty.db")  # A version 2 file with no items table.
+        empty.execute("PRAGMA user_version = 2")
+        empty.close()
+        assert unavailable(bad / "empty.db")
+        gone = bad / "gone.db"  # Deleted between the stat and the open.
+        real_stat = os.stat
+        os.stat = lambda target, *args, **kwargs: real_stat(bad) if str(target) == str(gone) else real_stat(
+            target, *args, **kwargs)
+        try:
+            assert unavailable(gone)
+        finally:
+            os.stat = real_stat
+        locked = sqlite3.connect(bad / "locked.db", isolation_level=None)  # A rollback-journal file held exclusively.
+        locked.execute("PRAGMA user_version = 2")
+        locked.execute(SCHEMA_STATEMENTS[0])
+        locked.execute("BEGIN EXCLUSIVE")
+        real_busy = globals()["BUSY_TIMEOUT_MS"]
+        globals()["BUSY_TIMEOUT_MS"] = 50  # The check's own wait, so it runs in a moment.
+        try:
+            assert unavailable(bad / "locked.db")
+        finally:
+            globals()["BUSY_TIMEOUT_MS"] = real_busy
+            locked.execute("ROLLBACK")
+            locked.close()
+        thin = sqlite3.connect(bad / "thin.db")  # A version 2 file whose items lack columns: a row does not decode.
+        thin.execute("CREATE TABLE items (id TEXT, kind TEXT, state TEXT)")
+        thin.execute("INSERT INTO items VALUES ('mb-thin', 'reminder', 'open')")
+        thin.execute("PRAGMA user_version = 2")
+        thin.commit()
+        thin.close()
+        assert unavailable(bad / "thin.db")
+        odd = observe("reminder", "First", observed_at=now, path=bad / "odd.db")  # Times that do not sort.
+        observe("reminder", "Second", observed_at=now, path=bad / "odd.db")
+        with _connect(bad / "odd.db") as conn:
+            with _write_tx(conn, bad / "odd.db"):
+                conn.execute("UPDATE items SET created = 'soon' WHERE id = ?", (odd["id"],))
+        assert unavailable(bad / "odd.db")
+        if os.geteuid() != 0:  # Root reads past file and folder permissions.
+            unreadable = bad / "unreadable.db"
+            observe("reminder", "Hidden", observed_at=now, path=unreadable)
+            unreadable.chmod(0)
+            try:
+                assert unavailable(unreadable)
+            finally:
+                unreadable.chmod(0o600)
+            shut = root / "shut/mailbox.db"  # A WAL file with no sidecars in a folder it cannot write.
+            observe("reminder", "Shut away", observed_at=now, path=shut)
+            assert sorted(p.name for p in shut.parent.iterdir()) == ["mailbox.db"]
+            shut.parent.chmod(0o500)
+            try:
+                assert unavailable(shut)
+            finally:
+                shut.parent.chmod(0o700)
         migrated = {item["id"]: item for item in items(path=db_v1, now=now + hour)}
         assert set(migrated) == {"mb-aaaa", "mb-bbbb"} and focus_get(now=now, path=db_v1)["topic"] == "the build"
         assert (migrated["mb-aaaa"]["checkin_count"], migrated["mb-aaaa"]["checkin_from"]) == (1, now + hour)

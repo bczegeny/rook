@@ -4,7 +4,11 @@ Rook's mailbox keeps everything that needs ⟦owner⟧ until it is settled, acro
 
 ## "What needs me?"
 
-Run `list --sync` once, and answer from the list alone: each item has a title and a short description. Lead with what needs ⟦owner⟧, and say how many more wait. Never read a mailbox id aloud, and use bracketed ids for commands only. Run `show ID` when ⟦owner⟧ wants the whole item. Read the thread only when ⟦verb:he asks|they ask⟧ to dig deeper.
+Answer from the mailbox list in this turn. Every turn carries it whole, and the newest one is current. Lead with what needs ⟦owner⟧ now, then what is marked later. For what is in flight, run `/usr/bin/python ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py status`. Run `list --sync` only when ⟦owner⟧ asks for a fresh check. Never read a mailbox id aloud, and use bracketed ids for commands only. Run `show ID` when ⟦verb:he wants|they want⟧ the whole item. Read the thread only when ⟦verb:he asks|they ask⟧ to dig deeper.
+
+## A choice that is not on the list
+
+When a thread's report asks ⟦owner⟧ to choose, and the list in this turn does not hold that ask, add it: `add --kind decision --machine <machine> --thread <thread id> --summary "<the ask>"`. Always give the machine and the thread: a send closes only an item that has them.
 
 ## One item at a time
 
@@ -23,7 +27,7 @@ Run `list --sync` once, and answer from the list alone: each item has a title an
 ## Staying on one track
 
 - "Let's stay on this one" or "hold off on other stuff" asks for a focus. Run `focus set --thread <thread id> --topic "<a few words>"`. Add `--machine <machine>` for a thread on another machine. Use `--project <name>` instead when ⟦verb:he names|they name⟧ the project. Add `--for 1h` only when ⟦verb:he gives|they give⟧ a duration.
-- While it is set, unrelated news and pictures wait in the mailbox. Each of ⟦his⟧ requests carries a focus line. "What else is waiting?" is `list`: it shows what waits outside the focus, and the focus stays.
+- While it is set, unrelated news and pictures wait in the mailbox. Each of ⟦his⟧ requests carries a focus line. Answer "What else is waiting?" from the list in the turn, and the focus stays.
 - "Okay, what else", "open it back up": run `focus clear`. Its output lists what waited. In the same answer, give one short account of it, then the first item that needs ⟦him⟧. Say what there is to see: held pictures and videos show after your answer.
 
 ## Pull requests

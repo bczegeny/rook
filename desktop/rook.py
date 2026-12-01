@@ -1631,7 +1631,7 @@ def startup_turn(started, note, held=None, agent=None, log=None, mail=None, owed
             + (render(f"Your work list, the record of what {OWNER} asked for, holds this. Give it first among the open "
                       "items, each in one short sentence:\n") + f"{listed}\n\n" if listed else "")
             + render(f"Tell {OWNER} you are back online in a few short spoken sentences. Say what changed, "
-            + (f"if the note says. Your mailbox below lists what still needs {OWNER}. Give it and the work list as one "
+            + (f"if the note says. Your mailbox lists what still needs {OWNER}. Give it and the work list as one "
                f"account: name each item once, and lead with the first one that needs {pn('him')}. Read a thread only when "
                "an item needs a closer look. Open items also come from the recent conversation in " if read_all
                else f"if the note says. Run `{_desk.python_exe()} " + str(ROOT / "desktop/relay.py") + " inbox` and mention "
@@ -1807,6 +1807,8 @@ def focus_held(item):
     return item["kind"] == "review" and is_held(item["detail"]) and not str(item["run"] or "").startswith(
         ("video:", "startup:"))
 MAILBOX_SECONDS = 2  # How long the owner's turn waits for its mailbox lines.
+NOT_T3_SOURCES = ("github", "work")  # agent_inbox.gather_for_sync's failed_sources keys that name no machine.
+LIST_UNREAD = object()  # submit()'s listed when its caller read no list: only the owner's own turn reads it there.
 RECAP_SECONDS = 30  # How long after a start the report waits for the mailbox to refresh from T3 and GitHub.
 
 
@@ -1984,9 +1986,10 @@ def question_lines(question):
 
 
 def mailbox_recap():
-    """The startup report's refresh: sync with T3 and GitHub once, then (open items, failed sources, focus)."""
+    """The startup report's refresh: sync with T3 and GitHub once, then (open and later items, failed sources,
+    focus)."""
     failed = mailbox.sync()["failed_sources"]
-    return mailbox.items(("open",)), failed, mailbox.focus_get()
+    return mailbox.items(("open", "snoozed")), failed, mailbox.focus_get()
 
 
 def mailbox_state(now):
@@ -2073,6 +2076,11 @@ def item_ids(entries):
     return ids
 
 
+def late_recap_note(item):
+    """Whether a queued (event, text, *extra) is the note a late startup refresh sent: its flag rides in extra."""
+    return any(isinstance(part, dict) and part.get("recap") for part in item[2:])
+
+
 def held_since(at):
     """When a held item came in: the clock today, with the day and date before it on any other day."""
     same_day = time.strftime("%Y%m%d", time.localtime(at)) == time.strftime("%Y%m%d", time.localtime())
@@ -2126,7 +2134,7 @@ def checkin_line(due, more, now):
     has_repeat = any(item["checkin_count"] and item["kind"] != "reminder" for item in due)
     has_reminder = any(item["kind"] == "reminder" for item in due)
     return (relay.settings.render(f"Still waiting for {OWNER}: ") + named + (f" {more} more {'waits' if more == 1 else 'wait'}, not named "
-                                                       "here." if more else "")
+                                                       "in this line." if more else "")
             + " After your answer, say in one sentence that these still wait."
             + (" Say a reminder as a reminder, with how long it has waited, not as news." if has_repeat else "")
             + (" A reminder closes once spoken; put it in the first paragraph, plainly, without how long it has waited."
@@ -2143,6 +2151,65 @@ def inline_detail(item):
 def item_lines(items, now, failed=None):
     """Items as one compact line each: where it comes from, age, its summary, and bracketed id."""
     return "\n".join(mailbox.format_line(item, now, failed_sources=failed) for item in items)
+
+
+def waiting_line(item, now, title=None, unread=None):
+    """One item of the list in every turn, whole: its kind, mailbox.format_line's spelling, its thread, and its marks.
+    A stacked decision row names each of its asks below it."""
+    t3 = mailbox.place(item.get("thread")) != "Herdr"  # A failed read of T3 says nothing of a Herdr agent.
+    line = f"- {item['kind']} | " + mailbox.format_line(item, now, failed_sources=unread if t3 else None)[2:]
+    if item.get("thread"):
+        name = title(item.get("machine"), item["thread"]) if title else None
+        line += f" | thread \"{name}\" {item['thread']}" if name else f" | thread {item['thread']}"
+    if item["state"] == "snoozed":
+        until = item.get("snoozed_until")
+        line += (relay.settings.render(f" | later, until {OWNER} says") if until is None else
+                 f" | later, until {time.strftime('%a %-d %b', time.localtime(until))}, {relay.time_of_day(until)}"
+                 if until > now else " | its later time has passed, so it waits again")
+    asks = item.get("request")
+    if item["kind"] == "needs" and t3 and item.get("thread") and isinstance(asks, dict) and "count" in asks:
+        line += " | T3 gives only a count, so its words are not read yet"
+    cut = (f"cut when stored at {mailbox.SUMMARY_LIMIT} characters: relay.py mailbox show {item['id']} shows its "
+           "detail, which may hold the rest")
+    if item["kind"] == "decision" and isinstance(asks, list) and len(asks) > 1:
+        line += (f" | one row with {len(asks)} asks, and answer, done and snooze act on all of them:"
+                 + "".join(f"\n    - {ask}" + (f" ({cut})" if mailbox.summary_cut(ask) else "") for ask in asks))
+    elif mailbox.summary_cut(item["summary"]):
+        line += f" | {cut}"
+    return line
+
+
+def waiting_block(items, now, title=None, unread=None, from_start=False, start_failed=None, marked=()):
+    """The list of what waits on the owner, for every turn's own text: every open and later item, whole. items is
+    mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title
+    or None. unread is {machine: since, or None}, where a read of T3 failed. from_start says the fresh read failed in
+    the turn that carries the startup report, and items come from that report's own read. start_failed is {machine:
+    whether a scan read it since}, for each machine whose T3 the startup refresh could not read. marked names other
+    sources the startup refresh could not read, such as github: their items are marked, and they get no T3 line. It
+    reads and writes nothing."""
+    render = relay.settings.render
+    failed = {**dict.fromkeys(marked), **(start_failed or {}), **(unread or {})}  # For the items' own marks.
+    if from_start:
+        lines = [render("The mailbox could not be read just now. The startup refresh found ")
+                 + (render(f"every item that waited on {OWNER}:") if items else render(f"nothing waiting on {OWNER}."))]
+        lines += [waiting_line(item, now, title, failed) for item in items]
+    elif items is None:
+        lines = [render(f"The mailbox could not be read just now, so this turn has no list of what waits on {OWNER}. "
+                        "An earlier list may be out of date.")]
+    elif items:
+        lines = [render(f"The mailbox now, every item that waits on {OWNER}. This list replaces any earlier one:"),
+                 *(waiting_line(item, now, title, failed) for item in items)]
+    else:
+        lines = [render(f"The mailbox now: nothing waits on {OWNER}.")]
+    for machine, since in sorted((unread or {}).items()):
+        lines.append(f"A read of T3 on {machine} has failed "
+                     + (f"since {held_since(since)}" if since is not None else "in its last scan")
+                     + ", so what waits there may be missing from this list.")
+    for source, scanned in sorted((start_failed or {}).items()):
+        lines.append(f"A read of T3 on {source} failed in this start's refresh"
+                     + ("" if scanned else ", and no scan has read it since")
+                     + ", so what waits there may be missing from this list.")
+    return "\n".join(lines)
 
 
 def card_summary(request, short_name):
@@ -2586,7 +2653,7 @@ class Companion:
     listen_cancelled = False  # Whether what stopped the listen window cancels it, so nothing is sent.
     restart_grant = None  # Active restart or overlay-reload reservation, until monotonic "until".
     first_output_seconds = FIRST_OUTPUT_SECONDS  # Checks set a short bound here.
-    silent_turns = ()  # (turn, text, label, shots, source, note, client, handed) sent since the agent last spoke.
+    silent_turns = ()  # (turn, text, label, shots, source, note, client, report, startup, handed) sent since the agent last spoke.
     stall_cut = None  # (silent turns, give them again) while the first-output watchdog ends a stalled agent.
     redone = frozenset()  # Turns the watchdog gave again: they are never given a second time.
     turn_calls = None  # Tool calls of the running turn, by id: [name, input, finished]. Inputs never leave memory.
@@ -3155,9 +3222,15 @@ class Companion:
                   f"rook:delegate skill's mailbox steps for it. They cover what needs {pn('him')}, {pn('his')} answers, reminders, and "
                   "staying on one track. A line in a request may name items that still wait, or a focus lock. Follow "
                   f"what it says. Never say a work number or a mailbox id to {OWNER}, and use bracketed ids for commands "
-                  "only. Name each item by its project and what it is. Mention a waiting agent or mailbox item only "
-                  "when the current turn's input explicitly names it. Never bring up waiting items from earlier "
-                  "conversation history while talking about another topic.\n\n"
+                  "only. Name each item by its project and what it is.\n\n"
+                  f"You always see what needs {OWNER}. Every turn carries the mailbox list, and the newest turn's list "
+                  "is the current one. An item marked later stays on it, and waits again once its time passes. Do "
+                  f"not bring the list up unasked in {pn('his')} turn. Use it for three things. When "
+                  f"{pn('he decides', 'they decide')} an item, hand it off or close it. Sending {pn('his')} answer to "
+                  "its thread closes its decision, but a new request there closes nothing. mailbox answer or done "
+                  "closes the rest. Before you add an item, check that it is not on the list. "
+                  f"When {pn('he asks', 'they ask')} what needs {pn('him')}, answer from the list. When the list says the "
+                  f"mailbox or T3 could not be read, never say that nothing needs {pn('him')}.\n\n"
                   f"When {OWNER} asks you to go dark, write one short line first, such as \"Going dark for thirty "
                   f"minutes.\" Then run {_desk.python_exe()} {ROOT}/desktop/relay.py dark on, with --for 30m or --until "
                   f"3:30pm when {pn('he names', 'they name')} an end. Then end your turn and write nothing more, even if {pn('he repeats', 'they repeat')} "
@@ -3525,7 +3598,7 @@ class Companion:
             self.emit_turn_timing(timing)
 
     async def submit(self, text, label="Images: none.", shots=(), source=None, note=None, timing=None,
-                     inbox_entries=(), turn=None, client=None):
+                     inbox_entries=(), turn=None, client=None, listed=LIST_UNREAD, recap_turn=False):
         """Send one turn to Claude. source names who it came from, and the replay labels it by that alone: only
         "spoken" and "typed" are the owner. A turn with no source is never taken for their words. note is one more first
         line for this turn only, such as when a held turn came in. client is the device that sent it, such as
@@ -3588,6 +3661,11 @@ class Companion:
             # Read before the turn is registered, so nothing can come between registration and send.
             self.prefs_stamp = stamp
             self.prefs_stamp, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
+        # The list of what waits on the owner: the owner's own turn reads it here, among its other reads before the
+        # take. Every other turn's caller read it before its checks of delivery and passed it as listed, so an unprompted
+        # turn waits here no more than it did before the list.
+        if listed is LIST_UNREAD and source in ("spoken", "typed"):
+            listed = await self.list_read()
         # The finished work of every thread, read once as the last await before the take, so each finish that goes
         # along names its work entries, also one that came in during the awaits above. Only while news can go along.
         seen["work"] = {}
@@ -3741,6 +3819,23 @@ class Companion:
                 f"\n- {row['summary']}, since {held_since(row['since'])}: {row['why']}." for row in on_hold) + (
                 "\n- The mailbox could not be read just now, so what it holds back is not in this list."
                 if seen.get("mail", ()) is None else "")
+        listed = None if listed is LIST_UNREAD else listed
+        roster, from_start = getattr(self, "roster", None), False
+        recap = self.recap.result() if self.recap and self.recap.done() and not self.recap.cancelled() else None
+        # The startup report's own turn, or the note that follows a late refresh: its read stands in, with words.
+        startup = report is not None or source == "startup" or recap_turn or any(
+            entry[1] == "startup" for entry in inbox_entries)
+        if listed is None and recap and startup:
+            listed, from_start = recap[0], True
+        # Each machine whose T3 the startup refresh could not read: in the report's turn, and in any other turn until a
+        # scan reads it. Only a machine's T3 can hide a mailbox item. GitHub only closes pull request overlays, and the
+        # work list holds no item, so their failures stay in the report's own words and never reach the list.
+        scanned = getattr(getattr(self, "watcher", None), "scanned", None) or set()
+        start_failed = {source: source in scanned for source in (recap[1] if recap else {})
+                        if source not in NOT_T3_SOURCES and (startup or source not in scanned)}
+        marked = ("github",) if startup and recap and "github" in recap[1] else ()  # Its pull request items' mark.
+        now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread(), from_start,
+                                    start_failed, marked)
         if lines:
             now += "\n" + lines
         if prefs_update:
@@ -3766,7 +3861,7 @@ class Companion:
         except BaseException:  # The turn never reached the agent, so what it took along goes back.
             self.unheard({"turn": self.latest_turn, "along": riding})
             raise
-        silent = (self.latest_turn, given, label, shots, source, once, client, report, time.monotonic())
+        silent = (self.latest_turn, given, label, shots, source, once, client, report, startup, time.monotonic())
         if not steer:
             self.silent_turns = [silent]
             asyncio.get_running_loop().call_later(self.first_output_seconds, self.watch_first_output, self.latest_turn)
@@ -3783,6 +3878,23 @@ class Companion:
                                                                  for at, event, _, _ in riding])
         if source == "startup" or report is not None:
             self.record_agent_told()
+
+    async def list_read(self):
+        """The list of what waits on the owner for one turn: mailbox.waiting off the event loop, or None when the
+        mailbox could not be read within MAILBOX_SECONDS. A caller on a hand-over checks delivery again after it."""
+        with contextlib.suppress(TimeoutError):
+            return await asyncio.wait_for(self.mail(mailbox.waiting), MAILBOX_SECONDS)
+        return None
+
+    def t3_unread(self):
+        """{machine: since, or None when only a failed scan says so}: where the watcher's last read of T3 failed, from
+        what it already keeps. It reads nothing."""
+        watcher = getattr(self, "watcher", None)
+        down = dict.fromkeys(getattr(watcher, "scan_errors", None) or {})
+        for (machine, thread), entry in (getattr(watcher, "entries", None) or {}).items():
+            if (since := entry.get("failed_since")) and not thread.startswith(watch.HERDR):
+                down[machine] = min(since, down.get(machine) or since)
+        return down
 
     def roster_lines(self):
         """The thread directory for this turn: whole on a conversation's first turn, then only its changes, each once.
@@ -4306,12 +4418,15 @@ class Companion:
 
     async def resubmit(self, stuck):
         """Give a stalled agent's silent requests to a new agent, through submit like any request, with a new turn."""
-        for _, text, label, shots, source, note, _, report, _ in stuck:
+        for _, text, label, shots, source, note, _, report, startup, _ in stuck:
+            # Before anything changes for this turn: resubmit has no delivery check, and submit may launch the agent.
+            listed = LIST_UNREAD if source in ("spoken", "typed") else await self.list_read()
             turn = str(uuid4())
             self.redone = self.redone | {turn}
             if report is not None and self.held_note is None:  # The held report goes along as it did, not as words.
                 self.held_note = report
-            await self.submit(text, label, shots, source=source, note=note or None, turn=turn)
+            await self.submit(text, label, shots, source=source, note=note or None, turn=turn, listed=listed,
+                              recap_turn=startup)
 
     def answer_permission(self, allowed, answers=None, card=None):
         """Answer the shown card. card is the id of the card the answer was given to, on every client: an answer
@@ -6620,12 +6735,13 @@ class Companion:
                 else:
                     label, shots = await self.bounded_shots(
                         self.game_screenshots(window) if in_game else self.screenshot(window), in_game)
+                listed = await self.list_read()  # Before the idle check below: nothing waits between it and the send.
                 if self.idle():  # The owner may have spoken while the window was captured.
                     break
             if test:
                 label = f"{relay.settings.render(TEST_LABEL)}\n{label}"
             sent = await self.submit(text, label, shots, source="test" if test else "typed",
-                                     timing={"queue_ms": round(queue_seconds * 1000)})
+                                     timing={"queue_ms": round(queue_seconds * 1000)}, listed=listed)
             if sent == "replayed":
                 return {"ok": True, "answer": self.replay_tape["reply"].get("details"),
                         "spoken": self.replay_tape["reply"].get("spoken")}
@@ -8411,11 +8527,20 @@ class Companion:
         waiting, failed, focus = recap
         queued = set(item_ids([(at, item[0], item[1], item[2:]) for at, item in self.inbox.entries() + self.dark_held])
                      + item_ids(along))
-        waiting = [item for item in waiting if item["id"] not in queued]
+        waiting = [item for item in waiting if item["id"] not in queued and item["state"] == "open"]
         listed = [item for item in waiting if mailbox.related(item, focus)] if focus else waiting
-        text = mailbox.format_list(listed, focus=focus, now=time.time(), failed_sources=failed,
-                                   errors=list(failed.values()), held_count=len(waiting) - len(listed))
-        return text, [item["id"] for item in listed], not failed
+        ids = [item["id"] for item in listed]  # The list itself rides in the turn's own text, once.
+        stale = [item["id"] for item in listed if mailbox.item_source_failed(item, failed)]
+        lines = ["It is the list in this turn. " + (f"Report only these items from it: {', '.join(ids)}." if ids
+                                                    else "Report nothing from it now."),
+                 *([mailbox.format_focus(focus)] if focus else []),
+                 *failed.values()]
+        if len(waiting) > len(listed):
+            outside = len(waiting) - len(listed)
+            lines.append(f"{outside} other open {'item' if outside == 1 else 'items'} outside this focus.")
+        if stale:
+            lines.append(f"Last known waiting, since its source could not be read: {', '.join(stale)}.")
+        return "\n".join(lines), ids, not failed
 
     async def late_recap(self):
         """A refresh that ended after the startup report went: what it found follows as one note."""
@@ -8424,11 +8549,12 @@ class Companion:
         except TimeoutError:
             return
         if (recap := self.recap.result()) and (part := self.recap_text(recap))[1]:
-            # Requeue skips inbox.json: a restart runs its own refresh instead of replaying a stale list.
-            self.inbox.requeue(time.time(), ("status", "Your mailbox finished its refresh after your startup report. It holds:\n"
+            # Requeue skips inbox.json: a restart runs its own refresh instead of replaying a stale list. Its flag lets
+            # the refresh's read stand in when the list cannot be read on its turn.
+            self.inbox.requeue(time.time(), ("status", "Your mailbox finished its refresh after your startup report.\n"
                                              f"{part[0]}\n" + relay.settings.render(
                                                  f"Tell {OWNER} in a sentence or two only what your report missed. When "
-                                                 "it missed nothing, answer exactly PASS.")))
+                                                 "it missed nothing, answer exactly PASS."), {"recap": True}))
 
     async def deliver(self):
         """Give Claude the startup turn and each unprompted message in order, only while the owner is there and not using
@@ -8587,6 +8713,11 @@ class Companion:
                     # Rook speaks unprompted only when no real call holds the microphone.
                     # A timed-out or failed read counts as no call for timers, and as a call for every other event.
                     facts["call"] = callers = self.hold_seen["call"] = await self.microphone_busy(MEDIA_MIC_SECONDS)
+                if clear():
+                    # The list of what waits on the owner, read as one more fact: only by a pass that nothing holds so
+                    # far, outside the turn lock, before the media read sets the time its freshness test counts from,
+                    # and before the turn takes or changes anything. A pass that holds reads it again when it goes.
+                    listed = await self.list_read()
                 # A routine unprompted turn waits while a video plays, until it pauses/stops, the owner speaks, or the bound expires.
                 # All D-Bus media reads and pauses happen here, outside turn_lock, so typed/phone requests never wait on D-Bus.
                 video_released = (self.last_matt_wall > arrived
@@ -8753,9 +8884,10 @@ class Companion:
                             others = batch[1:]
                             if event == "back" or others or event in BATCHED and (
                                     time.time() - arrived > BATCH_AFTER_SECONDS or self.dark_ended):
-                                return await self.hand_over_batch([(arrived, (event, text, *extra))] + others, away)
+                                return await self.hand_over_batch([(arrived, (event, text, *extra))] + others, away,
+                                                                  listed)
                             try:
-                                return await self.hand_over(event, text, extra, note, away, arrived)
+                                return await self.hand_over(event, text, extra, note, away, arrived, listed)
                             except Exception as exc:  # One message that cannot be handed over must not end delivery.
                                 self.log("deliver_error", item=event, error=repr(exc))
                                 return False
@@ -8808,9 +8940,10 @@ class Companion:
             return 0
         return max(0.0, (QUESTION_GAP_SECONDS if self.asked else SPEECH_GAP_SECONDS) - (time.time() - self.spoke_at))
 
-    async def hand_over_batch(self, batch, away=0.0):
+    async def hand_over_batch(self, batch, away=0.0, listed=LIST_UNREAD):
         """Submit messages that waited as one turn, oldest first, each with the time it came in, for Claude to judge:
-        it speaks once about what still needs the owner, or answers PASS. batch is [(arrived, (event, text, *extra))]. Its
+        it speaks once about what still needs the owner, or answers PASS. batch is [(arrived, (event, text, *extra))], and
+        listed the list deliver_one read before its last checks. Its
         first entry is the one delivery took from the queue, which deliver() forgets; this forgets the rest once they
         are handed over. A failed hand-over comes back whole, in order, in one try a little later, and "kept" tells
         deliver() so."""
@@ -8838,7 +8971,8 @@ class Companion:
             kind = "back" if back and not back[2] else "batch"  # The end of a hold is told as messages that waited.
             try:
                 await self.submit(text, relay.settings.render(LABELS[kind]), source=kind, note=told,
-                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch])
+                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch], listed=listed,
+                                  recap_turn=any(map(late_recap_note, (item for _, item in batch))))
             except Exception as exc:  # Nothing was handed over: the batch comes back whole, in order, the back turn too.
                 self.log("deliver_error", item="batch", error=repr(exc))
                 self.loop.call_later(RETRY_SECONDS, lambda: [self.inbox.requeue(*entry) for entry in batch])
@@ -8945,8 +9079,9 @@ class Companion:
                    news=[entry for entry in (items if news is None else news) if entry[1] in (*BATCHED, "startup")],
                    back=back)
 
-    async def hand_over(self, event, text, extra, note=None, away=0.0, arrived=None):
+    async def hand_over(self, event, text, extra, note=None, away=0.0, arrived=None, listed=LIST_UNREAD):
         """Submit one unprompted turn. note is the line that says it came in while the owner was away, for this turn only.
+        listed is the list of what waits on the owner that deliver_one read before its last checks.
         away is how long the owner was away while it waited, which the watcher's staleness limit does not count. Return
         True when the turn must stay queued, such as a show the overlay refused while the game has focus. A thread's,
         the watcher's or Rook's own news rides in the turn's stamp: told once the owner hears the turn, and given back,
@@ -8959,7 +9094,7 @@ class Companion:
                 self.log("event_dropped", reason="stale", waited=round(age, 1))
                 return False
             await self.submit(text, relay.settings.render(getattr(self.game, "EVENT_LABEL", LABELS["event"])), shots,
-                              source=event, note=note)
+                              source=event, note=note, listed=listed)
         elif event == "show":
             try:
                 item = json.loads(text)
@@ -8984,7 +9119,7 @@ class Companion:
                                   f"Pass on what {OWNER} needs from the note, such as a question for {pn('him')}, in a "
                                   "sentence or two. The thread sends no other message about this file.")
                                  if item.get("note") else ""),
-                              render(LABELS[event]), source=event, note=note,
+                              render(LABELS[event]), source=event, note=note, listed=listed,
                               inbox_entries=[(arrived, event, text)] if arrived is not None else ())
             if arrived is not None:
                 await self.mail(close_held_show, show_run(arrived, text), text)
@@ -8998,7 +9133,7 @@ class Companion:
             told, work_ids = await self.with_work(event, text, extra)
             if (stop := self.handing_over(event, read=work_ids is not None)) is not None:  # Dark, a hold or the owner.
                 return stop
-            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note)
+            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed)
             # The outcome is marked as reported once the owner hears the answer to its end, so a restart before that, or
             # an answer he never hears, repeats it.
             ids = item_ids([(0, event, text, extra)])
@@ -9031,8 +9166,9 @@ class Companion:
             told, work_ids = await self.with_work(event, text, extra)
             if (stop := self.handing_over(event, media.is_urgent(event, text, extra), work_ids is not None)) is not None:
                 return stop
-            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note,
-                              inbox_entries=[(arrived, event, text)] if arrived is not None else ())
+            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed,
+                              inbox_entries=[(arrived, event, text)] if arrived is not None else (),
+                              recap_turn=late_recap_note((event, text, *extra)))
             if event == "startup" and extra:
                 self.carry(extra[0], notices=extra[1], work_ids=extra[2] if len(extra) > 2 else ())
             elif event == "inbox":
