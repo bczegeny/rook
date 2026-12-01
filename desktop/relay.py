@@ -1377,7 +1377,7 @@ def mailbox_command(argv):
                 if held_count:  # What else waits, listed without ending the focus.
                     outside = [item for item in all_open if not mailbox.related(item, focus)]
                     print("\nWaiting outside this focus:\n" + "\n".join(
-                        mailbox.format_line(item, now, failed_sources=failed_sources) for item in outside))
+                        mailbox.format_line_or_unshown(item, now, failed_sources=failed_sources) for item in outside))
             return
 
         if command == "show":

@@ -1220,27 +1220,27 @@ CLOSES_ANYWHERE = re.compile(r"(?:(?<![a-z])|(?<=\\n))closes\b[*_ \t]*:[^\n]*?\b
 
 
 def closes_unread(text):
-    """Whether a send holds a Closes line with an item id, or a last line that starts as one, that is not the plain
-    last line closes_named reads, such as **Closes: mb-1a2b**, a quoted or listed one, or one above a sign-off. It
-    names nothing."""
+    """Whether a send holds a Closes line with an item id that is not the plain last line closes_named reads, such
+    as **Closes: mb-1a2b**, a quoted or listed one, one above a sign-off, or a last line Closes mb-1a2b with no colon.
+    A last line that starts as one, such as "Closes: none", counts too. It names nothing. Words such as "Closes the
+    loop on the migration." are no attempt."""
     text = str(text or "")
     last = text.rstrip().rpartition("\n")[2].strip()
-    return not closes_named(text) and bool(CLOSES_ANYWHERE.search(text) or re.match(r"[*_>\-\s]*closes\b[*_ \t]*:", last,
-                                                                                    re.I))
+    starts = re.match(r"[*_>\-\s]*closes\b", last, re.I)
+    return not closes_named(text) and bool(CLOSES_ANYWHERE.search(text) or starts and (
+        re.match(r"[*_>\-\s]*closes\b[*_ \t]*:", last, re.I) or re.search(r"\bmb-[0-9a-z]{4,}", last)))
 
 
 HANDOFF_CLOSE = f"closed by {OWNER}'s handoff to its thread"
 
 
-def strike(ids, machine, thread, text, *, send=None, now=None, path=None):
+def strike(ids, machine, thread, text, *, now=None, path=None):
     """Close the items a landed send of the owner's own turn named, in one transaction. An id closes when it is an open
     or snoozed decision, review or reminder of the send's thread, or of a child of that thread, on the send's machine,
     or of no thread. It closes as answered, by the owner's handoff, with text as the owner's own words when the send
-    holds them, else with no answer. Any other id
-    closes nothing. Return {id: why}: "closed"; "unknown"; "closed already"; "another thread", which a grandchild's
-    ask is too; "question" or "waits in T3", which T3 closes; or "pull request", which GitHub closes. send is the
-    send journal's (client, key): its names are cleared in the same transaction, so a stop can never leave items
-    closed while the journal still owes their close. A second call changes nothing."""
+    holds them, else with no answer. Any other id closes nothing. Return {id: why}: "closed"; "unknown"; "closed
+    already"; "another thread", which a grandchild's ask is too; "question" or "waits in T3", which T3 closes; or
+    "pull request", which GitHub closes. A second call changes nothing."""
     ts = float(time.time() if now is None else now)
     said = _short_answer(text) if text else None
     target = _db_path(path)
@@ -1268,8 +1268,6 @@ def strike(ids, machine, thread, text, *, send=None, now=None, path=None):
                         "closed_at = ?, updated = ?, observed_at = ? WHERE id = ?",
                         (said, settings.render(HANDOFF_CLOSE), ts, ts, max(row["observed_at"], ts), item_id))
                     found[item_id] = "closed"
-            if send:  # The send journal's own row, in the same file.
-                conn.execute("UPDATE sends SET closes = NULL WHERE client = ? AND key = ?", send)
     return found
 
 
@@ -1923,6 +1921,14 @@ def format_line(item, now, *, failed_sources=None, show_state=False):
     return f"- {origin} | {short_age(item['created'], now)} | {item['summary']}{tag_text} [id {item['id']}]"
 
 
+def format_line_or_unshown(item, now, **kwargs):
+    """format_line, or the unshown line for a row it cannot format, so one bad row never blanks a list."""
+    try:
+        return format_line(item, now, **kwargs)
+    except Exception as exc:
+        return unshown(item, exc)
+
+
 def format_description(item):
     """An item's whole detail as one indented line, or "" when it has none."""
     text = " ".join(str(item.get("detail") or "").split())
@@ -1953,7 +1959,8 @@ def format_list(
     for index, title in enumerate(GROUP_TITLES):
         rows = grouped[index]
         if rows:
-            lines = [format_line(item, ts, failed_sources=failed_sources, show_state=show_all) for item in rows]
+            lines = [format_line_or_unshown(item, ts, failed_sources=failed_sources, show_state=show_all)
+                     for item in rows]
             sections.append(f"{title} ({len(rows)}):\n" + "\n".join(lines))
     if not item_list:
         if focus and not show_all:
@@ -1972,19 +1979,31 @@ def format_list(
     return "\n\n".join(sections)
 
 
+def unshown(item, exc=None):
+    """The line for an item a list cannot show: its id, and where to read it. Said once on stderr, with why."""
+    item_id = item.get("id") if isinstance(item, dict) else None
+    if exc is not None:
+        _say_once(f"mailbox: item {item_id} could not be shown in a list ({type(exc).__name__}).")
+    return f"- [id {item_id}] This item could not be shown here. relay.py mailbox show {item_id} shows what it holds."
+
+
 def format_item(item):
-    """Format every field of one mailbox item for relay.py mailbox show."""
+    """Format every field of one mailbox item for relay.py mailbox show. A field that is not what its kind should be,
+    such as a time that is no number, shows as it is stored."""
     time_fields = {"created", "updated", "seen", "asked_at", "snoozed_until", "closed_at", "observed_at"}
     lines = []
     for key, value in item.items():
         if key == "detail":
             continue
-        if key in time_fields and value is not None:
-            shown = datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
-        elif key == "request" and value is not None:
-            shown = json.dumps(value)
-        else:
-            shown = value
+        try:
+            if key in time_fields and value is not None:
+                shown = datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+            elif key == "request" and value is not None:
+                shown = json.dumps(value)
+            else:
+                shown = value
+        except (TypeError, ValueError, OverflowError, OSError):
+            shown = repr(value)
         lines.append(f"{key}: {shown}")
     lines.append(f"detail:\n{item.get('detail') or '(none)'}")
     return "\n".join(lines)
