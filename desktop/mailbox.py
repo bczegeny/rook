@@ -958,15 +958,21 @@ def waiting(*, path=None):
         return []
     except OSError:
         raise Unavailable("The mailbox is unavailable: cannot read the database file.") from None
-    conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
+    conn = None
     try:
+        conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
         conn.row_factory = sqlite3.Row
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version != SCHEMA_VERSION:
             raise Unavailable(f"The mailbox is unavailable: schema version {version} is not version {SCHEMA_VERSION}.")
         rows = conn.execute("SELECT * FROM items WHERE state IN ('open', 'snoozed')").fetchall()
+    except sqlite3.Error as exc:  # Corrupt, unreadable, busy past its wait, or gone since the stat: as _connect says.
+        lower = str(exc).lower()
+        raise Unavailable("The mailbox is unavailable: the database is busy." if "locked" in lower or "busy" in lower
+                          else "The mailbox is unavailable: the database cannot be read.") from None
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return sorted(map(_row_to_item, rows), key=_item_sort_key)
 
 
@@ -2452,6 +2458,60 @@ def _run_check_body(root, now, relay_script):
                 pass
             finally:
                 db_new.parent.chmod(0o700)
+        # Every other failure of the list's read is Unavailable too, never a raw SQLite error.
+        bad = root / "bad"
+        bad.mkdir(mode=0o700)
+
+        def unavailable(target):
+            try:
+                waiting(path=target)
+            except Unavailable:
+                return True
+            return False
+        (bad / "corrupt.db").write_bytes(b"This is not a database. " * 200)
+        assert unavailable(bad / "corrupt.db")
+        (bad / "folder.db").mkdir()
+        assert unavailable(bad / "folder.db")
+        empty = sqlite3.connect(bad / "empty.db")  # A version 2 file with no items table.
+        empty.execute("PRAGMA user_version = 2")
+        empty.close()
+        assert unavailable(bad / "empty.db")
+        gone = bad / "gone.db"  # Deleted between the stat and the open.
+        real_stat = os.stat
+        os.stat = lambda target, *args, **kwargs: real_stat(bad) if str(target) == str(gone) else real_stat(
+            target, *args, **kwargs)
+        try:
+            assert unavailable(gone)
+        finally:
+            os.stat = real_stat
+        locked = sqlite3.connect(bad / "locked.db", isolation_level=None)  # A rollback-journal file held exclusively.
+        locked.execute("PRAGMA user_version = 2")
+        locked.execute(SCHEMA_STATEMENTS[0])
+        locked.execute("BEGIN EXCLUSIVE")
+        real_busy = globals()["BUSY_TIMEOUT_MS"]
+        globals()["BUSY_TIMEOUT_MS"] = 50  # The check's own wait, so it runs in a moment.
+        try:
+            assert unavailable(bad / "locked.db")
+        finally:
+            globals()["BUSY_TIMEOUT_MS"] = real_busy
+            locked.execute("ROLLBACK")
+            locked.close()
+        if os.geteuid() != 0:  # Root reads past file and folder permissions.
+            unreadable = bad / "unreadable.db"
+            observe("reminder", "Hidden", observed_at=now, path=unreadable)
+            unreadable.chmod(0)
+            try:
+                assert unavailable(unreadable)
+            finally:
+                unreadable.chmod(0o600)
+            shut = root / "shut/mailbox.db"  # A WAL file with no sidecars in a folder it cannot write.
+            observe("reminder", "Shut away", observed_at=now, path=shut)
+            assert sorted(p.name for p in shut.parent.iterdir()) == ["mailbox.db"]
+            shut.parent.chmod(0o500)
+            try:
+                assert unavailable(shut)
+            finally:
+                shut.parent.chmod(0o700)
         migrated = {item["id"]: item for item in items(path=db_v1, now=now + hour)}
         assert set(migrated) == {"mb-aaaa", "mb-bbbb"} and focus_get(now=now, path=db_v1)["topic"] == "the build"
         assert (migrated["mb-aaaa"]["checkin_count"], migrated["mb-aaaa"]["checkin_from"]) == (1, now + hour)
