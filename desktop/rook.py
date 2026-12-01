@@ -2020,12 +2020,12 @@ def nudge_text(item, others):
 
 
 def close_answered(machine, thread, message):
-    """The owner's own turn sent a message that landed in a thread: it answers each decision of that thread, and of
-    its child threads, that the owner has heard, asked or named in a counted mention. Each closes as answered with
-    the message's first paragraph, so mailbox list --all shows what closed it. Return the ids closed."""
+    """The owner's own turn sent a message that landed in a thread: it answers each open or snoozed decision of that
+    thread, and of its child threads, since a child's ask reaches the owner through its parent. Each closes as
+    answered with the message's first paragraph, so mailbox list --all shows what closed it. Return the ids closed."""
     closed = []
     for item in mailbox.items(("open", "snoozed")):
-        if item["kind"] == "decision" and (item["asked_at"] or item["checkin_count"]) and (
+        if item["kind"] == "decision" and (
                 (item["machine"], item["thread"]) == (machine, thread) or item["parent_thread"] == thread):
             closed.append(mailbox.answer(item["id"], message.strip().split("\n\n")[0] or "Sent to its thread.")["id"])
     return closed
@@ -4065,7 +4065,7 @@ class Companion:
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
                             if (call[0] == "mcp__t3__t3_thread_send" and outcome and outcome[0] == "landed"
                                     and getattr(self, "matt_turn", False)):
-                                self.loop.create_task(self.answered_by_send(key, call[1]))
+                                self.loop.create_task(self.answered_by_send(call[1]))
                         if roster := getattr(self, "roster", None):  # Stand-ins in the checks may have none.
                             watch.note_tool(roster, *call, block.get("content"), block.get("is_error"))
                         if call[0] in ROSTER_TOOLS:  # Only the roster follows these, and a settle quiets the watch.
@@ -7902,30 +7902,6 @@ class Companion:
         return work_told(text, await asyncio.to_thread(self.unheard_work, source[0] or watch.local_machine(), source[1]),
                          given)
 
-    def close_stale_work(self):
-        """On the record's worker, at a start: once per work list, close each finished entry no heard turn closed, as
-        "upgrade". An entry stays open, to be told the usual way, when no tell from its thread was handed over after it
-        finished and it finished after the owner's last own turn. Without the record that tells this, it waits for a
-        start that has it."""
-        if not getattr(self, "journal", None):
-            return
-        tells = {}
-        for row in self.journal.read("SELECT source, arrived FROM inbox_items WHERE client = ? AND delivered IS NOT "
-                                     "NULL AND source IS NOT NULL", (self.journal.client,)) or ():
-            try:
-                thread = json.loads(row["source"]).get("thread")
-            except (ValueError, TypeError, AttributeError):
-                continue
-            tells.setdefault(thread, []).append(row["arrived"])
-        rows = self.journal.read("SELECT max(at) AS at FROM requests WHERE client = ? AND source IN ('spoken', "
-                                 "'typed') AND state = 'closed'", (self.journal.client,))
-        last = (rows[0]["at"] if rows else None) or 0.0
-        closed = []
-        self.keep_work(lambda data, now: closed.append(work.close_stale(data, lambda e: e["finished"] > last and not any(
-            at >= e["finished"] for at in tells.get(e["thread"], ())), now)))
-        if closed and closed[0] is not None:
-            self.log("work_closed_stale", closed=closed[0])
-
     def fan_send(self, key, tool, args):
         """Add a send to this turn's dispatch fan as its intent is recorded; flush_fan shows the fan. Only a live send
         of the owner's running turn, while the overlay shows that turn's forms, as it does the old send form. The name is a
@@ -8042,9 +8018,6 @@ class Companion:
         if settled:
             self.sends_task = self.loop.create_task(self.reconcile_sends())
             self.journal_write("prune_events")  # Old events and commands go, on the record's worker, once a start.
-        closing = self.work_job(self.close_stale_work)  # Before the report reads the list, so it names what is unheard.
-        if hasattr(closing, "result"):
-            await asyncio.wrap_future(closing)
         self.inbox.put_nowait(("startup", "" if settled else startup_notes(notes, "", self.started)))
 
     def settle_journal(self, notes):
@@ -8124,16 +8097,11 @@ class Companion:
         roster = getattr(self, "roster", None)  # Stand-ins in the checks may have none.
         return roster and roster.title(source.get("machine"), source.get("thread"))
 
-    async def answered_by_send(self, key, args):
-        """A send of the owner's own turn landed in a thread: close the decisions it answers, as close_answered says.
-        A handoff answers none: its brief names a work entry, on a line of its own as relay.py writes it or inside the
-        brief's first line as the template does, or marks itself new work, or relay.py recorded it as a handoff."""
+    async def answered_by_send(self, args):
+        """A send of the owner's own turn landed in a thread: close the decisions it answers, as close_answered says,
+        as the work list does. A new request in the thread answers none, since it asks for other work."""
         message, thread = str(args.get("message") or ""), str(args.get("threadId") or "")
-        if not thread or work.handoff(message):
-            return
-        if self.journal and self.recorded("read", (
-                "SELECT 1 FROM sends WHERE client = ? AND tool = 'handoff' AND (key = ? OR thread = ? AND digest = ?)",
-                (self.journal.client, key, thread, journal.digest(message)))):
+        if not thread or work.NEW_REQUEST.search(message):
             return
         if closed := await self.mail(close_answered, watch.machine_for(args.get("environmentId")), thread, message):
             self.log("mailbox_answered", items=closed, thread=thread)

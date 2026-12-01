@@ -1746,22 +1746,7 @@ def check_agent():
         c.heard_check()
         listed = work.load(STATE / "work.json")
         assert (work.find(listed, 1)["closed_by"], work.find(listed, 2).get("closed")) == ("heard", None)
-        # The one-time close at a start: closed as upgrade, but a finish after the owner's last turn with no tell
-        # after it stays open. It runs once, and never without the record.
         c.journal = None
-        c.close_stale_work()
-        assert "closing" not in json.loads((STATE / "work.json").read_text())
-        with work.changing(STATE / "work.json") as data:
-            for number, at in ((3, 100.0), (5, 300.0)):
-                work.change(work.find(data, number), {"state": "done"}, "watcher", at)
-                work.find(data, number)["finished"] = at
-            work.find(data, 2)["finished"] = 300.0
-        c.journal = SimpleNamespace(client="rook", read=lambda sql, args: [
-            {"source": json.dumps({"thread": "t-c"}), "arrived": 301.0}] if "inbox_items" in sql else [{"at": 200.0}])
-        c.close_stale_work()
-        listed = work.load(STATE / "work.json")
-        assert [work.find(listed, n).get("closed_by") for n in (2, 3, 5)] == [None, "upgrade", "upgrade"], listed
-        assert listed["closing"] == 1 and len(listed["entries"]) == 6
         # The whole path of a build handoff: the send, the thread marks it done and tells Rook, the owner hears the
         # tell, the thread marks it live, and the next start says nothing more about it.
         await seen({"type": "assistant", "message": {"content": [use("w8", "t-e", brief("glow", "make it glow"))]}},
@@ -6317,36 +6302,36 @@ def check_mailbox():
         assert c.inbox.empty()
         news[3]()
         c.inbox.done(arrived, news[0], news[1])
-        # (e) The owner's own send settles what the owner heard: on that thread and its children. A handoff, a send
-        # before the owner heard it, and Rook's own send settle nothing.
+        # (e) The owner's own send to a thread answers its decisions and its children's, as the work list does: heard
+        # or not, and a handoff too. A new request in the thread answers nothing, and neither does Rook's own send.
         child = mailbox.observe("decision", "Child: Use the v2 schema?", machine="oak", thread="t-arc",
                                 parent_thread="t-ar")
-        await c.submit("Tell the architect yes.", source="spoken")
-        await agent(send("s0", "t-ar", "Yes, hand it off."), result("Sent."))
-        await hear()
-        assert decisions("t-ar")[0]["state"] == "open"  # Not heard yet: the owner may answer something else.
-        for heard in (ar[0], child):
-            mailbox.mark_asked(heard["id"])
-        await c.submit("Hand it off.", source="spoken")
-        await agent(send("s1", "t-ar", "From Rook. Work 7 on Rook's list. Hand the spec off."), result("Sent."))
-        await hear()
-        await c.submit("Hand the next part off.", source="spoken")  # A one-call brief marks itself new work.
-        await agent(send("s1b", "t-ar", "New work on Rook’s list: spec part two\n\nHand part two off."), result("Sent."))
-        await hear()
         c.matt_turn = False
-        await agent(send("s2", "t-ar", "Rook checks in on the spec."))
-        assert decisions("t-ar")[0]["state"] == "open" and mailbox.get(child["id"])["state"] == "open"
+        await agent(send("s0", "t-ar", "Rook checks in on the spec."))
+        await c.submit("Hand the logs off.", source="spoken")
+        await agent(send("s1", "t-ar", "New work on Rook's list: logs\nThis is a new request in this thread.\n\n"
+                                       "Rotate the logs."), result("Sent."))
+        await hear()
+        for unheard in (ar[0], child):
+            still = mailbox.get(unheard["id"])
+            assert (still["state"], still["asked_at"], still["checkin_count"]) == ("open", None, 0), still
         await c.submit("Yes, go ahead.", source="spoken")
-        (STATE / "work.json").unlink(missing_ok=True)  # The plain answer is then the thread's first send: it adds an
         await agent(send("s3", "t-ar", "Yes, hand the updated spec off to Tech.\n\nContext from Rook."), result("Sent."))
-        await hear()  # entry, and is still no handoff, so it settles what the owner heard.
-        c.journal_writes.submit(lambda: None).result()
-        assert [e["thread"] for e in work.load(STATE / "work.json")["entries"]] == ["t-ar"]
-        for heard in (ar[0], child):
-            settled = mailbox.get(heard["id"])
+        await hear()
+        for unheard in (ar[0], child):
+            settled = mailbox.get(unheard["id"])
             assert settled["state"] == "answered" and settled["answer"] == "Yes, hand the updated spec off to Tech.", settled
         assert ("mailbox_answered", {"items": sorted([ar[0]["id"], child["id"]]), "thread": "t-ar"}) in [
             (event, {**fields, "items": sorted(fields["items"])}) for event, fields in rows if event == "mailbox_answered"]
+        # A closed decision takes no new ask, so each ask below opens a new one. A handoff answers it, in either form.
+        for uid, brief in (("s4", "From Rook. Work 7 on Rook's list. Hand the spec off."),
+                           ("s5", "New work on Rook’s list: spec part two\n\nHand part two off.")):
+            asked = mailbox.observe("decision", f"Thread t-ar: Ready for part {uid}?", machine="oak", thread="t-ar")
+            assert asked["id"] not in (ar[0]["id"], child["id"]), asked
+            await c.submit("Hand it off.", source="spoken")
+            await agent(send(uid, "t-ar", brief), result("Sent."))
+            await hear()
+            assert mailbox.get(asked["id"])["state"] == "answered", mailbox.get(asked["id"])
         c.watcher.entries.clear()  # The sends watch t-ar, which the fake T3 does not hold.
         # (f) A snoozed item takes a new ask quietly: it stays snoozed, nothing leads, and no nudge goes until it wakes.
         mailbox.snooze(wp[0]["id"], until=clock[0] + 3600)

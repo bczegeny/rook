@@ -44,17 +44,15 @@ WEEK = 7 * 86400
 LINE = 300  # A one-line field is cut to this many characters.
 BRIEF = 20000  # The longest brief the list keeps.
 # The watcher's words for what a thread waits on: a question or approval in T3 Code, one that may have lapsed when
-# the run ended after it, and a decision its report asks for.
-NEEDS = f"{OWNER}'s answer or approval in T3 Code"
+# the run ended after it, and a decision its report asks for. The first two name no one, so a plain match finds them.
+NEEDS = "an answer or approval in T3 Code"
 LAPSED = "a check of a question the thread asked before its run ended"
 DECISION = f"{OWNER_START}'s decision: "
-# The answer line as saved: with the owner token, or with a name, as entries saved before tokens hold it.
-NEEDS_LINE = re.compile(r"(?:⟦owner⟧|[^\n]{1,40}?)'s answer or approval in T3 Code")
 
 
 def asks(waits_on):
-    """Whether an entry waits on the owner's answer to a thread's question, whatever name it was saved with."""
-    return waits_on == LAPSED or bool(NEEDS_LINE.fullmatch(waits_on or ""))
+    """Whether an entry waits on the owner's answer to a thread's question."""
+    return waits_on in (NEEDS, LAPSED)
 
 
 class Unreadable(Exception):
@@ -181,14 +179,13 @@ def named(message):
 
 # The line that begins a brief of new work, with the short name Voice gives it, and the brief's quote of the owner
 # and its done line, from which Rook's code fills the entry of a send it sees.
-# One pattern for the marker, which the mailbox's handoff test uses too: any case and spacing, a straight or curly
-# apostrophe, and the rest of the line as the name.
+# One pattern for the marker: any case and spacing, a straight or curly apostrophe, and the rest of the line as the name.
 NEW_WORK = re.compile(r"\bnew[ \t]+work[ \t]+on[ \t]+rook['’]s[ \t]+list\b[ \t]*(?::[ \t]*([^\n]*))?", re.I)
-WORK_LINE = re.compile(r"\bwork[ \t]+\d+[ \t]+on[ \t]+rook['’]s[ \t]+list\b", re.I)
 SAID = re.compile(r"^[^\n]*?\bsaid: [\"“](.+)[\"”][ \t]*$", re.M | re.I)
 DONE_MEANS = re.compile(r"\bDone means: ([^\n]+)")
 # The brief template's line for a new request in a continued thread, which answers no wait of the thread's earlier
-# work. Any other send to the thread, such as one that says "This continues the work above.", answers it.
+# work, on the work list or in the mailbox. Any other send to the thread, such as one that says "This continues the
+# work above.", answers it.
 NEW_REQUEST = re.compile(r"\bthis[ \t]+is[ \t]+a[ \t]+new[ \t]+request[ \t]+in[ \t]+this[ \t]+thread\b", re.I)
 SUPERSEDED = "answered, and later work on its thread carries it on"
 
@@ -204,11 +201,6 @@ def marked(message):
     without the line."""
     found = NEW_WORK.search(str(message or ""))
     return None if not found else name_form(found[1])
-
-
-def handoff(message):
-    """Whether a brief hands new work over: it marks itself new work or names a work entry. An answer never does."""
-    return marked(message) is not None or bool(WORK_LINE.search(str(message or "")))
 
 
 def from_send(message):
@@ -301,19 +293,6 @@ def heard(data, ids, now):
             entry["closed"], entry["closed_by"] = now, "heard"
 
 
-def close_stale(data, keep, now):
-    """Once per list: close every finished entry that no heard turn closed, as "upgrade", except those keep(entry)
-    holds open to be told the usual way. A flag in the list says it ran. Return how many closed, or None when it ran
-    before."""
-    if data.get("closing"):
-        return None
-    stale = [e for e in unheard(data) if not keep(e)]
-    for entry in stale:
-        entry["closed"], entry["closed_by"] = now, "upgrade"
-    data["closing"] = 1
-    return len(stale)
-
-
 def thread_sent(data, machine, thread, title, delivery, now, number=None):
     """A send to a thread worked. A draft for that thread, or for a new thread with that title, is sent: running when
     the send started or steered a run, else sent. number, from the brief, limits that to the one entry it names.
@@ -344,7 +323,7 @@ def owner_wait(entry):
     """Whether an open entry waits on the owner in a way a send to its thread answers: the thread's own wait text, a
     decision, a stop, or a question that may have lapsed. A question still open in T3 Code waits for T3 to take its
     answer, since a send queues behind it."""
-    return is_open(entry) and entry["state"] == "waiting" and not NEEDS_LINE.fullmatch(entry.get("waits_on") or "")
+    return is_open(entry) and entry["state"] == "waiting" and entry.get("waits_on") != NEEDS
 
 
 def supersede_wait(entry, now):
@@ -377,7 +356,7 @@ def thread_news(data, machine, thread, state, news, outcome, now):
             # Rook's own words render as they are saved; the thread's outcome stays as it came.
             fields = {"state": "waiting", "waits_on": settings.render(DECISION) + outcome} if state == "decision" else {
                 "state": "waiting", "waits_on": LAPSED} if asked else {"state": "done"} if state == "finished" else {
-                "state": "waiting", "waits_on": settings.render(NEEDS) if state == "needs" else settings.render(f"{OWNER}, since the thread ") + outcome}
+                "state": "waiting", "waits_on": NEEDS if state == "needs" else settings.render(f"{OWNER}, since the thread ") + outcome}
             if news:
                 fields["news"] = news
             change(entry, fields, "watcher", now)
@@ -479,9 +458,7 @@ def finished_ids(text):
 def check():
     """The self-check of the list's logic, on a scratch folder."""
     import tempfile
-    # An entry saved with a name before owner tokens, and one saved with the token, both wait on the owner's answer.
-    name = settings.owner_name({"owner_name": "Test Owner"})
-    assert asks(f"{name}'s answer or approval in T3 Code") and asks(NEEDS) and asks(LAPSED) and not asks("other")
+    assert asks(NEEDS) and asks(LAPSED) and not asks("other")
     now = time.time()
     data = empty()
     a = add(data, {"wish": "fix the export rounding", "project": "acme-demo", "machine": "nimbus-pc",
@@ -496,7 +473,7 @@ def check():
     assert (a["state"], b["state"], b["thread"], c["state"]) == ("running", "sent", "t-2", "drafted")
     thread_news(data, "nimbus-pc", "t-2", "busy", None, None, now)
     thread_news(data, "nimbus-pc", "t-1", "needs", "Which file?", "is waiting", now + 1)
-    assert b["state"] == "running" and a["state"] == "waiting" and a["waits_on"] == settings.render(NEEDS) and a["news"] == "Which file?"
+    assert b["state"] == "running" and a["state"] == "waiting" and a["waits_on"] == NEEDS and a["news"] == "Which file?"
     thread_news(data, "nimbus-pc", "t-1", "busy", None, None, now + 2)  # The owner answered: running again.
     assert a["state"] == "running" and a["waits_on"] is None
     thread_news(data, "nimbus-pc", "t-1", "failed", "", "stopped with a failure", now + 3)
@@ -547,9 +524,9 @@ def check():
     assert "quiet_since" not in d and "Quiet" not in line(d, now + 2403)
     thread_quiet(data, local, "t-4", now + 2, now + 2404)
     thread_news(data, local, "t-4", "needs", None, "is waiting", now + 2405)  # Any other state ends the mark.
-    assert d["state"] == "waiting" and d["waits_on"] == settings.render(NEEDS) and "quiet_since" not in d
+    assert d["state"] == "waiting" and d["waits_on"] == NEEDS and "quiet_since" not in d
     thread_news(data, local, "t-4", "news", "A child thread finished its turn: ok.", "finished its turn", now + 2406)
-    assert d["state"] == "waiting" and d["waits_on"] == settings.render(NEEDS) and d["news"].startswith("A child")
+    assert d["state"] == "waiting" and d["waits_on"] == NEEDS and d["news"].startswith("A child")
     thread_news(data, local, "t-4", "finished", "Stopped: no password.", "finished its turn", now + 2407)
     assert d["state"] == "waiting" and d["waits_on"] == LAPSED and d["news"] == "Stopped: no password."
     assert settings.render(f"Waits on {OWNER}") in catch_up(data, now, now + 2408)
@@ -640,7 +617,7 @@ def check():
     decided, question = (add(answers, {"wish": wish, "project": "rook", "thread": thread, "machine": "oak"}, "rook", now)
                          for wish, thread in (("d", "t-s"), ("q", "t-t")))
     change(decided, {"state": "waiting", "waits_on": settings.render(DECISION) + "Line or bar?"}, "watcher", now + 1)
-    change(question, {"state": "waiting", "waits_on": settings.render(NEEDS)}, "watcher", now + 1)
+    change(question, {"state": "waiting", "waits_on": NEEDS}, "watcher", now + 1)
     for entry in (decided, question):
         joined = for_send(answers, "t3_thread_send", "oak", entry["thread"], None, "Bar.", f"call:5{entry['id']}", "rook",
                           now + 2)
@@ -710,19 +687,17 @@ def check():
     assert unheard(data) == [second] and unheard(data, "oak", "t-6") == []
     heard(data, {second["id"], retry["id"]}, now + 3)
     assert (second["state"], second["closed"], second["closed_by"]) == ("live", now + 3, "heard") and not retry.get("closed")
-    # The one-time close of old finished entries, with the ones keep holds open, runs once.
     change(retry, {"state": "done"}, "watcher", now + 4)
     change(named_one, {"state": "done"}, "watcher", now + 4)
-    assert close_stale(data, lambda entry: entry is named_one, now + 5) == 1 and retry["closed_by"] == "upgrade"
-    assert not named_one.get("closed") and data["closing"] == 1 and close_stale(data, lambda entry: False, now + 6) is None
+    heard(data, {retry["id"]}, now + 5)
     assert len(data["entries"]) == data["next_id"] - 1 and all(well_formed(entry) for entry in data["entries"])
     assert catch_up(data, now, now + 7).count("- ") == 3  # Every entry shows: no cap.
-    # One marker for the entry and the mailbox's handoff test: no final period, a period inside the name, a curly
-    # apostrophe, any case and spacing. The name stays as written, however long, quotes and all.
+    # One marker for the entry: no final period, a period inside the name, a curly apostrophe, any case and spacing.
+    # The name stays as written, however long, quotes and all.
     for brief_line, name in (("New work on Rook's list: halo glow", "halo glow"), ("new  work on ROOK’S list: v1.2 fix.",
                              "v1.2 fix"), ("Treat it so. New work on Rook's list.", ""), ("Work 4 on Rook’s list.", None)):
-        assert marked(brief_line) == name and handoff(brief_line), brief_line
-    assert not handoff("Yes, merge it.") and marked("Yes.") is None
+        assert marked(brief_line) == name, brief_line
+    assert marked("Yes.") is None
     long_name = "a \"quoted\" name " * 30
     kept = for_send(data, "t3_thread_send", "oak", "t-7", None, f"New work on Rook's list: {long_name}", "call:8", "rook", now)
     assert kept["name"] == long_name.strip() and not kept["wish"]  # No said line, and nothing after the marker.
@@ -761,6 +736,15 @@ def check():
             except Unreadable:
                 pass
         assert load(Path(folder) / "rook/missing.json") == empty() and all(well_formed(e) for e in data["entries"])
+        # A list from before this build loads: the flag of the one-time close that ran, and a wait on a question saved
+        # with the owner's name. That wait is now a plain wait, which the owner's next send to its thread answers.
+        old = {**data["entries"][0], "id": 1, "machine": "oak", "thread": "t-old", "state": "waiting", "closed": None,
+               "waits_on": "Test Owner's answer or approval in T3 Code"}
+        path.write_text(json.dumps({"next_id": 2, "closing": 1, "entries": [old]}))
+        with changing(path) as saved:
+            assert not asks(old["waits_on"]) and owner_wait(saved["entries"][0])
+            thread_sent(saved, "oak", "t-old", None, "steered", now)
+        assert load(path)["entries"][0]["state"] == "running"
     print("Work list: all checks passed.")
 
 
