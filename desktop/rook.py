@@ -2056,14 +2056,20 @@ def handed_answer(message):
     return None if not first or ROOK_HEADING.match(first) else first
 
 
+# The one shell command whose result is a single send's own: t3 thread send to one thread, its brief a heredoc on
+# stdin, and nothing before or after it. Only then does the command's output speak for that send alone.
+ONE_SEND = re.compile(r"\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?t3 thread send (" + watch.THREAD_ID
+                      + r") -(?: --json)? <<-?['\"]?(\w+)['\"]?[ \t]*\n(.*)\n[ \t]*\2[ \t]*\s*", re.S)
+
+
 def cli_send(command):
-    """(thread, message) of a t3 command that sends a brief on stdin to an existing thread, as the t3-command
-    reference writes it and watch.delegation reads it, or None."""
-    words = watch.t3_thread_command(command)
-    brief = re.search(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)^\s*\1\s*$", command, re.S | re.M)
-    if words and words[0] == "send" and len(words) > 1 and re.fullmatch(watch.THREAD_ID, words[1]) and brief:
-        return words[1], brief[2]
-    return None
+    """(thread, message) of a shell command that is exactly one t3 thread send, as the t3-command reference writes
+    it: its brief a heredoc on stdin, and nothing else in the command. None for any other command, such as two sends,
+    a send chained with another command, or a brief from a file, a pipe or an argument."""
+    found = ONE_SEND.fullmatch(command)
+    if not found or re.search(r"^[ \t]*" + re.escape(found[2]) + r"[ \t]*$", found[3], re.M):
+        return None  # A line that ends the heredoc inside it means more follows it in the command.
+    return found[1], found[3]
 
 
 def closing_call(name, tool_input):
@@ -3274,9 +3280,10 @@ class Companion:
                   f"not bring the list up unasked in {pn('his')} turn. Use it for three things. When "
                   f"{pn('he decides', 'they decide')} an item, hand it off and name it, or close it. To name items, "
                   "end the send with one last line, such as Closes: mb-1a2b, mb-3c4d. They close once that send "
-                  f"lands and its own result says so. Only a send in {pn('his')} own running turn closes them. If you "
-                  "stop, or the result is not clear, they stay open, and your next turn says so. A send that names "
-                  "nothing closes nothing. When "
+                  f"lands and its own result says so. Only a send in {pn('his')} own running turn closes them. If "
+                  "the result is not clear, they stay open, and a later turn of his says so. If you stop before the "
+                  "result, nothing closes, and they simply stay on the list. A send that names nothing closes nothing. "
+                  "When "
                   "nothing goes to a thread, close the item with mailbox answer or done. Before you add an item, "
                   "check that it is not on the list. "
                   f"When {pn('he asks', 'they ask')} what needs {pn('him')}, answer from the list. When the list says the "
@@ -3850,7 +3857,7 @@ class Companion:
         if self.fired:
             now += "\nTimers that went off since your last turn: " + " ".join(self.fired)
             self.fired = []
-        if notes := getattr(self, "strike_notes", None):
+        if source in ("spoken", "typed") and (notes := getattr(self, "strike_notes", None)):  # Only he closes a wait.
             now += "\n" + "\n".join(notes)
             self.strike_notes = []
         if directory := self.roster_lines():
@@ -4205,6 +4212,11 @@ class Companion:
                             and mailbox.CLOSES_ANYWHERE.search(handed)):
                         self.strike_note("relay.py handoff sends by itself, so the Closes line in it closed nothing. "
                                          "Close each item with mailbox answer.")
+                    if (block.get("type") == "tool_use" and block.get("name") in (
+                            "mcp__t3__t3_thread_send_attachments", "mcp__t3__t3_pending_request")
+                            and mailbox.CLOSES_ANYWHERE.search(json.dumps(block.get("input") or {}))):
+                        self.strike_note(f"{block['name'].split('__')[-1]} cannot close mailbox items, so the Closes "
+                                         "line in it closed nothing. Close the items with mailbox answer.")
                     if block.get("type") == "tool_use" and closing_call(block.get("name"), block.get("input")):
                         self.closing_calls = {*getattr(self, "closing_calls", ()), block.get("id")}
                     # A call that may hand work to a T3 thread. Its result, in the next user message, says.
@@ -8019,8 +8031,11 @@ class Companion:
             self.__dict__.setdefault("call_names", {})[call_id] = (thread, machine, closes)
 
     def cli_names(self, call_id, command):
-        """A t3 command, as its call starts: a send's brief on stdin gives names as hold_names says. A Closes line in a
-        command Rook cannot read as a send, or in a thread start, closes nothing, and the next turn says so."""
+        """A shell command that mentions t3 thread, as its call starts. Only a command that is exactly one t3 thread
+        send, as cli_send says, gives names, as hold_names says. Any other command with a Closes line closes nothing,
+        and the next turn says so. A relay.py handoff has its own note, or none for --print."""
+        if re.search(r"relay\.py handoff\b", command):
+            return
         sent = cli_send(command)
         if sent:
             self.hold_names(call_id, sent[0], watch.local_machine(), sent[1])
@@ -8028,10 +8043,10 @@ class Companion:
             words = watch.t3_thread_command(command) or []
             self.strike_note(
                 "Starting a new thread closes nothing, so the Closes line in it closed nothing. Close the items "
-                "with mailbox answer." if words[:1] == ["start"] else
-                f"Your t3 command's send to {f'thread {words[1]}' if len(words) > 1 else 'a thread'} had a "
-                "Closes line Rook cannot read as the last line of its brief, so it closed nothing. Send the brief "
-                "as a heredoc that ends with that line, or close the items with mailbox answer.")
+                "with mailbox answer." if words[:1] == ["start"] and command.count("t3 thread") == 1 else
+                "Your shell command had a Closes line, but only a command that is one t3 thread send, with its brief "
+                "as a heredoc and nothing else, can close items. So it closed nothing. Send it alone that way, or "
+                "close the items with mailbox answer.")
 
     def close_named(self, named, call, content, failed):
         """A call that named items has its own result: landed, by T3's answer to this very call, closes them. Any other
