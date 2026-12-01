@@ -5114,16 +5114,38 @@ def check_mailbox():
     waits = [node.lineno for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Await)]
     assert read < spend < line_of("report, self.held_note = self.held_note, None") < send, (read, spend, send)
     assert not [at for at in waits if spend <= at <= send], f"an await between the take and the send: {waits}"
-    # Every caller of submit but the owner's spoken turn passes the list it read before its own last check of delivery,
-    # so submit reads it only for the owner. A new caller that forgets it fails here.
-    calls = [node for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(Companion))))
-             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "submit"
-             and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"]
-    spoken = [call for call in calls if any(k.arg == "source" and isinstance(k.value, ast.Constant)
-                                            and k.value.value == "spoken" for k in call.keywords)]
-    assert len(calls) == 9 and len(spoken) == 2, len(calls)
-    assert all(any(k.arg == "listed" for k in call.keywords) for call in calls if call not in spoken), [
-        call.lineno for call in calls if call not in spoken and not any(k.arg == "listed" for k in call.keywords)]
+    # Every call of the companion's submit in every product file. The owner's own turn, spoken or from a device, has
+    # submit read the list. Every other caller hands over a list it read on that same path: each assignment of its
+    # listed awaits self.list_read(), or is LIST_UNREAD only for an owner's source. A caller that passes LIST_UNREAD or
+    # None for an unprompted turn, or forgets the list, fails here.
+    def read_on_path(value):
+        if isinstance(value, ast.Await):
+            return ast.unparse(value.value) == "self.list_read()"
+        return (isinstance(value, ast.IfExp) and ast.unparse(value.body) == "LIST_UNREAD"
+                and ast.unparse(value.test) == "source in ('spoken', 'typed')" and read_on_path(value.orelse))
+
+    def calls_in(node, scope=None):  # (innermost function, call) for each submit call of the companion.
+        for child in ast.iter_child_nodes(node):
+            inner = child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
+            if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == "submit"
+                    and ast.unparse(child.func.value) in ("self", "self.c")):
+                yield scope, child
+            yield from calls_in(child, inner)
+    product = [path for path in sorted((ROOT / "desktop").glob("*.py")) if not path.name.endswith("_checks.py")]
+    calls = [(path.name, scope, call) for path in product for scope, call in calls_in(ast.parse(path.read_text()))]
+    owner = [(name, call.lineno) for name, _, call in calls if any(
+        k.arg == "source" and ast.unparse(k.value) == "'spoken'" for k in call.keywords)
+        or any(k.arg == "client" for k in call.keywords)]
+    assert sorted({name for name, _, _ in calls}) == ["rook.py", "session.py"] and len(calls) == 10, calls
+    assert len(owner) == 3, owner  # Two spoken turns at the desk, and the device's turn in session.py.
+    for name, scope, call in calls:
+        if (name, call.lineno) in owner:
+            continue
+        given = [k.value for k in call.keywords if k.arg == "listed"]
+        assigned = [node.value for node in ast.walk(scope) if isinstance(node, ast.Assign)
+                    and any(ast.unparse(target) == "listed" for target in node.targets)]
+        assert given and ast.unparse(given[0]) == "listed" and assigned and all(map(read_on_path, assigned)), (
+            name, call.lineno, [ast.unparse(value) for value in assigned])
     # delivery() against every gate as arch/next (8b471d1) wrote it. The "before" answers below are those gates'
     # conditions copied from that commit's deliver(), deliver_one(), its turn-lock and batch re-checks, hold_unrelated,
     # run_timers and nudge(), with deliver_one's stale drop at the hand-over. The only answers that may differ are the
@@ -7077,13 +7099,21 @@ def check_mailbox():
                 gate.wait(10)
             return real_waiting(**kw)
 
-        async def unprompted(change):
+        def handing(path):  # One unprompted hand-over of this path, and the kind delivery() judges it by.
+            at, words = time.time(), f"The {path} news for t-race."
+            watch_extra = [at, lambda: None, {"machine": "oak", "thread": "t-race"}]
+            if path == "batch":
+                return "watch", words, lambda: c.hand_over_batch([(at, ("watch", words, *watch_extra))])
+            extra = {"watch": watch_extra, "event": [[], at]}.get(path, [])
+            return path, words, lambda: c.hand_over(path, words, extra, arrived=at)
+
+        async def unprompted(path, change):
+            kind, words, hand = handing(path)
             entered.clear()
             gate.clear()
             mailbox.waiting, before = held_read, len(whole)
             try:
-                task = asyncio.create_task(c.hand_over("watch", "The build on t-race finished.", [
-                    time.time(), lambda: None, {"machine": "oak", "thread": "t-race"}], arrived=time.time()))
+                task = asyncio.create_task(hand())
                 await until(entered.is_set)
                 await change()
                 gate.set()
@@ -7091,31 +7121,34 @@ def check_mailbox():
             finally:
                 gate.set()
                 mailbox.waiting = real_waiting
-            return stop, whole[before:]
+            return kind, words, stop, whole[before:]
+
+        owner_turn = []
 
         async def go_dark():
             c.dark = {"since": time.time(), "until": None, "hold": False}
-        stop, given = await unprompted(go_dark)
-        assert stop == "dark" and not given, (stop, given)
-        c.dark = None
 
         async def talk_key():
             c.recording = True
-        stop, given = await unprompted(talk_key)
-        assert stop is True and not given, (stop, given)
-        c.recording = False
-
-        owner_turn = []
 
         async def owner_speaks():
             owner_turn.append(asyncio.create_task(c.submit("Hi there.", source="spoken")))
             await until(lambda: c.pending_turns)
-        stop, given = await unprompted(owner_speaks)
-        await owner_turn[0]
-        assert stop is True and len(given) == 1 and "Hi there." in given[0], (stop, given)
-        assert not any("t-race finished" in text for text in given), given
-        await agent(result("Hello.\n\nDone."))
-        await hear()
+        for path in ("watch", "batch", "inbox", "nudge", "startup", "status", "timer", "event"):
+            for change in (go_dark, talk_key, owner_speaks):
+                kind, words, stop, given = await unprompted(path, change)
+                if owner_turn:
+                    await owner_turn.pop()
+                ours = [text for text in given if words in text]
+                # Dark lets only what delivery() lets through while dark, a timer; the talk key and the owner hold all.
+                goes = change is go_dark and globals()["delivery"](kind, dark=True)[0] == "deliver"  # A task hides it.
+                assert (bool(ours), bool(stop)) == (goes, not goes), (path, change.__name__, stop, given)
+                if change is owner_speaks:
+                    assert len(given) == 1 and "Hi there." in given[0], (path, given)
+                c.dark, c.recording = None, False
+                if c.pending_turns:
+                    await agent(result("PASS"))
+                    await hear()
         # Steady state, an unprompted turn given its list reaches the agent with no wait inside submit, as before the
         # list: its coroutine runs to the hand-over without once yielding to the event loop.
         for source in ("watch", "inbox", "nudge", "startup", "show", "event", "timer", "batch", "back", "status",
