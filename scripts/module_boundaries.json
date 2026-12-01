@@ -40,6 +40,7 @@
       "desktop/icons_tools2.py",
       "desktop/icons_tools3.py",
       "desktop/icons_writing.py",
+      "desktop/icons_read.py",
       "desktop/pack_player.py",
       "desktop/stage_link.py",
       "desktop/render.py",

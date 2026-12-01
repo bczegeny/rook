@@ -201,6 +201,10 @@
     "writing2_a":  {"kind": "write3d",  "role": "writing",  "persp": 320.0},
     "writing2_b":  {"kind": "write3d",  "role": "writing",  "persp": 320.0},
     "writing2_c":  {"kind": "write3d",  "role": "writing",  "persp": 320.0},
-    "writing2_d":  {"kind": "write3d",  "role": "writing",  "persp": 320.0}
+    "writing2_d":  {"kind": "write3d",  "role": "writing",  "persp": 320.0},
+    "read3_a":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
+    "read3_b":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
+    "read3_c":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
+    "prism2":      {"kind": "tool3d",   "role": "search",   "persp": 320.0}
   }
 }
