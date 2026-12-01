@@ -149,6 +149,7 @@ run overlay-placement "$SYS_PY" desktop/overlay.py --check-placement
 run overlay-render "$SYS_PY" desktop/overlay.py --check-render
 run overlay-viewer "$SYS_PY" desktop/overlay.py --check-viewer
 run read-icons "$SYS_PY" desktop/icons_read.py
+run read-icons7 "$SYS_PY" desktop/icons_read7.py
 wait
 
 if [ ! -d "$X" ]; then
