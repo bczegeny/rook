@@ -209,6 +209,6 @@
     "read4_a":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
     "read4_b":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
     "read4_c":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
-    "prism3":      {"kind": "tool3d",   "role": "search",   "persp": 320.0}
+    "prism3":      {"kind": "tool3d",   "role": "search",   "persp": 310.0}
   }
 }

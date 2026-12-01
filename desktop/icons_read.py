@@ -1,6 +1,6 @@
-"""Reading and prism icons for the owner to pick from: reading a file (Read) and searching files (Grep, Glob and
-find). Today's forms are devs_pack's scan and prism, and ACTIVITY_FORMS still maps the tools to them, so none of
-these shows live.
+"""Reading and prism icons: reading a file (Read) and searching files (Grep, Glob and find). The owner picked prism3,
+and ACTIVITY_FORMS maps file search to it; a WoW waypoint keeps devs_pack's prism. Read still shows devs_pack's
+scan, so the reading forms here wait for the owner's pick.
 
 Round three, at a calmer craft bar (no overshoot, bounce or flash; every place and glow eased and continuous; no
 target faster than the overlay's springs carry the dust as one, which the self-check measures):
@@ -10,8 +10,9 @@ target faster than the overlay's springs carry the dust as one, which the self-c
   rest on the reading line. Read lines fade out at the top as fresh ones fade in at the foot.
 - read4_c, Gather: the text starts as loose dust about its lines. The reading light gathers it into crisp words;
   read, the words loosen back into dust from the top line down.
-- prism3, Built: today's nested prism, built in order. The inner crystal forms out of the resting loop, the cage
-  draws itself round it two edges at a time, and the connectors beam in from the cage's corners to the core.
+- prism3, Built: today's nested prism, line for line, built in order. The inner crystal forms out of the resting
+  loop, the cage draws itself round it in mirrored pairs that spiral down with its turn, and the connectors beam in
+  from the cage's corners to the core.
 
 Round two:
 
@@ -573,15 +574,21 @@ def _read4_stream():
     return _Sketch("Stream", arrive, parts, frame)
 
 
-# prism3: today's nested prism, built in a sequence. The small inner crystal forms first, out of the resting loop.
-# The cage's grains leave the loop as it dissolves and wait dark on their edges; then the cage draws itself, two
-# edges at a time, each a line of light running from one corner to the next. Last, the connectors beam in from the
-# cage's corners to the inner crystal's, and the core brightens softly as each arrives. Then it turns calmly.
+# prism3: today's nested prism, built in a sequence (the owner approved it on 2026-12-01; this is its polish). Its
+# lines are today's: the same corners, the same grains on each edge, the same depth shading and brightness, the same
+# turn. Only the order differs. The inner crystal forms first, out of the resting loop. The cage's grains leave the
+# loop as it dissolves and wait dark on their edges. The cage then draws itself in mirrored pairs that spiral down
+# round the crystal with its turn, quicker as it goes, and brightens softly as its last edge closes. Last, the
+# connectors beam in from the cage's corners to the inner crystal's, and the core brightens to today's light.
 P3_OUT, P3_IN = (52.0, 42.0), (26.0, 20.5)  # Each crystal's half height and girdle radius, as today's prism.
-P3_SPIN, P3_TILT, P3_SPIN_UP = 0.32, 0.32, 2.0  # Its turn (rad/s), the view's pitch, and how long the turn eases in.
-P3_GAP = (5.0, 2.6, 3.0)  # How far short of its corners an edge stops: cage, inner crystal, connector.
-P3_PAIR, P3_DRAW, P3_HEAD = 0.45, 1.5, 0.45  # Between edge pairs; one edge's draw; the share its soft head spans.
-P3_BEAM, P3_BEAM_GAP, P3_BEAM_HEAD = 1.4, 0.22, 0.6  # One connector's beam; between beams; its soft head's share.
+P3_SPIN, P3_TILT, P3_SPIN_UP = 0.46, 0.30, 1.5  # Today's turn (rad/s) and pitch; how long the turn eases in.
+P3_EDGE = ((34, 26, 0.32), (14, 12, 0.28))  # Grains on a sloped edge and a girdle edge, and their scatter: cage, core.
+P3_SPINE, P3_BEAM_N = 24, 80  # Today's spine through the core; the connectors' grains.
+P3_DRAW0 = 1.25  # The cage starts drawing as the dust lands, seconds into the form.
+P3_SLOTS = (0.0, 0.22, 0.42, 0.6, 0.76, 0.9)  # When each mirrored pair starts, after P3_DRAW0: a quickening cascade.
+P3_DRAW, P3_HEAD = 1.0, 0.8  # One edge's draw, and the share of it its soft head spans.
+P3_BEAM, P3_BEAM_GAP, P3_BEAM_HEAD = 0.9, 0.1, 0.9  # One connector's beam; between beams; its soft head's share.
+P3_SETTLE, P3_CORE0 = 0.15, 0.8  # The cage's soft brightening as it closes; the core's light before the beams.
 
 
 def _p3_verts(h, r, turn):
@@ -590,67 +597,68 @@ def _p3_verts(h, r, turn):
 
 
 def _p3_lines():
-    """Every line as (kind, order, from, to): kind 0 the inner crystal, 1 the cage (order is its draw slot), 2 a
-    connector (its beam slot). A cage edge and a connector run in the way they draw."""
+    """Every line as (kind, slot, from, to, grains, scatter): kind 0 the inner crystal and its spine, 1 the cage (slot
+    is its draw slot), 2 a connector (its beam slot). A cage edge and a connector run the way they draw. The view's
+    turn carries a corner toward lower angles, so the girdle draws from each corner to the one before it, with the
+    turn, and each next pair is a quarter turn on the same way."""
     top, bot, eq = _p3_verts(*P3_OUT, 0.0)
     itop, ibot, ieq = _p3_verts(*P3_IN, math.pi / 4)
-    lines = [(0, 0, a, b) for a, b in [(itop, v) for v in ieq] + [(ibot, v) for v in ieq]
-             + [(ieq[k], ieq[(k + 1) % 4]) for k in range(4)]]
-    cage = [(top, eq[0]), (top, eq[2]), (top, eq[1]), (top, eq[3]), (eq[0], eq[1]), (eq[2], eq[3]),
-            (eq[1], eq[2]), (eq[3], eq[0]), (eq[0], bot), (eq[2], bot), (eq[1], bot), (eq[3], bot)]
-    lines += [(1, k // 2, a, b) for k, (a, b) in enumerate(cage)]
-    beams = [(top, itop), (eq[0], ieq[0]), (eq[2], ieq[2]), (eq[1], ieq[1]), (eq[3], ieq[3]), (bot, ibot)]
-    lines += [(2, k, a, b) for k, (a, b) in enumerate(beams)]
+    (cs, cg, cj), (is_, ig, ij) = P3_EDGE
+    lines = [(0, 0, a, b, is_, ij) for a, b in [(itop, v) for v in ieq] + [(ibot, v) for v in ieq]]
+    lines += [(0, 0, ieq[k], ieq[(k + 1) % 4], ig, ij) for k in range(4)] + [(0, 0, itop, ibot, P3_SPINE, ij)]
+    cage = [((top, eq[0]), (top, eq[2])), ((top, eq[3]), (top, eq[1])),
+            ((eq[0], eq[3]), (eq[2], eq[1])), ((eq[3], eq[2]), (eq[1], eq[0])),
+            ((eq[0], bot), (eq[2], bot)), ((eq[3], bot), (eq[1], bot))]
+    for slot, pair in enumerate(cage):
+        lines += [(1, slot, a, b, cg if a[1] == b[1] else cs, cj) for a, b in pair]
+    beams = [(top, itop), (eq[0], ieq[0]), (eq[3], ieq[3]), (eq[2], ieq[2]), (eq[1], ieq[1]), (bot, ibot)]
+    counts = w2._split(P3_BEAM_N, [math.dist(a, b) for a, b in beams])
+    lines += [(2, k, a, b, n, ij) for k, ((a, b), n) in enumerate(zip(beams, counts))]
     return lines
 
 
 def _prism3():
     arrive = (0.0, 0.0, 0.0)  # The inner crystal, the cage, the connectors: all leave the loop together.
-    lock = _lock(arrive)
-    draw0 = lock - 0.2  # The first edges start as the inner crystal settles.
-    beam0 = draw0 + 5 * P3_PAIR + P3_DRAW - 0.5
+    close = P3_DRAW0 + P3_SLOTS[-1] + P3_DRAW  # The cage's last edge closes.
+    beam0 = close - 0.3
     done = beam0 + 5 * P3_BEAM_GAP + P3_BEAM
 
     def parts(rng):
-        lines = _p3_lines()
-        share = {0: 170, 1: 350, 2: 120}
         out = {0: [], 1: [], 2: []}
-        for kind in out:
-            mine = [ln for ln in lines if ln[0] == kind]
-            for (_, order, a, b), n in zip(mine, w2._split(share[kind], [math.dist(a, b) for *_, a, b in mine])):
-                ln, gap = math.dist(a, b), P3_GAP[kind]
-                for k in range(n):
-                    d = gap + (ln - 2 * gap) * (k + 0.5 + rng.uniform(-0.15, 0.15)) / n
-                    w = 1.15 * (0.6 + 0.4 * _smooth(min(d, ln - d) / (gap + 6.0)))  # Dimmer toward its corners.
-                    out[kind].append((*_mix(a, b, d / ln), 0.0, 0.0, 0.0, w, d / ln, kind, order))
+        for kind, slot, a, b, n, jit in _p3_lines():
+            for k in range(n):  # As devs_pack._edge_line, keeping each grain's share along its line.
+                u = (k + 0.5 + rng.uniform(-0.22, 0.22)) / n
+                p = tuple(pa + (pb - pa) * u + rng.gauss(0, jit) for pa, pb in zip(a, b))
+                out[kind].append((*p, 0.0, 0.0, 0.0, 1.0, u, kind, slot))
         return [out[0], out[1], out[2]]
 
     def front(t, t0, length, head):
         """How far a line has drawn: its soft head runs from its start past its end, eased."""
-        return (1.0 + head) * _travel((t - t0) / length)
+        return (1.0 + head) * _travel((t - t0) / length, 0.15)
 
     def frame(T):
         x = min(1.0, T / P3_SPIN_UP)  # The turn eases in from still, with no jerk.
         turn = P3_SPIN * (P3_SPIN_UP * (x ** 3 - x ** 4 / 2) + max(0.0, T - P3_SPIN_UP))
         V = _view(turn, P3_TILT)
-        arrived = sum(_smooth((T - beam0 - k * P3_BEAM_GAP - P3_BEAM * 0.85) / 0.9) for k in range(6))
-        life = _smooth((T - done) / 2.0)
-        core = (0.82 + 0.07 * arrived) * (1.0 + 0.05 * life * sin(TAU * (T - done) / 4.5))
+        arrived = sum(_smooth((T - beam0 - k * P3_BEAM_GAP - P3_BEAM * 0.8) / 0.5) for k in range(6)) / 6
+        core = P3_CORE0 + (1.0 - P3_CORE0) * arrived
+        settle = 1.0 + P3_SETTLE * (_smooth((T - close + 0.15) / 0.3) - _smooth((T - close - 0.15) / 0.8))
 
         def grain(rec):
             g = rec[3]
-            kind, order, u = g[8], g[9], g[7]
+            kind, slot, u = g[8], g[9], g[7]
             if kind == 0:
                 glow = core
             elif kind == 1:
-                glow = _smooth((front(T, draw0 + order * P3_PAIR, P3_DRAW, P3_HEAD) - u) / P3_HEAD)
+                glow = _smooth((front(T, P3_DRAW0 + P3_SLOTS[slot], P3_DRAW, P3_HEAD) - u) / P3_HEAD) * settle
             else:
-                d = front(T, beam0 + order * P3_BEAM_GAP, P3_BEAM, P3_BEAM_HEAD) - u
-                glow = 0.9 * _smooth(d / P3_BEAM_HEAD) + 0.25 * _bump((d - 0.18) / 0.2)
-            zv = V[6] * g[0] + V[7] * g[1] + V[8] * g[2]  # Far lines dim, as today's prism shades by depth.
-            return (*g[:6], glow * (0.55 + 0.45 * _smooth((zv + 45.0) / 90.0)))
+                glow = _smooth((front(T, beam0 + slot * P3_BEAM_GAP, P3_BEAM, P3_BEAM_HEAD) - u) / P3_BEAM_HEAD)
+            # Today's light: devs_pack._depth_shade(z, 46) * 1.02, which the evaluation's own shading becomes.
+            zn = max(-1.0, min(1.0, (V[6] * g[0] + V[7] * g[1] + V[8] * g[2]) / 46.0))
+            depth = 0.30 + 1.08 * (0.5 + 0.5 * zn) ** 1.25
+            return (*g[:6], glow * 1.02 * depth / (0.62 + 0.5 * depth))
         return V, (grain, grain, grain), None
-    return _Sketch("Built", arrive, parts, frame)
+    return _Sketch("Polished", arrive, parts, frame)
 
 
 # ---------------------------------------------------------------------------
@@ -689,6 +697,8 @@ def _build(name, grains, rng):
     return w2._build(name, grains, rng)
 
 
+# prism3 keeps today's prism's own size and place, unfitted, so its lines match today's grain for grain.
+w2._FIT["prism3"] = (1.0, 0.0, 0.0)
 BUILDERS, EVAL = {}, {}
 for _name, _make in SKETCHES.items():
     w2.SKETCHES[_name] = _make()
