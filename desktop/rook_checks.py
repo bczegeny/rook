@@ -6272,6 +6272,38 @@ def check_mailbox():
         await hear()
         assert mailbox.get(rem_start["id"])["state"] == "open" and mailbox.get(rem_start["id"])["offered"] == 1
         mailbox.done(rem_start["id"])
+        # 17h. The fresh read fails while the startup refresh worked: the read at the start stands in, so the report's
+        # ids still have their words in the turn.
+        rem_words = mailbox.observe("reminder", "Renew the domain.")
+        c.recap = asyncio.get_running_loop().create_future()
+        c.recap.set_result(([rem_words], {}, None))
+        c.held_note = "Restart note."
+
+        def broken():
+            raise mailbox.Unavailable("The mailbox is unavailable: a check breaks it.")
+        real_waiting, mailbox.waiting = mailbox.waiting, broken
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                await c.submit("Are you back?", source="spoken")
+        finally:
+            mailbox.waiting = real_waiting
+        assert f"Report only these items from it: {rem_words['id']}." in sent[-1], sent[-1]
+        assert f"Renew the domain. [id {rem_words['id']}]" in whole[-1], whole[-1]
+        assert "The mailbox could not be read just now. At this start, at " in whole[-1], whole[-1]
+        await agent(result("Back online. Renew the domain.\n\nDetails."))
+        await hear()
+        mailbox.done(rem_words["id"])
+        # 17i. A startup under a focus reports its related open items and still counts the others, as before.
+        inside = mailbox.observe("decision", "Merge the build?", machine="oak", thread="t-in")
+        outside = mailbox.observe("reminder", "Call the vet again.")
+        later = mailbox.observe("reminder", "Book the trip.")
+        mailbox.snooze(later["id"])
+        focus = mailbox.focus_set(threads=[("oak", "t-in")], topic="the build")
+        text, ids, _ = c.recap_text((mailbox.items(("open", "snoozed")), {}, focus))
+        assert ids == [inside["id"]] and "1 other open item outside this focus." in text, text
+        mailbox.focus_clear()
+        for item in (inside, outside, later):
+            mailbox.done(item["id"])
 
         # 17h. Video-held review item closes once spoken in a check-in; a regular review item stays open.
         clock[0] = start + 3000 * 60

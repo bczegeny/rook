@@ -1984,9 +1984,10 @@ def question_lines(question):
 
 
 def mailbox_recap():
-    """The startup report's refresh: sync with T3 and GitHub once, then (open items, failed sources, focus)."""
+    """The startup report's refresh: sync with T3 and GitHub once, then (open and later items, failed sources,
+    focus)."""
     failed = mailbox.sync()["failed_sources"]
-    return mailbox.items(("open",)), failed, mailbox.focus_get()
+    return mailbox.items(("open", "snoozed")), failed, mailbox.focus_get()
 
 
 def mailbox_state(now):
@@ -3801,8 +3802,11 @@ class Companion:
                 f"\n- {row['summary']}, since {held_since(row['since'])}: {row['why']}." for row in on_hold) + (
                 "\n- The mailbox could not be read just now, so what it holds back is not in this list."
                 if seen.get("mail", ()) is None else "")
-        roster = getattr(self, "roster", None)
-        now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread())
+        roster, read_at = getattr(self, "roster", None), None
+        recap = self.recap.result() if self.recap and self.recap.done() and not self.recap.cancelled() else None
+        if listed is None and recap:  # The fresh read failed: the read at this start stands in, so words still go.
+            listed, read_at = recap[0], self.started
+        now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread(), read_at)
         if lines:
             now += "\n" + lines
         if prefs_update:
@@ -8483,7 +8487,7 @@ class Companion:
         waiting, failed, focus = recap
         queued = set(item_ids([(at, item[0], item[1], item[2:]) for at, item in self.inbox.entries() + self.dark_held])
                      + item_ids(along))
-        waiting = [item for item in waiting if item["id"] not in queued]
+        waiting = [item for item in waiting if item["id"] not in queued and item["state"] == "open"]
         listed = [item for item in waiting if mailbox.related(item, focus)] if focus else waiting
         ids = [item["id"] for item in listed]  # The list itself rides in the turn's own text, once.
         stale = [item["id"] for item in listed if mailbox.item_source_failed(item, failed)]
@@ -8491,6 +8495,9 @@ class Companion:
                                                     else "Report nothing from it now."),
                  *([mailbox.format_focus(focus)] if focus else []),
                  *(f"A read at this start failed: {error}" for error in failed.values())]
+        if len(waiting) > len(listed):
+            outside = len(waiting) - len(listed)
+            lines.append(f"{outside} other open {'item' if outside == 1 else 'items'} outside this focus.")
         if stale:
             lines.append(f"Last known waiting, since its source could not be read: {', '.join(stale)}.")
         return "\n".join(lines), ids, not failed
