@@ -598,11 +598,8 @@ def _source_key_and_flags(kind, *, summary, machine, thread, run, request_data, 
 ASKS_HEAD = "Open asks, newest first:"
 
 
-def _same_ask(one, other):
-    """Whether two asks are one, by their words: a title line's thread name may differ between reports, and an older
-    build filed the bare question."""
-    a, b = (" ".join(str(text or "").split()).lower() for text in (one, other))
-    return a == b or a.partition(": ")[2] == b.partition(": ")[2] != "" or a.endswith(": " + b) or b.endswith(": " + a)
+def _words(text):
+    return " ".join(str("" if text is None else text).split()).lower()
 
 
 def _asks_of(row):
@@ -612,11 +609,14 @@ def _asks_of(row):
 
 
 def _same_source_ask(row, summary, ask):
-    """Whether a row holds this ask: by the ask's own words when both have them, else by the summary's words."""
+    """Whether a row holds this ask, by whole words: the ask's own words when both have them. Without them, the whole
+    words of the row and of the new item, or of the new ask, so a bare question an older build filed is found. A
+    part of the words, such as what follows a label, never decides: "Option A: yes?" is not "Option B: yes?"."""
     saved = _decode_request(row["request"])
-    if ask and isinstance(saved, dict) and isinstance(saved.get("ask"), str):
-        return " ".join(saved["ask"].split()).lower() == " ".join(ask.split()).lower()
-    return any(_same_ask(one, summary) for one in _asks_of(row))
+    if isinstance(saved, dict) and isinstance(saved.get("ask"), str):
+        return _words(saved["ask"]) == _words(ask) if ask else _words(row["summary"]) == _words(summary)
+    held = {_words(one) for one in _asks_of(row)}
+    return _words(summary) in held or bool(ask) and _words(ask) in held
 
 
 def _decision_slot(conn, summary, detail, machine, thread, parent, project, run, obs_at, ask=None):
@@ -1075,7 +1075,8 @@ def waiting(*, path=None):
 def summary_cut(text):
     """Whether words an older store kept have the shape its cut left: exactly SUMMARY_LIMIT characters that end in
     "...". Only the pass that adds the cut column reads this, for rows from before it. An item's "cut" says it."""
-    return len(text or "") == SUMMARY_LIMIT and str(text).endswith("...")
+    text = "" if text is None else str(text)  # Any stored value: a row may hold an ask that is not words.
+    return len(text) == SUMMARY_LIMIT and text.endswith("...")
 
 
 def get(item_id, *, now=None, path=None):
@@ -1224,7 +1225,8 @@ def closes_unread(text):
     names nothing."""
     text = str(text or "")
     last = text.rstrip().rpartition("\n")[2].strip()
-    return not closes_named(text) and bool(CLOSES_ANYWHERE.search(text) or re.match(r"closes\b", last, re.I))
+    return not closes_named(text) and bool(CLOSES_ANYWHERE.search(text) or re.match(r"[*_>\-\s]*closes\b[*_ \t]*:", last,
+                                                                                    re.I))
 
 
 HANDOFF_CLOSE = f"closed by {OWNER}'s handoff to its thread"
@@ -2137,8 +2139,12 @@ def _run_check_body(root, now, relay_script):
         def dec(summary, at, run=None, thread="t-dec"):
             return observe("decision", summary, machine="oak", thread=thread, run=run, observed_at=now + at, path=db_fold)
         d_known = dec("Use SQLite?", 0, "run:1")
-        d_reword = dec("Importer: Use SQLite?", 1, "run:1")
+        d_reword = dec("use  SQLite?", 1, "run:1")  # The same words, spaced and cased otherwise.
         assert d_known["id"] == d_reword["id"] and d_reword["summary"] == "Use SQLite?", d_reword  # Words kept.
+        # Without an ask of its own, only the whole words decide: what follows a label never joins two asks.
+        opt_a = dec("Option A: yes or no?", 1.5, "run:opt", thread="t-opt")
+        opt_b = dec("Option B: yes or no?", 1.6, "run:opt", thread="t-opt")
+        assert opt_a["id"] != opt_b["id"] and opt_b["ask"] == "new", opt_b
         assert (d_known["ask"], d_reword["ask"], d_reword["provisional"]) == ("new", "repeat", False)
         # The same run read again after its thread was renamed to a name that holds ": ": the ask's own words join it.
         first_name = observe("decision", "Build: fable: Ship it?", machine="oak", thread="t-name", run="run:7",
@@ -2177,7 +2183,7 @@ def _run_check_body(root, now, relay_script):
             "Architect: Hand the updated spec off to Tech?", "Report two.", None), second
         assert second["checkin_count"] == 0 and get(first["id"], path=db_slot)["asked_at"] == now + 5
         # The same ask again in a tell, by any name, is a repeat of its own item.
-        again = slot("The Architect: Hand the updated spec off to Tech?", now + 90)
+        again = slot("Architect: Hand the updated spec off to Tech?", now + 90)
         assert again["id"] == second["id"] and again["ask"] == "repeat"
         # An old run's ask in other words is not proven the same, so it files apart.
         old_run = slot("Architect: Something from an old run?", now + 95, run="run:thread:t-arch:ordinal:3")
@@ -2835,7 +2841,7 @@ def _run_check_body(root, now, relay_script):
         snooze(d1["id"], until=now + 3600, now=now + 1, path=db_text)
         mark_asked(d1["id"], at=now + 2, path=db_text)
         before = get(d1["id"], path=db_text)
-        d2 = observe("decision", "Importer: Ship?", detail="Tested: all.\nLinks: https://x", machine="oak",
+        d2 = observe("decision", "t-q: Ship?", detail="Tested: all.\nLinks: https://x", machine="oak",
                      thread="t-q", run="r1", observed_at=now + 3, path=db_text)
         assert (d2["summary"], d2["detail"]) == ("t-q: Ship?", "Tested: all.\nLinks: https://x")
         assert all(d2[key] == before[key] for key in ("id", "state", "snoozed_until", "asked_at", "answer",
