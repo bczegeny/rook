@@ -1617,7 +1617,7 @@ def check_agent():
             f"You run on Claude Code for now. Tell {OWNER} that in one short sentence."))], notes
         # A send that went out but whose result Rook cannot read: the owner hears that nothing follows it.
         c, notes[:] = companion(), []
-        c.delegating, c.turn_tools, c.watcher = {}, [], SimpleNamespace(add=lambda *found: notes.append(found))
+        c.delegating, c.turn_tools, c.watcher = {}, [], SimpleNamespace(add=lambda *found, **_: notes.append(found))
 
         async def unread(stream):
             yield {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "u1", "input": {},
@@ -1786,6 +1786,23 @@ def check_agent():
                        {"type": "user", "message": {"content": [came("", "t-f")]}})
         made = [key for key in c.send_works if key.startswith("call:s:t-f:rook-")]
         assert len(made) == 2 and len(work.load(STATE / "work.json")["entries"]) == before + 2, c.send_works
+        # A new request to a thread leaves its older waits as they are: an open question in T3 Code, and a wait on the
+        # owner with no text. Its finish lapses the question, and the owner's answer then moves it on.
+        needs = relay.settings.render(work.NEEDS)
+        with work.changing(STATE / "work.json") as data:
+            asked, bare = (work.add(data, {"wish": wish, "project": "rook", "thread": "t-g", "machine": here}, "rook",
+                                    time.time())["id"] for wish in ("ask", "wait"))
+            work.change(work.find(data, asked), {"state": "waiting", "waits_on": needs}, "watcher", time.time())
+            work.change(work.find(data, bare), {"state": "waiting"}, "thread t-g", time.time())
+        new_request = brief("logs", "rotate the logs").replace("\n\n", "\nThis is a new request in this thread.\n\n", 1)
+        entries = await seen({"type": "assistant", "message": {"content": [use("w9", "t-g", new_request)]}},
+                             {"type": "user", "message": {"content": [came("w9", "t-g")]}})
+        assert ([(e["state"], e["waits_on"]) for e in entries if e["id"] in (asked, bare)] == [
+            ("waiting", needs), ("waiting", None)] and entries[-1]["state"] == "running"), entries
+        c.watcher.keep_work(work.thread_news, here, "t-g", "finished", "Rotated.", "finished its turn")
+        entries = await seen({"type": "assistant", "message": {"content": [use("w10", "t-g", "Yes, ship it.")]}},
+                             {"type": "user", "message": {"content": [came("w10", "t-g")]}})
+        assert work.find({"entries": entries}, asked)["state"] == "running", entries
         c.journal = None
         (STATE / "work.json").unlink()
         c, rows[:], SETUP_SECONDS = companion(), [], 0.01
@@ -2687,7 +2704,7 @@ def check_agent():
                                       delegating={}, turn_tools=[], latest_turn="turn-1", pending_turns={"turn-1"},
                                       show=lambda state, **fields: shown.append(fields) if "send" in fields else (
                                           acts.append(fields["activity"]) if "activity" in fields else None),
-                                      watcher=SimpleNamespace(add=lambda *found: None, keep_work=lambda change: None,
+                                      watcher=SimpleNamespace(add=lambda *found, **_: None, keep_work=lambda change: None,
                                                               entries={(local_m, "t2"): {"thread": "t2", "title": "Fix the halo"}}),
                                       # An idle thread that no build list or watch names gets its title from the roster.
                                       roster=watch.Roster([{"machine": local_m, "id": "t9", "title": "Omarchy Agent"}]))

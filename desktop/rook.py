@@ -4079,7 +4079,9 @@ class Companion:
                                 self.loop.create_task(self.note_pending(seen))
                         elif found := watch.delegation(*call, block.get("content"), block.get("is_error")):
                             if found[0] not in relay.active_build_threads().values():
-                                self.watcher.add(*found)
+                                # sent_work or cli_work below marks this send's own entry by its number. A mark
+                                # with no number could take a new request as the answer to an older wait.
+                                self.watcher.add(*found, mark_work=False)
                             # A build thread reports by a tell or a restart note, so it is not watched. Every send's
                             # entry is sent all the same: the one Rook linked to this send as its call started.
                             if sent_key:

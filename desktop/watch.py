@@ -490,11 +490,13 @@ class Watcher:
                 self.work_error = str(exc)
                 self.log("work_error", error=str(exc))
 
-    def add(self, thread, machine=None, title=None, since=None, delivery=None):
+    def add(self, thread, machine=None, title=None, since=None, delivery=None, mark_work=True):
+        """Watch a thread. mark_work marks the work list's entries for a send to it. Rook passes False for a send whose
+        own entry it marks by number, so this mark, which names no entry, never answers an older wait."""
         machine = machine or local_machine()
         entry = add(self.entries, thread, machine, title, since, delivery)
         self.save()
-        if not thread.startswith(HERDR):  # The work list names T3 threads only.
+        if mark_work and not thread.startswith(HERDR):  # The work list names T3 threads only.
             self.keep_work(work.thread_sent, machine, thread, title, delivery)
         self.log("watch_added", thread=thread, machine=machine, since=entry["since"], sends=entry["sends"],
                  delivery=delivery)
