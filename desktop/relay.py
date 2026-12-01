@@ -2414,11 +2414,11 @@ def pronounce_command(argv):
         data = speech.read_pronunciations(path)
         rows = [f'"{w}" is said like "{s}"' + ("" if g == "words" else f" on the {g} voice")
                 for g in ("words", "small", "medium") if group in ("words", g) for w, s in sorted(data.get(g, {}).items())]
-        if data.get("medium_fixes") is False:
+        if data.get("medium_fixes") is False and group in ("words", "medium"):
             rows.append("Rook's built-in fixes are off on the medium voice.")
         print("\n".join(rows) or "No pronunciations yet.")
         return
-    fixes = argv[:1] == ["medium-fixes"] and argv[1:] in (["on"], ["off"])
+    fixes = argv[:1] == ["medium-fixes"] and argv[1:] in (["on"], ["off"]) and group == "words"  # No --voice.
     if not (fixes or argv[:1] == ["add"] and len(argv) == 3 or argv[:1] == ["remove"] and len(argv) == 2):
         sys.exit(usage)
     word = argv[1].strip()

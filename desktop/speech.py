@@ -935,7 +935,7 @@ def check_words():
         PRONUNCIATIONS.write_bytes(broken)
         assert respell("SQL us live") == "SQL us lyve", broken
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"WoW": "wow"}, "medium_fixes": False}))
-    assert respell("WoW is live at 6:05.", "medium") == "Wow is live at six oh five."
+    assert respell("WoW BiS is live at 6:05.", "medium") == "Wow BiS is live at six oh five."
     assert respell("BiS is live.", "small") == "biss is lyve."  # The small voice keeps its fixes.
     assert read_pronunciations()["medium_fixes"] is False
     PRONUNCIATIONS.unlink()
