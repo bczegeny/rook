@@ -446,7 +446,7 @@ FORM_FOR_STATE = {"listening": "ear", "transcribing": "rows", "thinking": "latti
 # WoW mode.
 ACTIVITY_FORMS = {"find_npc": "figure2_a", "find_quest": "exclaim2_a", "find_item": "chest2_a",
                   "find_upgrades": "sword3_a", "find_price": ("coins2_a", "coins2_c"), "find_object": "pickaxe3_e",
-                  "WebSearch": ("globe3_a", "globe3_c"), "WebFetch": ("globe3_a", "globe3_c"), "Grep": "magnifier", "Glob": "magnifier", "Read": "scan",
+                  "WebSearch": ("globe3_a", "globe3_c"), "WebFetch": ("globe3_a", "globe3_c"), "Grep": "magnifier", "Glob": "magnifier", "Read": ("read7_a", "read7_b"),
                   "Edit": "writing2_b", "Write": "writing2_a", "NotebookEdit": "writing2_b", "Bash": ("prompt3_b", "prompt2_c"), "Skill": "cog2_a",
                   "recall": "book2_a", "note": "book2_a", "forget": "book2_a",
                   "t3_thread_send": "send_turbine", "t3_thread_launch": "send_turbine", "handoff": "send_turbine",
@@ -1321,6 +1321,7 @@ SHAPES = {"figure": _shape_figure, "exclaim": _shape_exclaim, "chest": _shape_ch
           "pickaxe3_e": _shape_pickaxe, "coins2_a": _shape_coins, "coins2_c": _shape_coins,
           "pickaxe2_a": _shape_pickaxe,
           "prism3": _shape_magnifier,  # File search's flat shape, for a variant without the Devs forms.
+          "read7_a": _shape_page, "read7_b": _shape_page,  # Read's Tome and Spectacles: the flat page without Devs forms.
           "quill": _shape_quill, "writing2_a": _shape_quill, "writing2_b": _shape_quill, "prompt": _shape_prompt, "cog": _shape_cog, "book": _shape_book,
           "message": _shape_message, "overlook": _shape_overlook, "eye": _shape_eye,
           "film": _shape_film, "branch": _shape_branch, "tiles": _shape_tiles, "power": _shape_power,
@@ -1350,7 +1351,7 @@ def _by_angle(points):
 # in outline, as the outline shapes do, and not as boxes of noise. Their cut-out lines are edges too. The chest, the
 # coins and the page cut their straight lines with DEST_OUT: cairo 1.18 paints a straight stroke on whole pixels under
 # CLEAR instead of clearing it, so those lines never showed.
-EDGE_SHARE = {"coins": 0.85, "chest": 0.85, "coins2_a": 0.85, "coins2_c": 0.85, "chest2_a": 0.85, "page": 0.85, "scan": 0.85, "book": 0.85, "book2_a": 0.85, "tiles": 0.85, "tiles2_a": 0.85, "tiles2_c": 0.85}
+EDGE_SHARE = {"coins": 0.85, "chest": 0.85, "coins2_a": 0.85, "coins2_c": 0.85, "chest2_a": 0.85, "page": 0.85, "scan": 0.85, "read7_a": 0.85, "read7_b": 0.85, "book": 0.85, "book2_a": 0.85, "tiles": 0.85, "tiles2_a": 0.85, "tiles2_c": 0.85}
 
 
 def _mask_points(name, rng, count=GRAINS):
@@ -15909,9 +15910,10 @@ def _check_render():
     for tool, name in (("Edit", "writing2_b"), ("Write", "writing2_a"), ("NotebookEdit", "writing2_b")):
         pen = _simulate(_thinking_on(tool), 3.0, lift=0)[0]
         assert pen.form == name and devs_pack.eval_targets(name, _form(name), pen, 3.0) is not None, tool
-    # Reading a file shows the Devs scan ring.
+    # Reading a file shows the Tome or the Spectacles, in turn (the owner's picks, 2026-12-01).
     reader = _simulate(_thinking_on("Read"), 3.0, lift=0)[0]
-    assert reader.form == "scan" and devs_pack.eval_targets("scan", _form("scan"), reader, 3.0) is not None
+    assert reader.form in ("read7_a", "read7_b"), reader.form
+    assert devs_pack.eval_targets(reader.form, _form(reader.form), reader, 3.0) is not None
     # The WoW and system tools show their orb-free Devs forms (the owner's picks, 2026-11-27).
     for tool in ("find_npc", "find_quest", "find_item", "find_upgrades", "find_price", "find_object",
                  "Skill", "screenshot", "git", "media", "windows", "service", "background", "Bash", "recall",
