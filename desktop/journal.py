@@ -105,9 +105,7 @@ TABLES = (
 # twice blindly and never loses one silently. key is the send's clientRequestId, which T3 keys its receipt by. Rows
 # keep ids, destinations, outcomes and one-line descriptions. brief keeps Rook's own framed handoff only until the
 # send settles. digest is a hash of the sent text, never the text: a restart looks for it among the thread's messages.
-# told is the outcome a notice already gave, so a notice is given once. closes holds, for a send of the owner's own turn
-# that names mailbox items on its Closes line, those ids and the owner's answer, as JSON. They close once the send has
-# landed, and closes is then cleared, so they close once. A send that does not land clears it unused.
+# told is the outcome a notice already gave, so a notice is given once.
 SEND_TABLES = (
     """
     CREATE TABLE IF NOT EXISTS sends (
@@ -129,7 +127,6 @@ SEND_TABLES = (
         result TEXT,
         told TEXT,
         settled REAL,
-        closes TEXT,
         UNIQUE (client, key)
     )
     """,
@@ -235,9 +232,6 @@ class Journal:
             # brain names the Rook that owns a request, which recovers it at a restart; client is who sent it.
             if "brain" not in {row[1] for row in conn.execute("PRAGMA table_info(requests)")}:
                 conn.execute("ALTER TABLE requests ADD COLUMN brain TEXT")
-            # closes: an older file's sends table gains it. relay.py never writes it, so it works on either.
-            if "closes" not in {row[1] for row in conn.execute("PRAGMA table_info(sends)")}:
-                conn.execute("ALTER TABLE sends ADD COLUMN closes TEXT")
             high = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
             self.high = high[0] if high else 0
             conn.execute("COMMIT")
@@ -794,82 +788,33 @@ class Journal:
                 return
 
     def send_intent(self, key, tool, machine, thread, conversation, turn, description="", text=None, project=None,
-                    work=None, closes=None):
+                    work=None):
         """A send to a T3 thread, seen as its tool call starts, with the work entry Rook linked it to. A row relay.py
-        wrote first keeps its brief. closes is {"ids": [...], "answer": "..."} for a send of the owner's own turn that
-        names mailbox items. Names belong to one attempt: this intent sets the row's names to exactly what it names,
-        or to none, in the same transaction, so nothing carries over from an earlier attempt under the key.
-        A key T3 never received starts a new attempt: no earlier attempt of Rook's, or one that failed, went missing
-        or was superseded. Its row opens again with this attempt's thread, machine and time. A key T3 may hold already,
-        from an earlier attempt that landed or whose outcome is not known, keeps that outcome: T3 may not deliver this
-        send again, so its names are refused. Another row's names for the same words to the same thread are cleared,
-        since a start's lookup cannot tell two sends of the same words apart. Return {"refused": the earlier outcome,
-        or "unknown", when names were refused, else None; "dropped": [(key, ids)] of earlier names cleared}."""
-        with self.lock, self.transaction():
-            row = self.conn.execute("SELECT * FROM sends WHERE client = ? AND key = ?", (self.client, key)).fetchone()
-            tried = row is not None and row["conversation"] != ""  # Rook sent under it, not only relay.py printed it.
-            fresh = not tried or row["outcome"] in ("failed", "missing", "superseded") or (
-                row["outcome"] is None and row["told"] == "missing")
-            dropped = [(key, json.loads(row["closes"])["ids"])] if row is not None and row["closes"] else []
-            if tried and fresh:
-                self.conn.execute("UPDATE sends SET outcome = NULL, result = NULL, settled = NULL, told = NULL, "
-                                  "thread = ?, machine = ?, at = ? WHERE client = ? AND key = ?",
-                                  (thread, machine, time.time(), self.client, key))
-            text_digest = None if text is None else digest(text)
+        wrote first keeps its brief."""
+        with self.lock:
             intend(self.conn, self.client, key, tool, machine, thread, conversation=conversation, turn=turn,
-                   description=description, text_digest=text_digest, project=project, work=work)
-            refused = None if fresh or not closes else (row["outcome"] or "unknown")
-            self.conn.execute("UPDATE sends SET closes = ? WHERE client = ? AND key = ?",
-                              (json.dumps(closes) if closes and not refused else None, self.client, key))
-            if text_digest:
-                same = (self.client, key, thread, text_digest)
-                dropped += [(other["key"], json.loads(other["closes"])["ids"]) for other in self.conn.execute(
-                    "SELECT key, closes FROM sends WHERE client = ? AND key != ? AND thread = ? AND digest = ? AND "
-                    "closes IS NOT NULL", same).fetchall()]
-                self.conn.execute("UPDATE sends SET closes = NULL WHERE client = ? AND key != ? AND thread = ? AND "
-                                  "digest = ? AND closes IS NOT NULL", same)
-        kept = set(closes["ids"]) if closes and not refused else set()
-        return {"refused": refused, "dropped": [(k, [i for i in ids if i not in kept]) for k, ids in dropped
-                                                if any(i not in kept for i in ids)]}
+                   description=description, text_digest=None if text is None else digest(text), project=project,
+                   work=work)
 
-    def send_settle(self, key, outcome, result, bare=None):
-        """A send's outcome, in one transaction with its names: an outcome other than landed clears them. A send that
-        landed also settles an open handoff row of the same text to the same thread: the agent sent that brief under
-        a key of its own, with or without a Closes line added, whose text without it bare hashes. Such a row is
-        landed by another send, so its own names never apply: they are cleared."""
-        with self.lock, self.transaction():
+    def send_settle(self, key, outcome, result):
+        """A send's outcome. A send that landed also settles an open handoff row of the same text to the same thread:
+        the agent sent that brief under a key of its own."""
+        with self.lock:
             settle(self.conn, self.client, key, outcome, result)
-            if outcome != "landed":  # The items it named stay open.
-                self.conn.execute("UPDATE sends SET closes = NULL WHERE client = ? AND key = ? AND outcome != 'landed'",
-                                  (self.client, key))
             sent = self.conn.execute("SELECT thread, digest FROM sends WHERE client = ? AND key = ?",
                                      (self.client, key)).fetchone()
             if outcome == "landed" and sent and sent["digest"]:
-                self.conn.execute("UPDATE sends SET outcome = ?, result = ?, settled = ?, brief = NULL, closes = NULL "
-                                  "WHERE client = ? AND tool = 'handoff' AND outcome IS NULL AND thread = ? AND digest "
-                                  "IN (?, ?) AND key != ?", (outcome, result, time.time(), self.client, sent["thread"],
-                                                             sent["digest"], bare or sent["digest"], key))
+                self.conn.execute("UPDATE sends SET outcome = ?, result = ?, settled = ?, brief = NULL WHERE client = ? "
+                                  "AND tool = 'handoff' AND outcome IS NULL AND thread = ? AND digest = ? AND key != ?",
+                                  (outcome, result, time.time(), self.client, sent["thread"], sent["digest"], key))
 
     def sends_open(self, before):
         """The sends from before this start whose outcome is not known."""
         return self.read("SELECT * FROM sends WHERE client = ? AND outcome IS NULL AND at < ? ORDER BY id",
                          (self.client, before))
 
-    def closes_due(self):
-        """The landed sends whose named items have not closed yet."""
-        return self.read("SELECT key, machine, thread, closes FROM sends WHERE client = ? AND outcome = 'landed' AND "
-                         "closes IS NOT NULL ORDER BY id", (self.client,))
-
     def send_told(self, key, outcome):
-        """The outcome a notice gave. A start that proved a send missing is final for its names: they go with it."""
-        self.write("UPDATE sends SET told = ?, closes = CASE WHEN ? = 'missing' THEN NULL ELSE closes END WHERE "
-                   "client = ? AND key = ?", (outcome, outcome, self.client, key))
-
-    def sends_named_stale(self, now=None):
-        """The open sends with names that the next sends_prune settles as unknown, which clears their names."""
-        now = time.time() if now is None else now
-        return self.read("SELECT key, thread, closes FROM sends WHERE client = ? AND outcome IS NULL AND at < ? AND "
-                         "closes IS NOT NULL", (self.client, now - SEND_RETRY_SECONDS))
+        self.write("UPDATE sends SET told = ? WHERE client = ? AND key = ?", (outcome, self.client, key))
 
     def sends_prune(self, now=None):
         """Settle as unknown the sends looked up too long, and drop settled rows past their age. Return the rows
@@ -878,12 +823,9 @@ class Journal:
         with self.lock:
             untold = self.conn.execute("SELECT * FROM sends WHERE client = ? AND outcome IS NULL AND at < ? AND told "
                                        "IS NULL", (self.client, now - SEND_RETRY_SECONDS)).fetchall()
-            self.conn.execute("UPDATE sends SET outcome = coalesce(told, 'unknown'), settled = ?, brief = NULL, "
-                              "closes = NULL WHERE client = ? AND outcome IS NULL AND at < ?",
-                              (now, self.client, now - SEND_RETRY_SECONDS))
-            # A landed send whose named items could not close yet stays until they do.
-            self.conn.execute("DELETE FROM sends WHERE client = ? AND settled < ? AND closes IS NULL",
-                              (self.client, now - SEND_KEEP_SECONDS))
+            self.conn.execute("UPDATE sends SET outcome = coalesce(told, 'unknown'), settled = ?, brief = NULL WHERE "
+                              "client = ? AND outcome IS NULL AND at < ?", (now, self.client, now - SEND_RETRY_SECONDS))
+            self.conn.execute("DELETE FROM sends WHERE client = ? AND settled < ?", (self.client, now - SEND_KEEP_SECONDS))
         return untold
 
     def roster(self):
