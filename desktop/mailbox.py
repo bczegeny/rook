@@ -657,7 +657,7 @@ def _split_stacked(conn, now):
                 conn.execute("UPDATE items SET summary = ?, detail = ?, request = NULL, cut = ? WHERE id = ?",
                              (ask, detail, int(summary_cut(ask)), row["id"]))
                 continue
-            key = f"{row['source_key']}:split:{at}"
+            key = f"{row['source_key']}:split:{at}:{now!r}"  # Unique even when a rollback stacked it again.
             item_id = _allocate_id(conn, key)
             conn.execute(
                 "INSERT INTO items (id, kind, source_key, state, summary, detail, machine, thread, parent_thread, "
@@ -2227,6 +2227,16 @@ def _run_check_body(root, now, relay_script):
             _single_asks(conn, db_old)
             _split_stacked(conn, now + 200)
         assert rows_of(db_old) == settled, "a second pass changed the file"
+        # After a rollback, an older Rook stacks a new ask on a split row again. The next open splits it again, and
+        # every ask, older or newer, keeps a row of its own.
+        with _connect(db_old) as conn:
+            conn.execute("UPDATE items SET summary = 'T: Ship it? (+1 earlier)', request = ? WHERE id = 'mb-s1'",
+                         (json.dumps(["T: Newer?", "T: Ship it?"]),))
+            conn.execute("UPDATE items SET summary = 'T: Keep it? (+1 earlier)', request = ? WHERE id = ?",
+                         (json.dumps(["T: Newest?", "T: Keep it?"]), split["T: Keep it?"]["id"]))
+        again = sorted(item["summary"] for item in items(states=("snoozed", "open"), path=db_old, now=now + 300)
+                       if item["thread"] == "t-old")
+        assert again == sorted(["T: Newer?", "T: Ship it?", cut_words, "T: Newest?", "T: Keep it?", "T: Alone?"]), again
         # A list of snoozed items never looks empty.
         assert format_list([], now=now, snoozed_count=2).endswith("No open items in the mailbox.\n\nPlus 2 snoozed items.")
 
