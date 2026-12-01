@@ -6283,9 +6283,9 @@ def check_mailbox():
         c.recap.set_result(([rem_words], {}, None))
         c.held_note = "Restart note."
 
-        def broken():
+        def unreadable():
             raise mailbox.Unavailable("The mailbox is unavailable: a check breaks it.")
-        real_waiting, mailbox.waiting = mailbox.waiting, broken
+        real_waiting, mailbox.waiting = mailbox.waiting, unreadable
         try:
             with contextlib.redirect_stderr(io.StringIO()):
                 await c.submit("Are you back?", source="spoken")
