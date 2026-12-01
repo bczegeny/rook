@@ -209,6 +209,10 @@ NO_NOTICES = ("", [], [], [], "")  # A report that tells no owed notices, and cl
 SEND_LOOKUP_SECONDS = 8
 SEND_LOOKUP_MESSAGES = 30
 SEND_TOOLS = ("mcp__t3__t3_thread_send", "mcp__t3__t3_thread_launch", "mcp__t3__t3_pending_request")
+# Why mailbox.strike left a named item open, in Rook's next turn.
+STRIKE_MISSES = {"unknown": "no item has that id", "closed already": "it was closed already",
+                 "another thread": "it belongs to another thread",
+                 "answered in T3": "it is answered in T3, not by a send"}
 HANDOFF_KEY = re.compile(r"rook-[0-9a-f]{24}")  # journal.handoff_key()'s form: a key relay.py printed with a brief.
 ROSTER_TOOLS = ("mcp__t3__t3_thread_organize", "mcp__t3__t3_thread_update")  # Calls only the thread roster follows.
 # A typed request, from relay.py ask, waits at most this long for Rook to be free, and as long again for
@@ -1816,8 +1820,8 @@ def observe_item(kind, summary, source):
     """Record what needs the owner, self-contained, so Rook can tell them from the list alone. source has machine, thread,
     parent_thread, project, run, pending_count, title, listed (the roster's title), outcome and report, each optional.
     For a decision, summary is its question. The title line names the thread; the detail holds the report and the
-    owner's wish. The mailbox keeps one decision per thread: its item says whether this ask is new or a repeat. kind
-    None means the thread's pending count is zero, which closes its waits. kind "open" reads the thread's decision
+    owner's wish. The mailbox keeps one item per ask: its item says whether this ask is new or a repeat. kind None
+    means the thread's pending count is zero, which closes its waits. kind "open" reads the thread's newest decision
     that still waits, open or snoozed, and writes nothing. Return the item, or None."""
     machine, thread = source.get("machine"), source.get("thread")
     if kind is None:
@@ -2022,16 +2026,22 @@ def nudge_text(item, others):
                      f"mailbox snooze {item['id']} --until 2h, or the time {pn('he names', 'they name')}."))
 
 
-def close_answered(machine, thread, message):
-    """The owner's own turn sent a message that landed in a thread: it answers each open or snoozed decision of that
-    thread, and of its child threads, since a child's ask reaches the owner through its parent. Each closes as
-    answered with the message's first paragraph, so mailbox list --all shows what closed it. Return the ids closed."""
-    closed = []
-    for item in mailbox.items(("open", "snoozed")):
-        if item["kind"] == "decision" and (
-                (item["machine"], item["thread"]) == (machine, thread) or item["parent_thread"] == thread):
-            closed.append(mailbox.answer(item["id"], message.strip().split("\n\n")[0] or "Sent to its thread.")["id"])
-    return closed
+def handed_answer(message):
+    """The owner's answer a send carries, for the items its Closes line names: its first paragraph, without that
+    line."""
+    text = str(message or "")
+    body = text.rstrip().rpartition("\n")[0] if mailbox.closes_named(text) else text
+    return body.strip().split("\n\n")[0].strip()
+
+
+def cli_send(command):
+    """(thread, message) of a t3 command that sends a brief on stdin to an existing thread, as the t3-command
+    reference writes it and watch.delegation reads it, or None."""
+    words = watch.t3_thread_command(command)
+    brief = re.search(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)^\s*\1\s*$", command, re.S | re.M)
+    if words and words[0] == "send" and len(words) > 1 and re.fullmatch(watch.THREAD_ID, words[1]) and brief:
+        return words[1], brief[2]
+    return None
 
 
 def closing_call(name, tool_input):
@@ -2143,8 +2153,8 @@ def checkin_line(due, more, now):
 
 
 def inline_detail(item):
-    """An item's detail for a due check-in or nudge, up to mailbox.INLINE_DETAIL_LIMIT, or "" when it has none."""
-    text = mailbox.format_description(item, mailbox.INLINE_DETAIL_LIMIT).strip()
+    """An item's whole detail for a due check-in or nudge, or "" when it has none."""
+    text = mailbox.format_description(item).strip()
     return f" Detail: {text}" if text else ""
 
 
@@ -2154,8 +2164,8 @@ def item_lines(items, now, failed=None):
 
 
 def waiting_line(item, now, title=None, unread=None):
-    """One item of the list in every turn, whole: its kind, mailbox.format_line's spelling, its thread, and its marks.
-    A stacked decision row names each of its asks below it."""
+    """One item of the list in every turn, whole: its kind, mailbox.format_line's spelling, its thread, and its
+    marks."""
     t3 = mailbox.place(item.get("thread")) != "Herdr"  # A failed read of T3 says nothing of a Herdr agent.
     line = f"- {item['kind']} | " + mailbox.format_line(item, now, failed_sources=unread if t3 else None)[2:]
     if item.get("thread"):
@@ -2169,13 +2179,9 @@ def waiting_line(item, now, title=None, unread=None):
     asks = item.get("request")
     if item["kind"] == "needs" and t3 and item.get("thread") and isinstance(asks, dict) and "count" in asks:
         line += " | T3 gives only a count, so its words are not read yet"
-    cut = (f"cut when stored at {mailbox.SUMMARY_LIMIT} characters: relay.py mailbox show {item['id']} shows its "
-           "detail, which may hold the rest")
-    if item["kind"] == "decision" and isinstance(asks, list) and len(asks) > 1:
-        line += (f" | one row with {len(asks)} asks, and answer, done and snooze act on all of them:"
-                 + "".join(f"\n    - {ask}" + (f" ({cut})" if mailbox.summary_cut(ask) else "") for ask in asks))
-    elif mailbox.summary_cut(item["summary"]):
-        line += f" | {cut}"
+    if item.get("cut"):  # An older store cut these words. Nothing cuts them now.
+        line += (f" | cut when stored at {mailbox.SUMMARY_LIMIT} characters: relay.py mailbox show {item['id']} shows "
+                 "its detail, which may hold the rest")
     return line
 
 
@@ -2891,6 +2897,7 @@ class Companion:
             pass
         self.speech_started = None  # (speech id, wall-clock time) of the item that last started to play.
         self.fired = []  # What each timer that went off since the last turn did, for the next turn's first lines.
+        self.strike_notes = []  # Why a send's Closes line closed nothing, for the next turn's lines.
         # Copies of files from other machines that the viewer shows or will show. A copy that a kept show still
         # needs stays after a restart; any other is left over and goes.
         kept = set()
@@ -3226,9 +3233,11 @@ class Companion:
                   f"You always see what needs {OWNER}. Every turn carries the mailbox list, and the newest turn's list "
                   "is the current one. An item marked later stays on it, and waits again once its time passes. Do "
                   f"not bring the list up unasked in {pn('his')} turn. Use it for three things. When "
-                  f"{pn('he decides', 'they decide')} an item, hand it off or close it. Sending {pn('his')} answer to "
-                  "its thread closes its decision, but a new request there closes nothing. mailbox answer or done "
-                  "closes the rest. Before you add an item, check that it is not on the list. "
+                  f"{pn('he decides', 'they decide')} an item, hand it off and name it, or close it. To name items, "
+                  "end the send with one last line, such as Closes: mb-1a2b, mb-3c4d. They close once that send "
+                  f"lands, and only for a send in {pn('his')} own turn. A send that names nothing closes nothing. When "
+                  "nothing goes to a thread, close the item with mailbox answer or done. Before you add an item, "
+                  "check that it is not on the list. "
                   f"When {pn('he asks', 'they ask')} what needs {pn('him')}, answer from the list. When the list says the "
                   f"mailbox or T3 could not be read, never say that nothing needs {pn('him')}.\n\n"
                   f"When {OWNER} asks you to go dark, write one short line first, such as \"Going dark for thirty "
@@ -3800,6 +3809,9 @@ class Companion:
         if self.fired:
             now += "\nTimers that went off since your last turn: " + " ".join(self.fired)
             self.fired = []
+        if notes := getattr(self, "strike_notes", None):
+            now += "\n" + "\n".join(notes)
+            self.strike_notes = []
         if directory := self.roster_lines():
             now += "\n" + directory
         once = now[extras:].strip("\n")  # The lines below are read afresh by a turn given again.
@@ -4155,6 +4167,9 @@ class Companion:
                         self.delegating[block.get("id")] = (block.get("name"), block.get("input"))
                         if block.get("name") in SEND_TOOLS:
                             self.journal_send(block.get("id"), block.get("name"), block.get("input"))
+                        elif block.get("name") == "Bash" and (cli_key := self.journal_cli_send(
+                                block.get("id"), str((block.get("input") or {}).get("command") or ""))):
+                            self.__dict__.setdefault("cli_closes", {})[block.get("id")] = cli_key
                 self.flush_fan()  # Every send of this message shows at once.
             elif kind == "user" and isinstance((message.get("message") or {}).get("content"), list):
                 for block in message["message"]["content"]:
@@ -4175,9 +4190,19 @@ class Companion:
                                 if outcome[0] == "failed":  # Its draft says the send failed, and a retry takes it.
                                     self.work_job(self.failed_work, key)
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
-                            if (call[0] == "mcp__t3__t3_thread_send" and outcome and outcome[0] == "landed"
-                                    and getattr(self, "matt_turn", False)):
-                                self.loop.create_task(self.answered_by_send(call[1]))
+                            if call[0] == "mcp__t3__t3_thread_send" and outcome and outcome[0] == "landed":
+                                self.work_job(self.strike_landed)  # After its settle, on the same worker.
+                        if cli_key := self.__dict__.get("cli_closes", {}).pop(block.get("tool_use_id"), None):
+                            # A t3 command's send that names mailbox items: landed when T3's reply shows its run or
+                            # delivery, failed on an error that is no time-out, else unknown until a start looks.
+                            found = watch.delegation(*call, block.get("content"), block.get("is_error"))
+                            if found and (found[3] is not None or found[4]):
+                                self.journal_write("send_settle", cli_key, "landed", found[4] or "")
+                                self.work_job(self.strike_landed)
+                            elif block.get("is_error") and not re.search(r"time[ds]? ?out",
+                                                                         watch.text_of(block.get("content")), re.I):
+                                self.journal_write("send_settle", cli_key, "failed",
+                                                   watch.text_of(block.get("content")).strip()[:200])
                         if roster := getattr(self, "roster", None):  # Stand-ins in the checks may have none.
                             watch.note_tool(roster, *call, block.get("content"), block.get("is_error"))
                         if call[0] in ROSTER_TOOLS:  # Only the roster follows these, and a settle quiets the watch.
@@ -5488,7 +5513,7 @@ class Companion:
                                                if end.get("late") else None)} for end in ends]}
         if verb == "tell":
             # A message from a T3 thread that named itself: its current run needs no watcher announcement.
-            if text := body.strip()[:20000]:
+            if text := body.strip():  # Whole: a cut could drop the ask and its options. relay.py bounds the request.
                 parts = arg.split()
                 urgent = "--urgent" in parts
                 thread = next((p for p in parts if p != "--urgent"), None)
@@ -7895,7 +7920,8 @@ class Companion:
 
     def journal_send(self, call_id, name, args):
         """Record a send to a T3 thread as its tool call starts: its work entry, where it goes and its key, and of its
-        text only a hash. A handoff's row from relay.py keeps its brief and gets this request's turn."""
+        text only a hash. A handoff's row from relay.py keeps its brief and gets this request's turn. A send of the
+        owner's own turn records the items its Closes line names, with the owner's answer, as named_closes says."""
         tool = name.split("__")[-1]
         if isinstance(args, dict) and (args.get("projectId") if tool == "t3_thread_launch" else args.get("threadId")) \
                 and (key := self.call_key(call_id, name, args)):
@@ -7903,8 +7929,67 @@ class Companion:
             intent = (key, tool, machine, args.get("threadId"), self.session, self.latest_turn,
                       args.get("title") or "" if tool == "t3_thread_launch" else "",
                       args.get("message") if tool == "t3_thread_send" else None, args.get("projectId"))
-            self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent)
+            closes = self.named_closes(args.get("threadId"), args.get("message")) if tool == "t3_thread_send" else None
+            self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent,
+                          closes)
             self.fan_send(key, tool, args)
+
+    def named_closes(self, thread, message):
+        """{"ids": [...], "answer": "..."} for a send whose last line names mailbox items, when the owner's own turn
+        sends it, else None. A Closes line Rook cannot read, or one in a turn the owner did not start, closes nothing,
+        and Rook's next turn says why."""
+        ids, message = mailbox.closes_named(message), str(message or "")
+        if not ids:
+            if mailbox.closes_unread(message):
+                self.strike_note(f"Your send to thread {thread} ended with a Closes line Rook could not read, so it "
+                                 "closed nothing. Write it as Closes: mb-1a2b, mb-3c4d.")
+            return None
+        if not getattr(self, "matt_turn", False):
+            self.log("mailbox_close_refused", thread=thread, items=ids, why="not the owner's turn")
+            self.strike_note(relay.settings.render(
+                f"Your send to thread {thread} named {', '.join(ids)} in a turn {OWNER} did not start, so it closed "
+                f"nothing. Only a send in {pn('his')} own turn closes an item."))
+            return None
+        return {"ids": ids, "answer": handed_answer(message)}
+
+    def journal_cli_send(self, call_id, command):
+        """A t3 command's send, as its call starts: when it names mailbox items in the owner's own turn, record its
+        intent with them, as journal_send does for the T3 tool, keyed as cli_work keys it. Return the key, or None."""
+        sent = cli_send(command)
+        closes = sent and self.named_closes(*sent)
+        if not closes:
+            return None
+        key = send_key(call_id or os.urandom(6).hex(), "Bash", {"threadId": sent[0]},
+                       getattr(self, "session", "") or "")
+        self.journal_write("send_intent", key, "t3 thread send", watch.local_machine(), sent[0], self.session,
+                           self.latest_turn, "", sent[1], None, None, closes)
+        return key
+
+    def strike_note(self, line):
+        """A line for Rook's next turn: why a send's Closes line closed nothing. Safe from the record's worker."""
+        self.loop.call_soon_threadsafe(self.strike_notes.append, line)
+
+    def strike_landed(self):
+        """On the record's worker, after a send's settle: close the items each landed send of the owner's own turn
+        named, then clear its names, so they close once. A stop between the two closes nothing twice: an item
+        closed already stays as it is. A mailbox that cannot be written keeps the names for the next try."""
+        if not getattr(self, "journal", None):
+            return
+        for row in self.recorded("closes_due", ()) or ():
+            named = json.loads(row["closes"])
+            try:
+                found = mailbox.strike(named["ids"], row["thread"], named["answer"])
+            except mailbox.MailboxError as exc:
+                print(f"rook: a named close waits, the mailbox failed: {type(exc).__name__}", file=sys.stderr)
+                return
+            self.recorded("closes_done", (row["key"],))
+            closed = [item for item, what in found.items() if what == "closed"]
+            if closed:
+                self.log("mailbox_answered", items=closed, thread=row["thread"])
+            if missed := {item: what for item, what in found.items() if what != "closed"}:
+                self.log("mailbox_close_refused", thread=row["thread"], items=missed)
+                self.strike_note(f"Your send to thread {row['thread']} landed, but closed nothing for "
+                                 + "; ".join(f"{item}: {STRIKE_MISSES[what]}" for item, what in missed.items()) + ".")
 
     def call_key(self, call_id, name, args, done=False):
         """send_key for one call of this session. A call the agent gave no id gets one Rook makes as the call starts,
@@ -7948,9 +8033,9 @@ class Companion:
         row = roster.rows.get(("t3", machine, args.get("threadId")))
         return (row or {}).get("project") or None
 
-    def link_send(self, key, tool, machine, args, project, intent=None):
+    def link_send(self, key, tool, machine, args, project, intent=None, closes=None):
         """On the record's worker: add or link the work entry of a send, as work.for_send says, then write the send's
-        row with its number. A build thread's entry names the rook project."""
+        row with its number, and the items it closes. A build thread's entry names the rook project."""
         found = []
         thread = args.get("threadId")
         build = bool(thread) and thread in relay.active_build_threads().values()
@@ -7960,7 +8045,7 @@ class Companion:
         number = found[0]["id"] if found and found[0] else None
         self.__dict__.setdefault("send_works", {})[key] = number
         if intent and getattr(self, "journal", None):
-            self.recorded("send_intent", (*intent, number))
+            self.recorded("send_intent", (*intent, number, closes))
         return number
 
     def sent_work(self, key, machine, thread, title, delivery):
@@ -8063,9 +8148,11 @@ class Companion:
 
     async def reconcile_sends(self):
         """At a start: look up in T3 each send whose outcome the last runs never saw, beside the owner's first turn.
-        A send that landed is settled, and its work entry marked sent. What did not land, or cannot be told, becomes
-        a notice once. Nothing is sent again here."""
+        A send that landed is settled, and its work entry marked sent, and the mailbox items it named close, as
+        strike_landed says. What did not land, or cannot be told, becomes a notice once and closes nothing. Nothing
+        is sent again here."""
         try:
+            self.work_job(self.strike_landed)  # Sends that landed before the stop, whose named items did not close.
             for row in await asyncio.wrap_future(self.journal_write("sends_prune")) or ():
                 await asyncio.wrap_future(self.journal_writes.submit(self.tell_send, row, "unknown"))
             for row in await asyncio.wrap_future(self.journal_write("sends_open", self.started)) or ():
@@ -8074,6 +8161,7 @@ class Companion:
                 self.settle_fan(row["key"], outcome)  # An old send is on no fan: only live sends animate.
                 if outcome == "landed":
                     self.journal_write("send_settle", row["key"], "landed", found[1])
+                    self.work_job(self.strike_landed)  # Its named items close now, once.
                     launch = row["tool"] == "t3_thread_launch"  # Its thread is the one the lookup found.
                     if row["work"] and (row["thread"] or launch and found[1]):
                         self.watcher.keep_work(lambda data, now, row=row, launch=launch: work.thread_sent(
@@ -8212,15 +8300,6 @@ class Companion:
         """The roster's title for the thread, or None."""
         roster = getattr(self, "roster", None)  # Stand-ins in the checks may have none.
         return roster and roster.title(source.get("machine"), source.get("thread"))
-
-    async def answered_by_send(self, args):
-        """A send of the owner's own turn landed in a thread: close the decisions it answers, as close_answered says,
-        as the work list does. A new request in the thread answers none, since it asks for other work."""
-        message, thread = str(args.get("message") or ""), str(args.get("threadId") or "")
-        if not thread or work.NEW_REQUEST.search(message):
-            return
-        if closed := await self.mail(close_answered, watch.machine_for(args.get("environmentId")), thread, message):
-            self.log("mailbox_answered", items=closed, thread=thread)
 
     async def note_pending(self, seen):
         """Record one t3_pending_request result. The lock keeps results in the order they came, so a list never
