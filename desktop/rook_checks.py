@@ -5100,6 +5100,10 @@ def check_mailbox():
         "A read of T3 on nimbus-pc failed in this start's refresh, and no scan has read it since, so what waits there "
         "may be missing from this list.",
         "A read of T3 on oak failed in this start's refresh, so what waits there may be missing from this list."], block
+    # GitHub that the startup refresh could not read marks its pull request items, and is never named as T3.
+    block = waiting_block([{**row, "id": "mb-p", "kind": "pr", "summary": "o/dashboards#7", "pr": "o/dashboards#7"}],
+                          60, marked=("github",))
+    assert "o/dashboards#7 [last known waiting] [id mb-p]" in block and "A read of" not in block, block
     assert waiting_block([], 60) == render(f"The mailbox now: nothing waits on {OWNER}.")
     assert waiting_block(None, 60).startswith("The mailbox could not be read just now"), waiting_block(None, 60)
     # The turn path: the list is read before the held report is taken, and nothing waits from the take to the send.
@@ -7472,6 +7476,17 @@ def check_mailbox():
         assert "failed in this start's refresh" not in whole[-1], whole[-1]
         await agent(result("No.\n\nDone."))
         await hear()
+        # The startup turn marks a pull request item as last known when GitHub could not be read, and names no T3.
+        review = mailbox.observe("pr", "o/dashboards#9", pr="o/dashboards#9")
+        c.recap = asyncio.get_running_loop().create_future()
+        c.recap.set_result(([review], {"github": "github: gh failed"}, None))
+        c.held_note = "Restart note."
+        await c.submit("Are you back?", source="spoken")
+        assert f"o/dashboards#9 [last known waiting] [id {review['id']}]" in whole[-1], whole[-1]
+        assert "T3 on github" not in whole[-1], whole[-1]
+        await agent(result("Back online.\n\nDone."))
+        await hear()
+        mailbox.done(review["id"])
         # A stalled late startup note that goes again keeps its flag, so the refresh's read still stands in for it.
         later = mailbox.observe("reminder", "Book the boiler service.")
         c.recap = asyncio.get_running_loop().create_future()

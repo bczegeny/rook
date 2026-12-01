@@ -2179,15 +2179,16 @@ def waiting_line(item, now, title=None, unread=None):
     return line
 
 
-def waiting_block(items, now, title=None, unread=None, from_start=False, start_failed=None):
+def waiting_block(items, now, title=None, unread=None, from_start=False, start_failed=None, marked=()):
     """The list of what waits on the owner, for every turn's own text: every open and later item, whole. items is
     mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title
     or None. unread is {machine: since, or None}, where a read of T3 failed. from_start says the fresh read failed in
     the turn that carries the startup report, and items come from that report's own read. start_failed is {machine:
-    whether a scan read it since}, for each machine whose T3 the startup refresh could not read. It reads and writes
-    nothing."""
+    whether a scan read it since}, for each machine whose T3 the startup refresh could not read. marked names other
+    sources the startup refresh could not read, such as github: their items are marked, and they get no T3 line. It
+    reads and writes nothing."""
     render = relay.settings.render
-    failed = {**(start_failed or {}), **(unread or {})}  # Each source a read failed on, for the items' own marks.
+    failed = {**dict.fromkeys(marked), **(start_failed or {}), **(unread or {})}  # For the items' own marks.
     if from_start:
         lines = [render("The mailbox could not be read just now. The startup refresh found ")
                  + (render(f"every item that waited on {OWNER}:") if items else render(f"nothing waiting on {OWNER}."))]
@@ -3832,8 +3833,9 @@ class Companion:
         scanned = getattr(getattr(self, "watcher", None), "scanned", None) or set()
         start_failed = {source: source in scanned for source in (recap[1] if recap else {})
                         if source not in NOT_T3_SOURCES and (startup or source not in scanned)}
+        marked = ("github",) if startup and recap and "github" in recap[1] else ()  # Its pull request items' mark.
         now += "\n" + waiting_block(listed, time.time(), roster.title if roster else None, self.t3_unread(), from_start,
-                                    start_failed)
+                                    start_failed, marked)
         if lines:
             now += "\n" + lines
         if prefs_update:
