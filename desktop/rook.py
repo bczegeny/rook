@@ -8675,11 +8675,6 @@ class Companion:
 
         try:
             while True:
-                # The list of what waits on the owner, read first in each pass, outside the turn lock: before this pass
-                # reads any fact or checks anything, and before the turn takes or changes anything. Every check below,
-                # the media check and its freshness test too, then runs as it always has. A pass that holds or aborts
-                # reads it again on the next one.
-                listed = await self.list_read()
                 if event == "timer" and isinstance(self.cancelled_inbox, set) and (arrived, text) in self.cancelled_inbox:
                     self.cancelled_inbox.discard((arrived, text))
                     if isinstance(self.held_timers, dict):
@@ -8718,6 +8713,11 @@ class Companion:
                     # Rook speaks unprompted only when no real call holds the microphone.
                     # A timed-out or failed read counts as no call for timers, and as a call for every other event.
                     facts["call"] = callers = self.hold_seen["call"] = await self.microphone_busy(MEDIA_MIC_SECONDS)
+                if clear():
+                    # The list of what waits on the owner, read as one more fact: only by a pass that nothing holds so
+                    # far, outside the turn lock, before the media read sets the time its freshness test counts from,
+                    # and before the turn takes or changes anything. A pass that holds reads it again when it goes.
+                    listed = await self.list_read()
                 # A routine unprompted turn waits while a video plays, until it pauses/stops, the owner speaks, or the bound expires.
                 # All D-Bus media reads and pauses happen here, outside turn_lock, so typed/phone requests never wait on D-Bus.
                 video_released = (self.last_matt_wall > arrived
