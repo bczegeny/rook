@@ -23,7 +23,7 @@ Rook then marks the entry sent or running, and the watcher marks it waiting on �
 ## Answering from the list
 
 - Never say a work number aloud. Name each item by its project and what it is, and use bracketed ids in commands only.
-- Answer "what needs me", "catch me up", "what's open" and "what's in flight" from `/usr/bin/python ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py status` first. In one call it gives what runs, what finished that ⟦owner⟧ has not heard, what waits on ⟦him⟧, and what Rook holds. Use `inbox` for pull requests and a live read of every machine.
+- Answer "what needs me" from the mailbox list in the turn, as [mailbox.md](mailbox.md) says. Answer "catch me up", "what's open" and "what's in flight" from `/usr/bin/python ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py status`. In one call it gives what runs, what finished that ⟦owner⟧ has not heard, what waits on ⟦him⟧, and what Rook holds. Use `inbox` for pull requests and a live read of every machine.
 - Look into any item that needs ⟦owner⟧ quietly first. Then bring one short recommendation instead of a raw list.
 - Answer "what is everyone doing" from `work list` first. It reads no thread and answers at once.
 - "Is it live?" and "what changed today?" are answered from `work list --since today`. A thread marks its entry live, with the commit and what ⟦owner⟧ should try.

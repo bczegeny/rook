@@ -58,7 +58,7 @@ Run `/usr/bin/python ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py threads` first. I
 
 ## "What needs me?"
 
-Answer from the mailbox, as [mailbox.md](mailbox.md) shows. List threads yourself only when the mailbox cannot be read: call `t3_thread_list` on every machine with `allProjects: true`, `includeSubagents: false`, `settled: false`, and `limit: 15`, and read the running ones with `limit: 1` to see `pendingRequestCount`.
+Answer from the mailbox list in the turn, as [mailbox.md](mailbox.md) shows. List threads yourself only when the turn says the mailbox could not be read: call `t3_thread_list` on every machine with `allProjects: true`, `includeSubagents: false`, `settled: false`, and `limit: 15`, and read the running ones with `limit: 1` to see `pendingRequestCount`.
 
 ## Passing a result to another thread
 
