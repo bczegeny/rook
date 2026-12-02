@@ -45,6 +45,157 @@ def declared_sizes(command, env):
         server.wait()
 
 
+def overlap_checks():
+    """The watchdog's rule for overlapping prompts (2026-12-02), as scenarios that check() runs. Only a lone prompt that
+    the owner did not stop may close HELD_QUIET_SECONDS after agy speaks; every other prompt ends on agy's answer.
+    Each scenario runs on a fresh harness, with agy's JSON-RPC lines faked."""
+    from types import SimpleNamespace
+    usage = {"method": "session/update", "params": {"update": {"sessionUpdate": "usage_update"}}}
+    event = lambda **fields: {"method": "session/update", "params": {"update": fields}}  # noqa: E731
+    chunk = lambda text: event(sessionUpdate="agent_message_chunk", content={"type": "text", "text": text})  # noqa: E731
+    tool = lambda tid: event(sessionUpdate="tool_call", toolCallId=tid, name="run_command",  # noqa: E731
+                             status="in_progress", rawInput={"CommandLine": "sleep 60"})
+    done = lambda tid: event(sessionUpdate="tool_call_update", toolCallId=tid, status="completed")  # noqa: E731
+    answer = lambda rpc, stop="end_turn": {"id": rpc, "result": {"stopReason": stop}}  # noqa: E731
+
+    def fresh():
+        agy, sent = Antigravity(), []
+        agy.names, agy.denied = [], ()
+        agy.begin(SimpleNamespace(pid=None, kill=lambda: None,
+                                  stdin=SimpleNamespace(write=lambda line: sent.append(json.loads(line)))),
+                  "s", "setup", "Setup.")
+        agy.session, agy.outbox = "sid", []
+        return agy, sent
+
+    def request(agy, uuid):
+        agy.turn(agy.process, "s", uuid, f"{uuid}.", [], True)
+        return agy.open[-1]
+
+    def feed(agy, *messages):  # The results the messages give.
+        return [m for message in messages for m in agy.handle(message) if m["type"] == "result"]
+
+    def silence(agy, quiet, stall):  # agy sends nothing more: the reader's watchdog ends the turn.
+        global HELD_QUIET_SECONDS, STALL_SECONDS
+        saved, (HELD_QUIET_SECONDS, STALL_SECONDS) = (HELD_QUIET_SECONDS, STALL_SECONDS), (quiet, stall)
+
+        async def run():
+            nothing = asyncio.Queue()
+
+            async def lines():
+                while (line := await nothing.get()) is not None:
+                    yield line
+            reader = agy.read(lines())
+            try:
+                while (message := await asyncio.wait_for(reader.__anext__(), 2))["type"] != "result":
+                    pass
+                return message
+            finally:
+                await reader.aclose()
+        try:
+            return asyncio.run(run())
+        finally:
+            HELD_QUIET_SECONDS, STALL_SECONDS = saved
+
+    def steer_after_words():  # The diagnosis order: A's words after its fold never close the steer B at 10 s.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, chunk("Looking."), usage)
+        b = request(agy, "B")
+        feed(agy, answer(a), chunk(" Still A."), usage)
+        assert agy.open == [b] and agy.spoke_at and agy.quiet() == STALL_SECONDS
+
+    def newest_step_wins():  # A's step goes on after the fold; B's own step replaces its words in B's result.
+        agy, _ = fresh()
+        a, b = request(agy, "A"), request(agy, "B")
+        feed(agy, answer(a), chunk("A's tail."), usage)
+        result, = feed(agy, chunk("B's answer."), usage, answer(b))
+        assert (result["user_message_uuids"], result["result"]) == (["A", "B"], "B's answer."), result
+
+    def stopped_then_new():  # A stop while A streams, then B: A's last words never join B's result.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, chunk("A streams"))
+        agy.interrupt(agy.process)
+        b = request(agy, "B")
+        stopped, = feed(agy, answer(a, "cancelled"), chunk(" and ends."), usage)
+        result, = feed(agy, chunk("B's words."), usage, answer(b))
+        assert (stopped["user_message_uuids"], stopped["terminal_reason"]) == (["A"], "cancelled"), stopped
+        assert (result["user_message_uuids"], result["result"]) == (["B"], "B's words."), result
+
+    def stop_ends_folded():  # A folds into B and the owner stops B: both end together, and C's result is C's alone.
+        agy, _ = fresh()
+        a, b = request(agy, "A"), request(agy, "B")
+        feed(agy, answer(a))
+        agy.interrupt(agy.process)
+        stopped, = feed(agy, answer(b, "cancelled"))
+        assert (stopped["user_message_uuids"], stopped["terminal_reason"]) == (["A", "B"], "cancelled"), stopped
+        c = request(agy, "C")
+        result, = feed(agy, chunk("C."), usage, answer(c))
+        assert (result["user_message_uuids"], result["result"]) == (["C"], "C."), result
+
+    def dropped_tool_end():  # The end of a tool the harness dropped starts a wake that may speak to any prompt.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, tool("t1"))
+        list(agy.stalled(problem=None))  # Drops t1.
+        feed(agy, answer(a, "cancelled"))
+        agy.stale_until = 0
+        b = request(agy, "B")
+        feed(agy, chunk("B."), usage)
+        assert agy.quiet() == HELD_QUIET_SECONDS  # B is lone.
+        feed(agy, done("t1"), chunk(" The wake."), usage)
+        assert agy.open == [b] and agy.spoke_at and agy.quiet() == STALL_SECONDS
+
+    def stopped_queued_words():  # A stopped lone prompt whose queued words come after the stop never ends completed.
+        agy, _ = fresh()
+        request(agy, "A")
+        agy.interrupt(agy.process)
+        feed(agy, chunk("Queued words."), usage)
+        assert agy.spoke_at and agy.quiet() == STALL_SECONDS
+        result = silence(agy, 0.1, 0.3)
+        assert (result["user_message_uuids"], result["terminal_reason"]) == (["A"], "stalled"), result
+
+    def stop_races_answer():  # agy's end_turn crosses the owner's stop: the stopped prompt ends cancelled.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, chunk("Done."), usage)
+        agy.interrupt(agy.process)
+        result, = feed(agy, answer(a))
+        assert (result["user_message_uuids"], result["terminal_reason"]) == (["A"], "cancelled"), result
+
+    def stop_then_new_before_answer():  # A folds into B, the owner stops, and C goes before B's cancelled answer.
+        agy, _ = fresh()
+        a, b = request(agy, "A"), request(agy, "B")
+        feed(agy, answer(a))
+        agy.interrupt(agy.process)
+        c = request(agy, "C")
+        stopped, = feed(agy, answer(b, "cancelled"))
+        result, = feed(agy, chunk("C."), usage, answer(c))
+        assert (stopped["user_message_uuids"], stopped["terminal_reason"]) == (["A", "B"], "cancelled"), stopped
+        assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) == (
+            ["C"], "C.", "completed"), result
+
+    def fold_ends_spoken():  # A's words, then A's fold, then silence: a stall with its cancel, never a quiet "".
+        agy, sent = fresh()
+        a, _ = request(agy, "A"), request(agy, "B")
+        feed(agy, chunk("A."), usage, answer(a))
+        result = silence(agy, 0.1, 0.3)
+        assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) == (
+            ["A", "B"], STALLED, "stalled"), result
+        assert sent[-1]["method"] == "session/cancel"
+
+    def lone_held_keeps_steps():  # A lone held turn keeps its words before the command and the wake's words after it.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, tool("t1"), chunk("Waiting."), usage, answer(a))
+        assert agy.held
+        result, = feed(agy, done("t1"), chunk(" Finished."), usage)
+        assert result["result"] == "Waiting. Finished.", result
+
+    return (steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
+            stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lone_held_keeps_steps)
+
+
 def check():
     """Self-check of the converter and the policy: captured agy lines in, Rook's shapes out."""
     from types import SimpleNamespace
@@ -140,7 +291,8 @@ def check():
         == ("mcp__t3__t3_thread_send", {"threadId": "x"})
     assert not out(asked("2", mcp, options)) and sent[-1]["result"]["outcome"]["optionId"] == "allow"
     out(update({**mcp, "sessionUpdate": "tool_call_update", "status": "completed"}))  # Before its turn ends.
-    # From captures/23: a second prompt steers the first. The first's early end_turn folds into the second.
+    # From captures/23: a second prompt steers the first. The first's early end_turn folds into the second, and the
+    # second's answer starts there: the first's words before the fold are not the second's.
     out(chunk("Done. "))
     agy.turn(process, "s", "steer", "Stop.", [b"\xff\xd8"], True)
     assert sent[-1]["params"]["prompt"][0] == {"type": "image", "mimeType": "image/jpeg", "data": "/9g="}
@@ -148,7 +300,7 @@ def check():
     out(chunk("Stopped."))
     result = out({"id": 7, "result": {"stopReason": "end_turn"}})[-1]
     assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) \
-        == (["setup", "steer"], "Done. Stopped.", "completed")
+        == (["setup", "steer"], "Stopped.", "completed")
     # A question becomes AskUserQuestion, and the card's answer picks its option.
     ask = out(asked("3", {"toolCallId": "interaction_1", "title": "Red or blue?"},
                     [{"optionId": "r", "name": "Red"}, {"optionId": "b", "name": "Blue"}]))[0]
@@ -429,7 +581,9 @@ def check():
         "type": "text_delta", "text": " It printed finished."})  # Streamed as the held turn's words, once.
     result = [m for m in out(usage) if m["type"] == "result"][-1]
     assert "after-card" in result["user_message_uuids"], result
-    assert result["result"] == "Waiting for the command to finish. It printed finished.", result
+    # This turn is not lone: the stalled "lost" prompt's answer never came, so agy may still owe it. So its first
+    # step's words may be an older step's, and the wake's words replace them. A lone held turn keeps both (below).
+    assert agy.calls[lost][0] == "abandoned" and result["result"] == " It printed finished.", result
     assert not agy.held and not agy.open and agy.quiet() == STALL_SECONDS
     # The journal's first output counts any message from agy, such as a thought: only true silence shows as a pause.
     agy.turn(process, "s", "think", "Hm?", [], False)
@@ -499,8 +653,13 @@ def check():
     assert [m["user_message_uuids"] for m in agy.flush() if m["type"] == "result"] == [["stopped-held"]]
     assert not agy.held and not agy.open and agy.declined is None
     agy.stale_until = 0
+    # The stalled "lost" prompt's answer comes at last. agy now owes nothing and has answered since its last tool end,
+    # so the next prompt is lone.
+    out({"id": lost, "result": {"stopReason": "cancelled"}})
+    assert not agy.calls.get(lost) and not agy.woken
     # 2026-11-27: a command agy put in the background kept its session busy, so agy spoke but never answered the prompt
-    # or the steered ones after it. Once agy has spoken and is quiet for HELD_QUIET_SECONDS, the turn ends with its words.
+    # or the steered ones after it. Once agy has spoken and is quiet for HELD_QUIET_SECONDS, a lone turn ends with its
+    # words. A steered turn waits for agy's answer, and after STALL_SECONDS ends quietly: no stall sentence, no cancel.
     agy.turn(process, "s", "bg", "Run it.", [], False)
     bg = agy.open[-1]
     out(update({**call, "toolCallId": "c16"}))
@@ -512,12 +671,14 @@ def check():
     assert not agy.spoke_at and agy.quiet() == STALL_SECONDS
     out(chunk(" Still running."))
     out(usage)
-    quiet_saved, HELD_QUIET_SECONDS = HELD_QUIET_SECONDS, 0.2
-    feed = asyncio.Queue()
+    assert agy.quiet() == STALL_SECONDS  # Not lone: agy's words may predate its reading of bg-steer.
+    (quiet_saved, HELD_QUIET_SECONDS), (stall, STALL_SECONDS) = (HELD_QUIET_SECONDS, 0.2), (STALL_SECONDS, 0.6)
+    feed, count, steered_at = asyncio.Queue(), len(sent), agy.heard
 
     async def background():
         reader = agy.read(lines())
         seen = [await asyncio.wait_for(reader.__anext__(), 2) for _ in range(2)]
+        seen.append(time.monotonic() - steered_at)
         for line in (update({**call, "toolCallId": "c16", "sessionUpdate": "tool_call_update", "status": "completed",
                              "rawOutput": {"output": "done"}}),
                      {"id": bg, "result": {"stopReason": "end_turn"}},
@@ -525,7 +686,8 @@ def check():
             await feed.put(line)
         return seen + [message async for message in reader]
     msgs = asyncio.run(background())
-    HELD_QUIET_SECONDS = quiet_saved
+    HELD_QUIET_SECONDS, STALL_SECONDS = quiet_saved, stall
+    assert msgs.pop(2) >= 0.6 and not [m for m in sent[count:] if m.get("method") == "session/cancel"], msgs
     assert msgs[0] == {"type": "result", "user_message_uuids": ["bg", "bg-steer"], "terminal_reason": "completed",
                        "result": "It runs in the background. Still running.", "is_error": False, "errors": [],
                        "running": ["c16"]}, msgs  # The command's result still comes after the turn's.
@@ -569,6 +731,8 @@ def check():
     out(chunk(" Finished cleanly."))
     assert [m["result"] for m in out({"id": agy.open[-1], "result": {"stopReason": "end_turn"}})
             if m["type"] == "result"] == ["Running now. Finished cleanly."] and not agy.open
+    for scenario in overlap_checks():  # Overlapping prompts, each on a fresh harness.
+        scenario()
     # T3's tool server: only with the owner's current agy sign-in, by a link, never a copy; otherwise the t3 command.
     global T3_TOKENS
     tokens, url = T3_TOKENS, "http://127.0.0.1:3773/mcp"

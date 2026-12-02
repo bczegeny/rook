@@ -510,6 +510,11 @@ class Antigravity(Harness):
         self.woke = self.release_now = False  # The held tool finished; a new request ends the held turn.
         self.abandoned = set()  # Prompts the watchdog ended whose answers have not come yet.
         self.spoke_at = None  # When agy's last step spoke with no tool call: its answer, if its prompt stays open.
+        # Only a lone prompt, sent while agy owed nothing, held nothing and had no tool end since its last answer,
+        # may close HELD_QUIET_SECONDS after agy speaks: agy's words before it read a later prompt are not its answer.
+        self.alone = None  # The rpc of the lone prompt, else None.
+        self.woken = False  # A tool ended, and no answer that ended all of agy's work has come since.
+        self.step_ended = False  # A step that spoke ended outside a lone turn: the next text starts the answer anew.
         self.late_held = None  # The turn ended that way while its background command still runs.
         self.prompt_states = {}  # rpc -> Machine tracking each prompt's life in log-only mode.
         self.folded_rpcs = []  # rpcs folded into self.folded until the steered turn ends.
@@ -543,8 +548,8 @@ class Antigravity(Harness):
 
     def quiet(self):
         """How long agy may send nothing before the watchdog ends the turn."""
-        return (HELD_QUIET_SECONDS if self.held and not self.tools or self.spoke_at and not self.held
-                else STALL_SECONDS)
+        return (HELD_QUIET_SECONDS if self.held and not self.tools
+                or self.spoke_at and not self.held and self.open == [self.alone] else STALL_SECONDS)
 
     def held_tools(self):
         """Names of tools still running in the background of a held turn, never their inputs."""
@@ -578,6 +583,7 @@ class Antigravity(Harness):
         self.finish_folded("release")
         self.turn_line(*self.held_line)  # The held turn's own numbers, kept when it was held.
         self.held, self.woke, self.release_now, self.declined, self.held_reported = None, False, False, None, False
+        self.step_ended = False
         if rpc in self.open:
             self.open.remove(rpc)
         self.tools.clear()  # A command still running when a new request came is not the next turn's.
@@ -609,7 +615,7 @@ class Antigravity(Harness):
     def answered_open(self):
         """End a turn agy has spoken its answer to but never answered, since a command it put in the background keeps
         its session busy (2026-11-27). Its words are the answer; its prompts' late answers are ignored."""
-        print(f"antigravity: agy spoke, then sent nothing for {HELD_QUIET_SECONDS} s with its prompt open; "
+        print(f"antigravity: agy spoke, then sent nothing for {self.quiet()} s with its prompt open; "
               "the turn ends", file=sys.stderr)
         uuids = self.folded + [self.calls[rpc][1] for rpc in self.open]
         for rpc in self.open:
@@ -679,7 +685,7 @@ class Antigravity(Harness):
         """Cancel the running turn and any queued ones. A permission ask still open is answered cancelled, and so is
         any ask that comes before the cancelled prompts end."""
         self.outbox.clear()
-        self.spoke_at = None
+        self.spoke_at, self.alone = None, None  # A stopped prompt never closes as answered at HELD_QUIET_SECONDS.
         if self.held:  # Stop ends a held turn too, with what it has.
             self.release_now = True
         if self.session:
@@ -726,10 +732,13 @@ class Antigravity(Harness):
                 waiting = waiting or asyncio.ensure_future(stream.__anext__())
                 if not (await asyncio.wait({waiting}, timeout=limit))[0]:
                     if watching and time.monotonic() - self.heard >= self.quiet():
-                        problem = (None if self.held and not self.tools or self.spoke_at and not self.held
+                        problem = (None if self.held and not self.tools
+                                   or self.spoke_at and not self.held and not set(self.open) & self.cancelled
                                    else await asyncio.to_thread(failure, antigravity_home.HOME, self.session))
                         if self.open and not self.asks and not self.release_now and time.monotonic() - self.heard >= self.quiet():
+                            # A turn agy spoke in ends quietly, unless the owner stopped it.
                             for converted in (self.answered_open() if self.spoke_at and not self.held
+                                              and not set(self.open) & self.cancelled
                                               else self.stalled(problem=problem)):
                                 yield converted
                     continue
@@ -788,18 +797,27 @@ class Antigravity(Harness):
         send(self.process, {"id": self.next_id, "method": method, "params": params})
         return self.next_id
 
+    def owed(self):
+        """Whether agy still owes an answer to a prompt, open or ended by Rook."""
+        return any(kind in ("prompt", "late", "abandoned") for kind, _ in self.calls.values())
+
     def prompt_now(self, uuid, blocks):
+        lone = not (self.owed() or self.held or self.woken)
         if not self.open:
-            self.answer = ""  # Text agy wrote with no prompt open, such as a late wake, is not this answer.
-            self.heard = self.turn_began = time.monotonic()  # The watchdog counts from the prompt, not an old message.
+            # Text agy wrote with no prompt open, such as a late wake, is not this answer.
+            self.answer, self.step_ended = "", False
+            self.turn_began = time.monotonic()
             self.first_words = None
             self.tools.clear()  # A command of a turn that ended open is not this turn's; flush() clears its note.
+        # The watchdog counts from the prompt, not an old message: a steer that agy cannot read yet gets its full wait.
+        self.heard = time.monotonic()
         self.spoke_at = None  # agy has not spoken to this prompt yet.
         if uuid == self.setup_uuid:
             self.stages.setdefault("setup sent", round(time.monotonic() - self.began, 1))
         rpc = self.call("session/prompt", {"sessionId": self.session or "", "prompt": blocks},
                         "prompt", uuid)
         self.open.append(rpc)
+        self.alone = rpc if lone else None
         self.prompt_states[rpc] = machine.Machine("prompt", Prompt.OPEN, PROMPT_MOVES, self.log_move)
 
     def choose(self, rpc, options, kind, process=None):
@@ -894,6 +912,8 @@ class Antigravity(Harness):
             print(f"antigravity: an option was refused: {error}", file=sys.stderr)
         elif kind in ("abandoned", "late"):  # The late answer to a turn the watchdog or answered_open() ended.
             self.settle(rpc)
+            if self.open:  # The text before it is older work's: the open prompt's own text comes after.
+                self.answer, self.step_ended, self.spoke_at = "", False, None
         elif kind == "prompt":
             if ((message.get("result") or {}).get("stopReason") == "end_turn" and not error and self.tools
                     and self.open == [rpc] and rpc not in self.cancelled and not self.held):
@@ -914,12 +934,13 @@ class Antigravity(Harness):
                 self.prompt_move(rpc, Prompt.FOLDED, "folded")
                 self.folded_rpcs.append(rpc)
                 self.folded.append(uuid)
+                self.answer, self.step_ended, self.spoke_at = "", False, None  # The later prompt's answer starts here.
                 return
             if not interrupted:
                 self.prompt_move(rpc, Prompt.DONE, "answered")
-                self.finish_folded("answered")
-            # A turn the owner stopped ends alone; it never folds into the next one.
-            uuids, self.folded = ([uuid], self.folded) if interrupted else (self.folded + [uuid], [])
+            # A turn the owner stopped never folds into the next one. The prompts folded into it end with it.
+            self.finish_folded("cancelled" if interrupted else "answered")
+            uuids, self.folded = self.folded + [uuid], []
             stop = (message.get("result") or {}).get("stopReason")
             problem = (f"Antigravity refused the request: {error.get('message')}" if error else
                        "You have reached your Antigravity quota for now." if stop == "refusal" else
@@ -927,12 +948,16 @@ class Antigravity(Harness):
                         else failure(antigravity_home.HOME, self.session))
                        if stop == "end_turn" else None)
             answer, self.answer, declined, self.declined = self.answer, "", self.declined, None
+            self.step_ended, self.spoke_at = False, None
             self.turn_line(self.turn_began, self.first_words, (message.get("result") or {}).get("usage") or {})
             if declined and not answer.strip() and not problem and stop == "end_turn":
                 answer = f"Antigravity ended the turn when {declined} was declined."  # agy says nothing then.
             yield {"type": "result", "user_message_uuids": uuids, "result": problem or answer,
-                   "terminal_reason": "error" if problem else "completed" if stop == "end_turn" else stop,
+                   "terminal_reason": "error" if problem else "cancelled" if interrupted
+                   else "completed" if stop == "end_turn" else stop,
                    "is_error": bool(problem), "errors": [problem] if problem else []}
+        if kind in ("prompt", "late", "abandoned") and not (self.open or self.held or self.owed()):
+            self.woken = False  # agy has answered everything: its wake steps are over.
 
     def update(self, update, prepared=None):
         prepared = prepared or {}
@@ -946,6 +971,8 @@ class Antigravity(Harness):
             if not self.texting:
                 self.texting = True
                 yield stream("content_block_start", content_block={"type": "text", "text": ""})
+            if self.step_ended:  # An earlier step's words may predate the open prompt: the newest step wins.
+                self.answer, self.step_ended = "", False
             self.answer += text
             yield stream("content_block_delta", delta={"type": "text_delta", "text": text})
         elif kind == "agent_thought_chunk":  # Dropped by default; opt-in emits non-answer thought events.
@@ -958,7 +985,7 @@ class Antigravity(Harness):
             yield from self.close_text()
             self.spoke_at = None  # A tool step: agy is still working.
             name, tool_input = claude_tool(update, self.names)
-            self.answer = ""  # Like Claude Code's result: the text after the last tool call.
+            self.answer, self.step_ended = "", False  # Like Claude Code's result: the text after the last tool call.
             if update.get("status") not in ("completed", "failed"):  # agy sends a declined call's twin born failed.
                 self.tools.add(update.get("toolCallId"))
             self.tool_names[update.get("toolCallId")] = name
@@ -967,10 +994,12 @@ class Antigravity(Harness):
             born = {"status": update["status"]} if update.get("status") in ("completed", "failed") else {}
             yield {"type": "assistant", "parent_tool_use_id": None, "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "id": update.get("toolCallId"), "name": name, "input": tool_input, **born}]}}
-        elif kind == "tool_call_update" and update.get("status") in ("completed", "failed") \
-                and update.get("toolCallId") in self.tools:
+        elif kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
+            self.woken, self.spoke_at = True, None  # A tool result starts another step: agy is not done.
+            if update.get("toolCallId") not in self.tools:  # A closed turn's tool: its wake may speak to any prompt.
+                self.alone = None
+                return
             self.tools.discard(update["toolCallId"])
-            self.spoke_at = None  # A tool result starts another step: agy is not done.
             self.woke = self.woke or bool(self.held and not self.tools)  # The held turn's command finished.
             output = tool_output(update)
             if (not output and update["status"] == "completed"
@@ -991,6 +1020,8 @@ class Antigravity(Harness):
             spoke = self.texting  # A step that only called a tool, such as command_status, has said nothing yet.
             yield from self.close_text()
             self.spoke_at = time.monotonic() if spoke and self.open and not self.held else None
+            if spoke and not self.held and self.open != [self.alone]:
+                self.step_ended = True
             if self.held and self.woke and not self.tools and spoke:  # agy's wake after the held command has spoken.
                 yield from self.release()
 
