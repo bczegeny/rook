@@ -10235,6 +10235,53 @@ def check_journal():
         assert "refused" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
         assert await watch_turn("refused", "The refused thread merged.\n\nDetails.", queue=False)
         assert reported[-1] == "refused" and c.inbox.empty(), (reported, c.inbox.entries())
+
+        def asking(name):  # A thread's news whose turn asks about the decision it waits on.
+            waiting = mailbox.observe("decision", f"Thread t-{name}: Ship it?", machine="oak", thread=f"t-{name}")
+            c.inbox.put_nowait(("watch", f"The thread \"{name}\" on oak finished: it merged.", time.time(),
+                                lambda: reported.append(name),
+                                {"machine": "oak", "thread": f"t-{name}", "item": waiting["id"]}))
+            return waiting["id"]
+
+        async def held(name, item):  # Nothing was settled: the stamp still holds the ask, and the decision is unasked.
+            await asyncio.sleep(0.1)
+            assert c.stamp and c.stamp.get("ask") == item and name not in reported, (c.stamp, reported)
+            assert not mailbox.get(item)["asked_at"], mailbox.get(item)
+        # A silent press before the answer's first sound gives the news back. The microphone line then plays to its
+        # end: it is no answer, so its end settles nothing of the turn.
+        item = asking("mic-end")
+        await watch_turn("mic-end", "The mic-end thread merged. Should it ship?\n\nDetails.", hear=False, queue=False)
+        c.mic_told_at = time.monotonic() - MIC_SILENT_REPEAT  # The microphone line may be said again.
+        looked, globals()["look_up_input"] = look_up_input, lambda: None  # No lookup of the real input device.
+        try:
+            await talk(c, "", levels=(0.0,))
+        finally:
+            globals()["look_up_input"] = looked
+        assert len(c.voice_texts) == 1, c.voice_texts  # Only the microphone line waits.
+        await voice(c)
+        await held("mic-end", item)
+        await unsettled("mic-end")
+        # The answer's playback fails, then the armed debug replay plays to its end: it is no answer, so its end
+        # settles nothing of the turn.
+        think, globals()["REPLAY_THINK_SECONDS"] = REPLAY_THINK_SECONDS, (0.01, 0.02)
+        try:
+            item = asking("replay-end")
+            await watch_turn("replay-end", "The replay-end thread merged. Should it ship?\n\nDetails.", hear=False,
+                             queue=False)
+            await voice(c, error="The audio device went away.")
+            replayed_line = "The replay-end thread merged."
+            c.replay_armed, c.replay_tape = True, {"events": [(0.0, "say", (replayed_line, True, False))],
+                                                   "reply": {"spoken": replayed_line, "details": ""}}
+            assert await c.submit("Replay.", source="typed") == "replayed"
+            for _ in range(200):
+                if c.voice_texts:
+                    break
+                await asyncio.sleep(0.01)
+            await voice(c)
+            await held("replay-end", item)
+            await unsettled("replay-end")
+        finally:
+            globals()["REPLAY_THINK_SECONDS"] = think
         # The owner talks while the answer is written, so it is never spoken: the news comes back and is told then.
         assert await watch_turn("talk", "The talk thread merged. Nothing needs you.\n\nDetails.", talk=True) == []
         assert "talk" not in reported and len(c.inbox.entries()) == 1, c.inbox.entries()

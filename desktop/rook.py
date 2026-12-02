@@ -4795,7 +4795,8 @@ class Companion:
         for step, text in parts:
             self.spoke_turn = None  # New speech must play to the end before it counts as heard.
             self.voice_id = str(uuid4())
-            self.answer_items = self.answer_items | {self.voice_id}
+            if answer:  # Only an answer's end counts as heard: a line that is not one settles nothing.
+                self.answer_items = self.answer_items | {self.voice_id}
             if answer and self.stamp and self.stamp["turn"] in (self.latest_turn, *self.pending_turns):  # Only this one.
                 self.stamp.setdefault("said", set()).add(self.voice_id)
             self.voice_texts[self.voice_id] = text
@@ -5213,7 +5214,7 @@ class Companion:
                 self.show("result", details=self.last_reply.get("details"))
                 self.maybe_restore_media_duck()
             return
-        if heard and not message.get("error"):  # The last speech queued played to its end.
+        if heard and not message.get("error") and message.get("id") in self.answer_items:  # An answer played out.
             self.spoke_turn = self.latest_turn
             self.heard_check()
             self.answer_items = self.answer_items & set(self.voice_texts)
