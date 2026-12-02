@@ -196,7 +196,8 @@ relay.py dream              Tidy Rook's own memory from incoming.jsonl and new t
                             empty nights. Backs up the memory folder (keeping seven) before running the agent.
 relay.py reflect            Run the nightly reflection by hand: one agent pass over Rook's turns since the last pass,
                             and at least the last day, which writes a short brief and keeps a ledger. Prints where
-                            the brief is. relay.py daily-restart runs it each night and adds the brief to its note.
+                            the brief is. relay.py daily-restart runs it each night and adds the brief to its note,
+                            unless the nightly_reflection setting is off.
 relay.py memory install-shared
                             Install Rook's vendored shared memory system into ~/.agents/, merge SessionStart
                             hooks, add the git ignore line, enable agent-dream.timer, and move Rook's notes.
@@ -547,6 +548,7 @@ def settings_command(argv):
         # The thread watcher reads this one from the file at each look, so the file is what is in force.
         values["thread_milestones"] = dict(zip(("value", "source"), settings.thread_milestones_in_force(saved_file)))
         values["debug_replay"] = dict(zip(("value", "source"), settings.debug_replay_in_force(saved_file)))
+        values["nightly_reflection"] = dict(zip(("value", "source"), settings.nightly_reflection_in_force(saved_file)))
         # The daily check reads the file at each look. A developer checkout never checks.
         check, source = update_check.mode(saved_file)
         why = update_check.developer()
@@ -739,6 +741,19 @@ def settings_command(argv):
             leave(f"thread_milestones must be {' or '.join(settings.THREAD_MILESTONES_MODES)}. {value} is not one of them.")
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
         utter(f"Saved thread_milestones = {value}. The thread watcher uses it from its next look, within a minute.")
+        return
+    if key == "nightly_reflection":  # The daily restart reads the file each night, so nothing is applied now.
+        value = value.strip().lower()
+        old = settings.nightly_reflection_in_force(saved)[0]
+        if value == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if value not in settings.NIGHTLY_REFLECTION_MODES:
+            leave(f"nightly_reflection must be on or off. {value} is not one of them.")
+        save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
+        utter(f"Saved nightly_reflection = {value}. " + ("The daily restart runs a reflection pass each night."
+                                                         if value == "on" else "The daily restart runs no reflection pass."))
         return
     if key in ("owner_name", "owner_pronouns", "assistant_name"):  # Rook's prompt names both, so these take effect at its next start.
         value = value.strip() if key != "owner_pronouns" else value.strip().lower()
@@ -2642,7 +2657,9 @@ REFLECTION_NOTE = (f"Below is last night's reflection on your own work, from one
 
 def daily_note():
     """The daily restart note: DAILY_NOTE, and last night's reflection when its pass wrote a brief. Any failure of the
-    pass prints one line and leaves the note as DAILY_NOTE, so the restart goes on."""
+    pass prints one line and leaves the note as DAILY_NOTE, so the restart goes on. nightly_reflection off runs no pass."""
+    if settings.nightly_reflection_in_force(read_settings()[0])[0] == "off":
+        return DAILY_NOTE
     try:
         import reflect  # Loads only for the daily restart and its own command.
         ok, message, brief = reflect.run()
