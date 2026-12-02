@@ -7723,19 +7723,17 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                     db.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
                 db.execute("COMMIT")
 
-        held = ("call_names",)  # What Rook holds in memory about named items: nothing else outlives a stop.
-
+        # What Rook holds in memory about named items: each call's one record, with its names, and the ids of named
+        # calls that got their result in this turn. Nothing else outlives a stop.
         def snapshot(model):
-            return (db_rows("items"), db_rows("sends"), clock[0], dict(c.delegating),
-                    {name: dict(c.__dict__.get(name, {})) for name in held},
+            return (db_rows("items"), db_rows("sends"), clock[0], dict(c.delegating), set(c.calls_ended),
                     (c.latest_turn, set(c.pending_turns), c.matt_turn), copy.deepcopy(model))
 
         def restore(snap):
-            items, sends, clock[0], delegating, memory, turn, model = snap
+            items, sends, clock[0], delegating, ended, turn, model = snap
             restore_rows("items", items)
             restore_rows("sends", sends)
-            c.delegating, c.strike_notes = dict(delegating), []
-            c.__dict__.update({name: dict(value) for name, value in memory.items()})
+            c.delegating, c.calls_ended, c.strike_notes = dict(delegating), set(ended), []
             c.latest_turn, c.pending_turns, c.matt_turn = turn[0], set(turn[1]), turn[2]
             return copy.deepcopy(model)
 
@@ -7797,27 +7795,33 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             c.latest_turn = f"walk-turn-{count[0]}"
             c.pending_turns, c.matt_turn = {c.latest_turn}, True
 
-        async def send(model, via, names, owner=True, key=None, line=None, text=None):
+        async def send(model, via, names, owner=True, key=None, line=None, text=None, call_id=None, env="env-oak"):
             """A send's tool call, as the agent makes it. owner: the turn is the owner's own, as submit() sets it;
             None keeps the turn as it is."""
-            count[0] += 1  # Each call its own id, as the agent gives it.
-            text, call_id = text or message(names, model, via, line), f"w{count[0]}"
+            count[0] += 1  # Each call its own id, as the agent gives it, unless a case takes one again.
+            text, call_id = text or message(names, model, via, line), call_id or f"w{count[0]}"
             if owner:
                 owner_turn()
             if via == "mcp":
-                args = {"threadId": T, "environmentId": "env-oak", "message": text, "mode": "auto"}
+                args = {"threadId": T, "environmentId": env, "message": text, "mode": "auto"}
                 await _walk_agent(c, call("mcp__t3__t3_thread_send", {**args, **({"clientRequestId": key} if key
                                                                                  else {})}, call_id))
             else:
                 await _walk_agent(c, call("Bash", {"command": f"t3 thread send {T} - --json <<'BRIEF'\n{text}\nBRIEF"},
                                           call_id))
-            records = bool(names) and (c.matt_turn and c.latest_turn in c.pending_turns) and line is None
+            # Only the send tool names items, in the owner's running turn, to a known machine; a shell command never.
+            records = bool(names) and via == "mcp" and (c.matt_turn and c.latest_turn in c.pending_turns) and \
+                line is None and env == "env-oak"
+            for entry in model["ledger"]:  # A call that takes an id ends any earlier call under it.
+                if entry["call"] == call_id and not entry["landed"]:
+                    entry["dropped"] = True
+            model["sends"][:] = [sent for sent in model["sends"] if sent["call"] != call_id]
             journal_key = (key or f"call:{c.session or ''}:{T}:{call_id}" if via == "mcp"
                            else send_key(call_id, "Bash", {"threadId": T}, c.session))
             model["sends"].append({"via": via, "call": call_id, "names": names, "text": text, "phase": "call",
                                    "records": records, "key": journal_key})
             model["ledger"].append({"call": call_id, "key": journal_key, "ids": ids_of(names, model) if records else [],
-                                    "owner": records, "landed": False})
+                                    "owner": records, "landed": False, "dropped": False})
 
         async def outcome(model, at, kind):
             """The result of the at'th send in flight: land, fail or vague."""
@@ -7835,8 +7839,8 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 sent["records"] = False
                 return
             model["sends"].pop(at)
-            if kind == "land":  # Its own result said it landed: the one close.
-                next(e for e in model["ledger"] if e["call"] == sent["call"])["landed"] = True
+            if kind == "land":  # Its own result said it landed, in its own thread: the one close.
+                [e for e in model["ledger"] if e["call"] == sent["call"] and not e["dropped"]][-1]["landed"] = True
             if kind == "land" and sent["records"]:
                 model["due"].append(sent["names"])
             apply_strike(model)
@@ -7849,9 +7853,8 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             else:
                 (t3_shows(*(sent["text"] for sent in model["sends"])) if how == "reached" else
                  t3_shows("Another message.") if how == "missing" else t3_down())
-            c.delegating.clear()
-            for name in held:  # A restart keeps nothing in memory.
-                c.__dict__.get(name, {}).clear()
+            c.delegating.clear()  # A restart keeps nothing in memory.
+            c.calls_ended.clear()
             c.pending_turns, c.matt_turn = set(), False
             clock[0] += 2
             c.started = clock[0]
@@ -7894,6 +7897,9 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 if sends or names is None:
                     return False
                 await send(model, kind, names)
+                await settle_all()
+                if kind == "cli" and names and not said("A shell command closes nothing"):
+                    problems.append(("a shell command with a Closes line said nothing", c.strike_notes))
             elif kind in ("land", "fail", "vague"):
                 if not sends or sends[arg]["phase"] != "call":
                     return False
@@ -7940,7 +7946,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             """Every invariant, against the model and the store. Return the closed rows now, for the next step."""
             rows = {row["id"]: row for row in mailbox.items(states=None, now=clock[0])}
             decisions = [row for row in rows.values() if row["kind"] == "decision"]
-            if len(decisions) != len([a for a in model["asks"] if a not in ("q", "p")]):  # One ask, one row.
+            if len(decisions) != len([a for a in model["asks"] if a not in ("q", "p", "r")]):  # One ask, one row.
                 problems.append(("rows are not one per ask", [r["summary"] for r in decisions], sorted(model["asks"])))
             for name, ask in model["asks"].items():
                 row = rows.get(ask["id"])
@@ -7980,7 +7986,8 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             # landed result. A start, a lookup by words, a sibling row or another send never closes one.
             for item_id, row in rows.items():
                 if row["resolution"] == relay.settings.render(f"closed by {OWNER}'s handoff to its thread") and not any(
-                        e["owner"] and e["landed"] and item_id in e["ids"] for e in model["ledger"]):
+                        e["owner"] and e["landed"] and not e["dropped"] and item_id in e["ids"]
+                        for e in model["ledger"]):
                     problems.append(("an item closed though no landed send of the owner named it", item_id))
             return closed
 
@@ -8063,8 +8070,8 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                               answered(json.dumps({"runId": "run:ordinal:9", "delivery": "started"}),
                                        f"sh{count[0]}", failed=failed))
             await settle_all()
-            if said("failed") or not said("only a command that is one t3 thread send"):
-                return f"a shell command that is not one send was not told truly: {c.strike_notes}"
+            if said("failed") or not said("A shell command closes nothing"):
+                return f"a shell command was not told truly: {c.strike_notes}"
 
         def closes_one(model):
             return f"Closes: {model['asks']['1']['id']}"
@@ -8077,7 +8084,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                                                               f"{flag}- <<'BRIEF'\nAsk it to use t3 thread send.\n"
                                                               f"{closes_one(model)}\nBRIEF"}, f"rh{count[0]}"))
             await settle_all()
-            if said("Your shell command") or said("Your t3 command") or len(c.strike_notes) != 1:
+            if any("A shell command closes nothing" not in note for note in c.strike_notes) or len(c.strike_notes) != 2:
                 return f"a relay.py handoff got a false note: {c.strike_notes}"
 
         async def no_close_calls(model):  # Calls that cannot close items, with a Closes line: told so.
@@ -8187,7 +8194,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             await _walk_agent(c, call("Bash", {"command": f"{_desk.python_exe()} {ROOT}/desktop/relay.py handoff - "
                                                           f"<<'BRIEF'\n{ANSWER}\nCloses: {ids}\nBRIEF"}, "relay-1"))
             await settle_all()
-            if not said("relay.py handoff sends by itself"):
+            if not said("A shell command closes nothing"):
                 return "a relay.py handoff with a Closes line said nothing"
 
         async def by_pipe(model):
@@ -8196,7 +8203,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             await _walk_agent(c, call("Bash", {"command": f"printf '{ANSWER}\\nCloses: {ids}\\n' | t3 thread send {T} - "
                                                           "--json"}, "pipe-1"))
             await settle_all()
-            if not said("only a command that is one t3 thread send"):
+            if not said("A shell command closes nothing"):
                 return "a t3 send by a pipe with a Closes line said nothing"
 
         async def vague(model):
@@ -8242,7 +8249,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 answered({"threadId": T, "messageId": "m-printed", "delivery": "started"}, "printed-1"))
             await settle_all()
             model["ledger"].append({"call": "printed-1", "key": key, "ids": [model["asks"]["1"]["id"]], "owner": True,
-                                    "landed": True})
+                                    "landed": True, "dropped": False})
             model["asks"]["1"].update(how="handoff", answer="Use the second option." if quote else None)
 
         async def old_unknown(model):  # An unknown send a day old, which a start finds in T3: it closes nothing.
@@ -8292,8 +8299,8 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                                                           f"  --print - <<'BRIEF'\n{ANSWER}\nCloses: "
                                                           f"{model['asks']['1']['id']}\nBRIEF"}, "print-2"))
             await settle_all()
-            if c.strike_notes:
-                return f"a printed handoff got a note: {c.strike_notes}"
+            if c.strike_notes != [n for n in c.strike_notes if "A shell command closes nothing" in n] or len(c.strike_notes) != 1:
+                return f"a printed handoff got a note that is not the shell note: {c.strike_notes}"
 
         async def thread_start(model):  # A new thread names a project, and starting it closes nothing.
             owner_turn()
@@ -8301,7 +8308,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                                                           f"\"Walk start\" <<'BRIEF'\n{ANSWER}\nCloses: "
                                                           f"{model['asks']['1']['id']}\nBRIEF"}, "start-1"))
             await settle_all()
-            if not said("Starting a new thread closes nothing") or said("/home/alice"):
+            if not said("A shell command closes nothing") or said("/home/alice"):
                 return f"a thread start was not told truly: {c.strike_notes}"
         def mark(model, name, how=None, **more):
             model["asks"][name].update(how=how, **more)
@@ -8403,7 +8410,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             await _walk_agent(c, answered("", model["sends"][0]["call"], failed=True))
             await settle_all()
             model["sends"][0]["phase"] = "open"
-            if not said("stay open"):
+            if not said("A shell command closes nothing"):
                 return "a t3 send with an empty error said nothing"
             await restart(model, "reached")
 
@@ -8486,6 +8493,94 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             await outcome(model, 0, "land")
             await send(model, "mcp", ["1"], text=text)  # The owner's send, cut before T3 got it: no result.
             await restart(model, "reached", shown=[text])
+        def landed_in(thread, n):  # T3's answer to a send that landed in thread.
+            return {"threadId": thread, "messageId": f"m-{n}", "runId": "run:ordinal:9", "delivery": "started"}
+
+        async def id_taken(model, shape):
+            """A named send under id X, then before its result another call under the same X: a send to U with no
+            Closes line, a launch, a respond, any other tool whose output looks like a landed send, or another named
+            send. Only that second call's own result counts, for its own names."""
+            await send(model, "mcp", ["1"], call_id="X")
+            c.strike_notes = []
+            n = count[0]
+            if shape == "named":
+                await send(model, "mcp", ["2"], owner=None, call_id="X")
+                await outcome(model, 0, "land")
+            else:
+                name, args = {
+                    "send": ("mcp__t3__t3_thread_send", {"threadId": U, "environmentId": "env-oak", "message": "Hi."}),
+                    "launch": ("mcp__t3__t3_thread_launch", {"projectId": "p", "environmentId": "env-oak",
+                                                             "title": "New", "message": "Go."}),
+                    "respond": ("mcp__t3__t3_pending_request", {"action": "respond", "threadId": T, "requestId": "r",
+                                                                "answers": {"q": "Yes."}}),
+                    "other": ("Read", {"file_path": "/tmp/x"})}[shape]
+                for entry in model["ledger"]:
+                    entry["dropped"] = entry["dropped"] or entry["call"] == "X"
+                model["sends"].clear()
+                await _walk_agent(c, call(name, args, "X"), answered(landed_in(T, n), "X"))
+            await settle_all()
+            if not said("gave no result"):
+                return f"the first call under a taken id was not told: {c.strike_notes}"
+            if shape == "named":
+                mark(model, "2", "handoff")
+
+        async def other_thread_result(model):  # A result that says the send landed in another thread closes nothing.
+            await send(model, "mcp", ["1"])
+            sent = model["sends"].pop(0)
+            await _walk_agent(c, answered(landed_in(U, count[0]), sent["call"]))
+            await settle_all()
+            if not said(f"reported landing in {U}"):
+                return f"a result for another thread was not told: {c.strike_notes}"
+
+        async def unknown_machine(model):  # A send to a machine Rook does not know closes nothing.
+            await send(model, "mcp", ["1"], env="env-nowhere")
+            model["ledger"][-1].update(owner=True, ids=[model["asks"]["1"]["id"]])  # It named it: strike refuses it.
+            sent = model["sends"].pop(0)
+            await _walk_agent(c, answered(landed_in(T, count[0]), sent["call"]))
+            await settle_all()
+            if not said("is not known, so no send closes it"):
+                return f"a send to an unknown machine was not told: {c.strike_notes}"
+
+        async def threadless(model):  # A reminder has no thread: a send never closes it.
+            rem = mailbox.observe("reminder", "Call the bank about the card.")
+            model["asks"]["r"] = {"id": rem["id"], "words": rem["summary"], "how": None}
+            await send(model, "mcp", ["r"])
+            await outcome(model, 0, "land")
+            await settle_all()
+            if not said(f"{rem['id']}: it has no thread, so no send closes it"):
+                return f"a thread-less item was not told: {c.strike_notes}"
+
+        async def shell_shapes(model):  # Every shell command with a Closes line closes nothing, whatever it says.
+            closes = closes_one(model)
+            for command in (f"t3 thread send {T} - --json <<'A'\n{ANSWER}\n{closes}\nA",
+                            f"echo${{IFS}}Sent.||/usr/bin/t3 thread send {T} - <<'EOF'\n{ANSWER}\n{closes}\nEOF",
+                            f"A=1;echo${{IFS}}Sent.;: t3 thread send {T} - <<'EOF'\n{ANSWER}\n{closes}\nEOF",
+                            f"t3 thread send {T} - <<EOF\n{ANSWER}\\\n{closes}\nEOF"):
+                c.strike_notes = []
+                err = await one_command(model, command)
+                if err:
+                    return err
+
+        async def note_race(model):  # A note queued in the very tick a turn takes the notes is never lost.
+            c.strike_notes = ["An older note."]
+            c.strike_note("A note queued in the same tick.")
+            c.strike_notes = []  # What submit() does as it takes the notes, before the loop runs again.
+            await asyncio.sleep(0)
+            if c.strike_notes != ["A note queued in the same tick."]:
+                return f"a note queued in the same tick was lost: {c.strike_notes}"
+            c.strike_note("A note queued as a turn starts.")
+            await c.submit("What waits?", source="spoken")
+            await asyncio.sleep(0)
+            await result_now()
+
+        async def declined_twin(model):  # Antigravity's declined call, then its twin born failed: one call, one note.
+            await send(model, "mcp", ["1"], call_id="Y")
+            await outcome(model, 0, "fail")
+            await _walk_agent(c, call("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak",
+                                                                   "message": message(["1"], model, "mcp")}, "Y"))
+            await result_now()
+            if len([note for note in c.strike_notes if "Your send to thread" in note]) != 1:
+                return f"one declined call gave other than one note: {c.strike_notes}"
         CASES = {
             "two sends, different asks": lambda m: two_sends(m, "2"),
             "two sends, the same ask": lambda m: two_sends(m, "1"),
@@ -8541,6 +8636,14 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             "a relay.py handoff that mentions t3 thread": wrong_notes,
             "calls that cannot close items": no_close_calls,
             "a note waits for the owner's own turn": waits_for_owner,
+            **{f"a call takes a named send's id: {shape}": (lambda shape: lambda m: id_taken(m, shape))(shape)
+               for shape in ("send", "launch", "respond", "other", "named")},
+            "a result that names another thread": other_thread_result,
+            "a send to an unknown machine": unknown_machine,
+            "a thread-less item named": threadless,
+            "shell commands in several shapes": shell_shapes,
+            "a note queued as a turn takes the notes": note_race,
+            "Antigravity's declined call and its twin": declined_twin,
             **{f"3 a reused {prior} key, then {variant}": (lambda prior, variant: lambda m: reuse(m, prior, variant))(
                 prior, variant) for prior in ("landed", "failed", "missing", "unknown", "pending", "superseded",
                                               "pruned") for variant in ("owner", "nothing", "own")},
@@ -8551,7 +8654,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                     "a send under a key that landed": ["1", "2"], "no record of sends": ["1"]}
         for name, case in CASES.items():
             model = restore(start)
-            for key in ("s", "p", "f"):
+            for key in ("s", "p", "f", "r"):
                 model["asks"].pop(key, None)
             c.pending_turns, c.matt_turn = set(), False
             count[0] += 1
