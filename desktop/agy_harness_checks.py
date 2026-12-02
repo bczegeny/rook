@@ -254,6 +254,7 @@ def overlap_checks():
                 agy.stale_until = 0
             b = request(agy, "B")
             list(agy.flush())
+            assert agy.woken, form  # The release kept the mark: the wake is still due.
             feed(agy, chunk("A's wake."), usage)
             assert agy.open == [b] and agy.spoke_at and agy.quiet() == STALL_SECONDS, form
 
