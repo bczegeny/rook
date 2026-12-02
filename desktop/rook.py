@@ -445,6 +445,9 @@ STEP_LOOP_SECONDS = 3.0
 # of the recorded turn shrinks to at most REPLAY_GAP_SECONDS, with a tool's form held at least REPLAY_FORM_SECONDS.
 REPLAY_THINK_SECONDS = (2.0, 5.0)
 REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS = 2.0, 1.2
+# Shift+left-click on the resting loop plays the last spoken turn again as a wake-up this long after the click: the
+# owner's own number, time to start a recording.
+WAKE_REPLAY_SECONDS = 6
 # An unprompted turn starts this long after Rook's voice last finished, and longer when that speech asked the owner
 # something, so they have time to answer. Once they record, the usual rules hold the turn.
 SPEECH_GAP_SECONDS = 6
@@ -2726,7 +2729,11 @@ class Companion:
     # spoken answer, so a good answer can be filmed again. The tape lives in memory only, as it may hold private words,
     # and the replay never reaches the agent: it runs no tool, and the next real turn knows nothing of it.
     replay_tape = None  # {"events": [(seconds, kind, value)], "reply": last_reply} of the last owner turn that spoke.
-    replay_rec = None  # The tape the running owner turn records into, until its answer comes.
+    # The tape of the last turn of any source that spoke, a wake-up too, for Shift+left-click. Shift+right-click keeps
+    # replay_tape: it answers the owner's words, so it must replay an answer to the owner, never a news update.
+    wake_tape = None
+    wake_wait = None  # The timer of a Shift+left-click replay, until it plays.
+    replay_rec = None  # The tape the running turn records into, until its answer comes.
     replay_armed = False
     replay_task = None  # The replay that plays now.
     duck_retry_seconds = 2.0  # Delay before a short restore retry.
@@ -3667,6 +3674,9 @@ class Companion:
         given = text  # As it came, for the watchdog to give again: the held report and fresh lines are added anew.
         spend = []  # What the mailbox lines use up, such as a check-in: it runs only once the turn really goes.
         self.end_listen_after()  # A new turn closes a listen window at once.
+        if self.wake_wait:  # A real turn wins over a Shift+left-click replay that still waits.
+            self.wake_wait.cancel()
+            self.wake_wait = None
         if source == "spoken" and not client and turn is None:  # A device's stop is heard in its own command.
             heeded = await self.heed_stop(text)
             if heeded is True:
@@ -3797,7 +3807,7 @@ class Companion:
         self.turn_source = source
         if not steer:  # A steered request's turn already spoke a dive's answer, which must not be said again.
             owner = source in ("spoken", "typed") and not client
-            self.replay_rec = {"at": time.monotonic(), "events": []} if owner else None
+            self.replay_rec = {"at": time.monotonic(), "events": [], "owner": owner}
             self.turn_spoken = []
             self.turn_thoughts = []
             self.unheard(self.stamp)
@@ -4110,7 +4120,9 @@ class Companion:
                 self.finish_turn_timing(completed)
                 rec, self.replay_rec = self.replay_rec, None
                 if rec and speaking and not failed and any(kind == "say" for _, kind, _ in rec["events"]):
-                    self.replay_tape = {**rec, "reply": dict(self.last_reply)}
+                    self.wake_tape = {**rec, "reply": dict(self.last_reply)}
+                    if rec["owner"]:
+                        self.replay_tape = self.wake_tape
                 if self.staged_item is None:  # The turn ended with no speech after the scene.
                     self.reveal_scene(self.staged, fallback=True)
                 if not speaking or not self.voice_id:
@@ -4645,6 +4657,9 @@ class Companion:
         if self.replay_task:  # Every cut (Stop, the stop word, a talk key) stops a replay here.
             self.replay_task, task = None, self.replay_task
             task.cancel()
+        if self.wake_wait:  # And a Shift+left-click replay that still waits.
+            self.wake_wait.cancel()
+            self.wake_wait = None
         self.end_steps()
         self.spoke_turn = self.answered = None  # Cut speech never counts as heard, and opens no listen window.
         if self.stamp and "turns" in self.stamp:  # Its turn ended and its speech was cut: what went along goes back.
@@ -4830,7 +4845,7 @@ class Companion:
             self.light_step(0)
 
     def replay_note(self, kind, value):
-        """Add one thing the owner's running turn plays to the debug replay's tape, with its time in the turn."""
+        """Add one thing the running turn plays to the debug replay's tape, with its time in the turn."""
         if self.replay_rec is not None:
             self.replay_rec["events"].append((time.monotonic() - self.replay_rec["at"], kind, value))
 
@@ -4862,21 +4877,55 @@ class Companion:
             self.log("debug_replay_armed", events=len(self.replay_tape["events"]))
         self.show(None, replay_armed=self.replay_armed)
 
-    async def debug_replay(self, tape):
+    def wake_replay_click(self, shift):
+        """A left click on the resting loop. With Shift held and the debug_replay setting on, the last spoken turn of
+        any source plays again as a wake-up WAKE_REPLAY_SECONDS later, so the owner can start a recording first; a
+        second Shift+left-click in the wait cancels it. Return False for any other click: its answer panel toggles."""
+        if relay.settings.debug_replay_in_force(relay.read_settings()[0])[0] != "on" or not (shift or self.shift_held()):
+            return False
+        if self.wake_wait:
+            self.wake_wait.cancel()
+            self.wake_wait = None
+            self.log("debug_replay_wake_cancelled", why="a second Shift+left-click")
+        elif self.wake_tape is None:
+            self.log("debug_replay_unarmed", why="no spoken turn recorded since this start")
+        else:
+            self.wake_wait = self.loop.call_later(WAKE_REPLAY_SECONDS, self.wake_replay_due)
+            self.log("debug_replay_wake_armed", seconds=WAKE_REPLAY_SECONDS, events=len(self.wake_tape["events"]))
+            self.show(None, replay_armed=True)  # The arm pulse, once, at the click only.
+        return True
+
+    def wake_replay_due(self):
+        """The Shift+left-click wait ended. Anything real that started in the wait wins: a turn, a recording, speech.
+        A stamp still held after a cut skips it too, as the replay's speech heard to its end would close its news."""
+        self.wake_wait = None
+        if not self.idle(quiet=True) or self.stamp is not None:
+            self.log("debug_replay_wake_skipped", busy=self.busy_with(True), stamp=self.stamp is not None)
+            return
+        self.replay_task = self.loop.create_task(self.debug_replay(self.wake_tape, wake=True))
+
+    async def debug_replay(self, tape, wake=False):
         """Play the recorded turn again for a video: a short thinking phase, its tool forms in order with time
         compressed, its exact speech, and its diagram or media. It sends nothing to the agent and runs no tool or
-        send: it only drives the overlay and the voice, so the agent's conversation never learns of it."""
+        send: it only drives the overlay and the voice, so the agent's conversation never learns of it. wake skips
+        the thinking phase and the forms before the first speech, so Rook wakes up as an unprompted turn does."""
         self.replay_rec, self.turn_timing = None, None
         self.scene_steps, self.diagram_names, self.diagram_seen = 0, (), frozenset()
         self.flush_pending_timing()
         self.last_reply = dict(tape["reply"])
         think, turn, other = replay_thinking(random)
+        events = tape["events"]
         started, cut = time.monotonic(), True
-        self.show("thinking", quiet=False, think={"turn": turn, "other": other})
+        if wake:
+            think = 0.0
+            while events and events[0][1] == "show" and events[0][2][0] != "speaking":
+                events = events[1:]
+        else:
+            self.show("thinking", quiet=False, think={"turn": turn, "other": other})
         try:
             await asyncio.sleep(think)
             last, hold = None, 0.0
-            for at, kind, value in tape["events"]:
+            for at, kind, value in events:
                 gap = 0.0 if last is None else at - last
                 await asyncio.sleep(min(max(gap, hold), REPLAY_GAP_SECONDS))
                 last, hold = at, 0.0
@@ -4897,7 +4946,7 @@ class Companion:
             if self.replay_task is asyncio.current_task():
                 self.replay_task = None
             self.log("debug_replay", thinking=round(think, 1), seconds=round(time.monotonic() - started, 1),
-                     recorded=round(tape["events"][-1][0], 1) if tape["events"] else 0, cut=cut)
+                     recorded=round(tape["events"][-1][0], 1) if tape["events"] else 0, cut=cut, wake=wake)
         if self.voice_id is None and not self.voice_texts:  # Its speech already ended: the answer rests.
             self.show("result", details=self.last_reply.get("details"))
 
@@ -6871,6 +6920,9 @@ class Companion:
                     case "debug_replay":
                         if message.get("shift") or self.shift_held():
                             self.toggle_replay()
+                    case "loop_click":
+                        if not self.wake_replay_click(message.get("shift")) and self.overlay.returncode is None:
+                            send(self.overlay, {"toggle_answer": True})
                     case "permission":
                         self.answer_permission(message.get("allow", False), message.get("answers"), message.get("card"))
                     case "shown" | "show_error" as event:

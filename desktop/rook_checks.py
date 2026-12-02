@@ -139,8 +139,9 @@ def check_steps():
 def check_replay():
     """Self-check of the video-recording debug replay, with a stand-in agent, overlay and voice: arming and disarming,
     a replay that sends the agent 0 bytes and runs no tool, its speech identical to the recording, the random thinking
-    phase, one replay per arming, and a cut. ~/.local/share/rook/venv/bin/python desktop/rook.py --check-replay"""
-    global REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS
+    phase, one replay per arming, a cut, and Shift+left-click's wake-up replay of any source after its wait.
+    ~/.local/share/rook/venv/bin/python desktop/rook.py --check-replay"""
+    global REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS, WAKE_REPLAY_SECONDS
     import inspect
     from types import SimpleNamespace
     # The thinking phase stays in its bounds over many seeds: the rook holds a bit over half, then one other form shows
@@ -156,7 +157,7 @@ def check_replay():
                          inspect.getsource(Companion.debug_replay))
 
     async def run():
-        global REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS
+        global REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS, WAKE_REPLAY_SECONDS
         agent_bytes, sent, rows, shown, voice = [0], [], [], [], asyncio.StreamReader()
         c = Companion.__new__(Companion)
         agent = SimpleNamespace(returncode=None, stdout=None, stdin=SimpleNamespace(
@@ -289,15 +290,99 @@ def check_replay():
                 assert c.overlay_last["state"] in ("result", "hidden"), c.overlay_last
             else:
                 assert not any(m.get("type") == "speak" for m in sent) and c.overlay_last["state"] == "hidden"
+
+        # 5. Shift+left-click on the resting loop. The overlay sends each loop click to Rook, which reads Shift and the
+        # setting: a plain click, or any click with the setting off, answers with the panel toggle as before.
+        WAKE_REPLAY_SECONDS = 0.05
+        clicks = asyncio.StreamReader()
+        c.overlay.stdout = clicks
+        overlay_reader = asyncio.create_task(c.read_overlay())
+
+        async def click(shift):
+            clicks.feed_data((json.dumps({"event": "loop_click", "shift": shift}) + "\n").encode())
+            for _ in range(3):
+                await asyncio.sleep(0)
+        shown.clear()
+        await click(False)
+        assert shown == [{"toggle_answer": True}] and c.wake_wait is None, shown
+        gate[0] = "off"
+        shown.clear()
+        await click(True)
+        assert shown == [{"toggle_answer": True}] and c.wake_wait is None, shown
+        gate[0] = "on"
+        # A watch turn that spoke on its own: Shift+left-click takes its tape, Shift+right-click keeps the owner's.
+        await c.submit("A build thread finished.", source="watch")
+        wake = "The build thread finished, and every check passed.\n\nWritten details."
+
+        async def read_wake(_):
+            yield {"type": "stream_event", "event": {"type": "content_block_start",
+                                                     "content_block": {"type": "tool_use", "name": "Read"}}}
+            yield {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "u2", "name": "Read", "input": {"file_path": "notes.md"}}]}}
+            yield {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}}
+            yield {"type": "stream_event", "event": {"type": "content_block_delta",
+                                                     "delta": {"type": "text_delta", "text": wake}}}
+            yield {"type": "stream_event", "event": {"type": "content_block_stop"}}
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": wake,
+                   "terminal_reason": "completed"}
+        c.harness.read = read_wake
+        shown.clear()
+        await c.read_stream()
+        c.pending_turns.clear()
+        real_wake = []
+        await play(real_wake)
+        real_captions = [m["caption"] for m in shown if m.get("caption")]
+        assert real_wake == ["The build thread finished, and every check passed."] and real_captions, (real_wake, shown)
+        assert c.replay_tape is tape and c.wake_tape is not tape and c.wake_tape["reply"]["details"] == wake, c.wake_tape
+        assert any(kind == "show" and value[1].get("activity") for _, kind, value in c.wake_tape["events"]), c.wake_tape
+        real_bytes, journal_rows = agent_bytes[0], []
+        c.journal_write = lambda name, *args: journal_rows.append(name)
+        # The click: the arm pulse only, no toggle. Rook stays as it is through the wait, and then wakes with the same
+        # speech and captions, with no thinking state, no agent bytes, no request row and no journal write.
+        sent.clear(); shown.clear(); logged = len(rows)
+        await click(True)
+        assert shown == [{"replay_armed": True}] and c.wake_wait and c.replay_task is None, shown
+        assert rows[-1][0] == "debug_replay_wake_armed" and c.busy_with() == [], rows[-1]
+        await asyncio.sleep(0.02)
+        assert shown == [{"replay_armed": True}] and not sent and c.replay_task is None, (shown, sent)
+        await asyncio.sleep(0.05)
+        if c.replay_task:
+            await c.replay_task
+        assert c.wake_wait is None and rows[-1][0] == "debug_replay", rows[logged:]
+        replay_wake = []
+        await play(replay_wake)
+        assert replay_wake == real_wake and [m["caption"] for m in shown if m.get("caption")] == real_captions, shown
+        assert not any(m.get("state") == "thinking" or "think" in m or m.get("activity") for m in shown), shown
+        assert any(m.get("state") == "speaking" for m in shown) and shown[-1]["state"] == "result", shown
+        new = [event for event, _ in rows[logged:]]
+        assert "debug_replay" in new and not {"request", "response"} & set(new) and not journal_rows, (new, journal_rows)
+        assert [f for e, f in rows[logged:] if e == "debug_replay"][0]["wake"] is True
+        assert agent_bytes[0] == real_bytes and c.answered is None and c.replay_task is None, agent_bytes
+        # A second Shift+left-click in the wait cancels it.
+        sent.clear(); shown.clear()
+        await click(True)
+        await click(True)
+        assert c.wake_wait is None and rows[-1][0] == "debug_replay_wake_cancelled", rows[-1]
+        await asyncio.sleep(0.08)
+        assert c.replay_task is None and not sent, sent
+        # A real turn that starts in the wait wins: the replay never plays.
+        await click(True)
+        assert c.wake_wait
+        await c.submit("What is the time?", source="typed")
+        assert c.wake_wait is None and agent_bytes[0] > real_bytes
+        await asyncio.sleep(0.08)
+        assert c.replay_task is None and not any(m.get("type") == "speak" for m in sent), sent
+        c.pending_turns.clear()
+        overlay_reader.cancel()
         voice.feed_eof()
         await reader
 
-    saved = REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS
+    saved = REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS, WAKE_REPLAY_SECONDS
     saved_gate = relay.settings.debug_replay_in_force
     try:
         asyncio.run(run())
     finally:
-        REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS = saved
+        REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS, WAKE_REPLAY_SECONDS = saved
         relay.settings.debug_replay_in_force = saved_gate
     print("Debug replay: all checks passed.")
 

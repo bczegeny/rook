@@ -93,6 +93,8 @@ Protocol, stdin (one JSON object per line):
 Protocol, stdout (one JSON object per line, one per button press or viewer change):
     {"event": "interrupt"}
     {"event": "debug_replay"}  (Shift+right-click on the resting loop; {"replay_armed": true} answers with a pulse)
+    {"event": "loop_click", "shift": false}  (a left click on the resting loop with an answer; Rook answers
+        {"toggle_answer": true}, which opens or closes the answer panel, unless Shift+left-click starts its debug replay)
     {"event": "permission", "allow": true, "answers": {...}, "card": "the id of the card it answers"}
     {"event": "shown", "path": "...", "kind": "image"|"animation"|"video", "width": 1920, "height": 1080}
     {"event": "closed", "path": "...", "why": "click"|"escape"|"close mark"|"rook"|"replaced"|"ended"|"game"|"error"}
@@ -12784,6 +12786,8 @@ class Overlay(Gtk.Application):
             self._handle_render(msg["render"])
         if msg.get("replay_armed") is True:
             self.scene.replay_pulse_at = time.monotonic()
+        if msg.get("toggle_answer") is True:
+            self._toggle_answer()
         if isinstance(msg.get("answers"), list):
             if seeded := [text for text in msg["answers"] if isinstance(text, str) and text.strip()][-ANSWER_HISTORY:]:
                 self.answers, self.answer, self.answer_at = seeded, seeded[-1], len(seeded) - 1
@@ -13364,12 +13368,14 @@ class Overlay(Gtk.Application):
             self._emit({"event": "debug_replay",
                         "shift": bool(gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)})
 
-    def _carry_end(self, _gesture, _dx, _dy):
+    def _carry_end(self, gesture, _dx, _dy):
         _, _, (x, y), moving = self.carry
         self.carry = None
         if not moving:
             if self._on_loop(x, y) and self.answer:
-                self._toggle_answer()
+                # Rook reads Shift from the keyboard, as in _replay_clicked, and answers a plain click with the toggle.
+                self._emit({"event": "loop_click",
+                            "shift": bool(gesture and gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)})
             elif self._on_stage_captions(x, y):
                 self._caption_clicked()
             if self.wow and self.in_game and not self.game_focused:
