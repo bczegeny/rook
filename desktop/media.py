@@ -193,7 +193,7 @@ def classify_player(player, windows=None, active=None, visible_workspaces=None):
     """Classify one MPRIS player as 'video', 'music', or 'idle'.
 
     This is the single place that decides whether the owner is clearly watching a video (hold routine
-    updates, pause before urgent ones) or listening to music (do not hold, duck while Rook speaks).
+    updates, not urgent ones) or listening to music (do not hold, duck while Rook speaks).
     When unsure, prefer 'music' over 'video': a wrongly held update is worse than a ducked stream.
 
     Rule:
@@ -443,14 +443,8 @@ def resume_if_still_paused(players, timeout=0.35, budget=0.6):
     return resumed
 
 
-def pause_videos(timeout=0.35, budget=0.6):
-    """Pause every actively playing video player through MPRIS. Return the paused player names."""
-    state = attention(timeout=timeout, budget=budget)
-    return [p["name"] for p in pause_players(state["videos"], timeout=timeout, budget=budget)]
-
-
 def is_urgent(event, text="", extra=()):
-    """Whether an unprompted turn is urgent enough to pause a playing video instead of waiting.
+    """Whether an unprompted turn is urgent enough to go out while a video plays, instead of waiting.
 
     Urgent turns are due task timers, tells marked with --urgent (source['urgent']), and notices
     beginning with 'URGENT:'. Plain timers are handled in run_timers() and are always urgent.

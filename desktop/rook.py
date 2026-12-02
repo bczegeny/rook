@@ -6590,11 +6590,6 @@ class Companion:
                 # A failed or timed-out read (None) fails open only for timers not already held for a call.
                 held_for_call = delivery("timer", True, call=call, kept=bool(timer.get("call"))) == ("hold", "microphone")
                 if not held_for_call:
-                    if not timer.get("task"):
-                        paused = await self.pause_active_videos()
-                        if paused:
-                            self.log("media_paused", reason="timer", players=paused)
-                        self.hush_paused = []  # A timer is urgent: no video resumes after its line.
                     self.fire(timer)
                 else:
                     if not timer.get("call"):
@@ -7770,20 +7765,11 @@ class Companion:
             return []
 
     async def resume_paused_players(self, players, timeout=0.35):
-        """Resume only the players we paused if delivery aborted and they are still Paused."""
+        """Resume only the players Rook paused for its speech, and only those still Paused where Rook left them."""
         if not _desk.has_media() or not players:
             return []
         try:
             return await asyncio.to_thread(media.resume_if_still_paused, players, timeout)
-        except Exception:
-            return []
-
-    async def pause_active_videos(self, timeout=0.35):
-        """Pause any actively playing video player through MPRIS before an urgent alert speaks."""
-        if not _desk.has_media():
-            return []
-        try:
-            return await asyncio.to_thread(media.pause_videos, timeout)
         except Exception:
             return []
 
@@ -9098,7 +9084,7 @@ class Companion:
                     return False
                 if event == "startup" and self.held_note is None:
                     return False  # The owner's request took the report along.
-                if self.deliver_head is None:  # His own turn took it along while this slept: no read, no pause for it.
+                if self.deliver_head is None:  # The owner's own turn took it along while this slept: no read for it.
                     if why:
                         self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
                                  along=True)
@@ -9135,17 +9121,11 @@ class Companion:
                     # and before the turn takes or changes anything. A pass that holds reads it again when it goes.
                     listed = await self.list_read()
                 # A routine unprompted turn waits while a video plays, until it pauses/stops, the owner speaks, or the bound expires.
-                # All D-Bus media reads and pauses happen here, outside turn_lock, so typed/phone requests never wait on D-Bus.
+                # The D-Bus media read happens here, outside turn_lock, so typed/phone requests never wait on D-Bus.
                 video_released = (self.last_matt_wall > arrived
                                   or (video_wait_seq is not None and self.matt_turn_seq > video_wait_seq))
                 facts["released"] = video_released
-                paused_entries = []
-                if clear() and urgent:
-                    media_state = await self.media_attention()
-                    to_pause = [p for p in media_state["videos"] if p.get("can_pause", True)]
-                    if to_pause:
-                        paused_entries = await self.pause_players(to_pause)
-                elif clear() and not clear(video=True):
+                if clear() and not clear(video=True):  # Never for an urgent turn: a video does not hold it.
                     media_state = await self.media_attention()
                     media_checked_at = time.monotonic()
                     facts["video"] = self.hold_seen["video"] = bool(media_state["videos"])
@@ -9154,8 +9134,6 @@ class Companion:
                         expire_backoff, expire_next_at, expire_fail_logged = 0.0, 0.0, False
                 answer, reason = delivery(event, urgent, **facts)
                 if self.deliver_head is None:  # The owner's own turn took it along while it waited, in submit.
-                    if paused_entries:
-                        await self.resume_paused_players(paused_entries)
                     if why:
                         self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
                                  along=True)
@@ -9248,7 +9226,7 @@ class Companion:
                     probed_at, locked = time.monotonic(), await self.screen_locked()
                     if delivery(event, urgent, **self.dark_states(), away=not self.matt_here(locked),
                                 busy=bool(self.busy_with(quiet=True)), gap=bool(self.speech_gap()))[0] != "deliver":
-                        aborted = True  # Something changed meanwhile: resume any paused video outside turn_lock.
+                        aborted = True  # Something changed meanwhile: the next pass tries again.
                     elif not urgent and not video_released and time.monotonic() - media_checked_at > 0.5:
                         aborted = True  # Re-check media outside turn_lock if ensure_agent took long.
                     else:
@@ -9292,11 +9270,6 @@ class Companion:
                             self.inbox.requeue_first(batch[1:])  # The owner came in during the mailbox read: try again later.
                             aborted = True
                         else:
-                            if paused_entries:
-                                self.log("media_paused", reason=event, players=[p["name"] for p in paused_entries])
-                                paused_entries = []
-                            if urgent:  # An urgent item never resumes a video, also one an earlier answer paused.
-                                self.hush_paused = []
                             others = batch[1:]
                             if event == "back" or others or event in BATCHED and (
                                     time.time() - arrived > BATCH_AFTER_SECONDS or self.dark_ended):
@@ -9307,10 +9280,6 @@ class Companion:
                             except Exception as exc:  # One message that cannot be handed over must not end delivery.
                                 self.log("deliver_error", item=event, error=repr(exc))
                                 return False
-                if paused_entries:
-                    resumed = await self.resume_paused_players(paused_entries)
-                    if resumed:
-                        self.log("media_resumed", reason="delivery_aborted", players=resumed)
                 if aborted == "held":
                     return "held"
                 if aborted == "done":

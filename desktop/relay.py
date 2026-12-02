@@ -22,7 +22,8 @@ relay.py surface window     Print the focused window on the device in use as one
                             (app, title, width and height, or null) and error. Only Rook's own agent may run it.
 relay.py tell [--urgent] [TEXT|-]
                             Give the running Rook a message through its inbox socket. Any thread may use it.
-                            With --urgent, Rook pauses playing video instead of waiting for playback to stop.
+                            With --urgent, Rook does not wait for a playing video to stop. Like any speech,
+                            it pauses the video while it talks and plays it again after.
 relay.py media [status|pause|play|toggle] [PLAYER]
                             Show active desktop media players in one line each, or pause, play, or toggle one.
 relay.py note [TEXT|-]      Leave the reason for a restart, which the next Rook start reports.
