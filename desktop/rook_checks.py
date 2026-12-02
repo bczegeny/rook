@@ -9216,6 +9216,20 @@ def check_journal():
         yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": answer,
                "terminal_reason": "completed"}
 
+    async def talk(c, words, cancelled=False):
+        """The owner's talk key through the real record(): a press, the owner's words, the turn sent. No microphone
+        opens. cancelled is a second key that makes it a typing chord, as on a Mac: nothing is sent."""
+        c.pipeline = SimpleNamespace(start_recording=lambda: None,
+                                     stop_recording=lambda capture: SimpleNamespace(text=words, loaded_now=False))
+        c.hyprctl = lambda command: asyncio.sleep(0, {})
+        c.screenshot = lambda window: asyncio.sleep(0, ("Images: none.", []))
+        released = asyncio.Event()
+        released.cancelled = cancelled
+        press = asyncio.create_task(c.record(released))
+        await asyncio.sleep(0.05)
+        released.set()
+        await press
+
     def tool(name, started_only=False):  # Both harnesses name the tool first, then give its whole call.
         yield {"type": "stream_event", "parent_tool_use_id": None, "event": {
             "type": "content_block_start", "content_block": {"type": "tool_use", "id": "u1", "name": name}}}
@@ -9476,9 +9490,9 @@ def check_journal():
             crash(c)
             text = await report(await start())
             assert "Fixed the export rounding" not in text and "flags the rounding" not in text, text
-        # The morning brief of a timed end plays, and the owner cuts it. A real question takes his turn and gives the
-        # brief back whole, with the startup report and the back turn. The stop word, or a silence while the brief is
-        # still written, settles it with its restart note: nothing of it plays again, and the next start tells none of it.
+        # The morning brief of a timed end plays, and the owner cuts it. His talk key with a real question, the stop
+        # word, or a silence while the brief is still written, settles it with its restart note, the startup report and
+        # the back turn: nothing of it plays again, and the next start tells none of it.
         for cut in ("question", "stop", "hushed"):
             fresh(f"brief-cut-{cut}")
             c = await start()
@@ -9507,17 +9521,14 @@ def check_journal():
             await agent(c, result(c, "Morning. The export rounding is fixed.\n\nDetails."))
             if cut != "hushed":
                 await voice(c, end=False)  # The brief starts to play.
-                c.stop_voice()  # His talk key starts a recording, as record() does.
+                if cut == "question":  # His talk key, and a real question.
+                    await talk(c, "What else came in?")
+                else:
+                    c.stop_voice()  # His talk key stops the voice, and the stop word below settles it.
                 c.playing.clear()  # The stand-in voice says nothing more once stopped.
             if cut == "question":
-                await c.submit("What else came in?", source="spoken")
-                queued = sorted(item[0] for _, item in c.inbox.entries())
-                assert queued == ["back", "inbox", "startup"] and c.dark_ended, queued
                 await agent(c, result(c, "Nothing else.\n\nDetails."))
                 await voice(c)
-                c.inbox.get_nowait(), c.inbox.get_nowait(), c.inbox.get_nowait()
-                c.dark_ended = None
-                continue
             if cut == "stop":
                 assert await c.submit("stop", source="spoken") == "stopped"
             assert c.inbox.empty() and c.dark_ended is None and not c.inbox.kept, c.inbox.entries()
@@ -9588,6 +9599,53 @@ def check_journal():
         assert "cut" not in reported and [entry[1][1] for entry in c.inbox.entries()] == [
             "The thread \"cut\" on oak finished: it merged."], c.inbox.entries()
         assert await watch_turn("cut", "The cut thread merged.\n\nDetails.", queue=False) and reported[-1] == "cut"
+        # He presses the talk key while it speaks, and asks something: as with the stop word, its news counts as told,
+        # and the decision it names still waits in the mailbox, never marked asked.
+        waiting = mailbox.observe("decision", "Thread t-key: Ship the key branch?", machine="oak", thread="t-key")
+        c.inbox.put_nowait(("watch", "The thread \"key\" on oak finished: it merged.", time.time(),
+                            lambda: reported.append("key"),
+                            {"machine": "oak", "thread": "t-key", "item": waiting["id"]}))
+        await watch_turn("key", "The key thread merged. Should it ship?\n\nDetails.", hear=False, queue=False)
+        await voice(c, end=False)
+        await talk(c, "What else came in?")
+        c.playing.clear()  # The stand-in voice says nothing more once stopped.
+        assert reported[-1] == "key" and c.inbox.empty() and not c.inbox.kept, (reported, c.inbox.entries())
+        item = mailbox.get(waiting["id"])
+        assert item["state"] == "open" and not item["asked_at"], item
+        await agent(c, result(c, "Nothing else.\n\nDetails."))
+        await voice(c)
+
+        async def unsettled(name, words="What else came in?", cancelled=False):
+            """After a press that heard none of the answer: its news waits in the queue, and is told when it plays."""
+            await talk(c, words, cancelled)
+            c.playing.clear()  # The stand-in voice says nothing more once stopped.
+            if words:
+                await agent(c, result(c, "Nothing else.\n\nDetails."))
+                await voice(c)
+            assert name not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
+            assert await watch_turn(name, f"The {name} thread merged.\n\nDetails.", queue=False)
+            assert reported[-1] == name and c.inbox.empty(), (reported, c.inbox.entries())
+        # A press before the answer's first sound: the owner heard none of it.
+        await watch_turn("early", "The early thread merged.\n\nDetails.", hear=False)
+        await unsettled("early")
+        # A timer line plays ahead of the queued answer: the press cuts the timer line, not the answer.
+        c._speak_timer_line("The tea timer is done.")
+        await watch_turn("timer", "The timer thread merged.\n\nDetails.", hear=False)
+        await voice(c, end=False)  # The timer line starts, and the answer waits behind it.
+        await unsettled("timer")
+        # The answer began, and a cut gave its news back, as an audition's time-out does. A press over a timer line
+        # after it finds that old stamp: it settles nothing.
+        await watch_turn("stale", "The stale thread merged.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        c.stop_voice()
+        c.playing.clear()
+        c._speak_timer_line("The tea timer is done.")
+        await voice(c, end=False)
+        await unsettled("stale")
+        # A cancelled press, a typing chord on a Mac, over the answer: nothing is said, so its news comes back.
+        await watch_turn("chord", "The chord thread merged.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        await unsettled("chord", "", cancelled=True)
         # The owner talks while the answer is written, so it is never spoken: the news comes back and is told then.
         assert await watch_turn("talk", "The talk thread merged. Nothing needs you.\n\nDetails.", talk=True) == []
         assert "talk" not in reported and len(c.inbox.entries()) == 1, c.inbox.entries()

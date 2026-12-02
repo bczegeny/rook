@@ -4647,6 +4647,8 @@ class Companion:
             task.cancel()
         self.end_steps()
         self.spoke_turn = self.answered = None  # Cut speech never counts as heard, and opens no listen window.
+        if self.stamp:
+            self.stamp.pop("began", None)
         if self.stamp and "turns" in self.stamp:  # Its turn ended and its speech was cut: what went along goes back.
             self.unheard(self.stamp)
         self.staged_item = self.stream_ended = None  # Stopped speech never starts. The turn's end or the timeout reveals the scene.
@@ -5206,6 +5208,8 @@ class Companion:
                 continue
             if message.get("event") == "start":
                 self.playing.add(message.get("id"))
+                if message.get("id") in self.answer_items and self.stamp and self.stamp["turn"] == self.latest_turn:
+                    self.stamp["began"] = True  # The owner begins to hear the answer its news went with.
                 self.speech_started = (message.get("id"), time.time())
                 if not is_thought and self.latest_turn is not None and self.speech_turn != self.latest_turn:
                     self.speech_turn = self.latest_turn
@@ -7126,6 +7130,11 @@ class Companion:
             return
         limit_seconds = self.recording_seconds()
         speaking = bool(self.voice_id or self.voice_texts or self.playing)
+        # The owner talks over the answer of a turn that ended, after its sound began: as with the stop word, its news
+        # counts as told and its mailbox items still wait. Taken before stop_voice() clears it. A cancelled press gives
+        # the news back.
+        heard = (self.stamp if self.stamp and self.stamp.get("turns") and self.stamp.get("began")
+                 and self.latest_turn not in self.pending_turns else None)
         self.recording_released = released
         self.hush_hold = True  # A video Rook paused stays paused while the owner talks, and through the reply.
         self.stop_voice()
@@ -7163,6 +7172,8 @@ class Companion:
                             shots.cancel()  # A chord means typing: no screenshot is taken or kept.
                             self.show_resting()
                             return
+                        if heard is not None and self.stamp is heard:
+                            self.settle_cut()
                         self.show("transcribing")
                         transcribe_began = time.monotonic()
                         if reservation is not None:
@@ -8548,6 +8559,7 @@ class Companion:
             stamp["news"] = [*stamp.get("news", ()), (stamp["back"][1], "back", "", [])]
         if stamp:
             stamp["back"] = None
+            stamp.pop("began", None)  # What the owner began to hear of it no longer counts.
         if stamp and (stamp.get("along") or stamp.get("news")):
             again = [(arrived, (event, text, *extra)) for arrived, event, text, extra in (*stamp.get("along", ()),
                                                                                           *stamp.get("news", ()))]
