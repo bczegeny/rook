@@ -1122,6 +1122,9 @@ def check_settings():
             assert "must be he, she, they" in run_cli("set", "owner_pronouns", "it").stderr
             assert "Saved permission_mode = full." in run_cli("set", "permission_mode", "Full").stdout
             assert "must be inherit" in run_cli("set", "permission_mode", "yolo").stderr
+            assert "nightly_reflection: on (default)" in run_cli("get", "nightly_reflection").stdout
+            assert "Saved nightly_reflection = off." in run_cli("set", "nightly_reflection", "Off").stdout
+            assert "must be on or off" in run_cli("set", "nightly_reflection", "maybe").stderr
             keys = run_cli("set", "talk_keys", "rightctrl, F15")
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
@@ -2693,8 +2696,10 @@ def check():
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
 
-            def run_ctl(args, *, rook_agent=False, state=None, agent=None):
+            def run_ctl(args, *, rook_agent=False, state=None, agent=None, config=None):
                 env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
+                if config:
+                    env["XDG_CONFIG_HOME"] = str(config)
                 env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(state or plain_state),
                            XDG_DATA_HOME=str(Path(folder) / "data"),
                            PATH=f"{fake_sys_bin}:{env.get('PATH', '')}",
@@ -2762,6 +2767,22 @@ def check():
                 paragraph = settings.render(REFLECTION_NOTE.format(brief_state / "rook/reflection"))
                 assert (rt_dir / "rook-restart-note").read_text() == f"{DAILY_NOTE}\n\n{paragraph}\n\n{long_brief}"
                 (rt_dir / "rook-restart-note").unlink()
+                # nightly_reflection off: the daily restart runs no pass and gives the plain note. By hand, a pass still runs.
+                off_state, off_config, ran = (Path(folder) / name for name in ("off-state", "off-config", "off-ran"))
+                record = journal.Journal(off_state / "rook/mailbox.db").open()
+                record.accept("o1", "s1", "spoken", "Check the dashboards build.")
+                record.conn.close()
+                (off_config / "rook").mkdir(parents=True)
+                (off_config / "rook/settings.json").write_text(json.dumps({"nightly_reflection": "off"}))
+                marker = Path(folder) / "off-agent.py"
+                marker.write_text(f"import sys\nsys.stdin.read()\nopen({str(ran)!r}, 'w').write('ran')\n")
+                day_off = run_ctl(["daily-restart"], state=off_state, agent=f"{sys.executable} {marker}", config=off_config)
+                assert day_off.returncode == 0 and "Restarted Rook for the day." in day_off.stdout, \
+                    (day_off.stdout, day_off.stderr)
+                assert (rt_dir / "rook-restart-note").read_text() == DAILY_NOTE and not ran.exists()
+                (rt_dir / "rook-restart-note").unlink()
+                by_hand = run_ctl(["reflect"], state=off_state, agent=f"{sys.executable} {marker}", config=off_config)
+                assert by_hand.returncode == 0 and ran.exists(), (by_hand.stdout, by_hand.stderr)
 
                 # Progress lines print at most once a minute, checked with a fake clock.
                 import contextlib
