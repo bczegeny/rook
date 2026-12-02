@@ -202,6 +202,50 @@ def overlap_checks():
         assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) == (
             ["C"], "C.", "completed"), result
 
+    def silent_steer_keeps_heard():  # A steer on a turn agy never spoke in: Rook's first-output test still fires.
+        agy, _ = fresh()
+        request(agy, "A")
+        handed = time.monotonic()  # As Rook keeps it, just after the turn is handed.
+        request(agy, "B")
+        assert agy.heard <= handed
+
+    def spoken_steer_restarts_once():  # A steer after agy spoke restarts the watchdog once; a second steer does not.
+        agy, _ = fresh()
+        request(agy, "A")
+        feed(agy, chunk("A."), usage)
+        agy.heard = 1.0
+        request(agy, "B")
+        assert agy.heard > 1.0
+        agy.heard = 1.0
+        request(agy, "C")
+        assert agy.heard == 1.0
+
+    def held_settles_older():  # A held answer settles an older stalled prompt, so a later stall is no wedge.
+        agy, _ = fresh()
+        killed = []
+        agy.process.kill = lambda: killed.append(1)
+        request(agy, "A")
+        list(agy.stalled(problem=None))  # A's answer is lost.
+        agy.stale_until = 0
+        b = request(agy, "B")
+        feed(agy, tool("t1"), answer(b))
+        assert agy.held
+        request(agy, "C")
+        list(agy.flush())  # C ends the held turn.
+        result = list(agy.stalled(problem=None))[-1]
+        assert result["user_message_uuids"] == ["C"] and not killed, result
+
+    def late_text_arms_nothing():  # A late step's words, then a prompt, then that step's end: silence is a stall.
+        agy, _ = fresh()
+        request(agy, "A")
+        list(agy.stalled(problem=None))
+        agy.stale_until = 0
+        feed(agy, chunk("Late words."))  # Nothing open: not this answer.
+        request(agy, "B")
+        feed(agy, usage)
+        result = silence(agy, 0.1, 0.3)
+        assert (result["user_message_uuids"], result["terminal_reason"]) == (["B"], "stalled"), result
+
     def lone_held_keeps_steps():  # A lone held turn keeps its words before the command and the wake's words after it.
         agy, _ = fresh()
         a = request(agy, "A")
@@ -212,6 +256,7 @@ def overlap_checks():
 
     return (steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
             stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lost_answer,
+            silent_steer_keeps_heard, spoken_steer_restarts_once, held_settles_older, late_text_arms_nothing,
             lone_held_keeps_steps)
 
 

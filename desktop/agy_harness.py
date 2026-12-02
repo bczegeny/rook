@@ -809,8 +809,10 @@ class Antigravity(Harness):
             self.turn_began = time.monotonic()
             self.first_words = None
             self.tools.clear()  # A command of a turn that ended open is not this turn's; flush() clears its note.
-        # The watchdog counts from the prompt, not an old message: a steer that agy cannot read yet gets its full wait.
-        self.heard = time.monotonic()
+        # The watchdog counts from the prompt, not an old message. A steer restarts it only when agy has spoken, once:
+        # on a silent turn, Rook's first-output watchdog needs heard to stay at or before the turn's start.
+        if not self.open or self.spoke_at:
+            self.heard = time.monotonic()
         self.spoke_at = None  # agy has not spoken to this prompt yet.
         if uuid == self.setup_uuid:
             self.stages.setdefault("setup sent", round(time.monotonic() - self.began, 1))
@@ -924,6 +926,7 @@ class Antigravity(Harness):
                 self.held = (rpc, uuid)  # agy ended the turn with its command in the background: hold it open.
                 self.held_line = (self.turn_began, self.first_words, (message.get("result") or {}).get("usage") or {})
                 self.held_reported = True
+                self.settle(rpc)  # Older stopped or stalled prompts are done too. rpc itself is not cancelled.
                 yield from self.close_text()
                 yield {"type": "rook_held", "active": True, "turn": uuid, "tools": self.held_tools()}
                 return
@@ -1022,7 +1025,8 @@ class Antigravity(Harness):
             self.context = used or self.context  # Tokens in the session's context now.
             spoke = self.texting  # A step that only called a tool, such as command_status, has said nothing yet.
             yield from self.close_text()
-            self.spoke_at = time.monotonic() if spoke and self.open and not self.held else None
+            # Spoken words that this answer no longer holds, such as an older step's cut away, arm no close.
+            self.spoke_at = time.monotonic() if spoke and self.answer and self.open and not self.held else None
             if spoke and not self.held and self.open != [self.alone]:
                 self.step_ended = True
             if self.held and self.woke and not self.tools and spoke:  # agy's wake after the held command has spoken.
