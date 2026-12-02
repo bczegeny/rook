@@ -202,6 +202,19 @@ def overlap_checks():
         assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) == (
             ["C"], "C.", "completed"), result
 
+    def quiet_close_then_lone():  # A quietly closed prompt leaves no debt: the next lone prompts close quietly too.
+        agy, _ = fresh()
+        request(agy, "A")
+        feed(agy, tool("hangs"), tool("t2"), done("t2"), chunk("A."), usage)
+        assert silence(agy, 0.1, 5)["user_message_uuids"] == ["A"]  # answered_open: agy never answers A.
+        for uuid in ("B", "C"):  # agy answers no prompt again: each closes on its own words, twice in a row.
+            request(agy, uuid)
+            feed(agy, chunk(f"{uuid}."), usage)
+            assert agy.quiet() == HELD_QUIET_SECONDS, uuid
+            result = silence(agy, 0.1, 5)
+            assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) == (
+                [uuid], f"{uuid}.", "completed"), result
+
     def silent_steer_keeps_heard():  # A steer on a turn agy never spoke in: Rook's first-output test still fires.
         agy, _ = fresh()
         request(agy, "A")
@@ -256,8 +269,8 @@ def overlap_checks():
 
     return (steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
             stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lost_answer,
-            silent_steer_keeps_heard, spoken_steer_restarts_once, held_settles_older, late_text_arms_nothing,
-            lone_held_keeps_steps)
+            quiet_close_then_lone, silent_steer_keeps_heard, spoken_steer_restarts_once, held_settles_older,
+            late_text_arms_nothing, lone_held_keeps_steps)
 
 
 def check():
