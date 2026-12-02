@@ -42,7 +42,7 @@ SAMPLES = ("Good morning! The build passed overnight, and it seemed rather proud
            "good. Want the highlights?",
            "Hey there. Your first call moved to ten thirty, which buys you a whole extra coffee. "
            "Should I hold your messages until then?")
-# Seconds an audition line waits for the medium voice's first sound, instead of the usual 2.5 s. A busy graphics
+# Seconds an audition line waits for the medium voice's first sound, instead of the usual 3 s. A busy graphics
 # card was measured at about 8 s to first sound, and a cold model loads in 8 to 11 s.
 AUDITION_WAIT = 15
 TALK_KEYS = ("RightAlt", "RightCtrl", "CapsLock", "RightMeta", "F13", "F14", "F15")  # The first is the onboarding default.
