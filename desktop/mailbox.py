@@ -1239,7 +1239,8 @@ def strike(ids, machine, thread, text, *, now=None, path=None):
     an open or snoozed decision, review or reminder with a thread, its machine and the send's are both known and the
     same, and its thread, or its parent thread, is the send's. It closes as answered, by the owner's handoff, with
     text as the owner's own words when the send holds them, else with no answer. Any other id closes nothing. Return
-    {id: why}: "closed"; "unknown"; "closed already"; "no thread", which only answer or done closes; "machine
+    {id: why}: "closed"; "unknown"; "closed already"; "no thread", which only answer or done closes; "no send
+    thread", for a send that names none; "machine
     unknown"; "another thread", which a grandchild's ask is too; "question" or "waits in T3", which T3 closes; or
     "pull request", which GitHub closes. A second call changes nothing."""
     ts = float(time.time() if now is None else now)
@@ -1262,6 +1263,8 @@ def strike(ids, machine, thread, text, *, now=None, path=None):
                     found[item_id] = "waits in T3"
                 elif not row["thread"]:
                     found[item_id] = "no thread"
+                elif not thread:  # A send that names no thread cannot be the item's.
+                    found[item_id] = "no send thread"
                 elif not machine or not row["machine"]:
                     found[item_id] = "machine unknown"
                 elif row["machine"] != machine or thread not in (row["thread"], row["parent_thread"]):
