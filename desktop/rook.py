@@ -2938,7 +2938,7 @@ class Companion:
         self.speech_started = None  # (speech id, wall-clock time) of the item that last started to play.
         self.fired = []  # What each timer that went off since the last turn did, for the next turn's first lines.
         self.strike_notes = []  # Why a send's Closes line closed nothing, for the next turn's lines.
-        self.ids_seen = set()  # The ids of every call of the main agent in this turn, as each starts.
+        self.ids_seen = {}  # This turn's calls as they start: id -> (parent, tool, input), None for one still running.
         self.ids_shared = {}  # Ids seen twice in this turn: no result under one closes anything. Value: told.
         # Copies of files from other machines that the viewer shows or will show. A copy that a kept show still
         # needs stays after a restart; any other is left over and goes.
@@ -4203,23 +4203,27 @@ class Companion:
                     if block.get("type") == "tool_use" and re.search(
                             r"relay\.py media (pause|play|toggle)", str((block.get("input") or {}).get("command"))):
                         self.hush_paused = []  # The owner asked for a media change, so Rook resumes nothing it paused.
-                    if (block.get("type") == "tool_use" and block.get("name") == "Bash"
-                            and message.get("parent_tool_use_id") is None
+                    # Antigravity tells a declined call again, born failed, under its id: the same call, not a second.
+                    call_of = (message.get("parent_tool_use_id"), block.get("name"), block.get("input"))
+                    twin = (block.get("status") == "failed" and call_of[0] is None
+                            and getattr(self, "ids_seen", {}).get(block.get("id")) == call_of)
+                    if block.get("type") == "tool_use" and not twin:
+                        self.see_call(block.get("id"), call_of)  # A subagent's too: an id seen twice is shared.
+                    main_call = block.get("type") == "tool_use" and call_of[0] is None and not twin
+                    if (main_call and block.get("name") == "Bash"
                             and shell_send(shell := str((block.get("input") or {}).get("command") or ""))
                             and mailbox.CLOSES_ANYWHERE.search(shell)):
                         self.strike_note("A shell command closes nothing, so the Closes line in it closed nothing. Send "
                                          "with the send tool, or close the items with mailbox answer.")
-                    # Antigravity tells a declined call again, born failed, under its id: the same call, not a second.
-                    twin = block.get("status") in ("completed", "failed") and block.get("id") in getattr(
-                        self, "ids_seen", ())
-                    if block.get("type") == "tool_use" and not twin:
-                        self.see_call(block.get("id"))  # Every call, a subagent's too: an id seen twice is shared.
-                    if (block.get("type") == "tool_use" and message.get("parent_tool_use_id") is None
-                            and block.get("name") in ("mcp__t3__t3_thread_send_attachments",
-                                                      "mcp__t3__t3_pending_request")
+                    if (main_call and block.get("name") in ("mcp__t3__t3_thread_send_attachments",
+                                                            "mcp__t3__t3_pending_request")
                             and mailbox.CLOSES_ANYWHERE.search(json.dumps(block.get("input") or {}))):
                         self.strike_note(f"{block['name'].split('__')[-1]} cannot close mailbox items, so the Closes "
                                          "line in it closed nothing. Close the items with mailbox answer.")
+                    if (main_call and block.get("name") == "mcp__t3__t3_thread_launch"
+                            and mailbox.CLOSES_ANYWHERE.search(str((block.get("input") or {}).get("message") or ""))):
+                        self.strike_note("Starting a new thread closes nothing, so the Closes line in it closed "
+                                         "nothing. Close the items with mailbox answer.")
                     if block.get("type") == "tool_use" and closing_call(block.get("name"), block.get("input")):
                         self.closing_calls = {*getattr(self, "closing_calls", ()), block.get("id")}
                     # A call that may hand work to a T3 thread. Its result, in the next user message, says.
@@ -4254,6 +4258,9 @@ class Companion:
                         # Rook's own calls close no flow of the owner's. A stand-in in the checks may not know the turn.
                         if not block.get("is_error") and getattr(self, "matt_turn", False):
                             self.flow_closed_at = time.time()
+                    if block.get("type") == "tool_result" and getattr(self, "ids_seen", {}).get(
+                            block.get("tool_use_id"), ()) is None:  # A call that ran past its turn is over now.
+                        del self.ids_seen[block["tool_use_id"]]
                     if block.get("type") == "tool_result" and (record := self.delegating.pop(block.get("tool_use_id"),
                                                                                               None)):
                         call, named = record[:2], record[2] if len(record) > 2 else None
@@ -7998,9 +8005,6 @@ class Companion:
             intent = (key, tool, machine, args.get("threadId"), self.session, self.latest_turn,
                       args.get("title") or "" if tool == "t3_thread_launch" else "",
                       args.get("message") if tool == "t3_thread_send" else None, args.get("projectId"))
-            if tool == "t3_thread_launch" and mailbox.CLOSES_ANYWHERE.search(str(args.get("message") or "")):
-                self.strike_note("Starting a new thread closes nothing, so the Closes line in it closed nothing. "
-                                 "Close the items with mailbox answer.")
             self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent)
             self.fan_send(key, tool, args)
 
@@ -8047,16 +8051,16 @@ class Companion:
             return thread, machine, closes
         return None
 
-    def see_call(self, call_id):
+    def see_call(self, call_id, call):
         """The turn's ledger, for every call as it starts, the main agent's or a subagent's, whatever its tool. An id
         seen before in the turn, still open or ended, is shared for the rest of the turn: no result under it can be
         told apart, so a record under it loses its names, as on dev it keeps the rest, and no call under it holds
         names. One note says so, once the id carries names."""
-        seen, shared = self.__dict__.setdefault("ids_seen", set()), self.__dict__.setdefault("ids_shared", {})
+        seen, shared = self.__dict__.setdefault("ids_seen", {}), self.__dict__.setdefault("ids_shared", {})
         if call_id is None:
             return
         if call_id not in seen:
-            seen.add(call_id)
+            seen[call_id] = call  # (parent, tool, input): its twin is told by them.
             return
         shared.setdefault(call_id, False)
         record = self.delegating.get(call_id) or ()
@@ -8095,7 +8099,7 @@ class Companion:
         call the agent says still runs (running): it keeps its names and its id stays seen. Other ids are forgotten.
         dev's own records in delegating stay as they are."""
         records = getattr(self, "delegating", {})  # Stand-ins in the checks may have none.
-        self.ids_seen, self.ids_shared = set(running), {}
+        self.ids_seen, self.ids_shared = dict.fromkeys(running), {}  # None: a call that runs past its turn.
         for call_id, record in list(records.items()):
             if len(record) > 2 and record[2] and call_id not in self.ids_seen:
                 thread, _, closes = record[2]

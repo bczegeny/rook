@@ -1817,7 +1817,7 @@ def held_lines(answer, now, part=None):
 
 def mailbox_line(item, now):
     import mailbox
-    return mailbox.format_line(item, now)
+    return mailbox.format_line_or_unshown(item, now)  # One bad row never ends the command.
 
 
 def status_command(argv):
