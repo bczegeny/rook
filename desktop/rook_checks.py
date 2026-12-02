@@ -289,6 +289,20 @@ def check_replay():
                 assert c.overlay_last["state"] in ("result", "hidden"), c.overlay_last
             else:
                 assert not any(m.get("type") == "speak" for m in sent) and c.overlay_last["state"] == "hidden"
+        # 5. relay.py ask on an armed replay answers as a person reads it, with no sense spelling.
+        async def nothing(*_):
+            return None
+
+        async def unread():
+            return LIST_UNREAD
+        c.__dict__.update(turn_lock=asyncio.Lock(), ensure_agent=nothing, hyprctl=nothing, gone_dark=lambda: False,
+                          game=None, list_read=unread)
+        c.toggle_replay()
+        c.replay_tape = {**tape, "reply": {"spoken": "It is lighve.", "details": "It is lighve.\n\nLyve now."}}
+        asked = await c.ask("Anything.", image=False)
+        await c.replay_task
+        await play([])
+        assert asked == {"ok": True, "answer": "It is live.\n\nLive now.", "spoken": "It is live."}, asked
         voice.feed_eof()
         await reader
 

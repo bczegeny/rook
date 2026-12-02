@@ -350,6 +350,8 @@ def check_settings():
                               ("live", "is already a word with its own spelling")):
             refused = run_cli("pronounce", "sense", "add", "tear", spelling, "the noun for a drop from the eye")
             assert refused.returncode and why in refused.stderr, (spelling, refused.stdout, refused.stderr)
+        refused = run_cli("pronounce", "sense", "add", "LYVE", "lahyve", "the adjective")
+        assert refused.returncode and '"LYVE" is already the spelling of "live"' in refused.stderr, refused.stderr
         assert (cfg_home / "rook/pronunciations.json").read_text() == before_senses
         assert "Saved voice_medium = velvet-wit." in run_cli("set", "voice_medium", "Velvet Wit").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "previous").stdout

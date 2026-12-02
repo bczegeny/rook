@@ -6863,8 +6863,8 @@ class Companion:
             sent = await self.submit(text, label, shots, source="test" if test else "typed",
                                      timing={"queue_ms": round(queue_seconds * 1000)}, listed=listed)
             if sent == "replayed":
-                return {"ok": True, "answer": self.replay_tape["reply"].get("details"),
-                        "spoken": self.replay_tape["reply"].get("spoken")}
+                return {"ok": True, "answer": speech.shown(self.replay_tape["reply"].get("details") or ""),
+                        "spoken": speech.shown(self.replay_tape["reply"].get("spoken") or "")}
             if sent == "stopped":
                 return {"ok": False, "error": f"{OWNER_START} said stop before this request reached the agent, so Rook did not "
                                               "send it."}

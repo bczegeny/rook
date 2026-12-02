@@ -2468,8 +2468,10 @@ def pronounce_command(argv):
                     sys.exit(f'"{argv[2].strip()}" is already '
                              + (f'the spelling of "{w}"' if spelling == s.lower() else "a word with its own spelling")
                              + ", so nothing changed. Give another spelling.")
-        data.setdefault("senses", {}).setdefault(group, {})[word] = {"spelling": argv[2].strip(),
-                                                                     "sense": argv[3].strip()}
+                if word.lower() == s.lower():
+                    sys.exit(f'"{word}" is already the spelling of "{w}", so nothing changed. Give another word.')
+        data.setdefault("senses", {}).setdefault(group, {})[word.lower()] = {"spelling": argv[2].strip(),
+                                                                             "sense": argv[3].strip()}
         told = (f'In what Rook says{on}, it now writes "{argv[2].strip()}" for "{word}", only as {argv[3].strip()}. '
                 f'Captions show "{word}". Use it from the next answer. The prompt carries it from Rook\'s next start.')
     elif argv[0] == "add":
