@@ -624,6 +624,7 @@ class Antigravity(Harness):
         self.finish_folded("spoke")
         self.turn_line(self.turn_began, self.first_words, {})
         self.open, self.folded, self.spoke_at, self.declined = [], [], None, None
+        self.woken = False  # Its tools' wake steps were this answer's. A tool still running drops at the next prompt.
         answer, self.answer = self.answer, ""
         yield from self.close_text()
         yield {"type": "result", "user_message_uuids": uuids, "result": answer, "terminal_reason": "completed",
@@ -802,7 +803,8 @@ class Antigravity(Harness):
         return any(kind in ("prompt", "late", "abandoned") for kind, _ in self.calls.values())
 
     def prompt_now(self, uuid, blocks):
-        lone = not (self.owed() or self.held or self.woken)
+        # A prompt answered_open() closed does not count: agy may never answer it while its command runs.
+        lone = not (any(kind in ("prompt", "abandoned") for kind, _ in self.calls.values()) or self.held or self.woken)
         if not self.open:
             # Text agy wrote with no prompt open, such as a late wake, is not this answer.
             self.answer, self.step_ended = "", False
