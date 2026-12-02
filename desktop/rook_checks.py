@@ -8605,14 +8605,71 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             if "An older note." not in given[0] or "A note queued as the turn takes the notes." not in given[-1]:
                 return f"a note queued as a turn took the notes was lost: {given}"
 
-        async def declined_twin(model):  # Antigravity's declined call, then its twin born failed: one call, one note.
+        async def declined_twin(model, before):  # agy tells a declined call again, born failed: not a second call.
             await send(model, "mcp", ["1"], call_id="Y")
-            await outcome(model, 0, "fail")
-            await _walk_agent(c, call("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak",
-                                                                   "message": message(["1"], model, "mcp")}, "Y"))
+            args = {"threadId": T, "message": model["sends"][0]["text"], "mode": "auto", "environmentId": "env-oak"}
+            if not before:
+                await outcome(model, 0, "fail")
+            await _walk_agent(c, iter([{"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+                {"type": "tool_use", "id": "Y", "name": "mcp__t3__t3_thread_send", "input": args,
+                 "status": "failed"}]}}]))
+            await settle_all()
+            if before:  # The call's own result after its twin: it is not refused, and it closes.
+                await outcome(model, 0, "land")
             await result_now()
-            if said("gave no result") or not said("failed, so") or not said("Two calls used the one id Y"):
+            if said("Two calls") or said("gave no result") or (said("failed, so") != (not before)) or (
+                    before and c.strike_notes):
                 return f"a declined call and its twin were not told truly: {c.strike_notes}"
+
+        async def renumbered(model):  # The next agent turn numbers its calls afresh while the owner's next turn waits.
+            owner_turn()
+            c.pending_turns.add("walk-queued")  # The owner's next request, queued while the first agent turn runs.
+            await send(model, "mcp", ["1"], owner=None, call_id="X")
+            await outcome(model, 0, "land")
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": [c.latest_turn], "result": "Done.",
+                                        "terminal_reason": "completed"}]))
+            await settle_all()
+            model["seen"].clear()
+            c.latest_turn = "walk-queued"
+            await send(model, "mcp", ["2"], owner=None, call_id="X")
+            await outcome(model, 0, "land")
+            if c.strike_notes:
+                return f"a call of the next agent turn under a fresh id was told: {c.strike_notes}"
+
+        async def still_running(model, end):  # The agent's turn ends while the send still runs, as Pi's steered turn
+            await send(model, "mcp", ["1"], call_id="R")  # settles alone or agy ends a turn with a command open.
+            uuids = ["walk-steered"] if end == "pi" else sorted(c.pending_turns)
+            c.pending_turns.update(uuids)
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": uuids, "result": "",
+                                        "terminal_reason": "completed",
+                                        **({"turn_goes_on": True} if end == "pi" else {"running": ["R"]})}]))
+            await settle_all()
+            await outcome(model, 0, "land")
+            if c.strike_notes:
+                return f"a send that ran past a result lost its names: {c.strike_notes}"
+
+        def sub_call(call_id):  # A subagent's send under call_id, with no Closes line.
+            return iter([{"type": "assistant", "parent_tool_use_id": "agent-1", "message": {"content": [
+                {"type": "tool_use", "id": call_id, "name": "mcp__t3__t3_thread_send",
+                 "input": {"threadId": T, "environmentId": "env-oak", "message": "Sub work."}}]}}])
+
+        async def sub_collision(model, order):  # A subagent's call and the main agent's under one id: nothing closes.
+            if order == "subagent first":
+                owner_turn()
+                await _walk_agent(c, sub_call("Z"))
+                model["seen"].add("Z")
+            await send(model, "mcp", ["1"], owner=None if order == "subagent first" else True, call_id="Z")
+            if order == "main first":
+                await _walk_agent(c, sub_call("Z"))
+            if order == "subagent's result":  # The subagent's result under the main call's id, then the main one's.
+                await _walk_agent(c, iter([{"type": "user", "parent_tool_use_id": "agent-1", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "Z", "content": json.dumps(landed_in(T, count[0])),
+                     "is_error": False}]}}]))
+            await _walk_agent(c, answered(landed_in(T, count[0]), "Z"))
+            await settle_all()
+            model["sends"].clear()
+            if not said("Two calls used the one id Z"):
+                return f"a subagent's call under the main agent's id was not told: {c.strike_notes}"
 
         async def landed_nowhere(model):  # A landed result that names no thread cannot show where it landed.
             await send(model, "mcp", ["1"])
@@ -8818,7 +8875,14 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             "a thread-less item named": threadless,
             "shell commands in several shapes": shell_shapes,
             "a note queued as a turn takes the notes": note_race,
-            "Antigravity's declined call and its twin": declined_twin,
+            "Antigravity's declined call, then its twin": lambda m: declined_twin(m, False),
+            "Antigravity's twin, then the declined call's result": lambda m: declined_twin(m, True),
+            "the next agent turn reuses an id while the owner's next request waits": renumbered,
+            "Pi settles a steered turn alone while a named send runs": lambda m: still_running(m, "pi"),
+            "agy ends its turn while a named send runs": lambda m: still_running(m, "agy"),
+            "a subagent's call, then the main agent's, under one id": lambda m: sub_collision(m, "subagent first"),
+            "the main agent's call, then a subagent's, under one id": lambda m: sub_collision(m, "main first"),
+            "a subagent's result under the main agent's call id": lambda m: sub_collision(m, "subagent's result"),
             **{f"3 a reused {prior} key, then {variant}": (lambda prior, variant: lambda m: reuse(m, prior, variant))(
                 prior, variant) for prior in ("landed", "failed", "missing", "unknown", "pending", "superseded",
                                               "pruned") for variant in ("owner", "nothing", "own")},
