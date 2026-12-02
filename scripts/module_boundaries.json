@@ -26,6 +26,7 @@
       "desktop/speech.py",
       "desktop/turn_end.py",
       "desktop/memory.py",
+      "desktop/reflect.py",
       "desktop/media.py"
     ],
     "platform": [

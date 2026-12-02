@@ -998,15 +998,17 @@ def _run_codex_dream(codex_exe, saved, mem_dir, prompt_text, timeout=DREAM_TIMEO
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def build_agent_command(saved=None):
-    """Return (argv, skip_reason) for the configured non-interactive agent."""
+def build_agent_command(saved=None, folder=None):
+    """Return (argv, skip_reason) for the configured non-interactive agent. folder is the one Pi's guard confines the
+    run to: the memory folder by default, or the reflection's folder."""
     saved = settings.read_settings()[0] if saved is None else saved
     agent = saved.get("agent", "claude")
     if agent == "pi":  # One print-mode run with no session, none of the person's extensions, and the dream guard.
         exe = desk.find_tool("pi")
         if not exe:
             return None, "Skipped dream: pi is not installed."
-        guard = [desk.python3_exe(), "-I", str(Path(__file__).resolve()), "dream-guard", os.path.realpath(memory_dir())]
+        guard = [desk.python3_exe(), "-I", str(Path(__file__).resolve()), "dream-guard",
+                 os.path.realpath(folder or memory_dir())]
         cmd = ["env", f"ROOK_DREAM_GUARD={json.dumps(guard)}", exe, "-p", "--no-session", "--no-extensions",
                "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-mcp",
                "--tools", "read,write,edit,find,ls", "-e", str(Path(__file__).with_name("pi_dream_guard.ts"))]

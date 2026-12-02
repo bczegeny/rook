@@ -190,6 +190,9 @@ relay.py daily-restart      Restart the running Rook once Rook is idle and the n
 relay.py remember TEXT      Append one fact and why to Rook's own memory/incoming.jsonl and return at once.
 relay.py dream              Tidy Rook's own memory from incoming.jsonl and new turns. Skips shared mode and
                             empty nights. Backs up the memory folder (keeping seven) before running the agent.
+relay.py reflect            Run the nightly reflection by hand: one agent pass over Rook's turns since the last pass,
+                            and at least the last day, which writes a short brief and keeps a ledger. Prints where
+                            the brief is. relay.py daily-restart runs it each night and adds the brief to its note.
 relay.py memory install-shared
                             Install Rook's vendored shared memory system into ~/.agents/, merge SessionStart
                             hooks, add the git ignore line, enable agent-dream.timer, and move Rook's notes.
@@ -2582,6 +2585,25 @@ def restore_stop_signals(previous):
         signal.signal(sig, handler)
 DAILY_NOTE = ("The daily restart after the nightly dream. Your code did not change. Your memory notes may be new, "
               "so read the ones that relate before you answer from memory.")
+REFLECTION_NOTE = (f"Below is last night's reflection on your own work, from one agent pass over your turns. If one "
+                   f"or two items are worth {OWNER}'s time, offer them in a sentence each within your report. When "
+                   "none are, say nothing of it. You change no skill or prompt by yourself: an item "
+                   f"{OWNER} accepts goes to a build thread like any other work. The brief and its ledger live in "
+                   "{}.")
+
+
+def daily_note():
+    """The daily restart note: DAILY_NOTE, and last night's reflection when its pass wrote a brief. Any failure of the
+    pass prints one line and leaves the note as DAILY_NOTE, so the restart goes on."""
+    import reflect  # Loads only for the daily restart and its own command.
+    try:
+        ok, message = reflect.run()
+        utter(message, file=sys.stdout if ok else sys.stderr, flush=True)
+        if ok and (brief := reflect.brief_text()):
+            return f"{DAILY_NOTE}\n\n{settings.render(REFLECTION_NOTE.format(reflect.folder()))}\n\n{brief}"
+    except Exception as error:
+        utter(" ".join(f"Reflection failed: {type(error).__name__}: {error}".split()), file=sys.stderr, flush=True)
+    return DAILY_NOTE
 
 
 def unit_state(unit):
@@ -2688,6 +2710,7 @@ def daily_restart():
         ok, message = memory.run_dream()
         if message:
             print(message, file=sys.stdout if ok else sys.stderr, flush=True)
+    note = daily_note()
     token = f"daily-{os.getpid()}-{time.time_ns()}"
     granted_token = None
     prior_signals = install_stop_signals()
@@ -2715,7 +2738,7 @@ def daily_restart():
             print("The dream is still running." if dreaming else "Rook is busy.",
                   f"Trying again in {span(DAILY_RETRY_SECONDS)}.", flush=True)
             time.sleep(DAILY_RETRY_SECONDS)
-        write_note(DAILY_NOTE)
+        write_note(note)
         # try-restart restarts Rook only while it runs, so a Rook stopped meanwhile stays stopped.
         if desk.IS_MAC:
             rc, detail = desk.service_restart(try_only=True)
@@ -3455,6 +3478,17 @@ def dream_command(argv):
     print(message)
 
 
+def reflect_command(argv):
+    """Run one nightly reflection pass by hand."""
+    if argv:
+        leave("Usage: relay.py reflect")
+    import reflect  # Loads only for its own command.
+    ok, message = reflect.run()
+    if not ok:
+        leave(message)
+    utter(message)
+
+
 def memory_command(argv):
     """Install or remove Rook's vendored shared memory system."""
     if argv == ["install-shared"]:
@@ -3487,6 +3521,8 @@ def main():
         return remember_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "dream":
         return dream_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "reflect":
+        return reflect_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "herdr":
         return herdr_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "pi":
