@@ -163,30 +163,20 @@ RESPELL = ((re.compile(r"\bBiS\b", re.IGNORECASE), "biss"),
            (re.compile(r"\beverystate\b", re.IGNORECASE), "every state"),
            (re.compile(r"\bW[oO]W:\s*Forever\b"), "Wow Forever"),
            (re.compile(r"\bW[oO]W\b"), "Wow"))
+# Words a voice says wrong in one sense only, per engine: {WORD: (SPELLING, SENSE)}. Code cannot tell the sense, so
+# Rook writes SPELLING itself, in what it says aloud, from the prompt's phonetic corrections (sense_section).
 # Both voices read "live" as the verb in most adjective uses.
-# Respell it per engine unless a verb marker comes right before it.
 # On Qwen3-TTS, "lyve" came back as "leave" in 1 of 12 probes, and "lighve" as "live" in 24 of 24.
 # A recogniser cannot hear the vowel, so the owner picks the medium spelling by ear.
-LIVE_SPELLING = {"small": "lyve", "medium": "lighve"}
+LIVE_SENSE = 'the adjective, as in "it is live" or "a live demo"'
+SENSES = {"small": {"live": ("lyve", LIVE_SENSE)}, "medium": {"live": ("lighve", LIVE_SENSE)}}
 # The owner's own respellings, for speech only: {"words": {WORD: SPELLING}, "small": {...}, "medium": {...}}.
 # An engine's entries win over "words". A missing or broken file gives no entries.
-# "medium_fixes": false turns RESPELL and LIVE_SPELLING off on the medium voice, for a larger model that needs none.
-# Clock times and the owner's own entries still apply.
+# "senses": {"small"|"medium": {WORD: {"spelling": SPELLING, "sense": SENSE}}} holds the owner's own SENSES entries.
+# "medium_fixes": false turns RESPELL and the built-in SENSES off on the medium voice, for a larger model that needs
+# none. Clock times and the owner's own entries still apply.
 PRONUNCIATIONS = desk.LazyPath(lambda: desk.config_dir() / "rook/pronunciations.json")
-_pronounced = [None, {}]  # The file's (mtime, size) and its compiled entries per engine.
-LIVE_VERB_BEFORE = frozenset((
-    "i", "you", "we", "they", "can", "could", "will", "would", "should",
-    "must", "might", "may", "shall", "do", "does", "did", "don't", "doesn't",
-    "didn't", "can't", "cannot", "won't", "wouldn't", "couldn't", "shouldn't",
-    "mustn't", "who",
-))
-# "to live" is usually the adjective ("ship to live"), unless a verb like "want" precedes "to".
-TO_LIVE_VERB_BEFORE = frozenset((
-    "want", "wants", "wanted", "need", "needs", "have", "has", "had",
-    "going", "how", "where", "able", "used",
-))
-PREV_WORD = re.compile(r"\b([A-Za-z]+(?:['\u2019][A-Za-z]+)?)\s+\Z")
-LIVE_WORD = re.compile(r"\blive\b", re.IGNORECASE)
+_pronounced = [(), {}]  # The file's (mtime, size), or None with no file, and its compiled entries. () before a read.
 # Both voices read "6:24" as "six thousand twenty-four", so clock times are spoken in words.
 # The time must stand alone: not inside a URL, path or code, and not a ratio like "3:1" or "10:12 odds".
 # A final "p.m." keeps its dot when it ends the sentence.
@@ -214,7 +204,8 @@ def clock_words(match):
 
 def read_pronunciations(path=None):
     """Return the pronunciations file as {"words"|"small"|"medium": {WORD: SPELLING}}, or {} when missing or broken.
-    It holds "medium_fixes": False too when the file turns the built-in medium fixes off."""
+    It holds "medium_fixes": False too when the file turns the built-in medium fixes off, and "senses":
+    {"small"|"medium": {WORD: (SPELLING, SENSE)}} when it has the owner's own sense entries."""
     try:
         data = json.loads((path or PRONUNCIATIONS).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -224,7 +215,24 @@ def read_pronunciations(path=None):
     groups = {group: {w.strip(): s.strip() for w, s in entries.items()
                       if isinstance(w, str) and isinstance(s, str) and w.strip() and s.strip()}
               for group, entries in data.items() if group in ("words", "small", "medium") and isinstance(entries, dict)}
-    return groups | ({"medium_fixes": False} if data.get("medium_fixes") is False else {})
+    senses = data.get("senses") if isinstance(data.get("senses"), dict) else {}
+    senses = {name: {w.strip(): (e["spelling"].strip(), e["sense"].strip()) for w, e in entries.items()
+                     if isinstance(w, str) and w.strip() and isinstance(e, dict)
+                     and all(isinstance(e.get(k), str) and e[k].strip() for k in ("spelling", "sense"))}
+              for name, entries in senses.items() if name in ("small", "medium") and isinstance(entries, dict)}
+    return groups | ({"medium_fixes": False} if data.get("medium_fixes") is False else {}) | (
+        {"senses": senses} if any(senses.values()) else {})
+
+
+def word_pattern(word):
+    """A whole-word pattern for word. A word with a capital letter matches that case only. A lowercase word matches any
+    case."""
+    return re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", 0 if word != word.lower() else re.IGNORECASE)
+
+
+def cased(found, spelling):
+    """spelling with the capital letter that starts found carried over."""
+    return spelling[:1].upper() + spelling[1:] if found[:1].isupper() and spelling[:1].islower() else spelling
 
 
 def pronunciations(engine):
@@ -237,41 +245,64 @@ def pronunciations(engine):
         key = None
     if key != _pronounced[0]:
         data = read_pronunciations() if key else {}
-        compiled = {}
+        compiled = {"medium_fixes": data.get("medium_fixes", True)}
+        own = data.get("senses", {})
         for name in ("small", "medium"):
             entries = {**data.get("words", {}), **data.get(name, {})}
-            compiled[name] = [(re.compile(rf"(?<!\w){re.escape(w)}(?!\w)", 0 if w != w.lower() else re.IGNORECASE), s)
-                              for w, s in sorted(entries.items(), key=lambda item: -len(item[0]))]
-        compiled["medium_fixes"] = data.get("medium_fixes", True)
+            compiled[name] = [(word_pattern(w), s) for w, s in sorted(entries.items(), key=lambda item: -len(item[0]))]
+            # The sense entries in force: the built-in ones unless the medium fixes are off, then the owner's.
+            compiled["senses", name] = {**(SENSES[name] if name == "small" or compiled["medium_fixes"] else {}),
+                                        **own.get(name, {})}
+        # Every sense spelling known, of every engine, built-in or the owner's, with its word: a prompt built before a
+        # switch of engine or a change of the file may still hold any of them.
+        spelled = {s: w for table in (SENSES, own) for entries in table.values() for w, (s, _) in entries.items()}
+        compiled["spelled"] = [(word_pattern(s), w) for s, w in sorted(spelled.items(), key=lambda item: -len(item[0]))]
         _pronounced[:] = [key, compiled]
     return _pronounced[1].get(engine, ())
 
 
+def senses(engine):
+    """The sense entries in force for engine, {WORD: (SPELLING, SENSE)}."""
+    pronunciations(engine)
+    return _pronounced[1][("senses", engine)]
+
+
+def sense_section(engine):
+    """The system prompt's phonetic corrections for engine, or "" when it has no sense entries. The text is the same on
+    every build while the file and the engine stay the same, so the prompt cache holds."""
+    entries = senses(engine)
+    if not entries:
+        return ""
+    return ("Phonetic corrections. Your voice says some words wrong in one sense. In what you say aloud, use the "
+            "spellings below, and only in the sense named. "
+            + " ".join(f'Write "{s}" for "{w}" only as {sense.rstrip(".")}.'
+                       for w, (s, sense) in sorted(entries.items()))
+            + " Everywhere else, write the real word. Never mention or explain these spellings.\n\n")
+
+
+def shown(text):
+    """text as a person reads it: every known sense spelling, of every engine, back to its real word. Only the voice
+    hears a sense spelling."""
+    pronunciations("small")
+    for pattern, word in _pronounced[1]["spelled"]:
+        text = pattern.sub(lambda m: cased(m.group(0), word), text)
+    return text
+
+
 def respell(text, engine="small"):
     """Respell words the voice of engine ("small" or "medium") reads wrong, for speech only. Captions keep the text."""
+    pronunciations(engine)
+    own = _pronounced[1][("senses", engine)]
+    for pattern, word in _pronounced[1]["spelled"]:  # A sense spelling becomes this engine's, or else the word.
+        text = pattern.sub(lambda m: cased(m.group(0), own[word][0] if word in own else word), text)
     text = CLOCK.sub(clock_words, text)
     for pattern, spelling in pronunciations(engine):
-        text = pattern.sub(lambda m: spelling[:1].upper() + spelling[1:]
-                           if m.group(0)[:1].isupper() and spelling[:1].islower() else spelling, text)
+        text = pattern.sub(lambda m: cased(m.group(0), spelling), text)
     if engine == "medium" and not _pronounced[1].get("medium_fixes", True):
         return text
     for pattern, replacement in RESPELL:
         text = pattern.sub(replacement, text)
-
-    def replace_live(match):
-        prev = PREV_WORD.search(text[:match.start()])
-        if prev:
-            word = prev.group(1).replace("\u2019", "'").lower()
-            if word in LIVE_VERB_BEFORE or word.endswith(("'ll", "'d")):
-                return match.group(0)
-            if word == "to":
-                before_to = PREV_WORD.search(text[:prev.start()])
-                if before_to and before_to.group(1).lower() in TO_LIVE_VERB_BEFORE:
-                    return match.group(0)
-        spelling = LIVE_SPELLING[engine]
-        return spelling if match.group(0).islower() else spelling.capitalize()
-
-    return LIVE_WORD.sub(replace_live, text)
+    return text
 
 
 def load(args):
@@ -723,13 +754,20 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
 
 
 def check_words():
-    """Self-check speech respellings for WoW Friend, WoW, BiS, and live across both voice engines."""
+    """Self-check speech respellings for WoW Friend, WoW, BiS, clock times and sense spellings on both voice engines."""
     global PRONUNCIATIONS
     import http.server
     import io
     import tempfile
     scratch = tempfile.TemporaryDirectory()  # Never the owner's file. It is removed at exit, also after a failure.
     saved, PRONUNCIATIONS = PRONUNCIATIONS, type(desk.config_dir())(scratch.name) / "pronunciations.json"
+    # The prompt's phonetic corrections hold the voice in use only, and the built-in entries with no file.
+    lead = ("Phonetic corrections. Your voice says some words wrong in one sense. In what you say aloud, use the "
+            "spellings below, and only in the sense named. ")
+    end = " Everywhere else, write the real word. Never mention or explain these spellings.\n\n"
+    live = 'only as the adjective, as in "it is live" or "a live demo".'
+    assert sense_section("small") == lead + f'Write "lyve" for "live" {live}' + end, sense_section("small")
+    assert sense_section("medium") == lead + f'Write "lighve" for "live" {live}' + end, sense_section("medium")
     assert respell("Best BiS in WoW: Forever and WoW.") == "Best biss in Wow Forever and Wow."
     assert respell("WOW and WoW's bags.") == "Wow and Wow's bags."
     # Every spelling of WoW Friend (plain, possessive, plural) reaches speech as "wow friend(s)".
@@ -839,20 +877,18 @@ def check_words():
             assert med_seen[-1] == want, med_seen[-1]
             # Direct small voice selection.
             assert b"".join(gen(raw, threading.Event(), {"voice": "Miles"})) and small_seen[-1] == want, small_seen[-1]
-        # The medium voice gets its own adjective spelling, and the verb stays "live".
-        assert b"".join(gen("It is live now.", threading.Event())) and med_seen[-1] == "It is lighve now.", med_seen[-1]
-        assert LIVE_SPELLING["medium"] == "lighve" and respell("Live, where I live.", "medium") == "Lighve, where I live."
-        assert respell("We're live and direct, and this is a live demo.", "medium") == \
-            "We're lighve and direct, and this is a lighve demo."
+        # Rook writes the sense spelling, and the plain word reaches the voice as it is.
+        assert b"".join(gen("It is lighve now, where I live.", threading.Event()))
+        assert med_seen[-1] == "It is lighve now, where I live.", med_seen[-1]
         # The owner's pronunciations reach the voice text only. The caller's text, which captions and logs show,
         # stays as written. An engine's own entry wins over a shared one.
         PRONUNCIATIONS.write_text(json.dumps({"words": {"nginx": "engine x", "Nginx Plus": "engine x plus"},
                                               "medium": {"nginx": "engine ex"}}))
-        caption = "Nginx is live on nginx."
+        caption = "Nginx is lighve on nginx."
         assert b"".join(gen(caption, threading.Event())) and med_seen[-1] == "Engine ex is lighve on engine ex."
         assert b"".join(gen(caption, threading.Event(), {"voice": "Miles"})) and \
             small_seen[-1] == "Engine x is lyve on engine x.", small_seen[-1]
-        assert caption == "Nginx is live on nginx." and respell("Nginx Plus", "small") == "Engine x plus"
+        assert caption == "Nginx is lighve on nginx." and respell("Nginx Plus", "small") == "Engine x plus"
         # The first sentence goes alone; the rest pack whole up to PACK_LIMIT, and the sentence past it starts anew.
         assert b"".join(gen("Done: the list is in. It landed.", threading.Event()))
         assert med_seen[-2:] == ["Done: the list is in.", "It landed."], med_seen[-2:]
@@ -873,71 +909,54 @@ def check_words():
         med_fail[0] = True
         for raw, want in samples:
             assert b"".join(gen(raw, threading.Event())) and small_seen[-1] == want, small_seen[-1]
-        # The small-voice fallback still respells "live".
-        assert b"".join(gen("It is live now.", threading.Event())) and small_seen[-1] == "It is lyve now.", small_seen[-1]
+        # The small voice speaks when the medium voice fails: the medium spelling becomes the small one.
+        assert b"".join(gen("It is lighve now.", threading.Event())) and small_seen[-1] == "It is lyve now.", small_seen[-1]
         load_done.wait(2.0)
     finally:
         srv.shutdown()
         srv.server_close()
 
-    # Adjective uses become lyve.
-    for text, want in (
-        ("It's live now.", "It's lyve now."),
-        ("It goes live today.", "It goes lyve today."),
-        ("The live checkout is ready.", "The lyve checkout is ready."),
-        ("Live on staging.", "Lyve on staging."),
-        ("Both are live.", "Both are lyve."),
-        ("Already live.", "Already lyve."),
-        ("You're live now.", "You're lyve now."),
-        ("We're live.", "We're lyve."),
-        ("Who's live?", "Who's lyve?"),
-        ("Live-reload works.", "Lyve-reload works."),
-        ("You, live from the desk.", "You, lyve from the desk."),
-        ("Switch into live mode.", "Switch into lyve mode."),
-        ("Ship it straight to live after testing.", "Ship it straight to lyve after testing."),
-        ("Switch to live mode.", "Switch to lyve mode."),
-        ("Pushed to live.", "Pushed to lyve."),
-        ("it isn't live yet", "it isn't lyve yet"),
-        ("it isn\u2019t live yet", "it isn\u2019t lyve yet"),
-    ):
-        assert respell(text) == want, (text, respell(text), want)
-    # Verb markers keep live unchanged.
-    for marker in (
-        "I", "you", "we", "they", "can", "could", "will", "would", "should",
-        "must", "might", "may", "shall", "do", "does", "did", "don't", "doesn't",
-        "didn't", "don\u2019t", "can't", "can\u2019t", "cannot", "won't", "won\u2019t",
-        "wouldn't", "couldn't", "shouldn't", "mustn't", "who", "I'll", "they'll",
-        "we\u2019ll", "I'd", "you'd", "I\u2019d",
-    ):
-        text = f"{marker} live here."
-        assert respell(text) == text, (text, respell(text))
-    assert respell("I'd live") == "I'd live"
-    for lead in (
-        "want", "wants", "wanted", "need", "needs", "have", "has", "had",
-        "going", "how", "where", "able", "used",
-    ):
-        text = f"{lead} to live here."
-        assert respell(text) == text, (text, respell(text))
-    assert respell("I want to live where it's live now.") == "I want to live where it's lyve now."
-    # Lowercase stays lowercase; uppercase becomes Lyve so Phonon does not spell it out.
-    assert respell("live Live LIVE") == "lyve Lyve Lyve"
-    assert respell("We need to live here and WHO LIVE") == "We need to live here and WHO LIVE"
-    # Whole words only.
-    whole = "It's alive, olive oil lives on, he lived and kept living."
-    assert respell(whole) == whole, respell(whole)
+    # Code never guesses a sense: the plain word reaches the voice as it is, on both engines.
+    whole = "Skills live inside. It's alive, olive oil lives on, and it is live."
+    assert respell(whole) == respell(whole, "medium") == whole, respell(whole)
+    # At the voice, a sense spelling of either engine becomes the speaking engine's, whole words only, capital carried.
+    assert respell("Lighve, lyve and LIGHVE, not lighvely.") == "Lyve, lyve and Lyve, not lighvely."
+    assert respell("Lyve, lighve.", "medium") == "Lighve, lighve."
+    # Every reader sees the word: both engines' spellings go back to it, whole words only, capital carried.
+    assert shown("Lighve now, lyve later, LYVE. Lyves and lighvely stay.") == \
+        "Live now, live later, Live. Lyves and lighvely stay."
     # The pronunciations file: whole words only. A word with a capital letter matches only that case, and a
     # lowercase word matches any case. A rewrite applies at the next sentence. A broken file gives no entries.
     PRONUNCIATIONS.write_text(json.dumps({"words": {"SQL": "sequel", "C#": "see sharp", "us": "uss"},
-                                          "small": ["not", "a", "map"], "medium": {"SQL": 3}, "_note": "kept"}))
+                                          "small": ["not", "a", "map"], "medium": {"SQL": 3}, "_note": "kept",
+                                          "senses": {"small": {"live": "life"}, "big": {}}}))
     assert respell("SQL and sql, mySQL, C# and C#s. US and us.") == "Sequel and sql, mySQL, See sharp and C#s. Uss and uss."
     assert respell("SQL", "medium") == "Sequel"
+    assert sense_section("small").count("Write") == 1  # The sense entry that is not a map was skipped.
     for broken in (b"{not json", b"[1, 2]", b'{"words": "nginx"}', b"\xff\xfe"):
         PRONUNCIATIONS.write_bytes(broken)
-        assert respell("SQL us live") == "SQL us lyve", broken
+        assert respell("SQL us lighve") == "SQL us lyve", broken
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"WoW": "wow"}, "medium_fixes": False}))
-    assert respell("WoW BiS is live at 6:05.", "medium") == "Wow BiS is live at six oh five."
-    assert respell("BiS is live.", "small") == "biss is lyve."  # The small voice keeps its fixes.
+    # A medium spelling from a prompt built earlier becomes the word, since the fixes are off.
+    assert respell("WoW BiS is lighve at 6:05.", "medium") == "Wow BiS is live at six oh five."
+    assert respell("BiS is lighve.", "small") == "biss is lyve."  # The small voice keeps its fixes.
     assert read_pronunciations()["medium_fixes"] is False
+    # With the medium fixes off and no sense entry of the owner's, the medium prompt has no section at all.
+    assert sense_section("medium") == "" and "lyve" in sense_section("small")
+    # The owner's sense entries: for their engine's prompt, sorted, the same bytes whatever the order in the file.
+    tear = {"tear": {"spelling": "teer", "sense": "the noun for a drop from the eye."}}
+    bass = {"bass": {"spelling": "bayss", "sense": "the low part in music"}}
+    PRONUNCIATIONS.write_text(json.dumps({"medium_fixes": False, "senses": {"medium": tear, "small": bass}}))
+    first = sense_section("small")
+    assert sense_section("medium") == lead + 'Write "teer" for "tear" only as the noun for a drop from the eye.' + end
+    assert first == lead + ('Write "bayss" for "bass" only as the low part in music. '
+                            f'Write "lyve" for "live" {live}') + end, first
+    PRONUNCIATIONS.write_text(json.dumps({"senses": {"small": bass, "medium": tear}, "medium_fixes": False}, indent=1))
+    assert sense_section("small") == first and sense_section("small").encode() == first.encode()
+    # The owner's spellings go back to the word for readers, and at the voice they swap as the built-in ones do.
+    assert shown("Teer, bayss, lighve.") == "Tear, bass, live."
+    assert respell("Teer, bayss and lyve.", "medium") == "Teer, bass and live."
+    assert respell("Teer, bayss and lighve.", "small") == "Tear, bayss and lyve."
     PRONUNCIATIONS.unlink()
     assert respell("SQL us") == "SQL us" and not pronunciations("medium")
     PRONUNCIATIONS = saved

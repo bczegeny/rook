@@ -90,6 +90,7 @@ import plugin_loader  # Which plugins are active, published once per agent launc
 import session  # The session for clients that attach over HTTP, such as the owner's phone.
 import relay  # The settings Rook may change itself, and their rules, shared with relay.py set.
 from render import SCENE_SECONDS  # How long the overlay keeps a scene after its turn.
+import speech  # The prompt's phonetic corrections, and their spellings turned back into words for every reader.
 import update_check  # Once a day, whether a newer Rook is on GitHub.
 import watch  # Watches the threads Rook hands work to, and says when they finish.
 import work  # The work list: each of the owner's wishes, where it is, and what it waits on.
@@ -3093,6 +3094,7 @@ class Companion:
                                                                "words, such as \"Your phone's in.\"")))
 
     def show(self, state, **fields):
+        fields = {key: speech.shown(value) if isinstance(value, str) else value for key, value in fields.items()}
         if self.replay_rec is not None and (state == "speaking" or "activity" in fields or "send" in fields):
             self.replay_note("show", (state, fields))
         if state == "thinking":  # A turn the owner did not ask for thinks quietly: the overlay stays at rest until speech.
@@ -3124,7 +3126,8 @@ class Companion:
 
     def log(self, event, **fields):
         row = {"at": datetime.now(timezone.utc).isoformat(), "session": self.session,
-               "event": event, **fields}
+               "event": event, **{key: speech.shown(value) if isinstance(value, str) else value
+                                  for key, value in fields.items()}}
         try:
             STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
@@ -3197,7 +3200,10 @@ class Companion:
             return self.name_skills(relay.settings.render(text))
         if self.game:  # The one skill name in the game's turn lines, as this agent lists it.
             self.game.SKILL = self.name_skills("rook:wow")
-        self.assistant_name = me = relay.read_settings()[0].get("assistant_name", relay.settings.ASSISTANT)
+        saved = relay.read_settings()[0]
+        self.assistant_name = me = saved.get("assistant_name", relay.settings.ASSISTANT)
+        # The voice in use, as relay.py pronounce reads it, gets its phonetic corrections in the prompt.
+        engine = "medium" if saved.get("voice_engine") == "medium" and relay.medium_voice_url(saved) else "small"
         prompt = (render(f"You are {me}, a voice assistant that lives on {OWNER}'s "
                   + (_slot("identity_desktop") or "desktop") + ". "
                   "You run as a full Claude Code session with real access to this "
@@ -3369,7 +3375,8 @@ class Companion:
                   "and natural contractions. Put a comma or a full stop where a speaker would pause. "
                   "Use a question mark or an exclamation mark only when you mean it. Write numbers, "
                   "paths, commands, and key names the way a person says them aloud. Leave out symbols, "
-                  "abbreviations, and brackets.\n\n"
+                  "abbreviations, and brackets.\n\n")
+                  + speech.sense_section(engine) + render(  # The owner's sense entries pass as they are.
                   "Reply in two parts. Start with the spoken answer: one paragraph of two to four "
                   "short, plain sentences, or up to about six when the content needs them, such as a thread's "
                   "question with its options or a summary of work. It has no markdown, lists, links, code, exact commands, or "
@@ -4059,8 +4066,8 @@ class Companion:
                          first_speech=self.first_speech, failure=failed or None)
                 for turn in completed:  # A typed request waits for its own answer.
                     if (waiter := self.waiters.pop(turn, None)) and not waiter.done():
-                        waiter.set_result({"ok": not message.get("is_error"), "answer": answer,
-                                           "spoken": spoken_lead(answer) if answer else ""})
+                        waiter.set_result({"ok": not message.get("is_error"), "answer": speech.shown(answer),
+                                           "spoken": speech.shown(spoken_lead(answer)) if answer else ""})
                 self.journal_write("clear_wait", None, None, None, list(completed))
                 # An answer with nothing to say aloud uses its own news up untold. Any other answer the owner does not
                 # hear to its end, such as one his own words cut off, gives its news back to be told again.
@@ -7853,7 +7860,7 @@ class Companion:
     def recorded(self, name, args):
         """Run one record write now. A failure writes one journal line per outage, with no request text."""
         try:
-            result = getattr(self.journal, name)(*args)
+            result = getattr(self.journal, name)(*(speech.shown(arg) if isinstance(arg, str) else arg for arg in args))
         except Exception as exc:
             if not self.journal_down:
                 print(f"rook: the request record failed in {name}: {type(exc).__name__}", file=sys.stderr)

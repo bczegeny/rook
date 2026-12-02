@@ -4713,12 +4713,30 @@ def check_speech():
         speech.PRONUNCIATIONS.parent.mkdir(parents=True, exist_ok=True)
         speech.PRONUNCIATIONS.write_text('{"words": {"nginx": "engine x"}}')
         try:
-            written = "Nginx is live."
+            written = "Nginx is lighve."
             sp, _, _, resp = await stream_answer(written, [written])
             assert [m["text"] for _, m in sp] == [written] and resp["spoken"] == written, (sp, resp)
             assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lighve."
         finally:
             speech.PRONUNCIATIONS.unlink()
+        # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.
+        shown_to, recorded = [], []
+        c = Companion.__new__(Companion)
+        c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", matt_turn=True, journal_down=False,
+                          overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=shown_to.append)),
+                          journal=SimpleNamespace(answer=lambda turns, text: recorded.append(text)))
+        Companion.show(c, "result", details="It is Lighve now.", level=0.5)
+        Companion.recorded(c, "answer", (["t1"], "It is lyve now."))
+        log_path = STATE / "turns.jsonl"
+        assert str(log_path).startswith(CHECK_SCRATCH.name), log_path  # Never the owner's log.
+        Companion.log(c, "response", text="It is lighve, where I live.", turns=["t1"])
+        logged = [json.loads(line) for line in log_path.read_text().splitlines()][-1]
+        assert json.loads(shown_to[-1])["details"] == "It is Live now." and recorded == ["It is live now."], shown_to
+        assert logged["text"] == "It is live, where I live." and logged["turns"] == ["t1"], logged
+        phone = session.PhoneSession.__new__(session.PhoneSession)
+        phone.subscribers, phone.publish = [None], lambda event: shown_to.append(event)
+        session.PhoneSession.live(phone, "speech", {"turn": "t1", "text": "Lighve now."})
+        assert shown_to[-1].data == {"turn": "t1", "text": "Live now.", "live": True}, shown_to[-1]
         speech.check_words()
 
         # 18. Opt-in spoken thoughts and between-tool beats: sanitization, prompt rule, freshness backpressure, and isolation.

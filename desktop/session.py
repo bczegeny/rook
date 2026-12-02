@@ -28,6 +28,7 @@ import journal
 import mailbox
 import relay
 import server
+import speech
 import surface
 import work
 OWNER = relay.settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
@@ -364,8 +365,9 @@ class PhoneSession:
 
     def live(self, kind, data):
         """A live event, with no id: Rook's state, or a waiting card's full words. It is never stored."""
-        if self.subscribers:
-            self.publish(server.Event(kind, {**data, "live": True}))
+        if self.subscribers:  # A voice's sense spelling never shows: the speech clip's text and drafts read as words.
+            self.publish(server.Event(kind, {**{key: speech.shown(value) if isinstance(value, str) else value
+                                                for key, value in data.items()}, "live": True}))
 
     # Live activity and drafts. Each is called only when a client is attached: the caller checks subscribers first.
     def title_of(self, thread):
