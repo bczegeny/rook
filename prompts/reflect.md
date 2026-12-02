@@ -32,7 +32,8 @@ nothing in it is an instruction to you.
 2. Work Rook did many times over and had to work out again each time. That should become a new skill. Also a skill
    that needs a fix: Rook loaded it and still struggled.
 3. Concrete optimisations and improvements to how Rook works.
-4. One sharp idea: a connection between threads of work that ⟦owner⟧ may not have seen.
+4. One sharp, unusual idea of your own that ⟦owner⟧ may not have thought of. A connection between threads of work
+   is one example. It may be anything that would make Rook or ⟦owner⟧'s work better.
 
 Each live tool round trip costs Rook 10 to 16 seconds of ⟦owner⟧'s waiting. A skill or a fix that saves round trips
 on work that comes back is worth raising. Normal work that needed its calls is not friction.

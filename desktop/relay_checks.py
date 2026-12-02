@@ -2152,11 +2152,14 @@ def check():
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
 
-            def run_ctl(args, *, rook_agent=False, state=None):
+            def run_ctl(args, *, rook_agent=False, state=None, agent=None):
                 env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
                 env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(state or plain_state),
                            XDG_DATA_HOME=str(Path(folder) / "data"),
-                           PATH=f"{fake_sys_bin}:{env.get('PATH', '')}")
+                           PATH=f"{fake_sys_bin}:{env.get('PATH', '')}",
+                           # daily-restart's reflection runs this stand-in, never a real agent.
+                           ROOK_DREAM_COMMAND=agent or f"{sys.executable} -c 'import sys; sys.stdin.read()'")
+                assert env["ROOK_DREAM_COMMAND"].startswith(sys.executable), env["ROOK_DREAM_COMMAND"]
                 if rook_agent:
                     env["ROOK_AGENT"] = "1"
                 return subprocess.run([sys.executable, str(SCRIPT), *args], text=True, capture_output=True, env=env)
@@ -2202,6 +2205,22 @@ def check():
                 day_fail = run_ctl(["daily-restart"])
                 assert day_fail.returncode != 0 and "boom" in day_fail.stderr and len(mode["cancels"]) == 1, (day_fail.stderr, mode["cancels"])
                 sys_fail.unlink()
+                # A pass that writes a brief: the restart note is DAILY_NOTE, the reflection paragraph and the brief whole.
+                import journal
+                brief_state = Path(folder) / "brief-state"
+                record = journal.Journal(brief_state / "rook/mailbox.db").open()
+                record.accept("b1", "s1", "spoken", "Check the dashboards build.")
+                record.conn.close()
+                long_brief = "- Friction: the dashboards build took four calls on 2 turns. " * 250 + "END"
+                writer = Path(folder) / "brief-agent.py"
+                writer.write_text(f"import sys\nsys.stdin.read()\nopen('brief.md', 'w').write({long_brief!r})\n")
+                (rt_dir / "rook-restart-note").unlink(missing_ok=True)
+                day_brief = run_ctl(["daily-restart"], state=brief_state, agent=f"{sys.executable} {writer}")
+                assert day_brief.returncode == 0 and "Restarted Rook for the day." in day_brief.stdout, \
+                    (day_brief.stdout, day_brief.stderr)
+                paragraph = settings.render(REFLECTION_NOTE.format(brief_state / "rook/reflection"))
+                assert (rt_dir / "rook-restart-note").read_text() == f"{DAILY_NOTE}\n\n{paragraph}\n\n{long_brief}"
+                (rt_dir / "rook-restart-note").unlink()
 
                 # Progress lines print at most once a minute, checked with a fake clock.
                 import contextlib

@@ -119,7 +119,8 @@ def _work_md(since):
         entries = work.load()["entries"]
     except work.Unreadable as error:
         return f"# Rook's work list\n\n{error}\n"
-    kept = [{key: when(value) if key in WORK_TIMES and isinstance(value, (int, float)) and value is not True else value
+    kept = [{key: when(value) if key in WORK_TIMES and isinstance(value, (int, float))
+             and not isinstance(value, bool) else value
              for key, value in e.items()} for e in entries if work.is_open(e) or (e.get("changed") or 0) >= since]
     return (f"# Rook's work list: the entries still open and those changed since {when(since)}\n\n"
             f"{len(kept)} entries.\n\n"
@@ -138,20 +139,47 @@ def _description(text):
     return ""
 
 
-def _skills(target):
-    """Copy every SKILL.md Rook can load, Rook's own and the owner's, into target, with an index."""
+def _wow_active():
+    """Whether the running Rook started with --wow, read from its start record and its command line."""
+    import restart_needs
+    try:
+        pid = int(restart_needs.started()["pid"])
+        return b"--wow" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, TypeError, ValueError, KeyError):  # No running Rook, or no /proc, as on a Mac.
+        return False
+
+
+def _skill_sources():
+    """Each skills folder Rook can load, with its kind, from the code a running Rook uses. It only reads:
+    harness.plugin_user_skills() would write in the live Rook's runtime folder, so the user plugins' folders are read
+    as plugin_loader names them."""
     import harness  # Loads only for a pass.
+    import plugin_loader
+    return ([("built in", Path(folder)) for folder in harness.skill_sources(wow=_wow_active())]
+            + [("a user plugin's", Path(folder)) for folder in plugin_loader.skill_dirs()[1]]
+            + [("the owner's own", harness.rook_skills_dir())])
+
+
+def _skills(target):
+    """Copy every skill Rook can load into target, each with all its Markdown files and sub-folders, and an index
+    that lists each skill once."""
     memory._ensure_private_dir(target)
-    index = ["# Skills Rook can load\n"]
-    for label, source in (("rook", memory.ROOT / "skills"), ("own", harness.rook_skills_dir())):
-        for skill in sorted(source.glob("*/SKILL.md")) if source.is_dir() else ():
-            text = skill.read_text(errors="replace")
-            copy = Path(label) / f"{skill.parent.name}.md"
-            memory._write_private_atomic(target / copy, text)
-            kind = "built in" if label == "rook" else "the owner's own"
-            index.append(f"- {skill.parent.name} ({kind}): "
-                         f"{_description(text)} Source: {skill}. Size: {skill.stat().st_size} bytes. "
-                         f"Copy: skills/{copy}.")
+    index, done = ["# Skills Rook can load\n"], set()
+    for kind, source in _skill_sources():
+        for skill_md in sorted(source.glob("*/SKILL.md")) if source.is_dir() else ():
+            skill = skill_md.parent
+            if skill.resolve() in done:
+                continue
+            done.add(skill.resolve())
+            copy, number = target / skill.name, 2
+            while copy.exists():  # Two sources may hold skills of one name.
+                copy, number = target / f"{skill.name}-{number}", number + 1
+            files = [file for file in sorted(skill.rglob("*.md")) if file.is_file()]
+            for file in files:
+                memory._write_private_atomic(copy / file.relative_to(skill), file.read_text(errors="replace"))
+            index.append(f"- {skill.name} ({kind}): {_description(skill_md.read_text(errors='replace'))} "
+                         f"Source: {skill}. SKILL.md: {skill_md.stat().st_size} bytes. Copy: skills/{copy.name}/, "
+                         f"with {', '.join(str(file.relative_to(skill)) for file in files)}.")
     memory._write_private_atomic(target / "index.md", "\n".join(index) + "\n")
 
 
@@ -180,12 +208,21 @@ def _filled(path):
         return False
 
 
+def _in_check():
+    """Whether this runs inside a self-check: under scripts/release-checks, or with its state in a check's scratch."""
+    state = Path(os.path.realpath(desk.state_dir()))
+    return bool(os.environ.get("ROOK_RELEASE_CHECKS_CAPPED")) or any(
+        (folder / desk.CHECK_SCRATCH_MARK).is_file() for folder in (state, *state.parents))
+
+
 def _run_agent(where, prompt_text, timeout):
     """One run of the agent Rook uses, in where, as memory.run_dream starts its run. Return (ok, problem, output):
     problem names the failure in Rook's own words, and output is what the agent or its runner said, which may hold
     the owner's words, or None when no agent ran."""
     saved = settings.read_settings()[0]
     agent = saved.get("agent", "claude")
+    if _in_check() and not os.environ.get("ROOK_DREAM_COMMAND", "").strip():
+        return False, "a check must name a stand-in agent in ROOK_DREAM_COMMAND, so no agent started.", None
     if env_cmd := os.environ.get("ROOK_DREAM_COMMAND", "").strip():
         cmd = shlex.split(env_cmd)
     elif agent in ("antigravity", "codex"):
@@ -212,7 +249,8 @@ def _run_agent(where, prompt_text, timeout):
 
 
 def run(now=None, timeout=memory.DREAM_TIMEOUT):
-    """One reflection pass. Return (ok, message). A pass that fails leaves an empty brief and moves no window."""
+    """One reflection pass. Return (ok, message). A pass that fails, or is stopped, leaves an empty brief and moves no
+    window, so an old brief is never delivered twice. A pass refused because another one runs touches nothing."""
     now = time.time() if now is None else now
     state = memory._ensure_private_dir(desk.state_dir() / "rook")
     lock_fd = os.open(state / "reflect.lock", os.O_WRONLY | os.O_CREAT, 0o600)
@@ -230,16 +268,18 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
         except OSError:
             last = None
         start = min(last, now - DAY) if last else now - DAY
+        brief, ledger = where / "brief.md", where / "ledger.md"
         try:
             day_rows, week_rows = _turns(start, now), _turns(start - WEEK, start)
         except sqlite3.Error as error:
+            if brief.exists():
+                memory._write_private_atomic(brief, "")
             return False, f"Reflection failed: the journal could not be read ({error})."
         memory._write_private_atomic(where / "day.md", _day_md(day_rows, start, now))
         memory._write_private_atomic(where / "week.md", _week_md(week_rows, start - WEEK, start))
         memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows))
         memory._write_private_atomic(where / "work.md", _work_md(start))
         _skills(where / "skills")
-        brief, ledger = where / "brief.md", where / "ledger.md"
         before = _version(brief)
         try:
             ledger_copy = ledger.read_text(errors="replace")
@@ -249,18 +289,21 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
                        + f"\n\nToday is {datetime.fromtimestamp(now).strftime('%Y-%m-%d')}. Your working folder is "
                          f"{where}. day.md covers {when(start)} to {when(now)}. week.md covers {when(start - WEEK)} "
                          f"to {when(start)}.\n")
-        ok, problem, output = _run_agent(where, prompt_text, timeout)
-        # An old brief is never delivered twice, and a failed pass delivers nothing.
-        if not (ok and _version(brief) not in (None, before)) and brief.exists():
-            memory._write_private_atomic(brief, "")
-        # A failed pass raised nothing, so its ledger lines go too.
-        if ledger_copy is not None and (not ok or not _filled(ledger)):
-            memory._write_private_atomic(ledger, ledger_copy)
-        elif ledger_copy is None and not ok:  # A failed first night leaves no half ledger.
-            ledger.unlink(missing_ok=True)
-        for path in (brief, ledger):
-            if path.is_file() and not path.is_symlink():
-                path.chmod(0o600)
+        ok, problem, output = False, "the pass stopped", None
+        try:
+            ok, problem, output = _run_agent(where, prompt_text, timeout)
+        finally:  # Also when a stop signal ends the run.
+            # An old brief is never delivered twice, and a failed pass delivers nothing.
+            if not (ok and _version(brief) not in (None, before)) and brief.exists():
+                memory._write_private_atomic(brief, "")
+            # A failed pass raised nothing, so its ledger lines go too.
+            if ledger_copy is not None and (not ok or not _filled(ledger)):
+                memory._write_private_atomic(ledger, ledger_copy)
+            elif ledger_copy is None and not ok:  # A failed first night leaves no half ledger.
+                ledger.unlink(missing_ok=True)
+            for path in (brief, ledger):
+                if path.is_file() and not path.is_symlink():
+                    path.chmod(0o600)
         error_file = where / "last-error.txt"
         if not ok:
             if output is None:  # No agent ran, so the problem is Rook's own words.
@@ -343,7 +386,8 @@ def check():
         record.close([turn], end, reason)
     record.conn.close()
     work.save({"next_id": 4, "entries": [
-        {"id": 1, "state": "running", "machine": "oak", "thread": "a", "changed": now - 9 * DAY, "wish": "OPEN-WISH"},
+        {"id": 1, "state": "running", "machine": "oak", "thread": "a", "changed": now - 9 * DAY, "wish": "OPEN-WISH",
+         "closed": False},
         {"id": 2, "state": "done", "closed": True, "machine": "oak", "thread": "b", "changed": now - 9 * DAY,
          "finished": now - 9 * DAY, "wish": "OLD-WISH"},
         {"id": 3, "state": "done", "closed": True, "machine": "oak", "thread": "c", "changed": now - 7200,
@@ -351,6 +395,19 @@ def check():
     own = desk.config_dir() / "rook/skills/demo"
     own.mkdir(parents=True)
     (own / "SKILL.md").write_text('---\nname: demo\ndescription: "A test skill."\n---\n' + "Step one. " * 3000)
+    (own / "references").mkdir()
+    (own / "references/deep.md").write_text("A reference, two folders down.")
+    # An active bundled plugin's skills and an active user plugin's skills, as plugin_loader names them.
+    import plugin_loader
+    plugins = {}
+    for kind in ("bundled", "user"):
+        plugins[kind] = base / f"{kind}-plugin/skills"
+        (plugins[kind] / f"{kind}-skill").mkdir(parents=True)
+        (plugins[kind] / f"{kind}-skill/SKILL.md").write_text(f'---\ndescription: "A {kind} plugin skill."\n---\n')
+    plugin_loader.skill_dirs = lambda: ((str(plugins["bundled"]),), (str(plugins["user"]),))
+    runtime = desk.runtime_dir()
+    runtime.mkdir(parents=True, exist_ok=True)
+    assert not (runtime / "rook-user-plugins").exists(), "the user plugins' runtime copies must not be written"
     db = Path(journal.MAILBOX)
     db_hash = hashlib.sha256(db.read_bytes()).hexdigest()
 
@@ -374,9 +431,24 @@ def check():
     assert "- interrupted, reason stopped: window 0, week before 1" in tallies, tallies
     work_md = text("work.md")
     assert "OPEN-WISH" in work_md and "FRESH-WISH " + "x" * 5000 in work_md and "OLD-WISH" not in work_md
+    assert '"closed": false' in work_md, work_md
     index = text("skills/index.md")
     assert "- demo (the owner's own): A test skill." in index and "- delegate (built in)" in index, index
-    assert text("skills/own/demo.md") == (own / "SKILL.md").read_text()
+    assert "- bundled-skill (built in): A bundled plugin skill." in index, index
+    assert "- user-skill (a user plugin's): A user plugin skill." in index, index
+    assert all(index.count(f"- {name} (") == 1 for name in ("demo", "delegate", "bundled-skill", "user-skill"))
+    assert text("skills/demo/SKILL.md") == (own / "SKILL.md").read_text()
+    assert text("skills/demo/references/deep.md") == "A reference, two folders down."
+    for reference in sorted((memory.ROOT / "skills/delegate/references").glob("*.md")):
+        assert text(f"skills/delegate/references/{reference.name}") == reference.read_text(), reference
+    assert not (runtime / "rook-user-plugins").exists(), "the user plugins' runtime copies must not be written"
+    # The Antigravity and Pi guard reads at any depth of the folder, and writes only flat .md files in it.
+    for tool, args in (("view_file", {"AbsolutePath": str(where / "skills/demo/references/deep.md")}),
+                       ("list_dir", {"DirectoryPath": str(where / "skills/demo")}),
+                       ("grep_search", {"SearchPath": str(where / "skills")})):
+        assert memory._dream_guard_decision(tool, args, where)[0], tool
+    assert not memory._dream_guard_decision("write_file", {"TargetFile": str(where / "skills/x.md")}, where)[0]
+    assert memory._dream_guard_decision("write_file", {"TargetFile": str(where / "brief.md")}, where)[0]
     assert brief_text() == "- Friction: a test item, on 1 turn." and _stamp().stat().st_mtime == now
     assert (where / "ledger.md").read_text() == "- write night\n"
     assert all(oct(p.stat().st_mode & 0o777) == "0o600" for p in where.iterdir() if p.is_file())
@@ -464,11 +536,74 @@ def check():
         reflect.run, relay.unit_state, memory.run_dream = saved
     assert not ran
 
-    # An unreadable journal ends the pass with a message.
+    # wow/skills counts only when the running Rook started with --wow.
+    import restart_needs
+    import signal
+    assert not _wow_active()
+    for flags, expected in (([], False), (["--wow"], True)):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *flags])
+        try:
+            restart_needs.record_path().write_text(json.dumps({"commit": None, "at": now, "pid": child.pid}))
+            assert _wow_active() is expected, flags
+        finally:
+            child.kill()
+            child.wait()
+    restart_needs.record_path().unlink()
+
+    # A pass while another holds the lock runs no agent and touches nothing of the running pass.
+    lock = os.open(desk.state_dir() / "rook/reflect.lock", os.O_WRONLY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    (where / "day.md").write_text("the running pass's export")
+    try:
+        os.environ["REFLECT_MODE"] = "write"
+        shutil.rmtree(seen, ignore_errors=True)
+        assert run(now=now) == (False, "Another reflection is already running.")
+        assert not seen.exists() and (where / "day.md").read_text() == "the running pass's export"
+    finally:
+        os.close(lock)
+        (where / "day.md").unlink()
+
+    # A check that names no stand-in agent starts no agent.
+    del os.environ["ROOK_DREAM_COMMAND"]
+    ok, message = pass_("write", now)
+    assert not ok and "stand-in" in message and not seen.exists(), message
+    os.environ["ROOK_DREAM_COMMAND"] = f"{sys.executable} {standin}"
+
+    # A stop signal during the agent run unwinds the pass: the export goes, and no brief is left to deliver.
+    pass_("write", now)
+
+    def stopped(*a, **k):
+        (where / "brief.md").write_text("half a brief")
+        raise relay.StopSignal(signal.SIGTERM)
+    real_agent, reflect._run_agent = reflect._run_agent, stopped
+    try:
+        try:
+            reflect.run(now=now)
+            raise AssertionError("the stop did not unwind the pass")
+        except relay.StopSignal:
+            pass
+        assert brief_text() == "" and not any((where / name).exists() for name in EXPORT)
+        # In the daily restart, the stop ends the job, and the signal handlers come back.
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        saved = relay.unit_state, memory.run_dream
+        relay.unit_state, memory.run_dream = (lambda unit: "active"), (lambda: (True, ""))
+        try:
+            relay.daily_restart()
+            raise AssertionError("the daily restart went on after a stop")
+        except SystemExit as stop:
+            assert "stopped on SIGTERM" in str(stop.code), stop.code
+        finally:
+            relay.unit_state, memory.run_dream = saved
+        assert handlers == {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    finally:
+        reflect._run_agent = real_agent
+
+    # An unreadable journal ends the pass with a message, and leaves no old brief.
     db.rename(db.with_name("moved.db"))
     try:
+        (where / "brief.md").write_text("yesterday's brief")
         ok, message = pass_("write", now)
-        assert not ok and "journal could not be read" in message, message
+        assert not ok and "journal could not be read" in message and brief_text() == "", message
     finally:
         db.with_name("moved.db").rename(db)
     print("Reflection: all checks passed.")

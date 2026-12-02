@@ -2710,12 +2710,12 @@ def daily_restart():
         ok, message = memory.run_dream()
         if message:
             print(message, file=sys.stdout if ok else sys.stderr, flush=True)
-    # A stopped Rook stays stopped, so it costs no reflection run: the loop below leaves it alone.
-    note = daily_note() if unit_state("rook.service") == "active" else DAILY_NOTE
     token = f"daily-{os.getpid()}-{time.time_ns()}"
     granted_token = None
-    prior_signals = install_stop_signals()
+    prior_signals = install_stop_signals()  # Before the pass, so a stop unwinds it and its export goes.
     try:
+        # A stopped Rook stays stopped, so it costs no reflection run: the loop below leaves it alone.
+        note = daily_note() if unit_state("rook.service") == "active" else DAILY_NOTE
         while True:
             if unit_state("rook.service") != "active":
                 print("Rook is not running, so the daily restart leaves it alone.")
