@@ -1,0 +1,671 @@
+"""Rook's nightly reflection: one agent pass over what Rook did, which leaves a short brief for the morning.
+
+Plain code exports the facts into a private folder: every turn of the window whole, the week before it in short, plain
+counts, the work list and the skills. One run of the agent Rook uses, started as memory.run_dream starts its run, reads
+them with the ledger and the last brief, then rewrites brief.md and edits ledger.md. Code never reads the brief's
+words: Rook judges them. The export holds the owner's words, so it stays in the private folder and goes after the run.
+relay.py reflect runs a pass by hand, and relay.py daily-restart runs one each night.
+Check its logic with scripts/release-checks reflect
+"""
+
+from collections import Counter
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+# Isolated mode (-I) omits this script's folder from sys.path; put it first so sibling imports resolve.
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import desk  # noqa: E402
+import journal  # noqa: E402
+import memory  # noqa: E402
+import settings  # noqa: E402
+import work  # noqa: E402
+
+DAY = 24 * 3600  # The window reaches at least this far back: the owner's design.
+WEEK = 7 * DAY  # The short view covers the seven days before the window: the owner's design.
+PROMPT = memory.ROOT / "prompts/reflect.md"
+WORK_TIMES = ("made", "changed", "finished", "live_at", "closed", "quiet_since")  # A work entry's times, in seconds.
+EXPORT = ("day.md", "week.md", "tallies.md", "work.md", "skills")  # Present only while a pass runs.
+
+
+def folder():
+    """The reflection's private folder: brief.md, ledger.md and, during a pass only, the export."""
+    return desk.state_dir() / "rook/reflection"
+
+
+def _stamp():
+    """The file whose time is the last successful pass, beside memory's own stamp."""
+    return desk.state_dir() / "rook/reflect.stamp"
+
+
+def when(at):
+    return datetime.fromtimestamp(at).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _turns(since, until):
+    """The journal's requests with since <= at < until, oldest first. The journal is opened read-only."""
+    conn = sqlite3.connect(Path(journal.MAILBOX).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        return conn.execute("SELECT at, source, text, tools, state, reason, answer, draft FROM requests "
+                            "WHERE at >= ? AND at < ? ORDER BY at, seq", (since, until)).fetchall()
+    finally:
+        conn.close()
+
+
+def _tools(row):
+    return [name for name in (row["tools"] or "").split(",") if name]
+
+
+def _tools_line(row):
+    names = _tools(row)
+    return f"Tools ({len(names)}): {', '.join(names) if names else 'none'}"
+
+
+def _day_md(rows, start, end):
+    out = [f"# Rook's turns from {when(start)} to {when(end)}\n\n{len(rows)} turns, oldest first.\n"]
+    for row in rows:
+        state = row["state"] + (f", reason: {row['reason']}" if row["reason"] else "")
+        answer = row["answer"] if row["answer"] is not None else "(no answer)"
+        draft = "\n\n(This answer is a draft: the turn ended before its final answer.)" if row["draft"] else ""
+        out.append(f"## {when(row['at'])} · {row['source']} · {state}\n\nRequest:\n\n{row['text']}\n\n"
+                   f"{_tools_line(row)}\n\nAnswer:\n\n{answer}{draft}\n")
+    return "\n".join(out)
+
+
+def _week_md(rows, start, end):
+    out = [f"# Rook's turns from {when(start)} to {when(end)}, the week before the window\n\n"
+           f"{len(rows)} turns, oldest first. No answers.\n"]
+    for row in rows:
+        out.append(f"## {when(row['at'])} · {row['source']}\n\n{row['text']}\n\n{_tools_line(row)}\n")
+    return "\n".join(out)
+
+
+def _tallies_md(day_rows, week_rows):
+    def table(title, key_of, sort=None):
+        day, week = Counter(), Counter()
+        for rows, count in ((day_rows, day), (week_rows, week)):
+            for row in rows:
+                for key in key_of(row):
+                    count[key] += 1
+        keys = sorted(day.keys() | week.keys(), key=sort or (lambda k: (-(day[k] + week[k]), str(k))))
+        lines = [f"- {key}: window {day[key]}, week before {week[key]}" for key in keys] or ["- none"]
+        return f"## {title}\n\n" + "\n".join(lines) + "\n"
+    return "\n".join([
+        "# Plain counts over the window and the week before it\n",
+        table("Turns per day", lambda r: [datetime.fromtimestamp(r["at"]).strftime("%Y-%m-%d")], sort=str),
+        table("Tool calls per turn", lambda r: [len(_tools(r))], sort=int),
+        table("Calls per tool name", _tools),
+        table("Turns per source", lambda r: [r["source"]]),
+        table("Stops and failures by state and reason",
+              lambda r: [f"{r['state']}, reason {r['reason'] or 'none'}"] if r["state"] != "closed" or r["reason"]
+              else []),
+    ])
+
+
+def _work_md(since):
+    try:
+        entries = work.load()["entries"]
+    except work.Unreadable as error:
+        return f"# Rook's work list\n\n{error}\n"
+    kept = [{key: when(value) if key in WORK_TIMES and isinstance(value, (int, float))
+             and not isinstance(value, bool) else value
+             for key, value in e.items()} for e in entries if work.is_open(e) or (e.get("changed") or 0) >= since]
+    return (f"# Rook's work list: the entries still open and those changed since {when(since)}\n\n"
+            f"{len(kept)} entries.\n\n"
+            + "\n\n".join("```json\n" + json.dumps(e, ensure_ascii=False, indent=1) + "\n```" for e in kept) + "\n")
+
+
+def _description(text):
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return ""
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return ""
+        if line.startswith("description:"):
+            return line.partition(":")[2].strip().strip("\"'")
+    return ""
+
+
+def _wow_active():
+    """Whether the running Rook started with --wow, read from its start record and its command line."""
+    import restart_needs
+    try:
+        pid = int(restart_needs.started()["pid"])
+        return b"--wow" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, TypeError, ValueError, KeyError):  # No running Rook, or no /proc, as on a Mac.
+        return False
+
+
+# Where each agent's harness finds an allowed host skill, first folder first, by plugin_loader.host_skill_dirs() keys:
+# harness.claude_settings_data (Claude Code's own folder), antigravity_home.skills_entries, codex_harness's skills
+# folder, and pi_harness.skill_dirs.
+HOST_SKILL_ORDER = {"claude": ("claude",), "antigravity": ("agents", "gemini"), "codex": ("agents", "gemini", "codex"),
+                    "pi": ("agents", "claude", "gemini", "codex")}
+
+
+def _skill_sources():
+    """Each skill folder Rook can load, with its kind, from the code a running Rook uses. It only reads:
+    harness.plugin_user_skills() would write in the live Rook's runtime folder, so the user plugins' folders are read
+    as plugin_loader names them."""
+    import harness  # Loads only for a pass.
+    import plugin_loader
+    folders = ([("built in", Path(folder)) for folder in harness.skill_sources(wow=_wow_active())]
+               + [("a user plugin's", Path(folder)) for folder in plugin_loader.skill_dirs()[1]]
+               + [("the owner's own", harness.rook_skills_dir())])
+    skills = [(kind, skill_md.parent) for kind, folder in folders
+              for skill_md in (sorted(folder.glob("*/SKILL.md")) if folder.is_dir() else ())]
+    places, agent = plugin_loader.host_skill_dirs(), settings.read_settings()[0].get("agent", "claude")
+    for name in plugin_loader.host_skills_allow():
+        skills += next(([("a host skill", places[key] / name)] for key in HOST_SKILL_ORDER.get(agent, ())
+                        if (places[key] / name / "SKILL.md").is_file()), [])
+    return skills
+
+
+def _skills(target):
+    """Copy every skill Rook can load into target, each with all its Markdown files and sub-folders, and an index
+    that lists each skill once."""
+    memory._ensure_private_dir(target)
+    index, done = ["# Skills Rook can load\n"], set()
+    for kind, skill in _skill_sources():
+        skill_md = skill / "SKILL.md"
+        if skill.resolve() in done:
+            continue
+        done.add(skill.resolve())
+        copy, number = target / skill.name, 2
+        while copy.exists():  # Two sources may hold skills of one name.
+            copy, number = target / f"{skill.name}-{number}", number + 1
+        files = [file for file in sorted(skill.rglob("*.md")) if file.is_file()]
+        for file in files:
+            memory._write_private_atomic(copy / file.relative_to(skill), file.read_text(errors="replace"))
+        index.append(f"- {skill.name} ({kind}): {_description(skill_md.read_text(errors='replace'))} "
+                     f"Source: {skill}. SKILL.md: {skill_md.stat().st_size} bytes. Copy: skills/{copy.name}/, "
+                     f"with {', '.join(str(file.relative_to(skill)) for file in files)}.")
+    memory._write_private_atomic(target / "index.md", "\n".join(index) + "\n")
+
+
+def _clear_export(where):
+    for name in EXPORT:
+        path = where / name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+
+
+def _version(path):
+    """What tells a rewrite of path apart: its inode, size and change time. None when it is missing."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _filled(path):
+    try:
+        return bool(path.read_text(errors="replace").strip())
+    except OSError:
+        return False
+
+
+def _in_check():
+    """Whether this runs inside a self-check: under scripts/release-checks, or with its state in a check's scratch."""
+    state = Path(os.path.realpath(desk.state_dir()))
+    return bool(os.environ.get("ROOK_RELEASE_CHECKS_CAPPED")) or any(
+        (folder / desk.CHECK_SCRATCH_MARK).is_file() for folder in (state, *state.parents))
+
+
+def _run_agent(where, prompt_text, timeout):
+    """One run of the agent Rook uses, in where, as memory.run_dream starts its run. Return (ok, problem, output):
+    problem names the failure in Rook's own words, and output is what the agent or its runner said, which may hold
+    the owner's words, or None when no agent ran."""
+    saved = settings.read_settings()[0]
+    agent = saved.get("agent", "claude")
+    if _in_check() and not os.environ.get("ROOK_DREAM_COMMAND", "").strip():
+        return False, "a check must name a stand-in agent in ROOK_DREAM_COMMAND, so no agent started.", None
+    if env_cmd := os.environ.get("ROOK_DREAM_COMMAND", "").strip():
+        cmd = shlex.split(env_cmd)
+    elif agent in ("antigravity", "codex"):
+        name, exe = ("agy", desk.find_tool("agy")) if agent == "antigravity" else ("codex", desk.find_tool("codex"))
+        if not exe:
+            return False, f"{name} is not installed.", None
+        runner = memory._run_antigravity_dream if agent == "antigravity" else memory._run_codex_dream
+        ok, detail = runner(exe, saved, where, prompt_text, timeout=timeout)
+        return ok, f"the {name} run failed", None if ok else detail
+    else:
+        cmd, skip_reason = memory.build_agent_command(saved, where)
+        if not cmd:
+            return False, skip_reason, None
+    try:
+        done = subprocess.run(cmd, input=prompt_text, cwd=str(where), capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        said = [f"{name}:\n{text.decode(errors='replace') if isinstance(text, bytes) else text}"
+                for name in ("stdout", "stderr") if (text := getattr(error, name, None))]
+        return False, f"the agent run failed ({type(error).__name__})", "\n\n".join([str(error), *said])
+    if done.returncode != 0:
+        return False, f"the agent run failed (exit {done.returncode})", \
+            f"stdout:\n{done.stdout}\n\nstderr:\n{done.stderr}"
+    return True, "", None
+
+
+def run(now=None, timeout=memory.DREAM_TIMEOUT):
+    """One reflection pass. Return (ok, message, brief): brief is the text this pass wrote, "" when none. A pass that
+    fails, or is stopped, leaves an empty brief and moves no window, so an old brief is never delivered twice. A pass
+    refused because another one runs touches nothing."""
+    now = time.time() if now is None else now
+    state = memory._ensure_private_dir(desk.state_dir() / "rook")
+    lock_fd = os.open(state / "reflect.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    where = None
+    try:
+        os.fchmod(lock_fd, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False, "Another reflection is already running.", ""
+        where = memory._ensure_private_dir(folder())
+        _clear_export(where)  # A pass killed midway left its export.
+        try:
+            last = _stamp().stat().st_mtime
+        except OSError:
+            last = None
+        start = min(last, now - DAY) if last else now - DAY
+        brief, ledger = where / "brief.md", where / "ledger.md"
+        try:
+            day_rows, week_rows = _turns(start, now), _turns(start - WEEK, start)
+        except sqlite3.Error as error:
+            if brief.exists():
+                memory._write_private_atomic(brief, "")
+            return False, f"Reflection failed: the journal could not be read ({error}).", ""
+        memory._write_private_atomic(where / "day.md", _day_md(day_rows, start, now))
+        memory._write_private_atomic(where / "week.md", _week_md(week_rows, start - WEEK, start))
+        memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows))
+        memory._write_private_atomic(where / "work.md", _work_md(start))
+        _skills(where / "skills")
+        before = _version(brief)
+        try:
+            ledger_copy = ledger.read_text(errors="replace")
+        except OSError:
+            ledger_copy = None
+        prompt_text = (settings.render(PROMPT.read_text()).strip()
+                       + f"\n\nToday is {datetime.fromtimestamp(now).strftime('%Y-%m-%d')}. Your working folder is "
+                         f"{where}. day.md covers {when(start)} to {when(now)}. week.md covers {when(start - WEEK)} "
+                         f"to {when(start)}.\n")
+        ok, problem, output = False, "the pass stopped", None
+        try:
+            ok, problem, output = _run_agent(where, prompt_text, timeout)
+        finally:  # Also when a stop signal ends the run.
+            # An old brief is never delivered twice, and a failed pass delivers nothing.
+            if not (ok and _version(brief) not in (None, before)) and brief.exists():
+                memory._write_private_atomic(brief, "")
+            # A failed pass raised nothing, so its ledger lines go too.
+            if ledger_copy is not None and (not ok or not _filled(ledger)):
+                memory._write_private_atomic(ledger, ledger_copy)
+            elif ledger_copy is None and not ok:  # A failed first night leaves no half ledger.
+                ledger.unlink(missing_ok=True)
+            for path in (brief, ledger):
+                if path.is_file() and not path.is_symlink():
+                    path.chmod(0o600)
+        error_file = where / "last-error.txt"
+        if not ok:
+            if output is None:  # No agent ran, so the problem is Rook's own words.
+                return False, "Reflection failed: " + problem.replace("Skipped dream: ", ""), ""
+            # What a failed agent said may hold the owner's words, so it stays here, out of the system journal.
+            memory._write_private_atomic(error_file, output if isinstance(output, str) else str(output))
+            return False, f"Reflection failed: {problem}. Its output is in {error_file}.", ""
+        error_file.unlink(missing_ok=True)
+        stamp = _stamp()
+        stamp.touch(mode=0o600, exist_ok=True)
+        os.utime(stamp, (now, now))
+        try:  # Read under the lock, so a pass started by hand later cannot change what this one hands back.
+            words = brief.read_text(errors="replace").strip()
+        except OSError:
+            words = ""
+        return True, (f"Reflected on {len(day_rows)} turns since {when(start)}, and {len(week_rows)} in the week "
+                      f"before. The brief is {'ready' if words else 'empty'} at {brief}."), words
+    finally:
+        if where is not None:
+            _clear_export(where)
+        os.close(lock_fd)
+
+
+def check():
+    import hashlib
+    import relay
+    base = Path.cwd()  # The check's scratch working folder.
+    seen = base / "seen"
+    standin = base / "standin.py"
+    standin.write_text(
+        "import os, shutil, sys\n"
+        "from pathlib import Path\n"
+        "sys.stdin.read()\n"
+        "mode, seen = os.environ['REFLECT_MODE'], Path(os.environ['REFLECT_SEEN'])\n"
+        "shutil.rmtree(seen, ignore_errors=True)\n"
+        "shutil.copytree('.', seen)\n"
+        "if mode == 'fail':\n"
+        "    Path('brief.md').write_text('half a brief')\n"
+        "    Path('ledger.md').write_text('a half ledger')\n"
+        "    print('OWNER-WORDS ' * 3000 + 'END', file=sys.stderr)\n"
+        "    sys.exit(3)\n"
+        "if mode in ('write', 'wipe-ledger'):\n"
+        "    Path('brief.md').write_text('- Friction: a test item, on 1 turn.\\n')\n"
+        "if mode == 'empty':\n"
+        "    Path('brief.md').write_text('')\n"
+        "Path('ledger.md').write_text('' if mode == 'wipe-ledger' else '- ' + mode + ' night\\n')\n")
+    os.environ["ROOK_DREAM_COMMAND"] = f"{sys.executable} {standin}"
+    os.environ["REFLECT_SEEN"] = str(seen)
+    where = folder()
+
+    def text(name):
+        return (seen / name).read_text()
+
+    def brief_text():
+        try:
+            return (where / "brief.md").read_text().strip()
+        except OSError:
+            return ""
+
+    def pass_(mode, now, **kwargs):
+        os.environ["REFLECT_MODE"] = mode
+        shutil.rmtree(seen, ignore_errors=True)
+        ok, message, words = run(now=now, **kwargs)
+        assert not any((where / name).exists() for name in EXPORT), (mode, list(where.iterdir()))
+        assert words == brief_text(), (words, brief_text())  # The pass hands back what it wrote.
+        return ok, message
+
+    now = time.time()
+    record = journal.Journal().open()
+    long_request = "Please check the dashboards build. " * 4000 + "END-OF-REQUEST"
+    long_answer = "The build is green on oak. " * 4000 + "END-OF-ANSWER"
+    turns = (("t1", now - 3600, "spoken", long_request, ["Bash", "Read", "Bash"], long_answer, "closed", None),
+             ("t2", now - 23 * 3600, "typed", "Turn twenty-three hours ago.", ["Read"], "Answer t2.", "closed", None),
+             ("t3", now - 30 * 3600, "spoken", "Turn thirty hours ago.", ["WebSearch"], "Answer t3.", "closed", None),
+             ("t4", now - 3 * DAY, "inbox", "Turn three days ago.", [], "Answer t4.", "interrupted", "stopped"),
+             ("t5", now - 9 * DAY, "spoken", "Turn nine days ago.", ["Bash"], "Answer t5.", "closed", None))
+    for turn, at, source, words, tools, answer, end, reason in turns:
+        record.accept(turn, "s1", source, words, at=at)
+        if tools:
+            record.tools(turn, tools)
+        record.answer([turn], answer)
+        record.close([turn], end, reason)
+    record.conn.close()
+    work.save({"next_id": 4, "entries": [
+        {"id": 1, "state": "running", "machine": "oak", "thread": "a", "changed": now - 9 * DAY, "wish": "OPEN-WISH",
+         "closed": False},
+        {"id": 2, "state": "done", "closed": True, "machine": "oak", "thread": "b", "changed": now - 9 * DAY,
+         "finished": now - 9 * DAY, "wish": "OLD-WISH"},
+        {"id": 3, "state": "done", "closed": True, "machine": "oak", "thread": "c", "changed": now - 7200,
+         "finished": now - 7200, "wish": "FRESH-WISH " + "x" * 5000}]})
+    own = desk.config_dir() / "rook/skills/demo"
+    own.mkdir(parents=True)
+    (own / "SKILL.md").write_text('---\nname: demo\ndescription: "A test skill."\n---\n' + "Step one. " * 3000)
+    (own / "references").mkdir()
+    (own / "references/deep.md").write_text("A reference, two folders down.")
+    # An active bundled plugin's skills and an active user plugin's skills, as plugin_loader names them.
+    import plugin_loader
+    plugins = {}
+    for kind in ("bundled", "user"):
+        plugins[kind] = base / f"{kind}-plugin/skills"
+        (plugins[kind] / f"{kind}-skill").mkdir(parents=True)
+        (plugins[kind] / f"{kind}-skill/SKILL.md").write_text(f'---\ndescription: "A {kind} plugin skill."\n---\n')
+    plugin_loader.skill_dirs = lambda: ((str(plugins["bundled"]),), (str(plugins["user"]),))
+    # Host skills: only the allowed ones, from the folder the agent in use (Claude Code here) loads them from.
+    places = plugin_loader.host_skill_dirs()
+    for key, name, about in (("claude", "omarchy", "Claude's omarchy."), ("agents", "omarchy", "Another omarchy."),
+                             ("claude", "hidden", "Not allowed.")):
+        (places[key] / name / "references").mkdir(parents=True, exist_ok=True)
+        (places[key] / name / "SKILL.md").write_text(f'---\ndescription: "{about}"\n---\n')
+        (places[key] / name / "references/how.md").write_text(f"How, from {key}.")
+    plugin_loader.host_skills_allow = lambda: ("omarchy", "absent")
+    runtime = desk.runtime_dir()
+    runtime.mkdir(parents=True, exist_ok=True)
+    assert not (runtime / "rook-user-plugins").exists(), "the user plugins' runtime copies must not be written"
+    db = Path(journal.MAILBOX)
+    db_hash = hashlib.sha256(db.read_bytes()).hexdigest()
+
+    # First pass: 24 hours back. The journal is opened read-only and stays as it was.
+    connects, real_connect = [], sqlite3.connect
+    sqlite3.connect = lambda *a, **k: connects.append((a, k)) or real_connect(*a, **k)
+    try:
+        ok, message = pass_("write", now)
+    finally:
+        sqlite3.connect = real_connect
+    assert ok, message
+    assert connects and all(a[0].endswith("?mode=ro") and k.get("uri") for a, k in connects), connects
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == db_hash
+    day, week = text("day.md"), text("week.md")
+    assert long_request in day and long_answer in day and "Tools (3): Bash, Read, Bash" in day, "the turn is cut"
+    assert "Turn twenty-three hours ago." in day and "Turn thirty hours ago." not in day
+    assert "Turn thirty hours ago." in week and "Turn three days ago." in week and "Turn nine days ago." not in week
+    assert "Answer t3." not in week and "Answer t4." not in week and "Turn nine days ago." not in day
+    tallies = text("tallies.md")
+    assert "- Bash: window 2, week before 0" in tallies, tallies
+    assert "- interrupted, reason stopped: window 0, week before 1" in tallies, tallies
+    work_md = text("work.md")
+    assert "OPEN-WISH" in work_md and "FRESH-WISH " + "x" * 5000 in work_md and "OLD-WISH" not in work_md
+    assert '"closed": false' in work_md, work_md
+    index = text("skills/index.md")
+    assert "- demo (the owner's own): A test skill." in index and "- delegate (built in)" in index, index
+    assert "- bundled-skill (built in): A bundled plugin skill." in index, index
+    assert "- user-skill (a user plugin's): A user plugin skill." in index, index
+    assert "- omarchy (a host skill): Claude's omarchy." in index and "Another omarchy" not in index, index
+    assert "- hidden (" not in index and "- absent (" not in index, index
+    assert text("skills/omarchy/references/how.md") == "How, from claude."
+    assert all(index.count(f"- {name} (") == 1 for name in ("demo", "delegate", "bundled-skill", "user-skill"))
+    assert text("skills/demo/SKILL.md") == (own / "SKILL.md").read_text()
+    assert text("skills/demo/references/deep.md") == "A reference, two folders down."
+    for reference in sorted((memory.ROOT / "skills/delegate/references").glob("*.md")):
+        assert text(f"skills/delegate/references/{reference.name}") == reference.read_text(), reference
+    assert not (runtime / "rook-user-plugins").exists(), "the user plugins' runtime copies must not be written"
+    # The Antigravity and Pi guard reads at any depth of the folder, and writes only flat .md files in it.
+    for tool, args in (("view_file", {"AbsolutePath": str(where / "skills/demo/references/deep.md")}),
+                       ("list_dir", {"DirectoryPath": str(where / "skills/demo")}),
+                       ("grep_search", {"SearchPath": str(where / "skills")})):
+        assert memory._dream_guard_decision(tool, args, where)[0], tool
+    assert not memory._dream_guard_decision("write_file", {"TargetFile": str(where / "skills/x.md")}, where)[0]
+    assert memory._dream_guard_decision("write_file", {"TargetFile": str(where / "brief.md")}, where)[0]
+    assert brief_text() == "- Friction: a test item, on 1 turn." and _stamp().stat().st_mtime == now
+    assert (where / "ledger.md").read_text() == "- write night\n"
+    assert all(oct(p.stat().st_mode & 0o777) == "0o600" for p in where.iterdir() if p.is_file())
+    assert where.stat().st_mode & 0o777 == 0o700
+    note = relay.daily_note()  # The note carries the brief whole.
+    assert note.startswith(relay.DAILY_NOTE + "\n\n") and note.endswith("\n\n- Friction: a test item, on 1 turn."), note
+    assert str(where) in note
+
+    # A second pass within the day still reads 24 hours back.
+    ok, message = pass_("write", now + 2 * 3600)
+    assert ok, message
+    assert "Turn twenty-three hours ago." in text("week.md") and "Turn twenty-three hours ago." not in text("day.md")
+
+    # A pass after a gap reads back to the last pass.
+    os.utime(_stamp(), (now - 40 * 3600, now - 40 * 3600))
+    ok, message = pass_("write", now)
+    assert ok, message
+    assert "Turn thirty hours ago." in text("day.md") and "Turn thirty hours ago." not in text("week.md")
+
+    # A run that writes no brief empties the old one, so it is never delivered twice.
+    ok, message = pass_("none", now)
+    assert ok and brief_text() == "" and (where / "brief.md").read_text() == "", message
+    assert relay.daily_note() == relay.DAILY_NOTE
+
+    # An empty brief adds nothing.
+    pass_("write", now)
+    ok, message = pass_("empty", now)
+    assert ok and brief_text() == "" and relay.daily_note() == relay.DAILY_NOTE, message
+
+    # A run that empties the ledger gets it back.
+    pass_("write", now)
+    ok, message = pass_("wipe-ledger", now)
+    assert ok and (where / "ledger.md").read_text() == "- write night\n", message
+    assert brief_text() == "- Friction: a test item, on 1 turn."
+
+    # A failed run: no brief, the ledger as it was, the window where it was.
+    os.utime(_stamp(), (now - 5, now - 5))
+    ok, message = pass_("fail", now)
+    assert not ok and message.startswith("Reflection failed: "), message
+    assert brief_text() == "" and (where / "ledger.md").read_text() == "- write night\n"
+    assert _stamp().stat().st_mtime == now - 5
+    # What the failed agent said stays whole in a private file, and the message names only the failure and the file.
+    error_file = where / "last-error.txt"
+    assert "OWNER-WORDS" not in message and "exit 3" in message and str(error_file) in message, message
+    assert "OWNER-WORDS " * 3000 + "END" in error_file.read_text() and error_file.stat().st_mode & 0o777 == 0o600
+    assert relay.daily_note() == relay.DAILY_NOTE
+
+    # A failed first night leaves no half ledger.
+    (where / "ledger.md").unlink()
+    ok, message = pass_("fail", now)
+    assert not ok and not (where / "ledger.md").exists(), message
+
+    # A missing agent fails the same way. A run that succeeds removes the last error.
+    pass_("write", now)
+    assert not (where / "last-error.txt").exists()
+    os.environ["ROOK_DREAM_COMMAND"] = str(base / "no-such-agent")
+    assert relay.daily_note() == relay.DAILY_NOTE and brief_text() == ""
+    assert not any((where / name).exists() for name in EXPORT)
+    os.environ["ROOK_DREAM_COMMAND"] = f"{sys.executable} {standin}"
+
+    # A pass that raises never stops the daily restart.
+    import reflect  # The module relay.py uses: this file runs as __main__.
+
+    def broken(*a, **k):
+        raise RuntimeError("broken pass")
+    real_run, reflect.run = reflect.run, broken
+    try:
+        assert relay.daily_note() == relay.DAILY_NOTE
+    finally:
+        reflect.run = real_run
+    sys.modules["reflect"] = None  # Nor does a module that fails to import.
+    try:
+        assert relay.daily_note() == relay.DAILY_NOTE
+    finally:
+        sys.modules["reflect"] = reflect
+
+    # A stopped Rook costs no reflection run.
+    ran = []
+    saved = reflect.run, relay.unit_state, memory.run_dream
+    reflect.run = lambda *a, **k: ran.append(1) or (True, "ran", "")
+    relay.unit_state, memory.run_dream = (lambda unit: "inactive"), (lambda: (True, ""))
+    try:
+        relay.daily_restart()
+    finally:
+        reflect.run, relay.unit_state, memory.run_dream = saved
+    assert not ran
+
+    # wow/skills counts only when the running Rook started with --wow.
+    import restart_needs
+    import signal
+    assert not _wow_active()
+    for flags, expected in (([], False), (["--wow"], True)):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *flags])
+        try:
+            restart_needs.record_path().write_text(json.dumps({"commit": None, "at": now, "pid": child.pid}))
+            assert _wow_active() is expected, flags
+        finally:
+            child.kill()
+            child.wait()
+    restart_needs.record_path().unlink()
+
+    # A pass while another holds the lock runs no agent and touches nothing of the running pass.
+    lock = os.open(desk.state_dir() / "rook/reflect.lock", os.O_WRONLY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    (where / "day.md").write_text("the running pass's export")
+    try:
+        os.environ["REFLECT_MODE"] = "write"
+        shutil.rmtree(seen, ignore_errors=True)
+        assert run(now=now) == (False, "Another reflection is already running.", "")
+        assert not seen.exists() and (where / "day.md").read_text() == "the running pass's export"
+    finally:
+        os.close(lock)
+        (where / "day.md").unlink()
+
+    # A check that names no stand-in agent starts no agent.
+    del os.environ["ROOK_DREAM_COMMAND"]
+    ok, message = pass_("write", now)
+    assert not ok and "stand-in" in message and not seen.exists(), message
+    os.environ["ROOK_DREAM_COMMAND"] = f"{sys.executable} {standin}"
+
+    # A stop signal during the agent run unwinds the pass: the export goes, and no brief is left to deliver.
+    pass_("write", now)
+
+    def stopped(*a, **k):
+        (where / "brief.md").write_text("half a brief")
+        raise relay.StopSignal(signal.SIGTERM)
+    real_agent, reflect._run_agent = reflect._run_agent, stopped
+    try:
+        try:
+            reflect.run(now=now)
+            raise AssertionError("the stop did not unwind the pass")
+        except relay.StopSignal:
+            pass
+        assert brief_text() == "" and not any((where / name).exists() for name in EXPORT)
+        # In the daily restart, the stop ends the job, and the signal handlers come back.
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        saved = relay.unit_state, memory.run_dream
+        relay.unit_state, memory.run_dream = (lambda unit: "active"), (lambda: (True, ""))
+        try:
+            relay.daily_restart()
+            raise AssertionError("the daily restart went on after a stop")
+        except SystemExit as stop:
+            assert "stopped on SIGTERM" in str(stop.code), stop.code
+        finally:
+            relay.unit_state, memory.run_dream = saved
+        assert handlers == {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+        # A real SIGTERM during a pass run by hand unwinds it the same way.
+        def killed(*a, **k):
+            (where / "brief.md").write_text("half a brief")
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+            raise AssertionError("the SIGTERM did not stop the pass")
+        reflect._run_agent = killed
+        try:
+            relay.reflect_command([])
+            raise AssertionError("relay.py reflect went on after a stop")
+        except SystemExit as stop:
+            assert "stopped on SIGTERM" in str(stop.code), stop.code
+        assert brief_text() == "" and not any((where / name).exists() for name in EXPORT)
+        assert handlers == {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    finally:
+        reflect._run_agent = real_agent
+
+    # The restart note carries the brief this pass wrote, even when a pass by hand changes the file after it.
+    real_run = reflect.run
+
+    def raced(*a, **k):
+        result = real_run(*a, **k)
+        (where / "brief.md").write_text("a later pass's half brief")
+        return result
+    os.environ["REFLECT_MODE"] = "write"
+    reflect.run = raced
+    try:
+        note = relay.daily_note()
+    finally:
+        reflect.run = real_run
+    assert note.endswith("\n\n- Friction: a test item, on 1 turn.") and "a later pass" not in note, note
+
+    # An unreadable journal ends the pass with a message, and leaves no old brief.
+    db.rename(db.with_name("moved.db"))
+    try:
+        (where / "brief.md").write_text("yesterday's brief")
+        ok, message = pass_("write", now)
+        assert not ok and "journal could not be read" in message and brief_text() == "", message
+    finally:
+        db.with_name("moved.db").rename(db)
+    print("Reflection: all checks passed.")
+
+
+if __name__ == "__main__":
+    desk.refuse_real_state()
+    check()

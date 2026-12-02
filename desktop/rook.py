@@ -3282,6 +3282,9 @@ class Companion:
                      f"you answer from memory, read the notes that relate. When {OWNER} states a goal or a "
                      f"standing preference, or asks you to remind {pn('him')} of something, save it with "
                      f"{memory.agents_dir() / 'bin/remember'} \"<fact and why>\". Keep notes short.\n\n")) + render(
+                  f"Each night a reflection pass reviews your own work. Its brief and its ledger of what it raised "
+                  f"are brief.md and ledger.md in {_desk.state_dir() / 'rook/reflection'}. When {OWNER} asks what the "
+                  "reflection found, read them.\n\n"
                   f"A setup message at the start of a session may contain your recent conversation with {OWNER} "
                   "as text. It is your memory of that conversation. Old screenshots are not kept. Anything "
                   "that should last longer than a few conversations belongs in your memory folder.\n\n"

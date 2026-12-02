@@ -606,7 +606,9 @@ def check_restart():
             def cli_env(rook_agent=False):
                 env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
                 env.update(XDG_RUNTIME_DIR=str(run_dir), XDG_STATE_HOME=str(base / "state"),
-                           XDG_CONFIG_HOME=str(base / "config"), PATH=f"{fake_bin}:{env.get('PATH', '')}")
+                           XDG_CONFIG_HOME=str(base / "config"), PATH=f"{fake_bin}:{env.get('PATH', '')}",
+                           # daily-restart's reflection runs this stand-in, never a real agent.
+                           ROOK_DREAM_COMMAND=f"{sys.executable} -c 'import sys; sys.stdin.read()'")
                 if rook_agent:
                     env["ROOK_AGENT"] = "1"
                 return env
