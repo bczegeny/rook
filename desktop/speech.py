@@ -37,14 +37,14 @@ WARM_SECONDS = 10
 WARM_TEXT = "Ready."
 # The medium voice server takes at most this many characters per request.
 TEXT_LIMIT = 2000
-# Packed medium voice requests stay at or under this many characters. Measured 2026-11-28 on the medium voice server
-# (Qwen3-TTS 0.6B, torch), one whole request per clip, read back by the recogniser: 300 to 605 characters (2 to 4
-# sentences, 13 to 30 s) ended complete with a clean fade in 7 of 7 clips. At 769 and 930 characters (5 and 6
-# sentences, 4 clips each) every last word came through, but 2 of 8 ended abruptly before the last sound faded.
-# 500 keeps about one sentence of margin below 605, because 7 clips is a small sample and an early end is random.
-# The local server's backends (qwentts.cpp, mlx-audio) stop at 2,048 codec steps, about 160 s, far above 500
-# characters (about 25 s); their early ends were not measured.
-PACK_LIMIT = 500
+# Packed medium voice requests stay at or under this many characters. Measured 2026-12-02 on the medium voice in
+# English: an 80-clip benchmark, each clip checked by its trailing waveform energy and a local recogniser.
+# 550 characters: 20 of 20 clean. 600: 19 of 20 clean, with one short burst after the trailing silence at 599
+# characters and no missing words. 650: 20 of 20 clean. 700: 19 of 20 clean, with one abrupt cut during a trailing
+# burst after the sentence and no missing words. 600 failed once, so the limit is 550.
+# The local server's backends (qwentts.cpp, mlx-audio) stop at 2,048 codec steps, about 160 s, far above 550
+# characters (about 27 s); their early ends were not measured.
+PACK_LIMIT = 550
 # Pitch-preserving tempo filter for the medium voice when speed is not 50 (1.0x).
 FFMPEG = desk.ffmpeg_exe()
 # The band where Qwen speech stays clean.
@@ -856,13 +856,13 @@ def check_words():
         # The first sentence goes alone; the rest pack whole up to PACK_LIMIT, and the sentence past it starts anew.
         assert b"".join(gen("Done: the list is in. It landed.", threading.Event()))
         assert med_seen[-2:] == ["Done: the list is in.", "It landed."], med_seen[-2:]
-        s = [f"Sentence {i} " + "word " * 18 + "ends." for i in range(9)]  # 106 characters: 4 fit in 500.
+        s = [f"Sentence {i} " + "word " * 18 + "ends." for i in range(9)]  # 106 characters: 5 fit in 550.
         assert b"".join(gen(" ".join(s), threading.Event()))
-        assert med_seen[-3:] == [s[0], " ".join(s[1:5]), " ".join(s[5:])], med_seen[-3:]
+        assert med_seen[-3:] == [s[0], " ".join(s[1:6]), " ".join(s[6:])], med_seen[-3:]
         assert pieces(" ".join(s)) == med_seen[-3:] and all(len(p) <= PACK_LIMIT for p in med_seen[-3:])
         # A streamed continuation, whose first sentence was already its own item, packs from its first sentence.
         assert b"".join(gen(" ".join(s), threading.Event(), {"packed": True}))
-        assert med_seen[-3:] == [" ".join(s[0:4]), " ".join(s[4:8]), s[8]], med_seen[-3:]
+        assert med_seen[-2:] == [" ".join(s[0:5]), " ".join(s[5:9])], med_seen[-2:]
         long = "word " * 450 + "end."
         assert pieces(f"Hi. {long} Bye.") == ["Hi.", long[:2000].rstrip(), long[2000:].strip() + " Bye."]
         # Each speech item, such as the text between two {step N} marks, is its own call: items never merge.
