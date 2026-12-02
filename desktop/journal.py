@@ -13,7 +13,6 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -101,9 +100,9 @@ TABLES = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_waits_open ON waits (client, cleared)",
-    # One row per tool call of the main agent and turn, for the nightly reflection: the call's own id, the tool's
-    # name and its command or file path (call_target), never its other input and never its result. A call told twice
-    # under one id is one row. No event, client or log line carries it.
+    # One row per tool call of the main agent and turn, for the nightly reflection: an id Rook makes for the call (a
+    # steered run's call has the same one on each turn), the tool's name and its command or file path (call_target),
+    # never its other input and never its result. No event, client or log line carries it.
     """
     CREATE TABLE IF NOT EXISTS calls (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -944,35 +943,20 @@ def read_events(file, cursor, upto):
     return [(row["seq"], row["kind"], json.loads(row["body"])) for row in rows]
 
 
-HEREDOC_OPEN = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([\w.-]+)\2")  # <<END, <<-'END', <<"END"; never a <<< string.
-
-
 def call_target(agent, name, tool_input):
     """A tool call's command or file path, by CALL_TARGETS, or None: for any other tool, an unknown agent or an input
-    of another shape. A command keeps no heredoc body."""
+    of another shape. A command keeps nothing after its first <<."""
     if not isinstance(name, str) or not isinstance(tool_input, dict):
         return None
     keys = CALL_TARGETS.get(agent, {}).get(name, ())
     target = next((value for key in keys if isinstance(value := tool_input.get(key), str) and value), None)
-    return without_heredocs(target) if target and name == "Bash" else target
-
-
-def without_heredocs(command):
-    """The command with each heredoc's body taken out: the line that opens it, its end line and every line after
-    stay. A heredoc with no end line loses all the lines after its opening line."""
-    # ponytail: a << inside quotes or $((1 << 2)) reads as a heredoc too, so lines after it may go; that only ever
-    # drops text, never keeps a body. Parse the shell grammar if commands lose lines that matter.
-    lines, kept, at = command.split("\n"), [], 0
-    while at < len(lines):
-        kept.append(lines[at])
-        opened, at = lines[at], at + 1
-        for dash, _, end in HEREDOC_OPEN.findall(opened):
-            while at < len(lines) and (lines[at].lstrip("\t") if dash else lines[at]) != end:
-                at += 1
-            if at < len(lines):
-                kept.append(lines[at])
-                at += 1
-    return "\n".join(kept)
+    if target and name == "Bash":
+        # A heredoc's body or a <<< string is content, and no pattern finds every shell form of one. So a command
+        # ends at its first <<: the text after a heredoc, or after a << shift, goes too. That is the price of never
+        # storing content.
+        head, found, _ = target.partition("<<")
+        return head + found
+    return target
 
 
 def gone(text):
@@ -1092,14 +1076,17 @@ def check():
         # Each agent's tool calls, as its harness hands them to Rook's reader: the command of a shell call, the path
         # of a file call, and nothing for any other tool. A marker sits in every other field; none may reach the file.
         long_command = "python3 /home/alice/dashboards/build.py " + "--flag " * 3000 + "END"
-        # A heredoc's body is content: its opening line, its end line and what follows stay; the body goes.
-        here = ("cat > /home/alice/notes.md <<'EOF'\nMARK-33\nEOF\nt3 thread send t1 - <<-BRIEF\n\tMARK-34\n\tBRIEF\n"
-                "git status <<< kept-35\ncat <<\"OPEN\"\nMARK-36")
-        here_kept = ("cat > /home/alice/notes.md <<'EOF'\nEOF\nt3 thread send t1 - <<-BRIEF\n\tBRIEF\n"
-                     "git status <<< kept-35\ncat <<\"OPEN\"")
+        # A heredoc's body and a <<< string are content: a command keeps only what comes before its first <<, in every
+        # shell form, and the body's marker never reaches the file.
+        heredocs = ["cat > /home/alice/notes.md <<'EOF'\nMARK-33\nEOF\ngit status", "cat <<\\EOF\nMARK-40\nEOF",
+                    "cat <<-\\EOF\n-\nMARK-41\n\tEOF", "bash -c \"cat <<\\\"EOF\\\"\nMARK-42\nEOF\"",
+                    "bash -c $'cat <<EOF\\nMARK-43\\nEOF'", "cat <<'END OF FILE'\nMARK-44\nEND OF FILE",
+                    "cat <<'==='\nMARK-45\n===", "cat <<''EOF\nMARK-46\nEOF", "echo $((1 << 2)) MARK-47; cat <<'EOF'\nx\nEOF",
+                    "cat <<'EOF'\r\nMARK-48\r\nEOF\r\n", "git status <<< MARK-35",
+                    "t3 thread send t1 - <<'BRIEF'\nMARK-34\nBRIEF"]
         shapes = {
             "claude": [("Bash", {"command": long_command, "description": "MARK-1"}, long_command),
-                       ("Bash", {"command": here}, here_kept),
+                       *(("Bash", {"command": here}, here.partition("<<")[0] + "<<") for here in heredocs),
                        ("Read", {"file_path": "/home/alice/a.md", "offset": 1}, "/home/alice/a.md"),
                        ("Write", {"file_path": "/home/alice/b.md", "content": "MARK-2"}, "/home/alice/b.md"),
                        ("Edit", {"file_path": "/home/alice/c.md", "old_string": "MARK-3", "new_string": "MARK-4"},
@@ -1122,7 +1109,7 @@ def check():
                             ("Edit", {"Path": "/home/alice/h.md", "Edits": [{"Path": "/x", "New": "MARK-38"}]},
                              "/home/alice/h.md"),
                             ("Bash", {"CommandLine": "tee x <<'EOF'\nMARK-39\nEOF", "command": "tee x <<'EOF'\nMARK-39\nEOF"},
-                             "tee x <<'EOF'\nEOF"),
+                             "tee x <<"),
                             ("Edit", {"TargetFile": "/home/alice/c.md", "TargetContent": "MARK-14",
                                       "ReplacementContent": "MARK-15", "ReplacementChunks": [{"x": "MARK-16"}]},
                              "/home/alice/c.md"),
@@ -1133,6 +1120,7 @@ def check():
                             ("mcp__t3__t3_thread_send", {"threadId": "t", "message": "MARK-20"}, None),
                             ("command_status", {"CommandId": "MARK-21"}, None)],
             "codex": [("Bash", {"command": "git status", "run_in_background": False}, "git status"),
+                      ("Bash", {"command": "cat <<EOF\nMARK-49\nEOF"}, "cat <<"),
                       ("Edit", {"file_path": "/home/alice/c.md", "changes": [{"path": "/home/alice/c.md",
                                                                              "diff": "MARK-22"}]}, "/home/alice/c.md"),
                       ("Edit", {"file_path": "", "changes": [{"diff": "MARK-23"}]}, None),
@@ -1140,6 +1128,7 @@ def check():
                       ("WebSearch", {"query": "MARK-24"}, None),
                       ("mcp__t3__t3_thread_send", {"threadId": "t", "message": "MARK-25"}, None)],
             "pi": [("Bash", {"command": "ls", "run_in_background": False}, "ls"),
+                   ("Bash", {"command": "cat <<EOF\nMARK-50\nEOF"}, "cat <<"),
                    ("Read", {"path": "/home/alice/a.md", "offset": 3}, "/home/alice/a.md"),
                    ("Write", {"path": "/home/alice/b.md", "content": "MARK-26"}, "/home/alice/b.md"),
                    ("Edit", {"path": "/home/alice/c.md", "edits": [{"oldText": "MARK-27", "newText": "MARK-28"}]},

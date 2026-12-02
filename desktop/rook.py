@@ -4174,12 +4174,6 @@ class Companion:
                     for block in message["message"]["content"]:
                         if block.get("type") == "tool_use":
                             self.turn_calls[block.get("id")] = [block.get("name") or "", block.get("input"), False]
-                if message.get("parent_tool_use_id") is None and (calls := [
-                        (str(block.get("id") or uuid4()), block.get("name") or "",
-                         journal.call_target(agent_name, block.get("name"), block.get("input")))
-                        for block in message["message"]["content"] if block.get("type") == "tool_use"]):
-                    for turn in self.pending_turns:  # As the names are marked: every turn the run carries, one id.
-                        self.journal_write("calls", turn, calls)  # Off the loop, as the names are.
                 if (self.phone and self.phone.subscribers and message.get("parent_tool_use_id") is None
                         and not self.warming and self.latest_turn in self.pending_turns):
                     for block in message["message"]["content"]:
@@ -4207,6 +4201,7 @@ class Companion:
                             if block.get("type") == "tool_use" else None
                         if found and found[1]:
                             self.show(None, activity_detail=found[1])
+                calls = []  # This message's main calls for the journal, each under an id of Rook's own.
                 for block in message["message"]["content"]:
                     if block.get("type") == "tool_use" and re.search(
                             r"relay\.py dark (on|hold|off)\b", str((block.get("input") or {}).get("command"))):
@@ -4221,6 +4216,10 @@ class Companion:
                     if block.get("type") == "tool_use" and not twin:
                         self.see_call(block.get("id"), call_of)  # A subagent's too: an id seen twice is shared.
                     main_call = block.get("type") == "tool_use" and call_of[0] is None and not twin
+                    if main_call:  # A harness may reuse its ids, so a call is known by Rook's own.
+                        tool_name = block.get("name") if isinstance(block.get("name"), str) else ""
+                        calls.append((str(uuid4()), tool_name,
+                                      journal.call_target(agent_name, tool_name, block.get("input"))))
                     if (main_call and block.get("name") == "Bash"
                             and shell_send(shell := str((block.get("input") or {}).get("command") or ""))
                             and mailbox.CLOSES_ANYWHERE.search(shell)):
@@ -4259,6 +4258,8 @@ class Companion:
                         self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named)
                         if block.get("name") in SEND_TOOLS:
                             self.journal_send(block.get("id"), block.get("name"), block.get("input"))
+                for turn in self.pending_turns if calls else ():  # As the names are marked: every turn the run carries.
+                    self.journal_write("calls", turn, calls)  # Off the loop, as the names are.
                 self.flush_fan()  # Every send of this message shows at once.
             elif kind == "user" and isinstance((message.get("message") or {}).get("content"), list):
                 for block in message["message"]["content"]:

@@ -9822,7 +9822,7 @@ def check_journal():
         await c.submit("And say it is urgent.", source="spoken")  # Steered into the running turn.
         await agent(c, tool("mcp__t3__t3_thread_send"))
         steered = c.journal.read("SELECT turn, call FROM calls")  # A row on each, as the names, with the one call id.
-        assert len({row[0] for row in steered}) == 2 and {row[1] for row in steered} == {"u1"}, steered
+        assert len({row[0] for row in steered}) == 2 and len({row[1] for row in steered}) == 1, steered
         crash(c)
         text = await report(await start())
         assert text.count("You were working on it when you stopped") == 2 and "You had not answered" not in text, text
@@ -9844,10 +9844,16 @@ def check_journal():
             {"type": "tool_result", "tool_use_id": "u1", "content": "RESULT-MARK"}]}}
         twin = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [  # Antigravity's, for a decline.
             {"type": "tool_use", "id": "u1", "name": "Bash", "input": {"command": "ls"}, "status": "failed"}]}}
-        await agent(c, tool("Bash"), [twin, sub, done], result(c, "Listed."))
+        # A harness may reuse an id for another call, and a block may carry a name that is no string.
+        reused = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "tool_use", "id": "u1", "name": "Bash", "input": {"command": "pwd"}},
+            {"type": "tool_use", "id": "u2", "name": ["Bash"], "input": {"command": "NAME-MARK"}}]}}
+        await agent(c, tool("Bash"), [twin, sub, done, reused], result(c, "Listed."))
         first = c.journal.read("SELECT turn FROM requests WHERE text = 'List the build folder.'")[0][0]
-        assert [tuple(r) for r in c.journal.read("SELECT turn, call, tool, target FROM calls")] == [
-            (first, "u1", "Bash", "ls")]
+        stored = c.journal.read("SELECT turn, call, tool, target FROM calls ORDER BY seq")
+        assert [(r["turn"], r["tool"], r["target"]) for r in stored] == [
+            (first, "Bash", "ls"), (first, "Bash", "pwd"), (first, "", None)], [tuple(r) for r in stored]
+        assert len({r["call"] for r in stored}) == 3 and not c.journal_down  # Rook's own ids, one per call.
 
         def broken(*args):
             raise sqlite3.OperationalError("database is locked")
@@ -9859,7 +9865,7 @@ def check_journal():
         assert c.journal.read("SELECT answer FROM requests WHERE text = 'List it again.'")[0][0] == "Listed again."
         crash(c)
         assert not any(mark in file.read_bytes() for file in journal.MAILBOX.parent.glob("mailbox.db*")
-                       for mark in (b"SUB-MARK", b"RESULT-MARK"))
+                       for mark in (b"SUB-MARK", b"RESULT-MARK", b"NAME-MARK"))
         # A harness that reports a tool only after it started: a cut request is asked about, never given again.
         fresh("late-marks")
         c = await start()

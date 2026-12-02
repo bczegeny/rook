@@ -83,19 +83,21 @@ def _calls(since, until):
         conn.close()
 
 
-# Programs that run another: their options are skipped, so the program they run is the head. CODE_FLAGS run the
-# next word as code (-c) or a module (-m), and that flag is the head; VALUE_FLAGS take the next word as their value.
-RUNNERS = {"env": ("", "uC"), "python": ("cm", "WX"), "python3": ("cm", "WX"), "sh": ("c", "oO"), "bash": ("c", "oO")}
+# Programs that run another: their options are skipped, so the program they run is the head. Each has its code
+# flags, which run the next word as code (-c) or a module (-m) and are the head, its one-letter flags that take a value,
+# and its long options that take one.
+RUNNERS = {"env": ("", "uC", ("--unset", "--chdir")), "python": ("cm", "WX", ()), "python3": ("cm", "WX", ()),
+           "sh": ("c", "oO", ()), "bash": ("c", "oO", ())}
 PLAIN_WORD = re.compile(r"[A-Za-z0-9_][\w.:@+-]*")  # A word that is no option, path, quoted value or shell syntax.
 
 
 def command_head(command):
     """The program a command runs and the plain words after it, so one program with other arguments groups together.
 
-    Leading VAR=value words, a leading cd DIR && (or ;), env, and an interpreter with its options are skipped, and
-    the program is named by its base name. An interpreter's -c is the head, and -m with its module. The head ends
-    before the first word that starts with -, looks like a path, or is a quoted value or shell syntax. A command
-    shlex cannot parse counts under its first word. A command with no program gives "".
+    Leading VAR=value words, a leading cd and its words up to && or ;, env, and an interpreter with its options are
+    skipped, and the program is named by its base name. An interpreter's -c is the head, and -m with its module. The
+    head ends before the first word that starts with -, looks like a path, or is a quoted value or shell syntax. A
+    command shlex cannot parse counts under its first word. A command with no program gives "".
 
     >>> command_head("git status --short")
     'git status'
@@ -108,8 +110,9 @@ def command_head(command):
     >>> command_head("echo 'it is unclosed")
     'echo'
     """
-    # ponytail: the first command of a line only, past one leading cd; a one-word quoted value reads as a plain word,
-    # and only the runners and value flags named in RUNNERS are known. Parse the shell grammar if the tables need it.
+    # ponytail: the first command of a line only, past a leading cd; a one-word quoted value reads as a plain word;
+    # only the runners and flags in RUNNERS are known, so sudo, uv run, xargs and the like head to their own name.
+    # Parse the shell grammar if the tables need it.
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -118,20 +121,28 @@ def command_head(command):
         return command.split()[0] if command.split() else ""
     while words:
         program = os.path.basename(words[0])
-        if program == "cd" and words[2:3] in (["&&"], [";"]):
-            words = words[3:]
+        if program == "cd" and (end := next((n for n, word in enumerate(words) if word in ("&&", ";")), 0)):
+            words = words[end + 1:]
         elif re.match(r"[A-Za-z_]\w*=", words[0]):
             words = words[1:]
         elif program in RUNNERS and len(words) > 1:
-            code, value = RUNNERS[program]
+            code, value, long_value = RUNNERS[program]
             rest = words[1:]
-            while rest and rest[0].startswith("-") and rest[0] != "-":
-                letter = "" if rest[0].startswith("--") else rest[0][-1]
-                rest = rest[1:]
-                if letter and letter in code:
-                    return f"{program} -{letter}" + (f" {rest[0]}" if letter == "m" and rest else "")
-                if letter and letter in value:
-                    rest = rest[1:]
+            while rest and rest[0].startswith("-"):
+                flag, rest = rest[0], rest[1:]
+                if flag in ("-", "--") and program != "env":  # A script read from stdin, or the end of the options.
+                    rest = rest if flag == "--" else []
+                    break
+                if flag.startswith("--"):
+                    rest = rest[1:] if flag in long_value else rest
+                    continue
+                for at, letter in enumerate(flag[1:], 1):  # One-letter flags, joined as in -euo or -mpytest.
+                    if letter in code:
+                        module = flag[at + 1:] or (rest[0] if rest else "")
+                        return f"{program} -{letter}" + (f" {module}" if letter == "m" and module else "")
+                    if letter in value:  # Its value is the rest of the word, or the next word.
+                        rest = rest[1:] if at == len(flag) - 1 else rest
+                        break
             words = rest or words[:1]
             if program != "env" or not rest:
                 break
@@ -604,7 +615,12 @@ def check():
                           ("python3 -m pytest -q", "python3 -m pytest"), ("cd dir && make", "make"),
                           ("FOO=1", ""), ("", ""), ("   ", ""), ("# just a comment", ""), ("env", "env"),
                           ("python3 -u", "python3"), ("bash -o", "bash"), ("env -u", "env"), ("cd", "cd"),
-                          ("echo 'it is unclosed", "echo"), ("<<<", "<<<"), ("--", "--"), (")", ")")):
+                          ("echo 'it is unclosed", "echo"), ("<<<", "<<<"), ("--", "--"), (")", ")"),
+                          ("python3 - <<", "python3"), ("bash -- -c foo", "-c foo"), ('python3 -c"print(1)"', "python3 -c"),
+                          ("python3 -mpytest -q", "python3 -m pytest"), ("env --unset FOO git status", "git status"),
+                          ("cd -P /tmp && git status", "git status"), ("env - FOO=1 git log", "git log"),
+                          ("bash -lc 'make'", "bash -c"), ("python3 -Wignore x.py", "x.py"), ("python3 -m", "python3 -m"),
+                          ("-", "-"), ("env -", "env"), ("cd /x &&", "")):
         assert command_head(command) == head, (command, command_head(command), head)
     import doctest
     runner = doctest.DocTestRunner()
