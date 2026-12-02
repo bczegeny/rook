@@ -569,8 +569,48 @@ def check_replay():
             assert bool(restored) is not timer, (timer, restored)  # The timer line's own end brings the music back.
             c.voice_texts.pop("timer", None)
         REPLAY_GAP_SECONDS = 0.03
-        # The speech worker ends while a replay waits between events: the replay stops, so it never shows speaking
-        # again over the result. Last, as the worker's reader ends here.
+        c.exit.set()  # As on dev, for the steps below.
+
+        # 6. relay.py ask on an armed replay answers as a person reads it, with no sense spelling.
+        async def nothing(*_):
+            return None
+
+        async def unread():
+            return LIST_UNREAD
+        c.__dict__.update(turn_lock=asyncio.Lock(), ensure_agent=nothing, hyprctl=nothing, gone_dark=lambda: False,
+                          game=None, list_read=unread)
+        c.toggle_replay()
+        c.replay_tape = {**tape, "reply": {"spoken": "It is lighve.", "details": "It is lighve.\n\nLyve now."}}
+        asked = await c.ask("Anything.", image=False)
+        await c.replay_task
+        await play([])
+        assert asked == {"ok": True, "answer": "It is live.\n\nLive now.", "spoken": "It is live."}, asked
+        # 7. A diagram shows the words. Its node names keep the spelling, so step marks still match the spoken text.
+        c.stage_diagram("Lyve flow | lyve > server")
+        assert shown[-1]["render"]["diagram"]["graph"] == "Live flow | live > server", shown[-1]
+        assert c.diagram_names == ["lyve", "server"], c.diagram_names
+        assert [f for e, f in rows if e == "render"][-1]["name"] == "Live flow", rows[-1]
+        # 8. A diagram from the render tool shows the words too. Step marks and the tape keep the spelling. A diagram
+        # with no spelling reaches the overlay as it came.
+        c.replay_rec, c.render_waiters = {"at": time.monotonic(), "events": []}, {}
+
+        async def drawn(diagram):
+            task = asyncio.create_task(c.render_request(json.dumps({"diagram": diagram})))
+            await asyncio.sleep(0)
+            c.render_waiters[str(c.render_count)].set_result({"ok": True})
+            await task
+            return shown[-1]["render"]["diagram"]
+        spelled = {"graph": "lyve > server", "title": "Lyve flow", "shapes": {"lyve": "M0-9V9"}}
+        assert await drawn(spelled) == {"graph": "live > server", "title": "Live flow", "shapes": {"live": "M0-9V9"}}
+        assert c.diagram_names == ["lyve", "server"] and c.replay_rec["events"][-1][2] == {"diagram": spelled}
+        plain = {"graph": "browser > dns:globe > server", "title": "Lookup", "shapes": {"browser": "M0-9V9"}}
+        assert json.dumps(await drawn(plain)) == json.dumps(plain)
+        c.replay_rec = None
+
+        # 9. The speech worker ends while a wake replay waits between events: the replay stops, so it never shows
+        # speaking again over the result. Last, as the worker's reader ends here.
+        c.exit.clear()  # A live Rook again, so the replay arms.
+        c.staged = c.staged_item = None  # Steps 7 and 8 leave a diagram staged; this replay stages none.
         REPLAY_GAP_SECONDS = 0.5
         c.wake_tape = {**saved_tape, "events": gapped}
         task = await replay_playing(c.wake_tape)
@@ -5006,12 +5046,51 @@ def check_speech():
         speech.PRONUNCIATIONS.parent.mkdir(parents=True, exist_ok=True)
         speech.PRONUNCIATIONS.write_text('{"words": {"nginx": "engine x"}}')
         try:
-            written = "Nginx is live."
+            written = "Nginx is lighve."
             sp, _, _, resp = await stream_answer(written, [written])
             assert [m["text"] for _, m in sp] == [written] and resp["spoken"] == written, (sp, resp)
             assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lighve."
         finally:
             speech.PRONUNCIATIONS.unlink()
+        # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.
+        shown_to, recorded = [], []
+        c = Companion.__new__(Companion)
+        c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", journal_down=False,
+                          overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=shown_to.append)),
+                          journal=SimpleNamespace(answer=lambda turns, text: recorded.append(text)))
+        Companion.show(c, "result", details="It is Lighve now.", level=0.5)
+        Companion.recorded(c, "answer", (["t1"], "It is lyve now."))
+        log_path = STATE / "turns.jsonl"
+        assert str(log_path).startswith(CHECK_SCRATCH.name), log_path  # Never the owner's log.
+        Companion.log(c, "response", text="It is lighve, where I live.", turns=["t1"])
+        logged = [json.loads(line) for line in log_path.read_text().splitlines()][-1]
+        assert json.loads(shown_to[-1])["details"] == "It is Live now." and recorded == ["It is live now."], shown_to
+        assert logged["text"] == "It is live, where I live." and logged["turns"] == ["t1"], logged
+        phone = session.PhoneSession.__new__(session.PhoneSession)
+        phone.subscribers, phone.publish = [None], lambda event: shown_to.append(event)
+        session.PhoneSession.live(phone, "speech", {"turn": "t1", "text": "Lighve now."})
+        assert shown_to[-1].data == {"turn": "t1", "text": "Live now.", "live": True}, shown_to[-1]
+        # Text that is not the reply stays as it is: a card's command, the owner's words, and a send's text, which
+        # the record hashes to match T3's own copy after a restart.
+        kept = []
+        c.journal = SimpleNamespace(accept=lambda *args: kept.append(args), send_intent=lambda *args: kept.append(args))
+        Companion.show(c, "permission", details='{"command": "echo lyve"}')
+        assert json.loads(shown_to[-1])["details"] == '{"command": "echo lyve"}', shown_to[-1]
+        Companion.recorded(c, "accept", ("t2", "s", "spoken", "Make the lighve page."))
+        intent = ("k", "mcp__t3__t3_thread_send", "local", "th", "s", "t2", "Ship", "Ship it lyve.", None, 1)
+        Companion.recorded(c, "send_intent", intent)
+        assert kept == [("t2", "s", "spoken", "Make the lighve page."), intent], kept
+        # A spelling in the running prompt that the file no longer has still reads as the word, and the voice gets
+        # the word, not the dropped spelling.
+        heard_by_voice = []
+        c.__dict__.update(speech_held=None, media_ducker=None, voice=SimpleNamespace(stdin=SimpleNamespace(write=heard_by_voice.append)))
+        before, speech.prompted = speech.prompted, ("small", {"tear": ("teer", "the noun for a drop from the eye")})
+        try:
+            Companion.show(c, None, caption="Teer up.")
+            Companion.send_speech(c, {"type": "speak", "id": "v1", "text": "Teer up."})
+        finally:
+            speech.prompted = before
+        assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
         speech.check_words()
 
         # 18. Opt-in spoken thoughts and between-tool beats: sanitization, prompt rule, freshness backpressure, and isolation.
@@ -10114,6 +10193,8 @@ def check_journal():
         await c.submit("Send the halo fix to Fable.", source="spoken")
         await c.submit("And say it is urgent.", source="spoken")  # Steered into the running turn.
         await agent(c, tool("mcp__t3__t3_thread_send"))
+        steered = c.journal.read("SELECT turn, call FROM calls")  # A row on each, as the names, with the one call id.
+        assert len({row[0] for row in steered}) == 2 and len({row[1] for row in steered}) == 1, steered
         crash(c)
         text = await report(await start())
         assert text.count("You were working on it when you stopped") == 2 and "You had not answered" not in text, text
@@ -10124,6 +10205,39 @@ def check_journal():
         await agent(c, tool("Bash", started_only=True))
         crash(c)
         assert "with these tools: Bash." in await report(await start())
+        # Each call of the main agent gets a row with its command, as its name is marked. A subagent's call and a
+        # tool's result never reach the file, and a failed row write fails no turn.
+        fresh("calls")
+        c = await start()
+        await c.submit("List the build folder.", source="spoken")
+        sub = {"type": "assistant", "parent_tool_use_id": "u1", "message": {"content": [
+            {"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": "SUB-MARK"}}]}}
+        done = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "u1", "content": "RESULT-MARK"}]}}
+        twin = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [  # Antigravity's, for a decline.
+            {"type": "tool_use", "id": "u1", "name": "Bash", "input": {"command": "ls"}, "status": "failed"}]}}
+        # A harness may reuse an id for another call, and a block may carry a name that is no string.
+        reused = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "tool_use", "id": "u1", "name": "Bash", "input": {"command": "pwd"}},
+            {"type": "tool_use", "id": "u2", "name": ["Bash"], "input": {"command": "NAME-MARK"}}]}}
+        await agent(c, tool("Bash"), [twin, sub, done, reused], result(c, "Listed."))
+        first = c.journal.read("SELECT turn FROM requests WHERE text = 'List the build folder.'")[0][0]
+        stored = c.journal.read("SELECT turn, call, tool, target FROM calls ORDER BY seq")
+        assert [(r["turn"], r["tool"], r["target"]) for r in stored] == [
+            (first, "Bash", "ls"), (first, "Bash", "pwd"), (first, "", None)], [tuple(r) for r in stored]
+        assert len({r["call"] for r in stored}) == 3 and not c.journal_down  # Rook's own ids, one per call.
+
+        def broken(*args):
+            raise sqlite3.OperationalError("database is locked")
+        c.journal.calls = broken
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            await c.submit("List it again.", source="spoken")
+            await agent(c, tool("Bash"), result(c, "Listed again."))
+        assert said.getvalue().count("rook: the request record failed in calls: OperationalError\n") == 1, said.getvalue()
+        assert c.journal.read("SELECT answer FROM requests WHERE text = 'List it again.'")[0][0] == "Listed again."
+        crash(c)
+        assert not any(mark in file.read_bytes() for file in journal.MAILBOX.parent.glob("mailbox.db*")
+                       for mark in (b"SUB-MARK", b"RESULT-MARK", b"NAME-MARK"))
         # A harness that reports a tool only after it started: a cut request is asked about, never given again.
         fresh("late-marks")
         c = await start()

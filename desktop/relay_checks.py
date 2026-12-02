@@ -344,6 +344,22 @@ def check_settings():
         assert "on the small voice" in run_cli("pronounce", "add", "Rook", "rook", med_url=None).stdout
         assert "on the small voice" in run_cli("pronounce", "add", "WoW", "wow", "--voice", "small").stdout
         assert set(json.loads((cfg_home / "rook/pronunciations.json").read_text())) == {"small", "medium"}
+        # A sense spelling maps back to one word on screen: its own word, or another entry's spelling or word, is refused.
+        before_senses = (cfg_home / "rook/pronunciations.json").read_text()
+        for spelling, why in (("Tear", "is the word itself"), ("lyve", 'is already the spelling of "live"'),
+                              ("live", "is already a word with its own spelling")):
+            refused = run_cli("pronounce", "sense", "add", "tear", spelling, "the noun for a drop from the eye")
+            assert refused.returncode and why in refused.stderr, (spelling, refused.stdout, refused.stderr)
+        refused = run_cli("pronounce", "sense", "add", "LYVE", "lahyve", "the adjective")
+        assert refused.returncode and '"LYVE" is already the spelling of "live"' in refused.stderr, refused.stderr
+        assert (cfg_home / "rook/pronunciations.json").read_text() == before_senses
+        # An add replaces the word in every case form, and stores its spelling in lowercase.
+        (cfg_home / "rook/pronunciations.json").write_text(json.dumps({"senses": {"small": {
+            "lead": {"spelling": "ledd", "sense": "the metal"}, "Lead": {"spelling": "lehd", "sense": "the metal"}}}}))
+        assert run_cli("pronounce", "sense", "add", "lead", "Leed", "the metal", "--voice", "small").returncode == 0
+        added = json.loads((cfg_home / "rook/pronunciations.json").read_text())["senses"]["small"]
+        assert added == {"lead": {"spelling": "leed", "sense": "the metal"}}, added
+        (cfg_home / "rook/pronunciations.json").write_text(before_senses)
         assert "Saved voice_medium = velvet-wit." in run_cli("set", "voice_medium", "Velvet Wit").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "previous").stdout
         assert "Saved voice_medium = observatory-keeper." in run_cli("set", "voice_medium", "Observatory Keeper").stdout
