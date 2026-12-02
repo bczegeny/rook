@@ -807,6 +807,23 @@ def undiagrammed(text):
     return DIAGRAM_OPENER.sub("", DIAGRAM_MARK.sub("", text))
 
 
+def cut_lines(cut):
+    """The lines a cut note gives the owner's next turn. The quoted speech passes as it is, never rendered."""
+    render, at = relay.settings.render, relay.time_of_day(cut["at"], seconds=True)
+    lines = [render({"cut": f"Your voice was cut off at {at}, partway through your answer.",
+                     "failed": f"Your voice failed at {at}, partway through your answer.",
+                     "unplayed": f"Your answer came at {at} while {OWNER} was talking, so its spoken part did not play."
+                     }[cut["why"]])]
+    if cut["heard"]:
+        lines.append(render(f"{OWNER_START} heard: ") + f'"{cut["heard"]}"')
+    if cut["unsure"]:
+        lines.append(render(f"{OWNER_START} was in the middle of this sentence. Its place is an estimate from the "
+                            "timing: ") + f'"{cut["unsure"]}"')
+    if cut["unheard"]:
+        lines.append(render(f"{OWNER_START} did not hear: ") + f'"{cut["unheard"]}"')
+    return "\n".join(lines)
+
+
 def unmarked(text):
     return STEP_MARK.sub("", undiagrammed(text))
 
@@ -2691,6 +2708,10 @@ class Companion:
     turn_clients = MappingProxyType({})  # turn: the device that sent it. __init__ gives each Companion its own.
     phone_task = None  # The phone server's start, which runs beside Rook's own.
     answer_items = frozenset()  # Speech ids of answers. A timer line or an audition is not one, and owes nothing.
+    reply_said = MappingProxyType({})  # This reply's answer pieces in order, speech id -> text. A change makes a new dict.
+    reply_played = frozenset()  # The ids of those pieces that played to their end.
+    speech_length = None  # (speech id, seconds): the real length of the piece that last reported one.
+    cut_note = None  # What the owner heard of the answer at the last cut or failure, for the owner's next turn.
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
     recording_released = None  # The event that ends the running key recording, for the stuck-recording watchdog.
     level_at = 0.0  # When the microphone last sent a level.
@@ -3826,6 +3847,7 @@ class Companion:
                                if owner or self.debug_replay_on else None)
             self.turn_spoken = []
             self.turn_thoughts = []
+            self.reply_said, self.reply_played = {}, frozenset()
             self.unheard(self.stamp)
             self.stamp = None
         self.first_speech, self.stream_text, self.stream_prefix, self.stream_ended = None, None, None, None
@@ -3874,6 +3896,9 @@ class Companion:
                                          f"{relay.time_of_day(self.silenced_at, seconds=True)}, so {pn('he')} may not "
                                          "have heard the rest of your last answer.")
             self.silenced_at = None
+        if (cut := self.cut_note) and source in ("spoken", "typed"):  # Once, with its time: Rook judges what to say again.
+            self.cut_note = None
+            now += "\n" + cut_lines(cut)
         if note:
             now += "\n" + note
         if self.missed_events and source in ("spoken", "typed"):
@@ -4102,6 +4127,14 @@ class Companion:
                     self.stamp["turn"] = self.latest_turn
                 self.close_cards("turn ended")
                 if not self.capture_finished.is_set():
+                    if (answer and not quiet and self.silenced_turn not in completed and not muted
+                            and self.voice is not None and self.voice.returncode is None):
+                        # It never plays: the owner's next turn says what was not heard, so its news is settled as a cut.
+                        self.note_unplayed(spoken_lead(answer))
+                        if self.stamp and self.stamp["turn"] in completed:
+                            self.stamp["turns"] = set(completed)
+                            self.unheard(self.stamp)
+                            self.settle_cut()
                     self.settle_stamp(completed, False, quiet)  # The owner talks: the answer is not spoken now.
                     self.settle_request(completed, answer, message.get("is_error"), False)
                     self.finish_turn_timing(completed)
@@ -4684,6 +4717,7 @@ class Companion:
 
     def stop_voice(self):
         # A timer's line has text but no voice_id, and it stops too, so it never talks into a recording.
+        self.take_cut_note("cut")  # First, while the queue still holds what the owner did not hear.
         if self.owed_speech and not self.exit.is_set():  # The owner cut the answer themselves: it is not owed.
             self.journal_write("close", list(self.owed_speech), "closed", "stopped")
             self.owed_speech = frozenset()
@@ -4800,6 +4834,8 @@ class Companion:
             self.answer_items = self.answer_items | {self.voice_id}
             if answer and self.stamp and self.stamp["turn"] in (self.latest_turn, *self.pending_turns):  # Only this one.
                 self.stamp.setdefault("said", set()).add(self.voice_id)
+            if answer:
+                self.reply_said = {**self.reply_said, self.voice_id: text}
             self.voice_texts[self.voice_id] = text
             self.note_speech_queued(self.voice_id)
             if self.staged and self.staged_item is None:
@@ -5346,12 +5382,16 @@ class Companion:
             is_thought = message.get("id") in self.thought_items or message.get("id") in self.replay_items
             if message.get("event") == "length":  # The item's real length, known long before its end.
                 started = self.speech_started
+                if text:
+                    self.speech_length = (message.get("id"), message["seconds"])
                 if text and started and started[0] == message.get("id") and message.get("id") in self.playing:
                     # The caption follows the voice from here, so it ends with the voice.
                     self.show(None, seconds=message["seconds"],
                               seconds_left=round(message["seconds"] - (time.time() - started[1]), 2))
                 continue
             if message.get("event") == "start":
+                if text is None:  # A late start of a piece a cut dropped: it never plays, and marks no turn as speaking.
+                    continue
                 self.playing.add(message.get("id"))
                 if self.stamp and message.get("id") in self.stamp.get("said", ()):
                     self.stamp.setdefault("began", True)  # The owner begins to hear it, unless a give-back came first.
@@ -5385,6 +5425,7 @@ class Companion:
             if self.staged_item is not None and message.get("id") == self.staged_item:  # It ended with no start.
                 self.reveal_scene(self.staged, fallback=True)
             if message.get("error"):  # Playback failed: what the owner heard of it counts for nothing.
+                self.take_cut_note("failed", message.get("id"))
                 self.unmark(said=False)
             if message.get("id") in self.playing:  # Playback of this item ended, finished or stopped.
                 self.playing.discard(message["id"])
@@ -5399,6 +5440,8 @@ class Companion:
                 # An item the fallback voice spoke, or one cut short, says nothing of this voice's pace.
                 if message.get("seconds") and not message.get("error") and not problem:
                     self.speech_rate += (message["seconds"] / len(text) - self.speech_rate) * 0.3
+                if not message.get("error") and message["id"] in self.reply_said:
+                    self.reply_played = self.reply_played | {message["id"]}
                 if not self.voice_texts:
                     if not self.flush_pending_thought():
                         self.show(None, caption="")
@@ -5414,6 +5457,8 @@ class Companion:
                         self.stream_ended = message
                 else:
                     self.finish_speech(message)
+        if voice is self.voice:  # The worker closed: what it had not played of the answer, before anything clears.
+            self.take_cut_note("failed")
         for probe, (worker, done) in list(self.probes.items()):
             if worker is voice:  # A worker that ends before its probe answers failed to load.
                 del self.probes[probe]
@@ -9329,6 +9374,47 @@ class Companion:
                 write_private(STATE / "presence.json", {"at": time.time() - (time.monotonic() - seen)})
             except OSError as exc:
                 print(f"Could not write presence.json: {exc}", file=sys.stderr)
+
+    def take_cut_note(self, why, only=None):
+        """Before a cut or a failure drops the answer's queued speech: what the owner heard of it, the sentence they
+        were in the middle of, and what they did not hear, for their next turn. A piece edge is exact. Inside the piece
+        that played, the place is an estimate from its real length, or its length at the voice's pace, and the time
+        since it started. only is a failed piece: the pieces behind it may still play. With no answer piece queued, an
+        older note stays."""
+        queued = [item for item in self.reply_said if item in self.voice_texts and only in (None, item)]
+        if not queued:
+            return
+        heard = [text for item, text in self.reply_said.items() if item in self.reply_played]
+        unheard, unsure, started = [self.reply_said[item] for item in queued], "", self.speech_started
+        if started and started[0] == queued[0] and queued[0] in self.playing:
+            text = unheard.pop(0)
+            length = (self.speech_length[1] if self.speech_length and self.speech_length[0] == queued[0]
+                      else len(text) * self.speech_rate)
+            place, end = len(text) * (time.time() - started[1]) / length if length > 0 else 0, 0
+            sentences = re.split(r"(?<=[.!?])\s+", text)
+            for index, sentence in enumerate(sentences):
+                end += len(sentence)
+                if end > place:
+                    heard, unsure, unheard = heard + sentences[:index], sentence, sentences[index + 1:] + unheard
+                    break
+                end += 1  # The space after it.
+            else:  # By the clock it played to its end.
+                heard = heard + sentences
+        self.cut_note = {"at": time.time(), "turn": self.latest_turn, "why": why, "heard": " ".join(heard),
+                         "unsure": unsure, "unheard": " ".join(unheard)}
+
+    def note_unplayed(self, lead):
+        """The turn ended while the owner talked, so the part of its spoken answer not queued yet never plays. A note
+        from a cut of this answer keeps what it holds, and that part joins what the owner did not hear."""
+        said, lead = " ".join(" ".join(self.reply_said.values()).split()), " ".join(lead.split())
+        if not (rest := lead[len(said):].strip() if lead.startswith(said) else lead):
+            return
+        if self.cut_note and self.cut_note["turn"] == self.latest_turn:
+            self.cut_note["unheard"] = f"{self.cut_note['unheard']} {rest}".strip()
+        else:
+            self.cut_note = {"at": time.time(), "turn": self.latest_turn, "why": "unplayed", "unsure": "",
+                             "unheard": rest, "heard": " ".join(text for item, text in self.reply_said.items()
+                                                                if item in self.reply_played)}
 
     def cut_off(self):
         """What a stop cuts off, for the service_stopped row. heard and unheard split the speech still queued, as well
