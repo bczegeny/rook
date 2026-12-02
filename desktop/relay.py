@@ -2458,6 +2458,16 @@ def pronounce_command(argv):
         data["medium_fixes"] = False
         told = "The medium voice now skips Rook's built-in pronunciation fixes. Your own pronunciations still apply."
     elif argv[0] == "add" and sense:
+        # Each sense spelling maps back to one word on screen, so it may be no other entry's spelling or word.
+        spelling = argv[2].strip().lower()
+        if spelling == word.lower():
+            sys.exit(f'"{argv[2].strip()}" is the word itself, so nothing changed. Give another spelling.')
+        for table in (speech.SENSES, speech.read_pronunciations(path).get("senses", {})):
+            for w, (s, _) in ((w, e) for entries in table.values() for w, e in entries.items()):
+                if w.lower() != word.lower() and spelling in (s.lower(), w.lower()):
+                    sys.exit(f'"{argv[2].strip()}" is already '
+                             + (f'the spelling of "{w}"' if spelling == s.lower() else "a word with its own spelling")
+                             + ", so nothing changed. Give another spelling.")
         data.setdefault("senses", {}).setdefault(group, {})[word] = {"spelling": argv[2].strip(),
                                                                      "sense": argv[3].strip()}
         told = (f'In what Rook says{on}, it now writes "{argv[2].strip()}" for "{word}", only as {argv[3].strip()}. '

@@ -177,6 +177,9 @@ SENSES = {"small": {"live": ("lyve", LIVE_SENSE)}, "medium": {"live": ("lighve",
 # none. Clock times and the owner's own entries still apply.
 PRONUNCIATIONS = desk.LazyPath(lambda: desk.config_dir() / "rook/pronunciations.json")
 _pronounced = [(), {}]  # The file's (mtime, size), or None with no file, and its compiled entries. () before a read.
+# The sense entries in the running agent's prompt, (engine, {WORD: (SPELLING, SENSE)}), set at its launch. The agent
+# may write them until its next launch, even after the file changes, so shown and unstale know them too.
+prompted = ("small", {})
 # Both voices read "6:24" as "six thousand twenty-four", so clock times are spoken in words.
 # The time must stand alone: not inside a URL, path or code, and not a ratio like "3:1" or "10:12 odds".
 # A final "p.m." keeps its dot when it ends the sentence.
@@ -280,12 +283,28 @@ def sense_section(engine):
             + " Everywhere else, write the real word. Never mention or explain these spellings.\n\n")
 
 
+def spelled():
+    """(pattern, word) for every sense spelling known: the file's and the built-in ones, then the running prompt's."""
+    pronunciations("small")
+    return [*_pronounced[1]["spelled"], *((word_pattern(s), w) for w, (s, _) in sorted(prompted[1].items()))]
+
+
 def shown(text):
     """text as a person reads it: every known sense spelling, of every engine, back to its real word. Only the voice
     hears a sense spelling."""
-    pronunciations("small")
-    for pattern, word in _pronounced[1]["spelled"]:
+    for pattern, word in spelled():
         text = pattern.sub(lambda m: cased(m.group(0), word), text)
+    return text
+
+
+def unstale(text):
+    """text for the voice, with each spelling of the running prompt that the file no longer knows made a known one:
+    the prompt engine's spelling of its word, or else the word. The voice worker swaps it as any other."""
+    own = senses(prompted[0])
+    known = {pattern.pattern for pattern, _ in _pronounced[1]["spelled"]}
+    for word, (spelling, _) in sorted(prompted[1].items()):
+        if (pattern := word_pattern(spelling)).pattern not in known:
+            text = pattern.sub(lambda m: cased(m.group(0), own[word][0] if word in own else word), text)
     return text
 
 
@@ -755,7 +774,7 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
 
 def check_words():
     """Self-check speech respellings for WoW Friend, WoW, BiS, clock times and sense spellings on both voice engines."""
-    global PRONUNCIATIONS
+    global PRONUNCIATIONS, prompted
     import http.server
     import io
     import tempfile
@@ -957,6 +976,12 @@ def check_words():
     assert shown("Teer, bayss, lighve.") == "Tear, bass, live."
     assert respell("Teer, bayss and lyve.", "medium") == "Teer, bass and live."
     assert respell("Teer, bayss and lighve.", "small") == "Tear, bayss and lyve."
+    # The running prompt's spellings stay known until the next launch, after the file changed or dropped them. The
+    # voice gets the current spelling of the word, or the word, and a spelling the file still knows stays as it is.
+    launched, prompted = prompted, ("small", {"bass": ("baess", "the low part"), "fern": ("furn", "the plant")})
+    assert shown("Baess, furn and bayss.") == "Bass, fern and bass."
+    assert unstale("Baess, furn and bayss.") == "Bayss, fern and bayss."
+    prompted = launched
     PRONUNCIATIONS.unlink()
     assert respell("SQL us") == "SQL us" and not pronunciations("medium")
     PRONUNCIATIONS = saved

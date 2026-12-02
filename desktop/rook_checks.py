@@ -4737,6 +4737,27 @@ def check_speech():
         phone.subscribers, phone.publish = [None], lambda event: shown_to.append(event)
         session.PhoneSession.live(phone, "speech", {"turn": "t1", "text": "Lighve now."})
         assert shown_to[-1].data == {"turn": "t1", "text": "Live now.", "live": True}, shown_to[-1]
+        # Text that is not the reply stays as it is: a card's command, the owner's words, and a send's text, which
+        # the record hashes to match T3's own copy after a restart.
+        kept = []
+        c.journal = SimpleNamespace(accept=lambda *args: kept.append(args), send_intent=lambda *args: kept.append(args))
+        Companion.show(c, "permission", details='{"command": "echo lyve"}')
+        assert json.loads(shown_to[-1])["details"] == '{"command": "echo lyve"}', shown_to[-1]
+        Companion.recorded(c, "accept", ("t2", "s", "spoken", "Make the lighve page."))
+        intent = ("k", "mcp__t3__t3_thread_send", "local", "th", "s", "t2", "Ship", "Ship it lyve.", None, 1)
+        Companion.recorded(c, "send_intent", intent)
+        assert kept == [("t2", "s", "spoken", "Make the lighve page."), intent], kept
+        # A spelling in the running prompt that the file no longer has still reads as the word, and the voice gets
+        # the word, not the dropped spelling.
+        heard_by_voice = []
+        c.__dict__.update(speech_held=None, media_ducker=None, voice=SimpleNamespace(stdin=SimpleNamespace(write=heard_by_voice.append)))
+        before, speech.prompted = speech.prompted, ("small", {"tear": ("teer", "the noun for a drop from the eye")})
+        try:
+            Companion.show(c, None, caption="Teer up.")
+            Companion.send_speech(c, {"type": "speak", "id": "v1", "text": "Teer up."})
+        finally:
+            speech.prompted = before
+        assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
         speech.check_words()
 
         # 18. Opt-in spoken thoughts and between-tool beats: sanitization, prompt rule, freshness backpressure, and isolation.

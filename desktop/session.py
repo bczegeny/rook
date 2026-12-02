@@ -365,9 +365,10 @@ class PhoneSession:
 
     def live(self, kind, data):
         """A live event, with no id: Rook's state, or a waiting card's full words. It is never stored."""
-        if self.subscribers:  # A voice's sense spelling never shows: the speech clip's text and drafts read as words.
-            self.publish(server.Event(kind, {**{key: speech.shown(value) if isinstance(value, str) else value
-                                                for key, value in data.items()}, "live": True}))
+        if self.subscribers:
+            if kind in ("draft", "speech") and isinstance(data.get("text"), str):  # The reply's text: no sense spelling.
+                data = {**data, "text": speech.shown(data["text"])}
+            self.publish(server.Event(kind, {**data, "live": True}))
 
     # Live activity and drafts. Each is called only when a client is attached: the caller checks subscribers first.
     def title_of(self, thread):

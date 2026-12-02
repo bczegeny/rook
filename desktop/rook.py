@@ -3094,7 +3094,9 @@ class Companion:
                                                                "words, such as \"Your phone's in.\"")))
 
     def show(self, state, **fields):
-        fields = {key: speech.shown(value) if isinstance(value, str) else value for key, value in fields.items()}
+        for key in ("caption",) + (("details", "spoken") if state in ("result", "speaking") else ()):
+            if isinstance(fields.get(key), str):  # Only the reply's own text: a voice's sense spelling never shows.
+                fields[key] = speech.shown(fields[key])
         if self.replay_rec is not None and (state == "speaking" or "activity" in fields or "send" in fields):
             self.replay_note("show", (state, fields))
         if state == "thinking":  # A turn the owner did not ask for thinks quietly: the overlay stays at rest until speech.
@@ -3126,8 +3128,10 @@ class Companion:
 
     def log(self, event, **fields):
         row = {"at": datetime.now(timezone.utc).isoformat(), "session": self.session,
-               "event": event, **{key: speech.shown(value) if isinstance(value, str) else value
-                                  for key, value in fields.items()}}
+               "event": event, **fields}
+        if event in ("response", "thought", "service_stopped"):  # Only the reply's own text: its sense spellings go.
+            row.update((key, speech.shown(row[key])) for key in ("text", "spoken", "heard", "unheard")
+                       if isinstance(row.get(key), str))
         try:
             STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
@@ -3204,6 +3208,7 @@ class Companion:
         self.assistant_name = me = saved.get("assistant_name", relay.settings.ASSISTANT)
         # The voice in use, as relay.py pronounce reads it, gets its phonetic corrections in the prompt.
         engine = "medium" if saved.get("voice_engine") == "medium" and relay.medium_voice_url(saved) else "small"
+        speech.prompted = (engine, speech.senses(engine))  # This agent may write these spellings until its next launch.
         prompt = (render(f"You are {me}, a voice assistant that lives on {OWNER}'s "
                   + (_slot("identity_desktop") or "desktop") + ". "
                   "You run as a full Claude Code session with real access to this "
@@ -5125,7 +5130,8 @@ class Companion:
         done = asyncio.get_running_loop().create_future()
         self.renders[render_id] = (voice, done, path)
         try:
-            send(voice, {"type": "render", "id": render_id, "text": cleaned, "path": str(path)})
+            send(voice, {"type": "render", "id": render_id, "text": speech.unstale(cleaned),
+                         "path": str(path)})
         except Exception as exc:
             self.renders.pop(render_id, None)
             path.unlink(missing_ok=True)
@@ -7615,6 +7621,8 @@ class Companion:
         """Send one desk speech item to the voice. The first item of an exchange waits until a playing video is
         paused, so Rook never talks over it. The wait is one media read, and _sync_media_duck always ends it."""
         self.begin_media_duck()
+        if "text" in message:  # A spelling from this agent's prompt that the file dropped: the voice gets a known one.
+            message = {**message, "text": speech.unstale(message["text"])}
         if self.speech_held is not None:
             self.speech_held.append(message)
         else:
@@ -7860,7 +7868,10 @@ class Companion:
     def recorded(self, name, args):
         """Run one record write now. A failure writes one journal line per outage, with no request text."""
         try:
-            result = getattr(self.journal, name)(*(speech.shown(arg) if isinstance(arg, str) else arg for arg in args))
+            if name in ("answer", "draft", "speech"):  # The reply's own text only: its sense spellings never show.
+                args = (*args[:1 + (name == "speech")], *(speech.shown(a) if isinstance(a, str) else a
+                                                          for a in args[1 + (name == "speech"):]))
+            result = getattr(self.journal, name)(*args)
         except Exception as exc:
             if not self.journal_down:
                 print(f"rook: the request record failed in {name}: {type(exc).__name__}", file=sys.stderr)
