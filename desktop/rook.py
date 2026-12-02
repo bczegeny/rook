@@ -4258,8 +4258,10 @@ class Companion:
                         # Rook's own calls close no flow of the owner's. A stand-in in the checks may not know the turn.
                         if not block.get("is_error") and getattr(self, "matt_turn", False):
                             self.flow_closed_at = time.time()
-                    if block.get("type") == "tool_result" and getattr(self, "ids_seen", {}).get(
-                            block.get("tool_use_id"), ()) is None:  # A call that ran past its turn is over now.
+                    if (block.get("type") == "tool_result" and message.get("parent_tool_use_id") is None
+                            and block.get("tool_use_id") not in getattr(self, "ids_shared", {})
+                            and getattr(self, "ids_seen", {}).get(block.get("tool_use_id"), ()) is None):
+                        # A call that ran past its turn is over now. A shared id stays: another call may still run.
                         del self.ids_seen[block["tool_use_id"]]
                     if block.get("type") == "tool_result" and (record := self.delegating.pop(block.get("tool_use_id"),
                                                                                               None)):
@@ -8099,7 +8101,8 @@ class Companion:
         call the agent says still runs (running): it keeps its names and its id stays seen. Other ids are forgotten.
         dev's own records in delegating stay as they are."""
         records = getattr(self, "delegating", {})  # Stand-ins in the checks may have none.
-        self.ids_seen, self.ids_shared = dict.fromkeys(running), {}  # None: a call that runs past its turn.
+        shared = getattr(self, "ids_shared", {})  # A kept id stays shared: two calls under it may still run.
+        self.ids_seen, self.ids_shared = dict.fromkeys(running), {cid: shared[cid] for cid in running if cid in shared}
         for call_id, record in list(records.items()):
             if len(record) > 2 and record[2] and call_id not in self.ids_seen:
                 thread, _, closes = record[2]
