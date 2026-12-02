@@ -7765,7 +7765,7 @@ class Companion:
             return []
 
     async def resume_paused_players(self, players, timeout=0.35):
-        """Resume only the players we paused if delivery aborted and they are still Paused."""
+        """Resume only the players Rook paused for its speech, and only those still Paused where Rook left them."""
         if not _desk.has_media() or not players:
             return []
         try:
@@ -9084,7 +9084,7 @@ class Companion:
                     return False
                 if event == "startup" and self.held_note is None:
                     return False  # The owner's request took the report along.
-                if self.deliver_head is None:  # His own turn took it along while this slept: no read, no pause for it.
+                if self.deliver_head is None:  # The owner's own turn took it along while this slept: no read for it.
                     if why:
                         self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
                                  along=True)
@@ -9121,7 +9121,7 @@ class Companion:
                     # and before the turn takes or changes anything. A pass that holds reads it again when it goes.
                     listed = await self.list_read()
                 # A routine unprompted turn waits while a video plays, until it pauses/stops, the owner speaks, or the bound expires.
-                # All D-Bus media reads and pauses happen here, outside turn_lock, so typed/phone requests never wait on D-Bus.
+                # The D-Bus media read happens here, outside turn_lock, so typed/phone requests never wait on D-Bus.
                 video_released = (self.last_matt_wall > arrived
                                   or (video_wait_seq is not None and self.matt_turn_seq > video_wait_seq))
                 facts["released"] = video_released
@@ -9226,7 +9226,7 @@ class Companion:
                     probed_at, locked = time.monotonic(), await self.screen_locked()
                     if delivery(event, urgent, **self.dark_states(), away=not self.matt_here(locked),
                                 busy=bool(self.busy_with(quiet=True)), gap=bool(self.speech_gap()))[0] != "deliver":
-                        aborted = True  # Something changed meanwhile: resume any paused video outside turn_lock.
+                        aborted = True  # Something changed meanwhile: the next pass tries again.
                     elif not urgent and not video_released and time.monotonic() - media_checked_at > 0.5:
                         aborted = True  # Re-check media outside turn_lock if ensure_agent took long.
                     else:
