@@ -2072,8 +2072,161 @@ def check_herdr():
             fake(machines={"far": {"pfar": pi("pfar", "idle", 4, done=4)}})
             (text, _, _), = polled(far)
             assert "Far screen end." in text and "Never read." not in text, text
+            # A send that lands while a first read places its watch keeps its own place.
+            fake(machines={"local": {"fp": agent("fp", "idle", 3, "claude")}})
+            racing, real_place = watcher_now(), herdr.place
+            racing.add("herdr:fp", here, "fp")
+
+            def place_with_send(machine, info):
+                racing.add("herdr:fp", here, "fp", place={"key": "later", "pane": "w1:later", "seq": 9, "at": time.time()})
+                return real_place(machine, info)
+            herdr.place = place_with_send
+            try:
+                asyncio.run(racing.poll())
+            finally:
+                herdr.place = real_place
+            assert (racing.entries[(here, "herdr:fp")]["pane"], racing.entries[(here, "herdr:fp")]["since"]) == ("w1:later", 9)
         finally:
             os.environ["PATH"] = real_path
+
+        # Herdr's push, from a fake Herdr socket: an event only says which pane to read now, and the one watch loop reads
+        # it. A stream that ends reads every watched pane at once, and opens again only at a full poll.
+        real_socket = os.environ.get("HERDR_SOCKET_PATH")
+        os.environ.update(PATH=env["PATH"], HERDR_SOCKET_PATH=str(base / "h.sock"))
+        try:
+            async def pushes():
+                asked, streams, refuse, gap = [], [], [], []  # Subscribed panes, open streams, and what the fake does.
+
+                async def serve(reader, writer):
+                    request = json.loads(await reader.readline())
+                    asked.append(sorted(one["pane_id"] for one in request["params"]["subscriptions"]))
+                    while gap:  # What changes between the poll and the answer.
+                        gap.pop()()
+                    if refuse:  # A closed pane in the list: Herdr refuses the whole request and closes.
+                        writer.write(b'{"id":"rook-watch","error":{"code":"pane_not_found","message":"no pane"}}\n')
+                        writer.close()
+                        return
+                    writer.write(b'{"id":"rook-watch","result":{"type":"subscription_started"}}\n')
+                    streams.append(writer)
+                    await reader.read()
+                    writer.close()
+
+                def event(pane):
+                    streams[-1].write(json.dumps({"event": "pane.agent_status_changed", "data": {
+                        "pane_id": pane, "workspace_id": "w1", "agent_status": "idle"}}).encode() + b"\n")
+
+                async def until(test):
+                    for _ in range(250):
+                        if test():
+                            return
+                        await asyncio.sleep(0.02)
+                    raise AssertionError((asked, reads, told))
+
+                server = await asyncio.start_unix_server(serve, path=str(base / "h.sock"))
+                told, reads, active, overlaps, during, marks = [], [], set(), [], [], []
+
+                def counted(folder, log=lambda *args, **kwargs: None):  # A watcher whose reads are counted.
+                    one = watch.Watcher(base / folder / "rook/watching.json",
+                                        lambda text, delivered, source: told.append((text, delivered)), log)
+                    one.poll_seconds = lambda: 3600  # Only a push or a new watch reads here.
+                    real_read = one.read_herdr
+
+                    async def read(key, entry, now):
+                        overlaps.extend([key] if key in active else [])
+                        active.add(key)
+                        reads.append(key[1])
+                        try:
+                            if during:  # An event while this read runs.
+                                event(during.pop())
+                                marks.append(len(reads))
+                                await asyncio.sleep(0.2)
+                            return await real_read(key, entry, now)
+                        finally:
+                            active.discard(key)
+                    one.read_herdr = read
+                    return one
+                watcher = counted("push")
+                fake(machines={"local": {"ea": agent("ea", "working", 3, "claude")}}, screen="Push screen end.",
+                     screens={}, visible_screens={})
+                watcher.add("herdr:ea", here, "ea")
+                loop_task = asyncio.ensure_future(watcher.run())
+                try:
+                    # The first poll places the watch and subscribes its pane. The start reads it once more.
+                    await until(lambda: asked == [["w1:ea"]] and len(reads) == 2)
+                    # An event wakes a read, with no poll due.
+                    fake(machines={"local": {"ea": agent("ea", "idle", 5, "claude", completion_seq=5)}})
+                    event("w1:ea")
+                    await until(lambda: told)
+                    assert "finished its turn" in told[0][0] and "Push screen end." in told[0][0], told
+                    # Two events for one pane, and one more while its read runs: never two reads at once, and the
+                    # event during the read gets a read after it. The finish is told once.
+                    during.append("w1:ea")
+                    event("w1:ea")
+                    event("w1:ea")
+                    await until(lambda: marks and len(reads) > marks[0])
+                    await asyncio.sleep(0.3)
+                    assert not overlaps and len(told) == 1, (overlaps, told)
+                    # A heard finish ends the watch and its subscription; a new watch subscribes again with its pane.
+                    told.pop()[1]()
+                    fake(machines={"local": {"eb": agent("eb", "working", 3, "claude")}})
+                    watcher.add("herdr:eb", here, "eb")
+                    await until(lambda: asked[-1:] == [["w1:eb"]])
+                    assert asked == [["w1:ea"], ["w1:eb"]], asked
+                    # events_lost, then a dropped stream, as at a Herdr restart: a finish in the gap is read at once,
+                    # and the stream opens again only at a full poll.
+                    seq = 3
+                    for ending in (b'{"id":"rook-watch","error":{"code":"events_lost","message":"behind"}}\n', b""):
+                        await until(lambda: streams and not streams[-1].is_closing())
+                        seq, opened = seq + 2, len(asked)
+                        fake(machines={"local": {"eb": agent("eb", "idle", seq, "claude", completion_seq=seq)}})
+                        streams[-1].write(ending)
+                        streams[-1].close()
+                        await until(lambda: told)
+                        assert "finished its turn" in told[0][0] and len(asked) == opened, (told, asked)
+                        told.pop()
+                        watcher.add("herdr:eb", here, "eb", place={"key": f"k{seq}", "pane": "w1:eb", "kind": "claude",
+                                                                   "seq": seq, "at": time.time()})  # A new send.
+                        await until(lambda: len(asked) == opened + 1)
+                    # A refused request, for a closed pane: every watched pane is read at once, nothing is lost, and the
+                    # refusal never loops.
+                    refuse.append(True)
+                    gap.append(lambda: fake(machines={"local": {
+                        "eb": agent("eb", "idle", seq + 2, "claude", completion_seq=seq + 2)}}))
+                    fake(machines={"local": {"eb": agent("eb", "idle", seq, "claude"),
+                                             "ec": agent("ec", "working", 3, "claude")}})
+                    opened = len(asked)
+                    watcher.add("herdr:ec", here, "ec")
+                    await until(lambda: len(told) == 2)
+                    assert {"finished its turn" in told[0][0], "is gone" in told[1][0]} == {True}, told
+                    assert asked[-1] == ["w1:eb", "w1:ec"], asked
+                    await asyncio.sleep(0.3)
+                    assert len(asked) == opened + 1, asked
+                finally:
+                    loop_task.cancel()
+                    if watcher.stream:
+                        watcher.stream.cancel()
+                    server.close()
+                # No Herdr: no socket, so a watch reads only at its polls, as before push, and nothing is told of it.
+                os.environ["HERDR_SOCKET_PATH"] = str(base / "none.sock")
+                logged = []
+                plain = counted("no-push", lambda kind, **fields: logged.append(kind))
+                reads[:] = []
+                fake(machines={"local": {"en": agent("en", "working", 3, "claude")}})
+                plain.add("herdr:en", here, "en")
+                loop_task = asyncio.ensure_future(plain.run())
+                await until(lambda: len(reads) == 1)
+                plain.wake.set()
+                await until(lambda: len(reads) == 2)
+                await asyncio.sleep(0.3)
+                loop_task.cancel()
+                assert len(reads) == 2 and plain.stream.done() and "watch_error" not in logged, (reads, logged)
+            asyncio.run(pushes())
+        finally:
+            os.environ["PATH"] = real_path
+            if real_socket is None:
+                os.environ.pop("HERDR_SOCKET_PATH", None)
+            else:
+                os.environ["HERDR_SOCKET_PATH"] = real_socket
 
         # Pi, read only: the newest sessions, and the text of the last messages without thinking or tool output.
         assert herdr.pi_session(sessions / "2026-11-25T10-00-00-000Z_0199aaaa-0000.jsonl")[:3] == (
