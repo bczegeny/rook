@@ -9216,9 +9216,10 @@ def check_journal():
         yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": answer,
                "terminal_reason": "completed"}
 
-    async def talk(c, words, cancelled=False):
+    async def talk(c, words, cancelled=False, levels=()):
         """The owner's talk key through the real record(): a press, the owner's words, the turn sent. No microphone
-        opens. cancelled is a second key that makes it a typing chord, as on a Mac: nothing is sent."""
+        opens. cancelled is a second key that makes it a typing chord, as on a Mac: nothing is sent. levels are the
+        microphone levels the recording reads, such as pure digital silence."""
         c.pipeline = SimpleNamespace(start_recording=lambda: None,
                                      stop_recording=lambda capture: SimpleNamespace(text=words, loaded_now=False))
         c.hyprctl = lambda command: asyncio.sleep(0, {})
@@ -9227,6 +9228,8 @@ def check_journal():
         released.cancelled = cancelled
         press = asyncio.create_task(c.record(released))
         await asyncio.sleep(0.05)
+        for value in levels:
+            c.level_changed(value)
         released.set()
         await press
 
@@ -9237,10 +9240,13 @@ def check_journal():
             yield {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "u1", "name": name,
                                                                  "input": {"command": "ls"}}]}}
 
-    async def voice(c, end=True):  # The voice plays every queued item, or only starts the first.
-        reader = asyncio.StreamReader()
+    async def voice(c, end=True, error=None):  # The voice plays every queued item, or only starts the first.
+        reader = asyncio.StreamReader()  # error: the first item starts, then its playback fails with it.
         for vid in list(c.voice_texts):
             reader.feed_data((json.dumps({"id": vid, "event": "start"}) + "\n").encode())
+            if error:
+                reader.feed_data((json.dumps({"id": vid, "error": error}) + "\n").encode())
+                break
             if not end:
                 break
             reader.feed_data((json.dumps({"id": vid, "seconds": 1.0}) + "\n").encode())
@@ -9542,6 +9548,29 @@ def check_journal():
             crash(c)
             text = await report(await start())
             assert "flags the rounding" not in text and "Fixed the export rounding" not in text, text
+        # A typed turn takes the waiting startup report along while the turn before it still waits for its answer's first
+        # sound. That answer's sound marks no stamp of the typed turn, so a press over it leaves the report's notices owed.
+        fresh("talk-race")
+        c = await start("Fixed the race rounding.")
+        await c.submit("Hello.", source="typed")
+        await agent(c, result(c, "Hello there.\n\nDetails."))  # Its answer is queued, with no sound yet.
+        delivery = asyncio.create_task(c.deliver())
+        for _ in range(500):
+            if c.held_note is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert c.held_note is not None  # The startup report waits behind the queued answer.
+        await c.submit("What changed?", source="typed")  # It takes the report along.
+        assert c.stamp and c.stamp.get("notices"), c.stamp
+        await voice(c, end=False)  # The first turn's answer starts.
+        await agent(c, result(c, "The rounding is fixed.\n\nDetails."))  # Its answer waits behind it.
+        await talk(c, "Next.")
+        c.playing.clear()
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+        assert (await c.owed())[3], "The press cleared the notices of a turn the owner never heard."
+        await agent(c, result(c, "Nothing else.\n\nDetails."))
+        await voice(c)
         # A watcher turn that reads two threads, then answers, speaks its answer, and only then is its news told. An
         # answer that is never voiced keeps the news pending, and it comes back; a PASS tells nothing and keeps nothing.
         fresh("watch-speech")
@@ -9646,6 +9675,60 @@ def check_journal():
         await watch_turn("chord", "The chord thread merged.\n\nDetails.", hear=False)
         await voice(c, end=False)
         await unsettled("chord", "", cancelled=True)
+        # An empty press goes through silence(): it settles only what the owner began to hear. Before the first
+        # sound, over a timer line with the answer queued behind it, and over a timer line after a cut gave the news
+        # back, the news comes back.
+        await watch_turn("hush-early", "The hush-early thread merged.\n\nDetails.", hear=False)
+        await unsettled("hush-early", "")
+        c._speak_timer_line("The tea timer is done.")
+        await watch_turn("hush-timer", "The hush-timer thread merged.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        await unsettled("hush-timer", "")
+        await watch_turn("hush-stale", "The hush-stale thread merged.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        c.stop_voice()
+        c.playing.clear()
+        c._speak_timer_line("The tea timer is done.")
+        await voice(c, end=False)
+        await unsettled("hush-stale", "")
+        # The answer starts, then its playback fails. A later press with words, while nothing plays, settles nothing.
+        await watch_turn("failed", "The failed thread merged.\n\nDetails.", hear=False)
+        await voice(c, error="The audio device went away.")
+        assert not c.playing and not c.voice_texts, (c.playing, c.voice_texts)
+        await unsettled("failed")
+        # After a cut gave the news back, the microphone line speaks through say() for the same turn. Its sound does
+        # not mark that cut stamp, so a press over it settles nothing.
+        await watch_turn("mic", "The mic thread merged.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        c.stop_voice()
+        c.playing.clear()
+        looked, globals()["look_up_input"] = look_up_input, lambda: None  # No lookup of the real input device.
+        try:
+            await talk(c, "", levels=(0.0,))  # Pure digital silence: the microphone line follows.
+        finally:
+            globals()["look_up_input"] = looked
+        assert len(c.voice_texts) == 1, c.voice_texts  # The press stopped the voice: only the microphone line waits.
+        await voice(c, end=False)
+        await unsettled("mic")
+        # The same with the armed debug replay, which says the last turn's speech again without a new turn.
+        think, globals()["REPLAY_THINK_SECONDS"] = REPLAY_THINK_SECONDS, (0.01, 0.02)
+        try:
+            await watch_turn("replayed", "The replayed thread merged.\n\nDetails.", hear=False)
+            await voice(c, end=False)
+            c.stop_voice()
+            c.playing.clear()
+            c.replay_armed, c.replay_tape = True, {"events": [(0.0, "say", ("The replayed thread merged.", True,
+                                                                            False))],
+                                                   "reply": {"spoken": "The replayed thread merged.", "details": ""}}
+            await talk(c, "Replay.")
+            for _ in range(200):
+                if c.voice_texts:
+                    break
+                await asyncio.sleep(0.01)
+            await voice(c, end=False)
+            await unsettled("replayed")
+        finally:
+            globals()["REPLAY_THINK_SECONDS"] = think
         # The owner talks while the answer is written, so it is never spoken: the news comes back and is told then.
         assert await watch_turn("talk", "The talk thread merged. Nothing needs you.\n\nDetails.", talk=True) == []
         assert "talk" not in reported and len(c.inbox.entries()) == 1, c.inbox.entries()

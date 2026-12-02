@@ -4671,10 +4671,11 @@ class Companion:
         """Stop Rook's voice for the rest of the answer in progress, after a press with nothing said. The turn goes
         on: its tool calls still run, and its written answer still reaches the panel. Nothing goes to Claude now;
         its next turn says the owner silenced it. spoke is whether Rook was speaking when the owner pressed."""
+        began = bool(self.stamp and self.stamp.get("began"))  # Before stop_voice() clears it.
         self.stop_voice()
         if self.latest_turn in self.pending_turns:
             self.silenced_turn = self.latest_turn
-        elif spoke:  # Only the speech of a turn that ended played: he chose not to hear it, as with the stop word.
+        elif spoke and began:  # The owner heard part of an ended turn and cut it, as with the stop word.
             self.settle_cut()
         if spoke or self.latest_turn in self.pending_turns:
             self.silenced_at = time.time()
@@ -4738,6 +4739,8 @@ class Companion:
             self.spoke_turn = None  # New speech must play to the end before it counts as heard.
             self.voice_id = str(uuid4())
             self.answer_items = self.answer_items | {self.voice_id}
+            if self.stamp and self.stamp["turn"] == self.latest_turn:  # Its sound starting marks this stamp only.
+                self.stamp.setdefault("said", set()).add(self.voice_id)
             self.voice_texts[self.voice_id] = text
             self.note_speech_queued(self.voice_id)
             if self.staged and self.staged_item is None:
@@ -5208,8 +5211,8 @@ class Companion:
                 continue
             if message.get("event") == "start":
                 self.playing.add(message.get("id"))
-                if message.get("id") in self.answer_items and self.stamp and self.stamp["turn"] == self.latest_turn:
-                    self.stamp["began"] = True  # The owner begins to hear the answer its news went with.
+                if self.stamp and message.get("id") in self.stamp.get("said", ()):
+                    self.stamp.setdefault("began", True)  # The owner begins to hear it, unless a give-back came first.
                 self.speech_started = (message.get("id"), time.time())
                 if not is_thought and self.latest_turn is not None and self.speech_turn != self.latest_turn:
                     self.speech_turn = self.latest_turn
@@ -5239,6 +5242,8 @@ class Companion:
                 self.thought_items.discard(message.get("id"))
             if self.staged_item is not None and message.get("id") == self.staged_item:  # It ended with no start.
                 self.reveal_scene(self.staged, fallback=True)
+            if message.get("error") and self.stamp:  # Playback failed: what the owner heard of it counts for nothing.
+                self.stamp.pop("began", None)
             if message.get("id") in self.playing:  # Playback of this item ended, finished or stopped.
                 self.playing.discard(message["id"])
                 self.spoke_at = time.time()
@@ -5284,6 +5289,8 @@ class Companion:
             self.reveal_scene(self.staged, fallback=True)
         if voice is self.voice:
             self.flush_pending_timing()
+        if voice is self.voice and self.stamp:  # A worker that closed: what the owner heard of it counts for nothing.
+            self.stamp.pop("began", None)
         if voice is self.voice and self.playing:  # A worker that closed plays nothing more.
             self.playing.clear()
             self.spoke_at = time.time()
@@ -7133,7 +7140,7 @@ class Companion:
         # The owner talks over the answer of a turn that ended, after its sound began: as with the stop word, its news
         # counts as told and its mailbox items still wait. Taken before stop_voice() clears it. A cancelled press gives
         # the news back.
-        heard = (self.stamp if self.stamp and self.stamp.get("turns") and self.stamp.get("began")
+        heard = (self.stamp if speaking and self.stamp and self.stamp.get("turns") and self.stamp.get("began")
                  and self.latest_turn not in self.pending_turns else None)
         self.recording_released = released
         self.hush_hold = True  # A video Rook paused stays paused while the owner talks, and through the reply.
@@ -8559,7 +8566,7 @@ class Companion:
             stamp["news"] = [*stamp.get("news", ()), (stamp["back"][1], "back", "", [])]
         if stamp:
             stamp["back"] = None
-            stamp.pop("began", None)  # What the owner began to hear of it no longer counts.
+            stamp["began"] = False  # Given back: what the owner heard of it never counts again.
         if stamp and (stamp.get("along") or stamp.get("news")):
             again = [(arrived, (event, text, *extra)) for arrived, event, text, extra in (*stamp.get("along", ()),
                                                                                           *stamp.get("news", ()))]
