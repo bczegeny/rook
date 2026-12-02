@@ -947,7 +947,7 @@ def check_voice(phone, base, hook):
     lit = ("(() => { const c = document.getElementById('dust'); const d = c.getContext('2d')"
            ".getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) "
            "n += d[i] > 0; return n; })()")
-    moods = [("resting", None, "loop"), ("listening", None, "halo"), ("resting", None, "loop"),
+    moods = [("resting", None, "loop"), ("listening", None, "helix"), ("resting", None, "loop"),
              ("listening", None, "helix"), ("transcribing", None, "rows"), ("speaking", None, "sphere"),
              ("waiting", None, "question"), ("error", None, "sink"), ("thinking", "sending", "send_turbine"),
              ("thinking", "reading", "page"), ("thinking", "launching", "send_array")]
@@ -1005,7 +1005,7 @@ def check_voice(phone, base, hook):
     uploads = len(hook({"do": "record"})["audio_uploads"])
     phone.js("document.getElementById('presence').click()")
     phone.wait("voice.phase === 'recording'", why="A tap did not start a recording.")
-    phone.wait("RookPresence.form() === 'halo' && document.getElementById('presence-label').textContent === 'Listening'")
+    phone.wait("RookPresence.form() === 'helix' && document.getElementById('presence-label').textContent === 'Listening'")
     time.sleep(1.2)
     phone.js("document.getElementById('presence').click()")
     phone.wait(f"{text_of('article.turn:first-of-type .ask')} === {json.dumps(standin.HEARD)}", timeout=10)

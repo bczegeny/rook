@@ -43,10 +43,14 @@ relay.py set KEY VALUE [--say TEXT]
                             new font shows it as a caption. agent, agent_model, and agent_effort only save:
                             they take effect at Rook's next start.
 relay.py pronounce list|add WORD SPELLING [--voice small|medium]|remove WORD [--voice small|medium]|medium-fixes on|off
+relay.py pronounce sense add WORD SPELLING SENSE [--voice small|medium]|sense remove WORD [--voice small|medium]
                             List, add or remove a word the voice says by another spelling, in
                             ~/.config/rook/pronunciations.json. Captions keep the word. It applies from the next sentence.
                             add is for the voice in use unless --voice names one. Older entries for both voices still
                             apply. remove without --voice removes the word from every voice.
+                            sense is for a word the voice says wrong in one SENSE only, such as "live" the adjective.
+                            Rook writes SPELLING for that sense in what it says, and captions show WORD. Rook's prompt
+                            lists it from Rook's next start.
                             medium-fixes off stops Rook's built-in respellings on the medium voice, for a larger
                             model that says the words right. The owner's own entries still apply.
 relay.py audition           Play two medium voices, Late-Night Architect then Velvet Wit, through the running
@@ -690,7 +694,7 @@ def settings_command(argv):
               + f". It takes effect at Rook's next start, not now. Rook never restarts itself. {OWNER_START} or the build "
               f"thread restarts it with relay.py restart, or the daily restart at 04:30 does.{note}")
         return
-    if key == "debug_replay":  # Rook reads the file at each Shift+right-click, so nothing is applied now.
+    if key == "debug_replay":  # Rook reads the file at each Shift+right-click; Shift+left-click needs the overlay told.
         value = value.strip().lower()
         old = settings.debug_replay_in_force(saved)[0]
         if value == "previous":
@@ -700,7 +704,16 @@ def settings_command(argv):
         if value not in settings.DEBUG_REPLAY_MODES:
             leave(f"debug_replay must be {' or '.join(settings.DEBUG_REPLAY_MODES)}. {value} is not one of them.")
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
-        utter(f"Saved debug_replay = {value}. Shift and a right-click on the resting loop use it from now on.")
+        answer = ask_rook("overlay")  # Only the overlay hears it: no voice reload.
+        if answer is None:
+            utter(f"Saved debug_replay = {value}. Rook is not running, so it takes effect at Rook's next start.")
+        elif not answer.get("ok"):
+            utter(f"Saved debug_replay = {value}. Shift and a right-click on the resting loop use it now. The running "
+                  f"Rook did not take it for Shift and a left-click ({answer.get('error')}), so that waits for Rook's "
+                  "next start.")
+        else:
+            utter(f"Saved debug_replay = {value}. Shift and a right-click, or Shift and a left-click, on the resting "
+                  "loop use it from now on.")
         return
     if key == "update_check":  # The daily check reads the file at each look, so nothing is applied now.
         value = value.strip().lower()
@@ -2405,6 +2418,7 @@ def pronounce_command(argv):
     """List, add or remove an entry of the pronunciations file. Other keys in the file are kept as they are."""
     import speech
     usage = ("Usage: relay.py pronounce list|add WORD SPELLING [--voice small|medium]|remove WORD [--voice small|medium]"
+             "|sense add WORD SPELLING SENSE [--voice small|medium]|sense remove WORD [--voice small|medium]"
              "|medium-fixes on|off")
     path, argv, group = speech.PRONUNCIATIONS, list(argv), "words"
     if "--voice" in argv:
@@ -2417,48 +2431,77 @@ def pronounce_command(argv):
         data = speech.read_pronunciations(path)
         rows = [f'"{w}" is said like "{s}"' + (" on both voices" if g == "words" else f" on the {g} voice")
                 for g in ("words", "small", "medium") if group in ("words", g) for w, s in sorted(data.get(g, {}).items())]
+        rows += [f'"{w}" is written "{s}" in what Rook says on the {g} voice, only as {sense}'
+                 for g in ("small", "medium") if group in ("words", g)
+                 for w, (s, sense) in sorted(data.get("senses", {}).get(g, {}).items())]
         if data.get("medium_fixes") is False and group in ("words", "medium"):
             rows.append("Rook's built-in fixes are off on the medium voice.")
         print("\n".join(rows) or "No pronunciations yet.")
         return
-    fixes = argv[:1] == ["medium-fixes"] and argv[1:] in (["on"], ["off"]) and group == "words"  # No --voice.
-    if not (fixes or argv[:1] == ["add"] and len(argv) == 3 or argv[:1] == ["remove"] and len(argv) == 2):
+    sense = argv[:1] == ["sense"]  # A word the voice says wrong in one sense only: Rook writes its spelling then.
+    argv = argv[sense:]
+    fixes = not sense and argv[:1] == ["medium-fixes"] and argv[1:] in (["on"], ["off"]) and group == "words"
+    if not (fixes or argv[:1] == ["add"] and len(argv) == 3 + sense or argv[:1] == ["remove"] and len(argv) == 2):
         sys.exit(usage)
     if argv[0] == "add" and group == "words":  # A new spelling is for the voice in use, unless --voice names one.
         saved, _ = read_settings()
         group = "medium" if saved.get("voice_engine") == "medium" and medium_voice_url(saved) else "small"
     word = argv[1].strip()
-    if not word or "\n" in word or argv[0] == "add" and (not argv[2].strip() or "\n" in argv[2]):
-        sys.exit("Give a word and a spelling, each on one line.")
+    if not word or "\n" in word or argv[0] == "add" and any(not part.strip() or "\n" in part for part in argv[2:]):
+        sys.exit("Give a word and a spelling, each on one line." if not sense
+                 else "Give a word, a spelling and its sense, each on one line.")
     try:
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     except (OSError, ValueError) as error:
         sys.exit(f"{path} is not valid JSON, so nothing changed. Fix or delete it first: {error}")
-    if not isinstance(data, dict) or not all(isinstance(data.get(g, {}), dict) for g in ("words", "small", "medium")):
+    if not isinstance(data, dict) or not all(isinstance(data.get(g, {}), dict) for g in ("words", "small", "medium")) \
+            or not (isinstance(data.get("senses", {}), dict)
+                    and all(isinstance(data.get("senses", {}).get(g, {}), dict) for g in ("small", "medium"))):
         sys.exit(f"{path} is not a pronunciations file, so nothing changed. Fix or delete it first.")
     on = "" if group == "words" else f" on the {group} voice"
+    table = data.get("senses", {}) if sense else data
     if fixes and argv[1] == "on":
         data.pop("medium_fixes", None)
         told = "The medium voice uses Rook's built-in pronunciation fixes again."
     elif fixes:
         data["medium_fixes"] = False
         told = "The medium voice now skips Rook's built-in pronunciation fixes. Your own pronunciations still apply."
+    elif argv[0] == "add" and sense:
+        # Each sense spelling maps back to one word on screen, so it may be no other entry's spelling or word.
+        spelling = argv[2].strip().lower()
+        if spelling == word.lower():
+            sys.exit(f'"{argv[2].strip()}" is the word itself, so nothing changed. Give another spelling.')
+        for table in (speech.SENSES, speech.read_pronunciations(path).get("senses", {})):
+            for w, (s, _) in ((w, e) for entries in table.values() for w, e in entries.items()):
+                if w.lower() != word.lower() and spelling in (s.lower(), w.lower()):
+                    sys.exit(f'"{argv[2].strip()}" is already '
+                             + (f'the spelling of "{w}"' if spelling == s.lower() else "a word with its own spelling")
+                             + ", so nothing changed. Give another spelling.")
+                if word.lower() == s.lower():
+                    sys.exit(f'"{word}" is already the spelling of "{w}", so nothing changed. Give another word.')
+        entries = data.setdefault("senses", {}).setdefault(group, {})
+        for w in [w for w in entries if w.lower() == word.lower()]:  # One entry per word, whatever its case.
+            del entries[w]
+        entries[word] = {"spelling": spelling, "sense": argv[3].strip()}  # A spelling is a sound: it has no case.
+        told = (f'In what Rook says{on}, it now writes "{spelling}" for "{word}", only as {argv[3].strip()}. '
+                f'Captions show "{word}". Use it from the next answer. The prompt carries it from Rook\'s next start.')
     elif argv[0] == "add":
         data.setdefault(group, {})[word] = argv[2].strip()
         told = f'Rook now says "{word}" like "{argv[2].strip()}"{on}. Captions keep "{word}".'
     else:
-        groups = [group] if group != "words" else ["words", "small", "medium"]
-        gone = [(g, w) for g in groups for w in list(data.get(g, {})) if w.lower() == word.lower()]
+        groups = [group] if group != "words" else ["small", "medium"] if sense else ["words", "small", "medium"]
+        gone = [(g, w) for g in groups for w in list(table.get(g, {})) if w.lower() == word.lower()]
         if not gone:
-            sys.exit(f'No pronunciation of "{word}"{on} to remove.')
+            sys.exit(f'No {"sense spelling" if sense else "pronunciation"} of "{word}"{on} to remove.')
         for g, w in gone:
-            del data[g][w]
-        told = f'Rook says "{word}" as written again{on}.'
+            del table[g][w]
+        told = (f'Rook writes "{word}" as the word again{on}. Write the word itself from the next answer.' if sense
+                else f'Rook says "{word}" as written again{on}.')
     path.parent.mkdir(parents=True, exist_ok=True)
     scratch = path.with_name(path.name + ".tmp")
     scratch.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(scratch, path)
-    print(told + " It applies from the next sentence.")
+    print(told + ("" if sense else " It applies from the next sentence."))
 
 
 def clip_command(argv):

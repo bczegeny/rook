@@ -139,8 +139,9 @@ def check_steps():
 def check_replay():
     """Self-check of the video-recording debug replay, with a stand-in agent, overlay and voice: arming and disarming,
     a replay that sends the agent 0 bytes and runs no tool, its speech identical to the recording, the random thinking
-    phase, one replay per arming, and a cut. ~/.local/share/rook/venv/bin/python desktop/rook.py --check-replay"""
-    global REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS
+    phase, one replay per arming, a cut, and Shift+left-click's wake-up replay of any source after its wait.
+    ~/.local/share/rook/venv/bin/python desktop/rook.py --check-replay"""
+    global REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS, WAKE_REPLAY_SECONDS
     import inspect
     from types import SimpleNamespace
     # The thinking phase stays in its bounds over many seeds: the rook holds a bit over half, then one other form shows
@@ -156,7 +157,7 @@ def check_replay():
                          inspect.getsource(Companion.debug_replay))
 
     async def run():
-        global REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS
+        global REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS, WAKE_REPLAY_SECONDS
         agent_bytes, sent, rows, shown, voice = [0], [], [], [], asyncio.StreamReader()
         c = Companion.__new__(Companion)
         agent = SimpleNamespace(returncode=None, stdout=None, stdin=SimpleNamespace(
@@ -289,15 +290,347 @@ def check_replay():
                 assert c.overlay_last["state"] in ("result", "hidden"), c.overlay_last
             else:
                 assert not any(m.get("type") == "speak" for m in sent) and c.overlay_last["state"] == "hidden"
+
+        # 5. Shift+left-click on the resting loop. Rook tells the overlay the debug_replay setting along send_font's
+        # path, only when it is or was on, and the overlay sends a loop click to Rook only while it is on (the overlay's
+        # own check covers that side). Rook reads Shift: a plain click answers with the panel toggle as before.
+        assert c.wake_tape is None and not c.debug_replay_on  # Off: no tape beyond the owner's is kept.
+        WAKE_REPLAY_SECONDS = 0.05
+        journal_rows, listened = [], []
+        c.journal_write = lambda name, *args: journal_rows.append((name, *args))
+        c.listen_after_wanted = lambda: listened.append("asked") and False  # Never a real listen window here.
+        c.turn_lock = asyncio.Lock()
+        c.exit.clear()  # A stop holds every wake replay back; here the stand-in is a live Rook.
+        clicks = asyncio.StreamReader()
+        c.overlay.stdout = clicks
+        overlay_reader = asyncio.create_task(c.read_overlay())
+
+        async def click(shift):
+            clicks.feed_data((json.dumps({"event": "loop_click", "shift": shift}) + "\n").encode())
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+        async def turn(source, answer, pieces=1, tool=False):
+            await c.submit(f"Something for the {source} turn.", source=source)
+
+            async def read(_):
+                if tool:
+                    yield {"type": "stream_event", "event": {"type": "content_block_start",
+                                                             "content_block": {"type": "tool_use", "name": "Read"}}}
+                    yield {"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "u2", "name": "Read", "input": {"file_path": "notes.md"}}]}}
+                yield {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}}
+                cut = len(answer) // pieces
+                for at in range(0, len(answer), cut):
+                    yield {"type": "stream_event", "event": {"type": "content_block_delta",
+                                                             "delta": {"type": "text_delta", "text": answer[at:at + cut]}}}
+                yield {"type": "stream_event", "event": {"type": "content_block_stop"}}
+                yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": answer,
+                       "terminal_reason": "completed"}
+            c.harness.read = read
+            await c.read_stream()
+            c.pending_turns.clear()
+
+        async def armed_then(setup, undo=lambda: None):  # Arm, let setup happen in the wait, and see what the end does.
+            await click(True)
+            assert c.wake_wait, rows[-1]
+            setup()
+            await asyncio.sleep(0.08)
+            undo()
+            return rows[-1]
+
+        restored = []  # The media duck: a stand-in that only counts restores.
+        c.media_ducker, c.restore_media_duck = SimpleNamespace(active=True, has_note=lambda: False), \
+            lambda: restored.append(True)
+
+        async def overlay_hears(mode):  # relay.py set debug_replay asks Rook only to tell the overlay.
+            gate[0] = mode
+            shown.clear()
+            assert await c.request("overlay", "") == {"ok": True}
+            return [m for m in shown if "debug_replay" in m]
+
+        async def ended(ids):  # The speech worker's end reports, as for stopped items: no start.
+            for item in ids:
+                voice.feed_data((json.dumps({"id": item}) + "\n").encode())
+                await asyncio.sleep(0)
+
+        def speaks():
+            return [m["id"] for m in sent if m.get("type") == "speak"]
+
+        def later(events):  # Every event after the first speech comes 0.5 s later.
+            first = next(i for i, (_, kind, _) in enumerate(events) if kind == "say")
+            return events[:first + 1] + [(at + 0.5, kind, value) for at, kind, value in events[first + 1:]]
+
+        async def replay_playing(tape_now):  # Armed, waited out, and its first speech queued.
+            c.wake_tape = tape_now
+            sent.clear(); shown.clear()
+            await click(True)
+            await asyncio.sleep(0.08)
+            assert c.replay_task and speaks(), (rows[-3:], sent)
+            return c.replay_task
+
+        assert await overlay_hears("on") == [{"debug_replay": True}] and c.debug_replay_on, shown
+        shown.clear()
+        await click(False)
+        assert shown == [{"toggle_answer": True}] and c.wake_wait is None, shown
+        assert await overlay_hears("off") == [{"debug_replay": False}] and not c.debug_replay_on, shown
+        assert await overlay_hears("off") == [], shown  # Still off: nothing more for the overlay.
+        shown.clear()
+        await click(True)  # The overlay heard off late: Rook still toggles the panel.
+        assert shown == [{"toggle_answer": True}] and c.wake_wait is None, shown
+        await overlay_hears("on")
+        shown.clear()
+        await click(True)  # On, with no turn spoken since: nothing to arm, and no pulse.
+        assert shown == [] and c.wake_wait is None and rows[-1][0] == "debug_replay_unarmed", (shown, rows[-1])
+        # A watch turn that spoke on its own: Shift+left-click takes its tape, Shift+right-click keeps the owner's.
+        wake = "The build thread finished, and every check passed.\n\nWritten details."
+        shown.clear()
+        await turn("watch", wake, tool=True)
+        real_wake = []
+        await play(real_wake)
+        real_captions = [m["caption"] for m in shown if m.get("caption")]
+        assert real_wake == ["The build thread finished, and every check passed."] and real_captions, (real_wake, shown)
+        assert c.replay_tape is tape and c.wake_tape is not tape and c.wake_tape["reply"]["details"] == wake, c.wake_tape
+        assert any(kind == "show" and value[1].get("activity") for _, kind, value in c.wake_tape["events"]), c.wake_tape
+        real_bytes = agent_bytes[0]
+        # The click: the arm pulse only, no toggle. Rook stays as it is through the wait, and then wakes with the same
+        # speech and captions, with no thinking state, no agent bytes, no request row and no journal write.
+        sent.clear(); shown.clear(); logged = len(rows); journal_rows.clear(); listened.clear()
+        await click(True)
+        assert shown == [{"replay_armed": True}] and c.wake_wait and c.replay_task is None, shown
+        assert rows[-1][0] == "debug_replay_wake_armed" and c.busy_with() == [], rows[-1]
+        await asyncio.sleep(0.02)
+        assert shown == [{"replay_armed": True}] and not sent and c.replay_task is None, (shown, sent)
+        await asyncio.sleep(0.05)
+        if c.replay_task:
+            await c.replay_task
+        assert c.wake_wait is None and rows[-1][0] == "debug_replay", rows[logged:]
+        replay_wake = []
+        await play(replay_wake)
+        assert replay_wake == real_wake and [m["caption"] for m in shown if m.get("caption")] == real_captions, shown
+        assert not any(m.get("state") == "thinking" or "think" in m or m.get("activity") for m in shown), shown
+        assert any(m.get("state") == "speaking" for m in shown) and shown[-1]["state"] == "result", shown
+        new = [event for event, _ in rows[logged:]]
+        assert "debug_replay" in new and not {"request", "response"} & set(new) and not journal_rows, (new, journal_rows)
+        assert [f for e, f in rows[logged:] if e == "debug_replay"][0]["wake"] is True
+        assert agent_bytes[0] == real_bytes and c.answered is None and c.replay_task is None and not listened
+
+        # The look and the books, in the orders that broke them. A single-paragraph turn streamed in pieces, then a
+        # PASS turn, then a speech worker that died with the answer owed: the replay enters the speaking state before
+        # its first speech, shows no thinking state when that speech ends between its events, writes no journal row,
+        # and closes nothing and asks for no listen window when its own speech ends.
+        single = "The deploy is done. Every service came back up, and the logs look clean."
+        await turn("news", single, pieces=3)
+        await play([])
+        await turn("watch", "PASS")
+        assert c.wake_tape["reply"]["spoken"] == single, c.wake_tape
+        says = [i for i, (_, kind, _) in enumerate(c.wake_tape["events"]) if kind == "say"]
+        events = c.wake_tape["events"]
+        gapped = events[:says[0] + 1] + [(at + 0.5, kind, value) for at, kind, value in events[says[0] + 1:]]
+        c.wake_tape = {**c.wake_tape, "events": gapped}  # The rest of the speech comes 0.5 s after the first sentence.
+        old_turn = c.latest_turn
+        c.owed_speech, c.answered = frozenset({old_turn}), old_turn  # Left over by a speech worker that died.
+        REPLAY_GAP_SECONDS = 0.5
+        sent.clear(); shown.clear(); journal_rows.clear(); listened.clear()
+        await click(True)
+        await asyncio.sleep(0.08)
+        task = c.replay_task
+        assert task and len([m for m in sent if m.get("type") == "speak"]) == 1, (rows[-3:], sent)
+        first = next(m for m in sent if m.get("type") == "speak")
+        assert [m.get("state") for m in shown if m.get("state")][:1] == ["speaking"], shown  # Before its first words.
+        for event in ({"id": first["id"], "event": "start"}, {"id": first["id"]}):  # It ends while the replay waits.
+            voice.feed_data((json.dumps(event) + "\n").encode())
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+        assert c.replay_task is task and not any(m.get("state") == "thinking" for m in shown), shown
+        await task
+        await play([])
+        assert not any(m.get("state") in ("thinking", None) and m.get("activity") for m in shown), shown
+        assert journal_rows == [] and listened == [], (journal_rows, listened)
+        assert c.owed_speech == {old_turn} and c.answered == old_turn and shown[-1]["state"] == "result", shown
+        # A stop of Rook while a wake replay speaks records no cut of a real turn.
+        await click(True)
+        await asyncio.sleep(0.08)
+        assert c.voice_texts and set(c.voice_texts) <= c.replay_items, (rows[-3:], c.voice_texts)
+        rate, c.speech_rate = c.speech_rate, 0.06  # A real pace, so queued words count as unheard.
+        assert c.cut_off() == {}, c.cut_off()
+        c.speech_rate = rate
+        c.stop_voice()
+        c.owed_speech, c.answered = frozenset(), None
+        REPLAY_GAP_SECONDS = 0.03
+
+        # Something live or queued at the click arms nothing and shows no pulse; something live or queued when the wait
+        # ends skips the replay: a turn, a held news stamp, a timer line queued with no answer speaking, a stop.
+        shown.clear()
+        c.voice_texts["timer"] = "Your tea is ready."
+        await click(True)
+        del c.voice_texts["timer"]
+        assert shown == [] and c.wake_wait is None and rows[-1][1]["busy"] == ["queued speech"], rows[-1]
+        for name, setup, undo in (
+                ("turn", lambda: c.pending_turns.add("t"), c.pending_turns.clear),
+                ("held news", lambda: setattr(c, "stamp", {"turn": "t"}), lambda: setattr(c, "stamp", None)),
+                ("queued speech", lambda: c.voice_texts.__setitem__("timer", "Tea."), lambda: c.voice_texts.clear()),
+                ("stop", c.exit.set, c.exit.clear),
+                ("turn lock", lambda: setattr(c, "turn_lock", SimpleNamespace(locked=lambda: True)),
+                 lambda: setattr(c, "turn_lock", asyncio.Lock())),
+                ("no voice", lambda: setattr(c.voice, "returncode", 1), lambda: setattr(c.voice, "returncode", None))):
+            sent.clear()
+            last = await armed_then(setup, undo)
+            assert last[0] == "debug_replay_wake_skipped" and name in last[1]["busy"], (name, last)
+            assert c.replay_task is None and not sent, (name, sent)
+        # A cut in the wait (Stop, the stop word, a talk key) cancels it in stop_voice.
+        last = await armed_then(c.stop_voice)
+        assert c.wake_wait is None and last[0] != "debug_replay_wake_skipped" and c.replay_task is None, last
+        # A second Shift+left-click in the wait cancels it.
+        sent.clear(); shown.clear()
+        await click(True)
+        await click(True)
+        assert c.wake_wait is None and rows[-1][0] == "debug_replay_wake_cancelled", rows[-1]
+        await asyncio.sleep(0.08)
+        assert c.replay_task is None and not sent, sent
+        # A real turn that starts in the wait wins: the replay never plays.
+        await click(True)
+        assert c.wake_wait
+        await c.submit("What is the time?", source="typed")
+        assert c.wake_wait is None and agent_bytes[0] > real_bytes
+        await asyncio.sleep(0.08)
+        assert c.replay_task is None and not any(m.get("type") == "speak" for m in sent), sent
+        c.pending_turns.clear()
+        # A real turn that commits while a wake replay plays, after awaits that began before it: the replay stops with
+        # its own speech, and the turn records its own tape.
+        REPLAY_GAP_SECONDS = 0.5
+        c.wake_tape = {**c.wake_tape, "events": gapped}
+        sent.clear()
+        await click(True)
+        await asyncio.sleep(0.08)
+        task = c.replay_task
+        assert task and c.replay_items & set(c.voice_texts), rows[-3:]
+        await c.submit("And the weather?", source="typed")
+        await asyncio.sleep(0)
+        assert c.replay_task is None and task.cancelled() and c.voice_id not in c.replay_items, c.voice_id
+        assert {"type": "stop"} in sent and c.replay_rec["owner"] and c.replay_rec["events"] == [], sent
+        restored.clear()
+        await ended(speaks())
+        assert not c.replay_items & set(c.voice_texts) and restored, (c.voice_texts, restored)
+        c.pending_turns.clear()
+        # A timer line queued during the replay: the real turn's stop would drop it, so none is sent, and it waits.
+        await replay_playing({**c.wake_tape, "events": gapped})
+        c.voice_texts["timer"] = "Your tea is ready."
+        await c.submit("Is it raining?", source="typed")
+        assert c.replay_task is None and {"type": "stop"} not in sent and "timer" in c.voice_texts, sent
+        await ended([*speaks(), "timer"])
+        c.pending_turns.clear()
+        # The replayed turn staged a diagram, and the real turn comes before its speech starts: the scene is dropped,
+        # so the speech's late end report never reveals it over the real turn.
+        task = await replay_playing({**tape, "events": later(tape["events"])})
+        assert c.staged and c.staged_item in c.replay_items, (c.staged, c.staged_item)
+        key = c.staged
+        await c.submit("And tomorrow?", source="typed")
+        assert c.staged is None and {"render": {"reveal": key, "drop": True}} in shown, shown
+        shown.clear()
+        await ended(speaks())
+        assert not any("render" in m for m in shown), shown
+        c.pending_turns.clear()
+        # The setting goes off during the wait: the wait ends with it, and Rook is never left busy.
+        saved_tape = c.wake_tape
+        await click(True)
+        assert c.wake_wait
+        await overlay_hears("off")
+        assert c.wake_wait is None and c.wake_tape is None, rows[-1]
+        await asyncio.sleep(0.08)
+        assert c.replay_task is None and c.busy_with() == [], c.busy_with()
+        await overlay_hears("on")
+        # The setting goes off while it plays: it stops with its own speech, and the answer rests.
+        task = await replay_playing({**saved_tape, "events": gapped})
+        await overlay_hears("off")
+        await asyncio.sleep(0)
+        assert c.replay_task is None and task.cancelled() and {"type": "stop"} in sent, sent
+        assert [m["state"] for m in shown if m.get("state")] == ["result"], shown
+        await ended(speaks())
+        await overlay_hears("on")
+        # An error anywhere in a replay still clears replay_task, so Rook never stays busy.
+        c.replay_task = task = c.loop.create_task(c.debug_replay(None, wake=True))
+        with contextlib.suppress(TypeError):
+            await task
+        assert c.replay_task is None and c.busy_with() == [], c.busy_with()
+        # The replay's last speech ends while it still waits for a trailing event: its end rests the answer and brings
+        # the music back. Again with a timer line queued in that gap: the answer still rests.
+        line = "One line to end on."
+        trailing = {"events": [(0.0, "say", (line, True, False)), (0.5, "show", ("speaking", {"details": line}))],
+                    "reply": {"spoken": line, "details": line}, "owner": False}
+        for timer in (False, True):
+            task = await replay_playing(trailing)
+            await ended(speaks())
+            restored.clear()
+            if timer:
+                c.voice_texts["timer"] = "Your tea is ready."
+            await task
+            assert [m["state"] for m in shown if m.get("state")][-1] == "result", (timer, shown)
+            assert bool(restored) is not timer, (timer, restored)  # The timer line's own end brings the music back.
+            c.voice_texts.pop("timer", None)
+        REPLAY_GAP_SECONDS = 0.03
+        c.exit.set()  # As on dev, for the steps below.
+
+        # 6. relay.py ask on an armed replay answers as a person reads it, with no sense spelling.
+        async def nothing(*_):
+            return None
+
+        async def unread():
+            return LIST_UNREAD
+        c.__dict__.update(turn_lock=asyncio.Lock(), ensure_agent=nothing, hyprctl=nothing, gone_dark=lambda: False,
+                          game=None, list_read=unread)
+        c.toggle_replay()
+        c.replay_tape = {**tape, "reply": {"spoken": "It is lighve.", "details": "It is lighve.\n\nLyve now."}}
+        asked = await c.ask("Anything.", image=False)
+        await c.replay_task
+        await play([])
+        assert asked == {"ok": True, "answer": "It is live.\n\nLive now.", "spoken": "It is live."}, asked
+        # 7. A diagram shows the words. Its node names keep the spelling, so step marks still match the spoken text.
+        c.stage_diagram("Lyve flow | lyve > server")
+        assert shown[-1]["render"]["diagram"]["graph"] == "Live flow | live > server", shown[-1]
+        assert c.diagram_names == ["lyve", "server"], c.diagram_names
+        assert [f for e, f in rows if e == "render"][-1]["name"] == "Live flow", rows[-1]
+        # 8. A diagram from the render tool shows the words too. Step marks and the tape keep the spelling. A diagram
+        # with no spelling reaches the overlay as it came.
+        c.replay_rec, c.render_waiters = {"at": time.monotonic(), "events": []}, {}
+
+        async def drawn(diagram):
+            task = asyncio.create_task(c.render_request(json.dumps({"diagram": diagram})))
+            await asyncio.sleep(0)
+            c.render_waiters[str(c.render_count)].set_result({"ok": True})
+            await task
+            return shown[-1]["render"]["diagram"]
+        spelled = {"graph": "lyve > server", "title": "Lyve flow", "shapes": {"lyve": "M0-9V9"}}
+        assert await drawn(spelled) == {"graph": "live > server", "title": "Live flow", "shapes": {"live": "M0-9V9"}}
+        assert c.diagram_names == ["lyve", "server"] and c.replay_rec["events"][-1][2] == {"diagram": spelled}
+        plain = {"graph": "browser > dns:globe > server", "title": "Lookup", "shapes": {"browser": "M0-9V9"}}
+        assert json.dumps(await drawn(plain)) == json.dumps(plain)
+        c.replay_rec = None
+
+        # 9. The speech worker ends while a wake replay waits between events: the replay stops, so it never shows
+        # speaking again over the result. Last, as the worker's reader ends here.
+        c.exit.clear()  # A live Rook again, so the replay arms.
+        c.staged = c.staged_item = None  # Steps 7 and 8 leave a diagram staged; this replay stages none.
+        REPLAY_GAP_SECONDS = 0.5
+        c.wake_tape = {**saved_tape, "events": gapped}
+        task = await replay_playing(c.wake_tape)
+        c.exit.set()  # A stop, so the stand-in reader starts no new worker.
+        voice.feed_eof()
+        await reader
+        await asyncio.sleep(0.6)
+        assert c.replay_task is None and task.cancelled(), task
+        assert [m["state"] for m in shown if m.get("state")][-1] == "result", shown
+        REPLAY_GAP_SECONDS = 0.03
+        overlay_reader.cancel()
         voice.feed_eof()
         await reader
 
-    saved = REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS
+    saved = REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS, WAKE_REPLAY_SECONDS
     saved_gate = relay.settings.debug_replay_in_force
     try:
         asyncio.run(run())
     finally:
-        REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS = saved
+        REPLAY_THINK_SECONDS, REPLAY_GAP_SECONDS, REPLAY_FORM_SECONDS, WAKE_REPLAY_SECONDS = saved
         relay.settings.debug_replay_in_force = saved_gate
     print("Debug replay: all checks passed.")
 
@@ -4713,12 +5046,51 @@ def check_speech():
         speech.PRONUNCIATIONS.parent.mkdir(parents=True, exist_ok=True)
         speech.PRONUNCIATIONS.write_text('{"words": {"nginx": "engine x"}}')
         try:
-            written = "Nginx is live."
+            written = "Nginx is lighve."
             sp, _, _, resp = await stream_answer(written, [written])
             assert [m["text"] for _, m in sp] == [written] and resp["spoken"] == written, (sp, resp)
             assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lighve."
         finally:
             speech.PRONUNCIATIONS.unlink()
+        # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.
+        shown_to, recorded = [], []
+        c = Companion.__new__(Companion)
+        c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", journal_down=False,
+                          overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=shown_to.append)),
+                          journal=SimpleNamespace(answer=lambda turns, text: recorded.append(text)))
+        Companion.show(c, "result", details="It is Lighve now.", level=0.5)
+        Companion.recorded(c, "answer", (["t1"], "It is lyve now."))
+        log_path = STATE / "turns.jsonl"
+        assert str(log_path).startswith(CHECK_SCRATCH.name), log_path  # Never the owner's log.
+        Companion.log(c, "response", text="It is lighve, where I live.", turns=["t1"])
+        logged = [json.loads(line) for line in log_path.read_text().splitlines()][-1]
+        assert json.loads(shown_to[-1])["details"] == "It is Live now." and recorded == ["It is live now."], shown_to
+        assert logged["text"] == "It is live, where I live." and logged["turns"] == ["t1"], logged
+        phone = session.PhoneSession.__new__(session.PhoneSession)
+        phone.subscribers, phone.publish = [None], lambda event: shown_to.append(event)
+        session.PhoneSession.live(phone, "speech", {"turn": "t1", "text": "Lighve now."})
+        assert shown_to[-1].data == {"turn": "t1", "text": "Live now.", "live": True}, shown_to[-1]
+        # Text that is not the reply stays as it is: a card's command, the owner's words, and a send's text, which
+        # the record hashes to match T3's own copy after a restart.
+        kept = []
+        c.journal = SimpleNamespace(accept=lambda *args: kept.append(args), send_intent=lambda *args: kept.append(args))
+        Companion.show(c, "permission", details='{"command": "echo lyve"}')
+        assert json.loads(shown_to[-1])["details"] == '{"command": "echo lyve"}', shown_to[-1]
+        Companion.recorded(c, "accept", ("t2", "s", "spoken", "Make the lighve page."))
+        intent = ("k", "mcp__t3__t3_thread_send", "local", "th", "s", "t2", "Ship", "Ship it lyve.", None, 1)
+        Companion.recorded(c, "send_intent", intent)
+        assert kept == [("t2", "s", "spoken", "Make the lighve page."), intent], kept
+        # A spelling in the running prompt that the file no longer has still reads as the word, and the voice gets
+        # the word, not the dropped spelling.
+        heard_by_voice = []
+        c.__dict__.update(speech_held=None, media_ducker=None, voice=SimpleNamespace(stdin=SimpleNamespace(write=heard_by_voice.append)))
+        before, speech.prompted = speech.prompted, ("small", {"tear": ("teer", "the noun for a drop from the eye")})
+        try:
+            Companion.show(c, None, caption="Teer up.")
+            Companion.send_speech(c, {"type": "speak", "id": "v1", "text": "Teer up."})
+        finally:
+            speech.prompted = before
+        assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
         speech.check_words()
 
         # 18. Opt-in spoken thoughts and between-tool beats: sanitization, prompt rule, freshness backpressure, and isolation.
@@ -10121,6 +10493,8 @@ def check_journal():
         await c.submit("Send the halo fix to Fable.", source="spoken")
         await c.submit("And say it is urgent.", source="spoken")  # Steered into the running turn.
         await agent(c, tool("mcp__t3__t3_thread_send"))
+        steered = c.journal.read("SELECT turn, call FROM calls")  # A row on each, as the names, with the one call id.
+        assert len({row[0] for row in steered}) == 2 and len({row[1] for row in steered}) == 1, steered
         crash(c)
         text = await report(await start())
         assert text.count("You were working on it when you stopped") == 2 and "You had not answered" not in text, text
@@ -10131,6 +10505,39 @@ def check_journal():
         await agent(c, tool("Bash", started_only=True))
         crash(c)
         assert "with these tools: Bash." in await report(await start())
+        # Each call of the main agent gets a row with its command, as its name is marked. A subagent's call and a
+        # tool's result never reach the file, and a failed row write fails no turn.
+        fresh("calls")
+        c = await start()
+        await c.submit("List the build folder.", source="spoken")
+        sub = {"type": "assistant", "parent_tool_use_id": "u1", "message": {"content": [
+            {"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": "SUB-MARK"}}]}}
+        done = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "u1", "content": "RESULT-MARK"}]}}
+        twin = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [  # Antigravity's, for a decline.
+            {"type": "tool_use", "id": "u1", "name": "Bash", "input": {"command": "ls"}, "status": "failed"}]}}
+        # A harness may reuse an id for another call, and a block may carry a name that is no string.
+        reused = {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "tool_use", "id": "u1", "name": "Bash", "input": {"command": "pwd"}},
+            {"type": "tool_use", "id": "u2", "name": ["Bash"], "input": {"command": "NAME-MARK"}}]}}
+        await agent(c, tool("Bash"), [twin, sub, done, reused], result(c, "Listed."))
+        first = c.journal.read("SELECT turn FROM requests WHERE text = 'List the build folder.'")[0][0]
+        stored = c.journal.read("SELECT turn, call, tool, target FROM calls ORDER BY seq")
+        assert [(r["turn"], r["tool"], r["target"]) for r in stored] == [
+            (first, "Bash", "ls"), (first, "Bash", "pwd"), (first, "", None)], [tuple(r) for r in stored]
+        assert len({r["call"] for r in stored}) == 3 and not c.journal_down  # Rook's own ids, one per call.
+
+        def broken(*args):
+            raise sqlite3.OperationalError("database is locked")
+        c.journal.calls = broken
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            await c.submit("List it again.", source="spoken")
+            await agent(c, tool("Bash"), result(c, "Listed again."))
+        assert said.getvalue().count("rook: the request record failed in calls: OperationalError\n") == 1, said.getvalue()
+        assert c.journal.read("SELECT answer FROM requests WHERE text = 'List it again.'")[0][0] == "Listed again."
+        crash(c)
+        assert not any(mark in file.read_bytes() for file in journal.MAILBOX.parent.glob("mailbox.db*")
+                       for mark in (b"SUB-MARK", b"RESULT-MARK", b"NAME-MARK"))
         # A harness that reports a tool only after it started: a cut request is asked about, never given again.
         fresh("late-marks")
         c = await start()
