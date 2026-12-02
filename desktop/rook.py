@@ -4132,6 +4132,8 @@ class Companion:
                             self.emit_thought(buffered)
                         self.stream_text = "" if block.get("type") == "text" else None
                         self.stream_prefix = None
+                        if block.get("type") == "tool_use" and self.stamp and self.stamp["turn"] in self.pending_turns:
+                            self.unmark()  # Words before a tool call are seldom the news: the answer must sound.
                         if block.get("type") == "tool_use":  # Its name comes before its input: the tool runs later.
                             for turn in self.pending_turns:  # Every turn the run carries, steered ones too.
                                 self.journal_write("tools", turn, [block.get("name")])  # Names only, never inputs.
@@ -4517,7 +4519,7 @@ class Companion:
         line = f"{line} {gone}" if gone else line  # Its cards went with it: said once, plainly.
         self.last_reply = {"spoken": line, "details": line}
         if self.capture_finished.is_set():  # The owner talks: the line is not spoken over them.
-            self.speak()
+            self.speak(answer=False)
         if again:
             asyncio.create_task(self.resubmit(again))
 
@@ -4647,8 +4649,7 @@ class Companion:
             task.cancel()
         self.end_steps()
         self.spoke_turn = self.answered = None  # Cut speech never counts as heard, and opens no listen window.
-        if self.stamp:
-            self.stamp.pop("began", None)
+        self.unmark()  # Cut speech: an id already on its way to the voice never marks the stamp again.
         if self.stamp and "turns" in self.stamp:  # Its turn ended and its speech was cut: what went along goes back.
             self.unheard(self.stamp)
         self.staged_item = self.stream_ended = None  # Stopped speech never starts. The turn's end or the timeout reveals the scene.
@@ -4666,6 +4667,15 @@ class Companion:
             self.voice_texts.clear()
             self.show(None, caption="")
         self.restore_media_duck()
+
+    def unmark(self, said=True):
+        """What the owner heard so far of the stamp's turn no longer lets a press settle its news. A False mark, which a
+        give-back set, stays False for good. said also drops the answer ids bound so far, so none of them marks it."""
+        if self.stamp:
+            if self.stamp.get("began"):
+                del self.stamp["began"]
+            if said:
+                self.stamp.pop("said", None)
 
     def silence(self, spoke):
         """Stop Rook's voice for the rest of the answer in progress, after a press with nothing said. The turn goes
@@ -4728,9 +4738,10 @@ class Companion:
         packed marks a continuation whose first sentence was already spoken: the medium voice packs it from the start."""
         return {"type": "speak", "id": self.voice_id, "text": text, **({"packed": True} if packed else {})}
 
-    def say(self, spoken, loop=True, packed=False):
+    def say(self, spoken, loop=True, packed=False, answer=True):
         """Queue an answer's spoken part, one speech item per step mark, so each step lights as its sentence plays.
-        Without marks, a scene shown in this turn takes its steps in turn while the speech plays."""
+        Without marks, a scene shown in this turn takes its steps in turn while the speech plays. answer is False for a
+        line that is not the turn's answer, such as the microphone line: its sound never marks the turn's stamp."""
         self.replay_note("say", (spoken, loop, packed))
         if self.diagram_names and not STEP_MARK.search(spoken):
             spoken = name_marks(spoken, self.diagram_names, self.diagram_seen)
@@ -4739,7 +4750,7 @@ class Companion:
             self.spoke_turn = None  # New speech must play to the end before it counts as heard.
             self.voice_id = str(uuid4())
             self.answer_items = self.answer_items | {self.voice_id}
-            if self.stamp and self.stamp["turn"] == self.latest_turn:  # Its sound starting marks this stamp only.
+            if answer and self.stamp and self.stamp["turn"] == self.latest_turn:  # Its sound marks this stamp only.
                 self.stamp.setdefault("said", set()).add(self.voice_id)
             self.voice_texts[self.voice_id] = text
             self.note_speech_queued(self.voice_id)
@@ -4890,7 +4901,7 @@ class Companion:
                     self.show(state, **fields)
                     hold = REPLAY_FORM_SECONDS if fields.get("activity") else 0.0
                 elif kind == "say":
-                    self.say(*value)
+                    self.say(*value, answer=False)
                 elif kind == "diagram":
                     self.stage_diagram(value)
                 elif kind == "render":
@@ -4906,9 +4917,9 @@ class Companion:
         if self.voice_id is None and not self.voice_texts:  # Its speech already ended: the answer rests.
             self.show("result", details=self.last_reply.get("details"))
 
-    def speak(self):
+    def speak(self, answer=True):
         if self.voice and self.voice.returncode is None and self.last_reply.get("spoken"):
-            self.say(self.last_reply["spoken"])
+            self.say(self.last_reply["spoken"], answer=answer)
             self.show("speaking", details=self.last_reply["details"])
         else:
             self.show("result", details=self.last_reply["details"])
@@ -5242,8 +5253,8 @@ class Companion:
                 self.thought_items.discard(message.get("id"))
             if self.staged_item is not None and message.get("id") == self.staged_item:  # It ended with no start.
                 self.reveal_scene(self.staged, fallback=True)
-            if message.get("error") and self.stamp:  # Playback failed: what the owner heard of it counts for nothing.
-                self.stamp.pop("began", None)
+            if message.get("error"):  # Playback failed: what the owner heard of it counts for nothing.
+                self.unmark(said=False)
             if message.get("id") in self.playing:  # Playback of this item ended, finished or stopped.
                 self.playing.discard(message["id"])
                 self.spoke_at = time.time()
@@ -5289,8 +5300,8 @@ class Companion:
             self.reveal_scene(self.staged, fallback=True)
         if voice is self.voice:
             self.flush_pending_timing()
-        if voice is self.voice and self.stamp:  # A worker that closed: what the owner heard of it counts for nothing.
-            self.stamp.pop("began", None)
+        if voice is self.voice:  # A worker that closed: what the owner heard of it counts for nothing.
+            self.unmark()
         if voice is self.voice and self.playing:  # A worker that closed plays nothing more.
             self.playing.clear()
             self.spoke_at = time.time()
@@ -7229,7 +7240,7 @@ class Companion:
                 self.log("mic_silent", peak=peak)
                 line = mic_silent_line()
                 self.last_reply = {"spoken": line, "details": line}
-                self.speak()
+                self.speak(answer=False)
             else:
                 self.show_resting()
 
@@ -8494,6 +8505,7 @@ class Companion:
         if told or ask or release or notices or checkin or work_ids or along or news or back:
             if self.stamp and self.stamp["turn"] in self.pending_turns:
                 self.stamp["turn"] = self.latest_turn
+                self.unmark()  # The merged turn's own answer must sound before a press settles it.
                 self.stamp["ask"] = self.stamp.get("ask") or ask
                 self.stamp["release"] = bool(self.stamp.get("release") or release)
                 self.stamp["notices"] = list(dict.fromkeys([*self.stamp.get("notices", ()), *notices]))
