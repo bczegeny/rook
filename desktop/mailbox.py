@@ -1235,11 +1235,12 @@ HANDOFF_CLOSE = f"closed by {OWNER}'s handoff to its thread"
 
 
 def strike(ids, machine, thread, text, *, now=None, path=None):
-    """Close the items a landed send of the owner's own turn named, in one transaction. An id closes when it is an open
-    or snoozed decision, review or reminder of the send's thread, or of a child of that thread, on the send's machine,
-    or of no thread. It closes as answered, by the owner's handoff, with text as the owner's own words when the send
-    holds them, else with no answer. Any other id closes nothing. Return {id: why}: "closed"; "unknown"; "closed
-    already"; "another thread", which a grandchild's ask is too; "question" or "waits in T3", which T3 closes; or
+    """Close the items a landed send of the owner's own turn named, in one transaction. An id closes only when it is
+    an open or snoozed decision, review or reminder with a thread, its machine and the send's are both known and the
+    same, and its thread, or its parent thread, is the send's. It closes as answered, by the owner's handoff, with
+    text as the owner's own words when the send holds them, else with no answer. Any other id closes nothing. Return
+    {id: why}: "closed"; "unknown"; "closed already"; "no thread", which only answer or done closes; "machine
+    unknown"; "another thread", which a grandchild's ask is too; "question" or "waits in T3", which T3 closes; or
     "pull request", which GitHub closes. A second call changes nothing."""
     ts = float(time.time() if now is None else now)
     said = _short_answer(text) if text else None
@@ -1259,8 +1260,11 @@ def strike(ids, machine, thread, text, *, now=None, path=None):
                     found[item_id] = "question"
                 elif row["kind"] == "needs" or _is_permission(row["kind"], _decode_request(row["request"])):
                     found[item_id] = "waits in T3"
-                elif row["thread"] and (thread not in (row["thread"], row["parent_thread"])
-                                        or row["machine"] and machine and row["machine"] != machine):
+                elif not row["thread"]:
+                    found[item_id] = "no thread"
+                elif not machine or not row["machine"]:
+                    found[item_id] = "machine unknown"
+                elif row["machine"] != machine or thread not in (row["thread"], row["parent_thread"]):
                     found[item_id] = "another thread"
                 else:
                     conn.execute(
@@ -2402,14 +2406,18 @@ def _run_check_body(root, now, relay_script):
 
         # 6. Upsert never reopens, un-snoozes, or applies an older observation; dismissed PR stays dismissed after 35 days.
         db_up = root / "upsert/mailbox.db"
-        u1 = observe("decision", "Deploy now?", machine="oak", thread="t-u", run="r1", observed_at=now, path=db_up)
+        def deploy(label, at, detail):  # The same run's ask, by its own words, under the thread's name then.
+            return observe("decision", f"{label}: Deploy now?", detail=detail, machine="oak", thread="t-u", run="r1",
+                           request={"ask": "Deploy now?"}, observed_at=now + at, path=db_up)
+        u1 = deploy("Ops", 0, "First.")
         snooze(u1["id"], until=now + 3600, now=now + 5, path=db_up)
-        observe("decision", "Ops: Deploy now?", machine="oak", thread="t-u", run="r1", observed_at=now + 10, path=db_up)
+        assert deploy("Operations", 10, "Newer.")["id"] == u1["id"]  # A repeat: the same item.
         u1_after = get(u1["id"], now=now + 11, path=db_up)
-        assert u1_after["state"] == "snoozed" and u1_after["snoozed_until"] == now + 3600 and u1_after["summary"] == "Deploy now?"
-        # Older observation rejected completely.
-        observe("decision", "Stale: Deploy now?", machine="oak", thread="t-u", run="r1", observed_at=now + 2, path=db_up)
-        assert get(u1["id"], now=now + 12, path=db_up)["summary"] == "Deploy now?"
+        assert (u1_after["state"], u1_after["snoozed_until"], u1_after["summary"], u1_after["detail"]) == (
+            "snoozed", now + 3600, "Ops: Deploy now?", "Newer."), u1_after  # Its snooze and its words are kept.
+        # An older observation of it is refused completely.
+        assert deploy("Stale", 2, "Stale.")["id"] == u1["id"]
+        assert get(u1["id"], now=now + 12, path=db_up)["detail"] == "Newer."
         # Dismissed PR stays dismissed after 35 days and fresh updatedAt, reopens only via wake/reopen.
         pr_item = observe("pr", "Old PR", pr="mariusflorescu/pstack-t3#1", observed_at=now, path=db_up)
         dismiss(pr_item["id"], "ignore", now=now + 1, path=db_up)

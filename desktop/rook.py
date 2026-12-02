@@ -216,7 +216,9 @@ STRIKE_MISSES = {"unknown": "no item has that id", "closed already": "it was clo
                  "question": "it is a T3 question, which closes when it is answered in T3 or by t3_pending_request "
                              "respond",
                  "waits in T3": f"{OWNER} answers it in T3 Code or Herdr, not by a send",
-                 "pull request": "it is a pull request, which closes on GitHub or with mailbox pr ignore"}
+                 "pull request": "it is a pull request, which closes on GitHub or with mailbox pr ignore",
+                 "no thread": "it has no thread, so no send closes it: close it with mailbox answer or done",
+                 "machine unknown": "its machine, or the send's, is not known, so no send closes it"}
 HANDOFF_KEY = re.compile(r"rook-[0-9a-f]{24}")  # journal.handoff_key()'s form: a key relay.py printed with a brief.
 ROSTER_TOOLS = ("mcp__t3__t3_thread_organize", "mcp__t3__t3_thread_update")  # Calls only the thread roster follows.
 # A typed request, from relay.py ask, waits at most this long for Rook to be free, and as long again for
@@ -2056,22 +2058,6 @@ def handed_answer(message):
     return None if not first or ROOK_HEADING.match(first) else first
 
 
-# The one shell command whose result is a single send's own: t3 thread send to one thread, its brief a heredoc on
-# stdin, and nothing before or after it. Only then does the command's output speak for that send alone.
-ONE_SEND = re.compile(r"\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:\S*/)?t3 thread send (" + watch.THREAD_ID
-                      + r") -(?: --json)? <<-?['\"]?(\w+)['\"]?[ \t]*\n(.*)\n[ \t]*\2[ \t]*\s*", re.S)
-
-
-def cli_send(command):
-    """(thread, message) of a shell command that is exactly one t3 thread send, as the t3-command reference writes
-    it: its brief a heredoc on stdin, and nothing else in the command. None for any other command, such as two sends,
-    a send chained with another command, or a brief from a file, a pipe or an argument."""
-    found = ONE_SEND.fullmatch(command)
-    if not found or re.search(r"^[ \t]*" + re.escape(found[2]) + r"[ \t]*$", found[3], re.M):
-        return None  # A line that ends the heredoc inside it means more follows it in the command.
-    return found[1], found[3]
-
-
 def closing_call(name, tool_input):
     """Whether a tool call closes a flow: an answer to a thread's question, a send, a launch, or a mailbox answer,
     done or snooze."""
@@ -2943,6 +2929,7 @@ class Companion:
         self.speech_started = None  # (speech id, wall-clock time) of the item that last started to play.
         self.fired = []  # What each timer that went off since the last turn did, for the next turn's first lines.
         self.strike_notes = []  # Why a send's Closes line closed nothing, for the next turn's lines.
+        self.calls_ended = set()  # Ids of named sends that got their result in this turn: a twin holds nothing.
         # Copies of files from other machines that the viewer shows or will show. A copy that a kept show still
         # needs stays after a restart; any other is left over and goes.
         kept = set()
@@ -3281,10 +3268,9 @@ class Companion:
                   f"{pn('he decides', 'they decide')} an item, hand it off and name it, or close it. To name items, "
                   "end the send with one last line, such as Closes: mb-1a2b, mb-3c4d. They close once that send "
                   f"lands and its own result says so. Only a send in {pn('his')} own running turn closes them. If "
-                  f"the result is not clear, they stay open, and a later turn of {pn('his')} says so. If you stop "
-                  "before the "
-                  "result, nothing closes, and they simply stay on the list. A send that names nothing closes nothing. "
-                  "When "
+                  f"the result is not clear, or {OWNER} stops your turn first, they stay open, and you are told in a "
+                  f"later turn with {OWNER}. If you restart before the result, nothing closes, and they simply stay on "
+                  "the list. A shell command closes nothing. A send that names nothing closes nothing. When "
                   "nothing goes to a thread, close the item with mailbox answer or done. Before you add an item, "
                   "check that it is not on the list. "
                   f"When {pn('he asks', 'they ask')} what needs {pn('him')}, answer from the list. When the list says the "
@@ -4207,12 +4193,13 @@ class Companion:
                             r"relay\.py media (pause|play|toggle)", str((block.get("input") or {}).get("command"))):
                         self.hush_paused = []  # The owner asked for a media change, so Rook resumes nothing it paused.
                     if (block.get("type") == "tool_use" and block.get("name") == "Bash"
-                            and re.search(r"relay\.py handoff\b", handed := str(
-                                (block.get("input") or {}).get("command") or ""))
-                            and "--print" not in handed.partition("<<")[0]  # Its options, on any line before the brief.
-                            and mailbox.CLOSES_ANYWHERE.search(handed)):
-                        self.strike_note("relay.py handoff sends by itself, so the Closes line in it closed nothing. "
-                                         "Close each item with mailbox answer.")
+                            and mailbox.CLOSES_ANYWHERE.search(str((block.get("input") or {}).get("command") or ""))):
+                        self.strike_note("A shell command closes nothing, so the Closes line in it closed nothing. Send "
+                                         "with the send tool, or close the items with mailbox answer.")
+                    if block.get("type") == "tool_use" and len(old := self.delegating.get(block.get("id")) or ()) > 2 \
+                            and old[2]:  # Its id is taken again before its result: the older call's names go.
+                        self.delegating.pop(block.get("id"))
+                        self.names_unanswered({block.get("id"): old})
                     if (block.get("type") == "tool_use" and block.get("name") in (
                             "mcp__t3__t3_thread_send_attachments", "mcp__t3__t3_pending_request")
                             and mailbox.CLOSES_ANYWHERE.search(json.dumps(block.get("input") or {}))):
@@ -4233,11 +4220,10 @@ class Companion:
                             block.get("name") in ("mcp__t3__t3_thread_send", "mcp__t3__t3_thread_launch",
                                                   "mcp__t3__t3_pending_request", *ROSTER_TOOLS)
                             or block.get("name") == "Bash" and "t3 thread" in str((block.get("input") or {}).get("command"))):
-                        self.delegating[block.get("id")] = (block.get("name"), block.get("input"))
-                        if block.get("name") in SEND_TOOLS:
-                            self.journal_send(block.get("id"), block.get("name"), block.get("input"))
-                        elif block.get("name") == "Bash":
-                            self.cli_names(block.get("id"), str((block.get("input") or {}).get("command") or ""))
+                        named = (self.journal_send(block.get("id"), block.get("name"), block.get("input"))
+                                 if block.get("name") in SEND_TOOLS else None)
+                        # One record per call: its tool, its input, and the items it named, which die with it.
+                        self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named)
                 self.flush_fan()  # Every send of this message shows at once.
             elif kind == "user" and isinstance((message.get("message") or {}).get("content"), list):
                 for block in message["message"]["content"]:
@@ -4248,7 +4234,9 @@ class Companion:
                         # Rook's own calls close no flow of the owner's. A stand-in in the checks may not know the turn.
                         if not block.get("is_error") and getattr(self, "matt_turn", False):
                             self.flow_closed_at = time.time()
-                    if block.get("type") == "tool_result" and (call := self.delegating.pop(block.get("tool_use_id"), None)):
+                    if block.get("type") == "tool_result" and (record := self.delegating.pop(block.get("tool_use_id"),
+                                                                                              None)):
+                        call, named = record[:2], record[2] if len(record) > 2 else None
                         sent_key = None  # The key of a send whose entry moves once its result says where it went.
                         if call[0] in SEND_TOOLS and isinstance(call[1], dict) and (
                                 key := self.call_key(block.get("tool_use_id"), *call, done=True)):
@@ -4258,7 +4246,8 @@ class Companion:
                                 if outcome[0] == "failed":  # Its draft says the send failed, and a retry takes it.
                                     self.work_job(self.failed_work, key)
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
-                        if named := self.__dict__.get("call_names", {}).pop(block.get("tool_use_id"), None):
+                        if named:
+                            self.__dict__.setdefault("calls_ended", set()).add(block.get("tool_use_id"))
                             self.close_named(named, call, block.get("content"), block.get("is_error"))
                         if roster := getattr(self, "roster", None):  # Stand-ins in the checks may have none.
                             watch.note_tool(roster, *call, block.get("content"), block.get("is_error"))
@@ -7980,8 +7969,8 @@ class Companion:
 
     def journal_send(self, call_id, name, args):
         """Record a send to a T3 thread as its tool call starts: its work entry, where it goes and its key, and of its
-        text only a hash. A handoff's row from relay.py keeps its brief and gets this request's turn. The items a
-        send's Closes line names wait in memory for this call's own result, as hold_names says."""
+        text only a hash. A handoff's row from relay.py keeps its brief and gets this request's turn. Return the items
+        a send's Closes line names, as hold_names gives them, for the call's own record, or None."""
         tool = name.split("__")[-1]
         if isinstance(args, dict) and (args.get("projectId") if tool == "t3_thread_launch" else args.get("threadId")) \
                 and (key := self.call_key(call_id, name, args)):
@@ -7989,13 +7978,14 @@ class Companion:
             intent = (key, tool, machine, args.get("threadId"), self.session, self.latest_turn,
                       args.get("title") or "" if tool == "t3_thread_launch" else "",
                       args.get("message") if tool == "t3_thread_send" else None, args.get("projectId"))
-            if tool == "t3_thread_send":
-                self.hold_names(call_id, args.get("threadId"), machine, args.get("message"))
-            elif tool == "t3_thread_launch" and mailbox.CLOSES_ANYWHERE.search(str(args.get("message") or "")):
+            if tool == "t3_thread_launch" and mailbox.CLOSES_ANYWHERE.search(str(args.get("message") or "")):
                 self.strike_note("Starting a new thread closes nothing, so the Closes line in it closed nothing. "
                                  "Close the items with mailbox answer.")
             self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent)
             self.fan_send(key, tool, args)
+            if tool == "t3_thread_send":
+                return self.hold_names(call_id, args.get("threadId"), machine, args.get("message"))
+        return None
 
     def named_closes(self, thread, message):
         """{"ids": [...], "answer": "..."} for a send whose last line names mailbox items, when the owner's own turn
@@ -8021,61 +8011,57 @@ class Companion:
         return {"ids": ids, "answer": handed_answer(message)}
 
     def hold_names(self, call_id, thread, machine, message):
-        """A send to a thread, as its tool call starts: the items its plain last Closes line names, in the owner's own
-        running turn, wait in memory for this call's own result, keyed by the call's id. Nothing about them is stored:
-        after a stop or a restart they are gone, and nothing they named can close."""
+        """A send to a thread, as its tool call starts: (thread, machine, names) for the items its plain last Closes
+        line names, in the owner's own running turn, which the call's one record keeps for its own result. Nothing
+        about them is stored: after a stop or a restart they are gone, and nothing they named can close. A call with
+        no id, or one whose id already got its result in this turn, such as Antigravity's twin of a declined call,
+        holds nothing."""
         closes = self.named_closes(thread, message)
         if closes and not call_id:  # A result with no call id could be another call's.
             self.strike_note(f"Your send to thread {thread} had no call id, so Rook cannot tie its result to it, and "
                              f"{', '.join(closes['ids'])} stay open. Close them with mailbox answer.")
-        elif closes:
-            self.__dict__.setdefault("call_names", {})[call_id] = (thread, machine, closes)
-
-    def cli_names(self, call_id, command):
-        """A shell command that mentions t3 thread, as its call starts. Only a command that is exactly one t3 thread
-        send, as cli_send says, gives names, as hold_names says. Any other command with a Closes line closes nothing,
-        and the next turn says so. A relay.py handoff has its own note, or none for --print."""
-        if re.search(r"relay\.py handoff\b", command):
-            return
-        sent = cli_send(command)
-        if sent:
-            self.hold_names(call_id, sent[0], watch.local_machine(), sent[1])
-        elif mailbox.CLOSES_ANYWHERE.search(command):
-            words = watch.t3_thread_command(command) or []
-            self.strike_note(
-                "Starting a new thread closes nothing, so the Closes line in it closed nothing. Close the items "
-                "with mailbox answer." if words[:1] == ["start"] and command.count("t3 thread") == 1 else
-                "Your shell command had a Closes line, but only a command that is one t3 thread send, with its brief "
-                "as a heredoc and nothing else, can close items. So it closed nothing. Send it alone that way, or "
-                "close the items with mailbox answer.")
+        elif closes and call_id not in getattr(self, "calls_ended", ()):
+            return thread, machine, closes
+        return None
 
     def close_named(self, named, call, content, failed):
-        """A call that named items has its own result: landed, by T3's answer to this very call, closes them. Any other
-        result closes nothing, and the next turn says so."""
+        """A t3_thread_send that named items has its own result: it closes them only when it says the send landed in
+        the very thread the names are for. Any other result closes nothing, and the next turn says so."""
         thread, machine, closes = named
-        if call[0] == "Bash":  # T3's reply to the t3 command shows the run or the delivery of a send that landed.
-            found = watch.delegation(*call, content, failed)
-            landed = bool(found and (found[3] is not None or found[4]))
-            outcome = "landed" if landed else "failed" if failed and watch.text_of(content).strip() else None
-        else:
-            outcome = (send_outcome(call[0], content, failed) or (None,))[0]
-        if outcome == "landed":
+        outcome = (send_outcome(call[0], content, failed) or (None,))[0]
+        try:
+            landed_in = json.loads(watch.text_of(content).strip()).get("threadId")
+        except (ValueError, AttributeError):
+            landed_in = None
+        if outcome == "landed" and landed_in == thread:
             self.work_job(self.strike_named, thread, machine, closes)  # Off the event loop.
         else:
             self.strike_note(f"Your send to thread {thread} "
-                             + ("failed" if outcome == "failed" else "did not report clearly that it landed")
+                             + ("failed" if outcome == "failed" else "did not report clearly that it landed"
+                                if outcome != "landed" else f"reported landing in {landed_in or 'no thread'}")
                              + f", so {', '.join(closes['ids'])} stay open. If the send did land, close them with "
                              "mailbox answer.")
 
-    def names_unanswered(self):
-        """Calls that named items and will get no result, as a turn ends or stops: their items stay open."""
-        for thread, _, closes in self.__dict__.pop("call_names", {}).values():
-            self.strike_note(f"Your send to thread {thread} gave no result, so {', '.join(closes['ids'])} stay open. "
-                             "If the send did land, close them with mailbox answer.")
+    def names_unanswered(self, records=None):
+        """Calls that named items and will get no result, as a turn ends or stops, or as another call takes the id:
+        their names go from their records, and their items stay open. The turn's ended ids are forgotten."""
+        if records is None:
+            records = getattr(self, "delegating", {})  # Stand-ins in the checks may have none.
+            self.calls_ended = set()
+        for call_id, record in list(records.items()):
+            if len(record) > 2 and record[2]:
+                thread, _, closes = record[2]
+                records[call_id] = record[:2] + (None,)
+                self.strike_note(f"Your send to thread {thread} gave no result, so {', '.join(closes['ids'])} stay "
+                                 "open. If the send did land, close them with mailbox answer.")
 
     def strike_note(self, line):
-        """A line for Rook's next turn: why a send's Closes line closed nothing. Safe from the record's worker."""
-        self.loop.call_soon_threadsafe(self.strike_notes.append, line)
+        """A line for Rook's next turn: why a send's Closes line closed nothing. Safe from the record's worker. The
+        note goes to the list submit() holds when it runs, never to one a turn already took."""
+        self.loop.call_soon_threadsafe(self.add_strike_note, line)
+
+    def add_strike_note(self, line):
+        self.strike_notes.append(line)
 
     def strike_named(self, thread, machine, closes):
         """The one close: the items a send of the owner's running turn named, once that call's own result said it
