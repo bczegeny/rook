@@ -2219,12 +2219,14 @@ def check_herdr():
                     loop_task = asyncio.ensure_future(flood.run())
                     await until(lambda: len(asked) == opened + 1 and reads.count("herdr:es") >= 2 and not active)
                     assert asked[-1] == ["w1:es"], asked  # A saved machine's pane is never subscribed.
-                    polled_far, clock = reads.count("herdr:far/fs"), asyncio.get_running_loop()
-                    end = clock.time() + 2.5
-                    while clock.time() < end:
+                    polled_far, polled_es = reads.count("herdr:far/fs"), reads.count("herdr:es")
+                    clock = asyncio.get_running_loop()
+                    end = clock.time() + 6.0  # Events until the poll has read the saved machine three more times.
+                    while clock.time() < end and reads.count("herdr:far/fs") - polled_far < 3:
                         event("w1:es")
                         await asyncio.sleep(0.02)
-                    assert reads.count("herdr:far/fs") - polled_far >= 3, reads.count("herdr:far/fs") - polled_far
+                    far_reads, es_reads = reads.count("herdr:far/fs") - polled_far, reads.count("herdr:es") - polled_es
+                    assert far_reads >= 3 and es_reads > 5, (far_reads, es_reads)  # The events' own reads ran all along.
                     loop_task.cancel()
                     await until(lambda: flood.stream.done())
                     assert flood.stream.cancelled()
