@@ -10243,12 +10243,8 @@ def check_journal():
                                 {"machine": "oak", "thread": f"t-{name}", "item": waiting["id"]}))
             return waiting["id"]
 
-        async def held(name, item):  # Nothing was settled: the stamp still holds the ask, and the decision is unasked.
-            await asyncio.sleep(0.1)
-            assert c.stamp and c.stamp.get("ask") == item and name not in reported, (c.stamp, reported)
-            assert not mailbox.get(item)["asked_at"], mailbox.get(item)
-        # A silent press before the answer's first sound gives the news back. The microphone line then plays to its
-        # end: it is no answer, so its end settles nothing of the turn.
+        # A silent press before the answer's first sound gives the news back, and the microphone line then plays to
+        # its end. Nothing of the turn is settled: the decision it asks about is not asked and still waits.
         item = asking("mic-end")
         await watch_turn("mic-end", "The mic-end thread merged. Should it ship?\n\nDetails.", hear=False, queue=False)
         c.mic_told_at = time.monotonic() - MIC_SILENT_REPEAT  # The microphone line may be said again.
@@ -10259,27 +10255,62 @@ def check_journal():
             globals()["look_up_input"] = looked
         assert len(c.voice_texts) == 1, c.voice_texts  # Only the microphone line waits.
         await voice(c)
-        await held("mic-end", item)
+        await asyncio.sleep(0.1)
+        assert not mailbox.get(item)["asked_at"] and mailbox.get(item)["state"] == "open", mailbox.get(item)
         await unsettled("mic-end")
-        # The answer's playback fails, then the armed debug replay plays to its end: it is no answer, so its end
-        # settles nothing of the turn.
+        # A silent press before the answer's first sound: the stamp goes with the cut, so no held news keeps a
+        # Shift+left-click replay back.
+        await watch_turn("hush-held", "The hush-held thread merged.\n\nDetails.", hear=False)
+        await talk(c, "")
+        c.playing.clear()
+        assert c.stamp is None and "held news" not in c.wake_replay_busy(), (c.stamp, c.wake_replay_busy())
+        assert "hush-held" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
+        assert await watch_turn("hush-held", "The hush-held thread merged.\n\nDetails.", queue=False)
+        assert reported[-1] == "hush-held" and c.inbox.empty(), (reported, c.inbox.entries())
+        # The answer's playback fails, a press over a silent microphone gives the news back, the microphone line plays
+        # out, and the owner then says the stop word: the news still waits in the queue.
+        await watch_turn("stop-mic", "The stop-mic thread merged.\n\nDetails.", hear=False)
+        await voice(c, error="The audio device went away.")
+        c.mic_told_at = time.monotonic() - MIC_SILENT_REPEAT
+        looked, globals()["look_up_input"] = look_up_input, lambda: None
+        try:
+            await talk(c, "", levels=(0.0,))
+        finally:
+            globals()["look_up_input"] = looked
+        assert len(c.voice_texts) == 1, c.voice_texts
+        await voice(c)
+        assert await c.submit("Stop.", source="spoken") == "stopped"
+        assert "stop-mic" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
+        assert await watch_turn("stop-mic", "The stop-mic thread merged.\n\nDetails.", queue=False)
+        assert reported[-1] == "stop-mic" and c.inbox.empty(), (reported, c.inbox.entries())
+        # The turn's answer plays out while it runs. A settings change then speaks a line in the new voice, which takes
+        # the voice slot, and the turn ends with the same answer: that line's end settles the turn.
+        await watch_turn("audition", "", hear=False, steps=(streamed("The audition thread merged.\n\nDetails."),))
+        await voice(c)
+        for flag in ("voice", "voice_pace", "voice_volume", "voice_temperature"):  # The stand-in start has none.
+            setattr(c.args, flag, getattr(c.args, flag, None))
+        c.voice_settings = {key: value for key, (value, _) in c.voice_values().items()}  # No new worker loads.
+        c.voice_settings["medium_voice_url"] = relay.MEDIUM_VOICE_URL or relay.medium_voice_url()
+        assert (await c.settings_request("apply", "This is the new voice."))["ok"]
+        await agent(c, result(c, "The audition thread merged.\n\nDetails."))
+        await voice(c)
+        assert reported[-1] == "audition" and c.inbox.empty(), (reported, c.inbox.entries())
+        # The answer plays, and the armed debug replay takes the voice slot: the replay's end settles the turn.
         think, globals()["REPLAY_THINK_SECONDS"] = REPLAY_THINK_SECONDS, (0.01, 0.02)
         try:
-            item = asking("replay-end")
-            await watch_turn("replay-end", "The replay-end thread merged. Should it ship?\n\nDetails.", hear=False,
-                             queue=False)
-            await voice(c, error="The audio device went away.")
-            replayed_line = "The replay-end thread merged."
+            await watch_turn("replay-over", "The replay-over thread merged.\n\nDetails.", hear=False)
+            await voice(c, end=False)
+            replayed_line = "The replay-over thread merged."
             c.replay_armed, c.replay_tape = True, {"events": [(0.0, "say", (replayed_line, True, False))],
                                                    "reply": {"spoken": replayed_line, "details": ""}}
             assert await c.submit("Replay.", source="typed") == "replayed"
             for _ in range(200):
-                if c.voice_texts:
+                if len(c.voice_texts) == 2:
                     break
                 await asyncio.sleep(0.01)
+            assert len(c.voice_texts) == 2, c.voice_texts
             await voice(c)
-            await held("replay-end", item)
-            await unsettled("replay-end")
+            assert reported[-1] == "replay-over" and c.inbox.empty(), (reported, c.inbox.entries())
         finally:
             globals()["REPLAY_THINK_SECONDS"] = think
         # The owner talks while the answer is written, so it is never spoken: the news comes back and is told then.
