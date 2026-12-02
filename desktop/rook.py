@@ -2710,6 +2710,7 @@ class Companion:
     answer_items = frozenset()  # Speech ids of answers. A timer line or an audition is not one, and owes nothing.
     reply_said = MappingProxyType({})  # This reply's answer pieces in order, speech id -> text. A change makes a new dict.
     reply_played = frozenset()  # The ids of those pieces that played to their end.
+    speech_started = None  # (speech id, wall-clock time) of the item that last started to play. __init__ sets it too.
     speech_length = None  # (speech id, seconds): the real length of the piece that last reported one.
     cut_note = None  # What the owner heard of the answer at the last cut or failure, for the owner's next turn.
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
