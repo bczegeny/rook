@@ -339,21 +339,46 @@ def check_replay():
             undo()
             return rows[-1]
 
-        shown.clear()
-        c.send_font()
-        assert c.debug_replay_on and shown[0] == {"debug_replay": True}, shown
+        restored = []  # The media duck: a stand-in that only counts restores.
+        c.media_ducker, c.restore_media_duck = SimpleNamespace(active=True, has_note=lambda: False), \
+            lambda: restored.append(True)
+
+        async def overlay_hears(mode):  # relay.py set debug_replay asks Rook only to tell the overlay.
+            gate[0] = mode
+            shown.clear()
+            assert await c.request("overlay", "") == {"ok": True}
+            return [m for m in shown if "debug_replay" in m]
+
+        async def ended(ids):  # The speech worker's end reports, as for stopped items: no start.
+            for item in ids:
+                voice.feed_data((json.dumps({"id": item}) + "\n").encode())
+                await asyncio.sleep(0)
+
+        def speaks():
+            return [m["id"] for m in sent if m.get("type") == "speak"]
+
+        def later(events):  # Every event after the first speech comes 0.5 s later.
+            first = next(i for i, (_, kind, _) in enumerate(events) if kind == "say")
+            return events[:first + 1] + [(at + 0.5, kind, value) for at, kind, value in events[first + 1:]]
+
+        async def replay_playing(tape_now):  # Armed, waited out, and its first speech queued.
+            c.wake_tape = tape_now
+            sent.clear(); shown.clear()
+            await click(True)
+            await asyncio.sleep(0.08)
+            assert c.replay_task and speaks(), (rows[-3:], sent)
+            return c.replay_task
+
+        assert await overlay_hears("on") == [{"debug_replay": True}] and c.debug_replay_on, shown
         shown.clear()
         await click(False)
         assert shown == [{"toggle_answer": True}] and c.wake_wait is None, shown
-        gate[0] = "off"
-        shown.clear()
-        c.send_font()
-        assert not c.debug_replay_on and shown[0] == {"debug_replay": False}, shown
+        assert await overlay_hears("off") == [{"debug_replay": False}] and not c.debug_replay_on, shown
+        assert await overlay_hears("off") == [], shown  # Still off: nothing more for the overlay.
         shown.clear()
         await click(True)  # The overlay heard off late: Rook still toggles the panel.
         assert shown == [{"toggle_answer": True}] and c.wake_wait is None, shown
-        gate[0] = "on"
-        c.send_font()
+        await overlay_hears("on")
         shown.clear()
         await click(True)  # On, with no turn spoken since: nothing to arm, and no pulse.
         assert shown == [] and c.wake_wait is None and rows[-1][0] == "debug_replay_unarmed", (shown, rows[-1])
@@ -445,7 +470,10 @@ def check_replay():
                 ("turn", lambda: c.pending_turns.add("t"), c.pending_turns.clear),
                 ("held news", lambda: setattr(c, "stamp", {"turn": "t"}), lambda: setattr(c, "stamp", None)),
                 ("queued speech", lambda: c.voice_texts.__setitem__("timer", "Tea."), lambda: c.voice_texts.clear()),
-                ("stop", c.exit.set, c.exit.clear)):
+                ("stop", c.exit.set, c.exit.clear),
+                ("turn lock", lambda: setattr(c, "turn_lock", SimpleNamespace(locked=lambda: True)),
+                 lambda: setattr(c, "turn_lock", asyncio.Lock())),
+                ("no voice", lambda: setattr(c.voice, "returncode", 1), lambda: setattr(c.voice, "returncode", None))):
             sent.clear()
             last = await armed_then(setup, undo)
             assert last[0] == "debug_replay_wake_skipped" and name in last[1]["busy"], (name, last)
@@ -479,11 +507,80 @@ def check_replay():
         assert task and c.replay_items & set(c.voice_texts), rows[-3:]
         await c.submit("And the weather?", source="typed")
         await asyncio.sleep(0)
-        assert c.replay_task is None and task.cancelled() and not c.replay_items & set(c.voice_texts), c.voice_texts
+        assert c.replay_task is None and task.cancelled() and c.voice_id not in c.replay_items, c.voice_id
         assert {"type": "stop"} in sent and c.replay_rec["owner"] and c.replay_rec["events"] == [], sent
+        restored.clear()
+        await ended(speaks())
+        assert not c.replay_items & set(c.voice_texts) and restored, (c.voice_texts, restored)
         c.pending_turns.clear()
+        # A timer line queued during the replay: the real turn's stop would drop it, so none is sent, and it waits.
+        await replay_playing({**c.wake_tape, "events": gapped})
+        c.voice_texts["timer"] = "Your tea is ready."
+        await c.submit("Is it raining?", source="typed")
+        assert c.replay_task is None and {"type": "stop"} not in sent and "timer" in c.voice_texts, sent
+        await ended([*speaks(), "timer"])
+        c.pending_turns.clear()
+        # The replayed turn staged a diagram, and the real turn comes before its speech starts: the scene is dropped,
+        # so the speech's late end report never reveals it over the real turn.
+        task = await replay_playing({**tape, "events": later(tape["events"])})
+        assert c.staged and c.staged_item in c.replay_items, (c.staged, c.staged_item)
+        key = c.staged
+        await c.submit("And tomorrow?", source="typed")
+        assert c.staged is None and {"render": {"reveal": key, "drop": True}} in shown, shown
+        shown.clear()
+        await ended(speaks())
+        assert not any("render" in m for m in shown), shown
+        c.pending_turns.clear()
+        # The setting goes off during the wait: the wait ends with it, and Rook is never left busy.
+        saved_tape = c.wake_tape
+        await click(True)
+        assert c.wake_wait
+        await overlay_hears("off")
+        assert c.wake_wait is None and c.wake_tape is None, rows[-1]
+        await asyncio.sleep(0.08)
+        assert c.replay_task is None and c.busy_with() == [], c.busy_with()
+        await overlay_hears("on")
+        # The setting goes off while it plays: it stops with its own speech, and the answer rests.
+        task = await replay_playing({**saved_tape, "events": gapped})
+        await overlay_hears("off")
+        await asyncio.sleep(0)
+        assert c.replay_task is None and task.cancelled() and {"type": "stop"} in sent, sent
+        assert [m["state"] for m in shown if m.get("state")] == ["result"], shown
+        await ended(speaks())
+        await overlay_hears("on")
+        # An error anywhere in a replay still clears replay_task, so Rook never stays busy.
+        c.replay_task = task = c.loop.create_task(c.debug_replay(None, wake=True))
+        with contextlib.suppress(TypeError):
+            await task
+        assert c.replay_task is None and c.busy_with() == [], c.busy_with()
+        # The replay's last speech ends while it still waits for a trailing event: its end rests the answer and brings
+        # the music back. Again with a timer line queued in that gap: the answer still rests.
+        line = "One line to end on."
+        trailing = {"events": [(0.0, "say", (line, True, False)), (0.5, "show", ("speaking", {"details": line}))],
+                    "reply": {"spoken": line, "details": line}, "owner": False}
+        for timer in (False, True):
+            task = await replay_playing(trailing)
+            await ended(speaks())
+            restored.clear()
+            if timer:
+                c.voice_texts["timer"] = "Your tea is ready."
+            await task
+            assert [m["state"] for m in shown if m.get("state")][-1] == "result", (timer, shown)
+            assert bool(restored) is not timer, (timer, restored)  # The timer line's own end brings the music back.
+            c.voice_texts.pop("timer", None)
         REPLAY_GAP_SECONDS = 0.03
-        c.exit.set()
+        # The speech worker ends while a replay waits between events: the replay stops, so it never shows speaking
+        # again over the result. Last, as the worker's reader ends here.
+        REPLAY_GAP_SECONDS = 0.5
+        c.wake_tape = {**saved_tape, "events": gapped}
+        task = await replay_playing(c.wake_tape)
+        c.exit.set()  # A stop, so the stand-in reader starts no new worker.
+        voice.feed_eof()
+        await reader
+        await asyncio.sleep(0.6)
+        assert c.replay_task is None and task.cancelled(), task
+        assert [m["state"] for m in shown if m.get("state")][-1] == "result", shown
+        REPLAY_GAP_SECONDS = 0.03
         overlay_reader.cancel()
         voice.feed_eof()
         await reader

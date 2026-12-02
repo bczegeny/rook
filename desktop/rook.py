@@ -4920,42 +4920,48 @@ class Companion:
         self.replay_task = self.wake_task = self.loop.create_task(self.debug_replay(self.wake_tape, wake=True))
 
     def end_wake_replay(self):
-        """A real turn commits: a Shift+left-click replay gives way, its wait or its play, and only its own speech
-        stops. The turn's books stay as they are."""
+        """A real turn commits, or the setting goes off: a Shift+left-click replay gives way, its wait or its play,
+        and only its own speech stops. The turn's books stay as they are. The speech's end reports clear its captions
+        and bring the music back, as for any speech. Return whether a replay was playing."""
         if self.wake_wait:
             self.wake_wait.cancel()
             self.wake_wait = None
-        if self.replay_task is not None and self.replay_task is self.wake_task:
+        playing = self.replay_task is not None and self.replay_task is self.wake_task
+        if playing:
             self.replay_task, task = None, self.replay_task
             task.cancel()
-        if mine := self.replay_items & set(self.voice_texts):
-            for item in mine:
-                del self.voice_texts[item]
-            if self.voice_id in mine:
-                self.voice_id = None
-            self.end_steps()
-            if self.voice and self.voice.returncode is None:
-                send(self.voice, {"type": "stop"})
-            self.show(None, caption="")
+        mine = self.replay_items & set(self.voice_texts)
+        if not (playing or mine):
+            return False
+        if self.staged:  # A scene the replay staged never shows over what comes next.
+            self.show(None, render={"reveal": self.staged, "drop": True})
+            self.staged = self.staged_item = None
+        if self.voice_id in mine:
+            self.voice_id = None
+        self.end_steps()
+        # A stop drops every line queued, so the replay's speech plays out when a timer line waits behind it.
+        if mine and not set(self.voice_texts) - mine and self.voice and self.voice.returncode is None:
+            send(self.voice, {"type": "stop"})
+        return True
 
     async def debug_replay(self, tape, wake=False):
         """Play the recorded turn again for a video: a short thinking phase, its tool forms in order with time
         compressed, its exact speech, and its diagram or media. It sends nothing to the agent and runs no tool or
         send: it only drives the overlay and the voice, so the agent's conversation never learns of it. wake skips
         the thinking phase and every form, so Rook wakes up into speech as an unprompted turn does."""
-        self.replay_rec, self.turn_timing = None, None
-        self.scene_steps, self.diagram_names, self.diagram_seen = 0, (), frozenset()
-        self.flush_pending_timing()
-        self.last_reply = dict(tape["reply"])
-        think, turn, other = replay_thinking(random)
-        events = tape["events"]
-        started, cut = time.monotonic(), True
-        if wake:  # Only the speaking state replays: no thinking state and no tool form.
-            think = 0.0
-            events = [event for event in events if event[1] != "show" or event[2][0] == "speaking"]
-        else:
-            self.show("thinking", quiet=False, think={"turn": turn, "other": other})
-        try:
+        started, cut, think = time.monotonic(), True, 0.0
+        try:  # All of it: an error anywhere still clears replay_task, so Rook never stays busy.
+            self.replay_rec, self.turn_timing = None, None
+            self.scene_steps, self.diagram_names, self.diagram_seen = 0, (), frozenset()
+            self.flush_pending_timing()
+            self.last_reply = dict(tape["reply"])
+            think, turn, other = replay_thinking(random)
+            events = tape["events"]
+            if wake:  # Only the speaking state replays: no thinking state and no tool form.
+                think = 0.0
+                events = [event for event in events if event[1] != "show" or event[2][0] == "speaking"]
+            else:
+                self.show("thinking", quiet=False, think={"turn": turn, "other": other})
             await asyncio.sleep(think)
             last, hold = None, 0.0
             for at, kind, value in events:
@@ -4984,9 +4990,10 @@ class Companion:
             if self.replay_task is asyncio.current_task():
                 self.replay_task = None
             self.log("debug_replay", thinking=round(think, 1), seconds=round(time.monotonic() - started, 1),
-                     recorded=round(tape["events"][-1][0], 1) if tape["events"] else 0, cut=cut, wake=wake)
-        if self.voice_id is None and not self.voice_texts:  # Its speech already ended: the answer rests.
+                     recorded=round(tape["events"][-1][0], 1) if tape and tape["events"] else 0, cut=cut, wake=wake)
+        if self.voice_id is None:  # Its speech already ended: the answer rests, and the music comes back.
             self.show("result", details=self.last_reply.get("details"))
+            self.maybe_restore_media_duck()
 
     def speak(self):
         if self.voice and self.voice.returncode is None and self.last_reply.get("spoken"):
@@ -5378,6 +5385,9 @@ class Companion:
             self.playing.clear()
             self.spoke_at = time.time()
             self.restore_media_duck()
+        if voice is self.voice and self.replay_task:  # A replay never plays on past its voice.
+            self.replay_task, task = None, self.replay_task
+            task.cancel()
         if voice is self.voice and (self.voice_id is not None or self.stream_ended is not None):
             self.voice_id = self.stream_ended = self.spoke_turn = None
             if self.stamp and "turns" in self.stamp:  # Its speech will never end: the turn is not heard.
@@ -5460,6 +5470,8 @@ class Companion:
         was, self.debug_replay_on = self.debug_replay_on, relay.settings.debug_replay_in_force(saved)[0] == "on"
         if not self.debug_replay_on:
             self.wake_tape = None
+            if was and self.end_wake_replay():  # Ended mid-play, with no turn to take over: the answer rests.
+                self.show("result", details=self.last_reply.get("details"))
         if (was or self.debug_replay_on) and self.overlay and self.overlay.returncode is None:
             send(self.overlay, {"debug_replay": self.debug_replay_on})  # Shift+left-click on the loop goes to Rook.
         if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.gone_dark() or self.held_waiting):
@@ -5652,6 +5664,9 @@ class Companion:
         verb, _, arg = command.partition(" ")
         if verb in ("get", "apply"):
             return await self.settings_request(verb, " ".join(body.split())[:300])
+        if verb == "overlay":  # A setting only the overlay reads, such as debug_replay: no voice reload.
+            self.send_font()
+            return {"ok": True}
         if verb == "audition":
             # Sample lines, each in its own named voice, for relay.py audition. Nothing is saved or swapped.
             try:
