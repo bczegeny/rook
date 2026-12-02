@@ -164,6 +164,9 @@ RESPELL = ((re.compile(r"\bBiS\b", re.IGNORECASE), "biss"),
            (re.compile(r"\beverystate\b", re.IGNORECASE), "every state"),
            (re.compile(r"\bW[oO]W:\s*Forever\b"), "Wow Forever"),
            (re.compile(r"\bW[oO]W\b"), "Wow"))
+# Words the medium voice alone reads wrong, as built-in entries under the owner's own: {WORD: SPELLING}.
+# Written as "rook", it can say the vowel of "Luke"; "rookk" keeps the vowel of "book".
+MEDIUM_WORDS = {"rook": "rookk"}
 # Words a voice says wrong in one sense only, per engine: {WORD: (SPELLING, SENSE)}. Code cannot tell the sense, so
 # Rook writes SPELLING itself, in what it says aloud, from the prompt's phonetic corrections (sense_section).
 # Both voices read "live" as the verb in most adjective uses.
@@ -177,8 +180,8 @@ RETIRED_SPELLINGS = {"lighve": "live"}
 # The owner's own respellings, for speech only: {"words": {WORD: SPELLING}, "small": {...}, "medium": {...}}.
 # An engine's entries win over "words". A missing or broken file gives no entries.
 # "senses": {"small"|"medium": {WORD: {"spelling": SPELLING, "sense": SENSE}}} holds the owner's own SENSES entries.
-# "medium_fixes": false turns RESPELL and the built-in SENSES off on the medium voice, for a larger model that needs
-# none. Clock times and the owner's own entries still apply.
+# "medium_fixes": false turns RESPELL, MEDIUM_WORDS and the built-in SENSES off on the medium voice, for a larger
+# model that needs none. Clock times and the owner's own entries still apply.
 PRONUNCIATIONS = desk.LazyPath(lambda: desk.config_dir() / "rook/pronunciations.json")
 _pronounced = [(), {}]  # The file's (mtime, size), or None with no file, and its compiled entries. () before a read.
 # The sense entries in the running agent's prompt, (engine, {WORD: (SPELLING, SENSE)}), set at its launch. The agent
@@ -247,7 +250,8 @@ def cased(found, spelling):
 
 
 def pronunciations(engine):
-    """Return the owner's (pattern, spelling) pairs for engine, rereading the file only when it changes.
+    """Return the owner's (pattern, spelling) pairs for engine, and the MEDIUM_WORDS ones for the medium voice,
+    rereading the file only when it changes.
     A word with a capital letter matches that case only. A lowercase word matches any case."""
     try:
         info = PRONUNCIATIONS.stat()
@@ -260,6 +264,9 @@ def pronunciations(engine):
         own = data.get("senses", {})
         for name in ("small", "medium"):
             entries = {**data.get("words", {}), **data.get(name, {})}
+            if name == "medium" and compiled["medium_fixes"]:  # An owner's entry in any case replaces a built-in one.
+                named = {w.lower() for w in entries}
+                entries |= {w: s for w, s in MEDIUM_WORDS.items() if w not in named}
             compiled[name] = [(word_pattern(w), s) for w, s in sorted(entries.items(), key=lambda item: -len(item[0]))]
             # The sense entries in force: the built-in ones unless the medium fixes are off, then the owner's, which
             # replace a built-in one for the same word whatever its case.
@@ -969,10 +976,15 @@ def check_words():
     for broken in (b"{not json", b"[1, 2]", b'{"words": "nginx"}', b"\xff\xfe"):
         PRONUNCIATIONS.write_bytes(broken)
         assert respell("SQL us lighve") == "SQL us lyve", broken
+    # The medium voice alone says "rook" as "rookk", built in. An owner's entry for the word, in any case, wins.
+    assert respell("Rook and rook's.", "medium") == "Rookk and rookk's." and respell("Rook.") == "Rook."
+    PRONUNCIATIONS.write_text(json.dumps({"medium": {"Rook": "ruk"}}))
+    assert respell("Rook and rook.", "medium") == "Ruk and rook."
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"WoW": "wow"}, "medium_fixes": False}))
     # A medium spelling from a prompt built earlier becomes the word, since the fixes are off.
     assert respell("WoW BiS is lighve at 6:05.", "medium") == "Wow BiS is live at six oh five."
     assert respell("BiS is lighve.", "small") == "biss is lyve."  # The small voice keeps its fixes.
+    assert respell("Rook", "medium") == "Rook"
     assert read_pronunciations()["medium_fixes"] is False
     # With the medium fixes off and no sense entry of the owner's, the medium prompt has no section at all.
     assert sense_section("medium") == "" and "lyve" in sense_section("small")
@@ -1022,7 +1034,8 @@ def check_words():
     assert shown("Ledd melts. Eyefone runs. Esskyoo runs.") == "Lead melts. iPhone runs. SQL runs."
     assert respell("Ledd melts. Eyefone runs. Esskyoo runs.", "medium") == "Lead melts. eye phone runs. Sequel runs."
     PRONUNCIATIONS.unlink()
-    assert respell("SQL us") == "SQL us" and not pronunciations("medium")
+    assert respell("SQL us") == "SQL us" and not pronunciations("small")
+    assert [s for _, s in pronunciations("medium")] == ["rookk"]  # The built-in medium words only.
     PRONUNCIATIONS = saved
     print("Speech respelling: all checks passed.")
 
