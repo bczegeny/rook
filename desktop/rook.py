@@ -2058,6 +2058,14 @@ def handed_answer(message):
     return None if not first or ROOK_HEADING.match(first) else first
 
 
+def shell_send(command):
+    """Whether a shell command sends to a T3 thread: a t3 thread send, or a relay.py handoff that sends by itself. Only
+    the command's own words count, not a heredoc's brief that mentions one."""
+    head = command.partition("<<")[0]
+    return bool(re.search(r"\bt3 thread send\b", head) or re.search(r"relay\.py handoff\b", head)
+                and "--print" not in head)
+
+
 def closing_call(name, tool_input):
     """Whether a tool call closes a flow: an answer to a thread's question, a send, a launch, or a mailbox answer,
     done or snooze."""
@@ -2930,6 +2938,7 @@ class Companion:
         self.fired = []  # What each timer that went off since the last turn did, for the next turn's first lines.
         self.strike_notes = []  # Why a send's Closes line closed nothing, for the next turn's lines.
         self.calls_ended = set()  # Ids of named sends that got their result in this turn: a twin holds nothing.
+        self.ids_shared = {}  # Ids two calls used in this turn: no result under one closes anything. Value: told.
         # Copies of files from other machines that the viewer shows or will show. A copy that a kept show still
         # needs stays after a restart; any other is left over and goes.
         kept = set()
@@ -4193,15 +4202,16 @@ class Companion:
                             r"relay\.py media (pause|play|toggle)", str((block.get("input") or {}).get("command"))):
                         self.hush_paused = []  # The owner asked for a media change, so Rook resumes nothing it paused.
                     if (block.get("type") == "tool_use" and block.get("name") == "Bash"
-                            and mailbox.CLOSES_ANYWHERE.search(str((block.get("input") or {}).get("command") or ""))):
+                            and message.get("parent_tool_use_id") is None
+                            and shell_send(shell := str((block.get("input") or {}).get("command") or ""))
+                            and mailbox.CLOSES_ANYWHERE.search(shell)):
                         self.strike_note("A shell command closes nothing, so the Closes line in it closed nothing. Send "
                                          "with the send tool, or close the items with mailbox answer.")
-                    if block.get("type") == "tool_use" and len(old := self.delegating.get(block.get("id")) or ()) > 2 \
-                            and old[2]:  # Its id is taken again before its result: the older call's names go.
-                        self.delegating.pop(block.get("id"))
-                        self.names_unanswered({block.get("id"): old})
-                    if (block.get("type") == "tool_use" and block.get("name") in (
-                            "mcp__t3__t3_thread_send_attachments", "mcp__t3__t3_pending_request")
+                    if block.get("type") == "tool_use" and block.get("id") in self.delegating:
+                        self.share_id(block.get("id"))  # Two calls under one id: no result under it is either's.
+                    if (block.get("type") == "tool_use" and message.get("parent_tool_use_id") is None
+                            and block.get("name") in ("mcp__t3__t3_thread_send_attachments",
+                                                      "mcp__t3__t3_pending_request")
                             and mailbox.CLOSES_ANYWHERE.search(json.dumps(block.get("input") or {}))):
                         self.strike_note(f"{block['name'].split('__')[-1]} cannot close mailbox items, so the Closes "
                                          "line in it closed nothing. Close the items with mailbox answer.")
@@ -8015,14 +8025,41 @@ class Companion:
         line names, in the owner's own running turn, which the call's one record keeps for its own result. Nothing
         about them is stored: after a stop or a restart they are gone, and nothing they named can close. A call with
         no id, or one whose id already got its result in this turn, such as Antigravity's twin of a declined call,
-        holds nothing."""
+        holds nothing, and the next turn says why. So does a call whose id another call shares, as share_id says."""
         closes = self.named_closes(thread, message)
-        if closes and not call_id:  # A result with no call id could be another call's.
+        shared = getattr(self, "ids_shared", {})
+        if not closes:
+            return None
+        if not call_id:  # A result with no call id could be another call's.
             self.strike_note(f"Your send to thread {thread} had no call id, so Rook cannot tie its result to it, and "
                              f"{', '.join(closes['ids'])} stay open. Close them with mailbox answer.")
-        elif closes and call_id not in getattr(self, "calls_ended", ()):
+        elif call_id in shared:
+            if not shared[call_id]:
+                self.share_note(call_id)
+        elif call_id in getattr(self, "calls_ended", ()):
+            self.strike_note(f"Your send to thread {thread} used the id of a call that already had its result in this "
+                             f"turn, so Rook cannot tie a result to it, and {', '.join(closes['ids'])} stay open. If it "
+                             "landed, close them with mailbox answer.")
+        else:
             return thread, machine, closes
         return None
+
+    def share_id(self, call_id):
+        """A call starts under an id whose record still waits for its result. For the rest of the turn no result under
+        that id can be told apart: the older record keeps all it held but its names, as on dev, and no call under the
+        id holds names. One note says so, once the id carried names."""
+        shared = self.__dict__.setdefault("ids_shared", {})
+        record = self.delegating[call_id]
+        shared.setdefault(call_id, False)
+        if len(record) > 2 and record[2]:
+            self.delegating[call_id] = record[:2] + (None,)
+            if not shared[call_id]:
+                self.share_note(call_id)
+
+    def share_note(self, call_id):
+        self.ids_shared[call_id] = True
+        self.strike_note(f"Two calls used the one id {call_id}, so Rook cannot tell which result belongs to which, and "
+                         "nothing they named closed. If a send did land, close its items with mailbox answer.")
 
     def close_named(self, named, call, content, failed):
         """A t3_thread_send that named items has its own result: it closes them only when it says the send landed in
@@ -8038,16 +8075,16 @@ class Companion:
         else:
             self.strike_note(f"Your send to thread {thread} "
                              + ("failed" if outcome == "failed" else "did not report clearly that it landed"
-                                if outcome != "landed" else f"reported landing in {landed_in or 'no thread'}")
+                                if outcome != "landed" else f"reported landing in {landed_in}" if landed_in else
+                                "landed, but its result did not name its thread, so Rook could not confirm where")
                              + f", so {', '.join(closes['ids'])} stay open. If the send did land, close them with "
                              "mailbox answer.")
 
-    def names_unanswered(self, records=None):
-        """Calls that named items and will get no result, as a turn ends or stops, or as another call takes the id:
-        their names go from their records, and their items stay open. The turn's ended ids are forgotten."""
-        if records is None:
-            records = getattr(self, "delegating", {})  # Stand-ins in the checks may have none.
-            self.calls_ended = set()
+    def names_unanswered(self):
+        """Calls that named items and will get no result, as a turn ends or stops: their names go from their
+        records, and their items stay open. The turn's ended and shared ids are forgotten."""
+        records = getattr(self, "delegating", {})  # Stand-ins in the checks may have none.
+        self.calls_ended, self.ids_shared = set(), {}
         for call_id, record in list(records.items()):
             if len(record) > 2 and record[2]:
                 thread, _, closes = record[2]
