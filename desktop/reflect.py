@@ -181,30 +181,34 @@ def _filled(path):
 
 
 def _run_agent(where, prompt_text, timeout):
-    """One run of the agent Rook uses, in where, as memory.run_dream starts its run. Return (ok, detail)."""
+    """One run of the agent Rook uses, in where, as memory.run_dream starts its run. Return (ok, problem, output):
+    problem names the failure in Rook's own words, and output is what the agent or its runner said, which may hold
+    the owner's words, or None when no agent ran."""
     saved = settings.read_settings()[0]
     agent = saved.get("agent", "claude")
     if env_cmd := os.environ.get("ROOK_DREAM_COMMAND", "").strip():
         cmd = shlex.split(env_cmd)
-    elif agent == "antigravity":
-        if not (exe := desk.find_tool("agy")):
-            return False, "agy is not installed."
-        return memory._run_antigravity_dream(exe, saved, where, prompt_text, timeout=timeout)
-    elif agent == "codex":
-        if not (exe := desk.find_tool("codex")):
-            return False, "codex is not installed."
-        return memory._run_codex_dream(exe, saved, where, prompt_text, timeout=timeout)
+    elif agent in ("antigravity", "codex"):
+        name, exe = ("agy", desk.find_tool("agy")) if agent == "antigravity" else ("codex", desk.find_tool("codex"))
+        if not exe:
+            return False, f"{name} is not installed.", None
+        runner = memory._run_antigravity_dream if agent == "antigravity" else memory._run_codex_dream
+        ok, detail = runner(exe, saved, where, prompt_text, timeout=timeout)
+        return ok, f"the {name} run failed", None if ok else detail
     else:
         cmd, skip_reason = memory.build_agent_command(saved, where)
         if not cmd:
-            return False, skip_reason
+            return False, skip_reason, None
     try:
         done = subprocess.run(cmd, input=prompt_text, cwd=str(where), capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return False, str(error)
+        said = [f"{name}:\n{text.decode(errors='replace') if isinstance(text, bytes) else text}"
+                for name in ("stdout", "stderr") if (text := getattr(error, name, None))]
+        return False, f"the agent run failed ({type(error).__name__})", "\n\n".join([str(error), *said])
     if done.returncode != 0:
-        return False, (done.stderr or done.stdout or f"exit {done.returncode}").strip()
-    return True, ""
+        return False, f"the agent run failed (exit {done.returncode})", \
+            f"stdout:\n{done.stdout}\n\nstderr:\n{done.stderr}"
+    return True, "", None
 
 
 def run(now=None, timeout=memory.DREAM_TIMEOUT):
@@ -245,20 +249,26 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
                        + f"\n\nToday is {datetime.fromtimestamp(now).strftime('%Y-%m-%d')}. Your working folder is "
                          f"{where}. day.md covers {when(start)} to {when(now)}. week.md covers {when(start - WEEK)} "
                          f"to {when(start)}.\n")
-        ok, detail = _run_agent(where, prompt_text, timeout)
+        ok, problem, output = _run_agent(where, prompt_text, timeout)
         # An old brief is never delivered twice, and a failed pass delivers nothing.
         if not (ok and _version(brief) not in (None, before)) and brief.exists():
             memory._write_private_atomic(brief, "")
         # A failed pass raised nothing, so its ledger lines go too.
         if ledger_copy is not None and (not ok or not _filled(ledger)):
             memory._write_private_atomic(ledger, ledger_copy)
+        elif ledger_copy is None and not ok:  # A failed first night leaves no half ledger.
+            ledger.unlink(missing_ok=True)
         for path in (brief, ledger):
             if path.is_file() and not path.is_symlink():
                 path.chmod(0o600)
+        error_file = where / "last-error.txt"
         if not ok:
-            for old in ("Memory dream failed: ", "Skipped dream: "):  # The reused runners' own words.
-                detail = detail.replace(old, "")
-            return False, "Reflection failed: " + " ".join(detail.split())
+            if output is None:  # No agent ran, so the problem is Rook's own words.
+                return False, "Reflection failed: " + problem.replace("Skipped dream: ", "")
+            # What a failed agent said may hold the owner's words, so it stays here, out of the system journal.
+            memory._write_private_atomic(error_file, output if isinstance(output, str) else str(output))
+            return False, f"Reflection failed: {problem}. Its output is in {error_file}."
+        error_file.unlink(missing_ok=True)
         stamp = _stamp()
         stamp.touch(mode=0o600, exist_ok=True)
         os.utime(stamp, (now, now))
@@ -295,6 +305,7 @@ def check():
         "if mode == 'fail':\n"
         "    Path('brief.md').write_text('half a brief')\n"
         "    Path('ledger.md').write_text('a half ledger')\n"
+        "    print('OWNER-WORDS ' * 3000 + 'END', file=sys.stderr)\n"
         "    sys.exit(3)\n"
         "if mode in ('write', 'wipe-ledger'):\n"
         "    Path('brief.md').write_text('- Friction: a test item, on 1 turn.\\n')\n"
@@ -407,10 +418,20 @@ def check():
     assert not ok and message.startswith("Reflection failed: "), message
     assert brief_text() == "" and (where / "ledger.md").read_text() == "- write night\n"
     assert _stamp().stat().st_mtime == now - 5
+    # What the failed agent said stays whole in a private file, and the message names only the failure and the file.
+    error_file = where / "last-error.txt"
+    assert "OWNER-WORDS" not in message and "exit 3" in message and str(error_file) in message, message
+    assert "OWNER-WORDS " * 3000 + "END" in error_file.read_text() and error_file.stat().st_mode & 0o777 == 0o600
     assert relay.daily_note() == relay.DAILY_NOTE
 
-    # A missing agent fails the same way.
+    # A failed first night leaves no half ledger.
+    (where / "ledger.md").unlink()
+    ok, message = pass_("fail", now)
+    assert not ok and not (where / "ledger.md").exists(), message
+
+    # A missing agent fails the same way. A run that succeeds removes the last error.
     pass_("write", now)
+    assert not (where / "last-error.txt").exists()
     os.environ["ROOK_DREAM_COMMAND"] = str(base / "no-such-agent")
     assert relay.daily_note() == relay.DAILY_NOTE and brief_text() == ""
     assert not any((where / name).exists() for name in EXPORT)
@@ -426,6 +447,22 @@ def check():
         assert relay.daily_note() == relay.DAILY_NOTE
     finally:
         reflect.run = real_run
+    sys.modules["reflect"] = None  # Nor does a module that fails to import.
+    try:
+        assert relay.daily_note() == relay.DAILY_NOTE
+    finally:
+        sys.modules["reflect"] = reflect
+
+    # A stopped Rook costs no reflection run.
+    ran = []
+    saved = reflect.run, relay.unit_state, memory.run_dream
+    reflect.run = lambda *a, **k: ran.append(1) or (True, "ran")
+    relay.unit_state, memory.run_dream = (lambda unit: "inactive"), (lambda: (True, ""))
+    try:
+        relay.daily_restart()
+    finally:
+        reflect.run, relay.unit_state, memory.run_dream = saved
+    assert not ran
 
     # An unreadable journal ends the pass with a message.
     db.rename(db.with_name("moved.db"))
