@@ -9409,7 +9409,7 @@ class Companion:
         if rest:
             self.reply_said = {**self.reply_said, str(uuid4()): [rest, ("", "", rest)]}
         note = mine or {"at": time.time(), "turn": self.latest_turn, "why": "unplayed"}
-        self.cut_note = {**note, "said": self.reply_said, "stamp": stamp}
+        self.cut_note = {**note, "said": self.reply_said, "stamp": stamp or note.get("stamp")}
 
     def cut_lines(self, cut):
         """The lines a note gives the owner's next turn: each answer piece's part, in spoken order. A piece that has not
