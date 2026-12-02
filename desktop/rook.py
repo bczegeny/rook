@@ -3936,9 +3936,8 @@ class Companion:
             self.silent_turns.append(silent)
         self.journal_write("handed", self.latest_turn)
         self.agent_heard_at = time.monotonic()
-        if steer and self.stamp and self.stamp["turn"] in self.pending_turns:  # It merges into the running turn's stamp.
-            self.stamp["turn"] = self.latest_turn
-            self.unmark()  # The merged turn's own answer must sound before a press settles it.
+        if steer and self.stamp and self.stamp["turn"] in self.pending_turns:  # Its turn stays: a split result gives
+            self.unmark()  # its news back. A merged one's own answer must sound before a press settles it.
         self.carry(carried, release=release, notices=owed[3] if owed else (), told=[] if release else checkin_ids,
                    work_ids=work.finished_ids(text) if report is not None else ())
         if riding:  # Heard to its end, it is told and counts one mention of each item, as a batch does.
@@ -4072,6 +4071,8 @@ class Companion:
                     self.settle_stamp(completed, False, quiet)
                     self.settle_request(completed, answer, message.get("is_error"), False)
                     continue
+                if self.stamp and self.stamp["turn"] in completed:  # A steer merged into its turn: the answer is theirs.
+                    self.stamp["turn"] = self.latest_turn
                 self.close_cards("turn ended")
                 if not self.capture_finished.is_set():
                     self.settle_stamp(completed, False, quiet)  # The owner talks: the answer is not spoken now.
@@ -4239,7 +4240,7 @@ class Companion:
                             and "relay.py mailbox focus clear" in str((block.get("input") or {}).get("command"))):
                         # Its output lists what waited, for the one account the owner hears in this answer.
                         self.focus_was = None
-                        if not self.stamp or self.stamp["turn"] != self.latest_turn:
+                        if not self.stamp or self.stamp["turn"] not in (self.latest_turn, *self.pending_turns):
                             self.unheard(self.stamp)
                             self.stamp = {"turn": self.latest_turn, "ask": None}
                         self.stamp["release"] = True
@@ -4753,7 +4754,7 @@ class Companion:
             self.spoke_turn = None  # New speech must play to the end before it counts as heard.
             self.voice_id = str(uuid4())
             self.answer_items = self.answer_items | {self.voice_id}
-            if answer and self.stamp and self.stamp["turn"] == self.latest_turn:  # Its sound marks this stamp only.
+            if answer and self.stamp and self.stamp["turn"] in (self.latest_turn, *self.pending_turns):  # Only this one.
                 self.stamp.setdefault("said", set()).add(self.voice_id)
             self.voice_texts[self.voice_id] = text
             self.note_speech_queued(self.voice_id)
@@ -8506,7 +8507,8 @@ class Companion:
         if notices:
             self.journal_write("offered", list(notices))
         if told or ask or release or notices or checkin or work_ids or along or news or back:
-            if self.stamp and self.stamp["turn"] in self.pending_turns:  # submit() moved it to the merged turn.
+            if self.stamp and self.stamp["turn"] in self.pending_turns:
+                self.stamp["turn"] = self.latest_turn
                 self.stamp["ask"] = self.stamp.get("ask") or ask
                 self.stamp["release"] = bool(self.stamp.get("release") or release)
                 self.stamp["notices"] = list(dict.fromkeys([*self.stamp.get("notices", ()), *notices]))

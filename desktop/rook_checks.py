@@ -9824,6 +9824,45 @@ def check_journal():
         assert reported[-1] == "steer-heard" and c.inbox.empty(), (reported, c.inbox.entries())
         await agent(c, result(c, "Nothing else.\n\nDetails."))
         await voice(c)
+
+        def alone(turn, answer, **more):  # A result for one turn alone, as a harness that did not fold the steer sends.
+            yield {"type": "result", "user_message_uuids": [turn], "result": answer, "terminal_reason": "completed",
+                   **more}
+        # A typed request steers a news turn before it speaks, and the harness ends the news turn alone first: its
+        # answer is never spoken, so its news goes back. The owner talks over the steering turn's own answer: the press
+        # settles nothing of that news.
+        await watch_turn("split-press", "", hear=False, steps=(tool("mcp__t3__t3_thread_read"), read_result()))
+        news_turn = c.latest_turn
+        await c.submit("What changed?", source="typed")
+        steering = c.latest_turn
+        await agent(c, alone(news_turn, "The split-press thread merged.\n\nDetails."))
+        await agent(c, alone(steering, "Nothing else changed.\n\nDetails."))
+        await voice(c, end=False)
+        await unsettled("split-press", "Next.")
+        # The same split, and the steering turn's answer plays to its end: the news is still queued.
+        await watch_turn("split-end", "", hear=False, steps=(tool("mcp__t3__t3_thread_read"), read_result()))
+        news_turn = c.latest_turn
+        await c.submit("What changed?", source="typed")
+        steering = c.latest_turn
+        await agent(c, alone(news_turn, "The split-end thread merged.\n\nDetails."))
+        await agent(c, alone(steering, "Nothing else changed.\n\nDetails."))
+        await voice(c)
+        assert "split-end" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
+        assert await watch_turn("split-end", "The split-end thread merged.\n\nDetails.", queue=False)
+        assert reported[-1] == "split-end" and c.inbox.empty(), (reported, c.inbox.entries())
+        # Pi refuses a plain steer: a result for the steering turn alone, while the news turn goes on. The news is not
+        # told by it. The news turn then ends alone, its answer unspoken, so its news goes back.
+        await watch_turn("refused", "", hear=False, steps=(tool("mcp__t3__t3_thread_read"), read_result()))
+        news_turn = c.latest_turn
+        await c.submit("What changed?", source="typed")
+        problem = "Pi refused the request: busy"
+        await agent(c, alone(c.latest_turn, problem, is_error=True, errors=[problem], turn_goes_on=True))
+        assert "refused" not in reported and c.stamp and c.pending_turns == {news_turn}, (reported, c.pending_turns)
+        await agent(c, alone(news_turn, "The refused thread merged.\n\nDetails."))
+        await voice(c)
+        assert "refused" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
+        assert await watch_turn("refused", "The refused thread merged.\n\nDetails.", queue=False)
+        assert reported[-1] == "refused" and c.inbox.empty(), (reported, c.inbox.entries())
         # The owner talks while the answer is written, so it is never spoken: the news comes back and is told then.
         assert await watch_turn("talk", "The talk thread merged. Nothing needs you.\n\nDetails.", talk=True) == []
         assert "talk" not in reported and len(c.inbox.entries()) == 1, c.inbox.entries()
