@@ -3936,6 +3936,9 @@ class Companion:
             self.silent_turns.append(silent)
         self.journal_write("handed", self.latest_turn)
         self.agent_heard_at = time.monotonic()
+        if steer and self.stamp and self.stamp["turn"] in self.pending_turns:  # It merges into the running turn's stamp.
+            self.stamp["turn"] = self.latest_turn
+            self.unmark()  # The merged turn's own answer must sound before a press settles it.
         self.carry(carried, release=release, notices=owed[3] if owed else (), told=[] if release else checkin_ids,
                    work_ids=work.finished_ids(text) if report is not None else ())
         if riding:  # Heard to its end, it is told and counts one mention of each item, as a batch does.
@@ -4018,7 +4021,7 @@ class Companion:
                                      first_speech=self.first_speech, failure=failed)
                             self.stop_turn()  # The setup turn failed its sign-in: the owner's turn would fail the same.
                             self.last_reply = {"spoken": failed, "details": error}
-                            self.speak()
+                            self.speak(answer=False)
                         continue
                 self.pending_turns.difference_update(completed)
                 if completed == [None] and len(self.pending_turns) == 1:
@@ -4078,7 +4081,7 @@ class Companion:
                 self.show(None, activity="")
                 if failed and not (self.silenced_turn in completed or muted):
                     self.last_reply = {"spoken": failed, "details": answer or failed}
-                    self.speak()
+                    self.speak(answer=False)
                 elif message.get("is_error"):
                     self.show("error", details=answer or f"{self.harness.name} could not finish the request.")
                 elif answer and not passed(spoken_lead(answer)):  # PASS is silence.
@@ -8503,9 +8506,7 @@ class Companion:
         if notices:
             self.journal_write("offered", list(notices))
         if told or ask or release or notices or checkin or work_ids or along or news or back:
-            if self.stamp and self.stamp["turn"] in self.pending_turns:
-                self.stamp["turn"] = self.latest_turn
-                self.unmark()  # The merged turn's own answer must sound before a press settles it.
+            if self.stamp and self.stamp["turn"] in self.pending_turns:  # submit() moved it to the merged turn.
                 self.stamp["ask"] = self.stamp.get("ask") or ask
                 self.stamp["release"] = bool(self.stamp.get("release") or release)
                 self.stamp["notices"] = list(dict.fromkeys([*self.stamp.get("notices", ()), *notices]))

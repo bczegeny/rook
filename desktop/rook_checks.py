@@ -9804,6 +9804,26 @@ def check_journal():
         await feed(c, {"id": on_its_way, "event": "start"}, {"id": on_its_way, "seconds": 1.0})
         await agent(c, result(c, "The pipe thread merged, and its checks passed.\n\nDetails."))
         await unsettled("pipe")
+        # A news turn's line starts, then a typed request steers the turn and takes nothing along. The merged answer
+        # is queued: a press before its first sound settles nothing, though the line from before the steer still plays.
+        await watch_turn("steer-early", "", hear=False, steps=(streamed("The steer-early thread merged."),))
+        await voice(c, end=False)
+        await c.submit("What changed?", source="typed")
+        assert len(c.pending_turns) == 2, c.pending_turns
+        await agent(c, result(c, "The steer-early thread merged, and nothing else changed.\n\nDetails."))
+        await unsettled("steer-early")
+        # A typed request steers a news turn before it speaks. The merged answer starts, and the owner talks over it:
+        # the press settles the news, and nothing is told again.
+        await watch_turn("steer-heard", "", hear=False, steps=(tool("mcp__t3__t3_thread_read"), read_result()))
+        await c.submit("What changed?", source="typed")
+        assert len(c.pending_turns) == 2, c.pending_turns
+        await agent(c, result(c, "The steer-heard thread merged, and nothing else changed.\n\nDetails."))
+        await voice(c, end=False)
+        await talk(c, "Next.")
+        c.playing.clear()
+        assert reported[-1] == "steer-heard" and c.inbox.empty(), (reported, c.inbox.entries())
+        await agent(c, result(c, "Nothing else.\n\nDetails."))
+        await voice(c)
         # The owner talks while the answer is written, so it is never spoken: the news comes back and is told then.
         assert await watch_turn("talk", "The talk thread merged. Nothing needs you.\n\nDetails.", talk=True) == []
         assert "talk" not in reported and len(c.inbox.entries()) == 1, c.inbox.entries()
