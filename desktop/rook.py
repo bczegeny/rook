@@ -4953,7 +4953,7 @@ class Companion:
         if playing:
             self.replay_task, task = None, self.replay_task
             task.cancel()
-        mine = self.replay_items & set(self.voice_texts)
+        mine = self.replay_items and self.replay_items & set(self.voice_texts)  # No replay ever: nothing to read.
         if not (playing or mine):
             return False
         if self.staged:  # A scene the replay staged never shows over what comes next.
