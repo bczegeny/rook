@@ -593,6 +593,8 @@ def check_settings():
                             "speak_thoughts_beats_pending": speak_thoughts_in_force(cur)[0] in ("beats", "both"),
                             "companion_screen": settings.companion_screen_in_force(cur)[0],
                         }, "said": False}
+                    elif cmd == "overlay" and "overlay" not in refuse:  # Rook tells its overlay a setting.
+                        resp = {"ok": True}
                     else:
                         resp = {"ok": False, "error": "bad"}
                     conn.sendall((json.dumps(resp) + "\n").encode())
@@ -658,6 +660,16 @@ def check_settings():
             live_off = run_cli("set", "companion_screen", "off", **hypr)
             assert live_off.stdout.strip() == "Rook is back in overlay mode and follows the focused monitor.", \
                 live_off.stdout
+            # debug_replay only tells the overlay, with no apply and so no voice reload, and says so when Rook refuses.
+            asked[:] = []
+            live_dr = run_cli("set", "debug_replay", "on")
+            assert live_dr.stdout.strip() == ("Saved debug_replay = on. Shift and a right-click, or Shift and a "
+                                              "left-click, on the resting loop use it from now on."), live_dr.stdout
+            assert [cmd for cmd, _ in asked] == ["overlay"], asked
+            refuse.append("overlay")
+            old_dr = run_cli("set", "debug_replay", "off")
+            assert "The running Rook did not take it for Shift and a left-click (bad)" in old_dr.stdout, old_dr.stdout
+            refuse.remove("overlay")
 
             # Onboarding: the audition and a dry run save nothing, and each choice is checked before anything changes.
             def files():
@@ -1132,6 +1144,8 @@ def check_settings():
             stop_srv.set()
             srv.close()
             thread.join(2)
+        gone = run_cli("set", "debug_replay", "on")  # No Rook answers: the change waits for its next start.
+        assert "Rook is not running, so it takes effect at Rook's next start." in gone.stdout, (gone.stdout, gone.stderr)
     # mac-access wait polls a fresh helper check until the grant is on. The stand-in helper turns it on at its second
     # call. Only the microphone and the timeout run here: input would restart the real service.
     import contextlib
