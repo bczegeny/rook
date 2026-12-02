@@ -209,11 +209,24 @@ def overlap_checks():
         assert silence(agy, 0.1, 5)["user_message_uuids"] == ["A"]  # answered_open: agy never answers A.
         for uuid in ("B", "C"):  # agy answers no prompt again: each closes on its own words, twice in a row.
             request(agy, uuid)
-            feed(agy, chunk(f"{uuid}."), usage)
+            feed(agy, tool(uuid), done(uuid), chunk(f"{uuid}."), usage)  # A tool end sets woken: the close clears it.
             assert agy.quiet() == HELD_QUIET_SECONDS, uuid
             result = silence(agy, 0.1, 5)
             assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) == (
                 [uuid], f"{uuid}.", "completed"), result
+
+    def late_answer_mid_wake():  # A's late answer comes while closed B's wake runs: C is not lone, for B's words.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, tool("t1"), chunk("A."), usage)
+        silence(agy, 0.1, 5)
+        request(agy, "B")
+        feed(agy, tool("t2"), chunk("B."), usage)
+        silence(agy, 0.1, 5)
+        assert not feed(agy, done("t2"), answer(a))  # B's command ends and its wake begins; then A's late answer.
+        c = request(agy, "C")
+        feed(agy, chunk("B's wake."), usage)
+        assert agy.open == [c] and agy.quiet() == STALL_SECONDS
 
     def silent_steer_keeps_heard():  # A steer on a turn agy never spoke in: Rook's first-output test still fires.
         agy, _ = fresh()
@@ -269,8 +282,8 @@ def overlap_checks():
 
     return (steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
             stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lost_answer,
-            quiet_close_then_lone, silent_steer_keeps_heard, spoken_steer_restarts_once, held_settles_older,
-            late_text_arms_nothing, lone_held_keeps_steps)
+            quiet_close_then_lone, late_answer_mid_wake, silent_steer_keeps_heard, spoken_steer_restarts_once,
+            held_settles_older, late_text_arms_nothing, lone_held_keeps_steps)
 
 
 def check():

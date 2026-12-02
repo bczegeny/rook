@@ -799,12 +799,12 @@ class Antigravity(Harness):
         return self.next_id
 
     def owed(self):
-        """Whether agy still owes an answer to a prompt, open or stopped by the watchdog. A prompt answered_open()
-        closed is not owed: agy may never answer it while its command runs, and later prompts must still be lone."""
-        return any(kind in ("prompt", "abandoned") for kind, _ in self.calls.values())
+        """Whether agy still owes an answer to a prompt, open or ended by Rook."""
+        return any(kind in ("prompt", "late", "abandoned") for kind, _ in self.calls.values())
 
     def prompt_now(self, uuid, blocks):
-        lone = not (self.owed() or self.held or self.woken)
+        # A prompt answered_open() closed does not count: agy may never answer it while its command runs.
+        lone = not (any(kind in ("prompt", "abandoned") for kind, _ in self.calls.values()) or self.held or self.woken)
         if not self.open:
             # Text agy wrote with no prompt open, such as a late wake, is not this answer.
             self.answer, self.step_ended = "", False
