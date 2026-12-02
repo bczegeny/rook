@@ -7803,19 +7803,21 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             if owner:
                 owner_turn()
             if via == "mcp":
-                args = {"threadId": T, "environmentId": env, "message": text, "mode": "auto"}
+                args = {"threadId": T, "message": text, "mode": "auto", **({"environmentId": env} if env else {})}
                 await _walk_agent(c, call("mcp__t3__t3_thread_send", {**args, **({"clientRequestId": key} if key
                                                                                  else {})}, call_id))
             else:
                 await _walk_agent(c, call("Bash", {"command": f"t3 thread send {T} - --json <<'BRIEF'\n{text}\nBRIEF"},
                                           call_id))
             # Only the send tool names items, in the owner's running turn, to a known machine; a shell command never.
+            # Two calls under one id: neither holds names. An id whose named call had its result: none either.
+            shared = any(e["call"] == call_id and not e.get("ended") for e in model["ledger"])
+            reused = any(e["call"] == call_id and e.get("ended") and e["owner"] for e in model["ledger"])
             records = bool(names) and via == "mcp" and (c.matt_turn and c.latest_turn in c.pending_turns) and \
-                line is None and env == "env-oak"
-            for entry in model["ledger"]:  # A call that takes an id ends any earlier call under it.
-                if entry["call"] == call_id and not entry["landed"]:
+                line is None and watch.machine_for(env) is not None and not shared and not reused
+            for entry in model["ledger"]:
+                if entry["call"] == call_id and shared:
                     entry["dropped"] = True
-            model["sends"][:] = [sent for sent in model["sends"] if sent["call"] != call_id]
             journal_key = (key or f"call:{c.session or ''}:{T}:{call_id}" if via == "mcp"
                            else send_key(call_id, "Bash", {"threadId": T}, c.session))
             model["sends"].append({"via": via, "call": call_id, "names": names, "text": text, "phase": "call",
@@ -7834,6 +7836,9 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 content = {"fail": "T3 refused the send.", "cut": "[Request interrupted by user for tool use]"}.get(kind, "")
             await _walk_agent(c, answered(content, sent["call"], failed=kind in ("fail", "cut")))
             await settle_all()  # Its settle and its close ran on the journal's worker.
+            for entry in model["ledger"]:
+                if entry["call"] == sent["call"]:
+                    entry["ended"] = True
             if kind in ("vague", "cut"):
                 sent["phase"] = "open"  # No outcome: its journal row stays open, and its names are gone.
                 sent["records"] = False
@@ -8084,7 +8089,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                                                               f"{flag}- <<'BRIEF'\nAsk it to use t3 thread send.\n"
                                                               f"{closes_one(model)}\nBRIEF"}, f"rh{count[0]}"))
             await settle_all()
-            if any("A shell command closes nothing" not in note for note in c.strike_notes) or len(c.strike_notes) != 2:
+            if any("A shell command closes nothing" not in note for note in c.strike_notes) or len(c.strike_notes) != 1:
                 return f"a relay.py handoff got a false note: {c.strike_notes}"
 
         async def no_close_calls(model):  # Calls that cannot close items, with a Closes line: told so.
@@ -8299,8 +8304,8 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                                                           f"  --print - <<'BRIEF'\n{ANSWER}\nCloses: "
                                                           f"{model['asks']['1']['id']}\nBRIEF"}, "print-2"))
             await settle_all()
-            if c.strike_notes != [n for n in c.strike_notes if "A shell command closes nothing" in n] or len(c.strike_notes) != 1:
-                return f"a printed handoff got a note that is not the shell note: {c.strike_notes}"
+            if c.strike_notes:
+                return f"a printed handoff, which sends nothing itself, got a note: {c.strike_notes}"
 
         async def thread_start(model):  # A new thread names a project, and starting it closes nothing.
             owner_turn()
@@ -8308,8 +8313,8 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                                                           f"\"Walk start\" <<'BRIEF'\n{ANSWER}\nCloses: "
                                                           f"{model['asks']['1']['id']}\nBRIEF"}, "start-1"))
             await settle_all()
-            if not said("A shell command closes nothing") or said("/home/alice"):
-                return f"a thread start was not told truly: {c.strike_notes}"
+            if c.strike_notes:
+                return f"a thread start, which is no send to a thread, got a note: {c.strike_notes}"
         def mark(model, name, how=None, **more):
             model["asks"][name].update(how=how, **more)
 
@@ -8496,16 +8501,19 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
         def landed_in(thread, n):  # T3's answer to a send that landed in thread.
             return {"threadId": thread, "messageId": f"m-{n}", "runId": "run:ordinal:9", "delivery": "started"}
 
-        async def id_taken(model, shape):
+        async def id_taken(model, shape, order=False):
             """A named send under id X, then before its result another call under the same X: a send to U with no
             Closes line, a launch, a respond, any other tool whose output looks like a landed send, or another named
             send. Only that second call's own result counts, for its own names."""
             await send(model, "mcp", ["1"], call_id="X")
             c.strike_notes = []
             n = count[0]
-            if shape == "named":
-                await send(model, "mcp", ["2"], owner=None, call_id="X")
-                await outcome(model, 0, "land")
+            if shape == "named":  # B starts, then a result under X, then another: neither closes anything.
+                await send(model, "mcp", ["1" if order else "2"], owner=None, call_id="X")
+                model["sends"].clear()
+                await _walk_agent(c, answered(landed_in(T, n), "X"))
+                if order:
+                    await _walk_agent(c, answered(landed_in(T, n + 1), "X"))
             else:
                 name, args = {
                     "send": ("mcp__t3__t3_thread_send", {"threadId": U, "environmentId": "env-oak", "message": "Hi."}),
@@ -8517,12 +8525,14 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 for entry in model["ledger"]:
                     entry["dropped"] = entry["dropped"] or entry["call"] == "X"
                 model["sends"].clear()
-                await _walk_agent(c, call(name, args, "X"), answered(landed_in(T, n), "X"))
+                await _walk_agent(c, call(name, args, "X"))
+                if "X" not in c.delegating:  # As on dev: the record waits for a result under its id.
+                    return "a reused id dropped the older call's record"
+                await _walk_agent(c, answered(landed_in(T, n), "X"))
             await settle_all()
-            if not said("gave no result"):
-                return f"the first call under a taken id was not told: {c.strike_notes}"
-            if shape == "named":
-                mark(model, "2", "handoff")
+            if len([note for note in c.strike_notes if "Two calls used the one id X" in note]) != 1 or \
+                    said("gave no result"):
+                return f"a shared id was not told once and truly: {c.strike_notes}"
 
         async def other_thread_result(model):  # A result that says the send landed in another thread closes nothing.
             await send(model, "mcp", ["1"])
@@ -8561,17 +8571,27 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 if err:
                     return err
 
-        async def note_race(model):  # A note queued in the very tick a turn takes the notes is never lost.
-            c.strike_notes = ["An older note."]
-            c.strike_note("A note queued in the same tick.")
-            c.strike_notes = []  # What submit() does as it takes the notes, before the loop runs again.
-            await asyncio.sleep(0)
-            if c.strike_notes != ["A note queued in the same tick."]:
-                return f"a note queued in the same tick was lost: {c.strike_notes}"
-            c.strike_note("A note queued as a turn starts.")
-            await c.submit("What waits?", source="spoken")
-            await asyncio.sleep(0)
-            await result_now()
+        async def note_race(model):  # A note queued as submit() takes the notes rides that turn or the next: never lost.
+            given, real_turn = [], c.harness.turn
+
+            class Fired(list):  # submit() reads the fired timers just before it takes the notes, with no await between.
+                def __bool__(self):
+                    c.strike_note("A note queued as the turn takes the notes.")
+                    return False
+            c.fired = Fired()
+            c.harness.turn = lambda *args: given.append(args[3]) or real_turn(*args)
+            try:
+                c.strike_notes = ["An older note."]
+                await c.submit("What waits?", source="spoken")
+                c.fired = []
+                await asyncio.sleep(0)
+                await result_now()
+                await c.submit("And now?", source="spoken")
+                await result_now()
+            finally:
+                c.fired, c.harness.turn = [], real_turn
+            if "An older note." not in given[0] or "A note queued as the turn takes the notes." not in given[-1]:
+                return f"a note queued as a turn took the notes was lost: {given}"
 
         async def declined_twin(model):  # Antigravity's declined call, then its twin born failed: one call, one note.
             await send(model, "mcp", ["1"], call_id="Y")
@@ -8579,8 +8599,51 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             await _walk_agent(c, call("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak",
                                                                    "message": message(["1"], model, "mcp")}, "Y"))
             await result_now()
-            if len([note for note in c.strike_notes if "Your send to thread" in note]) != 1:
-                return f"one declined call gave other than one note: {c.strike_notes}"
+            if said("gave no result") or not said("failed, so") or not said("used the id of a call that already had"):
+                return f"a declined call and its twin were not told truly: {c.strike_notes}"
+
+        async def landed_nowhere(model):  # A landed result that names no thread cannot show where it landed.
+            await send(model, "mcp", ["1"])
+            sent = model["sends"].pop(0)
+            await _walk_agent(c, answered({"messageId": "m-nowhere", "delivery": "started"}, sent["call"]))
+            await settle_all()
+            if not said("its result did not name its thread, so Rook could not confirm where"):
+                return f"a result that names no thread was not told: {c.strike_notes}"
+
+        async def ordinary(model):  # The everyday send: no environmentId, to a local thread whose item the watcher filed.
+            found = await c.capture_item("decision", "Pick the local option?", {
+                "machine": watch.local_machine(), "thread": T, "run": "run:t:local"})
+            model["asks"]["o"] = {"id": found["id"], "words": found["summary"], "how": None}
+            await send(model, "mcp", ["o"], env=None)
+            await outcome(model, 0, "land")
+            mark(model, "o", "handoff")
+            if watch.machine_for(None) != watch.local_machine():
+                return "a send with no environmentId is not the local machine's"
+
+        async def added_by_hand(model):  # An item Rook adds with mailbox add, as the skill says, closes by its send.
+            with contextlib.redirect_stdout(out := io.StringIO()):
+                relay.mailbox_command(["add", "--kind", "decision", "--machine", "oak", "--thread", T, "--summary",
+                                       "Walk: Pick the added option?"])
+            item = mailbox.get(out.getvalue().split()[-1])
+            model["asks"]["m"] = {"id": item["id"], "words": item["summary"], "how": None}
+            await send(model, "mcp", ["m"])
+            await outcome(model, 0, "land")
+            mark(model, "m", "handoff")
+
+        async def quiet_shells(model):  # Commands that only mention a Closes line, and a subagent's send: no note.
+            owner_turn()
+            closes = closes_one(model)
+            for command in (f'grep -rn "{closes}" skills/', f'git log --grep "{closes}"',
+                            f"cat <<'EOF'\nDocs: end a send with {closes}\nEOF"):
+                count[0] += 1
+                await _walk_agent(c, call("Bash", {"command": command}, f"q{count[0]}"))
+            count[0] += 1
+            await _walk_agent(c, iter([{"type": "assistant", "parent_tool_use_id": "agent-1", "message": {
+                "content": [{"type": "tool_use", "id": f"q{count[0]}", "name": "Bash", "input": {
+                    "command": f"t3 thread send {T} - <<'B'\n{ANSWER}\n{closes}\nB"}}]}}]))
+            await settle_all()
+            if c.strike_notes:
+                return f"a command that sends nothing, or a subagent's, got a note: {c.strike_notes}"
         CASES = {
             "two sends, different asks": lambda m: two_sends(m, "2"),
             "two sends, the same ask": lambda m: two_sends(m, "1"),
@@ -8638,6 +8701,11 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             "a note waits for the owner's own turn": waits_for_owner,
             **{f"a call takes a named send's id: {shape}": (lambda shape: lambda m: id_taken(m, shape))(shape)
                for shape in ("send", "launch", "respond", "other", "named")},
+            "A starts, B starts, A's result, B's result, under one id": lambda m: id_taken(m, "named", True),
+            "a landed result that names no thread": landed_nowhere,
+            "the ordinary send, with no environmentId": ordinary,
+            "an item added with mailbox add": added_by_hand,
+            "commands that only mention a Closes line, and a subagent's send": quiet_shells,
             "a result that names another thread": other_thread_result,
             "a send to an unknown machine": unknown_machine,
             "a thread-less item named": threadless,
@@ -8654,7 +8722,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                     "a send under a key that landed": ["1", "2"], "no record of sends": ["1"]}
         for name, case in CASES.items():
             model = restore(start)
-            for key in ("s", "p", "f", "r"):
+            for key in ("s", "p", "f", "r", "o", "m"):
                 model["asks"].pop(key, None)
             c.pending_turns, c.matt_turn = set(), False
             count[0] += 1
