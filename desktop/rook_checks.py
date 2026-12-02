@@ -14400,6 +14400,12 @@ def check_media():
                     await asyncio.sleep(0.03)
                 raise AssertionError(f"Timed out waiting for {label}")
 
+            def heard():  # The stand-in turns end, and the owner hears them to the end, so their news is told.
+                if c.stamp:
+                    c.spoke_turn = c.stamp["turn"]
+                c.settle_stamp(set(c.pending_turns), True)
+                c.pending_turns.clear()
+
             # 4-pre. Verify run() runs recover_media_duck() before start_voice() and launch_agent(), and no
             # speech/audition can duck before recovery has run.
             run_src = Path(__file__).read_text().split("async def run(self):", 1)[1].split("async def stop_child", 1)[0]
@@ -14439,7 +14445,7 @@ def check_media():
                 assert not sent, f"Routine update was not held during video: {sent}"
                 assert run_relay_media("pause").returncode == 0
                 await wait_until(lambda: any("Routine update one." in s for s in sent), label="deliver on pause")
-                c.pending_turns.clear()
+                heard()
 
                 # 4b. Routine update held while video plays, delivered on STOP (player stops).
                 assert run_relay_media("play").returncode == 0
@@ -14450,7 +14456,7 @@ def check_media():
                 cfg_now["status"] = "Stopped"
                 chrom_cfg.write_text(json.dumps(cfg_now))
                 await wait_until(lambda: any("Routine update two." in s for s in sent), label="deliver on stop")
-                c.pending_turns.clear()
+                heard()
 
                 # 4c. Direct reply is NEVER held by video; the owner speaking releases waiting routine update.
                 assert run_relay_media("play").returncode == 0
@@ -14460,10 +14466,10 @@ def check_media():
                 # The owner asks directly (never held, even though video is playing).
                 await c.submit("What actor is that?", source="spoken")
                 assert any("What actor is that?" in s for s in sent), "Direct reply was held by media!"
-                c.pending_turns.clear()
+                heard()
                 # Video is STILL playing, yet routine update three now delivers because the owner spoke to Rook.
                 await wait_until(lambda: any("Routine update three." in s for s in sent), label=f"deliver when {OWNER} speaks")
-                c.pending_turns.clear()
+                heard()
                 assert json.loads(chrom_cfg.read_text())["status"] == "Playing"  # A request alone pauses nothing; speech does (4u).
 
                 # 4d. Urgent update (queued behind a routine update!) jumps ahead, PAUSES video first, does not resume.
@@ -14472,10 +14478,10 @@ def check_media():
                 assert (await c.request("tell --urgent", "Disk almost full."))["ok"]
                 await wait_until(lambda: any("Disk almost full." in s for s in sent), label="urgent deliver")
                 assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "Urgent update did not pause video!"
-                c.pending_turns.clear()
+                heard()
                 # Routine update four now delivers because video stayed paused (not auto-resumed).
                 await wait_until(lambda: any("Routine update four." in s for s in sent), label="routine after urgent pause")
-                c.pending_turns.clear()
+                heard()
 
                 # 4e. Call (microphone_busy) STILL holds urgent updates without pausing video.
                 assert run_relay_media("play").returncode == 0
@@ -14487,7 +14493,7 @@ def check_media():
                 call_active[0] = False
                 await wait_until(lambda: any("Urgent during call." in s for s in sent), label="urgent after call")
                 assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "Video not paused after call ended!"
-                c.pending_turns.clear()
+                heard()
 
                 # 4f. Plain due timer pauses playing video first via MPRIS, never auto-resumes.
                 assert run_relay_media("play").returncode == 0
@@ -14518,7 +14524,7 @@ def check_media():
                 ])
                 c.inbox.put_nowait(("status", "Music routine update."))
                 await wait_until(lambda: any("Music routine update." in s for s in sent), label="deliver during music")
-                c.pending_turns.clear()
+                heard()
 
                 # Speech starts -> ducks Spotify to 25%, never touches pw-play or passive sink.
                 t_duck = time.monotonic()
@@ -14763,7 +14769,7 @@ def check_media():
                 cfg_slow = json.loads(chrom_cfg.read_text())
                 cfg_slow["delay"] = 0.0
                 chrom_cfg.write_text(json.dumps(cfg_slow))
-                c.pending_turns.clear()
+                heard()
 
                 # 4p. Mailbox outage during video hold expiry: backs off (>=1s), logs failure once, keeps item held.
                 assert run_relay_media("play", "chromium").returncode == 0
@@ -14771,7 +14777,8 @@ def check_media():
                 mail_calls = []
 
                 async def failing_mail(fn, *a, **kw):
-                    mail_calls.append(fn.__name__)
+                    if fn is not mailbox.waiting:  # Each pass also reads the list; only the filing may not spin.
+                        mail_calls.append(fn.__name__)
                     return None
 
                 c.mail = failing_mail
@@ -14785,7 +14792,7 @@ def check_media():
                 c.mail = real_mail
                 assert run_relay_media("pause", "chromium").returncode == 0
                 await wait_until(lambda: any("Held during mailbox outage." in s for s in sent), label="deliver after outage")
-                c.pending_turns.clear()
+                heard()
 
                 # 4q. Game event past video hold bound is logged as "dropped as stale", never filed.
                 assert run_relay_media("play", "chromium").returncode == 0
@@ -14811,6 +14818,8 @@ def check_media():
                 mail_release = asyncio.Event()
 
                 async def gated_mail(fn, *a, **kw):
+                    if fn is mailbox.waiting:  # The pass's list read goes through: the gate holds the filing.
+                        return await real_mail(fn, *a, **kw)
                     mail_entered.set()
                     await mail_release.wait()
                     return await real_mail(fn, *a, **kw)
@@ -14823,7 +14832,7 @@ def check_media():
                 await c.submit("Quick question mid-expire.", source="spoken")
                 assert any("Quick question mid-expire." in s for s in sent[sent_before:])
                 assert not any("No duplicate restart note." in s for s in sent[sent_before:]), "Startup report sent twice!"
-                c.pending_turns.clear()
+                heard()
                 mail_release.set()
                 await wait_until(
                     lambda: any(ev == "video_hold_expired" and f.get("item") == "startup"
@@ -14854,7 +14863,7 @@ def check_media():
                 assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "Aborted urgent did not resume video!"
                 c.screen_locked = lambda: asyncio.sleep(0, False)
                 await wait_until(lambda: any("Aborted urgent alert." in s for s in sent), timeout=3.0, label="urgent retry")
-                c.pending_turns.clear()
+                heard()
                 # resume_if_still_paused must NOT play a player that is Stopped instead of Paused.
                 cfg_stop = json.loads(chrom_cfg.read_text())
                 cfg_stop["status"] = "Stopped"
@@ -15004,7 +15013,7 @@ def check_media():
                 chrom(status="Playing")
                 assert (await c.request("tell --urgent", "Urgent and stays paused."))["ok"]
                 await wait_until(lambda: any("Urgent and stays paused." in s for s in sent), label="urgent tell")
-                c.pending_turns.clear()
+                heard()
                 c.say("Your disk is almost full.")
                 await c.duck_task
                 await end_exchange()
@@ -15157,7 +15166,7 @@ def check_media():
                 c.say("That is Cillian Murphy.")
                 await c.duck_task
                 assert json.loads(chrom_cfg.read_text())["status"] == "Paused"
-                c.pending_turns.clear()
+                heard()
                 await end_exchange()
                 assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "The video did not resume after the reply!"
                 assert json.loads(chrom_cfg.read_text())["calls"] == ["Pause", "Play"], json.loads(chrom_cfg.read_text())
@@ -15235,7 +15244,7 @@ def check_media():
                 released.set()
                 await recording
                 assert any("Normal Rook in game window." in s for s in sent), sent
-                c.pending_turns.clear()
+                heard()
                 opened.clear()
                 rows.clear()
                 await open_window()
@@ -15363,7 +15372,7 @@ def check_media():
                 assert shown_overlay[-1][1].get("waiting") == "" or any(f.get("waiting") == "" for _, f in shown_overlay)
                 timers_task.cancel()
                 await asyncio.gather(timers_task, return_exceptions=True)
-                c.pending_turns.clear()
+                heard()
                 c.voice_texts.clear()
                 c.voice_id = None
                 print("PROOF 4ac call-held plain+task timers visible on presence/phone/list, fired after call")
@@ -15384,7 +15393,7 @@ def check_media():
                 set_fault(source_outputs=[])
                 await wait_until(lambda: any("Held update test." in s for s in sent), timeout=3.0, label="held update delivered")
                 await wait_until(lambda: c.held_waiting is None, timeout=2.0, label="held mark cleared")
-                c.pending_turns.clear()
+                heard()
                 # Task timer fired into inbox while held (away) still shows in timer list and can be cancelled.
                 c.last_key = 0.0
                 c.last_request = 0.0
@@ -15433,7 +15442,7 @@ def check_media():
                 await wait_until(lambda: any(f"Remind {OWNER} about Dashboards PR." in s
                                              and relay.settings.render(f"{OWNER_START} asked you at") in s for s in sent),
                                  timeout=3.0, label="clock reminder still runs")
-                c.pending_turns.clear()
+                heard()
                 c.voice_texts.clear()
                 c.voice_id = None
 
@@ -15456,7 +15465,7 @@ def check_media():
                     assert reopened.load_timers()[0] == [] and reopened.load_inbox() == []
                 finally:
                     reopened.conn.close()
-                c.pending_turns.clear()
+                heard()
 
                 # Change 3: sleep/suspend gap across due counts as away -> short task timer still runs once with late note.
                 sent.clear()
@@ -15469,7 +15478,7 @@ def check_media():
                 c.fire(slept_short)
                 await wait_until(lambda: any("Check after sleep." in s and "late because you were offline" in s for s in sent),
                                  timeout=3.0, label="late short task timer after sleep")
-                c.pending_turns.clear()
+                heard()
 
                 # Change 4: quick deploy restart within CALL_GRACE_SECONDS gets no false "late" wording.
                 sent.clear()
@@ -15490,7 +15499,7 @@ def check_media():
                 if c.duck_task:
                     await c.duck_task
                 assert any(m.get("text") == "Timer done: quick-plain." for m in said), said
-                c.pending_turns.clear()
+                heard()
                 c.voice_texts.clear()
                 c.voice_id = None
                 c.started, c.timer_tick_at = saved_started, saved_tick
@@ -15529,7 +15538,7 @@ def check_media():
                     await c.duck_task
                 assert get_stream_vols(501) == [orig_vol, orig_vol], "Ducked music while pactl hung!"
                 # Confirm no call -> call-held timer and held status update both release.
-                c.pending_turns.clear()
+                heard()
                 set_fault(source_outputs=[])
                 await wait_until(lambda: any("Timer done: in-call." in m.get("text", "") for m in said)
                                  and any("Status held on hung pactl." in s for s in sent),
@@ -15538,7 +15547,7 @@ def check_media():
                 await asyncio.gather(hung_timers, return_exceptions=True)
                 sp_now["status"] = "Paused"
                 sp_cfg.write_text(json.dumps(sp_now))
-                c.pending_turns.clear()
+                heard()
                 c.voice_texts.clear()
                 c.voice_id = None
                 c.show = real_show
