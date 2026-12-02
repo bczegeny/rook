@@ -8980,6 +8980,151 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
         time.time = real_time
 
 
+async def _id_walk(c, flush, depth):
+    """A second search, with ONE call id for every call, so every pair of calls collides. The real read_stream runs on
+    a scratch mailbox through every order of these steps, breadth-first to depth: a plain send, a named send, a Read, a
+    declined call's exact twin and a failed call that is not one, a subagent's send and a stray subagent result, each
+    open call's result (landed in its thread, failed, or landed in another), the three kinds of turn end, a stop, and
+    a switch between the owner's turn and another. A small model holds the truth: whether a named call of the owner's
+    running turn got its own result, landed in its thread. After every step no item is closed unless it did.
+    Return (problems, states, steps, seconds)."""
+    import contextlib
+    import copy
+    import sqlite3
+    from collections import deque
+    T, U, R, began = "mcp:idwalk-t", "mcp:idwalk-u", "R", time.monotonic()
+    problems, steps = [], 0
+    item = (await c.capture_item("decision", "Id walk asks: ship it?", {"machine": "oak", "thread": T,
+                                                                        "run": "run:idwalk:1"}))["id"]
+    calls = {"plain": ("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak", "message": "Work."}),
+             "named": ("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak",
+                                                   "message": f"Go.\n\nCloses: {item}"}),
+             "read": ("Read", {"file_path": "/tmp/idwalk"}),
+             "sub": ("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak", "message": "Sub work."}),
+             "loose": ("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak", "message": "Other."})}
+
+    def use(name, args, parent=None, status=None):
+        return iter([{"type": "assistant", "parent_tool_use_id": parent, "message": {"content": [
+            {"type": "tool_use", "id": R, "name": name, "input": args, **({"status": status} if status else {})}]}}])
+
+    def result(outcome, parent=None):
+        content = ("T3 refused the send." if outcome == "fail" else json.dumps(
+            {"threadId": U if outcome == "other" else T, "messageId": "m-1", "runId": "run:ordinal:9",
+             "delivery": "started"}))
+        return iter([{"type": "user", "parent_tool_use_id": parent, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": R, "content": content, "is_error": outcome == "fail"}]}}])
+
+    # Only a close changes the items, and every state the search goes on from has none: the rows are put back after
+    # a close. The send journal is left as it goes, since nothing in it closes an item.
+    reader = sqlite3.connect(mailbox.MAILBOX, isolation_level=None)
+    items = reader.execute("SELECT * FROM items ORDER BY 1").fetchall()
+    dirty = [False]
+
+    def put_items():
+        with contextlib.closing(sqlite3.connect(mailbox.MAILBOX, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM items")
+            db.executemany(f"INSERT INTO items VALUES ({', '.join('?' * len(items[0]))})", items)
+            db.execute("COMMIT")
+
+    def snapshot(model):
+        return (dict(c.delegating), dict(c.ids_seen), dict(c.ids_shared),
+                c.latest_turn, set(c.pending_turns), c.matt_turn, copy.deepcopy(model))
+
+    def restore(snap):
+        delegating, seen, shared, latest, pending, owner, model = snap
+        if dirty[0]:
+            put_items()
+            dirty[0] = False
+        c.delegating, c.ids_seen, c.ids_shared = dict(delegating), dict(seen), dict(shared)
+        c.latest_turn, c.pending_turns, c.matt_turn, c.strike_notes = latest, set(pending), owner, []
+        return copy.deepcopy(model)
+
+    def closed():
+        shut = reader.execute("SELECT state FROM items WHERE id = ?", (item,)).fetchone()[0] in mailbox.CLOSED_STATES
+        dirty[0] = dirty[0] or shut
+        return shut
+
+    def key_of(model):
+        return (repr(model), repr(sorted(c.ids_seen.items(), key=repr)), repr(sorted(c.ids_shared.items())),
+                repr(c.delegating.get(R)), c.matt_turn, tuple(sorted(c.pending_turns)))
+
+    async def event(ev, model):
+        """Run one step on the real code and on the model. False when it does not apply now."""
+        kind, opened = ev[0], model["open"]
+        if kind == "start":
+            if len(opened) >= 2:  # Two calls open at once are enough to collide.
+                return False
+            name, args = calls[ev[1]]
+            await _walk_agent(c, use(name, args, parent="agent-1" if ev[1] == "sub" else None))
+            opened.append((ev[1], ev[1] == "named" and c.matt_turn and bool(c.pending_turns)))
+            if ev[1] != "sub":
+                model["last"] = ev[1]
+        elif kind == "twin":  # The exact twin of the last main call: the same call told again, born failed.
+            if not model["last"]:
+                return False
+            await _walk_agent(c, use(*calls[model["last"]], status="failed"))
+        elif kind == "loose":  # A failed call under the id that is no twin: it never gets a result.
+            await _walk_agent(c, use(*calls["loose"], status="failed"))
+        elif kind == "stray":  # A subagent's result with no subagent call open.
+            await _walk_agent(c, result("land", parent="agent-1"))
+        elif kind == "answer":
+            if ev[1] >= len(opened):
+                return False
+            what, owned = opened.pop(ev[1])
+            await _walk_agent(c, result(ev[2], parent="agent-1" if what == "sub" else None))
+            if what == "named" and owned and ev[2] == "land":  # Its own result, landed in its own thread.
+                model["landed"] = True
+        elif kind == "end":  # The oldest pending turn completes. Claude Code's and Codex's end every main call.
+            if not c.pending_turns:
+                return False
+            more = {"turn_goes_on": True} if ev[1] == "pi" else {"running": [R] if any(
+                what != "sub" for what, _ in opened) else []} if ev[1] == "agy" else {}
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": sorted(c.pending_turns)[:1],
+                                        "result": "Done.", "terminal_reason": "completed", **more}]))
+            if ev[1] == "normal":
+                model["open"] = [call for call in opened if call[0] == "sub"]
+        elif kind == "stop":
+            c.interrupt()
+            model["open"] = []
+        elif kind == "switch":  # The owner's turn and another one, such as Rook's own, take turns.
+            c.matt_turn = not c.matt_turn
+            c.pending_turns = c.pending_turns or {"idwalk-c"}
+            c.latest_turn = max(c.pending_turns)
+        flush(c)  # A close runs on the record's worker: it has landed now.
+        return True
+
+    events = ([("start", k) for k in ("plain", "named", "read", "sub")] + [("twin",), ("loose",), ("stray",)]
+              + [("answer", n, o) for n in range(2) for o in ("land", "fail", "other")]
+              + [("end", k) for k in ("normal", "pi", "agy")] + [("stop",), ("switch",)])
+    c.latest_turn, c.pending_turns, c.matt_turn = "idwalk-b", {"idwalk-a", "idwalk-b"}, True  # A second one queued.
+    c.ids_seen, c.ids_shared = {}, {}
+    model0 = {"open": [], "last": None, "landed": False}
+    start = (snapshot(model0), ())
+    seen = {key_of(model0)}
+    queue = deque([start])
+    while queue:
+        snap, path = queue.popleft()
+        if len(path) >= depth:
+            continue
+        for ev in events:
+            model = restore(snap)
+            if not await event(ev, model):
+                continue
+            steps += 1
+            shut = closed()
+            if model["landed"]:  # The item may close now, so nothing after this step can break the rule.
+                continue
+            if shut:
+                problems.append(("an item closed though no named call of the owner's turn landed", path + (ev,)))
+                continue
+            if (key := key_of(model)) not in seen:
+                seen.add(key)
+                queue.append((snapshot(model), path + (ev,)))
+    reader.close()
+    return problems, len(seen), steps, time.monotonic() - began
+
+
 async def _walk_agent(c, *steps):
     """One stretch of the agent's stream, read by the real read_stream."""
     async def read(_):
@@ -10497,6 +10642,13 @@ def check_journal():
         problems, states, steps, seconds = await _item_walk(c, call, answered, t3_shows, t3_down, flush, 3)
         assert not problems, "\n".join(map(str, problems[:8]))
         print(f"Item walk: {states} states, {steps} steps, {seconds:.1f} s.")
+        stop(c)
+        # Every call under one id: no order of calls, results, turn ends or stops closes an item wrongly.
+        fresh("id-walk")
+        c = await start()
+        problems, states, steps, seconds = await _id_walk(c, flush, 6)
+        assert not problems, f"{len(problems)} problems:\n" + "\n".join(map(str, problems))
+        print(f"Id walk: depth 6, {states} states, {steps} steps, {seconds:.1f} s.")
         stop(c)
         # The acceptance write is cheap: the added delay from transcript to agent over 200 turns.
         if measure := os.environ.get("ROOK_JOURNAL_MEASURE"):
