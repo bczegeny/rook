@@ -289,6 +289,41 @@ def check_replay():
                 assert c.overlay_last["state"] in ("result", "hidden"), c.overlay_last
             else:
                 assert not any(m.get("type") == "speak" for m in sent) and c.overlay_last["state"] == "hidden"
+        # 5. relay.py ask on an armed replay answers as a person reads it, with no sense spelling.
+        async def nothing(*_):
+            return None
+
+        async def unread():
+            return LIST_UNREAD
+        c.__dict__.update(turn_lock=asyncio.Lock(), ensure_agent=nothing, hyprctl=nothing, gone_dark=lambda: False,
+                          game=None, list_read=unread)
+        c.toggle_replay()
+        c.replay_tape = {**tape, "reply": {"spoken": "It is lighve.", "details": "It is lighve.\n\nLyve now."}}
+        asked = await c.ask("Anything.", image=False)
+        await c.replay_task
+        await play([])
+        assert asked == {"ok": True, "answer": "It is live.\n\nLive now.", "spoken": "It is live."}, asked
+        # 6. A diagram shows the words. Its node names keep the spelling, so step marks still match the spoken text.
+        c.stage_diagram("Lyve flow | lyve > server")
+        assert shown[-1]["render"]["diagram"]["graph"] == "Live flow | live > server", shown[-1]
+        assert c.diagram_names == ["lyve", "server"], c.diagram_names
+        assert [f for e, f in rows if e == "render"][-1]["name"] == "Live flow", rows[-1]
+        # 7. A diagram from the render tool shows the words too. Step marks and the tape keep the spelling. A diagram
+        # with no spelling reaches the overlay as it came.
+        c.replay_rec, c.render_waiters = {"at": time.monotonic(), "events": []}, {}
+
+        async def drawn(diagram):
+            task = asyncio.create_task(c.render_request(json.dumps({"diagram": diagram})))
+            await asyncio.sleep(0)
+            c.render_waiters[str(c.render_count)].set_result({"ok": True})
+            await task
+            return shown[-1]["render"]["diagram"]
+        spelled = {"graph": "lyve > server", "title": "Lyve flow", "shapes": {"lyve": "M0-9V9"}}
+        assert await drawn(spelled) == {"graph": "live > server", "title": "Live flow", "shapes": {"live": "M0-9V9"}}
+        assert c.diagram_names == ["lyve", "server"] and c.replay_rec["events"][-1][2] == {"diagram": spelled}
+        plain = {"graph": "browser > dns:globe > server", "title": "Lookup", "shapes": {"browser": "M0-9V9"}}
+        assert json.dumps(await drawn(plain)) == json.dumps(plain)
+        c.replay_rec = None
         voice.feed_eof()
         await reader
 
@@ -4713,12 +4748,51 @@ def check_speech():
         speech.PRONUNCIATIONS.parent.mkdir(parents=True, exist_ok=True)
         speech.PRONUNCIATIONS.write_text('{"words": {"nginx": "engine x"}}')
         try:
-            written = "Nginx is live."
+            written = "Nginx is lighve."
             sp, _, _, resp = await stream_answer(written, [written])
             assert [m["text"] for _, m in sp] == [written] and resp["spoken"] == written, (sp, resp)
             assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lighve."
         finally:
             speech.PRONUNCIATIONS.unlink()
+        # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.
+        shown_to, recorded = [], []
+        c = Companion.__new__(Companion)
+        c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", journal_down=False,
+                          overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=shown_to.append)),
+                          journal=SimpleNamespace(answer=lambda turns, text: recorded.append(text)))
+        Companion.show(c, "result", details="It is Lighve now.", level=0.5)
+        Companion.recorded(c, "answer", (["t1"], "It is lyve now."))
+        log_path = STATE / "turns.jsonl"
+        assert str(log_path).startswith(CHECK_SCRATCH.name), log_path  # Never the owner's log.
+        Companion.log(c, "response", text="It is lighve, where I live.", turns=["t1"])
+        logged = [json.loads(line) for line in log_path.read_text().splitlines()][-1]
+        assert json.loads(shown_to[-1])["details"] == "It is Live now." and recorded == ["It is live now."], shown_to
+        assert logged["text"] == "It is live, where I live." and logged["turns"] == ["t1"], logged
+        phone = session.PhoneSession.__new__(session.PhoneSession)
+        phone.subscribers, phone.publish = [None], lambda event: shown_to.append(event)
+        session.PhoneSession.live(phone, "speech", {"turn": "t1", "text": "Lighve now."})
+        assert shown_to[-1].data == {"turn": "t1", "text": "Live now.", "live": True}, shown_to[-1]
+        # Text that is not the reply stays as it is: a card's command, the owner's words, and a send's text, which
+        # the record hashes to match T3's own copy after a restart.
+        kept = []
+        c.journal = SimpleNamespace(accept=lambda *args: kept.append(args), send_intent=lambda *args: kept.append(args))
+        Companion.show(c, "permission", details='{"command": "echo lyve"}')
+        assert json.loads(shown_to[-1])["details"] == '{"command": "echo lyve"}', shown_to[-1]
+        Companion.recorded(c, "accept", ("t2", "s", "spoken", "Make the lighve page."))
+        intent = ("k", "mcp__t3__t3_thread_send", "local", "th", "s", "t2", "Ship", "Ship it lyve.", None, 1)
+        Companion.recorded(c, "send_intent", intent)
+        assert kept == [("t2", "s", "spoken", "Make the lighve page."), intent], kept
+        # A spelling in the running prompt that the file no longer has still reads as the word, and the voice gets
+        # the word, not the dropped spelling.
+        heard_by_voice = []
+        c.__dict__.update(speech_held=None, media_ducker=None, voice=SimpleNamespace(stdin=SimpleNamespace(write=heard_by_voice.append)))
+        before, speech.prompted = speech.prompted, ("small", {"tear": ("teer", "the noun for a drop from the eye")})
+        try:
+            Companion.show(c, None, caption="Teer up.")
+            Companion.send_speech(c, {"type": "speak", "id": "v1", "text": "Teer up."})
+        finally:
+            speech.prompted = before
+        assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
         speech.check_words()
 
         # 18. Opt-in spoken thoughts and between-tool beats: sanitization, prompt rule, freshness backpressure, and isolation.
