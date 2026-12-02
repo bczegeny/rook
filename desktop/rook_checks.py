@@ -4228,7 +4228,7 @@ def check_speech():
         # nodes lit as the voice names them, and gone from the logged answer.
         import agy_harness
         agy = agy_harness.Antigravity()
-        agy.first_words, agy.open, agy.texting, agy.answer, agy.abandoned = 0.0, True, False, "", False
+        agy.first_words, agy.open, agy.texting, agy.answer, agy.abandoned, agy.step_ended = 0.0, True, False, "", False, False
         pieces = ("{diag", "ram How a page loads | browser > dns:gl", "obe > server*}\n", "The browser asks DNS. ",
                   "Then the server ", "answers.\n\nDetails.")
         answer = "".join(pieces)
