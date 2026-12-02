@@ -5458,6 +5458,7 @@ class Companion:
             if self.voice_texts:
                 self.voice_texts.clear()
                 self.show(None, caption="")
+            self.maybe_restore_media_duck()  # Its speech never plays: the video paused for it plays again.
             # The speech worker died on its own. Start it again, so Rook keeps its voice.
             if self.child_died("voice"):
                 async with self.voice_lock:
@@ -7794,6 +7795,8 @@ class Companion:
     def begin_media_duck(self):
         """Pause a playing video and smoothly duck music when desk speech begins, only after crash recovery."""
         if not _desk.has_media() or self.media_ducker is None or not self.media_recovered or not hasattr(self, "loop"):
+            return
+        if (self.voice_settings or {}).get("voice_volume") == 0:  # The owner hears no speech, so nothing pauses.
             return
         if self.duck_retry_handle is not None:
             self.duck_retry_handle.cancel()

@@ -13698,7 +13698,7 @@ def check_phone_voice():
                 c.say("Slow desk speech.")
                 d_slow = c.voice_id
                 await wait_speech(d_slow, started=False, timeout=15.0, label="med-slow-desk")
-                assert "small voice spoke this item" in c.medium_problems[1] and "2.5" in c.medium_problems[1], \
+                assert "small voice spoke this item" in c.medium_problems[1] and "within 3 seconds" in c.medium_problems[1], \
                     c.medium_problems
                 med_cfg["tts_delay"] = 0
                 # A refusing server: the plain result, and no line under a wrong name.
@@ -15057,6 +15057,54 @@ def check_media():
                 assert await press_and_talk() == "Paused"
                 assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "An empty press left the video paused!"
                 print("PROOF 4x empty press: video resumed once the press ended")
+
+                # 4x2. The voice worker exits before a timer line starts: the video paused for it plays again, once.
+                stand_in = c.voice
+                dying = SimpleNamespace(returncode=None, stdout=asyncio.StreamReader(), stdin=stand_in.stdin)
+
+                async def restarted(values):  # A stand-in restart: no real speech worker starts.
+                    return stand_in
+
+                c.voice, c.start_voice = dying, restarted
+                chrom(status="Playing", position=10_000_000, calls=[])
+                lost = {"id": 9, "due": time.time(), "seconds": 60, "label": "kettle"}
+                c.timers.append(lost)
+                c.fire(lost)
+                await c.duck_task
+                assert json.loads(chrom_cfg.read_text())["status"] == "Paused"
+                dying.stdout.feed_eof()
+                await c.read_voice(dying)  # The exit, then read_voice's 1 s pause and the restart.
+                if c.duck_task:
+                    await c.duck_task
+                assert c.voice is stand_in and not c.voice_texts, (c.voice, c.voice_texts)
+                assert json.loads(chrom_cfg.read_text())["calls"] == ["Pause", "Play"], json.loads(chrom_cfg.read_text())
+                assert not c.duck_wanted and not c.hush_paused, (c.duck_wanted, c.hush_paused)
+                del c.start_voice
+                print("PROOF 4x2 worker exit before start: video played again:", json.loads(chrom_cfg.read_text())["calls"])
+
+                # 4x3. Voice volume zero: Rook makes no sound, so no video pauses and no music ducks.
+                sp_now = json.loads(sp_cfg.read_text())
+                sp_now["status"] = "Playing"
+                sp_cfg.write_text(json.dumps(sp_now))
+                set_streams([make_stream(501, "Spotify", "spotify", vol=orig_vol, pid=sp_proc.pid),
+                             make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                chrom(status="Playing", position=10_000_000, calls=[])
+                c.voice_settings = {"voice_volume": 0}
+                rows.clear()
+                order.clear()
+                c.say("A muted answer.")
+                if c.duck_task:
+                    await c.duck_task
+                assert order == [("speak", "Playing")], order
+                assert json.loads(chrom_cfg.read_text())["calls"] == [], json.loads(chrom_cfg.read_text())
+                assert get_stream_vols(501) == [orig_vol, orig_vol], "Music ducked while Rook was muted!"
+                assert not c.duck_wanted and not any(ev.startswith("media_") for ev, _ in rows), rows
+                await end_exchange()
+                c.voice_settings = {"voice_volume": 0.5}
+                sp_now["status"] = "Paused"
+                sp_cfg.write_text(json.dumps(sp_now))
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                print("PROOF 4x3 muted: no pause, no duck")
 
                 # 4y. A hung pactl: the real call check gives up after MEDIA_MIC_SECONDS, counts it as a call (no
                 # pause, no duck), and the held first sentence still goes out.

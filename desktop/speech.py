@@ -25,7 +25,8 @@ import wave
 import desk
 
 # The medium voice must send its first sound within this many seconds, or the item uses the small voice.
-FIRST_AUDIO_SECONDS = 2.5
+# 3 s since 2026-12-02: 2.5 s fell back twice while the voice server's machine was busy with tests.
+FIRST_AUDIO_SECONDS = 3.0
 # A medium voice stream that sends nothing for this long mid-item stops that item.
 STALL_SECONDS = 10
 # A cold load of the medium voice model takes 8 to 11 seconds. It runs in the background.
