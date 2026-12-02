@@ -690,7 +690,7 @@ def settings_command(argv):
               + f". It takes effect at Rook's next start, not now. Rook never restarts itself. {OWNER_START} or the build "
               f"thread restarts it with relay.py restart, or the daily restart at 04:30 does.{note}")
         return
-    if key == "debug_replay":  # Rook reads the file at each Shift+right-click, so nothing is applied now.
+    if key == "debug_replay":  # Rook reads the file at each Shift+right-click; the apply tells its overlay too.
         value = value.strip().lower()
         old = settings.debug_replay_in_force(saved)[0]
         if value == "previous":
@@ -700,7 +700,9 @@ def settings_command(argv):
         if value not in settings.DEBUG_REPLAY_MODES:
             leave(f"debug_replay must be {' or '.join(settings.DEBUG_REPLAY_MODES)}. {value} is not one of them.")
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
-        utter(f"Saved debug_replay = {value}. Shift and a right-click on the resting loop use it from now on.")
+        ask_rook("apply", "")  # Shift+left-click goes through the overlay, which learns the setting here.
+        utter(f"Saved debug_replay = {value}. Shift and a right-click, or Shift and a left-click, on the resting loop "
+              "use it from now on.")
         return
     if key == "update_check":  # The daily check reads the file at each look, so nothing is applied now.
         value = value.strip().lower()

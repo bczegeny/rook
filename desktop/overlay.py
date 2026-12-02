@@ -93,8 +93,9 @@ Protocol, stdin (one JSON object per line):
 Protocol, stdout (one JSON object per line, one per button press or viewer change):
     {"event": "interrupt"}
     {"event": "debug_replay"}  (Shift+right-click on the resting loop; {"replay_armed": true} answers with a pulse)
-    {"event": "loop_click", "shift": false}  (a left click on the resting loop with an answer; Rook answers
-        {"toggle_answer": true}, which opens or closes the answer panel, unless Shift+left-click starts its debug replay)
+    {"event": "loop_click", "shift": false}  (a left click on the resting loop while {"debug_replay": true} is in force;
+        Rook answers {"toggle_answer": true}, which opens or closes the answer panel, unless Shift+left-click starts its
+        debug replay. With {"debug_replay": false}, the default, the click toggles the panel here as before)
     {"event": "permission", "allow": true, "answers": {...}, "card": "the id of the card it answers"}
     {"event": "shown", "path": "...", "kind": "image"|"animation"|"video", "width": 1920, "height": 1080}
     {"event": "closed", "path": "...", "why": "click"|"escape"|"close mark"|"rook"|"replaced"|"ended"|"game"|"error"}
@@ -11043,6 +11044,8 @@ class _MainArea(Gtk.DrawingArea):
 
 
 class Overlay(Gtk.Application):
+    replay_on = False  # The debug_replay setting: a left click on the resting loop goes to Rook while it is on.
+
     def __init__(self, demo=False, theme=None, wow=False, pack=None):
         super().__init__(flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.demo = demo
@@ -12786,7 +12789,9 @@ class Overlay(Gtk.Application):
             self._handle_render(msg["render"])
         if msg.get("replay_armed") is True:
             self.scene.replay_pulse_at = time.monotonic()
-        if msg.get("toggle_answer") is True:
+        if isinstance(msg.get("debug_replay"), bool):
+            self.replay_on = msg["debug_replay"]
+        if msg.get("toggle_answer") is True and self.answer:
             self._toggle_answer()
         if isinstance(msg.get("answers"), list):
             if seeded := [text for text in msg["answers"] if isinstance(text, str) and text.strip()][-ANSWER_HISTORY:]:
@@ -13372,10 +13377,12 @@ class Overlay(Gtk.Application):
         _, _, (x, y), moving = self.carry
         self.carry = None
         if not moving:
-            if self._on_loop(x, y) and self.answer:
+            if self.replay_on and self._on_loop(x, y):
                 # Rook reads Shift from the keyboard, as in _replay_clicked, and answers a plain click with the toggle.
                 self._emit({"event": "loop_click",
                             "shift": bool(gesture and gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)})
+            elif self._on_loop(x, y) and self.answer:
+                self._toggle_answer()
             elif self._on_stage_captions(x, y):
                 self._caption_clicked()
             if self.wow and self.in_game and not self.game_focused:
@@ -15887,6 +15894,24 @@ def _check_placement():
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+    # A left click on the resting loop. With debug_replay off, the default, it toggles an answer's panel here and tells
+    # Rook nothing, as before. On, it goes to Rook, answer or not, and Rook's toggle_answer toggles a panel with an answer.
+    ov = types.SimpleNamespace(wow=False, replay_on=False, emitted=[], toggled=[], dark=False, stage_on=False,
+                               scene=Scene(0.0), _staged=None, opacity=1.0, face=None, spoken="", details="",
+                               area=types.SimpleNamespace(queue_draw=lambda: None))
+    ov.__dict__.update(_on_loop=lambda x, y: True, _on_stage_captions=lambda x, y: False, _emit=ov.emitted.append,
+                       _toggle_answer=lambda: ov.toggled.append(True), _should_show=lambda _now: True,
+                       _apply_state=lambda: None, _off_screen=lambda: False, _stage_context=lambda: None)
+    for answer, on in (("An answer.", False), ("", False), ("An answer.", True), ("", True)):
+        ov.answer, ov.emitted[:], ov.toggled[:] = answer, [], []
+        Overlay.handle(ov, {"debug_replay": on})
+        ov.carry = [None, (0, 0), (10.0, 10.0), False]
+        Overlay._carry_end(ov, None, 0.0, 0.0)
+        assert ov.emitted == ([{"event": "loop_click", "shift": False}] if on else []), (answer, on, ov.emitted)
+        assert ov.toggled == ([True] if answer and not on else []), (answer, on, ov.toggled)
+        ov.toggled[:] = []
+        Overlay.handle(ov, {"toggle_answer": True})
+        assert ov.toggled == ([True] if answer else []), (answer, on, ov.toggled)
     print("placement and focus following (monitors, fractional scale, reserved, follow, start order): ok")
     _check_companion_stage()
 
