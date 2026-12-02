@@ -2060,8 +2060,10 @@ def check_agent():
                     assert relay.settings.render(f"You always see what needs {OWNER}. Every turn carries the mailbox "
                                                  "list") in sp and "Before you add an item, check that it is not on " \
                         "the list." in sp and "mailbox or T3 could not be read, never say that nothing needs " in sp, kind
-                    assert "but a new request there closes nothing." in sp and "An item marked later stays on it, and " \
-                        "waits again once its time passes." in sp, kind
+                    assert "end the send with one last line, such as Closes: mb-1a2b, mb-3c4d. They close once " \
+                        "that send lands" in sp and "A send that names nothing closes nothing." in sp and "An item " \
+                        "marked later stays on it, and waits again once its time passes." in sp, kind
+                    assert "closes its decision" not in sp and "new request there" not in sp, kind
                     assert "explicitly names it" not in sp and "Never bring up waiting items" not in sp, kind
                 # The person's own AGENTS.md in Rook's config folder joins the system prompt at its end. With no file,
                 # the prompt is byte for byte what it was.
@@ -5049,19 +5051,19 @@ def check_mailbox():
     # A held item saved with a name before owner tokens still counts as held, and so does a token one.
     assert is_held("Held while Test Owner focused on another track.\nDone.") and is_held(f"{HELD}\nDone.")
     assert not is_held("Done.")
-    # A due check-in carries each item's detail inline up to INLINE_DETAIL_LIMIT, and a longer one names show.
+    # A due check-in carries each item's whole detail inline, however long.
     base = {"kind": "reminder", "state": "open", "created": 0, "checkin_count": 0, "summary": "Call the vet"}
     short = checkin_line([{**base, "id": "r1", "detail": "Notes: ~/.config/rook/files/vet.md"}], 0, 60)
     assert "Call the vet [id r1] Detail: Notes: ~/.config/rook/files/vet.md" in short, short
-    long = checkin_line([{**base, "id": "r2", "detail": "word " * 400}], 0, 60)
-    assert "(show r2 has the rest)" in long and len(long) < len(short) + mailbox.INLINE_DETAIL_LIMIT + 50, long
+    long = checkin_line([{**base, "id": "r2", "detail": "word " * 400 + "end"}], 0, 60)
+    assert "Detail: " + "word " * 400 + "end" in long and "has the rest" not in long, long
     assert "Detail:" not in checkin_line([{**base, "id": "r3", "detail": ""}], 0, 60)
     # The list in every turn: every open and later item whole, with its kind, thread and marks, and one line when none.
     render = relay.settings.render
     row = {"state": "open", "created": 0, "asked_at": None, "pr": None, "project": None, "request": None}
     listed = [
-        {**row, "id": "mb-a", "kind": "decision", "summary": "Ship it? (+1 earlier)", "machine": "oak", "thread": "t-1",
-         "project": "dashboards", "request": ["Ship it?", "Keep the old API?"]},
+        {**row, "id": "mb-a", "kind": "decision", "summary": "Ship it?", "machine": "oak", "thread": "t-1",
+         "project": "dashboards"},
         {**row, "id": "mb-b", "kind": "needs", "summary": "Builder waits in T3", "machine": "nimbus-pc", "thread": "t-2",
          "request": {"count": 1}},
         {**row, "id": "mb-c", "kind": "reminder", "summary": "Call the vet", "state": "snoozed", "snoozed_until": 7200},
@@ -5079,8 +5081,7 @@ def check_mailbox():
     assert [line[:13] for line in lines if line.startswith("- ")] == [
         "- decision | ", "- needs | nim", "- reminder | ", "- decision | ", "- review | ge", "- needs | gen",
         "- needs | oak"], block
-    assert ('- decision | oak/dashboards | 1m ago | Ship it? (+1 earlier) [id mb-a] | thread "Chart work" t-1 | one row '
-            "with 2 asks, and answer, done and snooze act on all of them:\n    - Ship it?\n    - Keep the old API?") in block
+    assert '- decision | oak/dashboards | 1m ago | Ship it? [id mb-a] | thread "Chart work" t-1' in lines, block
     assert ("- needs | nimbus-pc/t-2 | 1m ago | Builder waits in T3 [check in T3, last known waiting] [id mb-b] | thread "
             "t-2 | T3 gives only a count, so its words are not read yet") in lines, block
     assert (f"- reminder | general | 1m ago | Call the vet [id mb-c] | later, until "
@@ -6039,7 +6040,8 @@ def check_mailbox():
         assert held.get("Side task shows a picture or a video: Chart.") == (
             f"{HELD}\nThe new latency chart.\nFile: /x/chart.png"), held
         delivery.cancel()
-        # (e) A reminder the owner asked for: the agent writes its title and detail. The list shows both.
+        # (e) A reminder the owner asked for: the agent writes its title and detail. The list shows each title whole with
+        # its id, and no detail; show gives the detail.
         with contextlib.redirect_stdout(io.StringIO()):
             relay.mailbox_command(["add", "--kind", "reminder", "--summary", "Call the bank about the card",
                                    "--detail", f"{OWNER_START} said: ask them why the card was declined in Lisbon."])
@@ -6047,10 +6049,12 @@ def check_mailbox():
         with contextlib.redirect_stdout(out := io.StringIO()):
             relay.mailbox_command(["list"])
         listing = out.getvalue()
-        assert re.search(r"\| Call the bank about the card \[id mb-[^\]]+\]\n"
-                         fr"  {OWNER_START} said: ask them why the card was declined in Lisbon\.", listing), listing
-        assert re.search(r"\| Export rounding: Ship it tonight\? \[id mb-[^\]]+\]\n"
-                         r"  Rounding now uses cents\. Tested: the export suite\.", listing), listing
+        bank = re.search(r"\| Call the bank about the card \[id (mb-[^\]]+)\]\n", listing)
+        assert bank and re.search(r"\| Export rounding: Ship it tonight\? \[id mb-[^\]]+\]\n", listing), listing
+        assert "declined in Lisbon" not in listing and "Rounding now uses cents" not in listing, listing
+        with contextlib.redirect_stdout(out := io.StringIO()):
+            relay.mailbox_command(["show", bank[1]])
+        assert out.getvalue().endswith(f"detail:\n{OWNER_START} said: ask them why the card was declined in Lisbon.\n")
         c.inbox.kept = []  # Its tell and held show stay out of the restarts below.
         write_private(c.inbox.path, [])
 
@@ -6175,7 +6179,8 @@ def check_mailbox():
         assert work_project("oak", "t-pj") == "rook" and work_entry("oak", "t-pj")["title"] == "Docs"
         assert mailbox.related(focus_source({"machine": "oak", "thread": "t-pj"}), {"threads": [], "projects": ["rook"]})
 
-        # 16. One question, one decision item, whatever the thread was called when each report came.
+        # 16. One question, one decision item, whatever the thread was called when each report came. Its words stay as
+        # filed; the newer report comes with it.
         c = companion()
         await c.request("tell t-dq", "Built it.\nDecision needed: Ship it tonight?")
         assert [item["summary"] for item in mine("t-dq")] == ["Thread t-dq: Ship it tonight?"]
@@ -6183,13 +6188,12 @@ def check_mailbox():
         c.watcher.add("t-dq", "oak", "Importer", 1, "started")  # The watcher learns the thread's title.
         await c.request("tell t-dq", "Built it, and tested it.\nDecision needed: Ship it tonight?")
         repeated = mine("t-dq")
-        assert [item["summary"] for item in repeated] == ["Importer: Ship it tonight?"], repeated
+        assert [item["summary"] for item in repeated] == ["Thread t-dq: Ship it tonight?"], repeated
         assert repeated[0]["detail"].startswith("Built it, and tested it.")
-        # A decision the live build filed with the bare question is found and improved, not doubled.
+        # A decision the live build filed with the bare question is found, not doubled, and keeps its words.
         live = mailbox.observe("decision", "Rename the module?", machine="oak", thread="t-lv")
         await c.request("tell t-lv", "Decision needed: Rename the module?")
-        assert [(item["id"], item["summary"]) for item in mine("t-lv")] == [(live["id"],
-                                                                             "Thread t-lv: Rename the module?")]
+        assert [(item["id"], item["summary"]) for item in mine("t-lv")] == [(live["id"], "Rename the module?")]
 
         # 17. Reminders close once spoken to their end; cut, muted, or dark turns keep them open; snooze and needs work.
         mailbox.MAILBOX.unlink()
@@ -6459,19 +6463,22 @@ def check_mailbox():
         ar = decisions("t-ar")
         assert len(ar) == 1 and item[1].startswith(f"{watch.DECISION}Confirm the starter templates scope?\n"), item
         assert item[2]["blocked"] and item[2]["item"] == ar[0]["id"], item
-        # (b) Today's lost go-ahead: later tells ask in plain prose. Each joins the thread's one item, newest first.
+        # (b) Today's lost go-ahead: a later tell asks in plain prose. It is an item of its own, and never leads.
         go = "Let me know whenever you want me to hand the updated spec off to Tech."
+        tick(1)
         await c.request("tell t-ar", f"The spec is updated. {go}")
         item = told()
         ar = decisions("t-ar")
-        assert len(ar) == 1 and ar[0]["summary"] == f"Thread t-ar: {go} (+1 earlier)", ar
-        assert ar[0]["detail"].startswith(f"{mailbox.ASKS_HEAD}\n- Thread t-ar: {go}\n- Thread t-ar: Confirm"), ar
-        assert not item[1].startswith(watch.DECISION) and not item[2].get("blocked") and item[2]["item"] == ar[0]["id"]
+        assert [a["summary"] for a in ar] == ["Thread t-ar: Confirm the starter templates scope?",
+                                              f"Thread t-ar: {go}"], ar
+        assert not item[1].startswith(watch.DECISION) and not item[2].get("blocked") and item[2]["item"] == ar[1]["id"]
         await c.request("tell t-ar", f"Still ready. {go}")  # The same ask again: a repeat, which names the item.
         item = told()
-        assert decisions("t-ar") == [{**ar[0], **{k: decisions("t-ar")[0][k] for k in ("detail", "updated",
-                                                                                       "observed_at")}}], decisions("t-ar")
-        assert f"Its decision still waits in the mailbox as [id {ar[0]['id']}]: Thread t-ar: {go}" in item[1], item
+        assert [a["id"] for a in decisions("t-ar")] == [ar[0]["id"], ar[1]["id"]], decisions("t-ar")
+        assert f"Its decision still waits in the mailbox as [id {ar[1]['id']}]: Thread t-ar: {go}" in item[1], item
+        await c.request("tell t-ar", "Progress only: the spec has its index now.")  # Names each ask that waits.
+        item = told()
+        assert all(f"Its decision still waits in the mailbox as [id {a['id']}]" in item[1] for a in ar), item
         # (c) mailbox list --sync shows it, though sync reads only questions, waits and pull requests live.
         empty = ({"threads": [], "work": [], "pull_requests": [], "errors": []},
                  {"all_threads": [], "failed_sources": {}, "unreachable_machines": set()})
@@ -6481,7 +6488,7 @@ def check_mailbox():
                 relay.mailbox_command(["list", "--sync"])
         finally:
             agent_inbox.gather_for_sync = real_gather
-        assert f"hand the updated spec off to Tech. (+1 earlier) [id {ar[0]['id']}]" in out.getvalue(), out.getvalue()
+        assert f"hand the updated spec off to Tech. [id {ar[1]['id']}]" in out.getvalue(), out.getvalue()
         # (d) A watcher finish whose prose asks a question files one item, read once per run, never as a queue jump.
         thread("t-wp", status="completed", title="Importer", words="For Rook: the importer is done. Should I also "
                "migrate the old rows?")
@@ -6495,54 +6502,83 @@ def check_mailbox():
         assert c.inbox.empty()
         news[3]()
         c.inbox.done(arrived, news[0], news[1])
-        # (e) The owner's own send to a thread answers its decisions and its children's, as the work list does: heard
-        # or not, and a handoff too. A new request in the thread answers nothing, and neither does Rook's own send.
+
+        def written():  # The send journal's worker ran what it was given: a landed send's named items closed.
+            c.journal_writes.submit(lambda: None).result()
+        # (e) A send closes only the items its last line names, once it lands, and only in the owner's own turn.
+        # Rook's own send closes nothing, and its next turn says why. A send that names nothing closes nothing.
         child = mailbox.observe("decision", "Child: Use the v2 schema?", machine="oak", thread="t-arc",
                                 parent_thread="t-ar")
         c.matt_turn = False
-        await agent(send("s0", "t-ar", "Rook checks in on the spec."))
+        await agent(send("s0", "t-ar", f"Rook checks in on the spec.\nCloses: {ar[0]['id']}"))
+        written()
         await c.submit("Hand the logs off.", source="spoken")
+        assert f"Your send to thread t-ar named {ar[0]['id']} in a turn" in whole[-1], whole[-1]
         await agent(send("s1", "t-ar", "New work on Rook's list: logs\nThis is a new request in this thread.\n\n"
                                        "Rotate the logs."), result("Sent."))
         await hear()
-        for unheard in (ar[0], child):
+        written()
+        for unheard in (ar[0], ar[1], child):
             still = mailbox.get(unheard["id"])
             assert (still["state"], still["asked_at"], still["checkin_count"]) == ("open", None, 0), still
+        # One send that answers two of three asks closes those two, the child's too, with the owner's answer.
         await c.submit("Yes, go ahead.", source="spoken")
-        await agent(send("s3", "t-ar", "Yes, hand the updated spec off to Tech.\n\nContext from Rook."), result("Sent."))
+        await agent(send("s3", "t-ar", "Yes, hand the updated spec off to Tech.\n\nContext from Rook.\n"
+                                       f"Closes: {ar[1]['id']}, {child['id']}"), result("Sent."))
         await hear()
-        for unheard in (ar[0], child):
-            settled = mailbox.get(unheard["id"])
-            assert settled["state"] == "answered" and settled["answer"] == "Yes, hand the updated spec off to Tech.", settled
-        assert ("mailbox_answered", {"items": sorted([ar[0]["id"], child["id"]]), "thread": "t-ar"}) in [
+        written()
+        for named in (ar[1], child):
+            settled = mailbox.get(named["id"])
+            assert settled["state"] == "answered" and settled["answer"] == "Yes, hand the updated spec off to Tech.", \
+                settled
+            assert settled["resolution"] == relay.settings.render(f"closed by {OWNER}'s handoff to its thread"), settled
+        assert mailbox.get(ar[0]["id"])["state"] == "open"  # Not named, so it stays on the list.
+        assert ("mailbox_answered", {"items": sorted([ar[1]["id"], child["id"]]), "thread": "t-ar"}) in [
             (event, {**fields, "items": sorted(fields["items"])}) for event, fields in rows if event == "mailbox_answered"]
-        # A closed decision takes no new ask, so each ask below opens a new one. A handoff answers it, in either form.
+        # An id that is closed or unknown closes nothing, and the next turn says so. mailbox answer closes one ask.
+        await c.submit("Tell it again.", source="spoken")
+        await agent(send("s3b", "t-ar", f"Again: hand it off.\nCloses: {ar[1]['id']}, mb-zzzz"), result("Sent."))
+        await hear()
+        written()
+        assert mailbox.get(ar[1]["id"])["answer"] == "Yes, hand the updated spec off to Tech."
+        await c.submit("Anything?", source="spoken")
+        assert (f"closed nothing for {ar[1]['id']}: it was closed already; mb-zzzz: no item has that id."
+                in whole[-1]), whole[-1]
+        await agent(result("No.\n\nDone."))
+        await hear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            relay.mailbox_command(["answer", ar[0]["id"], "Keep", "the", "scope."])
+        assert mailbox.get(ar[0]["id"])["answer"] == "Keep the scope." and mailbox.get(ar[0]["id"])["state"] == "answered"
+        # A new ask after a close is a new item. A handoff in either form closes it when it names it.
         for uid, brief in (("s4", "From Rook. Work 7 on Rook's list. Hand the spec off."),
                            ("s5", "New work on Rook’s list: spec part two\n\nHand part two off.")):
             asked = mailbox.observe("decision", f"Thread t-ar: Ready for part {uid}?", machine="oak", thread="t-ar")
-            assert asked["id"] not in (ar[0]["id"], child["id"]), asked
+            assert asked["id"] not in (ar[0]["id"], ar[1]["id"], child["id"]), asked
             await c.submit("Hand it off.", source="spoken")
-            await agent(send(uid, "t-ar", brief), result("Sent."))
+            await agent(send(uid, "t-ar", f"{brief}\nCloses: {asked['id']}"), result("Sent."))
             await hear()
+            written()
             assert mailbox.get(asked["id"])["state"] == "answered", mailbox.get(asked["id"])
         c.watcher.entries.clear()  # The sends watch t-ar, which the fake T3 does not hold.
-        # (f) A snoozed item takes a new ask quietly: it stays snoozed, nothing leads, and no nudge goes until it wakes.
+        # (f) A snoozed item stays snoozed when its thread asks something new: the new ask is its own item, and leads.
         mailbox.snooze(wp[0]["id"], until=clock[0] + 3600)
         c.roster.put({"orchestrator": "t3", "machine": "oak", "id": "t-wp", "title": "Importer"})  # It names the thread.
         await c.request("tell t-wp", "Also done.\nDecision needed: Drop the old table too?")
         item = told()
-        stacked = mailbox.get(wp[0]["id"])
-        assert stacked["state"] == "snoozed" and stacked["snoozed_until"] == clock[0] + 3600, stacked
-        assert stacked["summary"] == "Importer: Drop the old table too? (+1 earlier)", stacked
-        assert not item[1].startswith(watch.DECISION) and "item" not in item[2] and not item[2].get("blocked"), item
-        assert f"Its decision waits snoozed in the mailbox as [id {wp[0]['id']}]. Leave it out" in item[1], item
+        held = mailbox.get(wp[0]["id"])
+        assert (held["state"], held["snoozed_until"], held["summary"]) == (
+            "snoozed", clock[0] + 3600, "Importer: Should I also migrate the old rows?"), held
+        drop = [d for d in decisions("t-wp") if d["id"] != wp[0]["id"]]
+        assert len(drop) == 1 and (drop[0]["summary"], drop[0]["state"]) == ("Importer: Drop the old table too?", "open")
+        assert item[1].startswith(f"{watch.DECISION}Drop the old table too?\n") and item[2]["item"] == drop[0]["id"]
+        mailbox.done(drop[0]["id"])
         clock[0] += 40 * 60
         assert (nudged := await c.nudge()) is None, (nudged, mailbox.items(("open",)))
-        clock[0] += 40 * 60  # Past its snooze and its first wait: it surfaces once, every ask newest first.
+        clock[0] += 40 * 60  # Past its snooze and its first wait: it surfaces once, in its own words.
         assert await c.nudge() == wp[0]["id"]
         arrived, nudged = c.inbox.get_nowait()
-        assert "Importer: Drop the old table too? (+1 earlier) [id" in nudged[1] and " | " not in nudged[1], nudged
-        assert "Detail: Open asks, newest first: - Importer: Drop the old table too? - Importer: Should I" in nudged[1]
+        assert "Importer: Should I also migrate the old rows? [id" in nudged[1] and " | " not in nudged[1], nudged
+        assert "Detail: the importer is done. Should I also migrate the old rows?" in nudged[1], nudged
         mailbox.done(wp[0]["id"])
         # (g) A focus lock holds an unrelated decision quietly, across a restart, until the focus ends.
         mailbox.focus_set([("oak", "t-main")], topic="the website")
@@ -6610,8 +6646,9 @@ def check_mailbox():
             assert "old wish" not in fab[0]["detail"], fab
             mailbox.mark_asked(fab[0]["id"])
             await c.submit("Yes, deploy it.", source="spoken")
-            await agent(send("s4", "t-fab", "Yes, deploy it."), result("Sent."))
+            await agent(send("s4", "t-fab", f"Yes, deploy it.\nCloses: {fab[0]['id']}"), result("Sent."))
             await hear()
+            written()
             assert mailbox.get(fab[0]["id"])["state"] == "answered"
         finally:
             relay.BUILD_THREADS = {}
@@ -7079,20 +7116,33 @@ def check_mailbox():
         assert "Water the plants. [id" in block and "its later time has passed, so it waits again" in block, block
         assert relay.settings.render(f"Pick the venue? [id {venue['id']}] | thread t-venue | later, until {OWNER} "
                                      "says") in block, block
-        # Words the store cut say so, and name the command for the item's detail. Words it kept whole say nothing.
-        long_ask = "Pick the host, " + "and keep every word of this ask, " * 20 + "to the end."
-        kept = long_ask[:mailbox.SUMMARY_LIMIT - 3] + "..."  # What the store's cut keeps.
-        stacked = mailbox.observe("decision", long_ask, machine="oak", thread="t-long")
-        mailbox.observe("decision", "Ship it tonight?", machine="oak", thread="t-long")
-        long_reminder = mailbox.observe("reminder", long_ask)
-        assert mailbox.get(stacked["id"])["request"] == ["Ship it tonight?", kept]
+        # Every ask is stored and shown whole, however long, with its options. Words an older store cut say so, and
+        # name the command for the item's detail. A new row never says so, even in the old cut's exact shape.
+        long_ask = "Pick the host: " + "; ".join(f"option {n}, which keeps every word of its reason" for n in range(80))
+        whole_ask = mailbox.observe("decision", long_ask + "?", machine="oak", thread="t-long", detail="Options: all.")
+        shaped = mailbox.observe("reminder", "x" * (mailbox.SUMMARY_LIMIT - 3) + "...")
+        old_cut = mailbox.observe("reminder", "Renew the passport, " + "and every word, " * 30)
+        with mailbox._connect() as conn:  # As the pass marks a row an older store cut.
+            conn.execute("UPDATE items SET summary = ?, cut = 1 WHERE id = ?",
+                         (old_cut["summary"][:mailbox.SUMMARY_LIMIT - 3] + "...", old_cut["id"]))
+        assert len(long_ask) > 3000 and mailbox.get(whole_ask["id"])["summary"] == long_ask + "?"
         block = waiting_block(mailbox.waiting(), time.time(), c.roster.title, c.t3_unread())
         cut = "cut when stored at 300 characters: relay.py mailbox show {} shows its detail, which may hold the rest"
-        assert f"\n    - Ship it tonight?\n    - {kept} ({cut.format(stacked['id'])})\n" in block, block
-        assert f"{kept} [id {long_reminder['id']}] | {cut.format(long_reminder['id'])}" in block, block
-        assert long_ask not in block and block.count("cut when stored") == 2, block
-        mailbox.done(stacked["id"])
-        mailbox.done(long_reminder["id"])
+        assert f"{long_ask}? [id {whole_ask['id']}] | thread t-long" in block, block
+        assert f"[id {old_cut['id']}] | {cut.format(old_cut['id'])}" in block and block.count("cut when stored") == 1, block
+        assert f"[id {shaped['id']}]" in block and not mailbox.get(shaped["id"])["cut"], block
+        with contextlib.redirect_stdout(listed := io.StringIO()):  # mailbox list: each item's words whole, no detail.
+            relay.mailbox_command(["list"])
+        with contextlib.redirect_stdout(shown := io.StringIO()):  # mailbox show: the whole item, detail and all.
+            relay.mailbox_command(["show", whole_ask["id"]])
+        assert f"{long_ask}? [id {whole_ask['id']}]" in listed.getvalue() and "Options: all." not in listed.getvalue()
+        assert long_ask + "?" in shown.getvalue() and shown.getvalue().endswith("detail:\nOptions: all.\n")
+        # The nudge and the check-in name it whole as well, with its whole detail.
+        assert f"{long_ask}? [id {whole_ask['id']}] Detail: Options: all." in nudge_text(mailbox.get(whole_ask["id"]), 0)
+        assert f"{long_ask}? [id {whole_ask['id']}] Detail: Options: all." in checkin_line(
+            [mailbox.get(whole_ask["id"])], 0, time.time())
+        for item in (whole_ask, shaped, old_cut):
+            mailbox.done(item["id"])
         # The owner's own turn carries the list once, and a failed scan of T3 is named in it.
         c.watcher.scan_errors["nimbus-pc"] = "nimbus-pc: could not reach"
         mailbox.focus_clear()
@@ -7630,6 +7680,1461 @@ def name_clashes(source):
             nested |= {f"{outer.name}.{name}" for name in inner if inner.count(name) > 1}
     return sorted({name for names in (module, methods) for name in names if names.count(name) > 1}
                   | (assigned & set(methods)) | nested)
+
+
+async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
+    """Walk the life of mailbox items through the real mailbox and the real send tracking: read_stream's tool calls and
+    results, the names each call holds in memory, its one close, and reconcile_sends. Only T3 and the agent are
+    stand-ins. The rule: an item closes only when the very tool call that named it, in the owner's running turn, gets
+    its own result and that result says the send landed. Thread T holds
+    a T3 question and asks 1 and 2, and may file ask 3; thread U holds one ask. From each state reached, every event
+    below runs: file ask 3; the same report read again, also under a renamed thread; later on an ask, and its time
+    passing; the owner's send to T by the T3 tool naming one ask, two, none, an unknown id, a closed ask, U's ask or
+    the question, or by the t3 command naming one, two or none, since past its intent and its result the command's
+    send takes the same path; that send landing, failing or ending unknown; a stop before its result, then a start
+    whose lookup finds it in T3, misses it, or cannot read T3, and a second start;
+    Rook's own send that names an ask; a send after the owner's turn ended; mailbox answer, done and dismiss on one
+    ask; T3's answer to its question. A start here is reconcile_sends on the same companion with what it holds in
+    memory dropped: the journal and the mailbox are what a restart keeps. An owner's turn here is the turn state submit()
+    sets; the cases after the walk run real turns. After every step it checks: one ask is one waiting row, in its
+    words as filed; only a named id in a landed send of the owner's running turn, an explicit command, or T3's own
+    answer closes a row: a start, a lookup or another send never does; a closed row never changes or reopens; no ask
+    is lost; mailbox.waiting shows exactly the waiting rows, whole, and reading it changes nothing; nothing about names
+    is stored outside the process; a send that closes nothing it named says why in the next turn. Then it runs each
+    case in CASES from the same start. Return (problems, states, steps, seconds)."""
+    import ast
+    import copy
+    import contextlib
+    import inspect
+    import io
+    import sqlite3
+    import textwrap
+    from collections import deque
+    T, U, began = "mcp:walk-t", "mcp:walk-u", time.monotonic()
+    clock, real_time = [time.time()], time.time
+    time.time = lambda: clock[0]
+    count, problems, steps = [0], [], [0]
+    ANSWER = "Go with the first option."
+    try:
+        def db_rows(table):
+            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
+                return db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+
+        def restore_rows(table, rows):
+            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX, isolation_level=None)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(f"DELETE FROM {table}")
+                if rows:
+                    db.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
+                db.execute("COMMIT")
+
+        # What Rook holds in memory about named items: each call's one record, with its names, and the turn's ledger
+        # of the ids every call of the main agent started under. Nothing else outlives a stop.
+        def snapshot(model):
+            return (db_rows("items"), db_rows("sends"), clock[0], dict(c.delegating),
+                    (dict(getattr(c, "ids_seen", {})), dict(getattr(c, "ids_shared", {}))),
+                    (c.latest_turn, set(c.pending_turns), c.matt_turn), copy.deepcopy(model))
+
+        def restore(snap):
+            items, sends, clock[0], delegating, ledger, turn, model = snap
+            restore_rows("items", items)
+            restore_rows("sends", sends)
+            c.delegating, c.strike_notes = dict(delegating), []
+            c.ids_seen, c.ids_shared = dict(ledger[0]), dict(ledger[1])
+            c.latest_turn, c.pending_turns, c.matt_turn = turn[0], set(turn[1]), turn[2]
+            return copy.deepcopy(model)
+
+        async def settle_all():
+            flush(c)
+            await asyncio.sleep(0)  # A strike note from the worker lands on the loop.
+            flush(c)
+
+        def said(part):
+            return any(part in note for note in c.strike_notes)
+
+        # The start: T's question and asks 1 and 2, and U's ask, filed as Rook files them.
+        q = mailbox.observe("question", "Walk asks: Which port?", detail="Options: 80; 443", machine="oak", thread=T,
+                            request_id="req-walk")
+        u = await c.capture_item("decision", "Ship the other thing?", {"machine": "oak", "thread": U, "run": "run:u:1"})
+        model0 = {"asks": {"q": {"id": q["id"], "words": "Walk asks: Which port?", "how": None},
+                           "u": {"id": u["id"], "words": u["summary"], "how": None}},
+                  "sends": [], "due": [], "snooze": {}, "ledger": [], "seen": set()}
+
+        def ask_words(name):
+            return f"Ask {name}, with options a, b and c, every word kept?"
+        for name in ("1", "2"):
+            found = await c.capture_item("decision", ask_words(name), {"machine": "oak", "thread": T,
+                                                                       "run": f"run:t:{name}"})
+            model0["asks"][name] = {"id": found["id"], "words": found["summary"], "how": None}
+
+        def waiting_asks(model):
+            return [n for n in ("1", "2", "3") if n in model["asks"] and model["asks"][n]["how"] is None]
+
+        def closed_asks(model):
+            return [n for n in ("1", "2", "3") if n in model["asks"] and model["asks"][n]["how"] is not None]
+
+        def named_for(pattern, model):
+            """The ask names a send names, or None when this pattern does not apply now."""
+            if isinstance(pattern, list):
+                return pattern
+            wait = waiting_asks(model)
+            return {"one": wait[:1] if wait else None, "two": wait[:2] if len(wait) >= 2 else None, "none": [],
+                    "unknown": ["zz"], "closed": closed_asks(model)[:1] or None, "other": ["u"],
+                    "question": ["q"]}[pattern]
+
+        def ids_of(names, model):
+            return [model["asks"][n]["id"] if n != "zz" else "mb-zzzz" for n in names]
+
+        def message(names, model, via, line=None):
+            ids = ids_of(names, model)
+            return (f"{ANSWER}\n\nContext from Rook for {via} send {count[0]}."
+                    + (f"\n{(line or 'Closes: {}').format(', '.join(ids))}" if ids else ""))
+
+        def apply_strike(model):
+            """The one close by the design: each landed send's named items that still wait on T close."""
+            for names in model["due"]:
+                for n in names:
+                    if n in ("1", "2", "3") and model["asks"][n]["how"] is None:
+                        model["asks"][n]["how"] = "handoff"
+            model["due"] = []
+
+        def owner_turn():  # The state submit() leaves for the owner's own running turn.
+            c.latest_turn = f"walk-turn-{count[0]}"
+            c.pending_turns, c.matt_turn = {c.latest_turn}, True
+
+        async def send(model, via, names, owner=True, key=None, line=None, text=None, call_id=None, env="env-oak"):
+            """A send's tool call, as the agent makes it. owner: the turn is the owner's own, as submit() sets it;
+            None keeps the turn as it is."""
+            count[0] += 1  # Each call its own id, as the agent gives it, unless a case takes one again.
+            text, call_id = text or message(names, model, via, line), call_id or f"w{count[0]}"
+            if owner:
+                owner_turn()
+            if via == "mcp":
+                args = {"threadId": T, "message": text, "mode": "auto", **({"environmentId": env} if env else {})}
+                await _walk_agent(c, call("mcp__t3__t3_thread_send", {**args, **({"clientRequestId": key} if key
+                                                                                 else {})}, call_id))
+            else:
+                await _walk_agent(c, call("Bash", {"command": f"t3 thread send {T} - --json <<'BRIEF'\n{text}\nBRIEF"},
+                                          call_id))
+            # Only the send tool names items, in the owner's running turn, to a known machine; a shell command never.
+            # An id seen before in the turn, by a call of any tool, is shared: no call under it holds names.
+            shared = call_id in model["seen"]
+            model["seen"].add(call_id)
+            records = bool(names) and via == "mcp" and c.matt_turn and bool(c.pending_turns) and \
+                line is None and watch.machine_for(env) is not None and not shared
+            for entry in model["ledger"]:
+                if entry["call"] == call_id and shared:
+                    entry["dropped"] = True
+            journal_key = (key or f"call:{c.session or ''}:{T}:{call_id}" if via == "mcp"
+                           else send_key(call_id, "Bash", {"threadId": T}, c.session))
+            model["sends"].append({"via": via, "call": call_id, "names": names, "text": text, "phase": "call",
+                                   "records": records, "key": journal_key})
+            model["ledger"].append({"call": call_id, "key": journal_key, "ids": ids_of(names, model) if records else [],
+                                    "owner": records, "landed": False, "dropped": False})
+
+        async def outcome(model, at, kind):
+            """The result of the at'th send in flight: land, fail or vague."""
+            sent = model["sends"][at]
+            n = count[0]
+            if kind == "land":
+                content = ({"threadId": T, "messageId": f"m-{n}", "runId": "run:ordinal:9", "delivery": "started"}
+                           if sent["via"] == "mcp" else json.dumps({"runId": "run:ordinal:9", "delivery": "started"}))
+            else:
+                content = {"fail": "T3 refused the send.", "cut": "[Request interrupted by user for tool use]"}.get(kind, "")
+            await _walk_agent(c, answered(content, sent["call"], failed=kind in ("fail", "cut")))
+            await settle_all()  # Its settle and its close ran on the journal's worker.
+            for entry in model["ledger"]:
+                if entry["call"] == sent["call"]:
+                    entry["ended"] = True
+            if kind in ("vague", "cut"):
+                sent["phase"] = "open"  # No outcome: its journal row stays open, and its names are gone.
+                sent["records"] = False
+                return
+            model["sends"].pop(at)
+            if kind == "land":  # Its own result said it landed, in its own thread: the one close.
+                [e for e in model["ledger"] if e["call"] == sent["call"] and not e["dropped"]][-1]["landed"] = True
+            if kind == "land" and sent["records"]:
+                model["due"].append(sent["names"])
+            apply_strike(model)
+
+        async def restart(model, how, shown=None):
+            """A start. shown: the messages T3 holds, when a case says which; else every send in flight reached T3
+            (reached), none did (missing), or T3 cannot be read (down, plain)."""
+            if shown is not None:
+                t3_shows(*shown)
+            else:
+                (t3_shows(*(sent["text"] for sent in model["sends"])) if how == "reached" else
+                 t3_shows("Another message.") if how == "missing" else t3_down())
+            c.delegating.clear()  # A restart keeps nothing in memory.
+            c.ids_seen, c.ids_shared = {}, {}
+            model["seen"].clear()
+            c.pending_turns, c.matt_turn = set(), False
+            clock[0] += 2
+            c.started = clock[0]
+            clock[0] += 1
+            await c.reconcile_sends()
+            await settle_all()
+            model["sends"].clear()  # A start closes nothing: what a send named before the stop is gone.
+
+        async def event(kind, arg, model):
+            """Run one event on the real code, and change the model as the design says. Return False when it does not
+            apply in this state."""
+            count[0] += 1
+            sends = model["sends"]
+            if kind == "file":
+                if arg in model["asks"]:
+                    return False
+                found = await c.capture_item("decision", ask_words(arg), {"machine": "oak", "thread": T,
+                                                                         "run": f"run:t:{arg}", "observed_at": clock[0]})
+                model["asks"][arg] = {"id": found["id"], "words": found["summary"], "how": None}
+            elif kind in ("reread", "renamed"):  # The same report again, under the thread's name now, or a new one.
+                filed = [a for a in ("1", "2", "3") if a in model["asks"]][-1]
+                found = await c.capture_item("decision", ask_words(filed), {
+                    "machine": "oak", "thread": T, "run": f"run:t:{filed}", "observed_at": clock[0],
+                    **({"title": "Builder: walk two"} if kind == "renamed" else {})})
+                if found["id"] != model["asks"][filed]["id"] or found.get("ask") != "repeat":
+                    problems.append((f"the same report read {kind} filed a new row", found["summary"]))
+            elif kind == "later":
+                wait = [a for a in waiting_asks(model) if a not in model["snooze"]]
+                if not wait:
+                    return False
+                with contextlib.redirect_stdout(io.StringIO()):
+                    relay.mailbox_command(["snooze", model["asks"][wait[0]]["id"], "--until", "1m"])
+                model["snooze"][wait[0]] = clock[0] + 60
+            elif kind == "wake":
+                if not any(at > clock[0] for at in model["snooze"].values()):
+                    return False
+                clock[0] = max(model["snooze"].values()) + 1
+            elif kind in ("mcp", "cli"):
+                names = named_for(arg, model)
+                if sends or names is None:
+                    return False
+                await send(model, kind, names)
+                await settle_all()
+                if kind == "cli" and names and not said("A shell command closes nothing"):
+                    problems.append(("a shell command with a Closes line said nothing", c.strike_notes))
+            elif kind in ("land", "fail", "vague"):
+                if not sends or sends[arg]["phase"] != "call":
+                    return False
+                sent = sends[arg]
+                refused = [n for n in sent["names"] if n not in waiting_asks(model)]  # Not waiting when it lands.
+                recorded = sent["records"]
+                await outcome(model, arg, kind)
+                await settle_all()
+                if kind in ("vague", "fail") and recorded and not said("stay open"):
+                    problems.append(("a send that did not land said nothing of its named items", c.strike_notes))
+                if kind == "land" and recorded and refused and not said("closed nothing for"):
+                    problems.append(("a landed send said nothing of ids it did not close", sent["names"]))
+            elif kind == "restart":
+                if (arg == "plain") == bool(sends):
+                    return False
+                await restart(model, arg)
+            elif kind in ("own", "late"):  # Rook's own turn, or a step after the owner's turn ended.
+                wait = waiting_asks(model)
+                if sends or not wait:
+                    return False
+                c.latest_turn = f"walk-turn-{count[0]}"
+                c.pending_turns, c.matt_turn = ({c.latest_turn}, False) if kind == "own" else (set(), True)
+                await send(model, "mcp", wait[:1], owner=False)
+                await outcome(model, 0, "land")
+                await settle_all()
+                if not said("did not start" if kind == "own" else "turn had ended"):
+                    problems.append((f"a send in {kind} said nothing of its Closes line", c.strike_notes))
+            elif kind in ("answer", "done", "dismiss"):
+                wait = waiting_asks(model)
+                if not wait:
+                    return False
+                with contextlib.redirect_stdout(io.StringIO()):
+                    relay.mailbox_command([kind, model["asks"][wait[0]]["id"], *(["Yes."] if kind == "answer" else [])])
+                model["asks"][wait[0]]["how"] = kind
+            elif kind == "t3answer":
+                if model["asks"]["q"]["how"] is not None:
+                    return False
+                await c.note_pending(("list", "oak", T, []))
+                model["asks"]["q"]["how"] = "t3"
+            await settle_all()
+            return True
+
+        def check(model, closed_before):
+            """Every invariant, against the model and the store. Return the closed rows now, for the next step."""
+            rows = {row["id"]: row for row in mailbox.items(states=None, now=clock[0])}
+            decisions = [row for row in rows.values() if row["kind"] == "decision"]
+            if len(decisions) != len([a for a in model["asks"] if a not in ("q", "p", "r")]):  # One ask, one row.
+                problems.append(("rows are not one per ask", [r["summary"] for r in decisions], sorted(model["asks"])))
+            for name, ask in model["asks"].items():
+                row = rows.get(ask["id"])
+                if row is None:
+                    problems.append(("an ask is lost", name))
+                    continue
+                if row["summary"] != ask["words"] or row["cut"]:  # Once filed, an ask's words never change.
+                    problems.append(("an ask's words changed", name, row["summary"]))
+                want = {None: ("open", "snoozed"), "handoff": ("answered",), "answer": ("answered",),
+                        "done": ("done",), "dismiss": ("dismissed",), "t3": ("done",)}[ask["how"]]
+                if row["state"] not in want:
+                    problems.append(("a row is in the wrong state", name, ask["how"], row["state"], row["resolution"]))
+                if ask["how"] == "handoff" and (row["answer"], row["resolution"]) != (
+                        ask.get("answer", ANSWER), relay.settings.render(f"closed by {OWNER}'s handoff to its thread")):
+                    problems.append(("a handoff close lacks the owner's answer", name, row["answer"]))
+            closed = {key: tuple(row) for key, row in rows.items() if row["state"] in mailbox.CLOSED_STATES}
+            for key, was in closed_before.items():
+                if closed.get(key) != was:
+                    problems.append(("a closed row changed or reopened", key, was, closed.get(key)))
+            before = db_rows("items")
+            listed = mailbox.waiting()
+            block = waiting_block(listed, clock[0])
+            if db_rows("items") != before:
+                problems.append(("reading the list changed the store",))
+            shown = {row["id"] for row in listed}
+            if shown != {key for key, row in rows.items() if row["state"] in ("open", "snoozed")}:
+                problems.append(("the list is not the waiting rows", shown))
+            for row in listed:
+                if f"{row['summary']} " not in block or row["summary"] != rows[row["id"]]["summary"]:
+                    problems.append(("the list does not show an ask whole", row["id"]))
+            # Nothing about names is stored outside the process: the send journal is dev's, with no names in it.
+            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(sends)")}
+            if "closes" in columns:
+                problems.append(("the send journal stores names",))
+            # No item closes by a handoff unless the very call of the owner's running turn that named it got its own
+            # landed result. A start, a lookup by words, a sibling row or another send never closes one.
+            for item_id, row in rows.items():
+                if row["resolution"] == relay.settings.render(f"closed by {OWNER}'s handoff to its thread") and not any(
+                        e["owner"] and e["landed"] and not e["dropped"] and item_id in e["ids"]
+                        for e in model["ledger"]):
+                    problems.append(("an item closed though no landed send of the owner named it", item_id))
+            return closed
+
+        events = ([("file", "3"), ("reread", None), ("renamed", None), ("later", None), ("wake", None)]
+                  + [("mcp", p) for p in ("one", "two", "none", "unknown", "closed", "other", "question")]
+                  + [("cli", p) for p in ("one", "two", "none")]
+                  + [("land", 0), ("fail", 0), ("vague", 0)]
+                  + [("restart", r) for r in ("reached", "missing", "down", "plain")]
+                  + [("own", None), ("late", None), ("answer", None), ("done", None), ("dismiss", None),
+                     ("t3answer", None)])
+
+        def key_of(model):
+            asks = tuple((n, model["asks"][n]["how"] if n in model["asks"] else "-") for n in ("1", "2", "3", "q"))
+            sends = tuple((s["via"], tuple(s["names"]), s["phase"]) for s in model["sends"])
+            snoozed = tuple(sorted((n, at > clock[0]) for n, at in model["snooze"].items()))
+            return asks, sends, tuple(map(tuple, model["due"])), snoozed
+
+        start_closed = check(model0, {})
+        start = snapshot(model0)
+        seen = {key_of(model0)}
+        queue = deque([(start, start_closed, 0)])
+        states = 1
+        while queue:
+            snap, closed_before, level = queue.popleft()
+            if level >= depth:
+                continue
+            for kind, arg in events:
+                model = restore(snap)
+                if not await event(kind, arg, model):
+                    continue
+                steps[0] += 1
+                found = len(problems)
+                closed = check(model, closed_before)
+                if len(problems) > found:
+                    problems[found:] = [(*p, "after", (kind, arg), "at depth", level + 1) for p in problems[found:]]
+                    if len(problems) > 20:
+                        return problems, states, steps[0], time.monotonic() - began
+                    continue
+                if (key := key_of(model)) not in seen:
+                    seen.add(key)
+                    states += 1
+                    queue.append((snapshot(model), closed, level + 1))
+
+        # The cases: each from the same start, with every invariant checked after each step, and its own words.
+        async def result_now(model=None):  # The owner's running turn ends, as its result says, and its ledger with it.
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                                        "result": "Done.\n\nDone.", "terminal_reason": "completed"}]))
+            await settle_all()
+            if model is not None:
+                model["seen"].clear()
+
+        async def other_call(model, name, args, call_id, result=None):  # A call of any other tool, under call_id.
+            model["seen"].add(call_id)
+            await _walk_agent(c, call(name, args, call_id), *([answered(result, call_id)] if result else []))
+
+        async def two_sends(model, second):  # Two sends in flight: ask 1, then ask 1 or 2; the second lands first.
+            await send(model, "mcp", ["1"])
+            await send(model, "mcp", [second], owner=None)
+            await outcome(model, 1, "land")
+            await outcome(model, 0, "land")
+            await settle_all()
+            if second == "1" and not said(f"{model['asks']['1']['id']}: it was closed already"):
+                return "the second send to name a closed ask said nothing"
+
+        async def stop_before_result(model):  # The owner's Stop before the result, by the real interrupt(): then starts.
+            await send(model, "mcp", ["1"])
+            text = model["sends"][0]["text"]
+            c.interrupt()
+            await settle_all()
+            if not said("gave no result"):
+                return "a send that a stop cut off before its result said nothing"
+            await restart(model, "reached", shown=[text])
+            await restart(model, "plain")
+
+        async def turn_ends_first(model):  # The agent's turn ends, by its real result, with a send that gave no result.
+            await send(model, "mcp", ["1"])
+            await result_now()
+            if not said("gave no result"):
+                return "a send whose turn ended before its result said nothing"
+
+        async def one_command(model, command, failed=False):
+            """One shell call of the owner's turn that is not one t3 thread send alone: it lands, by its output."""
+            owner_turn()
+            count[0] += 1
+            await _walk_agent(c, call("Bash", {"command": command}, f"sh{count[0]}"),
+                              answered(json.dumps({"runId": "run:ordinal:9", "delivery": "started"}),
+                                       f"sh{count[0]}", failed=failed))
+            await settle_all()
+            if said("failed") or not said("A shell command closes nothing"):
+                return f"a shell command was not told truly: {c.strike_notes}"
+
+        def closes_one(model):
+            return f"Closes: {model['asks']['1']['id']}"
+
+        async def wrong_notes(model):  # relay.py handoff that mentions t3 thread, and --print: no false note.
+            owner_turn()
+            for flag in ("", "--print "):
+                count[0] += 1
+                await _walk_agent(c, call("Bash", {"command": f"{_desk.python_exe()} {ROOT}/desktop/relay.py handoff "
+                                                              f"{flag}- <<'BRIEF'\nAsk it to use t3 thread send.\n"
+                                                              f"{closes_one(model)}\nBRIEF"}, f"rh{count[0]}"))
+            await settle_all()
+            if any("A shell command closes nothing" not in note for note in c.strike_notes) or len(c.strike_notes) != 1:
+                return f"a relay.py handoff got a false note: {c.strike_notes}"
+
+        async def no_close_calls(model):  # Calls that cannot close items, with a Closes line: told so.
+            owner_turn()
+            for name, args in (("mcp__t3__t3_thread_send_attachments", {"threadId": T, "message": closes_one(model)}),
+                               ("mcp__t3__t3_pending_request", {"action": "respond", "threadId": T, "requestId": "r",
+                                                                "answers": {"q": f"Yes.\n{closes_one(model)}"}})):
+                count[0] += 1
+                await _walk_agent(c, call(name, args, f"nc{count[0]}"))
+            await settle_all()
+            if not (said("t3_thread_send_attachments cannot close") and said("t3_pending_request cannot close")):
+                return f"a call that cannot close items was not told: {c.strike_notes}"
+
+        async def waits_for_owner(model):  # A note waits through an unprompted turn, and rides the owner's next one.
+            given = []
+            real_turn = c.harness.turn
+
+            def turn(*args):
+                given.append(args[3])
+                return real_turn(*args)
+            c.harness.turn = turn
+            try:
+                c.latest_turn = f"walk-turn-own-{count[0]}"
+                c.pending_turns, c.matt_turn = {c.latest_turn}, False
+                await send(model, "mcp", ["1"], owner=False)
+                await outcome(model, 0, "land")
+                await result_now()
+                await c.submit("Thread news.", source="watch")
+                await result_now()
+                await c.submit("What waits?", source="spoken")
+                await result_now()
+            finally:
+                c.harness.turn = real_turn
+            if len(given) < 2 or "did not start" in given[-2] or "did not start" not in given[-1]:
+                return "a strike note did not wait for the owner's own turn"
+
+        async def write_fails(model):  # The strike cannot write the mailbox: nothing closes, and Rook is told.
+            real = mailbox.strike
+
+            def busy(*args, **kwargs):
+                raise mailbox.Unavailable("The mailbox is unavailable: the database is busy.")
+            mailbox.strike = busy
+            try:
+                await send(model, "mcp", ["1"])
+                await outcome(model, 0, "land")
+                await settle_all()
+            finally:
+                mailbox.strike = real
+            model["asks"]["1"]["how"], model["due"] = None, []
+            if not said("could not close"):
+                return "a strike that could not write said nothing"
+            await restart(model, "plain")  # Nothing is owed: a start closes nothing.
+
+        async def resend(model):  # A send fails, and the agent sends it again under the same key: a real send.
+            key = "rook-" + "ab" * 12
+            await send(model, "mcp", ["1"], key=key)
+            await outcome(model, 0, "fail")
+            await send(model, "mcp", ["1"], key=key)
+            await outcome(model, 0, "land")
+
+        async def unsplittable(model):  # A stacked row the one-time pass cannot split stays one row, and shows.
+            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
+                db.execute("INSERT INTO items (id, kind, source_key, state, summary, detail, machine, thread, request, "
+                           "created, updated, observed_at) VALUES ('mb-odd1', 'decision', 'walk:odd', 'open', "
+                           "'Odd: Two asks? (+1 earlier)', '', 'oak', ?, ?, ?, ?, ?)",
+                           (T, json.dumps([None, "Odd: Two asks?"]), clock[0], clock[0], clock[0]))
+                db.commit()
+            model["asks"]["s"] = {"id": "mb-odd1", "words": "Odd: Two asks? (+1 earlier)", "how": None}
+            await event("file", "3", model)
+            if "one row with 2 asks" not in waiting_block(mailbox.waiting(), clock[0]):
+                return "a row the pass could not split does not show its asks"
+
+        async def turn_of(model, sources, names=("1",), closes=True):  # Real turns from submit(), then a send.
+            for source in sources:
+                await c.submit(f"A {source} turn.", source=source)
+            await send(model, "mcp", list(names), owner=None)
+            await outcome(model, 0, "land")
+            await settle_all()
+            if not closes and not said("did not start"):
+                return f"a send in a {'+'.join(sources)} turn said nothing of its Closes line"
+
+        async def resubmitted(model):
+            await c.submit("Ship it.", source="spoken")
+            await c.resubmit(list(c.silent_turns))
+            await send(model, "mcp", ["1"], owner=None)
+            await outcome(model, 0, "land")
+
+        async def after_result(model):  # The owner's turn ended; the agent then sends on its own, as on a task's news.
+            await c.submit("Ship it.", source="spoken")
+            await result_now()
+            await send(model, "mcp", ["1"], owner=None)
+            await outcome(model, 0, "land")
+            await settle_all()
+            if not said("after") or not said("turn had ended") or said("did not start"):
+                return "a send after the owner's turn ended was not told so truly"
+
+        async def decorated(model, line):  # A Closes line Rook cannot read closes nothing, and says why.
+            await send(model, "mcp", ["1"], line=line)
+            await outcome(model, 0, "land")
+            await settle_all()
+            if not said("not its plain last line"):
+                return f"a Closes line written {line!r} said nothing"
+
+        async def by_relay(model):
+            ids = model["asks"]["1"]["id"]
+            owner_turn()
+            await _walk_agent(c, call("Bash", {"command": f"{_desk.python_exe()} {ROOT}/desktop/relay.py handoff - "
+                                                          f"<<'BRIEF'\n{ANSWER}\nCloses: {ids}\nBRIEF"}, "relay-1"))
+            await settle_all()
+            if not said("A shell command closes nothing"):
+                return "a relay.py handoff with a Closes line said nothing"
+
+        async def by_pipe(model):
+            ids = model["asks"]["1"]["id"]
+            owner_turn()
+            await _walk_agent(c, call("Bash", {"command": f"printf '{ANSWER}\\nCloses: {ids}\\n' | t3 thread send {T} - "
+                                                          "--json"}, "pipe-1"))
+            await settle_all()
+            if not said("A shell command closes nothing"):
+                return "a t3 send by a pipe with a Closes line said nothing"
+
+        async def vague(model):
+            await send(model, "mcp", ["1"])
+            await outcome(model, 0, "vague")
+            await settle_all()
+            if not said("did not report clearly that it landed") or not said("stay open"):
+                return "an unknown outcome said nothing"
+
+        async def pull_request(model):
+            pr = mailbox.observe("pr", "o/dashboards#7", pr="o/dashboards#7")
+            model["asks"]["p"] = {"id": pr["id"], "words": pr["summary"], "how": None}
+            await send(model, "mcp", ["p"])
+            await outcome(model, 0, "land")
+            await settle_all()
+            if not said(f"{pr['id']}: it is a pull request"):
+                return "a named pull request was not called one"
+
+        async def other_machine(model):  # The same thread id on the other machine is another thread.
+            far = mailbox.observe("decision", "Far: Ship it?", machine="nimbus-pc", thread=T, run="run:far")
+            model["asks"]["f"] = {"id": far["id"], "words": far["summary"], "how": None}
+            await send(model, "mcp", ["f"])
+            await outcome(model, 0, "land")
+            await settle_all()
+            if not said(f"{far['id']}: it belongs to another thread"):
+                return "an ask of the other machine was not called another thread's"
+        async def printed(model, quote):  # relay.py handoff --print, then its brief sent with a Closes line added.
+            kept = relay.BUILD_THREADS
+            relay.BUILD_THREADS = {"fable": T}
+            try:
+                brief = (f"{relay.settings.render(OWNER_START)} said: \"Use the second option.\"\n\nGoal: ship it."
+                         if quote else "Goal: ship the option the owner picked.")
+                with contextlib.redirect_stdout(out := io.StringIO()):
+                    relay.handoff_command(["--print", brief])
+            finally:
+                relay.BUILD_THREADS = kept
+            first, framed = out.getvalue().split("\n", 1)
+            key = first.rsplit(" ", 1)[1].rstrip(".")
+            owner_turn()
+            await _walk_agent(c, call("mcp__t3__t3_thread_send", {
+                "threadId": T, "environmentId": "env-oak", "clientRequestId": key, "mode": "auto",
+                "message": f"{framed.strip()}\nCloses: {model['asks']['1']['id']}"}, "printed-1"),
+                answered({"threadId": T, "messageId": "m-printed", "delivery": "started"}, "printed-1"))
+            await settle_all()
+            model["ledger"].append({"call": "printed-1", "key": key, "ids": [model["asks"]["1"]["id"]], "owner": True,
+                                    "landed": True, "dropped": False})
+            model["asks"]["1"].update(how="handoff", answer="Use the second option." if quote else None)
+
+        async def old_unknown(model):  # An unknown send a day old, which a start finds in T3: it closes nothing.
+            await send(model, "mcp", ["1"])
+            await outcome(model, 0, "vague")
+            c.journal.write("UPDATE sends SET at = at - ?", (journal.SEND_RETRY_SECONDS + 60,))
+            await restart(model, "reached", shown=[model["sends"][0]["text"]])
+
+        async def cut_short(model):  # A stop cuts the call short: it may have landed, so its outcome is unknown.
+            await send(model, "mcp", ["1"])
+            text = model["sends"][0]["text"]
+            await outcome(model, 0, "cut")
+            await settle_all()
+            if not said("stay open"):
+                return "a send a stop cut short said nothing"
+            await restart(model, "reached", shown=[text])
+
+        async def landed_key(model):  # Two sends under one key: each closes on its own landed result alone.
+            key = "rook-" + "cd" * 12
+            await send(model, "mcp", ["1"], key=key)
+            await outcome(model, 0, "land")
+            await send(model, "mcp", ["2"], key=key)
+            await outcome(model, 0, "land")
+
+        async def no_record(model):  # Without the record of sends, the call's own result still closes its items.
+            kept = c.journal
+            c.journal = None
+            try:
+                await send(model, "mcp", ["1"])
+                await outcome(model, 0, "land")
+                await settle_all()
+            finally:
+                c.journal = kept
+
+        async def in_passing(model):  # Words that only mention closing, or enclose, name nothing and say nothing.
+            await send(model, "mcp", [], text=f"{ANSWER}\n\nThis closes the socket; see {model['asks']['1']['id']}. "
+                                               "It encloses the rest, and discloses nothing.\nCloses the loop on the "
+                                               "migration.")
+            await outcome(model, 0, "land")
+            await settle_all()
+            if c.strike_notes:
+                return f"a send that names nothing got a note: {c.strike_notes}"
+
+        async def printed_on_next_line(model):  # relay.py handoff with --print on its next line sends nothing itself.
+            owner_turn()
+            await _walk_agent(c, call("Bash", {"command": f"{_desk.python_exe()} {ROOT}/desktop/relay.py handoff \\\n"
+                                                          f"  --print - <<'BRIEF'\n{ANSWER}\nCloses: "
+                                                          f"{model['asks']['1']['id']}\nBRIEF"}, "print-2"))
+            await settle_all()
+            if c.strike_notes:
+                return f"a printed handoff, which sends nothing itself, got a note: {c.strike_notes}"
+
+        async def thread_start(model):  # A new thread names a project, and starting it closes nothing.
+            owner_turn()
+            await _walk_agent(c, call("Bash", {"command": "t3 thread start /home/alice/dashboards - --json --title "
+                                                          f"\"Walk start\" <<'BRIEF'\n{ANSWER}\nCloses: "
+                                                          f"{model['asks']['1']['id']}\nBRIEF"}, "start-1"))
+            await settle_all()
+            if c.strike_notes:
+                return f"a thread start, which is no send to a thread, got a note: {c.strike_notes}"
+        def mark(model, name, how=None, **more):
+            model["asks"][name].update(how=how, **more)
+
+        async def reuse(model, prior, variant):
+            """A key whose earlier attempt, of the owner's turn and naming ask 1, is in state prior, used again by a
+            second send: the owner's naming ask 2, the owner's naming nothing, or Rook's own naming ask 2."""
+            key = "rook-" + f"{len(prior):02x}{len(variant):02x}" * 6
+            await send(model, "mcp", ["1"], key=key)
+            await settle_all()
+            if prior == "landed":
+                await outcome(model, 0, "land")
+            elif prior == "failed":
+                await outcome(model, 0, "fail")
+            elif prior != "pending":
+                await outcome(model, 0, "vague")
+                if prior in ("missing", "unknown"):
+                    await restart(model, "missing" if prior == "missing" else "down")
+                    if prior == "missing":
+                        model["sends"].clear()
+                elif prior == "superseded":
+                    c.journal.write("UPDATE sends SET outcome = 'superseded', settled = 0 WHERE key = ?", (key,))
+                    model["sends"].clear()
+                elif prior == "pruned":
+                    c.journal.write("UPDATE sends SET at = at - ? WHERE key = ?", (journal.SEND_RETRY_SECONDS + 60, key))
+                    await restart(model, "down")
+                    model["sends"].clear()
+            c.strike_notes = []
+            if variant == "own":
+                c.latest_turn = f"walk-turn-own-{count[0]}"
+                c.pending_turns, c.matt_turn = {c.latest_turn}, False
+            names = [] if variant == "nothing" else ["2"]
+            await send(model, "mcp", names, owner=variant != "own", key=key)
+            await outcome(model, len(model["sends"]) - 1, "land")
+            await settle_all()
+            if prior == "landed":
+                mark(model, "1", "handoff")
+            if variant == "owner":  # Its own result said it landed, whatever the key held before.
+                mark(model, "2", "handoff")
+            if variant == "own" and not said("did not start"):
+                return f"a reused {prior} key in Rook's own turn was not told: {c.strike_notes}"
+
+        async def missing_then_same_words(model):  # 1c: the owner's send is missing; Rook's own sends its words again.
+            await send(model, "mcp", ["1"])
+            first = model["sends"][-1]
+            await outcome(model, 0, "vague")
+            await restart(model, "missing")
+            model["sends"].clear()
+            c.latest_turn = f"walk-turn-own-{count[0]}"
+            c.pending_turns, c.matt_turn = {c.latest_turn}, False
+            await send(model, "mcp", ["1"], owner=False, text=first["text"])
+            await outcome(model, 0, "land")
+            await restart(model, "reached", shown=[first["text"]])  # T3 holds the second send's message only.
+
+        async def printed_then_other_key(model):  # 2: a printed handoff's row, then its words under another key.
+            kept = relay.BUILD_THREADS
+            relay.BUILD_THREADS = {"fable": T}
+            try:
+                with contextlib.redirect_stdout(out := io.StringIO()):
+                    relay.handoff_command(["--print", "Goal: ship the option the owner picked."])
+            finally:
+                relay.BUILD_THREADS = kept
+            first, framed = out.getvalue().split("\n", 1)
+            text = f"{framed.strip()}\nCloses: {model['asks']['1']['id']}"
+            await send(model, "mcp", ["1"], key=first.rsplit(" ", 1)[1].rstrip("."), text=text)
+            await outcome(model, 0, "vague")
+            c.latest_turn = f"walk-turn-own-{count[0]}"
+            c.pending_turns, c.matt_turn = {c.latest_turn}, False
+            await send(model, "mcp", ["1"], owner=False, text=text)
+            await outcome(model, 1, "land")
+
+        async def printed_new_key(model):  # 7b: a printed brief sent under a new key, a Closes line added.
+            kept = relay.BUILD_THREADS
+            relay.BUILD_THREADS = {"fable": T}
+            try:
+                with contextlib.redirect_stdout(out := io.StringIO()):
+                    relay.handoff_command(["--print", "Goal: ship the option the owner picked."])
+            finally:
+                relay.BUILD_THREADS = kept
+            first, framed = out.getvalue().split("\n", 1)
+            await send(model, "mcp", ["1"], text=f"{framed.strip()}\nCloses: {model['asks']['1']['id']}")
+            await outcome(model, 0, "land")
+            mark(model, "1", "handoff", answer=None)
+
+        async def landed_key_unknown(model):  # 5: a landed key sent again with names, and an empty result.
+            key = "rook-" + "5e" * 12
+            await send(model, "mcp", ["1"], key=key)
+            await outcome(model, 0, "land")
+            mark(model, "1", "handoff")
+            c.strike_notes = []
+            await send(model, "mcp", ["2"], key=key)
+            await outcome(model, 0, "vague")
+            await settle_all()
+            if said("is not known yet") or not said("stay open. If the send did land, close them with mailbox answer"):
+                return f"a landed key sent again with an unknown result was not told truly: {c.strike_notes}"
+
+        async def cli_empty_error(model):  # 6: a t3 command's send ends in an error with no words: it may have landed.
+            await send(model, "cli", ["1"])
+            await _walk_agent(c, answered("", model["sends"][0]["call"], failed=True))
+            await settle_all()
+            model["sends"][0]["phase"] = "open"
+            if not said("A shell command closes nothing"):
+                return "a t3 send with an empty error said nothing"
+            await restart(model, "reached")
+
+        async def two_in_flight(model):  # Two sends in flight: one fails, one is unknown, a start, Rook's own, a start.
+            await send(model, "mcp", ["1"])
+            await send(model, "mcp", ["2"], owner=None)
+            await outcome(model, 0, "fail")
+            await outcome(model, 0, "vague")
+            await restart(model, "down")
+            c.latest_turn = f"walk-turn-own-{count[0]}"
+            c.pending_turns, c.matt_turn = {c.latest_turn}, False
+            await send(model, "mcp", ["1"], owner=False)
+            await outcome(model, len(model["sends"]) - 1, "land")
+            await restart(model, "reached")
+
+        async def number_ask(model):  # 4: a stacked row with a number for an ask: every list shows it, every turn goes.
+            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
+                db.execute("INSERT INTO items (id, kind, source_key, state, summary, detail, machine, thread, request, "
+                           "created, updated, observed_at) VALUES ('mb-num1', 'decision', 'walk:num', 'open', "
+                           "'Odd: Real ask? (+1 earlier)', 'Its report.', 'oak', ?, ?, ?, ?, ?)",
+                           (T, json.dumps([123, "Odd: Real ask?"]), clock[0], clock[0], clock[0]))
+                db.commit()
+            model["asks"]["s"] = {"id": "mb-num1", "words": "Odd: Real ask? (+1 earlier)", "how": None}
+            listed = mailbox.waiting()
+            if "123" not in waiting_block(listed, clock[0]):
+                return "the list does not show a number ask as text"
+            row = mailbox.get("mb-num1")
+            nudge_text(row, 0) and checkin_line([row], 0, clock[0])
+            with contextlib.redirect_stdout(out := io.StringIO()):
+                relay.mailbox_command(["list"])
+                relay.mailbox_command(["show", "mb-num1"])
+            if "123" not in out.getvalue():
+                return "mailbox show does not show a number ask"
+            await c.submit("What waits?", source="spoken")
+
+        async def no_number_time(model):  # A row whose later time is no number: it alone shows by its id.
+            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
+                db.execute("INSERT INTO items (id, kind, source_key, state, summary, detail, created, updated, "
+                           "observed_at, snoozed_until) VALUES ('mb-tim1', 'reminder', 'walk:time', 'snoozed', "
+                           "'Odd time', '', ?, ?, ?, 'soon')", (clock[0], clock[0], clock[0]))
+                db.commit()
+            block = waiting_block(mailbox.waiting(), clock[0], log=lambda event, **fields: problems.append(
+                ("logged", event)) if event != "mailbox_row_unshown" else None)
+            ok = ("[id mb-tim1] This item could not be shown here" in block
+                  and model["asks"]["1"]["words"] in block and "could not be read" not in block)
+            with contextlib.redirect_stdout(out := io.StringIO()):
+                relay.mailbox_command(["list", "--all"])
+                relay.mailbox_command(["show", "mb-tim1"])
+            await c.submit("What waits?", source="spoken")
+            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
+                db.execute("DELETE FROM items WHERE id = 'mb-tim1'")
+                db.commit()
+            if not ok:
+                return f"one row with a time that is no number blanked or broke the list: {block}"
+            if "snoozed_until: 'soon'" not in out.getvalue() or model["asks"]["1"]["words"] not in out.getvalue():
+                return f"mailbox list or show broke on a time that is no number: {out.getvalue()[:300]}"
+
+        async def trace_one(model):  # Reviewer trace 1: a printed row landed by a sibling, then the owner's send to it.
+            kept = relay.BUILD_THREADS
+            relay.BUILD_THREADS = {"fable": T}
+            try:
+                with contextlib.redirect_stdout(out := io.StringIO()):
+                    relay.handoff_command(["--print", "Goal: ship the option the owner picked."])
+            finally:
+                relay.BUILD_THREADS = kept
+            first, framed = out.getvalue().split("\n", 1)
+            printed_key = first.rsplit(" ", 1)[1].rstrip(".")
+            await send(model, "mcp", [], text=framed.strip())  # Its brief, under a key of Rook's own: it lands.
+            await outcome(model, 0, "land")
+            await send(model, "mcp", ["1"], key=printed_key,
+                       text=f"{framed.strip()}\nCloses: {model['asks']['1']['id']}")
+            await outcome(model, 0, "vague")
+            await restart(model, "plain")
+
+        async def trace_two(model):  # Reviewer trace 2: Rook's own words land; the owner's same words never do.
+            c.latest_turn = f"walk-turn-own-{count[0]}"
+            c.pending_turns, c.matt_turn = {c.latest_turn}, False
+            await send(model, "mcp", ["1"], owner=False)
+            text = model["sends"][0]["text"]
+            await outcome(model, 0, "land")
+            await send(model, "mcp", ["1"], text=text)  # The owner's send, cut before T3 got it: no result.
+            await restart(model, "reached", shown=[text])
+        def landed_in(thread, n):  # T3's answer to a send that landed in thread.
+            return {"threadId": thread, "messageId": f"m-{n}", "runId": "run:ordinal:9", "delivery": "started"}
+
+        async def id_taken(model, shape, order=False):
+            """A named send under id X, then before its result another call under the same X: a send to U with no
+            Closes line, a launch, a respond, any other tool whose output looks like a landed send, or another named
+            send. Only that second call's own result counts, for its own names."""
+            await send(model, "mcp", ["1"], call_id="X")
+            c.strike_notes = []
+            n = count[0]
+            if shape == "named":  # B starts, then a result under X, then another: neither closes anything.
+                await send(model, "mcp", ["1" if order else "2"], owner=None, call_id="X")
+                model["sends"].clear()
+                await _walk_agent(c, answered(landed_in(T, n), "X"))
+                if order:
+                    await _walk_agent(c, answered(landed_in(T, n + 1), "X"))
+            else:
+                name, args = {
+                    "send": ("mcp__t3__t3_thread_send", {"threadId": U, "environmentId": "env-oak", "message": "Hi."}),
+                    "launch": ("mcp__t3__t3_thread_launch", {"projectId": "p", "environmentId": "env-oak",
+                                                             "title": "New", "message": "Go."}),
+                    "respond": ("mcp__t3__t3_pending_request", {"action": "respond", "threadId": T, "requestId": "r",
+                                                                "answers": {"q": "Yes."}}),
+                    "other": ("Read", {"file_path": "/tmp/x"})}[shape]
+                for entry in model["ledger"]:
+                    entry["dropped"] = entry["dropped"] or entry["call"] == "X"
+                model["sends"].clear()
+                await other_call(model, name, args, "X")
+                if "X" not in c.delegating:  # As on dev: the record waits for a result under its id.
+                    return "a reused id dropped the older call's record"
+                await _walk_agent(c, answered(landed_in(T, n), "X"))
+            await settle_all()
+            if len([note for note in c.strike_notes if "Two calls used the one id X" in note]) != 1 or \
+                    said("gave no result"):
+                return f"a shared id was not told once and truly: {c.strike_notes}"
+
+        async def other_thread_result(model):  # A result that says the send landed in another thread closes nothing.
+            await send(model, "mcp", ["1"])
+            sent = model["sends"].pop(0)
+            await _walk_agent(c, answered(landed_in(U, count[0]), sent["call"]))
+            await settle_all()
+            if not said(f"reported landing in {U}"):
+                return f"a result for another thread was not told: {c.strike_notes}"
+
+        async def unknown_machine(model):  # A send to a machine Rook does not know closes nothing.
+            await send(model, "mcp", ["1"], env="env-nowhere")
+            model["ledger"][-1].update(owner=True, ids=[model["asks"]["1"]["id"]])  # It named it: strike refuses it.
+            sent = model["sends"].pop(0)
+            await _walk_agent(c, answered(landed_in(T, count[0]), sent["call"]))
+            await settle_all()
+            if not said("is not known, so no send closes it"):
+                return f"a send to an unknown machine was not told: {c.strike_notes}"
+
+        async def threadless(model):  # A reminder has no thread: a send never closes it.
+            rem = mailbox.observe("reminder", "Call the bank about the card.")
+            model["asks"]["r"] = {"id": rem["id"], "words": rem["summary"], "how": None}
+            await send(model, "mcp", ["r"])
+            await outcome(model, 0, "land")
+            await settle_all()
+            if not said(f"{rem['id']}: it has no thread, so no send closes it"):
+                return f"a thread-less item was not told: {c.strike_notes}"
+
+        async def shell_shapes(model):  # Every shell command with a Closes line closes nothing, whatever it says.
+            closes = closes_one(model)
+            for command in (f"t3 thread send {T} - --json <<'A'\n{ANSWER}\n{closes}\nA",
+                            f"echo${{IFS}}Sent.||/usr/bin/t3 thread send {T} - <<'EOF'\n{ANSWER}\n{closes}\nEOF",
+                            f"A=1;echo${{IFS}}Sent.;: t3 thread send {T} - <<'EOF'\n{ANSWER}\n{closes}\nEOF",
+                            f"t3 thread send {T} - <<EOF\n{ANSWER}\\\n{closes}\nEOF"):
+                c.strike_notes = []
+                err = await one_command(model, command)
+                if err:
+                    return err
+
+        async def note_race(model):  # A note queued as submit() takes the notes rides that turn or the next: never lost.
+            given, real_turn = [], c.harness.turn
+
+            class Fired(list):  # submit() reads the fired timers just before it takes the notes, with no await between.
+                def __bool__(self):
+                    c.strike_note("A note queued as the turn takes the notes.")
+                    return False
+            c.fired = Fired()
+            c.harness.turn = lambda *args: given.append(args[3]) or real_turn(*args)
+            try:
+                c.strike_notes = ["An older note."]
+                await c.submit("What waits?", source="spoken")
+                c.fired = []
+                await asyncio.sleep(0)
+                await result_now()
+                await c.submit("And now?", source="spoken")
+                await result_now()
+            finally:
+                c.fired, c.harness.turn = [], real_turn
+            if "An older note." not in given[0] or "A note queued as the turn takes the notes." not in given[-1]:
+                return f"a note queued as a turn took the notes was lost: {given}"
+
+        async def declined_twin(model, before):  # agy tells a declined call again, born failed: not a second call.
+            await send(model, "mcp", ["1"], call_id="Y")
+            args = {"threadId": T, "message": model["sends"][0]["text"], "mode": "auto", "environmentId": "env-oak"}
+            if not before:
+                await outcome(model, 0, "fail")
+            await _walk_agent(c, iter([{"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+                {"type": "tool_use", "id": "Y", "name": "mcp__t3__t3_thread_send", "input": args,
+                 "status": "failed"}]}}]))
+            await settle_all()
+            if before:  # The call's own result after its twin: it is not refused, and it closes.
+                await outcome(model, 0, "land")
+            await result_now()
+            if said("Two calls") or said("gave no result") or (said("failed, so") != (not before)) or (
+                    before and c.strike_notes):
+                return f"a declined call and its twin were not told truly: {c.strike_notes}"
+
+        async def renumbered(model):  # The next agent turn numbers its calls afresh while the owner's next turn waits.
+            owner_turn()
+            c.pending_turns.add("walk-queued")  # The owner's next request, queued while the first agent turn runs.
+            await send(model, "mcp", ["1"], owner=None, call_id="X")
+            await outcome(model, 0, "land")
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": [c.latest_turn], "result": "Done.",
+                                        "terminal_reason": "completed"}]))
+            await settle_all()
+            model["seen"].clear()
+            c.latest_turn = "walk-queued"
+            await send(model, "mcp", ["2"], owner=None, call_id="X")
+            await outcome(model, 0, "land")
+            if c.strike_notes:
+                return f"a call of the next agent turn under a fresh id was told: {c.strike_notes}"
+
+        async def still_running(model, end):  # The agent's turn ends while the send still runs, as Pi's steered turn
+            await send(model, "mcp", ["1"], call_id="R")  # settles alone or agy ends a turn with a command open.
+            uuids = ["walk-steered"] if end == "pi" else sorted(c.pending_turns)
+            c.pending_turns.update(uuids)
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": uuids, "result": "",
+                                        "terminal_reason": "completed",
+                                        **({"turn_goes_on": True} if end == "pi" else {"running": ["R"]})}]))
+            await settle_all()
+            await outcome(model, 0, "land")
+            if c.strike_notes:
+                return f"a send that ran past a result lost its names: {c.strike_notes}"
+
+        def born_failed(name, args, call_id):  # agy's twin of a declined call: the same call, told again.
+            return iter([{"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+                {"type": "tool_use", "id": call_id, "name": name, "input": args, "status": "failed"}]}}])
+
+        async def twin_notes(model):  # Each main-agent call that cannot close gets one note; its declined twin none.
+            owner_turn()
+            closes = f"Closes: {model['asks']['1']['id']}"
+            for n, (name, args) in enumerate((
+                    ("Bash", {"command": f"t3 thread send {T} - --json <<'BRIEF'\n{ANSWER}\n{closes}\nBRIEF"}),
+                    ("mcp__t3__t3_thread_send_attachments", {"threadId": T, "message": f"Files.\n{closes}"}),
+                    ("mcp__t3__t3_pending_request", {"threadId": T, "answer": f"{ANSWER}\n{closes}"}),
+                    ("mcp__t3__t3_thread_launch", {"projectId": "p", "environmentId": "env-oak", "title": "Walk",
+                                                   "message": f"{ANSWER}\n{closes}"}))):
+                model["seen"].add(f"tw{n}")
+                await _walk_agent(c, call(name, args, f"tw{n}"), born_failed(name, args, f"tw{n}"))
+                await settle_all()
+                if len(c.strike_notes) != n + 1:
+                    return f"{name} and its twin were not told once: {c.strike_notes}"
+
+        async def launch_notes(model, who):  # A launch with a Closes line: the main agent's is told, a subagent's not.
+            owner_turn()
+            args = {"environmentId": "env-oak", "title": "Walk",
+                    "message": f"{ANSWER}\nCloses: {model['asks']['1']['id']}",
+                    **({"projectId": "p"} if who == "subagent" else {"scratch": True})}
+            await _walk_agent(c, iter([{"type": "assistant", "parent_tool_use_id": "agent-1" if who == "subagent"
+                                        else None, "message": {"content": [{"type": "tool_use", "id": "ln1",
+                                                                            "name": "mcp__t3__t3_thread_launch",
+                                                                            "input": args}]}}]))
+            await settle_all()
+            if len(c.strike_notes) != (who == "main"):
+                return f"a {who} launch with a Closes line was told {len(c.strike_notes)} times: {c.strike_notes}"
+
+        async def loose_twin(model):  # A failed call under a held id with other input is a second call, not a twin.
+            await send(model, "mcp", ["1"], call_id="X")
+            args = {"threadId": T, "message": "Other words.", "mode": "auto", "environmentId": "env-oak"}
+            await _walk_agent(c, born_failed("mcp__t3__t3_thread_send", args, "X"))
+            await _walk_agent(c, answered(landed_in(T, count[0]), "X"))
+            await settle_all()
+            model["sends"].clear()
+            if not said("Two calls used the one id X"):
+                return f"a second call that looked like a twin was not told: {c.strike_notes}"
+
+        async def outlived(model):  # A call that ran past its turn ends with its late result: its id is free again.
+            await send(model, "mcp", ["1"], call_id="R")
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": "",
+                                        "terminal_reason": "completed", "running": ["R"]}]))
+            await settle_all()
+            await outcome(model, 0, "land")
+            model["seen"].clear()
+            await send(model, "mcp", ["2"], call_id="R")
+            await outcome(model, 0, "land")
+            if c.strike_notes:
+                return f"the id of a call that ended after its turn was still taken: {c.strike_notes}"
+
+        def sub_call(call_id):  # A subagent's send under call_id, with no Closes line.
+            return iter([{"type": "assistant", "parent_tool_use_id": "agent-1", "message": {"content": [
+                {"type": "tool_use", "id": call_id, "name": "mcp__t3__t3_thread_send",
+                 "input": {"threadId": T, "environmentId": "env-oak", "message": "Sub work."}}]}}])
+
+        async def sub_collision(model, order):  # A subagent's call and the main agent's under one id: nothing closes.
+            if order == "subagent first":
+                owner_turn()
+                await _walk_agent(c, sub_call("Z"))
+                model["seen"].add("Z")
+            await send(model, "mcp", ["1"], owner=None if order == "subagent first" else True, call_id="Z")
+            if order == "main first":
+                await _walk_agent(c, sub_call("Z"))
+            if order == "subagent's result":  # The subagent's result under the main call's id, then the main one's.
+                await _walk_agent(c, iter([{"type": "user", "parent_tool_use_id": "agent-1", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "Z", "content": json.dumps(landed_in(T, count[0])),
+                     "is_error": False}]}}]))
+            await _walk_agent(c, answered(landed_in(T, count[0]), "Z"))
+            await settle_all()
+            model["sends"].clear()
+            if not said("Two calls used the one id Z"):
+                return f"a subagent's call under the main agent's id was not told: {c.strike_notes}"
+
+        async def landed_nowhere(model):  # A landed result that names no thread cannot show where it landed.
+            await send(model, "mcp", ["1"])
+            sent = model["sends"].pop(0)
+            await _walk_agent(c, answered({"messageId": "m-nowhere", "delivery": "started"}, sent["call"]))
+            await settle_all()
+            if not said("its result did not name its thread, so Rook could not confirm where"):
+                return f"a result that names no thread was not told: {c.strike_notes}"
+
+        async def ordinary(model):  # The everyday send: no environmentId, to a local thread whose item the watcher filed.
+            found = await c.capture_item("decision", "Pick the local option?", {
+                "machine": watch.local_machine(), "thread": T, "run": "run:t:local"})
+            model["asks"]["o"] = {"id": found["id"], "words": found["summary"], "how": None}
+            await send(model, "mcp", ["o"], env=None)
+            await outcome(model, 0, "land")
+            mark(model, "o", "handoff")
+            if watch.machine_for(None) != watch.local_machine():
+                return "a send with no environmentId is not the local machine's"
+
+        async def added_by_hand(model):  # An item Rook adds with mailbox add, as the skill says, closes by its send.
+            with contextlib.redirect_stdout(out := io.StringIO()):
+                relay.mailbox_command(["add", "--kind", "decision", "--machine", "oak", "--thread", T, "--summary",
+                                       "Walk: Pick the added option?"])
+            item = mailbox.get(out.getvalue().split()[-1])
+            model["asks"]["m"] = {"id": item["id"], "words": item["summary"], "how": None}
+            await send(model, "mcp", ["m"])
+            await outcome(model, 0, "land")
+            mark(model, "m", "handoff")
+
+        async def quiet_shells(model):  # Commands that only mention a Closes line, and a subagent's send: no note.
+            owner_turn()
+            closes = closes_one(model)
+            for command in (f'grep -rn "{closes}" skills/', f'git log --grep "{closes}"',
+                            f"cat <<'EOF'\nDocs: end a send with {closes}\nEOF"):
+                count[0] += 1
+                await _walk_agent(c, call("Bash", {"command": command}, f"q{count[0]}"))
+            count[0] += 1
+            await _walk_agent(c, iter([{"type": "assistant", "parent_tool_use_id": "agent-1", "message": {
+                "content": [{"type": "tool_use", "id": f"q{count[0]}", "name": "Bash", "input": {
+                    "command": f"t3 thread send {T} - <<'B'\n{ANSWER}\n{closes}\nB"}}]}}]))
+            await settle_all()
+            if c.strike_notes:
+                return f"a command that sends nothing, or a subagent's, got a note: {c.strike_notes}"
+        def told_shared(call_id):
+            return len([note for note in c.strike_notes if f"Two calls used the one id {call_id}" in note]) == 1
+
+        async def tool_first(model, name, args, send_first):
+            """A call of a tool that is no tracked send starts under X; then a named send under X. Their results come in
+            either order: neither closes anything, and one note says the id was shared."""
+            n = count[0]
+            await other_call(model, name, args, "X")
+            await send(model, "mcp", ["1"], owner=None if c.pending_turns else True, call_id="X")
+            model["sends"].clear()
+            first, second = (landed_in(T, n), landed_in(T, n + 1))
+            for result in ((first, second) if send_first else (second, first)):
+                await _walk_agent(c, answered(result, "X"))
+            await settle_all()
+            if not told_shared("X"):
+                return f"a shared id was not told once: {c.strike_notes}"
+
+        async def unnamed_then_named(model):  # An unnamed send ends under X; a named one reuses X; a late result comes.
+            owner_turn()
+            await other_call(model, "mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak",
+                                                                "message": "No names."}, "X", landed_in(T, 1))
+            await send(model, "mcp", ["1"], owner=None, call_id="X")
+            model["sends"].clear()
+            await _walk_agent(c, answered(landed_in(T, 2), "X"))  # A late or doubled result under X.
+            await settle_all()
+            if not told_shared("X"):
+                return f"a reused id was not told once: {c.strike_notes}"
+
+        async def next_turn(model, how):  # A named send's id, used again in the next turn after it ends: it closes.
+            await send(model, "mcp", ["1"], call_id="X")
+            model["sends"].clear()
+            if how == "stop":
+                c.interrupt()
+            elif how == "exit":  # The agent process ends: the real read_agent with an empty stream.
+                async def nothing_more(_):
+                    return
+                    yield
+                c.harness.read = nothing_more
+                await c.read_agent()
+            else:  # A new agent starts: launch_agent's first step, which is all of it that runs here.
+                first = ast.parse(textwrap.dedent(inspect.getsource(Companion.launch_agent))).body[0].body[0]
+                if ast.unparse(first) != "self.names_unanswered()":
+                    return "launch_agent does not start with an empty ledger"
+                c.names_unanswered()
+            await settle_all()
+            model["seen"].clear()
+            c.strike_notes = []
+            await send(model, "mcp", ["2"], call_id="X")
+            await outcome(model, 0, "land")
+            await settle_all()
+            mark(model, "2", "handoff")
+            if said("Two calls used"):
+                return f"an id of an ended turn was called shared: {c.strike_notes}"
+
+        async def steered_pi(model):  # Pi settles a steered turn alone: the owner's own turn still runs, and closes.
+            owner_turn()
+            c.latest_turn = "walk-steered-settled"  # The steered turn, settled; the owner's first turn still pending.
+            await send(model, "mcp", ["1"], owner=None)
+            await outcome(model, 0, "land")
+            mark(model, "1", "handoff")
+
+        async def subagent_send(model):  # A subagent's named send holds nothing: only the main agent's own call does.
+            owner_turn()
+            text = message(["1"], model, "mcp")
+            await _walk_agent(c, iter([{"type": "assistant", "parent_tool_use_id": "agent-1", "message": {"content": [
+                {"type": "tool_use", "id": "sub-1", "name": "mcp__t3__t3_thread_send",
+                 "input": {"threadId": T, "environmentId": "env-oak", "message": text}}]}}]),
+                answered(landed_in(T, count[0]), "sub-1"))
+            await settle_all()
+
+        async def strike_no_thread(model):  # strike with no thread refuses every item, with its reason.
+            found = mailbox.strike([model["asks"]["1"]["id"]], "oak", None, "Yes.")
+            if found != {model["asks"]["1"]["id"]: "no send thread"}:
+                return f"strike with no thread did not refuse: {found}"
+
+        async def focus_bad_row(model):  # The focus-ended account's list shows a bad row by its id, and goes on.
+            bad = {"id": "mb-bad1", "kind": "review", "state": "open", "summary": "A held update", "created": "soon",
+                   "machine": "oak", "thread": T}
+            good = mailbox.get(model["asks"]["1"]["id"])
+            lines = item_lines([bad, good], clock[0])
+            if "[id mb-bad1] This item could not be shown here" not in lines or good["summary"] not in lines:
+                return f"the focus-ended account's list broke on a bad row: {lines}"
+        CASES = {
+            "two sends, different asks": lambda m: two_sends(m, "2"),
+            "two sends, the same ask": lambda m: two_sends(m, "1"),
+            "a stop before the result, then two starts": stop_before_result,
+            "a strike that cannot write": write_fails,
+            "a send again under a failed key": resend,
+            "a row the pass cannot split": unsplittable,
+            "an event steered into the owner's turn": lambda m: turn_of(m, ("watch", "spoken")),
+            "the owner's turn steered by an event": lambda m: turn_of(m, ("spoken", "watch"), ("2",)),
+            "a resubmitted owner's turn": resubmitted,
+            "a test turn": lambda m: turn_of(m, ("test",), closes=False),
+            "a send after the owner's turn ended": after_result,
+            "a bold Closes line": lambda m: decorated(m, "**Closes: {}**"),
+            "a listed Closes line": lambda m: decorated(m, "- Closes: {}"),
+            "a quoted Closes line": lambda m: decorated(m, "> Closes: {}"),
+            "a Closes line in a code fence": lambda m: decorated(m, "```\nCloses: {}\n```"),
+            "a Closes line above a sign-off": lambda m: decorated(m, "Closes: {}\nThanks."),
+            "a Closes line with no colon": lambda m: decorated(m, "Closes {}"),
+            "a relay.py handoff": by_relay,
+            "a t3 send by a pipe": by_pipe,
+            "an unknown outcome": vague,
+            "a named pull request": pull_request,
+            "an ask on the other machine": other_machine,
+            "a printed handoff that quotes the owner": lambda m: printed(m, True),
+            "a printed handoff with no words of the owner": lambda m: printed(m, False),
+            "an unknown send a day old, found in T3 at a start": old_unknown,
+            "a send a stop cut short": cut_short,
+            "a send under a key that landed": landed_key,
+            "no record of sends": no_record,
+            "words that mention closing": in_passing,
+            "a printed handoff with --print on its next line": printed_on_next_line,
+            "a t3 thread start": thread_start,
+            "1a a missing key, then Rook's own send": lambda m: reuse(m, "missing", "own"),
+            "1b a missing key, then the owner's send naming nothing": lambda m: reuse(m, "missing", "nothing"),
+            "1c a missing send, then its words in Rook's own turn": missing_then_same_words,
+            "2 a printed handoff's row, then its words under another key": printed_then_other_key,
+            "5 a landed key sent again, its outcome unknown": landed_key_unknown,
+            "6 a t3 send with an empty error": cli_empty_error,
+            "two sends in flight with a fail, an unknown, starts and Rook's own": two_in_flight,
+            "4 a stacked row with a number for an ask": number_ask,
+            "7b a printed brief under a new key": printed_new_key,
+            "a row whose later time is no number": no_number_time,
+            "reviewer trace 1": trace_one,
+            "reviewer trace 2": trace_two,
+            "the agent's turn ends before a send's result": turn_ends_first,
+            "two sends in one command, the first failing": lambda m: one_command(m, (
+                f"t3 thread send {T} - --json <<'A'\n{ANSWER}\n{closes_one(m)}\nA\n"
+                f"t3 thread send {U} - --json <<'B'\nOther words.\nB")),
+            "inline words, then a heredoc fed to cat": lambda m: one_command(m, (
+                f"t3 thread send {T} \"inline words\" --json\ncat <<'X'\n{closes_one(m)}\nX")),
+            "a command after the send that fails": lambda m: one_command(m, (
+                f"t3 thread send {T} - --json <<'A'\n{ANSWER}\n{closes_one(m)}\nA\nfalse"), failed=True),
+            "a relay.py handoff that mentions t3 thread": wrong_notes,
+            "calls that cannot close items": no_close_calls,
+            "a note waits for the owner's own turn": waits_for_owner,
+            **{f"a call takes a named send's id: {shape}": (lambda shape: lambda m: id_taken(m, shape))(shape)
+               for shape in ("send", "launch", "respond", "other", "named")},
+            "A starts, B starts, A's result, B's result, under one id": lambda m: id_taken(m, "named", True),
+            "a landed result that names no thread": landed_nowhere,
+            "the ordinary send, with no environmentId": ordinary,
+            "an item added with mailbox add": added_by_hand,
+            "commands that only mention a Closes line, and a subagent's send": quiet_shells,
+            "attachments first under one id, then a named send; its result first": lambda m: tool_first(
+                m, "mcp__t3__t3_thread_send_attachments", {"threadId": T, "message": "Files."}, True),
+            "attachments first under one id, then a named send; theirs first": lambda m: tool_first(
+                m, "mcp__t3__t3_thread_send_attachments", {"threadId": T, "message": "Files."}, False),
+            "Read first under one id, then a named send": lambda m: tool_first(m, "Read", {"file_path": "/tmp/x"}, True),
+            "an unnamed send ends, a named one reuses its id, a late result": unnamed_then_named,
+            "an id used again in the next turn, after a stop": lambda m: next_turn(m, "stop"),
+            "an id used again in the next turn, after the agent exits": lambda m: next_turn(m, "exit"),
+            "an id used again in the next turn, after a new agent starts": lambda m: next_turn(m, "launch"),
+            "Pi settles a steered turn alone": steered_pi,
+            "a subagent's named send": subagent_send,
+            "strike with no thread": strike_no_thread,
+            "the focus-ended account with a bad row": focus_bad_row,
+            "a result that names another thread": other_thread_result,
+            "a send to an unknown machine": unknown_machine,
+            "a thread-less item named": threadless,
+            "shell commands in several shapes": shell_shapes,
+            "a note queued as a turn takes the notes": note_race,
+            "Antigravity's declined call, then its twin": lambda m: declined_twin(m, False),
+            "Antigravity's twin, then the declined call's result": lambda m: declined_twin(m, True),
+            "the next agent turn reuses an id while the owner's next request waits": renumbered,
+            "Pi settles a steered turn alone while a named send runs": lambda m: still_running(m, "pi"),
+            "agy ends its turn while a named send runs": lambda m: still_running(m, "agy"),
+            "a subagent's call, then the main agent's, under one id": lambda m: sub_collision(m, "subagent first"),
+            "the main agent's call, then a subagent's, under one id": lambda m: sub_collision(m, "main first"),
+            "a subagent's result under the main agent's call id": lambda m: sub_collision(m, "subagent's result"),
+            "tools that cannot close, each with its declined twin": twin_notes,
+            "a subagent's launch with a project and a Closes line": lambda m: launch_notes(m, "subagent"),
+            "a scratch launch of the main agent with a Closes line": lambda m: launch_notes(m, "main"),
+            "a failed call under a held id with other input": loose_twin,
+            "a call that ran past its turn, then its id in the next turn": outlived,
+            **{f"3 a reused {prior} key, then {variant}": (lambda prior, variant: lambda m: reuse(m, prior, variant))(
+                prior, variant) for prior in ("landed", "failed", "missing", "unknown", "pending", "superseded",
+                                              "pruned") for variant in ("owner", "nothing", "own")},
+        }
+        expected = {"an event steered into the owner's turn": ["1"], "the owner's turn steered by an event": ["2"],
+                    "a resubmitted owner's turn": ["1"], "a send again under a failed key": ["1"],
+                    "two sends, different asks": ["1", "2"], "two sends, the same ask": ["1"],
+                    "a send under a key that landed": ["1", "2"], "no record of sends": ["1"]}
+        for name, case in CASES.items():
+            model = restore(start)
+            for key in ("s", "p", "f", "r", "o", "m"):
+                model["asks"].pop(key, None)
+            c.pending_turns, c.matt_turn = set(), False
+            count[0] += 1
+            found = len(problems)
+            try:
+                failed = await case(model)
+            except Exception as exc:  # A case whose fix is missing may break the mailbox outright.
+                failed = f"it raised {type(exc).__name__}: {exc}"
+            if failed:
+                problems.append((name, failed))
+            for ask in expected.get(name, ()):
+                model["asks"][ask]["how"] = "handoff"
+            if name in expected:
+                model["due"] = []
+            try:
+                check(model, {})
+            except Exception as exc:
+                problems.append((name, f"the check raised {type(exc).__name__}: {exc}"))
+            problems[found:] = [p if p[0] == name else (name, *p) for p in problems[found:]]
+            if c.pending_turns:
+                await result_now()
+            c.strike_notes = []
+        return problems, states, steps[0], time.monotonic() - began
+    finally:
+        time.time = real_time
+
+
+async def _id_walk(c, flush, depth):
+    """A second search, with ONE call id for every call, so every pair of calls collides. The real read_stream runs on
+    a scratch mailbox through every order of these steps, breadth-first to depth: a plain send, a named send, a Read, a
+    declined call's exact twin and a failed call that is not one, a subagent's send and a stray subagent result, each
+    open call's result (landed in its thread, failed, or landed in another), the three kinds of turn end, a stop, and
+    a switch between the owner's turn and another. A small model holds the truth: whether a named call of the owner's
+    running turn got its own result, landed in its thread. After every step no item is closed unless it did.
+    Return (problems, states, steps, seconds)."""
+    import contextlib
+    import copy
+    import sqlite3
+    from collections import deque
+    T, U, R, began = "mcp:idwalk-t", "mcp:idwalk-u", "R", time.monotonic()
+    problems, steps = [], 0
+    item = (await c.capture_item("decision", "Id walk asks: ship it?", {"machine": "oak", "thread": T,
+                                                                        "run": "run:idwalk:1"}))["id"]
+    calls = {"plain": ("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak", "message": "Work."}),
+             "named": ("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak",
+                                                   "message": f"Go.\n\nCloses: {item}"}),
+             "read": ("Read", {"file_path": "/tmp/idwalk"}),
+             "sub": ("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak", "message": "Sub work."}),
+             "loose": ("mcp__t3__t3_thread_send", {"threadId": T, "environmentId": "env-oak", "message": "Other."})}
+
+    def use(name, args, parent=None, status=None):
+        return iter([{"type": "assistant", "parent_tool_use_id": parent, "message": {"content": [
+            {"type": "tool_use", "id": R, "name": name, "input": args, **({"status": status} if status else {})}]}}])
+
+    def result(outcome, parent=None):
+        content = ("T3 refused the send." if outcome == "fail" else json.dumps(
+            {"threadId": U if outcome == "other" else T, "messageId": "m-1", "runId": "run:ordinal:9",
+             "delivery": "started"}))
+        return iter([{"type": "user", "parent_tool_use_id": parent, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": R, "content": content, "is_error": outcome == "fail"}]}}])
+
+    # Only a close changes the items, and every state the search goes on from has none: the rows are put back after
+    # a close. The send journal is left as it goes, since nothing in it closes an item.
+    reader = sqlite3.connect(mailbox.MAILBOX, isolation_level=None)
+    items = reader.execute("SELECT * FROM items ORDER BY 1").fetchall()
+    dirty = [False]
+
+    def put_items():
+        with contextlib.closing(sqlite3.connect(mailbox.MAILBOX, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM items")
+            db.executemany(f"INSERT INTO items VALUES ({', '.join('?' * len(items[0]))})", items)
+            db.execute("COMMIT")
+
+    def snapshot(model):
+        return (dict(c.delegating), dict(c.ids_seen), dict(c.ids_shared),
+                c.latest_turn, set(c.pending_turns), c.matt_turn, copy.deepcopy(model))
+
+    def restore(snap):
+        delegating, seen, shared, latest, pending, owner, model = snap
+        if dirty[0]:
+            put_items()
+            dirty[0] = False
+        c.delegating, c.ids_seen, c.ids_shared = dict(delegating), dict(seen), dict(shared)
+        c.latest_turn, c.pending_turns, c.matt_turn, c.strike_notes = latest, set(pending), owner, []
+        return copy.deepcopy(model)
+
+    def closed():
+        shut = reader.execute("SELECT state FROM items WHERE id = ?", (item,)).fetchone()[0] in mailbox.CLOSED_STATES
+        dirty[0] = dirty[0] or shut
+        return shut
+
+    def key_of(model):
+        return (repr(model), repr(sorted(c.ids_seen.items(), key=repr)), repr(sorted(c.ids_shared.items())),
+                repr(c.delegating.get(R)), c.matt_turn, tuple(sorted(c.pending_turns)))
+
+    async def event(ev, model):
+        """Run one step on the real code and on the model. False when it does not apply now."""
+        kind, opened = ev[0], model["open"]
+        if kind == "start":
+            if len(opened) >= 2:  # Two calls open at once are enough to collide.
+                return False
+            name, args = calls[ev[1]]
+            await _walk_agent(c, use(name, args, parent="agent-1" if ev[1] == "sub" else None))
+            opened.append((ev[1], ev[1] == "named" and c.matt_turn and bool(c.pending_turns)))
+            if ev[1] != "sub":
+                model["last"] = ev[1]
+        elif kind == "twin":  # The exact twin of the last main call: the same call told again, born failed.
+            if not model["last"]:
+                return False
+            await _walk_agent(c, use(*calls[model["last"]], status="failed"))
+        elif kind == "loose":  # A failed call under the id that is no twin: it never gets a result.
+            await _walk_agent(c, use(*calls["loose"], status="failed"))
+        elif kind == "stray":  # A subagent's result with no subagent call open.
+            await _walk_agent(c, result("land", parent="agent-1"))
+        elif kind == "answer":
+            if ev[1] >= len(opened):
+                return False
+            what, owned = opened.pop(ev[1])
+            await _walk_agent(c, result(ev[2], parent="agent-1" if what == "sub" else None))
+            if what == "named" and owned and ev[2] == "land":  # Its own result, landed in its own thread.
+                model["landed"] = True
+        elif kind == "end":  # The oldest pending turn completes. Claude Code's and Codex's end every main call.
+            if not c.pending_turns:
+                return False
+            more = {"turn_goes_on": True} if ev[1] == "pi" else {"running": [R] if any(
+                what != "sub" for what, _ in opened) else []} if ev[1] == "agy" else {}
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": sorted(c.pending_turns)[:1],
+                                        "result": "Done.", "terminal_reason": "completed", **more}]))
+            if ev[1] == "normal":
+                model["open"] = [call for call in opened if call[0] == "sub"]
+        elif kind == "stop":
+            c.interrupt()
+            model["open"] = []
+        elif kind == "switch":  # The owner's turn and another one, such as Rook's own, take turns.
+            c.matt_turn = not c.matt_turn
+            c.pending_turns = c.pending_turns or {"idwalk-c"}
+            c.latest_turn = max(c.pending_turns)
+        flush(c)  # A close runs on the record's worker: it has landed now.
+        return True
+
+    events = ([("start", k) for k in ("plain", "named", "read", "sub")] + [("twin",), ("loose",), ("stray",)]
+              + [("answer", n, o) for n in range(2) for o in ("land", "fail", "other")]
+              + [("end", k) for k in ("normal", "pi", "agy")] + [("stop",), ("switch",)])
+    c.latest_turn, c.pending_turns, c.matt_turn = "idwalk-b", {"idwalk-a", "idwalk-b"}, True  # A second one queued.
+    c.ids_seen, c.ids_shared = {}, {}
+    model0 = {"open": [], "last": None, "landed": False}
+    start = (snapshot(model0), ())
+    seen = {key_of(model0)}
+    queue = deque([start])
+    while queue:
+        snap, path = queue.popleft()
+        if len(path) >= depth:
+            continue
+        for ev in events:
+            model = restore(snap)
+            if not await event(ev, model):
+                continue
+            steps += 1
+            shut = closed()
+            if model["landed"]:  # The item may close now, so nothing after this step can break the rule.
+                continue
+            if shut:
+                problems.append(("an item closed though no named call of the owner's turn landed", path + (ev,)))
+                continue
+            if (key := key_of(model)) not in seen:
+                seen.add(key)
+                queue.append((snapshot(model), path + (ev,)))
+    reader.close()
+    return problems, len(seen), steps, time.monotonic() - began
+
+
+async def _walk_agent(c, *steps):
+    """One stretch of the agent's stream, read by the real read_stream."""
+    async def read(_):
+        for step in steps:
+            for message in step:
+                yield message
+    c.harness.read = read
+    await c.read_stream()
 
 
 def check_journal():
@@ -8564,6 +10069,27 @@ def check_journal():
         c.journal.write("UPDATE sends SET at = at - ?", (journal.SEND_RETRY_SECONDS + 60,))
         c = await restart(c)
         assert sends(c)[stop_key]["outcome"] == "unknown" and "could not check" not in await report(c)
+        # A named send across real starts: Rook stops before the send's result. A start cannot read T3, and the next
+        # finds the send there and settles it as landed. Nothing it named closes: a close comes only from the call's
+        # own result, and nothing about names outlives the process.
+        fresh("named-close")
+        c = await start()
+        sent_before = (fake / "sent.log").read_text() if (fake / "sent.log").exists() else ""
+        named = mailbox.observe("decision", "Thread r: Ship it?", machine="oak", thread="thread-r", run="r1")
+        await c.submit("Ship it.", source="spoken")
+        shipped = f"Ship it.\nCloses: {named['id']}"
+        await agent(c, call("mcp__t3__t3_thread_send", {"threadId": "thread-r", "environmentId": "env-oak",
+                                                        "message": shipped}))
+        ship_key = f"call:{c.session}:thread-r:s1"
+        assert "closes" not in sends(c)[ship_key].keys()  # The send journal holds no names.
+        t3_down()
+        c = await restart(c)
+        t3_shows("An older message.", shipped)
+        c = await restart(c)
+        assert sends(c)[ship_key]["outcome"] == "landed", sends(c)[ship_key]  # The journal settles it, as on dev.
+        c = await restart(c)
+        assert mailbox.get(named["id"])["state"] == "open", mailbox.get(named["id"])  # A start closes nothing.
+        assert ((fake / "sent.log").read_text() if (fake / "sent.log").exists() else "") == sent_before  # Never sent again.
         assert not (fake / "sent.log").exists()  # Nothing in this check sent anything again.
         # A command-line send that did not land is never offered as safe to send again, and --again refuses its key
         # and a handoff told unknown. The fallback supersedes the row --print wrote for the same work.
@@ -9112,6 +10638,20 @@ def check_journal():
         assert all(text.count(part) == 1 for part in told), text
         assert [text.index(part) for part in told] == sorted(text.index(part) for part in told), text
         assert len(text) < 4000, len(text)
+        # The life of mailbox items: filing, single asks, later, the named close tied to a landed send, and starts.
+        fresh("item-walk")
+        c = await start()
+        problems, states, steps, seconds = await _item_walk(c, call, answered, t3_shows, t3_down, flush, 3)
+        assert not problems, "\n".join(map(str, problems[:8]))
+        print(f"Item walk: {states} states, {steps} steps, {seconds:.1f} s.")
+        stop(c)
+        # Every call under one id: no order of calls, results, turn ends or stops closes an item wrongly.
+        fresh("id-walk")
+        c = await start()
+        problems, states, steps, seconds = await _id_walk(c, flush, 6)
+        assert not problems, f"{len(problems)} problems:\n" + "\n".join(map(str, problems))
+        print(f"Id walk: depth 6, {states} states, {steps} steps, {seconds:.1f} s.")
+        stop(c)
         # The acceptance write is cheap: the added delay from transcript to agent over 200 turns.
         if measure := os.environ.get("ROOK_JOURNAL_MEASURE"):
             fresh_measure = Path(measure) / "mailbox.db"

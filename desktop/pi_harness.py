@@ -330,7 +330,8 @@ class Pi(Harness):
             elif uuid in self.steered:  # A steer alone: the running turn goes on.
                 self.steered.remove(uuid)
                 yield {"type": "result", "user_message_uuids": [uuid], "result": problem or "", "is_error": bool(problem),
-                       "terminal_reason": "error" if problem else "completed", "errors": [problem] if problem else []}
+                       "terminal_reason": "error" if problem else "completed", "errors": [problem] if problem else [],
+                       "turn_goes_on": True}  # The agent's turn has not ended: its calls still run.
         elif kind == "extension_ui_request":
             yield from self.dialog(event)
         elif kind == "extension_error":

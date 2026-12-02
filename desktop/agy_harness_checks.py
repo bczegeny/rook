@@ -527,7 +527,8 @@ def check():
     msgs = asyncio.run(background())
     HELD_QUIET_SECONDS = quiet_saved
     assert msgs[0] == {"type": "result", "user_message_uuids": ["bg", "bg-steer"], "terminal_reason": "completed",
-                       "result": "It runs in the background. Still running.", "is_error": False, "errors": []}, msgs
+                       "result": "It runs in the background. Still running.", "is_error": False, "errors": [],
+                       "running": ["c16"]}, msgs  # The command's result still comes after the turn's.
     assert msgs[1] == {"type": "rook_held", "active": True, "turn": "bg-steer", "tools": ["Bash"]}, msgs
     assert msgs[2]["type"] == "user" and msgs[3] == {"type": "rook_held", "active": False, "turn": "bg-steer"}, msgs
     assert len(msgs) == 4 and not agy.open and not agy.tools and not agy.late_held  # The late answers say nothing.

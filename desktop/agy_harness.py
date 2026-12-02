@@ -621,7 +621,7 @@ class Antigravity(Harness):
         answer, self.answer = self.answer, ""
         yield from self.close_text()
         yield {"type": "result", "user_message_uuids": uuids, "result": answer, "terminal_reason": "completed",
-               "is_error": False, "errors": []}
+               "is_error": False, "errors": [], "running": list(self.tools)}  # Calls whose results still come.
         if self.tools:  # After the result, which clears the turn's notes: this one stays until the command ends.
             self.late_held = uuids[-1]
             yield {"type": "rook_held", "active": True, "turn": uuids[-1], "tools": self.held_tools()}
@@ -964,8 +964,9 @@ class Antigravity(Harness):
             self.tool_names[update.get("toolCallId")] = name
             yield stream("content_block_start", content_block={"type": "tool_use", "id": update.get("toolCallId"),
                                                                "name": name, "input": {}})
+            born = {"status": update["status"]} if update.get("status") in ("completed", "failed") else {}
             yield {"type": "assistant", "parent_tool_use_id": None, "message": {"role": "assistant", "content": [
-                {"type": "tool_use", "id": update.get("toolCallId"), "name": name, "input": tool_input}]}}
+                {"type": "tool_use", "id": update.get("toolCallId"), "name": name, "input": tool_input, **born}]}}
         elif kind == "tool_call_update" and update.get("status") in ("completed", "failed") \
                 and update.get("toolCallId") in self.tools:
             self.tools.discard(update["toolCallId"])

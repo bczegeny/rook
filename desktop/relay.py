@@ -1375,14 +1375,12 @@ def mailbox_command(argv):
                     failed_sources=failed_sources,
                     held_count=held_count,
                     show_all=show_all,
-                    details=True,
                     snoozed_count=snoozed,
                 ))
                 if held_count:  # What else waits, listed without ending the focus.
                     outside = [item for item in all_open if not mailbox.related(item, focus)]
                     print("\nWaiting outside this focus:\n" + "\n".join(
-                        mailbox.format_line(item, now, failed_sources=failed_sources) + mailbox.format_description(item)
-                        for item in outside))
+                        mailbox.format_line_or_unshown(item, now, failed_sources=failed_sources) for item in outside))
             return
 
         if command == "show":
@@ -1561,7 +1559,7 @@ def mailbox_command(argv):
                            if not focus or not mailbox.related(item, focus)]
                 utter("Cleared the focus lock." + ("" if not waiting else
                       f" Give {OWNER} one account of what waited, and the first item that needs {pn('him')}, in this answer.\n\n"
-                      + mailbox.format_list(waiting, now=now, details=True)))
+                      + mailbox.format_list(waiting, now=now)))
                 return
             if sub == "set":
                 if role == "thread":
@@ -1822,7 +1820,7 @@ def held_lines(answer, now, part=None):
 
 def mailbox_line(item, now):
     import mailbox
-    return mailbox.format_line(item, now)
+    return mailbox.format_line_or_unshown(item, now)  # One bad row never ends the command.
 
 
 def status_command(argv):
@@ -3301,7 +3299,8 @@ def handoff_send_line(key, thread, number=None):
     return ((f"This goes to the build thread named {name.capitalize()}. " if name else "")
             + f"When the T3 tools are missing or fail, run handoff again without --print or --work, {again}. Otherwise "
             f"call t3_thread_send with threadId {thread}, " + (f"environmentId {env}, " if env else "")
-            + f"mode auto, everything after this line unchanged, and clientRequestId {key}.")
+            + "mode auto, and everything after this line unchanged but for an added last line that names the mailbox "
+            f"items it answers, such as Closes: mb-1a2b. Use clientRequestId {key}.")
 
 
 def handoff_again(key):
