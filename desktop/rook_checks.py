@@ -4358,15 +4358,42 @@ def check_speech():
             notes.append(await told())
             told_parts = [part for note in notes for part in parts(note) if part]
             assert told_parts == ["Found two errors.", "Both are fixed."], (second_end, notes)
-        # A typed turn while a desk answer still plays, then a cut: the note holds the playing piece, once.
+        # A typed turn while the last reply still plays starts a new reply: a note holds the new reply's pieces only.
         first, = await answered(plan)
         await plays(first, 0)
         await c.submit("Something else.", source="typed")
+        assert not c.reply_said, c.reply_said
+        await worker(id=first, seconds=1.0)  # The last reply's piece plays to its end.
+        c.say(abc, loop=False)
+        c.stop_voice()
+        lines = await told()
+        assert parts(lines) == ("", "", abc), lines
+        # A cut of the last reply's piece after a typed turn makes no note, so the new reply's unplayed answer stands
+        # alone with all its words.
+        first, = await answered("Done.")
+        await plays(first, 0)
+        await c.submit("Run the checks.", source="typed")
         c.stop_voice()
         c.playing.clear()
+        assert c.cut_note is None, c.cut_note
+        await ends_while_talking("Done. Both checks passed.\n\nDetails.")
         lines = await told()
-        assert lines[0].startswith("Your voice was cut off at ") and parts(lines) == ("", plan, ""), lines
-        assert "\n".join(lines).count(plan) == 1, lines
+        assert lines[0].startswith("Your answer came at "), lines
+        assert parts(lines) == ("", "", "Done. Both checks passed."), lines
+        # A failure, then a typed turn while the next piece plays, as a new turn and as a steer: that turn's note tells
+        # the piece. A cut of the piece after it makes no second note.
+        for steer in (False, True):
+            first, second = await answered(plan, abc)
+            await plays(first, 0)
+            await worker(id=first, error="The audio device went away.")
+            await plays(second, 5)
+            if steer:
+                c.pending_turns.add(c.latest_turn)  # The turn still runs.
+            await c.submit("Something else.", source="typed")
+            assert parts(prompts[-1].split("\n"))[1] == f"{plan} Beta two." and not c.reply_said, (steer, prompts[-1])
+            c.stop_voice()
+            c.playing.clear()
+            assert await told() == [], (steer, prompts[-1])
         # The worker closes after a failure in the reply: the failed piece and the one that played keep their parts.
         first, second, third = await answered(plan, abc, last)
         await worker(id=first, event="start")
@@ -4379,6 +4406,28 @@ def check_speech():
         lines = await told()
         assert lines[0].startswith("Your voice failed at "), lines
         assert parts(lines) == (f"{plan} Alpha one.", f"Beta two. {last}", "Gamma three."), lines
+        # A piece queued in the second before Rook clears a closed worker's queue never plays: the next turn says so.
+        voice = asyncio.StreamReader()
+        c.voice = dying = SimpleNamespace(returncode=None, stdout=voice, stdin=c.voice.stdin)
+
+        async def restarted(values):  # A stand-in restart: no real speech worker starts.
+            return SimpleNamespace(returncode=None, stdout=asyncio.StreamReader(), stdin=dying.stdin)
+        c.exit.clear()
+        c.child_died, c.voice_lock, c.voice_settings = (lambda child: True), asyncio.Lock(), {}
+        c.start_voice = restarted
+        reader = asyncio.create_task(c.read_voice(dying))
+        first, = await answered(plan)
+        await worker(id=first, event="start")
+        await worker(id=first, seconds=1.0)
+        voice.feed_eof()
+        for _ in range(5):  # The reader sees the close and waits its moment.
+            await asyncio.sleep(0)
+        c.say(abc, loop=False, packed=True)
+        await reader
+        c.exit.set()
+        lines = await told()
+        assert lines[0].startswith("Your voice failed at ") and parts(lines) == (plan, "", abc), lines
+        assert not c.reply_said, c.reply_said
 
         # 3. Text before a tool call, then a two-sentence final answer.
         c, sent, _, _, _, _, received = make_companion()

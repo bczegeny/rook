@@ -3833,8 +3833,7 @@ class Companion:
                                if owner or self.debug_replay_on else None)
             self.turn_spoken = []
             self.turn_thoughts = []
-            # A new reply. A piece of the last one still playing stays, so a cut of it is still told.
-            self.reply_said = {item: piece for item, piece in self.reply_said.items() if piece[1] is None}
+            self.reply_said = {}  # A new reply: a note holds the pieces of one reply only.
             self.unheard(self.stamp)
             self.stamp = None
         self.first_speech, self.stream_text, self.stream_prefix, self.stream_ended = None, None, None, None
@@ -3968,8 +3967,8 @@ class Companion:
             raise
         if cut:  # The note reached the agent: it goes once.
             self.cut_note = None
-            # A steered reply goes on: the pieces this note told are not told again. One still to end stays.
-            self.reply_said = {item: piece for item, piece in self.reply_said.items() if piece[1] is None}
+            # A steered reply goes on: the pieces this note told are never told again.
+            self.reply_said = {item: piece for item, piece in self.reply_said.items() if item not in cut["said"]}
         silent = (self.latest_turn, given, label, shots, source, once, client, report, startup, time.monotonic())
         if not steer:
             self.silent_turns = [silent]
@@ -5488,6 +5487,7 @@ class Companion:
             # The dead worker never reports its queued items, nor any sent before Rook saw its exit.
             self.voice_id = None
             if self.voice_texts:
+                self.take_cut_note("failed")  # Pieces queued in that moment never play either.
                 self.voice_texts.clear()
                 self.show(None, caption="")
             self.maybe_restore_media_duck()  # Its speech never plays: the video paused for it plays again.
