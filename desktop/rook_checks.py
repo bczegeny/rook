@@ -4228,7 +4228,7 @@ def check_speech():
         # nodes lit as the voice names them, and gone from the logged answer.
         import agy_harness
         agy = agy_harness.Antigravity()
-        agy.first_words, agy.open, agy.texting, agy.answer, agy.abandoned = 0.0, True, False, "", False
+        agy.first_words, agy.open, agy.texting, agy.answer, agy.abandoned, agy.step_ended = 0.0, True, False, "", False, False
         pieces = ("{diag", "ram How a page loads | browser > dns:gl", "obe > server*}\n", "The browser asks DNS. ",
                   "Then the server ", "answers.\n\nDetails.")
         answer = "".join(pieces)
@@ -5046,10 +5046,10 @@ def check_speech():
         speech.PRONUNCIATIONS.parent.mkdir(parents=True, exist_ok=True)
         speech.PRONUNCIATIONS.write_text('{"words": {"nginx": "engine x"}}')
         try:
-            written = "Nginx is lighve."
+            written = "Nginx is lyeve."
             sp, _, _, resp = await stream_answer(written, [written])
             assert [m["text"] for _, m in sp] == [written] and resp["spoken"] == written, (sp, resp)
-            assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lighve."
+            assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lyeve."
         finally:
             speech.PRONUNCIATIONS.unlink()
         # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.
@@ -5058,7 +5058,7 @@ def check_speech():
         c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", journal_down=False,
                           overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=shown_to.append)),
                           journal=SimpleNamespace(answer=lambda turns, text: recorded.append(text)))
-        Companion.show(c, "result", details="It is Lighve now.", level=0.5)
+        Companion.show(c, "result", details="It is Lyeve now.", level=0.5)
         Companion.recorded(c, "answer", (["t1"], "It is lyve now."))
         log_path = STATE / "turns.jsonl"
         assert str(log_path).startswith(CHECK_SCRATCH.name), log_path  # Never the owner's log.
@@ -5068,7 +5068,7 @@ def check_speech():
         assert logged["text"] == "It is live, where I live." and logged["turns"] == ["t1"], logged
         phone = session.PhoneSession.__new__(session.PhoneSession)
         phone.subscribers, phone.publish = [None], lambda event: shown_to.append(event)
-        session.PhoneSession.live(phone, "speech", {"turn": "t1", "text": "Lighve now."})
+        session.PhoneSession.live(phone, "speech", {"turn": "t1", "text": "Lyeve now."})
         assert shown_to[-1].data == {"turn": "t1", "text": "Live now.", "live": True}, shown_to[-1]
         # Text that is not the reply stays as it is: a card's command, the owner's words, and a send's text, which
         # the record hashes to match T3's own copy after a restart.
