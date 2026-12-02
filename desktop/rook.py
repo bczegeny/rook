@@ -3995,6 +3995,8 @@ class Companion:
                 self.frame_sent = None
             elif kind == "result":
                 self.clear_thought_state()
+                if not message.get("turn_goes_on"):  # The agent's turn ended: every call of it is over, but those
+                    self.names_unanswered(message.get("running") or ())  # the agent says still run.
                 completed = message.get("user_message_uuids") or [message.get("user_message_uuid")]
                 if self.cut_waiting:  # The agent answered after the cut: its cancel took, whichever ids it names.
                     self.cut_waiting = frozenset()
@@ -4019,8 +4021,6 @@ class Companion:
                 if completed == [None] and len(self.pending_turns) == 1:
                     completed = list(self.pending_turns)
                     self.pending_turns.clear()
-                if not self.pending_turns:  # The agent is done: a call that named items and gave no result never will.
-                    self.names_unanswered()
                 if self.phone and (self.phone.lines or self.phone.draft_timer) and not self.pending_turns:
                     self.phone.turn_ended()
                 answer = message.get("result") or "\n".join(message.get("errors") or [])
@@ -4209,8 +4209,11 @@ class Companion:
                             and mailbox.CLOSES_ANYWHERE.search(shell)):
                         self.strike_note("A shell command closes nothing, so the Closes line in it closed nothing. Send "
                                          "with the send tool, or close the items with mailbox answer.")
-                    if block.get("type") == "tool_use" and message.get("parent_tool_use_id") is None:
-                        self.see_call(block.get("id"))  # Every call of the turn: an id seen twice is shared.
+                    # Antigravity tells a declined call again, born failed, under its id: the same call, not a second.
+                    twin = block.get("status") in ("completed", "failed") and block.get("id") in getattr(
+                        self, "ids_seen", ())
+                    if block.get("type") == "tool_use" and not twin:
+                        self.see_call(block.get("id"))  # Every call, a subagent's too: an id seen twice is shared.
                     if (block.get("type") == "tool_use" and message.get("parent_tool_use_id") is None
                             and block.get("name") in ("mcp__t3__t3_thread_send_attachments",
                                                       "mcp__t3__t3_pending_request")
@@ -4233,7 +4236,9 @@ class Companion:
                                                   "mcp__t3__t3_pending_request", *ROSTER_TOOLS)
                             or block.get("name") == "Bash" and "t3 thread" in str((block.get("input") or {}).get("command"))):
                         # One record per call: its tool, its input, and the items it named, which die with it.
-                        named = (self.hold_names(block.get("id"), block.get("input"))
+                        held = self.delegating.get(block.get("id")) or ()
+                        named = ((held[2] if len(held) > 2 else None) if twin
+                                 else self.hold_names(block.get("id"), block.get("input"))
                                  if block.get("name") == "mcp__t3__t3_thread_send"
                                  and message.get("parent_tool_use_id") is None else None)
                         self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named)
@@ -4261,7 +4266,9 @@ class Companion:
                                 if outcome[0] == "failed":  # Its draft says the send failed, and a retry takes it.
                                     self.work_job(self.failed_work, key)
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
-                        if named and block.get("tool_use_id") not in getattr(self, "ids_shared", {}):
+                        if named and message.get("parent_tool_use_id") is not None:  # A subagent's, under its id.
+                            self.share_note(block.get("tool_use_id"))
+                        elif named and block.get("tool_use_id") not in getattr(self, "ids_shared", {}):
                             self.close_named(named, call, block.get("content"), block.get("is_error"))
                         if roster := getattr(self, "roster", None):  # Stand-ins in the checks may have none.
                             watch.note_tool(roster, *call, block.get("content"), block.get("is_error"))
@@ -8041,10 +8048,10 @@ class Companion:
         return None
 
     def see_call(self, call_id):
-        """The turn's ledger, for every call of the main agent as it starts, whatever its tool. An id seen before in
-        the turn, still open or ended, is shared for the rest of the turn: no result under it can be told apart, so a
-        record under it loses its names, as on dev it keeps the rest, and no call under it holds names. One note says
-        so, once the id carries names."""
+        """The turn's ledger, for every call as it starts, the main agent's or a subagent's, whatever its tool. An id
+        seen before in the turn, still open or ended, is shared for the rest of the turn: no result under it can be
+        told apart, so a record under it loses its names, as on dev it keeps the rest, and no call under it holds
+        names. One note says so, once the id carries names."""
         seen, shared = self.__dict__.setdefault("ids_seen", set()), self.__dict__.setdefault("ids_shared", {})
         if call_id is None:
             return
@@ -8059,7 +8066,7 @@ class Companion:
                 self.share_note(call_id)
 
     def share_note(self, call_id):
-        self.ids_shared[call_id] = True
+        self.__dict__.setdefault("ids_shared", {})[call_id] = True
         self.strike_note(f"Two calls used the one id {call_id}, so Rook cannot tell which result belongs to which, and "
                          "nothing they named closed. If a send did land, close its items with mailbox answer.")
 
@@ -8082,14 +8089,15 @@ class Companion:
                              + f", so {', '.join(closes['ids'])} stay open. If the send did land, close them with "
                              "mailbox answer.")
 
-    def names_unanswered(self):
-        """The turn's ledger ends: as the owner's turn completes, at a stop, as the agent process exits, and as a new
-        agent starts. Calls that named items and got no result lose their names, and their items stay open. The seen
-        and shared ids are forgotten. dev's own records in delegating stay as they are."""
+    def names_unanswered(self, running=()):
+        """The turn's ledger ends: at every end of an agent turn, at a stop, as the agent process exits, and as a new
+        agent starts. Calls that named items and got no result lose their names, and their items stay open, except a
+        call the agent says still runs (running): it keeps its names and its id stays seen. Other ids are forgotten.
+        dev's own records in delegating stay as they are."""
         records = getattr(self, "delegating", {})  # Stand-ins in the checks may have none.
-        self.ids_seen, self.ids_shared = set(), {}
+        self.ids_seen, self.ids_shared = set(running), {}
         for call_id, record in list(records.items()):
-            if len(record) > 2 and record[2]:
+            if len(record) > 2 and record[2] and call_id not in self.ids_seen:
                 thread, _, closes = record[2]
                 records[call_id] = record[:2] + (None,)
                 self.strike_note(f"Your send to thread {thread} gave no result, so {', '.join(closes['ids'])} stay "
