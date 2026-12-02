@@ -130,8 +130,10 @@ def command_head(command):
             rest = words[1:]
             while rest and rest[0].startswith("-"):
                 flag, rest = rest[0], rest[1:]
-                if flag in ("-", "--") and program != "env":  # A script read from stdin, or the end of the options.
-                    rest = rest if flag == "--" else []
+                if flag == "--":  # The end of the options: the next word is the program.
+                    break
+                if flag == "-" and program != "env":  # A script read from stdin. To env, - empties the environment.
+                    rest = []
                     break
                 if flag.startswith("--"):
                     rest = rest[1:] if flag in long_value else rest
@@ -143,6 +145,8 @@ def command_head(command):
                     if letter in value:  # Its value is the rest of the word, or the next word.
                         rest = rest[1:] if at == len(flag) - 1 else rest
                         break
+            if rest and rest[0][:1] in tuple("|&;<>()"):  # Shell syntax, not a program: the runner is the head.
+                rest = []
             words = rest or words[:1]
             if program != "env" or not rest:
                 break
@@ -620,7 +624,11 @@ def check():
                           ("python3 -mpytest -q", "python3 -m pytest"), ("env --unset FOO git status", "git status"),
                           ("cd -P /tmp && git status", "git status"), ("env - FOO=1 git log", "git log"),
                           ("bash -lc 'make'", "bash -c"), ("python3 -Wignore x.py", "x.py"), ("python3 -m", "python3 -m"),
-                          ("-", "-"), ("env -", "env"), ("cd /x &&", "")):
+                          ("-", "-"), ("env -", "env"), ("cd /x &&", ""), ("python3 <<", "python3"),
+                          ("bash <<", "bash"), ("sh <<", "sh"), ("python3 -u <<", "python3"), ("bash -e <<", "bash"),
+                          ("bash -s <<", "bash"), ("env | grep PATH", "env"), ("python3 < script.py", "python3"),
+                          ("env -- --help", "--help"), ("env -- -u FOO git status", "-u FOO git status"), ("env - git log", "git log"),
+                          ("bash ''", ""), ("env ''", "")):
         assert command_head(command) == head, (command, command_head(command), head)
     import doctest
     runner = doctest.DocTestRunner()
