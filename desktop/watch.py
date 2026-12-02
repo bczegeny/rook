@@ -1156,6 +1156,7 @@ class Watcher:
         runs. A Herdr event wakes it to read only the panes it named, and the poll keeps its own times. This one loop
         does every read, so two reads of one pane never run at once: an event during a read makes one more read after."""
         loop, full = asyncio.get_running_loop(), True
+        asyncio.current_task().add_done_callback(lambda _: self.stream and self.stream.cancel())  # It ends with the loop.
         while True:
             self.wake.clear()
             self.pushed.clear()
@@ -1176,7 +1177,8 @@ class Watcher:
             finally:
                 for waiting in woken:
                     waiting.cancel()
-            full = self.wake.is_set() or not self.pushed.is_set()
+            # A poll that is due runs in full, however many events come: they never hold it off.
+            full = self.wake.is_set() or not self.pushed.is_set() or loop.time() >= due
 
     def push(self, pane=None):
         """Read a watched pane of this machine's Herdr at once, or every one when pane is None."""

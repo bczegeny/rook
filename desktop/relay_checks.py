@@ -2171,6 +2171,7 @@ def check_herdr():
                     assert not overlaps and len(told) == 1, (overlaps, told)
                     # A heard finish ends the watch and its subscription; a new watch subscribes again with its pane.
                     told.pop()[1]()
+                    await until(lambda: watcher.stream is None and streams[-1].is_closing())
                     fake(machines={"local": {"eb": agent("eb", "working", 3, "claude")}})
                     watcher.add("herdr:eb", here, "eb")
                     await until(lambda: asked[-1:] == [["w1:eb"]] and reads.count("herdr:eb") == 2 and not active)
@@ -2204,10 +2205,31 @@ def check_herdr():
                     assert asked[-1] == ["w1:eb", "w1:ec"], asked
                     await asyncio.sleep(0.3)
                     assert len(asked) == opened + 1, asked
+                    # A steady flow of events never holds a poll off past its time: a saved machine's watch, which
+                    # only the poll reads, is still read at each poll. The stream ends when the loop does.
+                    loop_task.cancel()
+                    refuse.clear()
+                    flood = counted("flood")
+                    flood.poll_seconds = lambda: 0.5
+                    fake(machines={"local": {"es": agent("es", "working", 3, "claude")},
+                                   "far": {"fs": agent("fs", "working", 3, "claude")}}, saved=[{"id": "m1", "label": "far"}])
+                    flood.add("herdr:es", here, "es")
+                    flood.add("herdr:far/fs", here, "fs")
+                    opened = len(asked)
+                    loop_task = asyncio.ensure_future(flood.run())
+                    await until(lambda: len(asked) == opened + 1 and reads.count("herdr:es") >= 2 and not active)
+                    assert asked[-1] == ["w1:es"], asked  # A saved machine's pane is never subscribed.
+                    polled_far, clock = reads.count("herdr:far/fs"), asyncio.get_running_loop()
+                    end = clock.time() + 2.5
+                    while clock.time() < end:
+                        event("w1:es")
+                        await asyncio.sleep(0.02)
+                    assert reads.count("herdr:far/fs") - polled_far >= 3, reads.count("herdr:far/fs") - polled_far
+                    loop_task.cancel()
+                    await until(lambda: flood.stream.done())
+                    assert flood.stream.cancelled()
                 finally:
                     loop_task.cancel()
-                    if watcher.stream:
-                        watcher.stream.cancel()
                     server.close()
                 # No Herdr: no socket, so a watch reads only at its polls, as before push, and nothing is told of it.
                 os.environ["HERDR_SOCKET_PATH"] = str(base / "none.sock")
