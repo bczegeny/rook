@@ -165,6 +165,12 @@ def herdr_target(thread):
     return machine or None, agent
 
 
+def herdr_socket():
+    """This machine's Herdr API socket, where Herdr's own CLI looks for it."""
+    return os.environ.get("HERDR_SOCKET_PATH") or Path(
+        os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "herdr/herdr.sock"
+
+
 def session_changed(before, now):
     """Whether a Herdr pane's agent session differs from the one it had. A session first reported later is no change."""
     return (isinstance(before, dict) and isinstance(now, dict)
@@ -479,6 +485,9 @@ class Watcher:
         # says the thread's pending count is zero, which closes its waits.
         self.capture = None
         self.wake = asyncio.Event()
+        # A Herdr event wakes the loop to read only the panes it names. Events only say when: the read says what.
+        self.pushed, self.dirty = asyncio.Event(), set()
+        self.stream, self.stream_panes, self.pushes = None, [], False  # The subscription to this machine's Herdr.
         self.work_error = None  # The last error from the work list, logged once.
         self.machines_error_logged = None  # The last machines.json warning logged once.
         self.milestones = False  # The thread_milestones setting, read from the file at each poll.
@@ -749,6 +758,7 @@ class Watcher:
             entry["announced"] = (entry["announced"] + [mark])[-10:]
             if finished and entry.get("send_key") == send_key:
                 del self.entries[key]
+                self.pushed.set()  # The loop subscribes again without this pane.
             self.save()
 
     async def poll_herdr(self, key, entry, now):
@@ -783,12 +793,12 @@ class Watcher:
         state, seq = info.get("agent_status"), info.get("state_change_seq") or 0
         if not error and "pane" not in entry:  # A watch with no send's row takes its place at its first read.
             found = await asyncio.to_thread(herdr.place, machine, info)
+            if entry.get("send_key") != send_key:  # A send during the await placed the watch itself.
+                return None
             if entry.get("since") is not None:  # A watch saved before rows held a place: its turn began before any
                 found.update(pi_file=None, anchor=None)  # anchor, so the screen tells it.
             entry.update({field: value for field, value in found.items() if field in PLACE})
             entry["since"] = seq if entry.get("since") is None else entry["since"]
-            if entry.get("send_key") != send_key:
-                return None
         facts = []
         if error:
             facts.append("is gone: its agent exited or its pane closed")
@@ -1106,15 +1116,16 @@ class Watcher:
         self.held.append((text, lambda: None, source))
         self.log("watch_milestone", thread=entry["thread"], machine=entry["machine"], count=len(fresh))
 
-    async def poll(self):
-        """Read every watched thread once, and announce each change once. Machines are read side by side, so a
-        machine that does not answer never delays another; threads on one machine are read in turn."""
+    async def poll(self, only=None):
+        """Read every watched thread once, or only the keys in only, and announce each change once. Machines are read
+        side by side, so a machine that does not answer never delays another; threads on one machine are read in turn."""
         now = time.time()
         self.milestones = settings.thread_milestones_in_force(settings.read_settings()[0])[0] == "on"
         self.sync_build_threads()
         by_machine = {}
         for key, entry in list(self.entries.items()):
-            by_machine.setdefault(entry["machine"], []).append((key, entry))
+            if only is None or key in only:
+                by_machine.setdefault(entry["machine"], []).append((key, entry))
 
         async def one_machine(machine, pairs):
             try:
@@ -1142,20 +1153,84 @@ class Watcher:
 
     async def run(self):
         """Poll about once a minute, faster while it matters. A new watch wakes it at once, even one added while a poll
-        runs."""
+        runs. A Herdr event wakes it to read only the panes it named, and the poll keeps its own times. This one loop
+        does every read, so two reads of one pane never run at once: an event during a read makes one more read after."""
+        loop, full = asyncio.get_running_loop(), True
+        asyncio.current_task().add_done_callback(lambda _: self.stream and self.stream.cancel())  # It ends with the loop.
         while True:
             self.wake.clear()
+            self.pushed.clear()
+            dirty, self.dirty = self.dirty, set()
             try:
                 self.reconcile_sends()
                 self.sync_build_threads()
                 if self.entries:
-                    await self.poll()
+                    await self.poll(None if full else dirty)
+                self.listen(full)
             except Exception as exc:  # The watcher must never take Rook down.
                 self.log("watch_error", error=str(exc))
+            if full:
+                due = loop.time() + self.poll_seconds()  # Idle, it still reads the settings.
+            woken = [asyncio.ensure_future(event.wait()) for event in (self.wake, self.pushed)]
             try:
-                await asyncio.wait_for(self.wake.wait(), self.poll_seconds())  # Idle, it still reads the settings.
-            except TimeoutError:
-                pass
+                await asyncio.wait(woken, timeout=max(0, due - loop.time()), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiting in woken:
+                    waiting.cancel()
+            # A poll that is due runs in full, however many events come: they never hold it off.
+            full = self.wake.is_set() or not self.pushed.is_set() or loop.time() >= due
+
+    def push(self, pane=None):
+        """Read a watched pane of this machine's Herdr at once, or every one when pane is None."""
+        self.dirty |= {key for key, entry in self.entries.items() if entry["thread"].startswith(HERDR)
+                       and herdr_target(entry["thread"])[0] is None and entry.get("pane")
+                       and pane in (None, entry["pane"])}
+        self.pushed.set()
+
+    def listen(self, full):
+        """Keep one subscription to this machine's Herdr for the panes the watch reads. A changed set subscribes again
+        at once. A stream that ended opens again only at a full poll, so a refused subscription never loops. Saved Herdr
+        machines are polled only."""
+        panes = sorted({entry["pane"] for entry in self.entries.values() if entry["thread"].startswith(HERDR)
+                        and herdr_target(entry["thread"])[0] is None and entry.get("pane")})
+        if panes == self.stream_panes and not (full and (self.stream is None or self.stream.done())):
+            return
+        if self.stream:
+            self.stream.cancel()
+        self.stream_panes = panes
+        self.stream = asyncio.ensure_future(self.herdr_events(panes)) if panes else None
+
+    async def herdr_events(self, panes):
+        """Herdr's pane.agent_status_changed for these panes, on its own socket, as Herdr's API documents it. No Herdr,
+        or one that never started a subscription, such as one too old for events, leaves the poll as it was. Once
+        Herdr has started one, a stream that ends, by events_lost, a refused pane, a drop or a Herdr restart, reads
+        every watched pane, since events in the gap are gone."""
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(herdr_socket()))
+        except OSError:
+            return
+        try:
+            writer.write(json.dumps({"id": "rook-watch", "method": "events.subscribe", "params": {"subscriptions": [
+                {"type": "pane.agent_status_changed", "pane_id": pane} for pane in panes]}}).encode() + b"\n")
+            await writer.drain()
+            async for line in reader:
+                try:
+                    data = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if isinstance(data.get("result"), dict) and data["result"].get("type") == "subscription_started":
+                    self.pushes = True
+                    self.push()  # A change before the stream started is read now.
+                elif isinstance(event := data.get("data", data), dict) and event.get("pane_id"):
+                    self.push(event["pane_id"])
+        except (OSError, ValueError):  # ValueError: a line longer than the reader takes.
+            pass
+        finally:
+            writer.close()
+        if self.pushes:
+            self.push()
 
     async def scan(self, machine, scopes):
         """One command on a machine lists its projects and reads every unsettled thread that runs or waits, and every
