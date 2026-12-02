@@ -2597,9 +2597,9 @@ def daily_note():
     pass prints one line and leaves the note as DAILY_NOTE, so the restart goes on."""
     try:
         import reflect  # Loads only for the daily restart and its own command.
-        ok, message = reflect.run()
+        ok, message, brief = reflect.run()
         utter(message, file=sys.stdout if ok else sys.stderr, flush=True)
-        if ok and (brief := reflect.brief_text()):
+        if ok and brief:
             return f"{DAILY_NOTE}\n\n{settings.render(REFLECTION_NOTE.format(reflect.folder()))}\n\n{brief}"
     except Exception as error:
         utter(" ".join(f"Reflection failed: {type(error).__name__}: {error}".split()), file=sys.stderr, flush=True)
@@ -3484,7 +3484,15 @@ def reflect_command(argv):
     if argv:
         leave("Usage: relay.py reflect")
     import reflect  # Loads only for its own command.
-    ok, message = reflect.run()
+    prior_signals = install_stop_signals()  # A stop unwinds the pass: its export goes, and its agent ends.
+    try:
+        ok, message, _ = reflect.run()
+    except StopSignal as stop:
+        restore_stop_signals(prior_signals)
+        leave(f"This command stopped on {'SIGTERM' if stop.signum == signal.SIGTERM else 'SIGINT'}, so the "
+              "reflection left no brief.")
+    finally:
+        restore_stop_signals(prior_signals)
     if not ok:
         leave(message)
     utter(message)

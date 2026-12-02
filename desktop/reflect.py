@@ -149,15 +149,29 @@ def _wow_active():
         return False
 
 
+# Where each agent's harness finds an allowed host skill, first folder first, by plugin_loader.host_skill_dirs() keys:
+# harness.claude_settings_data (Claude Code's own folder), antigravity_home.skills_entries, codex_harness's skills
+# folder, and pi_harness.skill_dirs.
+HOST_SKILL_ORDER = {"claude": ("claude",), "antigravity": ("agents", "gemini"), "codex": ("agents", "gemini", "codex"),
+                    "pi": ("agents", "claude", "gemini", "codex")}
+
+
 def _skill_sources():
-    """Each skills folder Rook can load, with its kind, from the code a running Rook uses. It only reads:
+    """Each skill folder Rook can load, with its kind, from the code a running Rook uses. It only reads:
     harness.plugin_user_skills() would write in the live Rook's runtime folder, so the user plugins' folders are read
     as plugin_loader names them."""
     import harness  # Loads only for a pass.
     import plugin_loader
-    return ([("built in", Path(folder)) for folder in harness.skill_sources(wow=_wow_active())]
-            + [("a user plugin's", Path(folder)) for folder in plugin_loader.skill_dirs()[1]]
-            + [("the owner's own", harness.rook_skills_dir())])
+    folders = ([("built in", Path(folder)) for folder in harness.skill_sources(wow=_wow_active())]
+               + [("a user plugin's", Path(folder)) for folder in plugin_loader.skill_dirs()[1]]
+               + [("the owner's own", harness.rook_skills_dir())])
+    skills = [(kind, skill_md.parent) for kind, folder in folders
+              for skill_md in (sorted(folder.glob("*/SKILL.md")) if folder.is_dir() else ())]
+    places, agent = plugin_loader.host_skill_dirs(), settings.read_settings()[0].get("agent", "claude")
+    for name in plugin_loader.host_skills_allow():
+        skills += next(([("a host skill", places[key] / name)] for key in HOST_SKILL_ORDER.get(agent, ())
+                        if (places[key] / name / "SKILL.md").is_file()), [])
+    return skills
 
 
 def _skills(target):
@@ -165,21 +179,20 @@ def _skills(target):
     that lists each skill once."""
     memory._ensure_private_dir(target)
     index, done = ["# Skills Rook can load\n"], set()
-    for kind, source in _skill_sources():
-        for skill_md in sorted(source.glob("*/SKILL.md")) if source.is_dir() else ():
-            skill = skill_md.parent
-            if skill.resolve() in done:
-                continue
-            done.add(skill.resolve())
-            copy, number = target / skill.name, 2
-            while copy.exists():  # Two sources may hold skills of one name.
-                copy, number = target / f"{skill.name}-{number}", number + 1
-            files = [file for file in sorted(skill.rglob("*.md")) if file.is_file()]
-            for file in files:
-                memory._write_private_atomic(copy / file.relative_to(skill), file.read_text(errors="replace"))
-            index.append(f"- {skill.name} ({kind}): {_description(skill_md.read_text(errors='replace'))} "
-                         f"Source: {skill}. SKILL.md: {skill_md.stat().st_size} bytes. Copy: skills/{copy.name}/, "
-                         f"with {', '.join(str(file.relative_to(skill)) for file in files)}.")
+    for kind, skill in _skill_sources():
+        skill_md = skill / "SKILL.md"
+        if skill.resolve() in done:
+            continue
+        done.add(skill.resolve())
+        copy, number = target / skill.name, 2
+        while copy.exists():  # Two sources may hold skills of one name.
+            copy, number = target / f"{skill.name}-{number}", number + 1
+        files = [file for file in sorted(skill.rglob("*.md")) if file.is_file()]
+        for file in files:
+            memory._write_private_atomic(copy / file.relative_to(skill), file.read_text(errors="replace"))
+        index.append(f"- {skill.name} ({kind}): {_description(skill_md.read_text(errors='replace'))} "
+                     f"Source: {skill}. SKILL.md: {skill_md.stat().st_size} bytes. Copy: skills/{copy.name}/, "
+                     f"with {', '.join(str(file.relative_to(skill)) for file in files)}.")
     memory._write_private_atomic(target / "index.md", "\n".join(index) + "\n")
 
 
@@ -249,8 +262,9 @@ def _run_agent(where, prompt_text, timeout):
 
 
 def run(now=None, timeout=memory.DREAM_TIMEOUT):
-    """One reflection pass. Return (ok, message). A pass that fails, or is stopped, leaves an empty brief and moves no
-    window, so an old brief is never delivered twice. A pass refused because another one runs touches nothing."""
+    """One reflection pass. Return (ok, message, brief): brief is the text this pass wrote, "" when none. A pass that
+    fails, or is stopped, leaves an empty brief and moves no window, so an old brief is never delivered twice. A pass
+    refused because another one runs touches nothing."""
     now = time.time() if now is None else now
     state = memory._ensure_private_dir(desk.state_dir() / "rook")
     lock_fd = os.open(state / "reflect.lock", os.O_WRONLY | os.O_CREAT, 0o600)
@@ -260,7 +274,7 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return False, "Another reflection is already running."
+            return False, "Another reflection is already running.", ""
         where = memory._ensure_private_dir(folder())
         _clear_export(where)  # A pass killed midway left its export.
         try:
@@ -274,7 +288,7 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
         except sqlite3.Error as error:
             if brief.exists():
                 memory._write_private_atomic(brief, "")
-            return False, f"Reflection failed: the journal could not be read ({error})."
+            return False, f"Reflection failed: the journal could not be read ({error}).", ""
         memory._write_private_atomic(where / "day.md", _day_md(day_rows, start, now))
         memory._write_private_atomic(where / "week.md", _week_md(week_rows, start - WEEK, start))
         memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows))
@@ -307,29 +321,24 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
         error_file = where / "last-error.txt"
         if not ok:
             if output is None:  # No agent ran, so the problem is Rook's own words.
-                return False, "Reflection failed: " + problem.replace("Skipped dream: ", "")
+                return False, "Reflection failed: " + problem.replace("Skipped dream: ", ""), ""
             # What a failed agent said may hold the owner's words, so it stays here, out of the system journal.
             memory._write_private_atomic(error_file, output if isinstance(output, str) else str(output))
-            return False, f"Reflection failed: {problem}. Its output is in {error_file}."
+            return False, f"Reflection failed: {problem}. Its output is in {error_file}.", ""
         error_file.unlink(missing_ok=True)
         stamp = _stamp()
         stamp.touch(mode=0o600, exist_ok=True)
         os.utime(stamp, (now, now))
+        try:  # Read under the lock, so a pass started by hand later cannot change what this one hands back.
+            words = brief.read_text(errors="replace").strip()
+        except OSError:
+            words = ""
         return True, (f"Reflected on {len(day_rows)} turns since {when(start)}, and {len(week_rows)} in the week "
-                      f"before. The brief is {'empty' if not _filled(brief) else 'ready'} at {brief}.")
+                      f"before. The brief is {'ready' if words else 'empty'} at {brief}."), words
     finally:
         if where is not None:
             _clear_export(where)
         os.close(lock_fd)
-
-
-def brief_text():
-    """The brief's whole text, or "" when it is missing or empty."""
-    try:
-        text = (folder() / "brief.md").read_text(errors="replace")
-    except OSError:
-        return ""
-    return text.strip()
 
 
 def check():
@@ -362,12 +371,19 @@ def check():
     def text(name):
         return (seen / name).read_text()
 
+    def brief_text():
+        try:
+            return (where / "brief.md").read_text().strip()
+        except OSError:
+            return ""
+
     def pass_(mode, now, **kwargs):
         os.environ["REFLECT_MODE"] = mode
         shutil.rmtree(seen, ignore_errors=True)
-        result = run(now=now, **kwargs)
+        ok, message, words = run(now=now, **kwargs)
         assert not any((where / name).exists() for name in EXPORT), (mode, list(where.iterdir()))
-        return result
+        assert words == brief_text(), (words, brief_text())  # The pass hands back what it wrote.
+        return ok, message
 
     now = time.time()
     record = journal.Journal().open()
@@ -405,6 +421,14 @@ def check():
         (plugins[kind] / f"{kind}-skill").mkdir(parents=True)
         (plugins[kind] / f"{kind}-skill/SKILL.md").write_text(f'---\ndescription: "A {kind} plugin skill."\n---\n')
     plugin_loader.skill_dirs = lambda: ((str(plugins["bundled"]),), (str(plugins["user"]),))
+    # Host skills: only the allowed ones, from the folder the agent in use (Claude Code here) loads them from.
+    places = plugin_loader.host_skill_dirs()
+    for key, name, about in (("claude", "omarchy", "Claude's omarchy."), ("agents", "omarchy", "Another omarchy."),
+                             ("claude", "hidden", "Not allowed.")):
+        (places[key] / name / "references").mkdir(parents=True, exist_ok=True)
+        (places[key] / name / "SKILL.md").write_text(f'---\ndescription: "{about}"\n---\n')
+        (places[key] / name / "references/how.md").write_text(f"How, from {key}.")
+    plugin_loader.host_skills_allow = lambda: ("omarchy", "absent")
     runtime = desk.runtime_dir()
     runtime.mkdir(parents=True, exist_ok=True)
     assert not (runtime / "rook-user-plugins").exists(), "the user plugins' runtime copies must not be written"
@@ -436,6 +460,9 @@ def check():
     assert "- demo (the owner's own): A test skill." in index and "- delegate (built in)" in index, index
     assert "- bundled-skill (built in): A bundled plugin skill." in index, index
     assert "- user-skill (a user plugin's): A user plugin skill." in index, index
+    assert "- omarchy (a host skill): Claude's omarchy." in index and "Another omarchy" not in index, index
+    assert "- hidden (" not in index and "- absent (" not in index, index
+    assert text("skills/omarchy/references/how.md") == "How, from claude."
     assert all(index.count(f"- {name} (") == 1 for name in ("demo", "delegate", "bundled-skill", "user-skill"))
     assert text("skills/demo/SKILL.md") == (own / "SKILL.md").read_text()
     assert text("skills/demo/references/deep.md") == "A reference, two folders down."
@@ -528,7 +555,7 @@ def check():
     # A stopped Rook costs no reflection run.
     ran = []
     saved = reflect.run, relay.unit_state, memory.run_dream
-    reflect.run = lambda *a, **k: ran.append(1) or (True, "ran")
+    reflect.run = lambda *a, **k: ran.append(1) or (True, "ran", "")
     relay.unit_state, memory.run_dream = (lambda unit: "inactive"), (lambda: (True, ""))
     try:
         relay.daily_restart()
@@ -557,7 +584,7 @@ def check():
     try:
         os.environ["REFLECT_MODE"] = "write"
         shutil.rmtree(seen, ignore_errors=True)
-        assert run(now=now) == (False, "Another reflection is already running.")
+        assert run(now=now) == (False, "Another reflection is already running.", "")
         assert not seen.exists() and (where / "day.md").read_text() == "the running pass's export"
     finally:
         os.close(lock)
@@ -595,8 +622,38 @@ def check():
         finally:
             relay.unit_state, memory.run_dream = saved
         assert handlers == {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+        # A real SIGTERM during a pass run by hand unwinds it the same way.
+        def killed(*a, **k):
+            (where / "brief.md").write_text("half a brief")
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+            raise AssertionError("the SIGTERM did not stop the pass")
+        reflect._run_agent = killed
+        try:
+            relay.reflect_command([])
+            raise AssertionError("relay.py reflect went on after a stop")
+        except SystemExit as stop:
+            assert "stopped on SIGTERM" in str(stop.code), stop.code
+        assert brief_text() == "" and not any((where / name).exists() for name in EXPORT)
+        assert handlers == {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     finally:
         reflect._run_agent = real_agent
+
+    # The restart note carries the brief this pass wrote, even when a pass by hand changes the file after it.
+    real_run = reflect.run
+
+    def raced(*a, **k):
+        result = real_run(*a, **k)
+        (where / "brief.md").write_text("a later pass's half brief")
+        return result
+    os.environ["REFLECT_MODE"] = "write"
+    reflect.run = raced
+    try:
+        note = relay.daily_note()
+    finally:
+        reflect.run = real_run
+    assert note.endswith("\n\n- Friction: a test item, on 1 turn.") and "a later pass" not in note, note
 
     # An unreadable journal ends the pass with a message, and leaves no old brief.
     db.rename(db.with_name("moved.db"))
