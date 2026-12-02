@@ -248,42 +248,55 @@ def place(machine, info):
             "seq": info.get("state_change_seq") or 0, "session": session, "pi_file": pi_file, "anchor": anchor}
 
 
-def send(machine, agent, text, path=None):
-    """Prompt an agent once. Return (outcome, words, row): sent, refused, failed or unknown, a sentence to say, and the
-    send's record, written before the prompt went, with the agent's place then. row is None when no record was made."""
-    who = f"{agent}" + (f" on {machine}" if machine else "")
-    try:
-        info = call(machine, "agent", "get", agent)["agent"]
-    except Failed as error:
-        return "failed", f"Rook could not read {who}: {error}. Nothing was sent.", None
+def refusal(who, info):
+    """Why an agent cannot take a prompt now, from its agent get, or None when it is idle or done."""
     state = info.get("agent_status") or "unknown"
     if state == "working":
-        return "refused", f"{who} is working, so Rook did not send it. Try again when it is done.", None
+        return f"{who} is working, so Rook did not send it. Try again when it is done."
     if state == "blocked":
-        return "refused", (f"{who} is blocked at a question or approval, so Rook did not send it. "
-                           + settings.render(f"{OWNER_START} answers it in Herdr.")), None
-    if state not in READY:
-        return "refused", f"Herdr cannot tell what {who} is doing, so Rook did not send it.", None
-    try:
-        held = dialog(read_screen(machine, agent, 15))
-    except Failed:
-        held = None  # Herdr itself refuses an agent it knows is blocked.
-    if held:  # Herdr may read a dialog as idle, and a prompt typed into it would answer it.
-        return "refused", (f"{who} " + ("asks whether its folder is trusted" if held == "trust" else
-                                        "waits at a dialog in its window") + ", so Rook did not send it. "
-                           + settings.render(f"{OWNER_START} answers it in Herdr. Then Rook can send it again.")), None
-    # Of the text, only a hash, as Rook's record of T3 sends keeps: a hint for the watcher, never a gate. seq lets the
-    # watcher tell later news from old. watched turns true once the send's watch is saved.
-    row = {"key": os.urandom(8).hex(), "at": time.time(), "machine": machine, "agent": agent, **place(machine, info),
-           "digest": hashlib.sha256(text.strip().encode()).hexdigest(), "outcome": "sending", "watched": False}
+        return (f"{who} is blocked at a question or approval, so Rook did not send it. "
+                + settings.render(f"{OWNER_START} answers it in Herdr."))
+    return None if state in READY else f"Herdr cannot tell what {who} is doing, so Rook did not send it."
+
+
+def send(machine, agent, text, path=None):
+    """Prompt an agent once. Return (outcome, words, row): sent, refused, failed or unknown, a sentence to say, and the
+    send's record, written before the prompt went, with the agent's place then. row is None when no record was made.
+    The sends lock is held from the first state read to the outcome, so a second send waits, then reads the state anew."""
+    who = f"{agent}" + (f" on {machine}" if machine else "")
     with sending(path):
+        try:
+            info = call(machine, "agent", "get", agent)["agent"]
+        except Failed as error:
+            return "failed", f"Rook could not read {who}: {error}. Nothing was sent.", None
+        if words := refusal(who, info):
+            return "refused", words, None
+        pane = info.get("pane_id") or agent  # Read and prompted by its pane: a name can move to another one.
+        try:
+            held = dialog(read_screen(machine, pane, 15))
+        except Failed:
+            held = None  # Herdr itself refuses an agent it knows is blocked.
+        if held:  # Herdr may read a dialog as idle, and a prompt typed into it would answer it.
+            return "refused", (f"{who} " + ("asks whether its folder is trusted" if held == "trust" else
+                                            "waits at a dialog in its window") + ", so Rook did not send it. "
+                               + settings.render(f"{OWNER_START} answers it in Herdr. Then Rook can send it again.")), None
+        try:  # The count and the anchor from one moment, after the screen read: a turn that ran during it is old news.
+            info = call(machine, "agent", "get", pane)["agent"]
+        except Failed as error:
+            return "failed", f"Rook could not read {who}: {error}. Nothing was sent.", None
+        if words := refusal(who, info):
+            return "refused", words, None
+        # Of the text, only a hash, as Rook's record of T3 sends keeps: a hint for the watcher, never a gate. seq lets the
+        # watcher tell later news from old. watched turns true once the send's watch is saved.
+        row = {"key": os.urandom(8).hex(), "at": time.time(), "machine": machine, "agent": agent, **place(machine, info),
+               "digest": hashlib.sha256(text.strip().encode()).hexdigest(), "outcome": "sending", "watched": False}
         rows = records(path)
         rows.append(row)
         write_records(rows, path)  # An intent that cannot be written stops the send here.
-        # ponytail: the state can change between the get above and this prompt. Herdr itself refuses a blocked agent;
-        # a prompt to an agent that just began working lands as its next input. That race is accepted.
+        # ponytail: the owner can start a turn between the get above and this prompt. Herdr itself refuses a blocked
+        # agent; a prompt to an agent that just began working lands as its next input. That race is accepted.
         try:
-            call(machine, "agent", "prompt", agent, text)
+            call(machine, "agent", "prompt", pane, text)
             outcome, result, words = "sent", None, f"Sent to {who}."
         except Failed as error:
             result = str(error)
