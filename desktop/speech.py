@@ -166,10 +166,13 @@ RESPELL = ((re.compile(r"\bBiS\b", re.IGNORECASE), "biss"),
 # Words a voice says wrong in one sense only, per engine: {WORD: (SPELLING, SENSE)}. Code cannot tell the sense, so
 # Rook writes SPELLING itself, in what it says aloud, from the prompt's phonetic corrections (sense_section).
 # Both voices read "live" as the verb in most adjective uses.
-# On Qwen3-TTS, "lyve" came back as "leave" in 1 of 12 probes, and "lighve" as "live" in 24 of 24.
-# A recogniser cannot hear the vowel, so the owner picks the medium spelling by ear.
+# On Qwen3-TTS, "lyve" came back as "leave" in 1 of 12 probes. A recogniser cannot hear the vowel, so the owner picks
+# the medium spelling by ear: on 2026-12-02 he heard "lighve" said as "leave", and of "laive", "lyeve" and "lahyve",
+# "lyeve" sounded right.
 LIVE_SENSE = 'the adjective, as in "it is live" or "a live demo"'
-SENSES = {"small": {"live": ("lyve", LIVE_SENSE)}, "medium": {"live": ("lighve", LIVE_SENSE)}}
+SENSES = {"small": {"live": ("lyve", LIVE_SENSE)}, "medium": {"live": ("lyeve", LIVE_SENSE)}}
+# Spellings no longer in SENSES, with their word, so text written with one still reads and sounds right.
+RETIRED_SPELLINGS = {"lighve": "live"}
 # The owner's own respellings, for speech only: {"words": {WORD: SPELLING}, "small": {...}, "medium": {...}}.
 # An engine's entries win over "words". A missing or broken file gives no entries.
 # "senses": {"small"|"medium": {WORD: {"spelling": SPELLING, "sense": SENSE}}} holds the owner's own SENSES entries.
@@ -264,8 +267,8 @@ def pronunciations(engine):
         # Every sense spelling known, of every engine, built-in or the owner's, with its word: a prompt built before a
         # switch of engine or a change of the file may still hold any of them.
         # Each in lowercase, so it matches in any case.
-        compiled["spelled"] = {s.lower(): w for table in (SENSES, own) for entries in table.values()
-                               for w, (s, _) in entries.items()}
+        compiled["spelled"] = RETIRED_SPELLINGS | {s.lower(): w for table in (SENSES, own) for entries in table.values()
+                                                   for w, (s, _) in entries.items()}
         _pronounced[:] = [key, compiled]
     return _pronounced[1].get(engine, ())
 
@@ -796,7 +799,7 @@ def check_words():
     end = " Everywhere else, write the real word. Never mention or explain these spellings.\n\n"
     live = 'only as the adjective, as in "it is live" or "a live demo".'
     assert sense_section("small") == lead + f'Write "lyve" for "live" {live}' + end, sense_section("small")
-    assert sense_section("medium") == lead + f'Write "lighve" for "live" {live}' + end, sense_section("medium")
+    assert sense_section("medium") == lead + f'Write "lyeve" for "live" {live}' + end, sense_section("medium")
     assert respell("Best BiS in WoW: Forever and WoW.") == "Best biss in Wow Forever and Wow."
     assert respell("WOW and WoW's bags.") == "Wow and Wow's bags."
     # Every spelling of WoW Friend (plain, possessive, plural) reaches speech as "wow friend(s)".
@@ -908,13 +911,13 @@ def check_words():
             assert b"".join(gen(raw, threading.Event(), {"voice": "Miles"})) and small_seen[-1] == want, small_seen[-1]
         # Rook writes the sense spelling, and the plain word reaches the voice as it is.
         assert b"".join(gen("It is lighve now, where I live.", threading.Event()))
-        assert med_seen[-1] == "It is lighve now, where I live.", med_seen[-1]
+        assert med_seen[-1] == "It is lyeve now, where I live.", med_seen[-1]  # A retired spelling becomes today's.
         # The owner's pronunciations reach the voice text only. The caller's text, which captions and logs show,
         # stays as written. An engine's own entry wins over a shared one.
         PRONUNCIATIONS.write_text(json.dumps({"words": {"nginx": "engine x", "Nginx Plus": "engine x plus"},
                                               "medium": {"nginx": "engine ex"}}))
         caption = "Nginx is lighve on nginx."
-        assert b"".join(gen(caption, threading.Event())) and med_seen[-1] == "Engine ex is lighve on engine ex."
+        assert b"".join(gen(caption, threading.Event())) and med_seen[-1] == "Engine ex is lyeve on engine ex."
         assert b"".join(gen(caption, threading.Event(), {"voice": "Miles"})) and \
             small_seen[-1] == "Engine x is lyve on engine x.", small_seen[-1]
         assert caption == "Nginx is lighve on nginx." and respell("Nginx Plus", "small") == "Engine x plus"
@@ -950,10 +953,10 @@ def check_words():
     assert respell(whole) == respell(whole, "medium") == whole, respell(whole)
     # At the voice, a sense spelling of either engine becomes the speaking engine's, whole words only, capital carried.
     assert respell("Lighve, lyve and LIGHVE, not lighvely.") == "Lyve, lyve and Lyve, not lighvely."
-    assert respell("Lyve, lighve.", "medium") == "Lighve, lighve."
+    assert respell("Lyve, lighve, lyeve.", "medium") == "Lyeve, lyeve, lyeve."
     # Every reader sees the word: both engines' spellings go back to it, whole words only, capital carried.
-    assert shown("Lighve now, lyve later, LYVE. Lyves and lighvely stay.") == \
-        "Live now, live later, Live. Lyves and lighvely stay."
+    assert shown("Lighve now, lyve later, LYVE, lyeve. Lyves and lighvely stay.") == \
+        "Live now, live later, Live, live. Lyves and lighvely stay."
     # The pronunciations file: whole words only. A word with a capital letter matches only that case, and a
     # lowercase word matches any case. A rewrite applies at the next sentence. A broken file gives no entries.
     PRONUNCIATIONS.write_text(json.dumps({"words": {"SQL": "sequel", "C#": "see sharp", "us": "uss"},
