@@ -2470,9 +2470,11 @@ def pronounce_command(argv):
                              + ", so nothing changed. Give another spelling.")
                 if word.lower() == s.lower():
                     sys.exit(f'"{word}" is already the spelling of "{w}", so nothing changed. Give another word.')
-        data.setdefault("senses", {}).setdefault(group, {})[word.lower()] = {"spelling": argv[2].strip(),
-                                                                             "sense": argv[3].strip()}
-        told = (f'In what Rook says{on}, it now writes "{argv[2].strip()}" for "{word}", only as {argv[3].strip()}. '
+        entries = data.setdefault("senses", {}).setdefault(group, {})
+        for w in [w for w in entries if w.lower() == word.lower()]:  # One entry per word, whatever its case.
+            del entries[w]
+        entries[word] = {"spelling": spelling, "sense": argv[3].strip()}  # A spelling is a sound: it has no case.
+        told = (f'In what Rook says{on}, it now writes "{spelling}" for "{word}", only as {argv[3].strip()}. '
                 f'Captions show "{word}". Use it from the next answer. The prompt carries it from Rook\'s next start.')
     elif argv[0] == "add":
         data.setdefault(group, {})[word] = argv[2].strip()

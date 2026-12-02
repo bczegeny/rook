@@ -209,7 +209,8 @@ def read_pronunciations(path=None):
     """Return the pronunciations file as {"words"|"small"|"medium": {WORD: SPELLING}}, or {} when missing or broken.
     It holds "medium_fixes": False too when the file turns the built-in medium fixes off, and "senses":
     {"small"|"medium": {WORD: (SPELLING, SENSE)}} when it has the owner's own sense entries. A sense WORD is one word
-    whatever its case, so it comes back in lowercase."""
+    whatever its case: the last of its case forms wins, as the owner typed it. A SPELLING is a sound, so it comes back
+    in lowercase."""
     try:
         data = json.loads((path or PRONUNCIATIONS).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -220,10 +221,11 @@ def read_pronunciations(path=None):
                       if isinstance(w, str) and isinstance(s, str) and w.strip() and s.strip()}
               for group, entries in data.items() if group in ("words", "small", "medium") and isinstance(entries, dict)}
     senses = data.get("senses") if isinstance(data.get("senses"), dict) else {}
-    senses = {name: {w.strip().lower(): (e["spelling"].strip(), e["sense"].strip()) for w, e in entries.items()
+    senses = {name: {w.strip(): (e["spelling"].strip().lower(), e["sense"].strip()) for w, e in entries.items()
                      if isinstance(w, str) and w.strip() and isinstance(e, dict)
                      and all(isinstance(e.get(k), str) and e[k].strip() for k in ("spelling", "sense"))}
               for name, entries in senses.items() if name in ("small", "medium") and isinstance(entries, dict)}
+    senses = {name: dict({w.lower(): (w, e) for w, e in entries.items()}.values()) for name, entries in senses.items()}
     return groups | ({"medium_fixes": False} if data.get("medium_fixes") is False else {}) | (
         {"senses": senses} if any(senses.values()) else {})
 
@@ -254,9 +256,10 @@ def pronunciations(engine):
         for name in ("small", "medium"):
             entries = {**data.get("words", {}), **data.get(name, {})}
             compiled[name] = [(word_pattern(w), s) for w, s in sorted(entries.items(), key=lambda item: -len(item[0]))]
-            # The sense entries in force: the built-in ones unless the medium fixes are off, then the owner's.
-            compiled["senses", name] = {**(SENSES[name] if name == "small" or compiled["medium_fixes"] else {}),
-                                        **own.get(name, {})}
+            # The sense entries in force: the built-in ones unless the medium fixes are off, then the owner's, which
+            # replace a built-in one for the same word whatever its case.
+            merged = {**(SENSES[name] if name == "small" or compiled["medium_fixes"] else {}), **own.get(name, {})}
+            compiled["senses", name] = dict({w.lower(): (w, e) for w, e in merged.items()}.values())
         # Every sense spelling known, of every engine, built-in or the owner's, with its word: a prompt built before a
         # switch of engine or a change of the file may still hold any of them.
         # Each in lowercase, so it matches in any case.
@@ -307,18 +310,19 @@ def unstale(text):
     """text for the voice, with each spelling of the running prompt that the file no longer knows made a known one:
     the prompt engine's spelling of its word, else the other engine's, or else the word. The voice worker swaps it as
     any other."""
-    tables = (senses(prompted[0]), senses("medium" if prompted[0] == "small" else "small"))
+    tables = tuple({w.lower(): s for w, (s, _) in senses(engine).items()}
+                   for engine in (prompted[0], "medium" if prompted[0] == "small" else "small"))
     for pattern, word in spelled(stale=True):
-        mine = next((own[word][0] for own in tables if word in own), word)
+        mine = next((own[word.lower()] for own in tables if word.lower() in own), word)
         text = pattern.sub(lambda m: cased(m.group(0), mine), text)
     return text
 
 
 def respell(text, engine="small"):
     """Respell words the voice of engine ("small" or "medium") reads wrong, for speech only. Captions keep the text."""
-    own = senses(engine)
+    own = {w.lower(): s for w, (s, _) in senses(engine).items()}
     for pattern, word in spelled():  # A sense spelling becomes this engine's, or else the word.
-        text = pattern.sub(lambda m: cased(m.group(0), own[word][0] if word in own else word), text)
+        text = pattern.sub(lambda m: cased(m.group(0), own.get(word.lower(), word)), text)
     text = CLOCK.sub(clock_words, text)
     for pattern, spelling in pronunciations(engine):
         text = pattern.sub(lambda m: cased(m.group(0), spelling), text)
@@ -996,9 +1000,18 @@ def check_words():
     # A sense word is one word whatever its case, and a spelling matches whatever its case, carrying the capital.
     PRONUNCIATIONS.write_text(json.dumps({"senses": {"small": {"Live": {"spelling": "lyyve", "sense": "the adjective"},
                                                                "Lead": {"spelling": "Ledd", "sense": "the metal"}}}}))
-    assert sense_section("small").count("Write") == 2 and 'Write "lyyve" for "live"' in sense_section("small")
-    assert shown("ledd, Ledd, LEDD and lyyve.") == "lead, Lead, Lead and live."
-    assert respell("The ledd and lyve.") == "The Ledd and lyyve."
+    assert sense_section("small").count("Write") == 2 and 'Write "lyyve" for "Live"' in sense_section("small")
+    assert shown("ledd, Ledd, LEDD and lyyve.") == "Lead, Lead, Lead and Live."
+    assert respell("The ledd and lyve.") == "The ledd and lyyve."
+    # The word shows as the owner typed it, and the voice's own words entry still finds it. A spelling is a sound,
+    # so it has no case, and a real word keeps its own case inside a sentence.
+    PRONUNCIATIONS.write_text(json.dumps({"words": {"SQL": "sequel"}, "senses": {"small": {
+        "iPhone": {"spelling": "eyefone", "sense": "the phone"},
+        "SQL": {"spelling": "esskyoo", "sense": "the language"},
+        "lead": {"spelling": "Ledd", "sense": "the metal"}}}}))
+    assert shown("The eyefone, esskyoo and a ledd pipe.") == "The iPhone, SQL and a lead pipe."
+    assert respell("Run esskyoo.", "medium") == "Run Sequel."
+    assert 'Write "ledd" for "lead"' in sense_section("small"), sense_section("small")
     PRONUNCIATIONS.unlink()
     assert respell("SQL us") == "SQL us" and not pronunciations("medium")
     PRONUNCIATIONS = saved

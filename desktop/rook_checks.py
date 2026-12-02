@@ -303,6 +303,10 @@ def check_replay():
         await c.replay_task
         await play([])
         assert asked == {"ok": True, "answer": "It is live.\n\nLive now.", "spoken": "It is live."}, asked
+        # 6. A diagram shows the words. Its node names keep the spelling, so step marks still match the spoken text.
+        c.stage_diagram("Lyve flow | lyve > server")
+        assert shown[-1]["render"]["diagram"]["graph"] == "Live flow | live > server", shown[-1]
+        assert c.diagram_names == ["lyve", "server"], c.diagram_names
         voice.feed_eof()
         await reader
 
@@ -4736,7 +4740,7 @@ def check_speech():
         # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.
         shown_to, recorded = [], []
         c = Companion.__new__(Companion)
-        c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", matt_turn=True, journal_down=False,
+        c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", journal_down=False,
                           overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=shown_to.append)),
                           journal=SimpleNamespace(answer=lambda turns, text: recorded.append(text)))
         Companion.show(c, "result", details="It is Lighve now.", level=0.5)

@@ -4787,7 +4787,8 @@ class Companion:
         self.render_count += 1
         key = str(self.render_count)
         self.stop_loop()
-        self.show(None, render={"diagram": {"graph": graph}, "id": key, "stage": True})
+        # The overlay reads the words. The node names below keep the spelling, so step marks match the spoken text.
+        self.show(None, render={"diagram": {"graph": speech.shown(graph)}, "id": key, "stage": True})
         self.staged, self.staged_item = key, None
         self.scene_steps, self.diagram_names, self.diagram_seen = len(nodes), [n["label"] for n in nodes], set()
         self.loop.call_later(STAGE_SECONDS, self.reveal_scene, key, True)
