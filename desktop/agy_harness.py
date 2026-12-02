@@ -884,6 +884,9 @@ class Antigravity(Harness):
     def answered(self, kind, uuid, rpc, message, prepared=None):
         prepared = prepared or {}
         error = message.get("error")
+        if kind in ("prompt", "late", "abandoned"):  # agy answers in order: an older ended prompt's answer is lost.
+            for older in [old for old, (was, _) in self.calls.items() if was in ("late", "abandoned") and old < rpc]:
+                del self.calls[older]  # Should it still come, handle() drops it as an unknown id.
         if kind == "initialize" and not error:
             append = prepared["append"] if "append" in prepared else self.system_append()
             self.call("session/new", {"cwd": self.cwd, "_meta": {"antigravity": {"systemPrompt": {"append": append}}},

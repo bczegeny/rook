@@ -184,6 +184,24 @@ def overlap_checks():
             ["A", "B"], STALLED, "stalled"), result
         assert sent[-1]["method"] == "session/cancel"
 
+    def lost_answer():  # A stalled prompt's answer never comes. Once a newer prompt is answered, agy owes it no more.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, tool("t1"))
+        list(agy.stalled(problem=None))  # A's answer is lost, and its command ends later.
+        agy.stale_until = 0
+        b = request(agy, "B")
+        feed(agy, done("t1"), chunk("B."), usage, answer(b))
+        assert not agy.woken and a not in agy.calls
+        c = request(agy, "C")
+        feed(agy, chunk("C."), usage)
+        assert agy.quiet() == HELD_QUIET_SECONDS  # C is lone.
+        assert not feed(agy, answer(a, "cancelled"))  # The lost answer at last: no result, and no cut.
+        assert agy.answer == "C." and agy.open == [c]
+        result = silence(agy, 0.1, 5)
+        assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) == (
+            ["C"], "C.", "completed"), result
+
     def lone_held_keeps_steps():  # A lone held turn keeps its words before the command and the wake's words after it.
         agy, _ = fresh()
         a = request(agy, "A")
@@ -193,7 +211,8 @@ def overlap_checks():
         assert result["result"] == "Waiting. Finished.", result
 
     return (steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
-            stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lone_held_keeps_steps)
+            stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lost_answer,
+            lone_held_keeps_steps)
 
 
 def check():
@@ -581,9 +600,7 @@ def check():
         "type": "text_delta", "text": " It printed finished."})  # Streamed as the held turn's words, once.
     result = [m for m in out(usage) if m["type"] == "result"][-1]
     assert "after-card" in result["user_message_uuids"], result
-    # This turn is not lone: the stalled "lost" prompt's answer never came, so agy may still owe it. So its first
-    # step's words may be an older step's, and the wake's words replace them. A lone held turn keeps both (below).
-    assert agy.calls[lost][0] == "abandoned" and result["result"] == " It printed finished.", result
+    assert result["result"] == "Waiting for the command to finish. It printed finished.", result
     assert not agy.held and not agy.open and agy.quiet() == STALL_SECONDS
     # The journal's first output counts any message from agy, such as a thought: only true silence shows as a pause.
     agy.turn(process, "s", "think", "Hm?", [], False)
@@ -653,10 +670,11 @@ def check():
     assert [m["user_message_uuids"] for m in agy.flush() if m["type"] == "result"] == [["stopped-held"]]
     assert not agy.held and not agy.open and agy.declined is None
     agy.stale_until = 0
-    # The stalled "lost" prompt's answer comes at last. agy now owes nothing and has answered since its last tool end,
-    # so the next prompt is lone.
-    out({"id": lost, "result": {"stopReason": "cancelled"}})
-    assert not agy.calls.get(lost) and not agy.woken
+    # No answer came since the held turns' commands ended, so their wakes may still speak. A plain answer ends them,
+    # and the next prompt is lone.
+    agy.turn(process, "s", "plain", "Hi.", [], False)
+    out({"id": agy.open[-1], "result": {"stopReason": "end_turn"}})
+    assert not agy.woken
     # 2026-11-27: a command agy put in the background kept its session busy, so agy spoke but never answered the prompt
     # or the steered ones after it. Once agy has spoken and is quiet for HELD_QUIET_SECONDS, a lone turn ends with its
     # words. A steered turn waits for agy's answer, and after STALL_SECONDS ends quietly: no stall sentence, no cancel.
