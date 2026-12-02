@@ -9821,6 +9821,7 @@ def check_journal():
         await c.submit("Send the halo fix to Fable.", source="spoken")
         await c.submit("And say it is urgent.", source="spoken")  # Steered into the running turn.
         await agent(c, tool("mcp__t3__t3_thread_send"))
+        assert len({row[0] for row in c.journal.read("SELECT turn FROM calls")}) == 2  # A row on each, as the names.
         crash(c)
         text = await report(await start())
         assert text.count("You were working on it when you stopped") == 2 and "You had not answered" not in text, text
@@ -9831,6 +9832,30 @@ def check_journal():
         await agent(c, tool("Bash", started_only=True))
         crash(c)
         assert "with these tools: Bash." in await report(await start())
+        # Each call of the main agent gets a row with its command, as its name is marked. A subagent's call and a
+        # tool's result never reach the file, and a failed row write fails no turn.
+        fresh("calls")
+        c = await start()
+        await c.submit("List the build folder.", source="spoken")
+        sub = {"type": "assistant", "parent_tool_use_id": "u1", "message": {"content": [
+            {"type": "tool_use", "id": "s1", "name": "Bash", "input": {"command": "SUB-MARK"}}]}}
+        done = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "u1", "content": "RESULT-MARK"}]}}
+        await agent(c, tool("Bash"), [sub, done], result(c, "Listed."))
+        first = c.journal.read("SELECT turn FROM requests WHERE text = 'List the build folder.'")[0][0]
+        assert [tuple(r) for r in c.journal.read("SELECT turn, tool, target FROM calls")] == [(first, "Bash", "ls")]
+
+        def broken(*args):
+            raise sqlite3.OperationalError("database is locked")
+        c.journal.calls = broken
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            await c.submit("List it again.", source="spoken")
+            await agent(c, tool("Bash"), result(c, "Listed again."))
+        assert said.getvalue().count("rook: the request record failed in calls: OperationalError\n") == 1, said.getvalue()
+        assert c.journal.read("SELECT answer FROM requests WHERE text = 'List it again.'")[0][0] == "Listed again."
+        crash(c)
+        assert not any(mark in file.read_bytes() for file in journal.MAILBOX.parent.glob("mailbox.db*")
+                       for mark in (b"SUB-MARK", b"RESULT-MARK"))
         # A harness that reports a tool only after it started: a cut request is asked about, never given again.
         fresh("late-marks")
         c = await start()

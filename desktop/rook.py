@@ -2702,7 +2702,8 @@ class Companion:
     silent_turns = ()  # (turn, text, label, shots, source, note, client, report, startup, handed) sent since the agent last spoke.
     stall_cut = None  # (silent turns, give them again) while the first-output watchdog ends a stalled agent.
     redone = frozenset()  # Turns the watchdog gave again: they are never given a second time.
-    turn_calls = None  # Tool calls of the running turn, by id: [name, input, finished]. Inputs never leave memory.
+    turn_calls = None  # Tool calls of the running turn, by id: [name, input, finished]. Inputs stay in memory, except
+    # that the journal's calls table keeps each main-agent call's command or file path (journal.call_target).
     cut_at = 0.0  # When the owner last said a stop word, on the monotonic clock. A request older than it is dropped.
     cut_waiting = frozenset()  # Turns a stop cut whose answer from the agent has not come yet.
     agent_reader = None  # The task that reads the running agent, until it closes.
@@ -4172,6 +4173,12 @@ class Companion:
                     for block in message["message"]["content"]:
                         if block.get("type") == "tool_use":
                             self.turn_calls[block.get("id")] = [block.get("name") or "", block.get("input"), False]
+                if message.get("parent_tool_use_id") is None and (calls := [
+                        (block.get("name") or "", journal.call_target(getattr(self, "agent_name", "claude"),
+                                                                      block.get("name"), block.get("input")))
+                        for block in message["message"]["content"] if block.get("type") == "tool_use"]):
+                    for turn in self.pending_turns:  # As the names are marked: every turn the run carries.
+                        self.journal_write("calls", turn, calls)  # Off the loop, as the names are.
                 if (self.phone and self.phone.subscribers and message.get("parent_tool_use_id") is None
                         and not self.warming and self.latest_turn in self.pending_turns):
                     for block in message["message"]["content"]:

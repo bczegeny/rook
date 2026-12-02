@@ -100,7 +100,35 @@ TABLES = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_waits_open ON waits (client, cleared)",
+    # One row per tool call of the main agent, for the nightly reflection: the tool's name and its command or file
+    # path (call_target), never its other input and never its result. No event, client or log line carries it.
+    """
+    CREATE TABLE IF NOT EXISTS calls (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        turn TEXT NOT NULL,
+        at REAL NOT NULL,
+        tool TEXT NOT NULL,
+        target TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_calls_turn ON calls (turn)",
 )
+# Where each agent's harness puts a call's command or file path, by the tool name Rook's reader sees (each harness
+# names its tools as Claude Code does) and the input keys it passes on. The first string found is the target. Only
+# Bash holds a command; every other key holds a file or folder path. A search pattern, written content or edit text
+# is never named here. Sources: Claude Code's tool schemas; agy_harness.claude_tool and NAMES (agy's own keys, with
+# run_command's CommandLine copied to command); codex_harness._item_started; pi_harness.tool_use (Pi's own keys).
+CALL_TARGETS = {
+    "claude": {"Bash": ("command",), "Read": ("file_path",), "Write": ("file_path",), "Edit": ("file_path",),
+               "MultiEdit": ("file_path",), "NotebookEdit": ("notebook_path",), "Glob": ("path",), "Grep": ("path",),
+               "LS": ("path",)},
+    "antigravity": {"Bash": ("command",), "Read": ("AbsolutePath", "Path"), "Write": ("TargetFile", "FilePath"),
+                    "Edit": ("TargetFile", "FilePath"), "Grep": ("SearchPath",),
+                    "Glob": ("SearchDirectory", "DirectoryPath")},
+    "codex": {"Bash": ("command",), "Edit": ("file_path",), "Read": ("file_path",)},
+    "pi": {"Bash": ("command",), "Read": ("path",), "Write": ("path",), "Edit": ("path",), "Grep": ("path",),
+           "Glob": ("path",), "LS": ("path",)},
+}
 # Rook's sends to T3 threads: a row before each send and its outcome after, so a restart between them never sends
 # twice blindly and never loses one silently. key is the send's clientRequestId, which T3 keys its receipt by. Rows
 # keep ids, destinations, outcomes and one-line descriptions. brief keeps Rook's own framed handoff only until the
@@ -328,6 +356,13 @@ class Journal:
         self.write("UPDATE requests SET tools = trim(tools || ',' || ?, ','), updated = ?, state = CASE WHEN "
                    "state IN ('accepted', 'handed') THEN 'working' ELSE state END WHERE turn = ?",
                    (",".join(names), time.time(), turn))
+
+    def calls(self, turn, calls):
+        """Tool calls of one agent message in this turn, as (tool, target) pairs, in one commit."""
+        now = time.time()
+        with self.lock, self.transaction():
+            self.conn.executemany("INSERT INTO calls (turn, at, tool, target) VALUES (?, ?, ?, ?)",
+                                  [(turn, now, tool, target) for tool, target in calls])
 
     def draft(self, turn, text):
         """The answer as it streams, at most once a second from Rook. It may be commentary before a tool call."""
@@ -905,6 +940,15 @@ def read_events(file, cursor, upto):
     return [(row["seq"], row["kind"], json.loads(row["body"])) for row in rows]
 
 
+def call_target(agent, name, tool_input):
+    """A tool call's command or file path, by CALL_TARGETS, or None: for any other tool, an unknown agent or an input
+    of another shape."""
+    keys = CALL_TARGETS.get(agent, {}).get(name, ())
+    if not isinstance(tool_input, dict):
+        return None
+    return next((value for key in keys if isinstance(value := tool_input.get(key), str) and value), None)
+
+
 def gone(text):
     """What a delivered inbox row keeps of its text: a hash, so an import can tell it again, and no words."""
     return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
@@ -973,6 +1017,7 @@ def check():
     import ast
     import mailbox
     import re
+    import settings
     import subprocess
     import sys
     import tempfile
@@ -1018,6 +1063,72 @@ def check():
         assert rows["t1"]["state"] == "handed" and rows["t2"]["state"] == "working"
         assert rows["t2"]["tools"] == "Bash,mcp__t3__t3_thread_send"
         assert (rows["t3"]["state"], rows["t3"]["answer"], rows["t3"]["draft"]) == ("answered", "It is ten past two.", 0)
+        # Each agent's tool calls, as its harness hands them to Rook's reader: the command of a shell call, the path
+        # of a file call, and nothing for any other tool. A marker sits in every other field; none may reach the file.
+        long_command = "python3 /home/alice/dashboards/build.py " + "--flag " * 3000 + "END"
+        shapes = {
+            "claude": [("Bash", {"command": long_command, "description": "MARK-1"}, long_command),
+                       ("Read", {"file_path": "/home/alice/a.md", "offset": 1}, "/home/alice/a.md"),
+                       ("Write", {"file_path": "/home/alice/b.md", "content": "MARK-2"}, "/home/alice/b.md"),
+                       ("Edit", {"file_path": "/home/alice/c.md", "old_string": "MARK-3", "new_string": "MARK-4"},
+                        "/home/alice/c.md"),
+                       ("MultiEdit", {"file_path": "/home/alice/d.md", "edits": [{"old_string": "MARK-5"}]},
+                        "/home/alice/d.md"),
+                       ("NotebookEdit", {"notebook_path": "/home/alice/e.ipynb", "new_source": "MARK-6"},
+                        "/home/alice/e.ipynb"),
+                       ("Grep", {"pattern": "MARK-7", "path": "/home/alice"}, "/home/alice"),
+                       ("Grep", {"pattern": "MARK-8"}, None),
+                       ("Glob", {"pattern": "MARK-9", "path": "/home/bob"}, "/home/bob"),
+                       ("WebSearch", {"query": "MARK-10"}, None),
+                       ("mcp__t3__t3_thread_send", {"threadId": "t", "message": "MARK-11"}, None),
+                       ("Agent", {"prompt": "MARK-12"}, None)],
+            "antigravity": [("Bash", {"CommandLine": "ls -la", "command": "ls -la", "Cwd": "/home/alice"}, "ls -la"),
+                            ("Read", {"AbsolutePath": "/home/alice/a.md"}, "/home/alice/a.md"),
+                            ("Read", {"Path": "/home/alice/f.md"}, "/home/alice/f.md"),
+                            ("Write", {"TargetFile": "/home/alice/b.md", "CodeContent": "MARK-13"}, "/home/alice/b.md"),
+                            ("Edit", {"TargetFile": "/home/alice/c.md", "TargetContent": "MARK-14",
+                                      "ReplacementContent": "MARK-15", "ReplacementChunks": [{"x": "MARK-16"}]},
+                             "/home/alice/c.md"),
+                            ("Grep", {"SearchPath": "/home/alice", "Query": "MARK-17"}, "/home/alice"),
+                            ("Glob", {"SearchDirectory": "/home/bob", "Pattern": "MARK-18"}, "/home/bob"),
+                            ("Glob", {"DirectoryPath": "/home/bob/x"}, "/home/bob/x"),
+                            ("WebFetch", {"Url": "MARK-19"}, None),
+                            ("mcp__t3__t3_thread_send", {"threadId": "t", "message": "MARK-20"}, None),
+                            ("command_status", {"CommandId": "MARK-21"}, None)],
+            "codex": [("Bash", {"command": "git status", "run_in_background": False}, "git status"),
+                      ("Edit", {"file_path": "/home/alice/c.md", "changes": [{"path": "/home/alice/c.md",
+                                                                             "diff": "MARK-22"}]}, "/home/alice/c.md"),
+                      ("Edit", {"file_path": "", "changes": [{"diff": "MARK-23"}]}, None),
+                      ("Read", {"file_path": "/home/alice/shot.png"}, "/home/alice/shot.png"),
+                      ("WebSearch", {"query": "MARK-24"}, None),
+                      ("mcp__t3__t3_thread_send", {"threadId": "t", "message": "MARK-25"}, None)],
+            "pi": [("Bash", {"command": "ls", "run_in_background": False}, "ls"),
+                   ("Read", {"path": "/home/alice/a.md", "offset": 3}, "/home/alice/a.md"),
+                   ("Write", {"path": "/home/alice/b.md", "content": "MARK-26"}, "/home/alice/b.md"),
+                   ("Edit", {"path": "/home/alice/c.md", "edits": [{"oldText": "MARK-27", "newText": "MARK-28"}]},
+                    "/home/alice/c.md"),
+                   ("Grep", {"pattern": "MARK-29", "path": "/home/alice"}, "/home/alice"),
+                   ("Glob", {"pattern": "MARK-30", "path": "/home/bob"}, "/home/bob"),
+                   ("LS", {"path": "/home/bob"}, "/home/bob"),
+                   ("codemode", {"code": "MARK-31"}, None),
+                   ("mcp__t3__t3_thread_send", {"threadId": "t", "message": "MARK-32"}, None)],
+        }
+        assert set(shapes) == set(CALL_TARGETS) == set(settings.AGENTS)
+        for agent, calls in shapes.items():
+            got = [(name, call_target(agent, name, tool_input)) for name, tool_input, _ in calls]
+            assert got == [(name, want) for name, _, want in calls], (agent, got)
+            record.calls("t2", got)  # One message's calls, in one commit.
+        # An unknown agent, an unknown tool, and inputs of another shape give no target, never an error.
+        for args in (("hermes", "Bash", {"command": "ls"}), ("claude", "Bash", None), ("claude", "Bash", "ls"),
+                     ("claude", "Read", {"file_path": ["/x"]}), ("claude", None, {}), ("pi", "Bash", {"command": 3})):
+            assert call_target(*args) is None, args
+        stored = record.read("SELECT tool, target, at FROM calls WHERE turn = 't2' ORDER BY seq")
+        assert [(r["tool"], r["target"]) for r in stored] == [(n, w) for c in shapes.values() for n, _, w in c]
+        assert stored[0]["target"] == long_command  # Whole: no cut.
+        assert len({r["at"] for r in stored[:len(shapes["claude"])]}) == 1  # The batch landed in one write.
+        assert "MARK-" not in "".join(map(str, sum(map(tuple, stored), ())))
+        assert not record.read("SELECT 1 FROM events WHERE body LIKE '%home/alice%'")  # No event carries a call.
+        assert b"MARK-" not in b"".join(file.read_bytes() for file in path.parent.glob("mailbox.db*"))
         record.draft("t3", "late draft")  # A draft never replaces a final answer.
         assert record.read("SELECT answer FROM requests WHERE turn = 't3'")[0][0] == "It is ten past two."
         # A start turns the earlier conversation's open rows into notices, once, and notes once each.
@@ -1095,6 +1206,13 @@ def check():
             conn.execute("INSERT INTO actions (key, state) VALUES ('act-1', 'confirmed')")
             conn.execute("INSERT INTO journal_meta (key, value) VALUES ('action_seq', '1')")
         mailbox.observe("reminder", "Renew the passport.", path=path)
+        # An older Rook opens the file with the calls table in it: the version is the same, and its own statements,
+        # all of them but the calls table's, run as they always did.
+        with mailbox._connect(path) as conn:
+            for statement in TABLES + SEND_TABLES + EVENT_TABLES + ROSTER_TABLES:
+                if "calls" not in statement:
+                    conn.execute(statement)
+            assert conn.execute("SELECT count(*) FROM calls").fetchone()[0] > 0
         again = Journal(path).open()
         assert len(again.read("SELECT * FROM requests")) == 5 and mailbox.items(path=path)[0]["kind"] == "reminder"
         assert [tuple(row) for row in again.read("SELECT key, state FROM actions")] == [("act-1", "confirmed")]

@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import sqlite3
@@ -58,10 +59,74 @@ def _turns(since, until):
     conn = sqlite3.connect(Path(journal.MAILBOX).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         conn.row_factory = sqlite3.Row
-        return conn.execute("SELECT at, source, text, tools, state, reason, answer, draft FROM requests "
+        return conn.execute("SELECT turn, at, source, text, tools, state, reason, answer, draft FROM requests "
                             "WHERE at >= ? AND at < ? ORDER BY at, seq", (since, until)).fetchall()
     finally:
         conn.close()
+
+
+def _calls(since, until):
+    """Each turn's tool calls with since <= its at < until, as turn -> [(tool, target)] in call order, from the
+    journal's calls table, opened read-only. A file from before that table gives none."""
+    conn = sqlite3.connect(Path(journal.MAILBOX).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'calls'").fetchone():
+            return {}
+        calls = {}
+        for turn, tool, target in conn.execute(
+                "SELECT c.turn, c.tool, c.target FROM calls c JOIN requests r ON r.turn = c.turn "
+                "WHERE r.at >= ? AND r.at < ? ORDER BY c.seq", (since, until)):
+            calls.setdefault(turn, []).append((tool, target))
+        return calls
+    finally:
+        conn.close()
+
+
+INTERPRETERS = {"python", "python3", "sh", "bash"}  # Skipped with their options, so the script they run is the head.
+PLAIN_WORD = re.compile(r"[A-Za-z0-9_][\w.:@+-]*")  # A word that is no option, path, quoted value or shell syntax.
+
+
+def command_head(command):
+    """The program a command runs and the plain words after it, so one program with other arguments groups together.
+
+    Leading VAR=value words, env, and an interpreter with its options are skipped, and the program is named by its
+    base name. The head ends before the first word that starts with -, looks like a path, or is a quoted value or
+    shell syntax. A command shlex cannot parse counts under its first word.
+
+    >>> command_head("git status --short")
+    'git status'
+    >>> command_head("FOO=1 env python3 -u /opt/rook/desktop/relay.py handoff --again")
+    'relay.py handoff'
+    >>> command_head("cd /home/alice/dashboards && git status")
+    'cd'
+    >>> command_head("t3 thread send abc -")
+    't3 thread send abc'
+    >>> command_head("echo 'it is unclosed")
+    'echo'
+    """
+    # ponytail: only the first command of a line, and a one-word quoted value reads as a plain word; parse the whole
+    # shell grammar if the tables need it.
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        words = list(lexer)
+    except ValueError:
+        return command.split()[0] if command.split() else ""
+    while words and (words[0] == "env" or re.match(r"[A-Za-z_]\w*=", words[0])):
+        words = words[1:]
+    if words and os.path.basename(words[0]) in INTERPRETERS:
+        rest = words[1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[1:]
+        words = rest or words
+    if not words:
+        return ""
+    head = [os.path.basename(words[0]) or words[0]]
+    for word in words[1:]:
+        if "/" in word or not PLAIN_WORD.fullmatch(word):
+            break
+        head.append(word)
+    return " ".join(head)
 
 
 def _tools(row):
@@ -73,14 +138,26 @@ def _tools_line(row):
     return f"Tools ({len(names)}): {', '.join(names) if names else 'none'}"
 
 
-def _day_md(rows, start, end):
+def _item(text):
+    """A list item's text, with each line break indented so the text stays in its item."""
+    return text.replace("\n", "\n  ")
+
+
+def _calls_lines(calls):
+    """One line per call, in order: the tool's name and its command or path, when it has one."""
+    return f"Tool calls ({len(calls)}):\n\n" + "\n".join(
+        f"- {tool}: {_item(target)}" if target else f"- {tool}" for tool, target in calls)
+
+
+def _day_md(rows, start, end, calls):
     out = [f"# Rook's turns from {when(start)} to {when(end)}\n\n{len(rows)} turns, oldest first.\n"]
     for row in rows:
+        turn_calls = calls.get(row["turn"])  # A turn from before the calls table keeps its line of names.
         state = row["state"] + (f", reason: {row['reason']}" if row["reason"] else "")
         answer = row["answer"] if row["answer"] is not None else "(no answer)"
         draft = "\n\n(This answer is a draft: the turn ended before its final answer.)" if row["draft"] else ""
         out.append(f"## {when(row['at'])} · {row['source']} · {state}\n\nRequest:\n\n{row['text']}\n\n"
-                   f"{_tools_line(row)}\n\nAnswer:\n\n{answer}{draft}\n")
+                   f"{_calls_lines(turn_calls) if turn_calls else _tools_line(row)}\n\nAnswer:\n\n{answer}{draft}\n")
     return "\n".join(out)
 
 
@@ -92,7 +169,21 @@ def _week_md(rows, start, end):
     return "\n".join(out)
 
 
-def _tallies_md(day_rows, week_rows):
+def _repeats(title, calls, key_of):
+    """Every key of two or more calls, with its calls and the turns it ran in, by count."""
+    count, turns = Counter(), {}
+    for turn, turn_calls in calls.items():
+        for call in turn_calls:
+            if (key := key_of(*call)) is not None:
+                count[key] += 1
+                turns.setdefault(key, set()).add(turn)
+    keys = sorted((key for key in count if count[key] >= 2), key=lambda k: (-count[k], k))
+    lines = [f"- {count[key]} calls in {len(turns[key])} turn{'' if len(turns[key]) == 1 else 's'}: {_item(key)}"
+             for key in keys] or ["- none"]
+    return f"## {title}\n\n" + "\n".join(lines) + "\n"
+
+
+def _tallies_md(day_rows, week_rows, calls):
     def table(title, key_of, sort=None):
         day, week = Counter(), Counter()
         for rows, count in ((day_rows, day), (week_rows, week)):
@@ -111,6 +202,14 @@ def _tallies_md(day_rows, week_rows):
         table("Stops and failures by state and reason",
               lambda r: [f"{r['state']}, reason {r['reason'] or 'none'}"] if r["state"] != "closed" or r["reason"]
               else []),
+        "# Repeated calls over the window and the week before it, together\n\n"
+        "Only calls since the calls table began are here. Repeated means two or more calls.\n",
+        _repeats("Commands run in two or more calls", calls,
+                 lambda tool, target: target if tool == "Bash" and target else None),
+        _repeats("Command heads in two or more calls", calls,
+                 lambda tool, target: command_head(target) if tool == "Bash" and target else None),
+        _repeats("Files and folders touched in two or more calls", calls,
+                 lambda tool, target: target if tool != "Bash" and target else None),
     ])
 
 
@@ -285,13 +384,14 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
         brief, ledger = where / "brief.md", where / "ledger.md"
         try:
             day_rows, week_rows = _turns(start, now), _turns(start - WEEK, start)
+            calls = _calls(start - WEEK, now)
         except sqlite3.Error as error:
             if brief.exists():
                 memory._write_private_atomic(brief, "")
             return False, f"Reflection failed: the journal could not be read ({error}).", ""
-        memory._write_private_atomic(where / "day.md", _day_md(day_rows, start, now))
+        memory._write_private_atomic(where / "day.md", _day_md(day_rows, start, now, calls))
         memory._write_private_atomic(where / "week.md", _week_md(week_rows, start - WEEK, start))
-        memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows))
+        memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows, calls))
         memory._write_private_atomic(where / "work.md", _work_md(start))
         _skills(where / "skills")
         before = _version(brief)
@@ -394,10 +494,18 @@ def check():
              ("t3", now - 30 * 3600, "spoken", "Turn thirty hours ago.", ["WebSearch"], "Answer t3.", "closed", None),
              ("t4", now - 3 * DAY, "inbox", "Turn three days ago.", [], "Answer t4.", "interrupted", "stopped"),
              ("t5", now - 9 * DAY, "spoken", "Turn nine days ago.", ["Bash"], "Answer t5.", "closed", None))
+    long_command = "python3 /home/alice/dashboards/build.py " + "--flag " * 3000 + "END-OF-COMMAND"
+    readme = "/home/alice/dashboards/README.md"
+    calls = {"t1": [[("Bash", long_command)], [("Bash", "git status"), ("Read", readme)],
+                    [("Bash", "git status --short"), ("Bash", "cat <<'EOF'\nline two\nEOF"), ("Bash", long_command)]],
+             "t3": [[("Bash", "git status"), ("Read", readme), ("mcp__t3__t3_thread_send", None)]],
+             "t5": [[("Bash", "git status")]]}  # t2 comes from before the calls table: names only.
     for turn, at, source, words, tools, answer, end, reason in turns:
         record.accept(turn, "s1", source, words, at=at)
         if tools:
             record.tools(turn, tools)
+        for message in calls.get(turn, ()):
+            record.calls(turn, message)
         record.answer([turn], answer)
         record.close([turn], end, reason)
     record.conn.close()
@@ -446,11 +554,27 @@ def check():
     assert connects and all(a[0].endswith("?mode=ro") and k.get("uri") for a, k in connects), connects
     assert hashlib.sha256(db.read_bytes()).hexdigest() == db_hash
     day, week = text("day.md"), text("week.md")
-    assert long_request in day and long_answer in day and "Tools (3): Bash, Read, Bash" in day, "the turn is cut"
+    assert long_request in day and long_answer in day, "the turn is cut"
+    assert (f"Tool calls (6):\n\n- Bash: {long_command}\n- Bash: git status\n- Read: {readme}\n"
+            "- Bash: git status --short\n- Bash: cat <<'EOF'\n  line two\n  EOF\n- Bash: " + long_command) in day, day
+    assert "Tools (1): Read" in day and "Tools (3)" not in day  # A turn from before the calls table keeps its names.
     assert "Turn twenty-three hours ago." in day and "Turn thirty hours ago." not in day
     assert "Turn thirty hours ago." in week and "Turn three days ago." in week and "Turn nine days ago." not in week
     assert "Answer t3." not in week and "Answer t4." not in week and "Turn nine days ago." not in day
+    assert "Tools (1): WebSearch" in week and "git status" not in week and readme not in week  # No call lines.
     tallies = text("tallies.md")
+    repeats = tallies.split("# Repeated calls")[1]
+    assert ("## Commands run in two or more calls\n\n- 2 calls in 2 turns: git status\n"
+            f"- 2 calls in 1 turn: {long_command}\n\n") in repeats, repeats
+    assert ("## Command heads in two or more calls\n\n- 3 calls in 2 turns: git status\n"
+            "- 2 calls in 1 turn: build.py\n\n") in repeats, repeats
+    assert f"## Files and folders touched in two or more calls\n\n- 2 calls in 2 turns: {readme}\n" in repeats
+    assert "--short" not in repeats and "line two" not in repeats and "t3_thread_send" not in repeats, repeats
+    import doctest
+    runner = doctest.DocTestRunner()
+    for test in doctest.DocTestFinder().find(command_head, globs={"command_head": command_head}):
+        runner.run(test)
+    assert runner.summarize(verbose=False) == (0, 5), "command_head's examples"
     assert "- Bash: window 2, week before 0" in tallies, tallies
     assert "- interrupted, reason stopped: window 0, week before 1" in tallies, tallies
     work_md = text("work.md")
