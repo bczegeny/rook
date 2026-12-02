@@ -3833,7 +3833,8 @@ class Companion:
                                if owner or self.debug_replay_on else None)
             self.turn_spoken = []
             self.turn_thoughts = []
-            self.reply_said = {}
+            # A new reply. A piece of the last one still playing stays, so a cut of it is still told.
+            self.reply_said = {item: piece for item, piece in self.reply_said.items() if piece[1] is None}
             self.unheard(self.stamp)
             self.stamp = None
         self.first_speech, self.stream_text, self.stream_prefix, self.stream_ended = None, None, None, None
@@ -3965,11 +3966,10 @@ class Companion:
         except BaseException:  # The turn never reached the agent, so what it took along goes back.
             self.unheard({"turn": self.latest_turn, "along": riding})
             raise
-        if cut:  # The note reached the agent: it goes once, and the news of an answer that never played settles.
+        if cut:  # The note reached the agent: it goes once.
             self.cut_note = None
             # A steered reply goes on: the pieces this note told are not told again. One still to end stays.
             self.reply_said = {item: piece for item, piece in self.reply_said.items() if piece[1] is None}
-            self.settle_unplayed(cut.get("stamp"))
         silent = (self.latest_turn, given, label, shots, source, once, client, report, startup, time.monotonic())
         if not steer:
             self.silent_turns = [silent]
@@ -4118,13 +4118,12 @@ class Companion:
                     self.stamp["turn"] = self.latest_turn
                 self.close_cards("turn ended")
                 if not self.capture_finished.is_set():
-                    stamp = self.stamp if self.stamp and self.stamp["turn"] in completed else None
+                    news = (time.time() if self.stamp and self.stamp["turn"] in completed  # Read before it goes back.
+                            and any(self.stamp.get(key) for key in ("news", "along", "back")) else None)
                     self.settle_stamp(completed, False, quiet)  # The owner talks: the answer is not spoken now.
                     if (answer and not quiet and self.silenced_turn not in completed and not muted
                             and self.voice is not None and self.voice.returncode is None):
-                        # It never plays: the owner's next turn says what was not heard. The news it just gave back
-                        # settles only once that turn reaches the agent.
-                        self.note_unplayed(spoken_lead(answer), stamp)
+                        self.note_unplayed(spoken_lead(answer), news)  # It never plays: the owner's next turn says so.
                     self.settle_request(completed, answer, message.get("is_error"), False)
                     self.finish_turn_timing(completed)
                     continue
@@ -9362,11 +9361,10 @@ class Companion:
                 return " ".join(sentences[:index]), sentence, " ".join(sentences[index + 1:])
             end += 1  # The space after it.
 
-    def note_unplayed(self, lead, stamp):
+    def note_unplayed(self, lead, news):
         """The turn ended while the owner talked, so what its spoken answer had not queued yet never plays. The longest
         run of the reply's last pieces that starts the answer was queued, so only the words after it join the reply as
-        a piece not heard. stamp is the news the answer gave back. It settles once the owner's turn that carries this
-        note reaches the agent."""
+        a piece not heard. news is when the messages the answer carried went back to wait, or None."""
         lead, texts = " ".join(lead.split()), [" ".join(piece[0].split()) for piece in self.reply_said.values()]
         rest = lead
         for start in range(len(texts)):
@@ -9380,7 +9378,7 @@ class Companion:
         if rest:
             self.reply_said = {**self.reply_said, str(uuid4()): [rest, ("", "", rest)]}
         note = mine or {"at": time.time(), "turn": self.latest_turn, "why": "unplayed"}
-        self.cut_note = {**note, "said": self.reply_said, "stamp": stamp or note.get("stamp")}
+        self.cut_note = {**note, "said": self.reply_said, "news": news or note.get("news")}
 
     def cut_lines(self, cut):
         """The lines a note gives the owner's next turn: each answer piece's part, in spoken order. A piece that has not
@@ -9403,26 +9401,10 @@ class Companion:
                          + f'"{middle}"')
         if unheard:
             lines.append(render(f"{OWNER_START} did not hear: ") + f'"{unheard}"')
+        if cut.get("news"):
+            lines.append(f"That answer carried messages that waited. They went back to wait at "
+                         f"{relay.time_of_day(cut['news'], seconds=True)}.")
         return "\n".join(lines)
-
-    def settle_unplayed(self, stamp):
-        """The owner's turn that says an answer never played reached the agent. The news that answer gave back and that
-        still waits settles as at a cut, so it gets no turn of its own. News another turn took already is that turn's."""
-        if not stamp:
-            return
-        keys = {(arrived, item[0], item[1]) for arrived, item in stamp.get("gave_back", ())}
-        taken = self.inbox.take_where(lambda entry: (entry[0], entry[1][0], entry[1][1]) in keys)
-        head = self.deliver_head
-        if head and not self.deliver_handing and (head[0], head[1][0], head[1][1]) in keys:
-            self.deliver_head, taken = None, [*taken, head]  # deliver_one sees it gone and lets it go.
-        for arrived, item in taken:
-            self.inbox.done(arrived, item[0], item[1])
-            if item[0] == "watch":
-                item[3]()
-            if item[0] == "back" and "dark_before" in stamp:
-                self.dark_ended = stamp["dark_before"]
-        if taken:
-            self.log("cut_settled", turn=stamp["turn"], items=len(taken))
 
     def cut_off(self):
         """What a stop cuts off, for the service_stopped row. heard and unheard split the speech still queued, as well

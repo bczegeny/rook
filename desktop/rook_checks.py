@@ -4321,6 +4321,7 @@ def check_speech():
         lines = await told()
         assert lines[0].startswith("Your answer came at "), lines
         assert parts(lines) == ("Checking the log. Found two errors.", "", "Both are fixed."), lines
+        assert "messages that waited" not in prompts[-1], prompts[-1]  # The answer carried none.
         # The owner cuts the first sentence of a running turn, and the turn ends while he talks: one note holds both.
         await c.submit("Check the log.", source="spoken")
         before = len(sent)
@@ -4357,6 +4358,15 @@ def check_speech():
             notes.append(await told())
             told_parts = [part for note in notes for part in parts(note) if part]
             assert told_parts == ["Found two errors.", "Both are fixed."], (second_end, notes)
+        # A typed turn while a desk answer still plays, then a cut: the note holds the playing piece, once.
+        first, = await answered(plan)
+        await plays(first, 0)
+        await c.submit("Something else.", source="typed")
+        c.stop_voice()
+        c.playing.clear()
+        lines = await told()
+        assert lines[0].startswith("Your voice was cut off at ") and parts(lines) == ("", plan, ""), lines
+        assert "\n".join(lines).count(plan) == 1, lines
         # The worker closes after a failure in the reply: the failed piece and the one that played keep their parts.
         first, second, third = await answered(plan, abc, last)
         await worker(id=first, event="start")
@@ -10500,8 +10510,8 @@ def check_journal():
             c.silenced_at = None
             assert name not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
             assert await watch_turn(name, f"The {name} thread merged.\n\nDetails.", queue=False) and reported[-1] == name
-        # The same, and his words follow: the turn that says what he did not hear reaches the agent, so the news settles
-        # there and gets no turn of its own. A turn that never reaches the agent settles nothing: the next one does.
+        # The same, and his words follow: the turn that says what he did not hear also says its messages went back to
+        # wait. They still come back and are told. A turn that never reaches the agent keeps the note for the next one.
         assert await watch_turn("talk-said", "The talk-said thread merged. Nothing needs you.\n\nDetails.",
                                 talk=True) == []
         real_turn = c.harness.turn
@@ -10519,10 +10529,13 @@ def check_journal():
         assert c.cut_note and "talk-said" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
         await talk(c, "What else came in?")
         assert 'did not hear: "The talk-said thread merged. Nothing needs you."' in sent[-1], sent[-1]
-        assert reported[-1] == "talk-said" and c.inbox.empty() and not c.inbox.kept, (reported, c.inbox.entries())
+        assert "That answer carried messages that waited." in sent[-1], sent[-1]
+        assert "talk-said" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
         assert c.cut_note is None
         await agent(c, result(c, "Nothing else.\n\nDetails."))
         await voice(c)
+        assert await watch_turn("talk-said", "The talk-said thread merged.\n\nDetails.", queue=False)
+        assert reported[-1] == "talk-said" and c.inbox.empty(), (reported, c.inbox.entries())
         # A PASS tells nothing: the news is used up, not told again, and nothing is spoken.
         assert await watch_turn("quiet", "PASS") == [] and reported[-1:] == ["quiet"] and c.inbox.empty(), reported
         # He silences the voice while the turn thinks: the answer shows as text, and its news is used up, not played.
