@@ -43,7 +43,6 @@ const RookPresence = (() => {
     form: "loop", prev: "loop", formAt: -Infinity, mood: "resting", kind: null, thinkingSince: null, sendTurn: 0,
     loosen: 0, pace: 1, intensity: 0.85, share: 0.035, extra: 0, level: 0, heard: new Array(32).fill(0),
     voice: 0, dim: 0, err: 0, changedAt: 0, clock: 0, last: null, timer: null, frame: null, reduce: false,
-    listenTurn: -1,  // Listening takes the halo and the helix in turn, one per listening, as the desktop does.
     // Rook's voice while it speaks: the newest level and when it came, the envelope, and a wave for each syllable.
     said: 0, saidAt: -Infinity, env: 0, envWas: 0, trough: 0, armed: false, waves: [],
   };
@@ -341,7 +340,7 @@ const RookPresence = (() => {
   function chooseForm(t) {
     const m = view.mood;
     if (m === "resting" || m === "dark" || m === "away") return "loop";
-    if (m === "listening") return view.listenTurn % 2 ? "helix" : "halo";
+    if (m === "listening") return "helix";  // On the phone, listening is always the helix.
     if (m === "transcribing") return "rows";
     if (m === "speaking") return "sphere";
     if (m === "waiting") return "question";
@@ -605,7 +604,6 @@ const RookPresence = (() => {
   // activity's kind while thinking.
   function set(mood, kind = null) {
     if (mood === view.mood && kind === view.kind) return;
-    if (mood === "listening" && view.mood !== "listening") view.listenTurn += 1;
     view.mood = mood;
     view.kind = kind;
     wake();
