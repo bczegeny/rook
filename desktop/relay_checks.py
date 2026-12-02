@@ -2152,7 +2152,7 @@ def check_herdr():
                 loop_task = asyncio.ensure_future(watcher.run())
                 try:
                     # The first poll places the watch and subscribes its pane. The start reads it once more.
-                    await until(lambda: asked == [["w1:ea"]] and len(reads) == 2)
+                    await until(lambda: asked == [["w1:ea"]] and len(reads) == 2 and not active)
                     # An event wakes a read, with no poll due.
                     fake(machines={"local": {"ea": agent("ea", "idle", 5, "claude", completion_seq=5)}})
                     event("w1:ea")
@@ -2170,13 +2170,12 @@ def check_herdr():
                     told.pop()[1]()
                     fake(machines={"local": {"eb": agent("eb", "working", 3, "claude")}})
                     watcher.add("herdr:eb", here, "eb")
-                    await until(lambda: asked[-1:] == [["w1:eb"]])
+                    await until(lambda: asked[-1:] == [["w1:eb"]] and reads.count("herdr:eb") == 2 and not active)
                     assert asked == [["w1:ea"], ["w1:eb"]], asked
                     # events_lost, then a dropped stream, as at a Herdr restart: a finish in the gap is read at once,
                     # and the stream opens again only at a full poll.
                     seq = 3
                     for ending in (b'{"id":"rook-watch","error":{"code":"events_lost","message":"behind"}}\n', b""):
-                        await until(lambda: streams and not streams[-1].is_closing())
                         seq, opened = seq + 2, len(asked)
                         fake(machines={"local": {"eb": agent("eb", "idle", seq, "claude", completion_seq=seq)}})
                         streams[-1].write(ending)
@@ -2186,7 +2185,8 @@ def check_herdr():
                         told.pop()
                         watcher.add("herdr:eb", here, "eb", place={"key": f"k{seq}", "pane": "w1:eb", "kind": "claude",
                                                                    "seq": seq, "at": time.time()})  # A new send.
-                        await until(lambda: len(asked) == opened + 1)
+                        reread = reads.count("herdr:eb") + 2  # The full poll's read, then the new stream's.
+                        await until(lambda: len(asked) == opened + 1 and reads.count("herdr:eb") == reread and not active)
                     # A refused request, for a closed pane: every watched pane is read at once, nothing is lost, and the
                     # refusal never loops.
                     refuse.append(True)
