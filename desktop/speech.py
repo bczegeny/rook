@@ -237,8 +237,9 @@ def word_pattern(word):
 
 
 def cased(found, spelling):
-    """spelling with the capital letter that starts found carried over."""
-    return spelling[:1].upper() + spelling[1:] if found[:1].isupper() and spelling[:1].islower() else spelling
+    """spelling with the capital letter that starts found carried over. A spelling with a capital of its own, such as
+    "iPhone", keeps its case."""
+    return spelling[:1].upper() + spelling[1:] if found[:1].isupper() and spelling == spelling.lower() else spelling
 
 
 def pronunciations(engine):
@@ -1005,13 +1006,17 @@ def check_words():
     assert respell("The ledd and lyve.") == "The ledd and lyyve."
     # The word shows as the owner typed it, and the voice's own words entry still finds it. A spelling is a sound,
     # so it has no case, and a real word keeps its own case inside a sentence.
-    PRONUNCIATIONS.write_text(json.dumps({"words": {"SQL": "sequel"}, "senses": {"small": {
+    PRONUNCIATIONS.write_text(json.dumps({"words": {"SQL": "sequel", "iPhone": "eye phone"}, "senses": {"small": {
         "iPhone": {"spelling": "eyefone", "sense": "the phone"},
         "SQL": {"spelling": "esskyoo", "sense": "the language"},
         "lead": {"spelling": "Ledd", "sense": "the metal"}}}}))
     assert shown("The eyefone, esskyoo and a ledd pipe.") == "The iPhone, SQL and a lead pipe."
     assert respell("Run esskyoo.", "medium") == "Run Sequel."
     assert 'Write "ledd" for "lead"' in sense_section("small"), sense_section("small")
+    # At a sentence start, a lowercase word takes the capital, and a word with a capital of its own keeps its case, so
+    # the owner's case-sensitive words entry still finds it.
+    assert shown("Ledd melts. Eyefone runs. Esskyoo runs.") == "Lead melts. iPhone runs. SQL runs."
+    assert respell("Ledd melts. Eyefone runs. Esskyoo runs.", "medium") == "Lead melts. eye phone runs. Sequel runs."
     PRONUNCIATIONS.unlink()
     assert respell("SQL us") == "SQL us" and not pronunciations("medium")
     PRONUNCIATIONS = saved

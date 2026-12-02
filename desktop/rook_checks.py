@@ -307,6 +307,23 @@ def check_replay():
         c.stage_diagram("Lyve flow | lyve > server")
         assert shown[-1]["render"]["diagram"]["graph"] == "Live flow | live > server", shown[-1]
         assert c.diagram_names == ["lyve", "server"], c.diagram_names
+        assert [f for e, f in rows if e == "render"][-1]["name"] == "Live flow", rows[-1]
+        # 7. A diagram from the render tool shows the words too. Step marks and the tape keep the spelling. A diagram
+        # with no spelling reaches the overlay as it came.
+        c.replay_rec, c.render_waiters = {"at": time.monotonic(), "events": []}, {}
+
+        async def drawn(diagram):
+            task = asyncio.create_task(c.render_request(json.dumps({"diagram": diagram})))
+            await asyncio.sleep(0)
+            c.render_waiters[str(c.render_count)].set_result({"ok": True})
+            await task
+            return shown[-1]["render"]["diagram"]
+        spelled = {"graph": "lyve > server", "title": "Lyve flow", "shapes": {"lyve": "M0-9V9"}}
+        assert await drawn(spelled) == {"graph": "live > server", "title": "Live flow", "shapes": {"live": "M0-9V9"}}
+        assert c.diagram_names == ["lyve", "server"] and c.replay_rec["events"][-1][2] == {"diagram": spelled}
+        plain = {"graph": "browser > dns:globe > server", "title": "Lookup", "shapes": {"browser": "M0-9V9"}}
+        assert json.dumps(await drawn(plain)) == json.dumps(plain)
+        c.replay_rec = None
         voice.feed_eof()
         await reader
 

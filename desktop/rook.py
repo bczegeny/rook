@@ -4092,7 +4092,8 @@ class Companion:
                     self.last_reply = {"spoken": failed, "details": answer or failed}
                     self.speak()
                 elif message.get("is_error"):
-                    self.show("error", details=answer or f"{self.harness.name} could not finish the request.")
+                    self.show("error", details=speech.shown(answer
+                                                            or f"{self.harness.name} could not finish the request."))
                 elif answer and not passed(spoken_lead(answer)):  # PASS is silence.
                     if diagram and not self.diagram_names:  # The answer came whole, not streamed.
                         self.stage_diagram(diagram[1])
@@ -4780,8 +4781,8 @@ class Companion:
         with fewer than two nodes shows nothing. Repairs go to the log, never to the model."""
         self.replay_note("diagram", graph)
         title, nodes, links, repairs = constellation.parse(graph)
-        self.log("render", action="diagram", ok=bool(nodes), name=title or None, nodes=len(nodes), links=len(links),
-                 repairs=repairs or None)
+        self.log("render", action="diagram", ok=bool(nodes), name=speech.shown(title or "") or None, nodes=len(nodes),
+                 links=len(links), repairs=repairs or None)
         if not nodes:
             return
         self.render_count += 1
@@ -5811,7 +5812,12 @@ class Companion:
         diagram = data.get("diagram") if isinstance(data.get("diagram"), dict) else None
         if diagram or data.get("clear"):  # The overlay drops a staged scene for each.
             self.staged = self.staged_item = None
-        self.show(None, render={**data, "id": key, **({"stage": True} if diagram else {})})
+        # The overlay reads the words. The raw diagram below keeps the spelling, so step marks match the spoken text.
+        words = diagram and {**diagram, **{k: speech.shown(diagram[k]) for k in ("graph", "title")
+                                           if isinstance(diagram.get(k), str)},
+                             **({"shapes": {speech.shown(n): p for n, p in diagram["shapes"].items()}}
+                                if isinstance(diagram.get("shapes"), dict) else {})}
+        self.show(None, render={**data, "id": key, **({"diagram": words, "stage": True} if diagram else {})})
         try:
             answer = await asyncio.wait_for(waiter, RENDER_SECONDS)
         except TimeoutError:
