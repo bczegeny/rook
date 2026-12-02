@@ -1348,6 +1348,8 @@ if agents is None:
 verb = args[:2]
 if verb == ["agent", "list"]:
     out({"agents": list(agents.values()), "type": "agent_list"})
+if verb in (["agent", "get"], ["agent", "prompt"], ["agent", "read"]):  # A target is a name or a pane, as in Herdr.
+    args[2] = next((name for name, one in agents.items() if args[2] in (name, one.get("pane_id"))), args[2])
 if verb in (["agent", "get"], ["agent", "prompt"]) and args[2] not in agents:
     err("agent_not_found", "agent target " + args[2] + " not found")
 if verb == ["agent", "get"]:
@@ -1358,6 +1360,13 @@ if verb == ["agent", "read"]:  # Like Herdr, only the last --lines lines.
         err("usage", f"unknown source {source}")
     if source == "recent-unwrapped" and args[2] in state.get("blocked_reads", []):
         err("agent_not_idle", "the pane is blocked")
+    if state.get("on_read"):  # Something that happens in the pane while Rook reads its screen.
+        hook = state.pop("on_read")
+        agents.update(hook.get("agents", {}))
+        for path, text in hook.get("append", {}).items():
+            with open(path, "a") as out:
+                out.write(text)
+        (base / "state.json").write_text(json.dumps(state))
     default = state.get("screens", {}).get(args[2], state.get("screen", ""))
     screen = (state.get("visible_screens", {}).get(args[2], default) if source == "visible" else default).split("\\n")
     print("\\n".join(screen[-int(args[args.index("--lines") + 1]):]))
@@ -1383,7 +1392,7 @@ if verb == ["agent", "start"]:
         (base / "state.json").write_text(json.dumps(state))
         err("agent_pane_busy", "agent target pane is not an available shell")
     agents[args[2]] = {"name": args[2], "agent": args[args.index("--kind") + 1], "agent_status": "idle",
-                       "state_change_seq": 1, "pane_id": args[args.index("--pane") + 1], "cwd": "/tmp/proj"}
+                       "state_change_seq": 1, "pane_id": args[args.index("--pane") + 1] + "-" + args[2], "cwd": "/tmp/proj"}
     out({"agent": agents[args[2]], "type": "agent_started"})
 err("unknown", "the fake herdr does not know " + " ".join(args))
 '''
@@ -1425,8 +1434,8 @@ def check_herdr():
             state_file.write_text(json.dumps(data))
 
         def agent(name, status, seq=1, kind="pi", cwd="/tmp/proj", **extra):
-            return {"name": name, "agent": kind, "agent_status": status, "state_change_seq": seq, "pane_id": "w1:p1",
-                    "cwd": cwd, **extra}
+            return {"name": name, "agent": kind, "agent_status": status, "state_change_seq": seq, "pane_id": f"w1:{name}",
+                    "cwd": cwd, "screen_detection_skipped": True, **extra}
 
         def run(*args):
             done = subprocess.run([sys.executable, str(SCRIPT), *args], text=True, capture_output=True, env=env)
@@ -1434,7 +1443,8 @@ def check_herdr():
 
         def prompts(name):
             lines = calls.read_text().splitlines() if calls.exists() else []
-            return sum(1 for line in lines if json.loads(line)[:3] == ["agent", "prompt", name])
+            return sum(1 for line in lines if json.loads(line)[:2] == ["agent", "prompt"]  # By name or by its pane.
+                       and json.loads(line)[2] in (name, f"w1:{name}", f"w9:p1-{name}", f"w3:p2-{name}"))
 
         sends = base / "state/rook/herdr-sends.json"
         # The listing: this machine and an enabled saved machine, never a disabled one.
@@ -1505,6 +1515,8 @@ def check_herdr():
                 return said.pop() if said else None
 
             key = (here, "herdr:fake1")
+            # The agents the sends above started run no more here, and a gone agent is news: this part reads fake1 alone.
+            watcher.entries = {key: watcher.entries[key]}
             assert poll(fake1=agent("fake1", "working", 2)) is None
             assert watcher.entries[key]["since"] == 1  # From the intent record of the send.
             text, delivered, source = poll(fake1=agent("fake1", "done", 3))
@@ -1519,28 +1531,37 @@ def check_herdr():
             assert text.startswith(settings.render(watch.ANSWER)) and "nothing readable yet" in text, text
             delivered()
             assert poll(fake2=agent("fake2", "blocked", 8)) is None and (here, "herdr:fake2") in watcher.entries
+            # Herdr's blocked state is the news, once for each block, whatever the screen shows: no word on it gates it.
             fake(screens={"fake2": "Older output"}, visible_screens={"fake2": "Older output"})
-            assert poll(fake2=agent("fake2", "blocked", 8)) is None  # Older output is no prompt: the mark stays free.
+            assert poll(fake2=agent("fake2", "blocked", 8)) is None
             modal = "Would you like to run the following command?\n  git status\n\n› 1. Yes\n  2. No"
             fake(visible_screens={"fake2": modal + "\n" * 50})
-            text, delivered, source = poll(fake2=agent("fake2", "blocked", 8))
+            text, delivered, source = poll(fake2=agent("fake2", "blocked", 9))
             assert "git status" in text and "Never send it keys" in text and source["report"] == modal, text
             delivered()
-            assert poll(fake2=agent("fake2", "blocked", 8)) is None
+            assert poll(fake2=agent("fake2", "blocked", 9)) is None
             fake(screens={}, visible_screens={})
             text, delivered, _ = poll(fake2=agent("fake2", "done", 10))
             assert "finished its turn" in text
             delivered()
+            # An agent that exited is told, never dropped unheard. The watch ends once the owner has it.
             watcher.add("herdr:gone", here, "gone")
-            assert poll() is None and (here, "herdr:gone") not in watcher.entries  # The agent exited.
-            # A watch ends when the Herdr server restarted, or when the send never took after KEEP_SECONDS.
+            text, delivered, _ = poll()
+            assert "exited or its pane closed" in text and (here, "herdr:gone") in watcher.entries, text
+            delivered()
+            assert (here, "herdr:gone") not in watcher.entries
+            # A Herdr restart mid-turn is told, since its counts start again and the turn's end is unknown.
             watcher.add("herdr:fake5", here, "fake5")
-            assert poll(fake5=agent("fake5", "working", 9)) is None and poll(fake5=agent("fake5", "idle", 2)) is None
-            assert (here, "herdr:fake5") not in watcher.entries
+            assert poll(fake5=agent("fake5", "working", 9)) is None
+            text, delivered, _ = poll(fake5=agent("fake5", "idle", 2))
+            assert "Herdr restarted" in text and "end of Rook's turn is unknown" in text, text
+            delivered()
+            # A ready agent with no finish since the send waits, however long: no timer ends the watch.
             watcher.add("herdr:fake4", here, "fake4")
             assert poll(fake4=agent("fake4", "idle", 5)) is None and (here, "herdr:fake4") in watcher.entries
-            watcher.entries[(here, "herdr:fake4")]["watched_at"] -= watch.KEEP_SECONDS + 1
-            assert poll(fake4=agent("fake4", "idle", 5)) is None and (here, "herdr:fake4") not in watcher.entries
+            watcher.entries[(here, "herdr:fake4")]["watched_at"] -= 24 * 3600
+            assert poll(fake4=agent("fake4", "idle", 5)) is None and (here, "herdr:fake4") in watcher.entries
+            del watcher.entries[(here, "herdr:fake4")]
             assert "herdr:" not in (base / "state/rook/work.json").read_text("utf-8") if (
                 base / "state/rook/work.json").exists() else True  # The work list names T3 threads only.
             assert len([line for line in calls.read_text().splitlines() if "prompt" in line]) == 5  # The watcher sent none.
@@ -1555,21 +1576,23 @@ def check_herdr():
                 real_write(rows, path)
             herdr.write_records = failing_write
             try:
-                outcome, words = herdr.send(None, "fake9", "Go.", sends)
+                outcome, words, _ = herdr.send(None, "fake9", "Go.", sends)
             finally:
                 herdr.write_records = real_write
             assert outcome == "sent" and "could not record" in words and herdr.records(sends)[-1]["outcome"] == "sending"
-            # The watcher's start marks it unknown before it tells it, tells it once, and watches the agent.
-            rows = herdr.records(sends)
-            rows[-1]["at"] -= 2 * herdr.SECONDS + 1
-            herdr.write_records(rows, sends)
-            watcher.stale_sends()
+            # While a send runs, its row is left alone. Once none runs, the row is marked unknown before it is told,
+            # told once, and watched, at once: no age decides it.
+            with herdr.sending(sends):
+                watcher.reconcile_sends()
+            assert not said and herdr.records(sends)[-1]["outcome"] == "sending"
+            watcher.reconcile_sends()
             text, _, source = said.pop()
             assert "fake9" in text and "may or may not have arrived" in text and source["thread"] == "herdr:fake9", text
             assert (herdr.records(sends)[-1]["outcome"], herdr.records(sends)[-1]["result"]) == (
-                "unknown", "Rook stopped mid-send")
+                "unknown", "The send was cut off before its outcome was recorded")
             assert (here, "herdr:fake9") in watcher.entries and prompts("fake9") == 1
-            watcher.stale_sends()
+            assert watcher.entries[(here, "herdr:fake9")]["since"] == 3  # From the row's place, before the prompt.
+            watcher.reconcile_sends()
             assert not said
         finally:
             os.environ["PATH"] = real_path
@@ -1714,10 +1737,341 @@ def check_herdr():
                         cl=agent("cl", "idle", 7, "claude", completion_seq=7)) is None
             # An idle with no work done since the send, as after a trust answer, is no finish.
             assert poll(claude_idle, cl2=agent("cl2", "idle", 6, "claude")) is None and (here, "herdr:cl2") in watcher.entries
-            # Herdr reads the auto mode dialog as idle. Rook tells it as blocked, never as a finish.
+            # Herdr reads the auto mode dialog as idle. Rook gets Herdr's finish with the screen as quoted data, and
+            # judges whether it shows a question: no word on the screen turns it into a block.
             text = poll(auto_modal, cl=agent("cl", "working", 8, "claude"), cl2=agent("cl2", "working", 7, "claude"),
                         cl3=agent("cl3", "idle", 6, "claude", completion_seq=6))
-            assert "is blocked" in text and "finished its turn" not in text and "default permission mode" in text, text
+            assert "finished its turn" in text and "default permission mode" in text and "If the screen shows a question" \
+                in text, text
+        finally:
+            os.environ["PATH"] = real_path
+
+        # A Pi turn, through Herdr's link to Pi's session file: Herdr's count says when, Pi's file says what, whole.
+        live_pi, told = base / "pi-live", []
+        live_pi.mkdir()
+        os.environ["PATH"] = env["PATH"]
+        try:
+            def watcher_now(path=None):  # Each case its own watch list, unless it restarts one.
+                path = path or base / f"state/rook/watch-pi-{len(list(base.glob('state/rook/watch-pi-*')))}.json"
+                return watch.Watcher(path, lambda text, delivered, source: told.append((text, delivered, source)),
+                                     lambda *args, **kwargs: None)
+
+            def pi(name, status, seq, done=None, terminal="t1", skipped=True, kind="path"):
+                return agent(name, status, seq, "pi", completion_seq=done, terminal_id=terminal,
+                             screen_detection_skipped=skipped, agent_session={
+                                 "source": "herdr:pi", "agent": "pi", "kind": kind, "value": str(live_pi / f"{name}.jsonl")})
+
+            def header(name):
+                (live_pi / f"{name}.jsonl").write_text(json.dumps({"type": "session", "version": 3, "id": name}) + "\n")
+
+            def write(name, *entries):  # (id, parent id, role, text, more fields of the message)
+                with open(live_pi / f"{name}.jsonl", "a") as out:
+                    for entry, parent, role, text, *more in entries:
+                        message = {"role": role, "content": text} if role == "user" else {
+                            "role": role, "content": [{"type": "thinking", "thinking": "hidden"}, {"type": "text", "text": text}],
+                            "stopReason": "stop"}
+                        message.update(*more)
+                        out.write(json.dumps({"type": "message", "id": entry, "parentId": parent, "message": message}) + "\n")
+
+            def polled(watcher):
+                asyncio.run(watcher.poll())
+                found = list(told)
+                told.clear()
+                return found
+
+            def sent(watcher, name, text, watched=True, machine=None):
+                outcome, _, row = herdr.send(machine, name, text, sends)
+                assert outcome == "sent", outcome
+                if watched:  # As relay.py herdr send does once the watch is saved.
+                    watcher.add(watch.herdr_thread(machine, name), here, name, place=row)
+                    herdr.mark_watched(row["key"], sends)
+                return row
+
+            key = (here, "herdr:pa")
+            header("pa")
+            write("pa", ("a1", None, "user", "Old ask."), ("a2", "a1", "assistant", "Old reply."))
+            fake(machines={"local": {"pa": pi("pa", "idle", 4, done=3)}}, screen="", screens={}, visible_screens={})
+            first = watcher_now()
+            row = sent(first, "pa", "Fix the halo.")
+            assert (row["anchor"], row["seq"], row["pi_file"], row["pane"], row["terminal"]) == (
+                "a2", 4, str(live_pi / "pa.jsonl"), "w1:pa", "t1"), row
+            # A slow start, past Herdr's 5 seconds: no finish yet, and no timer ends the watch.
+            fake(machines={"local": {"pa": pi("pa", "idle", 4, done=3)}})
+            first.entries[key]["watched_at"] -= 24 * 3600
+            assert polled(first) == [] and key in first.entries
+            fake(machines={"local": {"pa": pi("pa", "working", 5)}})
+            assert polled(first) == []
+            write("pa", ("a3", "a2", "user", "Fix the halo."), ("a4", "a3", "assistant", "The halo is fixed."))
+            fake(machines={"local": {"pa": pi("pa", "idle", 6, done=6)}})
+            # One finish seen by two reads at once is told once.
+            entry = first.entries[key]
+
+            async def twice():
+                await asyncio.gather(first.read_herdr(key, entry, time.time()), first.read_herdr(key, entry, time.time()))
+                first.release()
+            asyncio.run(twice())
+            assert len(told) == 1 and "The halo is fixed." in told[0][0] and "Old reply" not in told[0][0], told
+            assert "hidden" not in told[0][0] and told[0][2]["report"] == "The halo is fixed."
+            told.clear()
+            assert polled(first) == []  # Not heard yet: held off, never told twice.
+            # Rook restarts before the owner heard it: the next start tells it again, once, and only hearing ends it.
+            again = watcher_now(first.path)
+            found = polled(again)
+            assert len(found) == 1 and "The halo is fixed." in found[0][0], found
+            found[0][1]()
+            assert key not in again.entries and key not in watch.load(first.path) and polled(watcher_now(first.path)) == []
+            # A resend right after a send binds to its own reply, never the one before it.
+            fake(machines={"local": {"pa": pi("pa", "idle", 6, done=6)}})
+            resend = watcher_now()
+            sent(resend, "pa", "First.")
+            write("pa", ("a5", "a4", "user", "First."), ("a6", "a5", "assistant", "Reply one."))
+            fake(machines={"local": {"pa": pi("pa", "idle", 8, done=8)}})
+            assert sent(resend, "pa", "Second.")["anchor"] == "a6"
+            write("pa", ("a7", "a6", "user", "Second."), ("a8", "a7", "assistant", "Reply two."))
+            fake(machines={"local": {"pa": pi("pa", "idle", 10, done=10)}})
+            found = polled(resend)
+            assert len(found) == 1 and "Reply two." in found[0][0] and "Reply one." not in found[0][0], found
+            found[0][1]()
+            # Two Pi panes in one folder never cross, and a new session's anchor is None: its first reply is told.
+            header("pb")
+            write("pb", ("b1", None, "user", "B old."), ("b2", "b1", "assistant", "B old reply."))
+            fake(machines={"local": {"pb": pi("pb", "idle", 2), "pc": pi("pc", "idle", 2)}})
+            panes = watcher_now()
+            assert sent(panes, "pb", "Task B.")["anchor"] == "b2"
+            assert sent(panes, "pc", "Task C.")["anchor"] is None  # Pi has no file for it yet.
+            header("pc")
+            assert herdr.place(None, pi("pc", "idle", 2))["anchor"] is None  # Only its header.
+            write("pb", ("b3", "b2", "user", "Task B."), ("b4", "b3", "assistant", "Done with B."))
+            write("pc", ("c1", None, "user", "Task C."), ("c2", "c1", "assistant", "Done with C."))
+            fake(machines={"local": {"pb": pi("pb", "idle", 4, done=4), "pc": pi("pc", "idle", 4, done=4)}})
+            found = {source["thread"]: text for text, _, source in polled(panes)}
+            assert "Done with B." in found["herdr:pb"] and "Done with C." not in found["herdr:pb"], found
+            assert "Done with C." in found["herdr:pc"] and "Done with B." not in found["herdr:pc"], found
+            # A /tree jump after Rook's place: the other branch's reply is never told as Rook's. Rook gets the facts.
+            header("pt")
+            write("pt", ("t1", None, "user", "Start."), ("t2", "t1", "assistant", "Started."))
+            fake(machines={"local": {"pt": pi("pt", "idle", 2)}})
+            tree = watcher_now()
+            sent(tree, "pt", "Rook's ask.")
+            write("pt", ("t3", "t2", "user", "Rook's ask."), ("t4", "t3", "assistant", "Rook's answer."),
+                  ("t5", "t1", "user", "Owner side path."), ("t6", "t5", "assistant", "Side answer."))
+            fake(machines={"local": {"pt": pi("pt", "idle", 4, done=4)}})
+            (text, _, source), = polled(tree)
+            assert "another branch" in text and "Its reply, whole" not in text and "Judge from them" in text, text
+            # The owner's turn after Rook's, in the same pane: both go to Rook, whole, to judge.
+            header("po")
+            fake(machines={"local": {"po": pi("po", "idle", 2)}})
+            owner = watcher_now()
+            sent(owner, "po", "Rook asks.")
+            write("po", ("o1", None, "user", "Rook asks."), ("o2", "o1", "assistant", "Rook's reply."),
+                  ("o3", "o2", "user", "Owner asks."), ("o4", "o3", "assistant", "Owner's reply."))
+            fake(machines={"local": {"po": pi("po", "idle", 6, done=6)}})
+            (text, _, _), = polled(owner)
+            assert "2 user messages" in text and "Rook's reply." in text and "Owner's reply." in text, text
+            assert "User: Rook asks." in text and "Its reply, whole" not in text, text
+            # A Pi error and an abort, from the last reply's own stop reason. No retry timer: Herdr's idle comes after
+            # Pi's own retries. A reply over 1 MiB and 6,000 characters arrives whole.
+            big = "x" * (1024 * 1024 + 7000) + " the end"
+            for name, more, words in (("pe", {"stopReason": "error", "errorMessage": "rate limited"},
+                                        "ended its turn with an error: rate limited"),
+                                       ("pq", {"stopReason": "aborted"}, "was stopped before it finished"),
+                                       ("pg", {}, "finished its turn")):
+                header(name)
+                fake(machines={"local": {name: pi(name, "idle", 2)}})
+                one = watcher_now()
+                sent(one, name, "Go.")
+                write(name, ("e1", None, "user", "Go."), ("e2", "e1", "assistant", "Tried.", {"stopReason": "error"}),
+                      ("e3", "e2", "assistant", big if name == "pg" else "Last words.", more))
+                fake(machines={"local": {name: pi(name, "idle", 4, done=4)}})
+                (text, _, source), = polled(one)
+                assert words in text, text[:300]
+                if name == "pg":
+                    assert source["report"] == big and big in text
+            # A send whose watch was never saved, as when Rook stopped between them: the next start watches it from
+            # its row, with its anchor, and tells its finish.
+            header("pr")
+            write("pr", ("r1", None, "user", "Before."), ("r2", "r1", "assistant", "Before reply."))
+            fake(machines={"local": {"pr": pi("pr", "idle", 2)}})
+            row = sent(None, "pr", "After the restart.", watched=False)
+            restarted = watcher_now()
+            restarted.reconcile_sends()
+            assert restarted.entries[(here, "herdr:pr")]["anchor"] == "r2" and herdr.records(sends)[-1]["watched"]
+            write("pr", ("r3", "r2", "user", "After the restart."), ("r4", "r3", "assistant", "Survived."))
+            fake(machines={"local": {"pr": pi("pr", "idle", 4, done=4)}})
+            (text, delivered, _), = polled(restarted)
+            assert "Survived." in text and "Before reply" not in text, text
+            delivered()
+            restarted.reconcile_sends()
+            assert (here, "herdr:pr") not in restarted.entries  # Watched once: a told finish is never watched again.
+            # A pane whose Pi exits after its turn: the reply is still read from the saved file, with the exit told.
+            # One that exits with no reply is told too, never dropped.
+            header("px")
+            fake(machines={"local": {"px": pi("px", "idle", 2), "py": pi("py", "idle", 2)}})
+            gone = watcher_now()
+            sent(gone, "px", "Go.")
+            sent(gone, "py", "Go.")
+            write("px", ("x1", None, "user", "Go."), ("x2", "x1", "assistant", "Done, then I quit."))
+            fake(machines={"local": {}})
+            found = {source["thread"]: text for text, _, source in polled(gone)}
+            assert "is gone" in found["herdr:px"] and "Done, then I quit." in found["herdr:px"], found
+            assert "is gone" in found["herdr:py"] and "exited or its pane closed" in found["herdr:py"], found
+            # Herdr restarts mid-turn: a new terminal, counts from zero, and no reply in Pi's file. Rook is told.
+            header("pz")
+            fake(machines={"local": {"pz": pi("pz", "idle", 7)}})
+            restart = watcher_now()
+            sent(restart, "pz", "Go.")
+            fake(machines={"local": {"pz": pi("pz", "working", 8)}})
+            assert polled(restart) == []
+            fake(machines={"local": {"pz": pi("pz", "idle", 1, terminal="t2")}})
+            (text, _, _), = polled(restart)
+            assert "Herdr restarted" in text, text
+            # A live handoff keeps the turn at work: the watch moves to the new terminal and tells the finish.
+            header("ph")
+            fake(machines={"local": {"ph": pi("ph", "idle", 7)}})
+            handoff = watcher_now()
+            sent(handoff, "ph", "Go.")
+            fake(machines={"local": {"ph": pi("ph", "working", 2, terminal="t9")}})
+            assert polled(handoff) == [] and handoff.entries[(here, "herdr:ph")]["terminal"] == "t9"
+            write("ph", ("h1", None, "user", "Go."), ("h2", "h1", "assistant", "Handed off and done."))
+            fake(machines={"local": {"ph": pi("ph", "idle", 3, done=3, terminal="t9")}})
+            (text, _, _), = polled(handoff)
+            assert "Handed off and done." in text and "Its reply, whole" in text, text
+            # A Pi without Herdr's integration gets one note on how to install it, and the screen read. A Pi with the
+            # integration but no session file falls back to the screen quietly.
+            fake(machines={"local": {"pn": agent("pn", "idle", 2, "pi", screen_detection_skipped=False),
+                                     "pk": pi("pk", "idle", 2, kind="id")}}, screen="Pi says done.")
+            plain = watcher_now()
+            sent(plain, "pn", "Go.")
+            sent(plain, "pk", "Go.")
+            found = polled(plain)
+            assert len(found) == 1 and "herdr integration install pi" in found[0][0], found
+            assert found[0][2]["thread"] == "herdr:pn"
+            fake(machines={"local": {"pn": agent("pn", "idle", 4, "pi", screen_detection_skipped=False, completion_seq=4),
+                                     "pk": pi("pk", "idle", 4, done=4, kind="id")}})
+            found = {source["thread"]: text for text, _, source in polled(plain)}
+            assert set(found) == {"herdr:pn", "herdr:pk"} and all("Pi says done." in text for text in found.values())
+            assert not any("integration" in text for text in found.values()), found
+            # The first start after this change: a Pi watch saved before rows held a place has since but no pane. Its
+            # turn began before any anchor, so the screen tells it, with no warning about Pi's file, whether the turn
+            # ended before the start or ends after it.
+            for name, done in (("pold", True), ("pwork", False)):
+                header(name)
+                write(name, ("o1", None, "user", "Old ask."))
+                if done:
+                    write(name, ("o2", "o1", "assistant", "Old reply."))
+                old = base / f"state/rook/watch-old-{name}.json"
+                old.write_text(json.dumps([{"thread": f"herdr:{name}", "machine": here, "title": name, "announced": [],
+                                            "sends": 1, "since": 4, "watched_at": time.time()}]))
+                fake(machines={"local": {name: pi(name, "idle" if done else "working", 6 if done else 5, done=6 if done
+                                                  else None)}}, screen="The old turn's end, on screen.")
+                start = watcher_now(old)
+                if not done:
+                    assert polled(start) == []
+                    write(name, ("o2", "o1", "assistant", "Old reply."))
+                    fake(machines={"local": {name: pi(name, "idle", 6, done=6)}})
+                (text, _, _), = polled(start)
+                assert "The old turn's end, on screen." in text and "session file" not in text, text
+            # Old send rows with no watched mark are never replayed.
+            (base / "old/rook").mkdir(parents=True)
+            (base / "old/rook/herdr-sends.json").write_text(json.dumps([{"key": "k1", "at": 1, "machine": None,
+                                                                         "agent": "pa", "seq": 1, "outcome": "sent"}]))
+            legacy = watcher_now(base / "old/rook/watching.json")
+            legacy.reconcile_sends()
+            assert not legacy.entries and not told
+            # Nothing in Pi's file to judge from, after a missing anchor or a settle that wrote nothing after Rook's
+            # place: the fact and the screen end both reach Rook.
+            header("pm")
+            write("pm", ("m1", None, "user", "Ask."), ("m2", "m1", "assistant", "Answer."))
+            fake(machines={"local": {"pm": pi("pm", "idle", 2)}}, screen="Screen end of pm.")
+            for anchor_id, words in (("gone-id", "is missing from it"), ("m2", "no message of Rook's reached")):
+                empty = watcher_now()
+                row = herdr.send(None, "pm", "/compact", sends)[2]
+                empty.add("herdr:pm", here, "pm", place={**row, "anchor": anchor_id})
+                fake(machines={"local": {"pm": pi("pm", "idle", 4, done=4)}})
+                (text, delivered, _), = polled(empty)
+                assert words in text and "Screen end of pm." in text and "none" not in text, text
+                fake(machines={"local": {"pm": pi("pm", "idle", 2)}})
+            # Two sends to one pane at once: the second waits for the first, reads the state again, and is refused,
+            # so it never writes a stale row over the first one's watch.
+            header("pd")
+            fake(machines={"local": {"pd": pi("pd", "idle", 2)}})
+            import threading
+            second = []
+            with herdr.sending(sends):  # The first send holds the lock.
+                waiting = threading.Thread(target=lambda: second.append(herdr.send(None, "pd", "Second.", sends)))
+                waiting.start()
+                time.sleep(1)
+                fake(machines={"local": {"pd": pi("pd", "working", 3)}})  # The first send's prompt took.
+            waiting.join()
+            assert second[0][0] == "refused" and "is working" in second[0][1] and prompts("pd") == 0, second
+            # An owner turn that ends between the state read and the prompt is old news: Rook's own reply is told, and
+            # an early read of that turn's finish ends nothing.
+            header("pw")
+            write("pw", ("w1", None, "user", "Before."), ("w2", "w1", "assistant", "Before reply."))
+            fake(machines={"local": {"pw": pi("pw", "idle", 4, done=3)}}, on_read={
+                "agents": {"pw": pi("pw", "idle", 6, done=6)}, "append": {str(live_pi / "pw.jsonl"): "".join(
+                    json.dumps({"type": "message", "id": entry, "parentId": parent, "message": message}) + "\n"
+                    for entry, parent, message in (
+                        ("w3", "w2", {"role": "user", "content": "Owner asks."}),
+                        ("w4", "w3", {"role": "assistant", "content": "Owner reply.", "stopReason": "stop"})))}})
+            race = watcher_now()
+            assert (sent(race, "pw", "Rook asks.")["seq"], race.entries[(here, "herdr:pw")]["anchor"]) == (6, "w4")
+            fake(machines={"local": {"pw": pi("pw", "idle", 6, done=6)}})  # A slow start: the owner's finish is all.
+            assert polled(race) == [] and (here, "herdr:pw") in race.entries
+            write("pw", ("w5", "w4", "user", "Rook asks."), ("w6", "w5", "assistant", "Rook's own reply."))
+            fake(machines={"local": {"pw": pi("pw", "idle", 8, done=8)}})
+            (text, _, _), = polled(race)
+            assert "Rook's own reply." in text and "Owner reply." not in text and "Its reply, whole" in text, text
+            # The dialog read and the prompt go to the pane, not to a name that can move.
+            made = [json.loads(line) for line in calls.read_text().splitlines()]
+            assert [line[2] for line in made if line[:2] in (["agent", "prompt"], ["agent", "read"])][-2:] == [
+                "w1:pw", "w1:pw"], made[-4:]
+            # Send 2 before send 1's finish is heard: each is told once, with its own reply.
+            header("p2")
+            fake(machines={"local": {"p2": pi("p2", "idle", 2)}})
+            two = watcher_now()
+            sent(two, "p2", "One.")
+            write("p2", ("q1", None, "user", "One."), ("q2", "q1", "assistant", "Reply to one."))
+            fake(machines={"local": {"p2": pi("p2", "idle", 4, done=4)}})
+            (one_text, one_heard, _), = polled(two)
+            sent(two, "p2", "Two.")
+            write("p2", ("q3", "q2", "user", "Two."), ("q4", "q3", "assistant", "Reply to two."))
+            fake(machines={"local": {"p2": pi("p2", "idle", 6, done=6)}})
+            (two_text, two_heard, _), = polled(two)
+            assert "Reply to one." in one_text and "Reply to two." in two_text and "Reply to one." not in two_text
+            one_heard()
+            assert polled(two) == [] and (here, "herdr:p2") in two.entries
+            two_heard()
+            assert polled(two) == [] and (here, "herdr:p2") not in two.entries
+            # A session change mid-watch, as with /new, reads Rook's reply from the saved file and says so. A kind
+            # change says the pane runs another agent now.
+            for name in ("pnew", "pkind"):
+                header(name)
+                fake(machines={"local": {name: pi(name, "idle", 2)}})
+                change = watcher_now()
+                sent(change, name, "Go.")
+                write(name, ("n1", None, "user", "Go."), ("n2", "n1", "assistant", f"Reply in {name}."))
+                moved = pi(name, "idle", 4)
+                if name == "pnew":
+                    moved["agent_session"] = {**moved["agent_session"], "value": str(live_pi / "other.jsonl")}
+                else:
+                    moved["agent"] = "claude"
+                fake(machines={"local": {name: moved}})
+                (text, _, _), = polled(change)
+                assert f"Reply in {name}." in text, text
+                assert ("moved to another session" in text if name == "pnew" else
+                        f"\"{name}\" (pi) on" in text and "now runs claude, not pi" in text), text
+            # A Pi on a saved Herdr machine never reads a local file, even one at its path: the screen tells it.
+            header("pfar")
+            write("pfar", ("f1", None, "user", "Local file only."), ("f2", "f1", "assistant", "Never read."))
+            fake(machines={"far": {"pfar": pi("pfar", "idle", 2)}}, saved=[{"id": "m1", "label": "far"}],
+                 screen="Far screen end.")
+            far = watcher_now()
+            row = sent(far, "pfar", "Go.", machine="far")
+            assert row["pi_file"] is None and row["anchor"] is None, row
+            fake(machines={"far": {"pfar": pi("pfar", "idle", 4, done=4)}})
+            (text, _, _), = polled(far)
+            assert "Far screen end." in text and "Never read." not in text, text
         finally:
             os.environ["PATH"] = real_path
 

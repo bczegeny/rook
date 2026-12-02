@@ -6,6 +6,8 @@ A send is guarded. It goes only to an agent that is idle or done, after an inten
 outcome is unknown is recorded and shown, and nothing ever sends it again.
 """
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -175,7 +177,7 @@ def sends_path():
     return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rook/herdr-sends.json"
 
 
-# The intent record: one small JSON list. ponytail: no file lock; Rook sends one message at a time.
+# The intent record: one small JSON list. A send holds the lock beside it from its row to its outcome.
 def records(path=None):
     try:
         data = json.loads(Path(sends_path() if path is None else path).read_text())
@@ -194,61 +196,125 @@ def write_records(rows, path=None):
     temp.replace(path)
 
 
+@contextlib.contextmanager
+def sending(path=None, wait=True):
+    """Hold the sends lock. The system frees it when its process ends, so a free lock proves that no send runs. Without
+    wait, yield False at once when another process holds it, else True."""
+    lock = Path(sends_path() if path is None else path).with_suffix(".lock")
+    lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def mark_watched(key, path=None):
+    """A send's watch is saved, so Rook's start never makes a second one from its row."""
+    with sending(path):
+        rows = records(path)
+        for row in rows:
+            if row.get("key") == key:
+                row["watched"] = True
+        write_records(rows, path)
+
+
 def last_send(machine, agent, path=None):
     """The newest intent record for an agent, or None."""
     return next((r for r in reversed(records(path)) if r.get("machine") == machine and r.get("agent") == agent), None)
 
 
-def send(machine, agent, text, path=None):
-    """Prompt an agent once. Return (outcome, words): sent, refused, failed or unknown, and a sentence to say."""
-    who = f"{agent}" + (f" on {machine}" if machine else "")
-    try:
-        info = call(machine, "agent", "get", agent)["agent"]
-    except Failed as error:
-        return "failed", f"Rook could not read {who}: {error}. Nothing was sent."
+def place(machine, info):
+    """Where an agent stands, from its agent get, so a watch can tell its next finish from older ones: its pane and
+    terminal, its kind and session, Herdr's state count, and for a Pi session file on this machine the id of its last
+    entry, the anchor. A new Pi session has no file yet, and a file may hold only its header: the anchor is then None."""
+    session = info.get("agent_session") if isinstance(info.get("agent_session"), dict) else None
+    pi_file = (session.get("value") if machine is None and info.get("agent") == "pi" and session
+               and session.get("kind") == "path" else None)
+    anchor = None
+    if pi_file:
+        try:
+            anchor = next((entry["id"] for entry in reversed(pi_entries(pi_file))), None)
+        except FileNotFoundError:
+            pass  # Pi writes a new session's file with its first reply.
+        except OSError:
+            pi_file = None  # No anchor: the screen read stands in.
+    return {"pane": info.get("pane_id"), "terminal": info.get("terminal_id"), "kind": info.get("agent"),
+            "seq": info.get("state_change_seq") or 0, "session": session, "pi_file": pi_file, "anchor": anchor}
+
+
+def refusal(who, info):
+    """Why an agent cannot take a prompt now, from its agent get, or None when it is idle or done."""
     state = info.get("agent_status") or "unknown"
     if state == "working":
-        return "refused", f"{who} is working, so Rook did not send it. Try again when it is done."
+        return f"{who} is working, so Rook did not send it. Try again when it is done."
     if state == "blocked":
-        return "refused", (f"{who} is blocked at a question or approval, so Rook did not send it. "
-                           + settings.render(f"{OWNER_START} answers it in Herdr."))
-    if state not in READY:
-        return "refused", f"Herdr cannot tell what {who} is doing, so Rook did not send it."
-    try:
-        held = dialog(read_screen(machine, agent, 15))
-    except Failed:
-        held = None  # Herdr itself refuses an agent it knows is blocked.
-    if held:  # Herdr may read a dialog as idle, and a prompt typed into it would answer it.
-        return "refused", (f"{who} " + ("asks whether its folder is trusted" if held == "trust" else
-                                        "waits at a dialog in its window") + ", so Rook did not send it. "
-                           + settings.render(f"{OWNER_START} answers it in Herdr. Then Rook can send it again."))
-    key = os.urandom(8).hex()
-    rows = records(path)
-    # Of the text, only a hash, as Rook's record of T3 sends keeps. seq lets the watcher tell later news from old.
-    rows.append({"key": key, "at": time.time(), "machine": machine, "agent": agent, "seq": info.get("state_change_seq"),
-                 "digest": hashlib.sha256(text.strip().encode()).hexdigest(), "outcome": "sending"})
-    write_records(rows, path)  # An intent that cannot be written stops the send here.
-    # ponytail: the state can change between the get above and this prompt. Herdr itself refuses a blocked agent;
-    # a prompt to an agent that just began working lands as its next input. That race is accepted.
-    try:
-        call(machine, "agent", "prompt", agent, text)
-        outcome, result, words = "sent", None, f"Sent to {who}."
-    except Failed as error:
-        result = str(error)
-        if error.code in NOT_SENT or error.code == "usage":
-            outcome, words = "failed", f"Herdr refused the send to {who}: {error}. Nothing was sent."
-        else:
-            outcome, words = "unknown", (f"The send to {who} started, but its outcome is unknown: {error}. Check the "
-                                         "agent in Herdr before anything is sent again. Rook will not resend it.")
-    rows = records(path)
-    for row in rows:
-        if row.get("key") == key:
-            row.update(outcome=outcome, result=result, settled=time.time())
-    try:
-        write_records(rows, path)
-    except OSError:  # The row stays "sending". Rook's next start reports it as unknown and never resends it.
-        words += " Rook could not record the outcome."
-    return outcome, words
+        return (f"{who} is blocked at a question or approval, so Rook did not send it. "
+                + settings.render(f"{OWNER_START} answers it in Herdr."))
+    return None if state in READY else f"Herdr cannot tell what {who} is doing, so Rook did not send it."
+
+
+def send(machine, agent, text, path=None):
+    """Prompt an agent once. Return (outcome, words, row): sent, refused, failed or unknown, a sentence to say, and the
+    send's record, written before the prompt went, with the agent's place then. row is None when no record was made.
+    The sends lock is held from the first state read to the outcome, so a second send waits, then reads the state anew."""
+    who = f"{agent}" + (f" on {machine}" if machine else "")
+    with sending(path):
+        try:
+            info = call(machine, "agent", "get", agent)["agent"]
+        except Failed as error:
+            return "failed", f"Rook could not read {who}: {error}. Nothing was sent.", None
+        if words := refusal(who, info):
+            return "refused", words, None
+        pane = info.get("pane_id") or agent  # Read and prompted by its pane: a name can move to another one.
+        try:
+            held = dialog(read_screen(machine, pane, 15))
+        except Failed:
+            held = None  # Herdr itself refuses an agent it knows is blocked.
+        if held:  # Herdr may read a dialog as idle, and a prompt typed into it would answer it.
+            return "refused", (f"{who} " + ("asks whether its folder is trusted" if held == "trust" else
+                                            "waits at a dialog in its window") + ", so Rook did not send it. "
+                               + settings.render(f"{OWNER_START} answers it in Herdr. Then Rook can send it again.")), None
+        try:  # The count and the anchor from one moment, after the screen read: a turn that ran during it is old news.
+            info = call(machine, "agent", "get", pane)["agent"]
+        except Failed as error:
+            return "failed", f"Rook could not read {who}: {error}. Nothing was sent.", None
+        if words := refusal(who, info):
+            return "refused", words, None
+        # Of the text, only a hash, as Rook's record of T3 sends keeps: a hint for the watcher, never a gate. seq lets the
+        # watcher tell later news from old. watched turns true once the send's watch is saved.
+        row = {"key": os.urandom(8).hex(), "at": time.time(), "machine": machine, "agent": agent, **place(machine, info),
+               "digest": hashlib.sha256(text.strip().encode()).hexdigest(), "outcome": "sending", "watched": False}
+        rows = records(path)
+        rows.append(row)
+        write_records(rows, path)  # An intent that cannot be written stops the send here.
+        # ponytail: the owner can start a turn between the get above and this prompt. Herdr itself refuses a blocked
+        # agent; a prompt to an agent that just began working lands as its next input. That race is accepted.
+        try:
+            call(machine, "agent", "prompt", pane, text)
+            outcome, result, words = "sent", None, f"Sent to {who}."
+        except Failed as error:
+            result = str(error)
+            if error.code in NOT_SENT or error.code == "usage":
+                outcome, words = "failed", f"Herdr refused the send to {who}: {error}. Nothing was sent."
+            else:
+                outcome, words = "unknown", (f"The send to {who} started, but its outcome is unknown: {error}. Check "
+                                             "the agent in Herdr before anything is sent again. Rook will not resend it.")
+        row.update(outcome=outcome, result=result, settled=time.time())
+        rows = records(path)
+        for kept in rows:
+            if kept.get("key") == row["key"]:
+                kept.update(outcome=outcome, result=result, settled=row["settled"])
+        try:
+            write_records(rows, path)
+        except OSError:  # The row stays "sending". Rook reports it as unknown once no send runs, and never resends it.
+            words += " Rook could not record the outcome."
+    return outcome, words, row
 
 
 # Herdr's official installer, from its README (github.com/herdrdev/herdr). It checks the binary's SHA-256 against
@@ -372,6 +438,60 @@ def pi_text(content):
         return content
     return "\n".join(part.get("text") or "" for part in content or () if isinstance(part, dict)
                      and part.get("type") == "text").strip()
+
+
+def pi_entries(path):
+    """The entries of a Pi session file's tree, in file order. The header's id names the session, not an entry. A line
+    Pi is still writing is skipped."""
+    found = []
+    with open(path, encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and entry.get("id") and entry.get("type") != "session":
+                found.append(entry)
+    return found
+
+
+def pi_turn(path, anchor, digest):
+    """What a Pi session file holds after anchor, the id of its last entry before Rook's send, or None for a session
+    that had none. Return (facts, messages, last): facts say what keeps the picture from being clean, and are empty when
+    one message of Rook's got one reply; messages are (role, text, message) of the user and assistant messages after the
+    anchor, on the branch Pi is on; last is the file's last entry id. Raise OSError when the file cannot be read.
+
+    The entries form a tree: each names its parent. Pi appends to the file and never rewrites it, and its last entry is
+    the branch Pi is on. A /tree jump appends the new branch after the anchor, with parents from before it."""
+    entries = pi_entries(path)
+    by_id = {entry["id"]: entry for entry in entries}
+    if anchor is not None and anchor not in by_id:
+        return ["Rook's place in Pi's session file is missing from it"], [], entries[-1]["id"] if entries else None
+    branch, at, seen = [], entries[-1] if entries else None, set()
+    while at and at["id"] != anchor and at["id"] not in seen:
+        seen.add(at["id"])
+        branch.append(at)
+        at = by_id.get(at.get("parentId"))
+    facts = []
+    if anchor is not None and at is None:
+        facts.append("Pi's session moved to another branch, such as with /tree, after Rook's place in it, so these are "
+                     "all messages written after that place, on any branch")
+        branch = entries[[entry["id"] for entry in entries].index(anchor) + 1:]
+    else:
+        branch.reverse()
+    messages = [(message["role"], pi_text(message.get("content")), message) for entry in branch
+                if entry.get("type") == "message" and isinstance(message := entry.get("message"), dict)
+                and message.get("role") in ("user", "assistant")]
+    users = [text for role, text, _ in messages if role == "user"]
+    if not users:
+        facts.append("no message of Rook's reached Pi's session file")
+    elif len(users) > 1:
+        facts.append(f"{len(users)} user messages came after Rook's place, so another one came in that pane too")
+    elif hashlib.sha256(users[0].strip().encode()).hexdigest() != digest:
+        facts.append("the message Pi got is not word for word the one Rook sent")
+    if messages and messages[-1][0] != "assistant":
+        facts.append("no reply from Pi follows the last message")
+    return facts, messages, entries[-1]["id"] if entries else None
 
 
 def pi_session(path):
