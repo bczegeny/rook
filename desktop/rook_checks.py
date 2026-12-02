@@ -13698,7 +13698,7 @@ def check_phone_voice():
                 c.say("Slow desk speech.")
                 d_slow = c.voice_id
                 await wait_speech(d_slow, started=False, timeout=15.0, label="med-slow-desk")
-                assert "small voice spoke this item" in c.medium_problems[1] and "2.5" in c.medium_problems[1], \
+                assert "small voice spoke this item" in c.medium_problems[1] and "within 3 seconds" in c.medium_problems[1], \
                     c.medium_problems
                 med_cfg["tts_delay"] = 0
                 # A refusing server: the plain result, and no line under a wrong name.
