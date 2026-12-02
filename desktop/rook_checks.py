@@ -4333,6 +4333,30 @@ def check_speech():
         lines = await told()
         assert lines[0].startswith("Your voice was cut off at "), lines
         assert parts(lines) == ("", "Found two errors.", "Both are fixed."), lines
+        # A cut, then his words steer the running turn and take the note, then a second cut or an unplayed end: each
+        # piece is told in one note only.
+        for second_end in ("cut", "unplayed"):
+            await c.submit("Check the log.", source="spoken")
+            before = len(sent)
+            c.say("Found two errors.", loop=False)
+            found, = [m["id"] for _, m in sent[before:] if m["type"] == "speak"]
+            await plays(found, 0)
+            c.stop_voice()
+            c.playing.clear()
+            await c.submit("Also check the tests.", source="spoken")  # A steer: the turn still runs.
+            notes = [[line for line in prompts[-1].split("\n") if ': "' in line]]
+            if second_end == "cut":
+                before = len(sent)
+                c.say("Both are fixed.", loop=False)
+                fixed, = [m["id"] for _, m in sent[before:] if m["type"] == "speak"]
+                await plays(fixed, 0)
+                c.stop_voice()
+                c.playing.clear()
+            else:
+                await ends_while_talking("Both are fixed.\n\nDetails.")
+            notes.append(await told())
+            told_parts = [part for note in notes for part in parts(note) if part]
+            assert told_parts == ["Found two errors.", "Both are fixed."], (second_end, notes)
         # The worker closes after a failure in the reply: the failed piece and the one that played keep their parts.
         first, second, third = await answered(plan, abc, last)
         await worker(id=first, event="start")

@@ -2954,7 +2954,7 @@ class Companion:
                 self.last_key = time.monotonic() - (time.time() - seen)
         except (OSError, ValueError, KeyError, TypeError):
             pass
-        self.speech_started = None  # (speech id, wall-clock time) of the item that last started to play.
+        self.speech_started = None  # (speech id, wall-clock time, monotonic time) of the item that last started.
         self.fired = []  # What each timer that went off since the last turn did, for the next turn's first lines.
         self.strike_notes = []  # Why a send's Closes line closed nothing, for the next turn's lines.
         self.ids_seen = {}  # This turn's calls as they start: id -> (parent, tool, input), None for one still running.
@@ -3967,6 +3967,8 @@ class Companion:
             raise
         if cut:  # The note reached the agent: it goes once, and the news of an answer that never played settles.
             self.cut_note = None
+            # A steered reply goes on: the pieces this note told are not told again. One still to end stays.
+            self.reply_said = {item: piece for item, piece in self.reply_said.items() if piece[1] is None}
             self.settle_unplayed(cut.get("stamp"))
         silent = (self.latest_turn, given, label, shots, source, once, client, report, startup, time.monotonic())
         if not steer:
