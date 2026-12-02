@@ -2702,7 +2702,8 @@ class Companion:
     silent_turns = ()  # (turn, text, label, shots, source, note, client, report, startup, handed) sent since the agent last spoke.
     stall_cut = None  # (silent turns, give them again) while the first-output watchdog ends a stalled agent.
     redone = frozenset()  # Turns the watchdog gave again: they are never given a second time.
-    turn_calls = None  # Tool calls of the running turn, by id: [name, input, finished]. Inputs never leave memory.
+    turn_calls = None  # Tool calls of the running turn, by id: [name, input, finished]. Inputs stay in memory, except
+    # that the journal's calls table keeps each main-agent call's command or file path (journal.call_target).
     cut_at = 0.0  # When the owner last said a stop word, on the monotonic clock. A request older than it is dropped.
     cut_waiting = frozenset()  # Turns a stop cut whose answer from the agent has not come yet.
     agent_reader = None  # The task that reads the running agent, until it closes.
@@ -3985,6 +3986,7 @@ class Companion:
         return window.get("title", "").startswith("World of Warcraft")
 
     async def read_stream(self):
+        agent_name = getattr(self, "agent_name", "claude")  # The agent of this stream: a fallback later relabels none.
         async for message in self.harness.read(messages(self.agent.stdout)):
             self.silent_turns = ()  # The agent is working: the first-output watchdog stands down.
             self.agent_heard_at = time.monotonic()
@@ -4199,6 +4201,7 @@ class Companion:
                             if block.get("type") == "tool_use" else None
                         if found and found[1]:
                             self.show(None, activity_detail=found[1])
+                calls = []  # This message's main calls for the journal, each under an id of Rook's own.
                 for block in message["message"]["content"]:
                     if block.get("type") == "tool_use" and re.search(
                             r"relay\.py dark (on|hold|off)\b", str((block.get("input") or {}).get("command"))):
@@ -4213,6 +4216,10 @@ class Companion:
                     if block.get("type") == "tool_use" and not twin:
                         self.see_call(block.get("id"), call_of)  # A subagent's too: an id seen twice is shared.
                     main_call = block.get("type") == "tool_use" and call_of[0] is None and not twin
+                    if main_call:  # A harness may reuse its ids, so a call is known by Rook's own.
+                        tool_name = block.get("name") if isinstance(block.get("name"), str) else ""
+                        calls.append((str(uuid4()), tool_name,
+                                      journal.call_target(agent_name, tool_name, block.get("input"))))
                     if (main_call and block.get("name") == "Bash"
                             and shell_send(shell := str((block.get("input") or {}).get("command") or ""))
                             and mailbox.CLOSES_ANYWHERE.search(shell)):
@@ -4251,6 +4258,8 @@ class Companion:
                         self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named)
                         if block.get("name") in SEND_TOOLS:
                             self.journal_send(block.get("id"), block.get("name"), block.get("input"))
+                for turn in self.pending_turns if calls else ():  # As the names are marked: every turn the run carries.
+                    self.journal_write("calls", turn, calls)  # Off the loop, as the names are.
                 self.flush_fan()  # Every send of this message shows at once.
             elif kind == "user" and isinstance((message.get("message") or {}).get("content"), list):
                 for block in message["message"]["content"]:
