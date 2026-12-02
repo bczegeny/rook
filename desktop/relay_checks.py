@@ -2062,6 +2062,10 @@ def check():
             assert "- No open work entry: Other (dashboards, oak), running." in text, text
             assert re.search(r"Finished, not yet told to ⟦owner⟧ \(1\):\n- rook( on \S+)?: make the halo glow\. Live since", text), text
             assert "Waiting on ⟦owner⟧: nothing." in text and "because Rook is not running" in text, text
+            bad = status_lines(work.empty(), [{"id": "mb-bad1", "kind": "review", "summary": "A held update",
+                                               "created": "soon", "machine": "oak", "thread": "t-x"}], None, set(),
+                               set(), None, now)  # One row that cannot be shown is named by its id; the rest prints.
+            assert "[id mb-bad1] This item could not be shown here" in bad and "Running:" in bad, bad
             assert "Held for delivery: nothing." in status_lines(work.empty(), [], None, set(), set(),
                                                                  {"ok": True, "held": [], "mailbox": True}, now)
             held = status_lines(work.empty(), [], None, set(), set(), {"ok": True, "mailbox": True, "held": [

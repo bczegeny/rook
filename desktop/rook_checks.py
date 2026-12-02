@@ -7730,7 +7730,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
         # of the ids every call of the main agent started under. Nothing else outlives a stop.
         def snapshot(model):
             return (db_rows("items"), db_rows("sends"), clock[0], dict(c.delegating),
-                    (set(getattr(c, "ids_seen", ())), dict(getattr(c, "ids_shared", {}))),
+                    (dict(getattr(c, "ids_seen", {})), dict(getattr(c, "ids_shared", {}))),
                     (c.latest_turn, set(c.pending_turns), c.matt_turn), copy.deepcopy(model))
 
         def restore(snap):
@@ -7738,7 +7738,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             restore_rows("items", items)
             restore_rows("sends", sends)
             c.delegating, c.strike_notes = dict(delegating), []
-            c.ids_seen, c.ids_shared = set(ledger[0]), dict(ledger[1])
+            c.ids_seen, c.ids_shared = dict(ledger[0]), dict(ledger[1])
             c.latest_turn, c.pending_turns, c.matt_turn = turn[0], set(turn[1]), turn[2]
             return copy.deepcopy(model)
 
@@ -7864,7 +7864,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 (t3_shows(*(sent["text"] for sent in model["sends"])) if how == "reached" else
                  t3_shows("Another message.") if how == "missing" else t3_down())
             c.delegating.clear()  # A restart keeps nothing in memory.
-            c.ids_seen, c.ids_shared = set(), {}
+            c.ids_seen, c.ids_shared = {}, {}
             model["seen"].clear()
             c.pending_turns, c.matt_turn = set(), False
             clock[0] += 2
@@ -8648,6 +8648,60 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             if c.strike_notes:
                 return f"a send that ran past a result lost its names: {c.strike_notes}"
 
+        def born_failed(name, args, call_id):  # agy's twin of a declined call: the same call, told again.
+            return iter([{"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+                {"type": "tool_use", "id": call_id, "name": name, "input": args, "status": "failed"}]}}])
+
+        async def twin_notes(model):  # Each main-agent call that cannot close gets one note; its declined twin none.
+            owner_turn()
+            closes = f"Closes: {model['asks']['1']['id']}"
+            for n, (name, args) in enumerate((
+                    ("Bash", {"command": f"t3 thread send {T} - --json <<'BRIEF'\n{ANSWER}\n{closes}\nBRIEF"}),
+                    ("mcp__t3__t3_thread_send_attachments", {"threadId": T, "message": f"Files.\n{closes}"}),
+                    ("mcp__t3__t3_pending_request", {"threadId": T, "answer": f"{ANSWER}\n{closes}"}),
+                    ("mcp__t3__t3_thread_launch", {"projectId": "p", "environmentId": "env-oak", "title": "Walk",
+                                                   "message": f"{ANSWER}\n{closes}"}))):
+                model["seen"].add(f"tw{n}")
+                await _walk_agent(c, call(name, args, f"tw{n}"), born_failed(name, args, f"tw{n}"))
+                await settle_all()
+                if len(c.strike_notes) != n + 1:
+                    return f"{name} and its twin were not told once: {c.strike_notes}"
+
+        async def launch_notes(model, who):  # A launch with a Closes line: the main agent's is told, a subagent's not.
+            owner_turn()
+            args = {"environmentId": "env-oak", "title": "Walk",
+                    "message": f"{ANSWER}\nCloses: {model['asks']['1']['id']}",
+                    **({"projectId": "p"} if who == "subagent" else {"scratch": True})}
+            await _walk_agent(c, iter([{"type": "assistant", "parent_tool_use_id": "agent-1" if who == "subagent"
+                                        else None, "message": {"content": [{"type": "tool_use", "id": "ln1",
+                                                                            "name": "mcp__t3__t3_thread_launch",
+                                                                            "input": args}]}}]))
+            await settle_all()
+            if len(c.strike_notes) != (who == "main"):
+                return f"a {who} launch with a Closes line was told {len(c.strike_notes)} times: {c.strike_notes}"
+
+        async def loose_twin(model):  # A failed call under a held id with other input is a second call, not a twin.
+            await send(model, "mcp", ["1"], call_id="X")
+            args = {"threadId": T, "message": "Other words.", "mode": "auto", "environmentId": "env-oak"}
+            await _walk_agent(c, born_failed("mcp__t3__t3_thread_send", args, "X"))
+            await _walk_agent(c, answered(landed_in(T, count[0]), "X"))
+            await settle_all()
+            model["sends"].clear()
+            if not said("Two calls used the one id X"):
+                return f"a second call that looked like a twin was not told: {c.strike_notes}"
+
+        async def outlived(model):  # A call that ran past its turn ends with its late result: its id is free again.
+            await send(model, "mcp", ["1"], call_id="R")
+            await _walk_agent(c, iter([{"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": "",
+                                        "terminal_reason": "completed", "running": ["R"]}]))
+            await settle_all()
+            await outcome(model, 0, "land")
+            model["seen"].clear()
+            await send(model, "mcp", ["2"], call_id="R")
+            await outcome(model, 0, "land")
+            if c.strike_notes:
+                return f"the id of a call that ended after its turn was still taken: {c.strike_notes}"
+
         def sub_call(call_id):  # A subagent's send under call_id, with no Closes line.
             return iter([{"type": "assistant", "parent_tool_use_id": "agent-1", "message": {"content": [
                 {"type": "tool_use", "id": call_id, "name": "mcp__t3__t3_thread_send",
@@ -8883,6 +8937,11 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
             "a subagent's call, then the main agent's, under one id": lambda m: sub_collision(m, "subagent first"),
             "the main agent's call, then a subagent's, under one id": lambda m: sub_collision(m, "main first"),
             "a subagent's result under the main agent's call id": lambda m: sub_collision(m, "subagent's result"),
+            "tools that cannot close, each with its declined twin": twin_notes,
+            "a subagent's launch with a project and a Closes line": lambda m: launch_notes(m, "subagent"),
+            "a scratch launch of the main agent with a Closes line": lambda m: launch_notes(m, "main"),
+            "a failed call under a held id with other input": loose_twin,
+            "a call that ran past its turn, then its id in the next turn": outlived,
             **{f"3 a reused {prior} key, then {variant}": (lambda prior, variant: lambda m: reuse(m, prior, variant))(
                 prior, variant) for prior in ("landed", "failed", "missing", "unknown", "pending", "superseded",
                                               "pruned") for variant in ("owner", "nothing", "own")},
