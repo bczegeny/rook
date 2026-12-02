@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -100,18 +101,20 @@ TABLES = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_waits_open ON waits (client, cleared)",
-    # One row per tool call of the main agent, for the nightly reflection: the tool's name and its command or file
-    # path (call_target), never its other input and never its result. No event, client or log line carries it.
+    # One row per tool call of the main agent and turn, for the nightly reflection: the call's own id, the tool's
+    # name and its command or file path (call_target), never its other input and never its result. A call told twice
+    # under one id is one row. No event, client or log line carries it.
     """
     CREATE TABLE IF NOT EXISTS calls (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         turn TEXT NOT NULL,
+        call TEXT NOT NULL,
         at REAL NOT NULL,
         tool TEXT NOT NULL,
-        target TEXT
+        target TEXT,
+        UNIQUE (turn, call)
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_calls_turn ON calls (turn)",
 )
 # Where each agent's harness puts a call's command or file path, by the tool name Rook's reader sees (each harness
 # names its tools as Claude Code does) and the input keys it passes on. The first string found is the target. Only
@@ -122,8 +125,8 @@ CALL_TARGETS = {
     "claude": {"Bash": ("command",), "Read": ("file_path",), "Write": ("file_path",), "Edit": ("file_path",),
                "MultiEdit": ("file_path",), "NotebookEdit": ("notebook_path",), "Glob": ("path",), "Grep": ("path",),
                "LS": ("path",)},
-    "antigravity": {"Bash": ("command",), "Read": ("AbsolutePath", "Path"), "Write": ("TargetFile", "FilePath"),
-                    "Edit": ("TargetFile", "FilePath"), "Grep": ("SearchPath",),
+    "antigravity": {"Bash": ("command",), "Read": ("AbsolutePath", "Path"), "Write": ("Path", "TargetFile", "FilePath"),
+                    "Edit": ("Path", "TargetFile", "FilePath"), "Grep": ("SearchPath",),
                     "Glob": ("SearchDirectory", "DirectoryPath")},
     "codex": {"Bash": ("command",), "Edit": ("file_path",), "Read": ("file_path",)},
     "pi": {"Bash": ("command",), "Read": ("path",), "Write": ("path",), "Edit": ("path",), "Grep": ("path",),
@@ -358,11 +361,12 @@ class Journal:
                    (",".join(names), time.time(), turn))
 
     def calls(self, turn, calls):
-        """Tool calls of one agent message in this turn, as (tool, target) pairs, in one commit."""
+        """Tool calls of one agent message in this turn, as (call id, tool, target), in one commit. A call id the
+        turn has already is the same call told again, and is skipped."""
         now = time.time()
         with self.lock, self.transaction():
-            self.conn.executemany("INSERT INTO calls (turn, at, tool, target) VALUES (?, ?, ?, ?)",
-                                  [(turn, now, tool, target) for tool, target in calls])
+            self.conn.executemany("INSERT OR IGNORE INTO calls (turn, call, at, tool, target) VALUES (?, ?, ?, ?, ?)",
+                                  [(turn, call, now, tool, target) for call, tool, target in calls])
 
     def draft(self, turn, text):
         """The answer as it streams, at most once a second from Rook. It may be commentary before a tool call."""
@@ -940,13 +944,35 @@ def read_events(file, cursor, upto):
     return [(row["seq"], row["kind"], json.loads(row["body"])) for row in rows]
 
 
+HEREDOC_OPEN = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([\w.-]+)\2")  # <<END, <<-'END', <<"END"; never a <<< string.
+
+
 def call_target(agent, name, tool_input):
     """A tool call's command or file path, by CALL_TARGETS, or None: for any other tool, an unknown agent or an input
-    of another shape."""
-    keys = CALL_TARGETS.get(agent, {}).get(name, ())
-    if not isinstance(tool_input, dict):
+    of another shape. A command keeps no heredoc body."""
+    if not isinstance(name, str) or not isinstance(tool_input, dict):
         return None
-    return next((value for key in keys if isinstance(value := tool_input.get(key), str) and value), None)
+    keys = CALL_TARGETS.get(agent, {}).get(name, ())
+    target = next((value for key in keys if isinstance(value := tool_input.get(key), str) and value), None)
+    return without_heredocs(target) if target and name == "Bash" else target
+
+
+def without_heredocs(command):
+    """The command with each heredoc's body taken out: the line that opens it, its end line and every line after
+    stay. A heredoc with no end line loses all the lines after its opening line."""
+    # ponytail: a << inside quotes or $((1 << 2)) reads as a heredoc too, so lines after it may go; that only ever
+    # drops text, never keeps a body. Parse the shell grammar if commands lose lines that matter.
+    lines, kept, at = command.split("\n"), [], 0
+    while at < len(lines):
+        kept.append(lines[at])
+        opened, at = lines[at], at + 1
+        for dash, _, end in HEREDOC_OPEN.findall(opened):
+            while at < len(lines) and (lines[at].lstrip("\t") if dash else lines[at]) != end:
+                at += 1
+            if at < len(lines):
+                kept.append(lines[at])
+                at += 1
+    return "\n".join(kept)
 
 
 def gone(text):
@@ -1066,8 +1092,14 @@ def check():
         # Each agent's tool calls, as its harness hands them to Rook's reader: the command of a shell call, the path
         # of a file call, and nothing for any other tool. A marker sits in every other field; none may reach the file.
         long_command = "python3 /home/alice/dashboards/build.py " + "--flag " * 3000 + "END"
+        # A heredoc's body is content: its opening line, its end line and what follows stay; the body goes.
+        here = ("cat > /home/alice/notes.md <<'EOF'\nMARK-33\nEOF\nt3 thread send t1 - <<-BRIEF\n\tMARK-34\n\tBRIEF\n"
+                "git status <<< kept-35\ncat <<\"OPEN\"\nMARK-36")
+        here_kept = ("cat > /home/alice/notes.md <<'EOF'\nEOF\nt3 thread send t1 - <<-BRIEF\n\tBRIEF\n"
+                     "git status <<< kept-35\ncat <<\"OPEN\"")
         shapes = {
             "claude": [("Bash", {"command": long_command, "description": "MARK-1"}, long_command),
+                       ("Bash", {"command": here}, here_kept),
                        ("Read", {"file_path": "/home/alice/a.md", "offset": 1}, "/home/alice/a.md"),
                        ("Write", {"file_path": "/home/alice/b.md", "content": "MARK-2"}, "/home/alice/b.md"),
                        ("Edit", {"file_path": "/home/alice/c.md", "old_string": "MARK-3", "new_string": "MARK-4"},
@@ -1086,6 +1118,11 @@ def check():
                             ("Read", {"AbsolutePath": "/home/alice/a.md"}, "/home/alice/a.md"),
                             ("Read", {"Path": "/home/alice/f.md"}, "/home/alice/f.md"),
                             ("Write", {"TargetFile": "/home/alice/b.md", "CodeContent": "MARK-13"}, "/home/alice/b.md"),
+                            ("Write", {"Path": "/home/alice/g.md", "Content": "MARK-37"}, "/home/alice/g.md"),
+                            ("Edit", {"Path": "/home/alice/h.md", "Edits": [{"Path": "/x", "New": "MARK-38"}]},
+                             "/home/alice/h.md"),
+                            ("Bash", {"CommandLine": "tee x <<'EOF'\nMARK-39\nEOF", "command": "tee x <<'EOF'\nMARK-39\nEOF"},
+                             "tee x <<'EOF'\nEOF"),
                             ("Edit", {"TargetFile": "/home/alice/c.md", "TargetContent": "MARK-14",
                                       "ReplacementContent": "MARK-15", "ReplacementChunks": [{"x": "MARK-16"}]},
                              "/home/alice/c.md"),
@@ -1114,13 +1151,19 @@ def check():
                    ("mcp__t3__t3_thread_send", {"threadId": "t", "message": "MARK-32"}, None)],
         }
         assert set(shapes) == set(CALL_TARGETS) == set(settings.AGENTS)
+        # Only a command key or a path key may be named: a content key added later fails here.
+        assert all(keys and set(keys) <= ({"command"} if name == "Bash" else {
+            "file_path", "notebook_path", "path", "Path", "AbsolutePath", "TargetFile", "FilePath", "SearchPath",
+            "SearchDirectory", "DirectoryPath"}) for table in CALL_TARGETS.values() for name, keys in table.items())
         for agent, calls in shapes.items():
             got = [(name, call_target(agent, name, tool_input)) for name, tool_input, _ in calls]
             assert got == [(name, want) for name, _, want in calls], (agent, got)
-            record.calls("t2", got)  # One message's calls, in one commit.
+            record.calls("t2", [(f"{agent}-{n}", *call) for n, call in enumerate(got)])  # One message, one commit.
+        record.calls("t2", [("claude-0", "Bash", "a twin")])  # The same call told again: still one row.
         # An unknown agent, an unknown tool, and inputs of another shape give no target, never an error.
         for args in (("hermes", "Bash", {"command": "ls"}), ("claude", "Bash", None), ("claude", "Bash", "ls"),
-                     ("claude", "Read", {"file_path": ["/x"]}), ("claude", None, {}), ("pi", "Bash", {"command": 3})):
+                     ("claude", "Read", {"file_path": ["/x"]}), ("claude", None, {}), ("pi", "Bash", {"command": 3}),
+                     ("claude", ["Bash"], {"command": "ls"}), ("claude", {"x": 1}, {})):
             assert call_target(*args) is None, args
         stored = record.read("SELECT tool, target, at FROM calls WHERE turn = 't2' ORDER BY seq")
         assert [(r["tool"], r["target"]) for r in stored] == [(n, w) for c in shapes.values() for n, _, w in c]

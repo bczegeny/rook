@@ -3986,6 +3986,7 @@ class Companion:
         return window.get("title", "").startswith("World of Warcraft")
 
     async def read_stream(self):
+        agent_name = getattr(self, "agent_name", "claude")  # The agent of this stream: a fallback later relabels none.
         async for message in self.harness.read(messages(self.agent.stdout)):
             self.silent_turns = ()  # The agent is working: the first-output watchdog stands down.
             self.agent_heard_at = time.monotonic()
@@ -4174,10 +4175,10 @@ class Companion:
                         if block.get("type") == "tool_use":
                             self.turn_calls[block.get("id")] = [block.get("name") or "", block.get("input"), False]
                 if message.get("parent_tool_use_id") is None and (calls := [
-                        (block.get("name") or "", journal.call_target(getattr(self, "agent_name", "claude"),
-                                                                      block.get("name"), block.get("input")))
+                        (str(block.get("id") or uuid4()), block.get("name") or "",
+                         journal.call_target(agent_name, block.get("name"), block.get("input")))
                         for block in message["message"]["content"] if block.get("type") == "tool_use"]):
-                    for turn in self.pending_turns:  # As the names are marked: every turn the run carries.
+                    for turn in self.pending_turns:  # As the names are marked: every turn the run carries, one id.
                         self.journal_write("calls", turn, calls)  # Off the loop, as the names are.
                 if (self.phone and self.phone.subscribers and message.get("parent_tool_use_id") is None
                         and not self.warming and self.latest_turn in self.pending_turns):
