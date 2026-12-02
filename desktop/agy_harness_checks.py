@@ -226,7 +226,36 @@ def overlap_checks():
         assert not feed(agy, done("t2"), answer(a))  # B's command ends and its wake begins; then A's late answer.
         c = request(agy, "C")
         feed(agy, chunk("B's wake."), usage)
-        assert agy.open == [c] and agy.quiet() == STALL_SECONDS
+        assert agy.open == [c] and agy.spoke_at and agy.quiet() == STALL_SECONDS
+
+    def held_wake_over():  # A held turn whose wake ended by itself leaves no wake: the next prompt is lone.
+        for form in ("spoke", "quiet"):
+            agy, _ = fresh()
+            a = request(agy, "A")
+            feed(agy, tool("t1"), answer(a))
+            assert agy.held
+            feed(agy, done("t1"))
+            ended = feed(agy, chunk("Done."), usage) if form == "spoke" else [silence(agy, 0.1, 5)]
+            assert [r["user_message_uuids"] for r in ended] == [["A"]] and not agy.held, form
+            request(agy, "B")
+            feed(agy, chunk("B."), usage)  # agy speaks to B and never answers it.
+            assert agy.spoke_at and agy.quiet() == HELD_QUIET_SECONDS, form
+            result = silence(agy, 0.1, 5)
+            assert (result["user_message_uuids"], result["result"]) == (["B"], "B."), (form, result)
+
+    def held_wake_due():  # A new request or a stop ends a held turn whose wake is still due: B is not lone.
+        for form in ("request", "stop"):
+            agy, _ = fresh()
+            a = request(agy, "A")
+            feed(agy, tool("t1"), answer(a), done("t1"))  # The command ended; its wake has said nothing yet.
+            if form == "stop":
+                agy.interrupt(agy.process)
+                list(agy.flush())
+                agy.stale_until = 0
+            b = request(agy, "B")
+            list(agy.flush())
+            feed(agy, chunk("A's wake."), usage)
+            assert agy.open == [b] and agy.spoke_at and agy.quiet() == STALL_SECONDS, form
 
     def silent_steer_keeps_heard():  # A steer on a turn agy never spoke in: Rook's first-output test still fires.
         agy, _ = fresh()
@@ -282,8 +311,8 @@ def overlap_checks():
 
     return (steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
             stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lost_answer,
-            quiet_close_then_lone, late_answer_mid_wake, silent_steer_keeps_heard, spoken_steer_restarts_once,
-            held_settles_older, late_text_arms_nothing, lone_held_keeps_steps)
+            quiet_close_then_lone, late_answer_mid_wake, held_wake_over, held_wake_due, silent_steer_keeps_heard,
+            spoken_steer_restarts_once, held_settles_older, late_text_arms_nothing, lone_held_keeps_steps)
 
 
 def check():
@@ -741,10 +770,7 @@ def check():
     assert [m["user_message_uuids"] for m in agy.flush() if m["type"] == "result"] == [["stopped-held"]]
     assert not agy.held and not agy.open and agy.declined is None
     agy.stale_until = 0
-    # No answer came since the held turns' commands ended, so their wakes may still speak. A plain answer ends them,
-    # and the next prompt is lone.
-    agy.turn(process, "s", "plain", "Hi.", [], False)
-    out({"id": agy.open[-1], "result": {"stopReason": "end_turn"}})
+    # The "wake" held turn ended by itself, so it leaves no wake mark, and the next prompt is lone.
     assert not agy.woken
     # 2026-11-27: a command agy put in the background kept its session busy, so agy spoke but never answered the prompt
     # or the steered ones after it. Once agy has spoken and is quiet for HELD_QUIET_SECONDS, a lone turn ends with its

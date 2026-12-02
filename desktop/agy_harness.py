@@ -582,6 +582,7 @@ class Antigravity(Harness):
         self.prompt_move(rpc, Prompt.DONE, "release")
         self.finish_folded("release")
         self.turn_line(*self.held_line)  # The held turn's own numbers, kept when it was held.
+        self.woken = self.woken and self.release_now  # Only a new request or a stop ends it with its wake still due.
         self.held, self.woke, self.release_now, self.declined, self.held_reported = None, False, False, None, False
         self.step_ended = False
         if rpc in self.open:
