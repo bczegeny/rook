@@ -14430,6 +14430,22 @@ def check_media():
                 c.settle_stamp(set(c.pending_turns), True)
                 c.pending_turns.clear()
 
+            def video():
+                return json.loads(chrom_cfg.read_text())["status"]
+
+            async def speak_through(line):  # The stand-in answer speaks through say(), to its end, as 4u's exchange does.
+                c.say(line)
+                if c.duck_task:  # The first speech of an exchange waits for the media read.
+                    await c.duck_task
+                during = video()
+                c.voice_texts.clear()
+                c.voice_id = None
+                c.playing.clear()
+                c.maybe_restore_media_duck()
+                if c.duck_task:
+                    await c.duck_task
+                return during, video()
+
             # 4-pre. Verify run() runs recover_media_duck() before start_voice() and launch_agent(), and no
             # speech/audition can duck before recovery has run.
             run_src = Path(__file__).read_text().split("async def run(self):", 1)[1].split("async def stop_child", 1)[0]
@@ -14496,18 +14512,21 @@ def check_media():
                 heard()
                 assert json.loads(chrom_cfg.read_text())["status"] == "Playing"  # A request alone pauses nothing; speech does (4u).
 
-                # 4d. Urgent update (queued behind a routine update!) jumps ahead, PAUSES video first, does not resume.
+                # 4d. Urgent update (queued behind a routine update the video holds!) jumps ahead and goes out while the
+                # video plays, taking the routine update along in its turn. Its speech pauses the video and plays it again
+                # after, as any speech does.
                 c.inbox.put_nowait(("status", "Routine update four."))
                 await asyncio.sleep(0.15)
+                assert not any("Routine update four." in s for s in sent), "Routine update was not held during video!"
                 assert (await c.request("tell --urgent", "Disk almost full."))["ok"]
                 await wait_until(lambda: any("Disk almost full." in s for s in sent), label="urgent deliver")
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "Urgent update did not pause video!"
-                heard()
-                # Routine update four now delivers because video stayed paused (not auto-resumed).
-                await wait_until(lambda: any("Routine update four." in s for s in sent), label="routine after urgent pause")
+                assert "Routine update four." in next(s for s in sent if "Disk almost full." in s), sent[-1]
+                assert video() == "Playing", "The video paused before Rook spoke!"
+                assert await speak_through("Your disk is almost full.") == ("Paused", "Playing"), "Not paused, then played!"
                 heard()
 
-                # 4e. Call (microphone_busy) STILL holds urgent updates without pausing video.
+                # 4e. Call (microphone_busy) STILL holds urgent updates without pausing video. Once the call ends, the update
+                # goes out, and its speech pauses the video and plays it again after.
                 assert run_relay_media("play").returncode == 0
                 call_active[0] = True
                 assert (await c.request("tell --urgent", "Urgent during call."))["ok"]
@@ -14516,28 +14535,34 @@ def check_media():
                 assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "Video paused during call!"
                 call_active[0] = False
                 await wait_until(lambda: any("Urgent during call." in s for s in sent), label="urgent after call")
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "Video not paused after call ended!"
+                assert video() == "Playing", "The video paused before Rook spoke!"
+                assert await speak_through("Urgent during call.") == ("Paused", "Playing"), "Not paused, then played!"
                 heard()
 
-                # 4f. Plain due timer pauses playing video first via MPRIS, never auto-resumes.
+                # 4f. Plain due timer from the timer loop: its line pauses the playing video, which plays again after.
                 assert run_relay_media("play").returncode == 0
-                paused_list = await c.pause_active_videos()
-                assert paused_list == ["Chromium"], paused_list
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused"
-                tea_timer = {"id": 1, "due": time.time(), "seconds": 60, "label": "tea"}
-                c.timers.append(tea_timer)
-                c.fire(tea_timer)
+                rows.clear()
+                c.timers.append({"id": 1, "due": time.time(), "seconds": 60, "label": "tea"})
+                timers_task = asyncio.create_task(c.run_timers())
+                await wait_until(lambda: any(ev == "timer_fired" for ev, _ in rows), timeout=3.0, label="tea timer")
+                timers_task.cancel()
+                await asyncio.gather(timers_task, return_exceptions=True)
                 if c.duck_task:  # The first line of an exchange waits for the media read.
                     await c.duck_task
                 assert any("Timer done: tea." in m.get("text", "") for m in said), said
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused"
+                assert video() == "Paused", "The timer's line did not pause the video!"
+                assert [f.get("players") for ev, f in rows if ev == "media_paused" and f.get("reason") == "speech"] \
+                    == [["Chromium"]], rows  # Paused once, by the speech, and so on the list to play again.
                 c.voice_texts.clear()
-                c.restore_media_duck()
+                c.maybe_restore_media_duck()
                 if c.duck_task:
                     await c.duck_task
+                assert video() == "Playing", "The video did not play again after the timer's line!"
+                assert [f.get("players") for ev, f in rows if ev == "media_resumed"] == [["Chromium"]], rows
 
                 # 4g. Music playing (Spotify) -> routine update is NOT held, music ducks smoothly for speech,
                 # stays ducked through listen_after, and returns to exact original value when exchange ends.
+                assert run_relay_media("pause", "chromium").returncode == 0  # Music only: 4f played the video again.
                 sp_now = json.loads(sp_cfg.read_text())
                 sp_now["status"] = "Playing"
                 sp_cfg.write_text(json.dumps(sp_now))
@@ -14777,19 +14802,33 @@ def check_media():
                 assert sum(1 for ev, _ in rows if ev == "video_hold_expired") == 1
                 c.video_hold_seconds = VIDEO_HOLD_LIMIT_SECONDS
 
-                # 4o. Slow D-Bus peer must NOT hold turn_lock during urgent attention/pause.
+                # 4o. Slow D-Bus peer must NOT hold turn_lock during an urgent update or the pause for its speech.
                 cfg_slow = json.loads(chrom_cfg.read_text())
                 cfg_slow["status"] = "Playing"
                 cfg_slow["delay"] = 0.25
                 chrom_cfg.write_text(json.dumps(cfg_slow))
                 assert (await c.request("tell --urgent", "Slow bus urgent check."))["ok"]
-                await asyncio.sleep(0.05)  # Let deliver_one enter the slow D-Bus call.
+                await asyncio.sleep(0.05)  # Let deliver_one run its pass.
                 t_lock = time.monotonic()
                 async with c.turn_lock:
                     lock_wait_ms = (time.monotonic() - t_lock) * 1000
                 assert lock_wait_ms < 80.0, f"turn_lock blocked during slow D-Bus peer: {lock_wait_ms:.1f}ms"
                 await wait_until(lambda: any("Slow bus urgent check." in s for s in sent), timeout=4.0, label="slow urgent deliver")
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused"
+                assert video() == "Playing", "The video paused before Rook spoke!"
+                c.say("Slow bus answer.")
+                await asyncio.sleep(0.05)  # Let the speech's media read enter the slow D-Bus call.
+                t_lock = time.monotonic()
+                async with c.turn_lock:
+                    lock_wait_ms = (time.monotonic() - t_lock) * 1000
+                assert lock_wait_ms < 80.0, f"turn_lock blocked during the speech's slow pause: {lock_wait_ms:.1f}ms"
+                await c.duck_task
+                assert video() == "Paused"
+                c.voice_texts.clear()
+                c.voice_id = None
+                c.maybe_restore_media_duck()
+                if c.duck_task:
+                    await c.duck_task
+                assert video() == "Playing", "The video did not play again after the speech!"
                 cfg_slow = json.loads(chrom_cfg.read_text())
                 cfg_slow["delay"] = 0.0
                 chrom_cfg.write_text(json.dumps(cfg_slow))
@@ -14872,7 +14911,10 @@ def check_media():
                 c.mail = real_mail
                 c.video_hold_seconds = VIDEO_HOLD_LIMIT_SECONDS
 
-                # 4s. Urgent pause aborted under turn_lock resumes only the player we paused, and only if still Paused.
+                # 4s. An urgent delivery aborted under turn_lock touches no player: nothing pauses before Rook speaks.
+                chrom_now = json.loads(chrom_cfg.read_text())
+                chrom_now["calls"] = []
+                chrom_cfg.write_text(json.dumps(chrom_now))
                 lock_calls = [0]
 
                 async def lock_on_second():
@@ -14882,11 +14924,14 @@ def check_media():
                 c.screen_locked = lock_on_second
                 rows.clear()
                 assert (await c.request("tell --urgent", "Aborted urgent alert."))["ok"]
-                await wait_until(lambda: any(ev == "media_resumed" and f.get("players") == ["Chromium"] for ev, f in rows),
-                                 timeout=3.0, label="resume after aborted urgent delivery")
-                assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "Aborted urgent did not resume video!"
+                await wait_until(lambda: lock_calls[0] >= 2, timeout=3.0, label="aborted urgent delivery")
+                await asyncio.sleep(0.1)
+                assert not any("Aborted urgent alert." in s for s in sent), "The urgent delivery did not abort!"
+                assert (video(), json.loads(chrom_cfg.read_text())["calls"]) == ("Playing", []), "An abort touched the video!"
                 c.screen_locked = lambda: asyncio.sleep(0, False)
                 await wait_until(lambda: any("Aborted urgent alert." in s for s in sent), timeout=3.0, label="urgent retry")
+                assert json.loads(chrom_cfg.read_text())["calls"] == [], "The urgent delivery touched the video!"
+                assert not any(ev in ("media_paused", "media_resumed") for ev, _ in rows), rows
                 heard()
                 # resume_if_still_paused must NOT play a player that is Stopped instead of Paused.
                 cfg_stop = json.loads(chrom_cfg.read_text())
@@ -14913,7 +14958,7 @@ def check_media():
                 set_fault()
 
                 # 4u. A playing video pauses before ANY desk speech, and resumes after the speech and the listen window,
-                # only when Rook paused it and the owner left it alone. Urgent items never resume. A call pauses nothing.
+                # only when Rook paused it and the owner left it alone. Urgent items and timers too. A call pauses nothing.
                 sp_now = json.loads(sp_cfg.read_text())
                 sp_now["status"] = "Paused"
                 sp_cfg.write_text(json.dumps(sp_now))
@@ -15020,8 +15065,8 @@ def check_media():
                 print(f"PROOF 4u no resume after {OWNER} played, paused, or changed it")
                 chrom(title="Sunshine (2007) Trailer #1")
 
-                # An urgent timer during an answer: the video the answer paused never resumes.
-                chrom(status="Playing", position=10_000_000)
+                # A due timer during an answer: the video the answer paused plays again, once, when both have ended.
+                chrom(status="Playing", position=10_000_000, calls=[])
                 c.say("A normal answer, then a timer.")
                 await c.duck_task
                 assert c.hush_paused
@@ -15032,17 +15077,32 @@ def check_media():
                 timers_task.cancel()
                 await asyncio.gather(timers_task, return_exceptions=True)
                 await end_exchange()
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "An urgent timer resumed the video!"
-                # An urgent tell pauses the video itself, and its own speech resumes nothing.
-                chrom(status="Playing")
-                assert (await c.request("tell --urgent", "Urgent and stays paused."))["ok"]
-                await wait_until(lambda: any("Urgent and stays paused." in s for s in sent), label="urgent tell")
-                heard()
+                assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "The video did not play after the timer!"
+                assert json.loads(chrom_cfg.read_text())["calls"] == ["Pause", "Play"], json.loads(chrom_cfg.read_text())
+                # An urgent tell goes out while the video plays. Its speech pauses the video first and plays it again after.
+                chrom(status="Playing", calls=[])
+                order.clear()
+                assert (await c.request("tell --urgent", "Urgent, then plays again."))["ok"]
+                await wait_until(lambda: any("Urgent, then plays again." in s for s in sent), label="urgent tell")
+                assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "The video paused before Rook spoke!"
                 c.say("Your disk is almost full.")
                 await c.duck_task
+                assert order and order[0] == ("speak", "Paused"), order
                 await end_exchange()
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "An urgent item resumed the video!"
-                print("PROOF 4u urgent items never resume")
+                heard()
+                assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "The video did not play after the update!"
+                assert json.loads(chrom_cfg.read_text())["calls"] == ["Pause", "Play"], json.loads(chrom_cfg.read_text())
+                # A video the owner paused himself before the urgent update: Rook neither plays nor pauses it.
+                chrom(status="Paused", calls=[])
+                assert (await c.request("tell --urgent", "Urgent over a paused video."))["ok"]
+                await wait_until(lambda: any("Urgent over a paused video." in s for s in sent), label="urgent tell, paused")
+                c.say("Your disk is almost full, again.")
+                await c.duck_task
+                await end_exchange()
+                heard()
+                assert json.loads(chrom_cfg.read_text())["status"] == "Paused", f"Rook played a video {OWNER} paused!"
+                assert json.loads(chrom_cfg.read_text())["calls"] == [], json.loads(chrom_cfg.read_text())
+                print("PROOF 4u urgent items and timers play the video again; one the owner paused stays paused")
 
                 # A call: no pause and no duck, and the speech still goes out.
                 chrom(status="Playing")
