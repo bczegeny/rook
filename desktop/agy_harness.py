@@ -197,6 +197,12 @@ SENDS = ("thread send", "thread start")
 ERROR_STEP = 17
 API_ERROR = re.compile(r"Error (\d{3}), Message: (.+?), Status: ([A-Z_]+|\d{3}[^,\n]*)", re.S)
 STATUS_ERROR = re.compile(r"(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): ([^\x00-\x1f]+)")
+# While agy waits silently on an HTTP 503 capacity retry, its session record already holds the retry step.
+RETRY_CHECK_SECONDS = 6
+RETRY_POLL_SECONDS = 5
+RETRY_ERROR = re.compile(r"API error \(attempt (\d+)\).*?(?:HTTP 503|\bcode 503\b|\bUNAVAILABLE\b|No capacity)",
+                         re.S | re.I)
+RETRY_503 = re.compile(r"HTTP 503|\bcode 503\b|\bError 503\b|\bUNAVAILABLE\b|No capacity", re.I)
 
 
 def send(process, message):
@@ -365,6 +371,116 @@ def failure(folder, session):
     return "Antigravity stopped this turn because of an error."
 
 
+def fs_now_ns():
+    """Current wall time on the coarse clock Linux uses for file mtimes, used only when a step has no metadata."""
+    return (time.clock_gettime_ns(time.CLOCK_REALTIME_COARSE)
+            if hasattr(time, "CLOCK_REALTIME_COARSE") else time.time_ns())
+
+
+def step_created_ns(meta):
+    """Epoch nanoseconds from a step's protobuf metadata.created_at (field 1 Timestamp), or None."""
+    if not isinstance(meta, (bytes, bytearray, memoryview)) or not meta:
+        return None
+    buf = bytes(meta)
+
+    def read_varint(data, pos):
+        val = shift = 0
+        while pos < len(data):
+            byte = data[pos]
+            pos += 1
+            val |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                return val, pos
+            shift += 7
+            if shift > 63:
+                return None, len(data)
+        return None, len(data)
+
+    pos = 0
+    while pos < len(buf):
+        tag, pos = read_varint(buf, pos)
+        if tag is None:
+            return None
+        field, wire = tag >> 3, tag & 7
+        if wire == 0:
+            val, pos = read_varint(buf, pos)
+            if val is None:
+                return None
+        elif wire == 1:
+            pos += 8
+        elif wire == 5:
+            pos += 4
+        elif wire == 2:
+            size, pos = read_varint(buf, pos)
+            if size is None or pos + size > len(buf):
+                return None
+            sub = buf[pos:pos + size]
+            pos += size
+            if field == 1:
+                spos, secs, nanos = 0, None, 0
+                while spos < len(sub):
+                    stag, spos = read_varint(sub, spos)
+                    if stag is None or (stag & 7) != 0:
+                        return None
+                    sval, spos = read_varint(sub, spos)
+                    if sval is None:
+                        return None
+                    if (stag >> 3) == 1:
+                        secs = sval
+                    elif (stag >> 3) == 2:
+                        nanos = sval
+                if secs is not None and secs > 0 and 0 <= nanos < 1_000_000_000:
+                    return secs * 1_000_000_000 + nanos
+                return None
+        else:
+            return None
+    return None
+
+
+def retrying(folder, session, after_ns=0, after_fs_ns=0):
+    """(idx, attempt) when agy's latest session step is an HTTP 503 capacity retry written at or after the boundary."""
+    if not re.fullmatch(r"[\w-]+", session or ""):
+        return None
+    db_path = folder / APP / "conversations" / f"{session}.db"
+    mtime_ns = 0
+    for path in (db_path, Path(f"{db_path}-wal")):
+        try:
+            mtime_ns = max(mtime_ns, path.stat().st_mtime_ns)
+        except OSError:
+            pass
+    if not mtime_ns:
+        return None
+    try:
+        database = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True,
+                                   timeout=0.2)  # The reader waits on it: a locked record must not hold it.
+        try:
+            try:
+                row = database.execute("SELECT idx, step_type, substr(step_payload, 1, 16384), metadata FROM steps "
+                                       "ORDER BY idx DESC LIMIT 1").fetchone()
+            except sqlite3.OperationalError:
+                short = database.execute("SELECT idx, step_type, substr(step_payload, 1, 16384) FROM steps "
+                                         "ORDER BY idx DESC LIMIT 1").fetchone()
+                row = (*short, None) if short else None
+        finally:
+            database.close()
+    except sqlite3.Error:
+        return None
+    if not row or row[1] != ERROR_STEP:
+        return None
+    created_ns = step_created_ns(row[3])
+    if created_ns is not None:
+        if after_ns and created_ns < after_ns:
+            return None
+    elif after_fs_ns and mtime_ns < after_fs_ns:
+        return None
+    text = bytes(row[2] or b"").decode(errors="replace") if not isinstance(row[2], str) else row[2]
+    if found := RETRY_ERROR.search(text):
+        return (row[0], int(found[1]))
+    if RETRY_503.search(text):
+        return (row[0], None)
+    return None
+
+
 def clear():
     shutil.rmtree(antigravity_home.HOME / APP, ignore_errors=True)
 
@@ -507,6 +623,8 @@ class Antigravity(Harness):
         self.withdrawn = []  # Cards that a new request took back, for control_cancel_request.
         self.held = None  # (rpc, uuid) of a turn agy ended while its tool still ran, held open for the result.
         self.held_reported = False  # Whether Rook was notified that a background command is held.
+        self.retrying, self.retry_seen, self.retry_checked, self.clear_retry = False, None, 0.0, False
+        self.retry_after, self.retry_after_fs = 0, 0
         self.woke = self.release_now = False  # The held tool finished; a new request ends the held turn.
         self.abandoned = set()  # Prompts the watchdog ended whose answers have not come yet.
         self.spoke_at = None  # When agy's last step spoke with no tool call: its answer, if its prompt stays open.
@@ -576,6 +694,12 @@ class Antigravity(Harness):
             self.prompt_move(rpc, Prompt.DONE, why)
         self.folded_rpcs.clear()
 
+    def end_retry(self):
+        """Clear an active HTTP 503 retry notice once agy answers, stalls, or is stopped."""
+        if self.retrying:
+            self.retrying = False
+            yield {"type": "rook_retry", "active": False}
+
     def release(self):
         """End a held turn: its result is the text since its last tool call, as Claude Code's is."""
         rpc, uuid = self.held
@@ -587,6 +711,7 @@ class Antigravity(Harness):
         if rpc in self.open:
             self.open.remove(rpc)
         self.tools.clear()  # A command still running when a new request came is not the next turn's.
+        yield from self.end_retry()
         yield from self.close_text()
         uuids, self.folded, answer, self.answer = self.folded + [uuid], [], self.answer, ""
         yield {"type": "result", "user_message_uuids": uuids, "result": answer, "terminal_reason": "completed",
@@ -608,6 +733,9 @@ class Antigravity(Harness):
         self.withdrawn.clear()
         if self.release_now and self.held:
             yield from self.release()
+        if self.clear_retry:
+            self.clear_retry = False
+            yield from self.end_retry()
         if self.late_held and not self.tools:  # The command of a turn that ended while it ran is done.
             yield {"type": "rook_held", "active": False, "turn": self.late_held}
             self.late_held = None
@@ -626,6 +754,7 @@ class Antigravity(Harness):
         self.open, self.folded, self.spoke_at, self.declined = [], [], None, None
         self.woken = False  # Its tools' wake steps were this answer's. A tool still running drops at the next prompt.
         answer, self.answer = self.answer, ""
+        yield from self.end_retry()
         yield from self.close_text()
         yield {"type": "result", "user_message_uuids": uuids, "result": answer, "terminal_reason": "completed",
                "is_error": False, "errors": [], "running": list(self.tools)}  # Calls whose results still come.
@@ -661,6 +790,7 @@ class Antigravity(Harness):
         self.open, self.folded, self.answer = [], [], ""
         self.finish_folded("stalled")
         self.tools.clear()
+        yield from self.end_retry()
         yield from self.close_text()
         yield {"type": "result", "user_message_uuids": uuids, "result": problem or STALLED, "terminal_reason": "stalled",
                "is_error": False, "errors": []}
@@ -688,6 +818,7 @@ class Antigravity(Harness):
         any ask that comes before the cancelled prompts end."""
         self.outbox.clear()
         self.spoke_at, self.alone = None, None  # A stopped prompt never closes as answered at HELD_QUIET_SECONDS.
+        self.retry_checked, self.clear_retry = 0.0, True
         if self.held:  # Stop ends a held turn too, with what it has.
             self.release_now = True
         if self.session:
@@ -723,6 +854,10 @@ class Antigravity(Harness):
         go. Rook leaves with os._exit, which runs no exit handlers, so this is the clean stop's removal."""
         process, waiting = self.process, None
         stream = messages.__aiter__()
+
+        async def next_message():
+            return await stream.__anext__(), time.time_ns(), fs_now_ns()
+
         try:
             while True:
                 for converted in self.flush():
@@ -730,8 +865,8 @@ class Antigravity(Harness):
                 # The watchdog: a prompt open, no card waiting on the owner, and nothing from agy for STALL_SECONDS. It
                 # looks again each second, since a prompt or a take-back from Rook's side does not wake this wait.
                 watching = self.open and not self.asks
-                limit = min(1, max(0.1, self.heard + self.quiet() - time.monotonic())) if watching else 1
-                waiting = waiting or asyncio.ensure_future(stream.__anext__())
+                limit = min(1, RETRY_POLL_SECONDS, max(0.1, self.heard + self.quiet() - time.monotonic())) if watching else 1
+                waiting = waiting or asyncio.ensure_future(next_message())
                 if not (await asyncio.wait({waiting}, timeout=limit))[0]:
                     if watching and time.monotonic() - self.heard >= self.quiet():
                         problem = (None if self.held and not self.tools
@@ -743,13 +878,35 @@ class Antigravity(Harness):
                                               and not set(self.open) & self.cancelled
                                               else self.stalled(problem=problem)):
                                 yield converted
+                    elif (watching and not self.held and not self.tools
+                          and not (self.spoke_at and self.open == [self.alone])
+                          and not (set(self.open) & self.cancelled) and self.session):
+                        now = time.monotonic()
+                        if now - self.heard >= RETRY_CHECK_SECONDS and now - self.retry_checked >= RETRY_POLL_SECONDS:
+                            self.retry_checked = now
+                            session, after_ns, after_fs = self.session, self.retry_after, self.retry_after_fs
+                            retry = await asyncio.to_thread(
+                                retrying, antigravity_home.HOME, session, after_ns, after_fs)
+                            if (retry is not None and retry != self.retry_seen and self.session == session
+                                    and not waiting.done() and self.open and not self.asks and not self.held
+                                    and not self.tools and not (self.spoke_at and self.open == [self.alone])
+                                    and not (set(self.open) & self.cancelled) and not self.clear_retry):
+                                self.retry_seen = retry
+                                attempt = f" (attempt {retry[1]})" if retry[1] is not None else ""
+                                print(f"antigravity: retrying after HTTP 503{attempt}", file=sys.stderr)
+                                if not self.retrying:
+                                    self.retrying = True
+                                    yield {"type": "rook_retry", "active": True, "code": 503, "attempt": retry[1]}
                     continue
                 try:
-                    message = waiting.result()
+                    message, recv_ns, recv_fs = waiting.result()
                 except StopAsyncIteration:
                     break
                 waiting = None
                 self.heard = time.monotonic()  # Rook's setup deadline waits while agy keeps sending.
+                self.retry_after, self.retry_after_fs = recv_ns, recv_fs
+                for converted in self.end_retry():
+                    yield converted
                 if not self.setup_done:
                     self.trace(message)
                 for converted in self.flush():  # Before agy's next words, which may belong to the new request.
@@ -817,6 +974,7 @@ class Antigravity(Harness):
         if not self.open or self.spoke_at:
             self.heard = time.monotonic()
         self.spoke_at = None  # agy has not spoken to this prompt yet.
+        self.retry_checked, self.retry_after, self.retry_after_fs = 0.0, time.time_ns(), fs_now_ns()
         if uuid == self.setup_uuid:
             self.stages.setdefault("setup sent", round(time.monotonic() - self.began, 1))
         rpc = self.call("session/prompt", {"sessionId": self.session or "", "prompt": blocks},
