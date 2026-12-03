@@ -582,7 +582,6 @@ class Antigravity(Harness):
         self.prompt_move(rpc, Prompt.DONE, "release")
         self.finish_folded("release")
         self.turn_line(*self.held_line)  # The held turn's own numbers, kept when it was held.
-        self.woken = self.woken and self.release_now  # Only a new request or a stop ends it with its wake still due.
         self.held, self.woke, self.release_now, self.declined, self.held_reported = None, False, False, None, False
         self.step_ended = False
         if rpc in self.open:
@@ -1033,6 +1032,7 @@ class Antigravity(Harness):
             if spoke and not self.held and self.open != [self.alone]:
                 self.step_ended = True
             if self.held and self.woke and not self.tools and spoke:  # agy's wake after the held command has spoken.
+                self.woken = False  # Only here is the wake over. A silent, stopped or overtaken hold keeps it due.
                 yield from self.release()
 
     def ask(self, rpc, params):
