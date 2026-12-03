@@ -657,6 +657,7 @@ class Antigravity(Harness):
             self.prompt_move(rpc, Prompt.ABANDONED, "stalled")
         self.cancelled.update(self.open)  # Its late asks are answered cancelled: no card, and they do not run.
         self.abandoned.update(self.open)  # Its late text is dropped: it would be spoken as the next turn's.
+        self.woken = False  # A wake from a tool that ended before the stall belongs to the step the cancel stops.
         self.stale_until = time.monotonic() + STALE_SECONDS
         self.open, self.folded, self.answer = [], [], ""
         self.finish_folded("stalled")
@@ -804,8 +805,8 @@ class Antigravity(Harness):
         return any(kind in ("prompt", "late", "abandoned") for kind, _ in self.calls.values())
 
     def prompt_now(self, uuid, blocks):
-        # A prompt answered_open() closed does not count: agy may never answer it while its command runs.
-        lone = not (any(kind in ("prompt", "abandoned") for kind, _ in self.calls.values()) or self.held or self.woken)
+        # A prompt answered_open() or the watchdog closed does not count: agy may never answer it.
+        lone = not (any(kind == "prompt" for kind, _ in self.calls.values()) or self.held or self.woken)
         if not self.open:
             # Text agy wrote with no prompt open, such as a late wake, is not this answer.
             self.answer, self.step_ended = "", False
