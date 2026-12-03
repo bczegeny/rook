@@ -2805,6 +2805,7 @@ class Companion:
         self.agent = None
         self.overlay = None
         self.overlay_last = {}  # The last state the overlay was told, sent again to a reloaded overlay during a turn.
+        self.retrying = False  # True while the harness reports an active HTTP 503 capacity retry.
         self.overlay_reload = None  # A future while relay.py reload overlay waits for the new overlay.
         self.viewing = None  # (path, title) of the file the viewer shows, opened again in a reloaded overlay.
         self.reload_lock = asyncio.Lock()  # One overlay reload at a time.
@@ -3119,6 +3120,8 @@ class Companion:
             self.replay_note("show", (state, fields))
         if state == "thinking":  # A turn the owner did not ask for thinks quietly: the overlay stays at rest until speech.
             fields = {"quiet": not self.matt_turn, **fields}
+            if getattr(self, "retrying", False) and self.latest_turn in self.pending_turns and "retrying" not in fields:
+                fields = {**fields, "retrying": True}
         entering_speaking = False
         if state and state != self.overlay_last.get("state"):
             self.state_at = time.monotonic()
@@ -3134,8 +3137,10 @@ class Companion:
                 self.speech_gap_handle = None
         if state:
             self.overlay_last = {"state": state, **fields}
-        elif "activity" in fields and self.overlay_last:
-            self.overlay_last["activity"] = fields["activity"]
+        elif self.overlay_last:
+            for key in ("activity", "retrying"):
+                if key in fields:
+                    self.overlay_last[key] = fields[key]
         if self.overlay and self.overlay.returncode is None:
             payload = {"state": state, **fields} if state else fields
             if entering_speaking and "level" not in payload:
@@ -4068,6 +4073,8 @@ class Companion:
                 if completed == [None] and len(self.pending_turns) == 1:
                     completed = list(self.pending_turns)
                     self.pending_turns.clear()
+                if not self.pending_turns:
+                    self.retrying = False
                 if self.phone and (self.phone.lines or self.phone.draft_timer) and not self.pending_turns:
                     self.phone.turn_ended()
                 answer = message.get("result") or "\n".join(message.get("errors") or [])
@@ -4412,6 +4419,13 @@ class Companion:
                                        turn, tools, tools or "a background command")
                 else:
                     self.journal_write("clear_wait", None, turn, "held")
+            elif kind == "rook_retry":
+                active = bool(message.get("active"))
+                self.retrying = active and not self.warming and self.latest_turn in self.pending_turns
+                if self.retrying and self.capture_finished.is_set() and not self.permission:
+                    self.show(None, retrying=True)
+                elif not active:
+                    self.show(None, retrying=False)
 
     async def read_agent(self):
         """Read Claude's stream until it closes. When reading fails, that Claude Code is ended, since its output
@@ -4443,6 +4457,7 @@ class Companion:
         # A warm-up that never finished must not hold back typed and unprompted turns. The next turn
         # starts a new Claude Code, as a spoken turn does.
         warming, self.warming = self.warming, False
+        self.retrying = False
         for waiter in self.waiters.values():
             if not waiter.done():
                 waiter.set_result({"ok": False, "error": STOP_ANSWER if stopped else STALL_ASK if stall
@@ -4785,6 +4800,9 @@ class Companion:
         self.stop_voice()
         self.end_listen_after()
         self.turn_timing = None
+        if getattr(self, "retrying", False):
+            self.retrying = False
+            self.show(None, retrying=False)
         if self.staged:  # The owner pressed Stop, so the staged scene never shows.
             self.show(None, render={"reveal": self.staged, "drop": True})
             self.staged = None

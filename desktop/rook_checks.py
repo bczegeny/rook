@@ -3546,6 +3546,61 @@ def check_agent():
                                 log=lambda event, **fields: None, inbox=SimpleNamespace(put_nowait=mid_notes.append))
             mid.fall_back("Stand-in closed three times in one minute.")
             assert load_agent_state()["agent"] == "claude" and len(mid_notes) == 1
+            # Retry notice survives speech ending into thinking and never clobbers an existing tool activity.
+            rc = Companion.__new__(Companion)
+            shown = []
+            rc.__dict__.update(
+                overlay=None, overlay_last={}, retrying=False, warming=False, permission=None,
+                matt_turn=True, latest_turn="t-retry", pending_turns={"t-retry"},
+                capture_finished=asyncio.Event(), phone=None, replay_rec=None, state_at=0.0,
+                scene_at=None, staged=None, staged_item=None, speech_gap_handle=None,
+                harness=SimpleNamespace(read=lambda s: s),
+                agent=SimpleNamespace(stdout=None, returncode=None),
+            )
+            rc.capture_finished.set()
+            orig_show = Companion.show
+
+            def rec_show(state, **fields):
+                shown.append((state, dict(fields)))
+                return orig_show(rc, state, **fields)
+
+            rc.show = rec_show
+            rc.show("thinking")
+            rc.show(None, activity="Grep")
+            rc.show("speaking")
+
+            async def feed_retry():
+                yield {"type": "rook_retry", "active": True, "code": 503, "attempt": 1}
+
+            rc.harness.read = lambda _stdout: feed_retry()
+            asyncio.run(rc.read_stream())
+            assert rc.retrying is True
+            # When speech ends mid-turn, show("thinking") re-sends retrying=True so the notice survives.
+            rc.show("thinking")
+            assert rc.overlay_last.get("state") == "thinking" and rc.overlay_last.get("retrying") is True
+            rc.show(None, activity="Grep")
+
+            async def feed_clear():
+                yield {"type": "rook_retry", "active": False}
+
+            rc.harness.read = lambda _stdout: feed_clear()
+            asyncio.run(rc.read_stream())
+            assert rc.retrying is False and rc.overlay_last.get("retrying") is False
+            assert rc.overlay_last.get("activity") == "Grep"
+            # Interrupt clears retrying synchronously so a new turn accepted before the harness emits clear never inherits it.
+            rc.retrying = True
+            rc.__dict__.update(
+                stop_voice=lambda: None, end_listen_after=lambda: None, turn_timing=None,
+                exit=asyncio.Event(), journal_write=lambda *a, **kw: None, stamp=None,
+                names_unanswered=lambda: None, turn_clients={}, close_cards=lambda *a, **kw: None,
+                frame_sent=None, harness=SimpleNamespace(interrupt=lambda _agent: None),
+            )
+            rc.interrupt()
+            assert rc.retrying is False and rc.overlay_last.get("retrying") is False
+            rc.latest_turn = "t-next"
+            rc.pending_turns = {"t-next"}
+            rc.show("thinking")
+            assert not rc.overlay_last.get("retrying")
         finally:
             SKILLS, STATE, AirtypePipeline = real_skills, real_state, real_pipe
     print("Agent choice and fallback: all checks passed.")

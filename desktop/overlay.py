@@ -495,6 +495,7 @@ ACTIVITY_LABELS = {"find_npc": "SEARCHING THE MAP", "find_object": "FINDING THE 
                    "windows": "MANAGING WINDOWS", "service": "CHECKING A SERVICE", "timer": "SETTING A TIMER",
                    "background": "RUNNING A LONG JOB"}
 ACTIVITY_LABELS.update(find="SEARCHING FILES", waypoint="SETTING A WAYPOINT")
+RETRY_LABEL = "RETRYING (503)"
 # Turning speed (radians per second) of the three-dimensional forms.
 SPIN = {"lattice": 0.4, "sphere": 0.25, "globe": 0.35, "ear": 0.3, "rook": 0.45}
 # Plain thinking (no tool with its own form) takes turns between the lattice and the rook, this long each,
@@ -5180,6 +5181,7 @@ class Scene:
         self.companion_hud = False  # On the companion stage the panel shows a running tool's label, so the presence shows none.
         self.companion_home = None  # The panel scene's presence: its centre from the scene's own centre, and its size.
         self.activity_detail = ""  # What the running tool works on, a file name or a command, from rook.py.
+        self.retrying = False  # True while the harness reports an active HTTP 503 capacity retry.
 
     def dispatch_active(self, now=None):
         """True while a multi-thread dispatch fan is animating in the active thinking turn, or tearing down after it;
@@ -5743,6 +5745,8 @@ class Scene:
                 self.reading = None
             if state != "thinking":
                 self.activity = self.activity_detail = ""
+                if state != "speaking":
+                    self.retrying = False
             if state == "listening":
                 self.level = 0.0
                 self.heard[:] = [0.0] * len(self.heard)
@@ -5788,6 +5792,8 @@ class Scene:
             self.activity, self.activity_at, self.activity_detail = msg["activity"], now, ""
         if isinstance(msg.get("activity_detail"), str) and self.activity:
             self.activity_detail = " ".join(msg["activity_detail"].split())
+        if isinstance(msg.get("retrying"), bool):
+            self.retrying = msg["retrying"]
         waiting = msg.get("waiting")
         if isinstance(waiting, str):
             self.waiting = waiting.strip()
@@ -5893,6 +5899,10 @@ class Scene:
             return ""
         if self.reading is not None and now < self.reading + READ_ZOOM + READ_HOLD:
             return self.reading_label
+        if self.state == "thinking" and self.retrying:
+            if self.companion_hud:
+                return ""  # The companion stage's panel shows it large (see CompanionStage.title_text).
+            return RETRY_LABEL
         if self.state == "thinking" and self.activity and not (
                 ACTIVITY_FORMS.get(self.activity) in devs_pack.SEND_FORMS and self.fanned_at == self.activity_at):
             if self.companion_hud:
@@ -7623,7 +7633,7 @@ class CompanionStage:
             return "alone", True
         if extra or (self.panel_scene is not None and self.panel_end is None):
             return "wide", True
-        if (scene.state == "thinking" and scene.activity and not scene.quiet) or scene.state == "speaking" or any(
+        if (scene.state == "thinking" and (scene.activity or scene.retrying) and not scene.quiet) or scene.state == "speaking" or any(
                 c.visible() for c in scene.captions):
             return "pair", True
         return "alone", scene.state == "listening" or scene.home
@@ -7634,7 +7644,8 @@ class CompanionStage:
         dt, self.last = (0.0 if self.last is None else max(0.0, now - self.last)), now
         sending = scene.dispatch_active(now)
         mode, at_once = self.wanted(scene, now, extra)
-        if mode == "alone" and not at_once and self.mode != "alone":
+        if mode == "alone" and not at_once and self.mode != "alone" and not (
+                self.title and self.title[0] == RETRY_LABEL):
             # Plain thinking out of the pair or wide: hold COMPANION_HOLD s, as the next tool or sentence may come.
             self.quiet_since = self.quiet_since if self.quiet_since is not None else now
             if now - self.quiet_since < COMPANION_HOLD:
@@ -7660,7 +7671,8 @@ class CompanionStage:
         # The pair's title: the running tool's, kept through the hold's thinking gaps, shown once the presence has
         # nearly reached the pair. Elsewhere the tool's label shows under the presence, as in overlay mode.
         title = self.title_text(scene, now)
-        if title is None and self.title and (self.quiet_since is not None or scene.state == "thinking"):
+        if (title is None and self.title and self.title[0] != RETRY_LABEL
+                and (self.quiet_since is not None or scene.state == "thinking")):
             title = tuple(self.title[:2])  # Between tools the last one's title stays; talking takes the block.
         if mode != "pair" or abs(self.side(now) - self.pair_side()) > 0.08:
             title = None
@@ -7722,8 +7734,12 @@ class CompanionStage:
         return True
 
     def title_text(self, scene, now):
-        """The panel's title for a running tool: its label and detail, or None."""
-        if scene.state != "thinking" or not scene.activity or scene.quiet or scene.dispatch_active(now) or (
+        """The panel's title for a running tool or retry notice: its label and detail, or None."""
+        if scene.state != "thinking" or scene.quiet or scene.dispatch_active(now):
+            return None
+        if scene.retrying:
+            return RETRY_LABEL, ""
+        if not scene.activity or (
                 ACTIVITY_FORMS.get(scene.activity) in devs_pack.SEND_FORMS and scene.fanned_at == scene.activity_at):
             return None
         return ACTIVITY_LABELS.get(scene.shown_activity(now), "THINKING"), scene.activity_detail
@@ -12673,7 +12689,7 @@ class Overlay(Gtk.Application):
         if self.scene.is_home(now, self._held()):
             self._place(f"at rest, {self._focus_why}")
             return False
-        if not (self.wow and self.game_focused):
+        if not (self.wow and self.game_focused and self.in_game):
             self._regather(f"during a turn, {self._focus_why}")
         return False
 
@@ -12692,8 +12708,8 @@ class Overlay(Gtk.Application):
         """game is True while the WoW window is focused. In WoW mode the answer panel closes when the game loses
         focus, as WoWFriend's did, and Rook moves between the game and the desktop at rest (_tick places it again when
         a turn ends): into the game at once, and out of it once the game stays unfocused for GAME_LEAVE_MS. The look
-        moves with it (see _place). In a turn, a scene shown on the desktop follows the game
-        when it takes focus, and Rook leaves the game window for the focused monitor when the game loses focus.
+        moves with it (see _place). In a turn, Rook follows the game back into its window when it takes focus, and
+        leaves the game window for the focused monitor when the game loses focus.
         Without WoW mode, game focus changes nothing."""
         if not self.wow:
             return
@@ -12707,10 +12723,12 @@ class Overlay(Gtk.Application):
                     self._place("the game's focus changed")
                 elif self.in_game:  # Rook leaves the game window only once the game stays unfocused (see _leave_game).
                     self._game_leave = GLib.timeout_add(GAME_LEAVE_MS, self._leave_game)
-            elif (game and not self.in_game and self.scene.render is not None and self.scene.render_end is None
-                  and not self._pinned()):
-                # A scene that showed on the desktop follows the owner back into the game, where they are looking.
-                self._regather("a scene followed the game's focus")
+            elif game and not self.in_game and not self._pinned():
+                # Rook left the game mid-turn and the owner returned to it: follow back into the game now.
+                why = ("a scene followed the game's focus"
+                       if self.scene.render is not None and self.scene.render_end is None
+                       else "the game's focus changed")
+                self._regather(why)
             elif not game and self.in_game:
                 # The owner left the game mid-turn: Rook gathers on the focused monitor now, and _place clears in_game.
                 self._regather("the game lost focus")
@@ -15726,6 +15744,53 @@ def _check_placement():
                     ov.carry = None
                     ov._follow("DP-2", "Hyprland reported focus there")
                     assert ov._follow_focus() is False and not ov.in_game and ov.monitor.get_connector() == "DP-2"
+                    # Mid-turn, Rook left the game for DP-2; returning focus to the game brings it back right away,
+                    # both on _set_focus(True) and via _follow_focus() if a hold delayed the move.
+                    m_d1["focused"], m_d2["focused"] = True, False
+                    write_state()
+                    ov._set_focus(True)
+                    assert ov.in_game and ov.monitor.get_connector() == "DP-1"
+                    # Held during _set_focus(True): once released, _follow_focus() to DP-1 brings Rook back into game.
+                    m_d1["focused"], m_d2["focused"] = False, True
+                    write_state()
+                    ov._set_focus(False)
+                    assert not ov.in_game and ov.monitor.get_connector() == "DP-2"
+                    m_d1["focused"], m_d2["focused"] = True, False
+                    write_state()
+                    ov.carry = [None, (ov.left, ov.top), (0, 0), False]
+                    ov._set_focus(True)
+                    assert not ov.in_game and ov.monitor.get_connector() == "DP-2"
+                    ov.carry = None
+                    ov._follow("DP-1", "Hyprland reported focus there")
+                    assert ov._follow_focus() is False and ov.in_game and ov.monitor.get_connector() == "DP-1"
+                    # Retrying notice is separate from tool activity: shows RETRYING (503) in overlay and companion
+                    # stage, preserves tool activity underneath, and clears immediately without the 2s title hold.
+                    ov.scene = Scene(0.0)
+                    ov.scene.handle({"state": "thinking", "activity": "Grep"}, 1.0)
+                    ov.scene.handle({"activity_detail": "desktop/rook.py"}, 1.0)
+                    ov.scene.handle({"retrying": True}, 1.1)
+                    assert ov.scene.label_text(1.2) == RETRY_LABEL
+                    st = CompanionStage()
+                    assert st.title_text(ov.scene, 1.2) == (RETRY_LABEL, "")
+                    # Clearing retry while tool activity exists restores the tool label and detail.
+                    ov.scene.handle({"retrying": False}, 1.3)
+                    assert ov.scene.label_text(1.4) == ACTIVITY_LABELS["Grep"]
+                    assert st.title_text(ov.scene, 1.4) == (ACTIVITY_LABELS["Grep"], "desktop/rook.py")
+                    # Retrying survives a brief speaking -> thinking transition mid-turn.
+                    ov.scene.handle({"state": "speaking"}, 1.5)
+                    ov.scene.handle({"retrying": True}, 1.6)
+                    ov.scene.handle({"state": "thinking"}, 1.7)
+                    assert ov.scene.retrying and ov.scene.label_text(1.8) == RETRY_LABEL
+                    # On Companion Stage, clearing retrying into plain thinking skips the 2s title hold.
+                    st = CompanionStage()
+                    for t in (2.0, 2.5, 3.0, 3.5):
+                        st.step(ov.scene, t)
+                    assert st.mode == "pair" and st.title and st.title[0] == RETRY_LABEL and ov.scene.companion_hud
+                    ov.scene.handle({"retrying": False}, 3.6)
+                    st.step(ov.scene, 3.6)
+                    assert st.mode == "alone" and st.quiet_since is None and not ov.scene.companion_hud
+                    st.step(ov.scene, 3.9)
+                    assert st.title is None and ov.scene.label_text(3.9) == "THINKING"
                     # Companion Screen still pins in WoW mode: the game's focus never moves Rook off its screen.
                     into_game(False)
                     ov._set_companion_screen("graphica")

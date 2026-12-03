@@ -394,7 +394,7 @@ def check():
     """Self-check of the converter and the policy: captured agy lines in, Rook's shapes out."""
     from types import SimpleNamespace
     import tempfile
-    global PERMISSIONS, recorded_output, failure
+    global PERMISSIONS, recorded_output, failure, retrying, RETRY_CHECK_SECONDS, RETRY_POLL_SECONDS
     assert machine.Machine.strict is False
     saved_strict, machine.Machine.strict = machine.Machine.strict, True
     mode, PERMISSIONS = PERMISSIONS, "strict"  # The card tests below need the strict policy; full is checked last.
@@ -1245,6 +1245,205 @@ def check():
         list(narr.stalled(problem=None))
         assert list(narr.handle(update({"sessionUpdate": "agent_thought_chunk",
                                         "content": {"type": "text", "text": "Late thought.\n\n"}}))) == []
+        # HTTP 503 capacity retries: retrying() reads ERROR_STEP 503 rows only, read() emits rook_retry once per
+        # retry burst, never re-triggers on the same step across prompts, and clears on ACP activity, interrupt, or stall.
+        retry_dir = home / APP / "conversations"
+        retry_dir.mkdir(parents=True, exist_ok=True)
+        rdb = sqlite3.connect(retry_dir / "retry_sid.db")
+        rdb.execute("CREATE TABLE steps (idx integer, step_type integer, step_payload blob)")
+        rdb.execute("INSERT INTO steps VALUES (1, 132, ?)", (b"HTTP 503 No capacity",))
+        rdb.commit()
+        assert retrying(home, "retry_sid") is None  # Non-ERROR_STEP ignored.
+        rdb.execute("INSERT INTO steps VALUES (2, 17, ?)", (b"Error 429, Message: Quota exceeded, Status: RESOURCE_EXHAUSTED",))
+        rdb.commit()
+        assert retrying(home, "retry_sid") is None  # Non-503 error ignored.
+        rdb.execute("INSERT INTO steps VALUES (3, 17, ?)",
+                    (b"API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available",))
+        rdb.commit()
+        assert retrying(home, "retry_sid") == (3, 1)
+        assert retrying(home, "../retry_sid") is None
+        saved_rc, saved_rp = RETRY_CHECK_SECONDS, RETRY_POLL_SECONDS
+        RETRY_CHECK_SECONDS, RETRY_POLL_SECONDS = 0.02, 0.02
+        try:
+            rt = Antigravity()
+            rt.command("PROMPT", {}, "s", None, ())
+            rt_proc = SimpleNamespace(pid=None, kill=lambda: None, stdin=SimpleNamespace(write=lambda line: None))
+            rt.begin(rt_proc, "s", "setup", "Setup.")
+            rt.session, rt.outbox = "retry_sid", []
+            # Restore db after command() cleared APP, then send turn and write the 503 step after turn start.
+            retry_dir.mkdir(parents=True, exist_ok=True)
+            rdb.close()
+            rdb = sqlite3.connect(retry_dir / "retry_sid.db")
+            rdb.execute("CREATE TABLE steps (idx integer, step_type integer, step_payload blob)")
+            rdb.commit()
+            rt.turn(rt_proc, "s", "r1", "Check.", [], False)
+            rdb.execute("INSERT INTO steps VALUES (3, 17, ?)",
+                        (b"API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available",))
+            rdb.commit()
+            rt.heard = time.monotonic() - 1
+
+            async def run_retry_flow():
+                q = asyncio.Queue()
+
+                async def feed():
+                    while (item := await q.get()) is not None:
+                        yield item
+
+                reader = rt.read(feed())
+                first = await asyncio.wait_for(reader.__anext__(), 2)
+                assert first == {"type": "rook_retry", "active": True, "code": 503, "attempt": 1}, first
+                assert rt.retrying is True and rt.retry_seen == (3, 1)
+                # Next ACP message clears retrying before the message's own events.
+                await q.put(chunk("Recovered."))
+                await q.put({"id": rt.open[-1], "result": {"stopReason": "end_turn"}})
+                cleared = await asyncio.wait_for(reader.__anext__(), 2)
+                assert cleared == {"type": "rook_retry", "active": False} and rt.retrying is False, cleared
+                # Drain turn 1 result.
+                while True:
+                    m = await asyncio.wait_for(reader.__anext__(), 2)
+                    if m["type"] == "result":
+                        break
+                # Turn 2: keep the reader actively polling so it really checks row 3 and does not false-fire;
+                # a new step idx 4 then triggers a fresh notice.
+                rt.turn(rt_proc, "s", "r2", "Again.", [], False)
+                pump = asyncio.create_task(reader.__anext__())
+                await asyncio.sleep(0.08)
+                assert not pump.done() and rt.retrying is False
+                rdb.execute("INSERT INTO steps VALUES (4, 17, ?)",
+                            (b"API error (attempt 2): UNAVAILABLE (code 503): No capacity",))
+                rdb.commit()
+                second = await asyncio.wait_for(pump, 2)
+                assert second == {"type": "rook_retry", "active": True, "code": 503, "attempt": 2}, second
+                # Owner stop clears retrying through flush().
+                rt.interrupt(rt_proc)
+                stopped = await asyncio.wait_for(reader.__anext__(), 2)
+                assert stopped == {"type": "rook_retry", "active": False} and rt.retrying is False, stopped
+                # Steered/overlapping prompt with spoke_at from earlier work still detects a new 503 retry.
+                await q.put({"id": rt.open[-1], "result": {"stopReason": "cancelled"}})
+                while True:
+                    m = await asyncio.wait_for(reader.__anext__(), 2)
+                    if m["type"] == "result":
+                        break
+                rt.turn(rt_proc, "s", "r2a", "First.", [], False)
+                rt.turn(rt_proc, "s", "r2b", "Steer.", [], True)
+                rt.spoke_at = time.monotonic()  # Earlier prompt spoke; non-lone open list still uses STALL_SECONDS.
+                rt.heard = time.monotonic() - 1
+                rdb.execute("INSERT INTO steps VALUES (5, 17, ?)",
+                            (b"API error (attempt 1): HTTP 503 No capacity",))
+                rdb.commit()
+                steered_retry = await asyncio.wait_for(reader.__anext__(), 2)
+                assert steered_retry == {"type": "rook_retry", "active": True, "code": 503, "attempt": 1}, steered_retry
+                await q.put(chunk("Steered recovered."))
+                cleared2 = await asyncio.wait_for(reader.__anext__(), 2)
+                assert cleared2 == {"type": "rook_retry", "active": False} and rt.retrying is False, cleared2
+                await q.put(None)
+                return [m async for m in reader]
+
+            asyncio.run(run_retry_flow())
+            # Row freshness uses the step's protobuf metadata.created_at (so WAL checkpoints never revive old rows)
+            # and captures the ACP receive timestamp inside the reader task (so a fresh 503 written right after ACP
+            # arrives during an in-flight poll is never dropped).
+            def encode_varint(v):
+                out = bytearray()
+                while v >= 0x80:
+                    out.append((v & 0x7F) | 0x80)
+                    v >>= 7
+                out.append(v)
+                return bytes(out)
+
+            def make_meta(ns):
+                secs, nanos = divmod(ns, 1_000_000_000)
+                ts = b"\x08" + encode_varint(secs) + (b"\x10" + encode_varint(nanos) if nanos else b"")
+                return b"\x0a" + encode_varint(len(ts)) + ts
+
+            now_probe = time.time_ns()
+            assert step_created_ns(make_meta(now_probe)) == now_probe
+            assert step_created_ns(b"\xff\xff") is None and step_created_ns(None) is None
+            real_retrying = retrying
+            entered_r, resume_r = threading.Event(), threading.Event()
+            poll_count = [0]
+
+            def blocking_retrying(folder, session, after_ns=0, after_fs_ns=0):
+                poll_count[0] += 1
+                if poll_count[0] == 1:
+                    entered_r.set()
+                    resume_r.wait(2)
+                return real_retrying(folder, session, after_ns, after_fs_ns)
+
+            retrying = blocking_retrying
+            try:
+                rt2 = Antigravity()
+                rt2.command("PROMPT", {}, "s", None, ())
+                rt2.begin(rt_proc, "s", "setup", "Setup.")
+                rt2.session, rt2.outbox = "retry_sid", []
+                retry_dir.mkdir(parents=True, exist_ok=True)
+                rdb.close()
+                rdb = sqlite3.connect(retry_dir / "retry_sid.db")
+                rdb.execute("PRAGMA journal_mode=WAL")
+                rdb.execute("CREATE TABLE steps (idx integer, step_type integer, step_payload blob, metadata blob)")
+                rdb.commit()
+                rt2.turn(rt_proc, "s", "rf", "Race.", [], False)
+                rdb.execute("INSERT INTO steps VALUES (6, 17, ?, ?)",
+                            (b"API error (attempt 1): HTTP 503 No capacity", make_meta(time.time_ns())))
+                rdb.commit()
+                rt2.heard = time.monotonic() - 1
+
+                async def run_freshness_race():
+                    q = asyncio.Queue()
+
+                    async def feed():
+                        while (item := await q.get()) is not None:
+                            yield item
+
+                    reader = rt2.read(feed())
+                    pump = asyncio.create_task(reader.__anext__())
+                    await asyncio.to_thread(entered_r.wait, 2)
+                    await asyncio.sleep(0.02)
+                    # ACP message arrives while poll 1 is still blocked in worker thread.
+                    await q.put(update({"sessionUpdate": "agent_thought_chunk",
+                                        "content": {"type": "text", "text": "Alive."}}))
+                    await asyncio.sleep(0.02)
+                    # A WAL checkpoint advances .db mtime after ACP arrived, leaving row 6 unchanged: must NOT revive row 6.
+                    rdb.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    resume_r.set()
+                    deadline = time.monotonic() + 1.0
+                    while poll_count[0] < 2 and time.monotonic() < deadline:
+                        await asyncio.sleep(0.02)
+                    assert not pump.done() and rt2.retrying is False and rt2.retry_seen is None, (
+                        rt2.retrying, rt2.retry_seen)
+                    assert poll_count[0] >= 2, poll_count
+                    # Now test Case B: poll blocks, ACP arrives, AND a fresh row 7 is written BEFORE poll unblocks.
+                    poll_count[0] = 0
+                    entered_r.clear()
+                    resume_r.clear()
+                    await asyncio.to_thread(entered_r.wait, 2)
+                    await q.put(update({"sessionUpdate": "agent_thought_chunk",
+                                        "content": {"type": "text", "text": "Still alive."}}))
+                    await asyncio.sleep(0.02)
+                    rdb.execute("INSERT INTO steps VALUES (7, 17, ?, ?)",
+                                (b"API error (attempt 1): HTTP 503 No capacity", make_meta(time.time_ns())))
+                    rdb.commit()
+                    await asyncio.sleep(0.02)
+                    resume_r.set()
+                    fresh_ev = await asyncio.wait_for(pump, 2)
+                    assert fresh_ev == {"type": "rook_retry", "active": True, "code": 503, "attempt": 1}, fresh_ev
+                    await q.put(chunk("Done."))
+                    clear_ev = await asyncio.wait_for(reader.__anext__(), 2)
+                    assert clear_ev == {"type": "rook_retry", "active": False}, clear_ev
+                    await q.put(None)
+                    return [m async for m in reader]
+
+                asyncio.run(run_freshness_race())
+            finally:
+                retrying = real_retrying
+            # Stall also clears an active retry before yielding the stalled result.
+            rt.turn(rt_proc, "s", "r3", "Third.", [], False)
+            rt.retrying = True
+            stalled_out = list(rt.stalled(problem=None))
+            assert stalled_out[0] == {"type": "rook_retry", "active": False} and rt.retrying is False, stalled_out
+        finally:
+            RETRY_CHECK_SECONDS, RETRY_POLL_SECONDS = saved_rc, saved_rp
+            rdb.close()
     finally:
         recorded_output, failure, antigravity_home.prompt = real_recorded, real_failure, real_prompt
         machine.Machine.strict = saved_strict
