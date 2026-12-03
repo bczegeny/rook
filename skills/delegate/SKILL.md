@@ -28,7 +28,7 @@ T3 Code runs ⟦owner⟧'s coding agents in projects and threads, on this machin
 
 ## New work
 
-**One request can hold several wishes.** List each wish, and group the wishes by target thread. Send one brief per thread. Say the count aloud, such as "Three things: two to Fable, one to the desktop agent." When you cannot tell a wish from a passing thought, ask once.
+**One request can hold several wishes.** List each wish, and group the wishes by target thread. Send one brief per thread. In each brief, pull all the exact verbatim spoken bits belonging to that target (even if scattered across the turn or earlier turns) and group them cleanly without paraphrasing, keeping other projects' clauses out, as [references/brief.md](references/brief.md) says. Say the count aloud, such as "Three things: two to Fable, one to the desktop agent." When you cannot tell a wish from a passing thought, or cannot separate which words belong to which project, ask once.
 
 **The work list keeps itself.** Rook adds an entry from each send and launch, as [references/work.md](references/work.md) says. Begin the brief of each new piece of work with `New work on Rook's list: <a name of three to six words>.` A follow-up, a correction or an answer goes without it and joins the thread's entry. Answer "what's in flight", "what is everyone doing", "catch me up" and "is it live?" from `/usr/bin/python ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py status` first. Name each item by its project and what it is, and never say a work number aloud.
 

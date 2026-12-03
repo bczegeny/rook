@@ -3601,6 +3601,98 @@ def check_agent():
             rc.pending_turns = {"t-next"}
             rc.show("thinking")
             assert not rc.overlay_last.get("retrying")
+            # Passive duplicate-transcript bleed warning: confirmed sends only, returned thread IDs (never launch
+            # titles), per-request turn scoping across steers, exact quote formats, and starter personality upgrade.
+            dup_events = []
+            rc.log = lambda event, **fields: dup_events.append((event, fields))
+            local_m = watch.machine_for(None)
+            rc.roster = SimpleNamespace(rows={
+                ("t3", local_m, "t-rook"): {"project": "rook"},
+                ("t3", local_m, "t-rook-2"): {"project": "rook"},
+                ("t3", "remote", "t-acme"): {"project": "acme"},
+                ("t3", "remote", "t-acme-2"): {"project": "acme"},
+            })
+            rc.turn_sent_quotes, rc.pending_quote_calls = {}, {}
+            owner = relay.settings.render(OWNER_START)
+            ok_send = json.dumps({"threadId": "t-rook", "messageId": "m-1", "delivery": "started"})
+            short_brief = f'{owner} said: "yes, go ahead on both"'
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send", {"threadId": "t-rook", "message": short_brief}, ok_send, False)
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send",
+                               {"threadId": "t-acme", "environmentId": "remote", "message": short_brief}, ok_send, False)
+            assert not dup_events
+            long_brief = (f'{owner} said: "yes send the retry fix to the architect and then I am ready to test '
+                          'my Google sign-in on acme please"')
+            spaced_brief = (f'{owner} said: "yes  send the retry fix to the architect and then I am ready to test '
+                            'my Google sign-in on acme please"')
+            # Unconfirmed (empty / no messageId / failed) sends create no sighting, and unequal whitespace does not match.
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send", {"threadId": "t-rook", "message": long_brief}, ok_send, False)
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send",
+                               {"threadId": "t-acme", "environmentId": "remote", "message": long_brief}, "", False)
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send",
+                               {"threadId": "t-acme", "environmentId": "remote", "message": long_brief},
+                               json.dumps({"threadId": "t-acme"}), False)
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send",
+                               {"threadId": "t-acme", "environmentId": "remote", "message": long_brief}, "err", True)
+            rc.note_sent_quote("t-1", "mcp__t3__t3_pending_request",
+                               {"action": "respond", "threadId": "t-acme", "environmentId": "remote",
+                                "answers": {"q": long_brief.split('"')[1]}}, json.dumps({"ok": True}), False)
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send",
+                               {"threadId": "t-acme", "environmentId": "remote", "message": spaced_brief}, ok_send, False)
+            assert not dup_events
+            # Steered/overlapping turns in read_stream do not register ambiguous tool calls when len(pending_turns) > 1.
+            rc.latest_turn = "t-steer-2"
+            rc.pending_turns = {"t-1", "t-steer-2"}
+            rc.delegating = {}
+            rc.turn_tools, rc.turn_calls = [], None
+            rc.journal_send = lambda *a, **kw: None
+            rc.journal_write = lambda *a, **kw: None
+            rc.flush_fan = lambda: None
+            rc.hold_names = lambda *a, **kw: None
+            rc.see_call = lambda *a, **kw: None
+
+            async def feed_steered_send():
+                yield {"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+                    {"type": "tool_use", "id": "call-steer", "name": "mcp__t3__t3_thread_send",
+                     "input": {"threadId": "t-acme", "environmentId": "remote", "message": long_brief}}]}}
+
+            rc.harness = SimpleNamespace(read=lambda _stdout: feed_steered_send(), interrupt=lambda _agent: None)
+            asyncio.run(rc.read_stream())
+            assert "call-steer" not in rc.pending_quote_calls
+            # Confirmed launch uses returned threadId (never title) and matches roster project consistently.
+            launch_res = json.dumps({"threadId": "t-rook-2"})
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_launch",
+                               {"title": "SECRET SPOKEN TITLE", "projectId": "proj-uuid-1", "message": long_brief},
+                               launch_res, False)
+            assert len(dup_events) == 1 and dup_events[0][0] == "duplicate_transcript_send", dup_events
+            assert dup_events[0][1]["cross_project"] is False and "SECRET" not in json.dumps(dup_events[0][1]), dup_events
+            assert dup_events[0][1]["targets"] == [f"{local_m}:t-rook", f"{local_m}:t-rook-2"], dup_events
+            # Adding a cross-project 3rd target escalates once; a 4th in the same project does not duplicate again.
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send",
+                               {"threadId": "t-acme", "environmentId": "remote", "message": long_brief}, ok_send, False)
+            rc.note_sent_quote("t-1", "mcp__t3__t3_thread_send",
+                               {"threadId": "t-acme-2", "environmentId": "remote", "message": long_brief}, ok_send, False)
+            assert len(dup_events) == 2 and dup_events[1][1]["cross_project"] is True, dup_events
+            # Documented quote formats: gap-separated spans, said earlier, multiline, pending-answer fallback,
+            # and ignoring non-owner "An agent said:" lines inside Rook's reading.
+            gapped = (f'{owner} said: "first verbatim span for build thread" / "shared constraint on both"\n'
+                      'Rook\'s reading:\nAn agent said: "this is not owner speech and must not be extracted"')
+            assert extract_sent_quotes("mcp__t3__t3_thread_send", {"message": gapped}) == [
+                "first verbatim span for build thread", "shared constraint on both"]
+            multi = f'[1:26 pm] {owner} said earlier: "first line\nsecond line of a longer earlier spoken turn here"'
+            assert extract_sent_quotes("mcp__t3__t3_thread_send", {"message": multi}) == [
+                "first line\nsecond line of a longer earlier spoken turn here"]
+            fb_msg = (f'{owner} answered your question "Which?": go ahead with staging and also check the other '
+                      'service logs please. Carry on from there.')
+            assert extract_sent_quotes("mcp__t3__t3_thread_send", {"message": fb_msg}) == [
+                "go ahead with staging and also check the other service logs please"]
+            # Starter personality upgrade replaces unmodified old defaults and preserves custom user edits.
+            for old_bullet in OLD_TRANSCRIPT_BULLETS:
+                upgraded = upgrade_starter_personality("# Title\n\n" + old_bullet + "\n")
+                assert "scoped to each target" in upgraded and old_bullet not in upgraded, upgraded
+            custom = "- **Send their full words to agents.** Summarize first unless I say verbatim."
+            assert upgrade_starter_personality(custom) == custom
+            rc.interrupt()
+            assert rc.turn_sent_quotes == {} and rc.pending_quote_calls == {}
         finally:
             SKILLS, STATE, AirtypePipeline = real_skills, real_state, real_pipe
     print("Agent choice and fallback: all checks passed.")

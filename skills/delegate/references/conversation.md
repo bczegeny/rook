@@ -34,7 +34,7 @@ The question is ⟦owner⟧'s to answer. Rook carries ⟦his⟧ answer and never
 ### Sending ⟦owner⟧'s answer
 
 1. Call `t3_pending_request` with `action: "respond"`, the same `requestId`, and `answers` set to an object that maps each question's `id` to ⟦his⟧ answer, such as `{"Which greeting?": "Hi"}`.
-2. **⟦His⟧ answer comes first, in ⟦his⟧ words.** Use an option's label when ⟦he⟧ picked one. Otherwise pass ⟦his⟧ words as ⟦he⟧ said them, because free text is accepted.
+2. **⟦His⟧ answer comes first, in ⟦his⟧ words.** Use an option's label when ⟦he⟧ picked one. Otherwise pass ⟦his⟧ exact words as ⟦he⟧ said them, because free text is accepted. When the same spoken turn also carried a wish for another thread or project, pass only the exact words answering this question and keep the other project's words out.
 3. **Context from Rook is optional and comes after,** in the same answer, after a blank line, starting with `Context from Rook, not part of ⟦owner⟧'s answer:`. Add only what helps the thread act on ⟦his⟧ answer: what ⟦he⟧ was looking at, a constraint ⟦he⟧ stated earlier, or a fact you checked. It never changes or softens ⟦his⟧ choice. Example: `{"Which greeting?": "Hi\n\nContext from Rook, not part of ⟦owner⟧'s answer: ⟦Owner⟧ is looking at the sign-in page and wants it short."}`. Tested on 2026-11-21: the thread took "Hi" as the answer and the rest as context.
 4. The thread's turn carries on. Tell ⟦owner⟧ in one sentence that the thread has ⟦his⟧ answer.
 5. When the call fails with a T3 error, call `t3_thread_interrupt` with a `reason` such as "⟦Owner⟧ answered by voice through Rook.", then send `⟦Owner⟧ answered your question "<question>": <⟦his⟧ words>. Carry on from there.` with `mode: "auto"`. A message sent while the question waits does not reach it, so always interrupt first.
@@ -46,7 +46,7 @@ The question is ⟦owner⟧'s to answer. Rook carries ⟦his⟧ answer and never
 
 - **A correction to work in progress**, such as "actually, keep the old colours", goes with `mode: "auto"`. It steers a running turn, and on an idle thread it starts a new turn. `mode: "steer"` fails while a turn is still starting, so prefer `auto`.
 - **A new request for later**, such as "after that, also add tests", also goes with `mode: "auto"`. The agent switches context well and fits it into its plan. Use `mode: "queue"` only when ⟦owner⟧ asks for the request to wait.
-- Quote ⟦owner⟧'s words in both, and say which kind it is: "Correction from ⟦owner⟧" or "Follow-up from ⟦owner⟧".
+- Quote ⟦owner⟧'s exact words for this thread in both (never paraphrased, and keeping other projects' clauses out when one turn spanned multiple targets), and say which kind it is: "Correction from ⟦owner⟧" or "Follow-up from ⟦owner⟧".
 
 ## "How's that going?"
 
