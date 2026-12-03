@@ -352,9 +352,10 @@ def overlap_checks():
         b = request(agy, "B")
         feed(agy, chunk("B's words."), usage)
         c = request(agy, "C")
-        assert agy.quiet() == STALL_SECONDS
         feed(agy, answer(b))
         assert agy.answer == ""
+        feed(agy, chunk("Still B."), usage)  # Words after the fold may predate agy's reading of C: no quiet close.
+        assert agy.spoke_at and agy.quiet() == STALL_SECONDS
         result, = feed(agy, chunk("C."), usage, answer(c))
         assert (result["user_message_uuids"], result["result"]) == (["B", "C"], "C."), result
 
