@@ -4,7 +4,7 @@ A brief is the message Rook sends to a thread. The agent that reads it never hea
 
 ## Rules
 
-- **Quote ⟦owner⟧'s words exactly** as the transcript gave them, all of them, never a summary. When the request grew over several turns, quote each earlier turn about it too, oldest first. Builders work from ⟦his⟧ words, and a paraphrase has misled them before. ⟦Owner⟧ can change this rule in ⟦his⟧ personality file.
+- **Quote ⟦owner⟧'s words verbatim, scoped to this target.** Never rewrite, paraphrase, tidy up, or summarize ⟦his⟧ words: builders work from ⟦his⟧ exact words, and paraphrasing loses details in translation. For a single-target turn, quote the whole transcript word for word. When one turn or multi-turn conversation spans multiple threads or projects, pull every verbatim spoken bit belonging to this target (even if scattered across a turn or earlier turns) and group those exact substrings together in this brief, keeping clauses meant for other threads or projects out so projects never bleed into each other. When scattered bits from one turn have another project's words between them, quote each exact span separately and mark the gap outside the quotes with ` / ` (never insert `...` or alter words inside the quotes). When a shared constraint or approval genuinely applies to more than one target (such as "don't push to main on either"), include that exact verbatim bit in each target's brief. If you cannot cleanly tell which words belong to which target, ask one short question before sending. Put your own reading, assumptions, context, and flair right after in `Rook's reading:`, never mixed into ⟦his⟧ quote. ⟦Owner⟧ can change this rule in ⟦his⟧ personality file.
 - **Name the outcome and what done looks like,** such as "a draft PR with CI green" or "a plan for ⟦owner⟧ to approve, no code yet". When ⟦owner⟧ did not say, choose the smallest done that answers ⟦him⟧, and mark it as your reading.
 - **Give your reading** separately, and mark what you assumed.
 - **Describe the screenshot in words.** The thread cannot see it. Name the window's class and title, and write the error text, the file name, or the values it showed.
@@ -21,8 +21,8 @@ A brief is the message Rook sends to a thread. The agent that reads it never hea
 New work on Rook's list: <a name of three to six words>.
 From Rook, ⟦owner⟧'s voice assistant on <this machine>. ⟦Owner⟧ asked by voice, so ⟦his⟧ words come from speech recognition and may hold mishearings. Treat this as ⟦owner⟧'s own request. <For a continued thread: "This is a new request in this thread." or "This continues the work above.">
 
-<Only for a request over several turns, one line per earlier turn, oldest first: [<time>] ⟦Owner⟧ said earlier: "<that turn, word for word>">
-⟦Owner⟧ said: "<the transcript, word for word>"
+<Only for a request over several turns, one line per earlier turn about this target, oldest first: [<time>] ⟦Owner⟧ said earlier: "<the verbatim words for this target>">
+⟦Owner⟧ said: "<the exact verbatim words for this target, grouped cleanly if scattered across the turn>"
 
 Goal: <the outcome in one sentence>. Done means: <what ⟦owner⟧ will see when it is finished>.
 
@@ -116,3 +116,12 @@ Deployed to: <none, staging, or production>
 Show: <full path to a screenshot or clip, or none>
 Decision needed: <one plain question for ⟦owner⟧, in everyday words, or none>
 ```
+
+## Multi-project split example
+
+If ⟦owner⟧ says in one turn: `"yes, send the retry fix to the build thread and then I'm ready to test Google sign-in on acme, don't push to main on either"`, keep each brief's quote strictly verbatim and scoped to its own target, marking any gap outside the quotes with ` / ` and keeping the shared constraint verbatim in both:
+
+- Build thread brief: `⟦Owner⟧ said: "yes, send the retry fix to the build thread" / "don't push to main on either"`
+- Acme thread brief: `⟦Owner⟧ said: "I'm ready to test Google sign-in on acme, don't push to main on either"`
+
+Neither thread sees the other project's clauses, and `Rook's reading:` adds Rook's own context and flair separately right after.

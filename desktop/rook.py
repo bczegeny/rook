@@ -210,6 +210,61 @@ NO_NOTICES = ("", [], [], [], "")  # A report that tells no owed notices, and cl
 SEND_LOOKUP_SECONDS = 8
 SEND_LOOKUP_MESSAGES = 30
 SEND_TOOLS = ("mcp__t3__t3_thread_send", "mcp__t3__t3_thread_launch", "mcp__t3__t3_pending_request")
+DUPLICATE_QUOTE_MIN_CHARS = 60  # Ignore short shared approvals such as "yes, go ahead" when spotting transcript bleed.
+QUOTE_GAP = re.compile(r'["”][ \t]*/[ \t]*["“]')
+OLD_TRANSCRIPT_BULLETS = (
+    "- **Send their full words to agents.** When you hand work to an agent, send everything they said, as they said it, "
+    "plus your own reading and context. A user who prefers Rook to summarize or translate first can change this entry.",
+    "- **Send their full words to agents.** When you hand work to an agent, send everything they said, as they said it, "
+    "with their earlier turns when the request grew over a conversation, plus your own reading and context. A user who "
+    "prefers Rook to summarize or translate first can change this entry.",
+)
+
+
+def upgrade_starter_personality(text):
+    """Upgrade an unmodified older default full-transcript bullet on load while preserving any user edit."""
+    if not text or not any(old in text for old in OLD_TRANSCRIPT_BULLETS):
+        return text
+    try:
+        starter = (ROOT / "prompts/personality.md").read_text(errors="replace")
+    except OSError:
+        return text
+    replacement = next((line for line in starter.splitlines()
+                        if line.startswith("- **Send their exact words to agents")), None)
+    if not replacement:
+        return text
+    return "\n".join(replacement if line in OLD_TRANSCRIPT_BULLETS else line for line in text.splitlines())
+
+
+def extract_sent_quotes(tool_name, tool_input):
+    """Exact owner spoken quotes carried by a delegated send, launch, or pending-request answer."""
+    if not isinstance(tool_input, dict):
+        return []
+    owner_pat = re.escape(relay.settings.render(OWNER_START))
+    if tool_name in ("mcp__t3__t3_thread_send", "mcp__t3__t3_thread_launch"):
+        body = tool_input.get("message")
+        if not isinstance(body, str):
+            return []
+        said_re = re.compile(
+            rf'^[ \t]*(?:\[[^\n\]]+\][ \t]+)?{owner_pat}[ \t]+said(?: earlier)?:[ \t]*["“](.+?)["”][ \t]*(?=\n|$)',
+            re.M | re.S | re.I,
+        )
+        answered_re = re.compile(
+            rf'^[ \t]*{owner_pat}[ \t]+answered your question ["“][^\n]*?["”]:[ \t]*(.+?)(?:\.[ \t]+Carry on from there\.?)?[ \t]*$',
+            re.M | re.I,
+        )
+        found = []
+        for match in said_re.findall(body):
+            found.extend(part.strip() for part in QUOTE_GAP.split(match))
+        found.extend(match.strip() for match in answered_re.findall(body))
+        return [q for q in found if q]
+    if tool_name == "mcp__t3__t3_pending_request" and tool_input.get("action") == "respond":
+        answers = tool_input.get("answers")
+        if not isinstance(answers, dict):
+            return []
+        return [str(v).split("\n\nContext from Rook", 1)[0].strip()
+                for v in answers.values() if isinstance(v, str) and v.strip()]
+    return []
 # Why mailbox.strike left a named item open, in Rook's next turn.
 STRIKE_MISSES = {"unknown": "no item has that id", "closed already": "it was closed already",
                  "another thread": "it belongs to another thread, and only a send to its own thread or its parent "
@@ -2806,6 +2861,8 @@ class Companion:
         self.overlay = None
         self.overlay_last = {}  # The last state the overlay was told, sent again to a reloaded overlay during a turn.
         self.retrying = False  # True while the harness reports an active HTTP 503 capacity retry.
+        self.turn_sent_quotes = {}  # turn -> quote -> {targets, projects, logged_cross}, for passive bleed logging.
+        self.pending_quote_calls = {}  # tool_use id -> issuing turn id, resolved when tool_result confirms the send.
         self.overlay_reload = None  # A future while relay.py reload overlay waits for the new overlay.
         self.viewing = None  # (path, title) of the file the viewer shows, opened again in a reloaded overlay.
         self.reload_lock = asyncio.Lock()  # One overlay reload at a time.
@@ -3149,6 +3206,55 @@ class Companion:
                     self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
             send(self.overlay, payload)
 
+    def note_sent_quote(self, turn, tool_name, tool_input, result_content, is_error):
+        """Passively log when one request turn sends the exact same long spoken quote to two or more confirmed
+        targets, using returned thread IDs and roster project names so spoken launch titles never enter turns.jsonl."""
+        if not turn or is_error or not isinstance(tool_input, dict):
+            return
+        outcome = send_outcome(tool_name, result_content, is_error)
+        if not outcome or outcome[0] != "landed":
+            return
+        env_id = str(tool_input.get("environmentId") or "").strip()
+        machine = watch.machine_for(env_id or None) or env_id or "local"
+        roster = getattr(self, "roster", None)
+        if tool_name == "mcp__t3__t3_thread_launch":
+            try:
+                data = json.loads(watch.text_of(result_content))
+            except ValueError:
+                return
+            tid = str((data if isinstance(data, dict) else {}).get("threadId") or "").strip()
+        elif tool_name in ("mcp__t3__t3_thread_send", "mcp__t3__t3_pending_request"):
+            tid = str(tool_input.get("threadId") or "").strip()
+        else:
+            return
+        if not tid:
+            return
+        quotes = extract_sent_quotes(tool_name, tool_input)
+        if not quotes:
+            return
+        target = f"{machine}:{tid}"
+        row = roster.rows.get(("t3", machine, tid)) if roster else None
+        project = str((row or {}).get("project") or "").strip()
+        by_turn = self.__dict__.setdefault("turn_sent_quotes", {})
+        seen = by_turn.setdefault(turn, {})
+        for quote in quotes:
+            if len(quote) < DUPLICATE_QUOTE_MIN_CHARS:
+                continue
+            slot = seen.setdefault(quote, {"targets": set(), "projects": set(), "logged": False, "logged_cross": False})
+            slot["targets"].add(target)
+            if project:
+                slot["projects"].add(f"{machine}:{project}")
+            cross = len(slot["projects"]) >= 2
+            if len(slot["targets"]) >= 2 and (not slot["logged"] or (cross and not slot["logged_cross"])):
+                slot["logged"] = True
+                slot["logged_cross"] = slot["logged_cross"] or cross
+                self.log("duplicate_transcript_send",
+                         turn=turn,
+                         targets=sorted(slot["targets"]),
+                         projects=sorted(slot["projects"]),
+                         cross_project=cross,
+                         quote_chars=len(quote))
+
     def log(self, event, **fields):
         row = {"at": datetime.now(timezone.utc).isoformat(), "session": self.session,
                "event": event, **fields}
@@ -3196,7 +3302,7 @@ class Companion:
         self.names_unanswered()  # A new agent numbers its calls afresh: the turn's ledger starts empty.
         style = (ROOT / "prompts/house-style.md").read_text()  # House Style in full; the personality joins its voice.
         try:
-            personality = PERSONALITY.read_text(errors="replace").strip()
+            personality = upgrade_starter_personality(PERSONALITY.read_text(errors="replace").strip())
         except OSError:
             personality = ""
         if len(personality) > PERSONALITY_LIMIT:
@@ -4073,8 +4179,16 @@ class Companion:
                 if completed == [None] and len(self.pending_turns) == 1:
                     completed = list(self.pending_turns)
                     self.pending_turns.clear()
+                if getattr(self, "turn_sent_quotes", None):
+                    for done_turn in completed:
+                        self.turn_sent_quotes.pop(done_turn, None)
+                if getattr(self, "pending_quote_calls", None):
+                    self.pending_quote_calls = {cid: t for cid, t in self.pending_quote_calls.items()
+                                                if t not in completed}
                 if not self.pending_turns:
                     self.retrying = False
+                    self.turn_sent_quotes = {}
+                    self.pending_quote_calls = {}
                 if self.phone and (self.phone.lines or self.phone.draft_timer) and not self.pending_turns:
                     self.phone.turn_ended()
                 answer = message.get("result") or "\n".join(message.get("errors") or [])
@@ -4321,6 +4435,11 @@ class Companion:
                         self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named)
                         if block.get("name") in SEND_TOOLS:
                             self.journal_send(block.get("id"), block.get("name"), block.get("input"))
+                            # Attribute quotes only while a single request is active; overlapping steered/queued
+                            # requests cannot safely disambiguate which turn emitted a given tool call.
+                            if (main_call and len(self.pending_turns) == 1
+                                    and self.latest_turn in self.pending_turns and block.get("id")):
+                                self.__dict__.setdefault("pending_quote_calls", {})[block["id"]] = self.latest_turn
                 for turn in self.pending_turns if calls else ():  # As the names are marked: every turn the run carries.
                     self.journal_write("calls", turn, calls)  # Off the loop, as the names are.
                 self.flush_fan()  # Every send of this message shows at once.
@@ -4356,6 +4475,9 @@ class Companion:
                             self.close_named(named, call, block.get("content"), block.get("is_error"))
                         if roster := getattr(self, "roster", None):  # Stand-ins in the checks may have none.
                             watch.note_tool(roster, *call, block.get("content"), block.get("is_error"))
+                        if (quote_turn := self.__dict__.get("pending_quote_calls", {}).pop(block.get("tool_use_id"), None)) \
+                                and call[0] in SEND_TOOLS:
+                            self.note_sent_quote(quote_turn, *call, block.get("content"), block.get("is_error"))
                         if call[0] in ROSTER_TOOLS:  # Only the roster follows these, and a settle quiets the watch.
                             if (call[0] == "mcp__t3__t3_thread_organize" and not block.get("is_error")
                                     and isinstance(call[1], dict) and call[1].get("action") == "settle"
@@ -4458,6 +4580,8 @@ class Companion:
         # starts a new Claude Code, as a spoken turn does.
         warming, self.warming = self.warming, False
         self.retrying = False
+        self.turn_sent_quotes = {}
+        self.pending_quote_calls = {}
         for waiter in self.waiters.values():
             if not waiter.done():
                 waiter.set_result({"ok": False, "error": STOP_ANSWER if stopped else STALL_ASK if stall
@@ -4803,6 +4927,8 @@ class Companion:
         if getattr(self, "retrying", False):
             self.retrying = False
             self.show(None, retrying=False)
+        self.turn_sent_quotes = {}
+        self.pending_quote_calls = {}
         if self.staged:  # The owner pressed Stop, so the staged scene never shows.
             self.show(None, render={"reveal": self.staged, "drop": True})
             self.staged = None

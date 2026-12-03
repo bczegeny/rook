@@ -218,7 +218,52 @@ def _repeats(title, calls, key_of):
     return f"## {title}\n\n" + "\n".join(lines) + "\n"
 
 
-def _tallies_md(day_rows, week_rows, calls):
+def _duplicate_sends(since, until):
+    """Passive duplicate_transcript_send events from turns.jsonl in [since, until), oldest first."""
+    path = desk.state_dir() / "rook/turns.jsonl"
+    found = []
+    try:
+        with path.open(errors="replace") as handle:
+            for line in handle:
+                if '"duplicate_transcript_send"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("event") != "duplicate_transcript_send":
+                    continue
+                try:
+                    ts = datetime.fromisoformat(str(row.get("at") or "")).timestamp()
+                except (ValueError, TypeError):
+                    continue
+                if since <= ts < until:
+                    found.append((ts, row))
+    except OSError:
+        return []
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def _duplicate_section(day_dups, week_dups):
+    if not day_dups and not week_dups:
+        return "## Duplicate transcript sends across targets\n\n- none\n"
+    lines = [f"- count: window {len(day_dups)}, week before {len(week_dups)}"]
+    for ts, row in day_dups:
+        raw_targets = row.get("targets")
+        targets = len(raw_targets) if isinstance(raw_targets, (list, tuple)) else 0
+        cross = "yes" if row.get("cross_project") else "no"
+        raw_chars = row.get("quote_chars")
+        chars = raw_chars if isinstance(raw_chars, int) and not isinstance(raw_chars, bool) else 0
+        raw_projects = row.get("projects")
+        projects = (", ".join(str(p) for p in raw_projects if p)
+                    if isinstance(raw_projects, (list, tuple)) else "")
+        detail = f" ({projects})" if projects else ""
+        lines.append(f"- {when(ts)}: {targets} targets, cross-project {cross}, {chars} chars{detail}")
+    return "## Duplicate transcript sends across targets\n\n" + "\n".join(lines) + "\n"
+
+
+def _tallies_md(day_rows, week_rows, calls, day_dups=(), week_dups=()):
     def table(title, key_of, sort=None):
         day, week = Counter(), Counter()
         for rows, count in ((day_rows, day), (week_rows, week)):
@@ -237,6 +282,7 @@ def _tallies_md(day_rows, week_rows, calls):
         table("Stops and failures by state and reason",
               lambda r: [f"{r['state']}, reason {r['reason'] or 'none'}"] if r["state"] != "closed" or r["reason"]
               else []),
+        _duplicate_section(day_dups, week_dups),
         "# Repeated calls over the window and the week before it, together\n\n"
         "Only calls since the calls table began are here. Repeated means two or more calls.\n",
         _repeats("Commands run in two or more calls", calls,
@@ -424,9 +470,10 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
             if brief.exists():
                 memory._write_private_atomic(brief, "")
             return False, f"Reflection failed: the journal could not be read ({error}).", ""
+        day_dups, week_dups = _duplicate_sends(start, now), _duplicate_sends(start - WEEK, start)
         memory._write_private_atomic(where / "day.md", _day_md(day_rows, start, now, calls))
         memory._write_private_atomic(where / "week.md", _week_md(week_rows, start - WEEK, start))
-        memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows, calls))
+        memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows, calls, day_dups, week_dups))
         memory._write_private_atomic(where / "work.md", _work_md(start))
         _skills(where / "skills")
         before = _version(brief)
@@ -838,6 +885,26 @@ def check():
     finally:
         reflect.run = real_run
     assert note.endswith("\n\n- Friction: a test item, on 1 turn.") and "a later pass" not in note, note
+
+    # Duplicate transcript sends logged in turns.jsonl surface in tallies.md for reflection.
+    tlog = desk.state_dir() / "rook/turns.jsonl"
+    tlog.parent.mkdir(parents=True, exist_ok=True)
+    dup_at = datetime.fromtimestamp(now - 600).astimezone().isoformat()
+    old_dup_at = datetime.fromtimestamp(now - DAY - 600).astimezone().isoformat()
+    tlog.write_text("\n".join([
+        json.dumps({"at": old_dup_at, "event": "duplicate_transcript_send", "targets": ["a:t1", "b:t2"],
+                    "projects": ["a:p1", "b:p2"], "cross_project": True, "quote_chars": 92}),
+        json.dumps({"at": dup_at, "event": "duplicate_transcript_send", "targets": ["a:t1", "b:t2"],
+                    "projects": ["a:p1", "b:p2"], "cross_project": True, "quote_chars": 118}),
+        json.dumps({"at": dup_at, "event": "duplicate_transcript_send", "targets": 3,
+                    "projects": "bad", "cross_project": False, "quote_chars": "bad"}),
+        "not-json",
+    ]) + "\n")
+    tallies_dups = _tallies_md([], [], {}, _duplicate_sends(now - DAY, now), _duplicate_sends(now - DAY - WEEK, now - DAY))
+    assert "count: window 2, week before 1" in tallies_dups, tallies_dups
+    assert "2 targets, cross-project yes, 118 chars (a:p1, b:p2)" in tallies_dups, tallies_dups
+    assert "0 targets, cross-project no, 0 chars" in tallies_dups, tallies_dups
+    tlog.unlink()
 
     # An unreadable journal ends the pass with a message, and leaves no old brief.
     db.rename(db.with_name("moved.db"))

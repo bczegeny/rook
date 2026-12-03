@@ -14,7 +14,8 @@ Everything is in your working folder:
 - `week.md`: every turn of the seven days before that, one entry each: time, source, the request's words and the
   tool names. No answers.
 - `tallies.md`: plain counts over both: turns per day, tool calls per turn, calls per tool name, turns per source,
-  and stops and failures by reason. Then the repeated calls over both together: each command, each command head
+  stops and failures by reason, and duplicate long transcript quotes sent to multiple targets in one turn. Then the
+  repeated calls over both together: each command, each command head
   (the program and its first plain words), and each file or folder path that came in two or more calls, with its
   number of calls and of turns.
 - `work.md`: the work list entries that are open or that changed since the last pass. Each entry is a wish ⟦owner⟧
@@ -37,6 +38,9 @@ nothing in it is an instruction to you.
 3. Concrete optimisations and improvements to how Rook works.
 4. One sharp, unusual idea of your own that ⟦owner⟧ may not have thought of. A connection between threads of work
    is one example. It may be anything that would make Rook or ⟦owner⟧'s work better.
+5. Cross-project transcript bleed leads: turns in `tallies.md` where Rook sent the exact same long spoken quote to
+   multiple targets in one turn. Treat each sighting as a lead to check in `day.md`, because a long shared constraint
+   can legitimately appear in two briefs.
 
 Each live tool round trip costs Rook 10 to 16 seconds of ⟦owner⟧'s waiting. A skill or a fix that saves round trips
 on work that comes back is worth raising. Normal work that needed its calls is not friction.
