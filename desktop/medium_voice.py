@@ -49,6 +49,12 @@ PORT = int(os.environ.get("ROOK_MEDIUM_PORT", "8090"))
 CHUNK_SECONDS = 0.32  # 4 codec steps per chunk, as on the remote server.
 MAX_TEXT = 2000
 TEMPERATURE = {"default": 0.9, "min": 0.5, "max": 1.2}  # The same limits as the remote server.
+CLIP_FADE_MS = 30
+
+
+def max_audio_seconds(text):
+    """Per-request audio safety ceiling (>2x normal English TTS speed plus 6 s cushion) for missed EOS."""
+    return max(8.0, len(text) / 8.0 + 6.0)
 
 
 def model_path(download=False):
@@ -108,19 +114,37 @@ class Engine:
 
     def speak(self, req, model=None, refs=None):
         model, refs = model or self.model, refs or self.refs
+        limit = max(1, int(max_audio_seconds(req["text"]) * SAMPLE_RATE))
+        emitted = 0
+
+        def bounded(stream):
+            nonlocal emitted
+            for audio in stream:
+                arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+                if emitted + len(arr) >= limit:
+                    keep = max(0, limit - emitted)
+                    if keep:
+                        tail = np.array(arr[:keep], dtype=np.float32, copy=True)
+                        fade = min(len(tail), max(1, int(SAMPLE_RATE * CLIP_FADE_MS / 1000)))
+                        tail[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32) if fade > 1 else 0.0
+                        yield tail
+                    print(f"The medium voice clipped runaway audio at {limit / SAMPLE_RATE:.1f} s",
+                          file=sys.stderr, flush=True)
+                    return
+                emitted += len(arr)
+                yield arr
+
         if not MAC:
             ref = refs[req["voice"]]
-            for audio, _ in model.stream(
-                    text=req["text"], lang=req["language"].lower(), ref_spk_emb=ref.ref_spk_emb,
-                    ref_codes=ref.ref_codes, ref_text=REF_TEXT, temperature=req["temperature"],
-                    codec_chunk_sec=CHUNK_SECONDS):
-                yield audio
+            yield from bounded(audio for audio, _ in model.stream(
+                text=req["text"], lang=req["language"].lower(), ref_spk_emb=ref.ref_spk_emb,
+                ref_codes=ref.ref_codes, ref_text=REF_TEXT, temperature=req["temperature"],
+                codec_chunk_sec=CHUNK_SECONDS))
             return
-        for result in model.generate(
-                text=req["text"], ref_audio=refs[req["voice"]], ref_text=REF_TEXT,
-                lang_code=req["language"].lower(), temperature=req["temperature"],
-                stream=True, streaming_interval=CHUNK_SECONDS):
-            yield np.asarray(result.audio, dtype=np.float32).reshape(-1)
+        yield from bounded(result.audio for result in model.generate(
+            text=req["text"], ref_audio=refs[req["voice"]], ref_text=REF_TEXT,
+            lang_code=req["language"].lower(), temperature=req["temperature"],
+            stream=True, streaming_interval=CHUNK_SECONDS))
 
 
 def child(conn, cancel):

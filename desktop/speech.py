@@ -39,13 +39,16 @@ WARM_TEXT = "Ready."
 # The medium voice server takes at most this many characters per request.
 TEXT_LIMIT = 2000
 # Packed medium voice requests stay at or under this many characters. Measured 2026-12-02 on the medium voice in
-# English: an 80-clip benchmark, each clip checked by its trailing waveform energy and a local recogniser.
-# 550 characters: 20 of 20 clean. 600: 19 of 20 clean, with one short burst after the trailing silence at 599
-# characters and no missing words. 650: 20 of 20 clean. 700: 19 of 20 clean, with one abrupt cut during a trailing
-# burst after the sentence and no missing words. 600 failed once, so the limit is 550.
-# The local server's backends (qwentts.cpp, mlx-audio) stop at 2,048 codec steps, about 160 s, far above 550
-# characters (about 27 s); their early ends were not measured.
-PACK_LIMIT = 550
+# English: an 80-clip benchmark saw 550 clean (20/20) and one trailing burst at 599 (19/20). On 2026-12-03 a live
+# 538-character packed chunk at temperature 1.02 missed EOS and ran to the 2,048-step (~170 s) server ceiling, so
+# the pack limit is 500 with clause splitting for single sentences over 500 and a per-piece PCM ceiling below.
+PACK_LIMIT = 500
+# Generous per-piece raw PCM safety ceiling (>2x normal English TTS speed of ~15-18 chars/s plus a 6 s cushion)
+# so a missed EOS can never ramble for minutes while slow or dramatic delivery is never clipped.
+PIECE_CHARS_PER_SECOND = 8.0
+PIECE_EXTRA_SECONDS = 6.0
+PIECE_MIN_SECONDS = 8.0
+CLIP_FADE_MS = 30
 # Pitch-preserving tempo filter for the medium voice when speed is not 50 (1.0x).
 FFMPEG = desk.ffmpeg_exe()
 # The band where Qwen speech stays clean.
@@ -379,21 +382,65 @@ def load(args):
     return model.sample_rate, generate
 
 
+def max_piece_seconds(text):
+    """Per-piece raw PCM safety ceiling in seconds for medium voice text."""
+    return max(PIECE_MIN_SECONDS, len(text) / PIECE_CHARS_PER_SECOND + PIECE_EXTRA_SECONDS)
+
+
+def fade_out_pcm(audio, sample_rate, ms=CLIP_FADE_MS):
+    """Apply a short linear fade-out to the tail of s16le mono PCM so a clipped runaway stream ends cleanly."""
+    if not audio or len(audio) < 2:
+        return audio
+    n_samples = len(audio) // 2
+    fade = min(n_samples, max(1, int(sample_rate * ms / 1000)))
+    samples = list(struct.unpack(f"<{n_samples}h", audio[:n_samples * 2]))
+    start = n_samples - fade
+    for i in range(fade):
+        scale = (fade - 1 - i) / fade if fade > 1 else 0.0
+        samples[start + i] = int(round(samples[start + i] * scale))
+    return struct.pack(f"<{n_samples}h", *samples)
+
+
+def _split_long_piece(piece, cap):
+    """Split a single sentence longer than cap into chunks <= cap, preferring clause punctuation over bare spaces."""
+    parts = []
+    while len(piece) > cap:
+        window = piece[:cap + 1]
+        cut = -1
+        for sep in (", ", "; ", ": ", " - "):
+            pos = window.rfind(sep)
+            if pos >= cap // 2:
+                cut = max(cut, pos + len(sep.rstrip()))
+        if cut < 0:
+            for sep in (", ", "; ", ": ", " - "):
+                pos = window.rfind(sep)
+                if pos > 0:
+                    cut = max(cut, pos + len(sep.rstrip()))
+        if cut < 0:
+            pos = window.rfind(" ")
+            cut = pos if pos > 0 else cap
+        head = piece[:cut].rstrip()
+        if head:
+            parts.append(head)
+        piece = piece[cut:].lstrip()
+    if piece:
+        parts.append(piece)
+    return parts
+
+
 def pieces(text, limit=TEXT_LIMIT, pack=PACK_LIMIT, first_alone=True):
     """Split text into medium voice requests: the first sentence alone, so the first sound comes fast, then whole
     sentences packed greedily up to pack characters, so the voice keeps one flow across them. A sentence that would
-    pass pack starts the next piece. A sentence over limit characters splits at a space. One request per sentence
-    made a reply choppy, and past about 600 characters a request can end abruptly (see PACK_LIMIT). A continuation,
-    whose first sentence was already spoken as its own item, packs from its first sentence (first_alone False)."""
+    pass pack starts the next piece. A single sentence longer than min(limit, pack) splits at a clause boundary or
+    space so run-on sentences never bypass the pack limit. A continuation, whose first sentence was already spoken as
+    its own item, packs from its first sentence (first_alone False)."""
+    cap = max(1, min(limit, pack))
     out = []
-    for piece in re.split(r"(?<=[.!?])\s+", text.strip()):
-        while len(piece) > limit:  # One sentence over the limit.
-            cut = piece.rfind(" ", 0, limit + 1)
-            cut = cut if cut > 0 else limit
-            out.append(piece[:cut])
-            piece = piece[cut:].lstrip()
-        if piece:
-            if len(out) > first_alone and len(out[-1]) + 1 + len(piece) <= pack:
+    for sentence in re.split(r"(?<=[.!?])\s+", text.strip()):
+        if not sentence:
+            continue
+        for piece in _split_long_piece(sentence, cap):
+            if len(out) > first_alone and len(out[-1]) + 1 + len(piece) <= cap:
                 out[-1] += " " + piece
             else:
                 out.append(piece)
@@ -561,6 +608,8 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                     return
                 connection = connect(server.hostname, port,
                                      timeout=STALL_SECONDS if started or got_audio else first_audio)
+                answer = None
+                clipped = False
                 try:
                     payload = {"text": piece, "voice": voices.get("voice_medium") or voice, "language": "English"}
                     if (limits := temp_range) is not None:
@@ -591,6 +640,8 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                     if not fmt or fmt[0] not in (1, 0xFFFE) or (fmt[1], fmt[2], fmt[5]) != (1, sample_rate, 16):
                         raise ValueError(f"the server sent audio as {fmt}, not {sample_rate} Hz mono 16-bit")
                     odd = b""
+                    piece_bytes = 0
+                    max_bytes = max(2, int(max_piece_seconds(piece) * sample_rate) * 2)
                     while not (stop.is_set() or abort.is_set()) and not answer.isclosed():
                         wait()
                         audio = answer.read1(8192)
@@ -605,9 +656,23 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                                       file=sys.stderr, flush=True)
                                 sent = None
                             got_audio = True
+                            if piece_bytes + len(audio) >= max_bytes:
+                                keep = max(0, max_bytes - piece_bytes)
+                                keep -= keep % 2
+                                if keep:
+                                    yield fade_out_pcm(audio[:keep], sample_rate)
+                                clipped = True
+                                print(f"Medium voice request {rid}: clipped runaway audio at "
+                                      f"{max_bytes / (2 * sample_rate):.1f} s", file=sys.stderr, flush=True)
+                                break
+                            piece_bytes += len(audio)
                             yield audio
                 finally:
                     generate.last_request = time.monotonic()
+                    if clipped:
+                        shutdown_sock()
+                    if answer is not None:
+                        answer.close()
                     conn, connection, sock = connection, None, None
                     if conn:
                         conn.close()
@@ -932,15 +997,75 @@ def check_words():
         # The first sentence goes alone; the rest pack whole up to PACK_LIMIT, and the sentence past it starts anew.
         assert b"".join(gen("Done: the list is in. It landed.", threading.Event()))
         assert med_seen[-2:] == ["Done: the list is in.", "It landed."], med_seen[-2:]
-        s = [f"Sentence {i} " + "word " * 18 + "ends." for i in range(9)]  # 106 characters: 5 fit in 550.
+        s = [f"Sentence {i} " + "word " * 18 + "ends." for i in range(9)]  # 106 characters: 4 fit in 500.
         assert b"".join(gen(" ".join(s), threading.Event()))
-        assert med_seen[-3:] == [s[0], " ".join(s[1:6]), " ".join(s[6:])], med_seen[-3:]
+        assert med_seen[-3:] == [s[0], " ".join(s[1:5]), " ".join(s[5:9])], med_seen[-3:]
         assert pieces(" ".join(s)) == med_seen[-3:] and all(len(p) <= PACK_LIMIT for p in med_seen[-3:])
         # A streamed continuation, whose first sentence was already its own item, packs from its first sentence.
         assert b"".join(gen(" ".join(s), threading.Event(), {"packed": True}))
-        assert med_seen[-2:] == [" ".join(s[0:5]), " ".join(s[5:9])], med_seen[-2:]
+        assert med_seen[-3:] == [" ".join(s[0:4]), " ".join(s[4:8]), s[8]], med_seen[-3:]
+        # Single long sentences over PACK_LIMIT split cleanly at clause punctuation first, then spaces.
+        clause_sent = ("First long clause " + "word " * 60).rstrip() + ", " + ("second long clause " + "word " * 60).rstrip() + "."
+        split_clauses = pieces(clause_sent)
+        assert len(split_clauses) == 2 and all(len(p) <= PACK_LIMIT for p in split_clauses), split_clauses
+        assert split_clauses[0].endswith(",") and split_clauses[1].startswith("second long clause"), split_clauses
         long = "word " * 450 + "end."
-        assert pieces(f"Hi. {long} Bye.") == ["Hi.", long[:2000].rstrip(), long[2000:].strip() + " Bye."]
+        long_pieces = pieces(f"Hi. {long} Bye.")
+        assert long_pieces[0] == "Hi." and all(len(p) <= PACK_LIMIT for p in long_pieces), long_pieces
+        assert " ".join(long_pieces) == f"Hi. {long} Bye."
+        # Runaway stream exceeding max_piece_seconds is clipped cleanly with a fade-out and closes its response
+        # socket immediately so a locked streaming server releases and serves the next piece without timing out.
+        stream_lock = threading.Lock()
+        stream_mode = [False]
+        runaway_disconnected = [False]
+        orig_do_post = Handler.do_POST
+
+        def do_post_runaway(self):
+            if not stream_mode[0] or self.path != "/tts":
+                return orig_do_post(self)
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            txt = json.loads(raw)["text"]
+            med_seen.append(txt)
+            with stream_lock:
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.end_headers()
+                hdr = (b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt "
+                       + struct.pack("<IHHIIHH", 16, 1, 1, 24000, 48000, 2, 16)
+                       + b"data" + struct.pack("<I", 0xFFFFFFFF))
+                self.wfile.write(hdr)
+                self.wfile.flush()
+                if txt == "Runaway.":
+                    chunk = struct.pack("<h", 12000) * 4000
+                    for _ in range(400):  # Streams 4 s unless the client closes its response socket early.
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except OSError:
+                            runaway_disconnected[0] = True
+                            break
+                        time.sleep(0.01)
+                else:
+                    self.wfile.write(struct.pack("<h", 5000) * 600)
+                    self.wfile.flush()
+
+        saved_max = max_piece_seconds
+        try:
+            Handler.do_POST = do_post_runaway
+            stream_mode[0] = True
+            globals()["max_piece_seconds"] = lambda _t: 0.05  # 1200 samples = 2400 bytes
+            began_clip = time.monotonic()
+            clipped = b"".join(gen("Runaway. Next line.", threading.Event()))
+            elapsed_clip = time.monotonic() - began_clip
+            assert runaway_disconnected[0] is True and elapsed_clip < 1.0, (runaway_disconnected[0], elapsed_clip)
+            assert med_seen[-2:] == ["Runaway.", "Next line."], med_seen[-2:]
+            assert len(clipped) == 2400 + 1200, len(clipped)
+            tail_samples = struct.unpack("<4h", clipped[2400 - 8:2400])
+            assert tail_samples[-1] == 0 and abs(tail_samples[0]) < 12000, tail_samples
+        finally:
+            stream_mode[0] = False
+            Handler.do_POST = orig_do_post
+            globals()["max_piece_seconds"] = saved_max
         # Each speech item, such as the text between two {step N} marks, is its own call: items never merge.
         assert b"".join(gen("Step one. Its note.", threading.Event()))
         assert b"".join(gen("Step two. Its note.", threading.Event()))
