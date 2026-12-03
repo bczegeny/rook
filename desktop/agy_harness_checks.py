@@ -226,7 +226,46 @@ def overlap_checks():
         assert not feed(agy, done("t2"), answer(a))  # B's command ends and its wake begins; then A's late answer.
         c = request(agy, "C")
         feed(agy, chunk("B's wake."), usage)
-        assert agy.open == [c] and agy.quiet() == STALL_SECONDS
+        assert agy.open == [c] and agy.spoke_at and agy.quiet() == STALL_SECONDS
+
+    def held_wake_over():  # A held turn whose wake spoke leaves no wake: the next prompt is lone.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, tool("t1"), answer(a))
+        assert agy.held
+        ended = feed(agy, done("t1"), chunk("Done."), usage)
+        assert [r["user_message_uuids"] for r in ended] == [["A"]] and not agy.held
+        request(agy, "B")
+        feed(agy, chunk("B."), usage)  # agy speaks to B and never answers it.
+        assert agy.spoke_at and agy.quiet() == HELD_QUIET_SECONDS
+        result = silence(agy, 0.1, 5)
+        assert (result["user_message_uuids"], result["result"]) == (["B"], "B."), result
+
+    def quiet_release_keeps_wake():  # A hold released in silence may still wake: its late words never join B's answer.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        feed(agy, tool("t1"), answer(a), done("t1"))
+        assert silence(agy, 0.1, 5)["user_message_uuids"] == ["A"] and not agy.held and agy.woken
+        b = request(agy, "B")
+        feed(agy, chunk("A's wake."), usage)
+        assert agy.open == [b] and agy.spoke_at and agy.quiet() == STALL_SECONDS
+        result, = feed(agy, chunk("B's answer."), usage, answer(b))
+        assert (result["user_message_uuids"], result["result"]) == (["B"], "B's answer."), result
+
+    def held_wake_due():  # A new request or a stop ends a held turn whose wake is still due: B is not lone.
+        for form in ("request", "stop"):
+            agy, _ = fresh()
+            a = request(agy, "A")
+            feed(agy, tool("t1"), answer(a), done("t1"))  # The command ended; its wake has said nothing yet.
+            if form == "stop":
+                agy.interrupt(agy.process)
+                list(agy.flush())
+                agy.stale_until = 0
+            b = request(agy, "B")
+            list(agy.flush())
+            assert agy.woken, form  # The release kept the mark: the wake is still due.
+            feed(agy, chunk("A's wake."), usage)
+            assert agy.open == [b] and agy.spoke_at and agy.quiet() == STALL_SECONDS, form
 
     def silent_steer_keeps_heard():  # A steer on a turn agy never spoke in: Rook's first-output test still fires.
         agy, _ = fresh()
@@ -280,10 +319,75 @@ def overlap_checks():
         result, = feed(agy, done("t1"), chunk(" Finished."), usage)
         assert result["result"] == "Waiting. Finished.", result
 
+    def stall_then_lone():  # A stalled prompt agy never answers leaves no debt: each next lone prompt closes quietly.
+        agy, sent = fresh()
+        request(agy, "A")
+        list(agy.stalled(problem=None))
+        agy.stale_until = 0
+        for uuid in ("B", "C"):
+            request(agy, uuid)
+            feed(agy, chunk(f"{uuid}."), usage)
+            assert agy.quiet() == HELD_QUIET_SECONDS, uuid
+            result = silence(agy, 0.1, 5)
+            assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) == (
+                [uuid], f"{uuid}.", "completed"), result
+        assert [m.get("method") for m in sent].count("session/cancel") == 1
+
+    def stall_after_tool_end_lone():  # A stall after a tool ended leaves no wake mark: the next prompt is lone.
+        agy, _ = fresh()
+        request(agy, "A")
+        feed(agy, tool("t1"), done("t1"))
+        list(agy.stalled(problem=None))
+        agy.stale_until = 0
+        assert not agy.woken
+        request(agy, "B")
+        feed(agy, chunk("B."), usage)
+        assert agy.quiet() == HELD_QUIET_SECONDS
+
+    def steer_after_stall():  # After a stall, a steer on a spoken B waits for agy's answers, and C ends with its words.
+        agy, _ = fresh()
+        request(agy, "A")
+        list(agy.stalled(problem=None))
+        agy.stale_until = 0
+        b = request(agy, "B")
+        feed(agy, chunk("B's words."), usage)
+        c = request(agy, "C")
+        feed(agy, answer(b))
+        assert agy.answer == ""
+        feed(agy, chunk("Still B."), usage)  # Words after the fold may predate agy's reading of C: no quiet close.
+        assert agy.spoke_at and agy.quiet() == STALL_SECONDS
+        result, = feed(agy, chunk("C."), usage, answer(c))
+        assert (result["user_message_uuids"], result["result"]) == (["B", "C"], "C."), result
+
+    def cancel_answer_bounds_words():  # A stalled prompt's late words, then its cancelled answer: B keeps none of them.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        list(agy.stalled(problem=None))
+        agy.stale_until = 0
+        b = request(agy, "B")
+        feed(agy, chunk("A's late words."), usage)
+        feed(agy, answer(a, "cancelled"))
+        assert agy.open == [b] and agy.answer == "" and not agy.spoke_at
+
+    def late_answer_cuts_older_words():  # A quietly closed prompt's late answer cuts its words from the open B.
+        for form in ("words", "wake"):
+            agy, _ = fresh()
+            a = request(agy, "A")
+            feed(agy, *((tool("t1"),) if form == "wake" else ()), chunk("A."), usage)
+            silence(agy, 0.1, 5)
+            request(agy, "B")
+            if form == "words":
+                feed(agy, chunk("A's late words."), usage, answer(a))
+            else:
+                feed(agy, done("t1"), chunk("t1 finished."), usage, answer(a))
+            assert agy.answer == "" and not agy.spoke_at, form
+
     return (steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
             stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lost_answer,
-            quiet_close_then_lone, late_answer_mid_wake, silent_steer_keeps_heard, spoken_steer_restarts_once,
-            held_settles_older, late_text_arms_nothing, lone_held_keeps_steps)
+            quiet_close_then_lone, late_answer_mid_wake, held_wake_over, quiet_release_keeps_wake, held_wake_due,
+            silent_steer_keeps_heard, spoken_steer_restarts_once, held_settles_older, late_text_arms_nothing,
+            lone_held_keeps_steps, stall_then_lone, stall_after_tool_end_lone, steer_after_stall,
+            cancel_answer_bounds_words, late_answer_cuts_older_words)
 
 
 def check():
@@ -741,10 +845,7 @@ def check():
     assert [m["user_message_uuids"] for m in agy.flush() if m["type"] == "result"] == [["stopped-held"]]
     assert not agy.held and not agy.open and agy.declined is None
     agy.stale_until = 0
-    # No answer came since the held turns' commands ended, so their wakes may still speak. A plain answer ends them,
-    # and the next prompt is lone.
-    agy.turn(process, "s", "plain", "Hi.", [], False)
-    out({"id": agy.open[-1], "result": {"stopReason": "end_turn"}})
+    # The "wake" held turn ended when its wake spoke, so it leaves no wake mark, and the next prompt is lone.
     assert not agy.woken
     # 2026-11-27: a command agy put in the background kept its session busy, so agy spoke but never answered the prompt
     # or the steered ones after it. Once agy has spoken and is quiet for HELD_QUIET_SECONDS, a lone turn ends with its
