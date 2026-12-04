@@ -698,6 +698,204 @@ class _Linux:
         os._exit(code)
 
 
+_MAC_AUDIO_LIBS = {}
+_MAC_UNKNOWN_PROPERTY = 0x77686F3F  # 'who?' (kAudioHardwareUnknownPropertyError)
+_MAC_BAD_PROP_SIZE = 0x2173697A  # '!siz' (kAudioHardwareBadPropertySizeError)
+
+
+def _mac_fourcc(code):
+    import struct
+    return struct.unpack(">I", code.encode("ascii"))[0]
+
+
+def _mac_load_libs():
+    """Load and bind CoreAudio and CoreMediaIO with explicit ctypes argtypes/restype."""
+    import ctypes
+    from ctypes import c_int32, c_uint32, c_void_p
+
+    if "ca" not in _MAC_AUDIO_LIBS:
+        ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        ca.AudioObjectGetPropertyDataSize.argtypes = [c_uint32, c_void_p, c_uint32, c_void_p, c_void_p]
+        ca.AudioObjectGetPropertyDataSize.restype = c_int32
+        ca.AudioObjectGetPropertyData.argtypes = [c_uint32, c_void_p, c_uint32, c_void_p, c_void_p, c_void_p]
+        ca.AudioObjectGetPropertyData.restype = c_int32
+        _MAC_AUDIO_LIBS["ca"] = ca
+    if "cmio" not in _MAC_AUDIO_LIBS:
+        cmio = ctypes.CDLL("/System/Library/Frameworks/CoreMediaIO.framework/CoreMediaIO")
+        cmio.CMIOObjectGetPropertyDataSize.argtypes = [c_uint32, c_void_p, c_uint32, c_void_p, c_void_p]
+        cmio.CMIOObjectGetPropertyDataSize.restype = c_int32
+        cmio.CMIOObjectGetPropertyData.argtypes = [c_uint32, c_void_p, c_uint32, c_void_p, c_uint32, c_void_p, c_void_p]
+        cmio.CMIOObjectGetPropertyData.restype = c_int32
+        _MAC_AUDIO_LIBS["cmio"] = cmio
+    return _MAC_AUDIO_LIBS["ca"], _MAC_AUDIO_LIBS["cmio"]
+
+
+def _mac_pid_commands(pids, timeout=0.4):
+    """Resolve full command lines for a list of PIDs in one bounded ps call. Returns {pid: cmdline}."""
+    import subprocess
+    if not pids:
+        return {}
+    pid_arg = ",".join(str(int(p)) for p in pids)
+    try:
+        done = subprocess.run(["/bin/ps", "-p", pid_arg, "-o", "pid=,command="],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for line in done.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out[int(parts[0])] = parts[1].strip()
+    return out
+
+
+def _mac_filter_mic_apps(entries, ignore_raw="", own_pid=None):
+    """Filter (pid, command_line) pairs of processes capturing macOS mic input into Linux-compatible caller dicts
+    {name, pid, binary}. Drops Rook's own PID and any comma-separated case-insensitive substrings in ignore_raw."""
+    own = os.getpid() if own_pid is None else own_pid
+    ignores = [part.strip().lower() for part in (ignore_raw or "").split(",") if part.strip()]
+    callers = []
+    for pid, cmd in entries:
+        if pid is not None and pid == own:
+            continue
+        low = (cmd or "").lower()
+        if any(tok in low for tok in ignores):
+            continue
+        exe = (cmd.split()[0] if cmd else "")
+        label = Path(exe).name if exe else (f"pid:{pid}" if pid is not None else "microphone")
+        callers.append({"name": label, "pid": str(pid) if pid is not None else None, "binary": label})
+    return callers
+
+
+def _mac_audio_u32_list(ca, obj_id, addr):
+    """Read a uint32 CoreAudio property array, retrying once if it grows between Size and Data, and slicing to the
+    returned byte count so a shrinking list never yields trailing zero IDs. Returns list[int], 'unsupported', or None."""
+    from ctypes import c_uint32, byref
+
+    for _attempt in range(2):
+        size = c_uint32(0)
+        rc = ca.AudioObjectGetPropertyDataSize(obj_id, byref(addr), 0, None, byref(size))
+        if rc == _MAC_UNKNOWN_PROPERTY:
+            return "unsupported"
+        if rc != 0:
+            return None
+        if size.value == 0:
+            return []
+        alloc_count = size.value // 4
+        buf = (c_uint32 * alloc_count)()
+        rc = ca.AudioObjectGetPropertyData(obj_id, byref(addr), 0, None, byref(size), buf)
+        if rc == _MAC_BAD_PROP_SIZE:
+            continue
+        if rc != 0:
+            return None
+        actual_count = min(alloc_count, size.value // 4)
+        return [buf[i] for i in range(actual_count)]
+    return None
+
+
+def _mac_input_device_running(ca):
+    """Fallback for macOS 14.0/14.1 where kAudioHardwarePropertyProcessObjectList (prs#) is unavailable: check whether
+    any CoreAudio device with input streams is running somewhere. Returns list[dict] or None on error."""
+    import ctypes
+    from ctypes import c_uint32, byref
+
+    class _Addr(ctypes.Structure):
+        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+
+    devs = _mac_audio_u32_list(ca, 1, _Addr(_mac_fourcc("dev#"), _mac_fourcc("glob"), 0))
+    if not isinstance(devs, list):
+        return None
+    in_streams = _Addr(_mac_fourcc("stm#"), _mac_fourcc("inpt"), 0)
+    running_addr = _Addr(_mac_fourcc("gone"), _mac_fourcc("inpt"), 0)
+    for dev in devs:
+        ssize = c_uint32(0)
+        if ca.AudioObjectGetPropertyDataSize(dev, byref(in_streams), 0, None, byref(ssize)) != 0 or ssize.value == 0:
+            continue
+        rval, rsize = c_uint32(0), c_uint32(4)
+        if ca.AudioObjectGetPropertyData(dev, byref(running_addr), 0, None, byref(rsize), byref(rval)) == 0 and rval.value:
+            return _mac_filter_mic_apps([(None, "microphone")], os.environ.get("ROOK_MIC_IGNORE", ""))
+    return []
+
+
+def _mac_mic_apps(timeout=0.4):
+    """Return structured caller dicts for non-ignored processes capturing macOS CoreAudio mic input, [] when idle,
+    or None when the query fails."""
+    import ctypes
+    from ctypes import c_int32, c_uint32, byref
+
+    class _Addr(ctypes.Structure):
+        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+
+    try:
+        ca, _ = _mac_load_libs()
+        procs = _mac_audio_u32_list(ca, 1, _Addr(_mac_fourcc("prs#"), _mac_fourcc("glob"), 0))
+        if procs == "unsupported":
+            return _mac_input_device_running(ca)
+        if procs is None:
+            return None
+        running_addr = _Addr(_mac_fourcc("piri"), _mac_fourcc("glob"), 0)
+        pid_addr = _Addr(_mac_fourcc("ppid"), _mac_fourcc("glob"), 0)
+        own_pid = os.getpid()
+        active_pids = []
+        unknown_count = 0
+        for po in procs:
+            rin, rs = c_uint32(0), c_uint32(4)
+            if ca.AudioObjectGetPropertyData(po, byref(running_addr), 0, None, byref(rs), byref(rin)) != 0 or not rin.value:
+                continue
+            pid, ps = c_int32(0), c_uint32(4)
+            if ca.AudioObjectGetPropertyData(po, byref(pid_addr), 0, None, byref(ps), byref(pid)) != 0:
+                unknown_count += 1
+                continue
+            if pid.value == own_pid:
+                continue
+            active_pids.append(pid.value)
+        cmds = _mac_pid_commands(active_pids, timeout=timeout)
+        entries = [(pid, cmds.get(pid, "")) for pid in active_pids] + [(None, "")] * unknown_count
+        return _mac_filter_mic_apps(entries, os.environ.get("ROOK_MIC_IGNORE", ""), own_pid=own_pid)
+    except (OSError, AttributeError):
+        return None
+
+
+def _mac_camera_active():
+    """Return True when any macOS CoreMediaIO camera device is running, False when idle, or None on query error."""
+    import ctypes
+    from ctypes import c_uint32, byref
+
+    class _Addr(ctypes.Structure):
+        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+
+    try:
+        _, cmio = _mac_load_libs()
+        addr = _Addr(_mac_fourcc("dev#"), _mac_fourcc("glob"), 0)
+        devs = None
+        for _attempt in range(2):
+            size = c_uint32(0)
+            if cmio.CMIOObjectGetPropertyDataSize(1, byref(addr), 0, None, byref(size)) != 0:
+                return None
+            if size.value == 0:
+                return False
+            alloc_count = size.value // 4
+            buf = (c_uint32 * alloc_count)()
+            used = c_uint32(0)
+            rc = cmio.CMIOObjectGetPropertyData(1, byref(addr), 0, None, size.value, byref(used), buf)
+            if rc == _MAC_BAD_PROP_SIZE:
+                continue
+            if rc != 0:
+                return None
+            devs = [buf[i] for i in range(min(alloc_count, used.value // 4))]
+            break
+        if devs is None:
+            return None
+        running_addr = _Addr(_mac_fourcc("gone"), _mac_fourcc("glob"), 0)
+        for dev in devs:
+            rval, rsize = c_uint32(0), c_uint32(0)
+            if cmio.CMIOObjectGetPropertyData(dev, byref(running_addr), 0, None, 4, byref(rsize), byref(rval)) == 0 and rval.value:
+                return True
+        return False
+    except (OSError, AttributeError):
+        return None
+
+
 class _Mac(_Linux):
     supports_overlay = False
     supports_capture = False
@@ -795,7 +993,16 @@ class _Mac(_Linux):
         return []
 
     def microphone_busy(self, timeout=0.4):
-        return []
+        """Return active macOS call blockers as Linux-compatible caller dicts ({name, pid, binary}), [] when idle,
+        or None when either probe fails (which hush paths treat as busy)."""
+        mics = _mac_mic_apps(timeout=timeout)
+        cam = _mac_camera_active()
+        if mics is None or cam is None:
+            return None
+        busy = list(mics)
+        if cam:
+            busy.append({"name": "camera", "pid": None, "binary": "camera"})
+        return busy
 
     sound_settings = "System Settings, Sound, Input"
 
@@ -1885,7 +2092,35 @@ def _check():
                 "hyprland": False, "overlay": False, "capture": False, "grim": False,
             }
             assert mac.stage_command() is None
-            assert not mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() == [] and mac.microphone_busy() == []
+            assert not mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() == []
+            # Verify macOS microphone_busy matches Linux caller-dict / None-on-error contract and ROOK_MIC_IGNORE.
+            orig_mic, orig_cam = _mac_mic_apps, _mac_camera_active
+            try:
+                globals()["_mac_mic_apps"] = lambda timeout=0.4: []
+                globals()["_mac_camera_active"] = lambda: False
+                assert mac.microphone_busy() == []
+                globals()["_mac_mic_apps"] = lambda timeout=0.4: [{"name": "Google Chrome", "pid": "101", "binary": "Google Chrome"}]
+                assert mac.microphone_busy() == [{"name": "Google Chrome", "pid": "101", "binary": "Google Chrome"}]
+                globals()["_mac_camera_active"] = lambda: True
+                assert mac.microphone_busy() == [
+                    {"name": "Google Chrome", "pid": "101", "binary": "Google Chrome"},
+                    {"name": "camera", "pid": None, "binary": "camera"},
+                ]
+                globals()["_mac_mic_apps"] = lambda timeout=0.4: []
+                assert mac.microphone_busy() == [{"name": "camera", "pid": None, "binary": "camera"}]
+                globals()["_mac_mic_apps"] = lambda timeout=0.4: None
+                assert mac.microphone_busy() is None
+                globals()["_mac_mic_apps"] = lambda timeout=0.4: []
+                globals()["_mac_camera_active"] = lambda: None
+                assert mac.microphone_busy() is None
+            finally:
+                globals()["_mac_mic_apps"] = orig_mic
+                globals()["_mac_camera_active"] = orig_cam
+            assert _mac_filter_mic_apps([(os.getpid(), "/usr/bin/python3"), (4242, "/Applications/Zoom.app/zoom.us"),
+                                         (4243, "/Users/me/dictation-helper/python3")],
+                                        ignore_raw="dictation-helper") == [
+                {"name": "zoom.us", "pid": "4242", "binary": "zoom.us"},
+            ]
             assert mac.mpris_call("org.mpris.MediaPlayer2.test", "Pause") == (False, NOT_YET)
             assert mac.set_sink_input_volume(1, [65536]) == (False, NOT_YET)
             assert mac.hyprland_json("activewindow") is None
