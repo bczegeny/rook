@@ -191,7 +191,7 @@ def needs_summary(label, kind=None, thread=None):
     return f"{label} has {what} waiting in {place(thread)}."
 
 
-def needs_detail(count, machine, thread, kind=None, waited=None, report=None):
+def needs_detail(count, machine, thread, kind=None, waited=None, report=None, approval=None):
     """What a waiting thread entails, from what its thread row and last message give."""
     count = count if isinstance(count, int) and count > 0 else 1
     lines = [f"{count} {'request waits' if count == 1 else 'requests wait'} in {place(thread)}, in thread {thread} on "
@@ -200,17 +200,23 @@ def needs_detail(count, machine, thread, kind=None, waited=None, report=None):
                  kind, "The thread row does not say whether it is a question or an approval.")]
     if waited:
         lines.append(f"The thread was {waited}.")
+    clean_approval = " ".join(str(approval or "").split())
+    if clean_approval:
+        lines.append(f"Permission requested: {clean_approval}")
     if report:
         lines.append(f"Its last message: {report}")
     return "\n".join(lines)
 
 
 def _needs_parts(detail):
-    """(how long ago the thread was updated, its last message) from a needs_detail text, each None when absent."""
+    """(how long ago the thread was updated, its last message, approval text) from a needs_detail text."""
     text = detail or ""
     waited = re.search(r"^The thread was (.+)\.$", text, re.M)
+    approval = re.search(r"^Permission requested: (.+)$", text, re.M)
     at = text.find("Its last message: ")
-    return (waited[1] if waited else None), (text[at + len("Its last message: "):] if at >= 0 else None)
+    return ((waited[1] if waited else None),
+            (text[at + len("Its last message: "):] if at >= 0 else None),
+            (approval[1] if approval else None))
 
 
 def _merge_needs(existing, summary, detail, request_data, machine, thread):
@@ -227,10 +233,10 @@ def _merge_needs(existing, summary, detail, request_data, machine, thread):
     if kind and summary.endswith(generic):
         summary = summary[: -len(generic)] + needs_summary("", kind)
     if detail is not None:
-        old_waited, old_last = _needs_parts(existing["detail"])
-        new_waited, new_last = _needs_parts(detail)
+        old_waited, old_last, old_approval = _needs_parts(existing["detail"])
+        new_waited, new_last, new_approval = _needs_parts(detail)
         detail = needs_detail(request.get("count"), machine, thread, kind, new_waited or old_waited,
-                              new_last or old_last)
+                              new_last or old_last, approval=new_approval or old_approval)
     return summary, detail, request or None
 
 
@@ -1584,6 +1590,7 @@ def sync(
     gathered=None,
     *,
     question_lists=None,
+    clear_permissions=None,
     pr_states=None,
     check_pr=None,
     check_thread=None,
@@ -1797,11 +1804,12 @@ def sync(
                     )
                     upserted_ids.append(updated["id"])
 
-            # Authoritative closure for needs: explicit pendingRequestCount == 0. A needs row is provisional and holds
-            # nothing the owner decided, so it goes, whatever its state. A later wait on the thread is a new row.
-            for key, count in explicit_counts.items():
-                if count != 0:
-                    continue
+            # Authoritative closure for needs: explicit pendingRequestCount == 0, or a complete pending snapshot that
+            # proves no permission request remains open on that thread. A needs row is provisional and holds nothing
+            # the owner decided, so it goes, whatever its state. A later wait on the thread is a new row.
+            clear_needs_keys = {key for key, count in explicit_counts.items() if count == 0}
+            clear_needs_keys.update(tuple(key) for key in (clear_permissions or ()) if len(key) == 2)
+            for key in clear_needs_keys:
                 gone = [row["id"] for row in conn.execute(
                     "SELECT id FROM items WHERE kind = 'needs' AND machine = ? AND thread = ? AND observed_at <= ?",
                     (*key, sync_at)).fetchall()]
