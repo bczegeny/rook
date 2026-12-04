@@ -3238,10 +3238,23 @@ class Companion:
                 with contextlib.suppress(Exception):
                     self.log("watchdog_error", error=f"{type(exc).__name__}:{exc}")
 
+    def _start_recording(self):
+        """Start recording, refreshing PortAudio once on macOS if a headset/device switch invalidated CoreAudio."""
+        try:
+            return self.pipeline.start_recording()
+        except Exception as exc:
+            if not _desk.IS_MAC or type(exc).__name__ != "PortAudioError":
+                raise
+            import sounddevice as sd
+            print(f"rook: PortAudio error on macOS ({exc}); re-initializing sounddevice", file=sys.stderr)
+            sd._terminate()
+            sd._initialize()
+            return self.pipeline.start_recording()
+
     async def open_capture(self):
         """Start the microphone. A start that ends after its caller gave up, as when the watchdog cancels a hung
         start, is discarded at once, so no stream stays open."""
-        start = asyncio.ensure_future(asyncio.to_thread(self.pipeline.start_recording))
+        start = asyncio.ensure_future(asyncio.to_thread(self._start_recording))
         try:
             return await asyncio.shield(start)
         except asyncio.CancelledError:
