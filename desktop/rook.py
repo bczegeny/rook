@@ -7999,8 +7999,16 @@ class Companion:
         return False
 
     async def microphone_busy(self, timeout=None):
-        """Return active call streams by the single call rule in desk.call_streams(), empty when none is in a call.
+        """Return active call streams as caller dicts ({name, pid, binary}), empty when none is in a call.
         With a timeout, a read that fails or runs longer returns None, which hush paths treat as busy."""
+        if _desk.IS_MAC:
+            try:
+                if timeout is None:
+                    result = await asyncio.to_thread(_desk.microphone_busy)
+                    return [] if result is None else result
+                return await asyncio.wait_for(asyncio.to_thread(_desk.microphone_busy, timeout), timeout)
+            except TimeoutError:
+                return None
         if not _desk.IS_LINUX:
             return []
         try:
