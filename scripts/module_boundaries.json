@@ -43,6 +43,7 @@
       "desktop/icons_writing.py",
       "desktop/icons_read.py",
       "desktop/icons_read7.py",
+      "desktop/icons_git4.py",
       "desktop/pack_player.py",
       "desktop/stage_link.py",
       "desktop/render.py",
