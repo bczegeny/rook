@@ -360,11 +360,11 @@ def check_settings():
         added = json.loads((cfg_home / "rook/pronunciations.json").read_text())["senses"]["small"]
         assert added == {"lead": {"spelling": "leed", "sense": "the metal"}}, added
         (cfg_home / "rook/pronunciations.json").write_text(before_senses)
-        assert "Saved voice_medium = southern-ember." in run_cli("set", "voice_medium", "Southern Ember").stdout
+        assert "Saved voice_medium = ember." in run_cli("set", "voice_medium", "Southern Ember").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "previous").stdout
         assert "Saved voice_medium = coastal-calm." in run_cli("set", "voice_medium", "Coastal Calm").stdout
         assert json.loads(settings_path.read_text())["voice_medium"] == "coastal-calm"
-        assert "Saved voice_medium = southern-ember." in run_cli("set", "voice_medium", "the southern ember").stdout
+        assert "Saved voice_medium = ember." in run_cli("set", "voice_medium", "the southern ember").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "Late Night Architect").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "late-night architect").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "Architect").stdout
