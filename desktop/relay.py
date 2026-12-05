@@ -54,7 +54,7 @@ relay.py pronounce sense add WORD SPELLING SENSE [--voice small|medium]|sense re
                             lists it from Rook's next start.
                             medium-fixes off stops Rook's built-in respellings on the medium voice, for a larger
                             model that says the words right. The owner's own entries still apply.
-relay.py audition           Play two medium voices, Late-Night Architect then Velvet Wit, through the running
+relay.py audition           Play two medium voices, Late-Night Architect then Fireside Alto, through the running
                             Rook. Without the medium voice it plays two small voices. It saves nothing.
 relay.py onboard --scan [--as t3|herdr|pi|none]
                             Print what onboarding detects: system, agent, memory, coding tools, machines, code
@@ -829,7 +829,7 @@ def settings_command(argv):
             leave(f"voice_engine must be small or medium. {value} is not one of them.")
     elif key == "voice_medium":
         names = [n for n in (medium_voice("/health") or {}).get("voices", ()) if isinstance(n, str)] or MEDIUM_VOICES
-        # The short names first, so "Jarvis" is jarvis-poe and not also the server's folder for it.
+        # The short names first, so "Quiet" is quiet-pilot and not also the server's folder for it.
         short = [{"name": n} for n in MEDIUM_VOICES if n in names]
         fit = short and match_voice(str(value), short)[0] or match_voice(str(value), [{"name": n} for n in names])[0]
         if not fit:

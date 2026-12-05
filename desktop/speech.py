@@ -1367,7 +1367,8 @@ def main():
     parser.add_argument("--engine", choices=("pocket", "phonon", "qwen"), default="pocket",
                         help="qwen speaks through the medium voice server, with Phonon and --voice as its fallback.")
     parser.add_argument("--url", help="qwen only. The medium voice server, such as https://voice.example:8090.")
-    parser.add_argument("--voice-medium", default="jarvis-poe", help="qwen only. The medium voice server's voice.")
+    parser.add_argument("--voice-medium", default="late-night-architect",
+                        help="qwen only. The medium voice server's voice.")
     parser.add_argument("--model", help="Default: english_7m_2026-10 for Pocket TTS, phonon-31m-en for Phonon.")
     parser.add_argument("--voice", help="Default: alba for Pocket TTS, Miles for Phonon.")
     parser.add_argument("--int8", action="store_true", help="Pocket TTS only. Phonon always loads its 8-bit weights.")

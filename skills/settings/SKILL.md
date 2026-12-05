@@ -1,6 +1,6 @@
 ---
 name: settings
-description: "Change Rook's basic settings by voice: the voice and its engine, speed, volume, expressiveness, the caption font, the light-theme dust, listening after Rook talks, Smart Turn, recording length, talk keys, screenshots, the main agent and its model, the names Rook uses, update checks, the nightly reflection, and how Rook talks. Use when ⟦owner⟧ asks to change, compare, revert or check one of these, such as \"change your voice\", a voice by its name, such as \"use Jarvis\" or \"try Velvet Wit\", \"use your medium voice\", \"talk a bit slower\", \"quieter\", \"change the temperature\", \"try the mono font\", \"change the particles in light mode\", \"listen after you ask me something\", \"turn on smart turn\", \"live on that screen\", \"go back to the previous one\", \"use Gemini\", \"say X like Y\", \"which model are you on\", \"be more friendly when you talk\", \"call yourself Nova\", \"stop checking for updates\" or \"install the update\". Rook's colours, layout and behaviour go to the build thread."
+description: "Change Rook's basic settings by voice: the voice and its engine, speed, volume, expressiveness, the caption font, the light-theme dust, listening after Rook talks, Smart Turn, recording length, talk keys, screenshots, the main agent and its model, the names Rook uses, update checks, the nightly reflection, and how Rook talks. Use when ⟦owner⟧ asks to change, compare, revert or check one of these, such as \"change your voice\", a voice by its name, such as \"use Quiet Pilot\" or \"try Fireside Alto\", \"use your medium voice\", \"talk a bit slower\", \"quieter\", \"change the temperature\", \"try the mono font\", \"change the particles in light mode\", \"listen after you ask me something\", \"turn on smart turn\", \"live on that screen\", \"go back to the previous one\", \"use Gemini\", \"say X like Y\", \"which model are you on\", \"be more friendly when you talk\", \"call yourself Nova\", \"stop checking for updates\" or \"install the update\". Rook's colours, layout and behaviour go to the build thread."
 allowed-tools: Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py get*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py voices*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py fonts*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dusts*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py screens*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py set *), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py pronounce *), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py update --install), Read(~/.config/rook/personality.md), Edit(~/.config/rook/personality.md)
 ---
 
@@ -12,7 +12,7 @@ You may change exactly the settings in this table yourself. Everything else abou
 |---|---|---|
 | `voice` | The small voice, by its catalogue name. It is also the medium voice's fallback | One of the voices `relay.py voices` lists |
 | `voice_engine` | Which voice speaks: the small one on this computer, or the medium one on its own voice server | `small` (the default) or `medium` |
-| `voice_medium` | The medium voice | `late-night-architect` (the default), `velvet-wit`, `jarvis-poe`, `observatory-keeper`, `cedar-baritone`, `quiet-pilot`, `fireside-alto`, `southern-ember`, `coastal-calm`, or `lone-star` |
+| `voice_medium` | The medium voice | `late-night-architect` (the default), `quiet-pilot`, `fireside-alto`, `southern-ember`, `coastal-calm`, or `lone-star` |
 | `speed` | How fast the voice speaks. Higher is faster | 1 to 100. Default is 75 |
 | `volume` | Speech volume. Higher is louder | 1 to 100, or 0 for silent |
 | `expressiveness` | How freely the voice varies. Higher is more expressive | 1 to 100. Default is 60 |
@@ -136,7 +136,7 @@ The swarm redraws at once in the light theme. In the dark theme the choice is sa
 ## Small and medium voice
 
 - "Use your medium voice" means `relay.py set voice_engine medium --say "<line>"`.
-- "Use Jarvis" or "try Velvet Wit" means `relay.py set voice_medium "<name>"`, then `relay.py set voice_engine medium --say "<line>"`.
+- "Use Quiet Pilot" or "try Fireside Alto" means `relay.py set voice_medium "<name>"`, then `relay.py set voice_engine medium --say "<line>"`.
 - "Go back to your small voice" means `relay.py set voice_engine small`. It frees the medium voice server's graphics card.
 - When the medium voice server is down or slow, a sentence uses the small voice. `relay.py get voice_engine` counts those sentences. Tell ⟦owner⟧ when it shows any.
 - Speed, volume, and expressiveness change both voices. Each 10 speed points is about 4% on the medium voice.
