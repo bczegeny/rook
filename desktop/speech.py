@@ -362,9 +362,11 @@ def load(args):
                          temperature=args.temperature, conditions={"duration_delta": args.pace} if args.pace else None)
         voice = args.voice or "Miles"
         model.synth("Ready.", voice=voice)  # Downloads a catalog voice now, not on the first reply.
-        if args.engine == "qwen":  # The female fallback downloads now too. Offline, it waits for its first use.
+        female = None
+        if args.engine == "qwen":  # Without the female fallback voice, every fallback uses the owner's small voice.
             try:
                 model.synth("Ready.", voice=FEMALE_FALLBACK_VOICE)
+                female = FEMALE_FALLBACK_VOICE
             except Exception as error:
                 print(f"The female fallback voice is not ready: {error}", file=sys.stderr, flush=True)
 
@@ -376,7 +378,7 @@ def load(args):
                     yield (np.clip(chunk, -1, 1) * 32767).astype(np.int16).tobytes()
         if args.engine == "qwen":
             return model.sample_rate, medium(args.url, args.voice_medium, model.sample_rate, generate,
-                                             pace=args.pace, temperature=args.temperature)
+                                             pace=args.pace, temperature=args.temperature, female=female)
         return model.sample_rate, generate
     import torch
     from pocket_tts import TTSModel
@@ -500,7 +502,7 @@ def medium_temperature(temperature, limits=MEDIUM_TEMPERATURE):
     return round(max(low, min(high, value)), 4)
 
 
-def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFMPEG):
+def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFMPEG, female=None):
     """Return a generate that speaks each item with the medium voice server, or with small when the server cannot
     be reached, sends an error, or starts too slowly. An item never switches voices midway. After each item,
     generate.problem says what went wrong, or is None.
@@ -823,8 +825,9 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
         fallbacks += 1
         generate.problem = f"The small voice spoke this item, because the medium voice failed: {reason}"
         print(f"Medium voice fallback {fallbacks} (request {request}): {reason}", file=sys.stderr, flush=True)
-        female = (voices.get("voice_medium") or voice) in FEMALE_MEDIUM_VOICES
-        yield from small(text, stop, {**voices, "voice": FEMALE_FALLBACK_VOICE} if female else voices)
+        if female and (voices.get("voice_medium") or voice) in FEMALE_MEDIUM_VOICES:
+            voices = {**voices, "voice": female}
+        yield from small(text, stop, voices)
 
     def warm(report):
         """Send one short /tts when no medium request went out for WARM_IDLE_SECONDS, so a server gone cold wakes
@@ -1089,8 +1092,10 @@ def check_words():
         assert b"".join(gen("It is lighve now.", threading.Event())) and small_seen[-1] == "It is lyve now.", small_seen[-1]
         # A male medium voice falls back to the owner's small voice, and a female one to the female small voice.
         assert small_voice[-1] is None, small_voice
-        female = medium(f"http://127.0.0.1:{srv.server_address[1]}", "fireside-alto", 24000, small_standin)
-        assert b"".join(female("Hello.", threading.Event())) and small_voice[-1] == FEMALE_FALLBACK_VOICE, small_voice
+        for ready in (FEMALE_FALLBACK_VOICE, None):  # None: the female voice could not load at start.
+            female = medium(f"http://127.0.0.1:{srv.server_address[1]}", "fireside-alto", 24000, small_standin,
+                            female=ready)
+            assert b"".join(female("Hello.", threading.Event())) and small_voice[-1] == ready, small_voice
         load_done.wait(2.0)
     finally:
         srv.shutdown()
