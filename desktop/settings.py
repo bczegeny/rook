@@ -766,9 +766,9 @@ def match_voice(name, catalogue, kind="voice"):
         for key in (fold(n), *fold(n).replace("-", " ").split()):
             keys.setdefault(key, set()).add(n)
     fits = set().union(*(keys[key] for key in difflib.get_close_matches(wanted, keys, n=5, cutoff=0.8)), keys.get(wanted, set()))
-    if not fits:  # A request that holds a whole name and more, such as "the soft synth robot" for soft-synth.
-        said = set(wanted.replace("-", " ").split())
-        fits = {n for n in names if set(fold(n).replace("-", " ").split()) <= said}
+    if not fits:  # A request that holds a whole name of two words or more, such as "the soft synth robot" for soft-synth.
+        said = set(wanted.replace("-", " ").split())  # One-word names stay out: "sans serif" is not serif.
+        fits = {n for n in names if len(words := set(fold(n).replace("-", " ").split())) > 1 and words <= said}
     if len(fits) == 1:
         return fits.pop(), None
     if fits:
