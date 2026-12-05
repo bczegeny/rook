@@ -460,7 +460,7 @@ ACTIVITY_FORMS = {"find_npc": "figure2_a", "find_quest": "exclaim2_a", "find_ite
                   "t3_project_clone": ("overlook3_b", "overlook3_d"), "t3_environment_links": ("overlook3_b", "overlook3_d"),
                   "t3_environment_read": ("overlook3_b", "overlook3_d"), "orchestrator_capabilities": ("overlook3_b", "overlook3_d"), "threads": ("overlook3_b", "overlook3_d"),
                   "t3_thread_interrupt": "power",
-                  "screenshot": "eye2_c", "media": ("film2_b", "film3_c"), "git": "branch3_a",
+                  "screenshot": "eye2_c", "media": ("film2_b", "film3_c"), "git": "git4_d",
                   "windows": ("tiles2_a", "tiles2_c"), "service": "power2_a",
                   "timer": "hourglass", "background": ("spinner2_b", "spinner2_c")}
 # Finding something shows the prism. File search and search commands show it built, the inner crystal first and its
