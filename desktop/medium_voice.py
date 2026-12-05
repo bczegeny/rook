@@ -27,10 +27,13 @@ import numpy as np
 import desk
 
 VOICE_DIR = Path(__file__).resolve().parent.parent / "assets/voices/medium"
-# Every voice reference says this line. The voices were designed with Qwen3-TTS VoiceDesign.
+# A voice reference says this line, unless a <voice>.txt beside its clip holds its own words.
+# The voices were designed with Qwen3-TTS VoiceDesign.
 REF_TEXT = ("Morning. I went through the overnight logs and nothing is on fire. "
             "The deploy can wait until after coffee, and honestly, so can the inbox.")
 VOICES = {path.stem: path for path in sorted(VOICE_DIR.glob("*.wav"))}
+REF_TEXTS = {name: text.read_text().strip() if (text := path.with_suffix(".txt")).exists() else REF_TEXT
+             for name, path in VOICES.items()}
 DEFAULT_VOICE = "jarvis-poe"
 # Measured on an M4 Pro (2026-11-25): 8-bit runs at RTF 0.27 and 4-bit at 0.23, and both read back at 99%.
 MODELS = {
@@ -138,11 +141,11 @@ class Engine:
             ref = refs[req["voice"]]
             yield from bounded(audio for audio, _ in model.stream(
                 text=req["text"], lang=req["language"].lower(), ref_spk_emb=ref.ref_spk_emb,
-                ref_codes=ref.ref_codes, ref_text=REF_TEXT, temperature=req["temperature"],
+                ref_codes=ref.ref_codes, ref_text=REF_TEXTS[req["voice"]], temperature=req["temperature"],
                 codec_chunk_sec=CHUNK_SECONDS))
             return
         yield from bounded(result.audio for result in model.generate(
-            text=req["text"], ref_audio=refs[req["voice"]], ref_text=REF_TEXT,
+            text=req["text"], ref_audio=refs[req["voice"]], ref_text=REF_TEXTS[req["voice"]],
             lang_code=req["language"].lower(), temperature=req["temperature"],
             stream=True, streaming_interval=CHUNK_SECONDS))
 
