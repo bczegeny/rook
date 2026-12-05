@@ -121,7 +121,7 @@ MEDIUM_VOICE_URL = os.environ.get("ROOK_MEDIUM_VOICE_URL", "").strip().rstrip("/
 RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-tdt-0.6b-v3-int8"}
 MEDIUM_VOICES = ("late-night-architect", "velvet-wit", "jarvis-poe", "observatory-keeper",
                  "cedar-baritone", "quiet-pilot",
-                 "fireside-alto", "ember-wit")  # The first is the default. The server's /health lists its own.
+                 "fireside-alto", "ember-wit", "smoked-honey", "southern-ember")  # The first is the default. The server's /health lists its own.
 MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
