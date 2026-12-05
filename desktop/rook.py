@@ -4094,9 +4094,10 @@ class Companion:
                 "Your voice has not spoken since this start." if ago is None else
                 f"Your voice last finished speaking {round(ago)} second{'s' if round(ago) != 1 else ''} ago." if ago < 90
                 else f"Your voice last finished speaking {relay.span(ago)} ago.")
-        if v := getattr(self, "voice_settings", None):  # Names the voice whose personality line applies, so a switch leaves the cached prompt alone.
+        if v := getattr(self, "voice_settings", None):  # The voice in use, per turn, so a switch leaves the cached prompt alone.
             medium = v.get("voice_engine") == "medium" and (relay.MEDIUM_VOICE_URL or v.get("medium_voice_url") or relay.medium_voice_url())
-            now += f" You speak as the {v.get('voice_medium') if medium else v.get('voice')} voice."  # As start_voice picks it.
+            name = v.get("voice_medium") if medium else v.get("voice")  # As start_voice picks it.
+            now += f" Your voice is {relay.settings.MEDIUM_VOICE_LOOKS.get(name, name) if medium else name}."
         if self.dark:
             since = relay.time_of_day(self.dark["since"])
             until = (f"until {relay.time_of_day(self.dark['until'])}" if self.dark["until"]

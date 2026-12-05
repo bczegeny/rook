@@ -123,6 +123,14 @@ MEDIUM_VOICES = ("late-night-architect", "quiet-pilot",
                  "fireside-alto", "southern-ember",
                  "coastal-calm", "lone-star",
                  "soft-synth-robot-medium")  # The first is the default. The server's /health lists its own.
+# Each medium voice's name and a few words on how it sounds. Each turn names the voice in use with these words.
+MEDIUM_VOICE_LOOKS = {"late-night-architect": "Late Night Architect - a midnight desk friend a step ahead",
+                      "quiet-pilot": "Quiet Pilot - a calm mission lead",
+                      "fireside-alto": "Fireside Alto - a warm, witty partner across the table",
+                      "southern-ember": "Southern Ember - porch-at-dusk charm",
+                      "coastal-calm": "Coastal Calm - a breezy friend at sunset",
+                      "lone-star": "Lone Star - a dry, laconic rancher",
+                      "soft-synth-robot-medium": "Soft Synth Robot - warm, with the odd systems-check aside"}
 MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
