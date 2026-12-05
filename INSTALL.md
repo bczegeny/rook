@@ -56,6 +56,7 @@ Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/pyt
 ## Updating and removing
 
 - Update: `relay.py update`. It moves Rook to the newest code and restarts it at a quiet moment.
+  The update does not restart the local medium voice server. When an update adds voices, restart it to get them: `systemctl --user restart rook-medium-voice.service` on Linux, or `launchctl kickstart -k gui/$(id -u)/com.rook.medium-voice` on a Mac.
 - Remove: `bash "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/install/uninstall.sh" --dry-run`, then without `--dry-run`. Add `--purge` to remove settings and logs too. It prints each cache it leaves, with its size and how to remove it.
 - `install/install.sh --help` lists every install option, such as `--voice small`, `--service no` or `--dry-run`.
 
