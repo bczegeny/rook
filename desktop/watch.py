@@ -624,17 +624,22 @@ class Watcher:
     async def show_many(self, machine, entries):
         """{thread: (its JSON, None)} for one machine's threads, read with one command, so a machine over SSH pays one
         connection. A thread whose read failed is left out, for its own read to name the error. A command that failed
-        whole gives each thread its error."""
+        whole gives each thread its error. A timeout keeps every thread read before it, and fails only the one it cut
+        off. The ones after that never started, so each gets its own read."""
         entry = machines().get(machine)
         if not entry:
             return {}
+        # A thread whose last read failed goes last, so a slow one holds up no other.
+        entries = sorted(entries, key=lambda e: bool(e.get("failed_since")))
         script = "; ".join(f"{shlex.quote(entry['t3'])} thread show {shlex.quote(e['thread'])} --messages 6 --json "
                            "2>/dev/null; printf '\\n##%s\\n' $?" for e in entries)
         output, error = await output_of(on_quietly(machine, "sh", "-c", script), SHOW_SECONDS + 5 * len(entries))
         sections = split_sections(output or "")
-        if error and not sections:  # A command that never started leaves each thread to its own read.
-            return {} if output is None and error != "timed out" else {e["thread"]: (None, error) for e in entries}
+        if error and not sections and error != "timed out":  # A command that never started leaves each to its own read.
+            return {} if output is None else {e["thread"]: (None, error) for e in entries}
         shown = {}
+        if error and len(sections) < len(entries):
+            shown[entries[len(sections)]["thread"]] = (None, error)
         for e, (ok, text) in zip(entries, sections):
             try:
                 detail = json.loads(text[text.find("{"):]) if ok else None
@@ -2042,19 +2047,26 @@ print(json.dumps({"ok": True, "requests": out}))
 
 
 async def output_of(command, seconds):
-    """(stdout, None) of a command, or (None, an error). It never hangs past seconds."""
+    """(stdout, None) of a command, (what it printed before the limit, "timed out"), or (None, an error). It never
+    hangs past seconds."""
     try:
         # A session of its own, so a timeout kills the whole group: sh and every t3 it started.
         process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL, start_new_session=True,
                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError as exc:
         return None, str(exc)
+    chunks = []
+
+    async def drain():  # Its own reads, so what came before a timeout is kept.
+        while chunk := await process.stdout.read(65536):
+            chunks.append(chunk)
+        await process.wait()
     try:
-        output, _ = await asyncio.wait_for(process.communicate(), seconds)
+        await asyncio.wait_for(drain(), seconds)
     except TimeoutError:
         await end_group(process)
-        return None, "timed out"
-    return output.decode(errors="replace"), None if process.returncode == 0 else f"exit {process.returncode}"
+        return b"".join(chunks).decode(errors="replace"), "timed out"
+    return b"".join(chunks).decode(errors="replace"), None if process.returncode == 0 else f"exit {process.returncode}"
 
 
 async def end_group(process):
@@ -2114,8 +2126,9 @@ async def refresh_roster(roster, log, projects=None, local=True):
         output, error = await output_of(on_quietly(machine, "sh", "-c", script), LIST_SECONDS)
         if error:
             log("roster_unreachable", machine=machine, error=error)
+        sections = split_sections(output or "")  # A timeout keeps the projects listed before it.
+        if error and not sections:
             return
-        sections = split_sections(output)
         fresh, done = {}, set()
         for (scope, name), (ok, text) in zip(scopes.items(), sections):
             try:
@@ -2242,6 +2255,7 @@ def _check():
             f"table = json.loads(pathlib.Path({str(t3_replies)!r}).read_text())\n"
             "tid = sys.argv[3] if len(sys.argv) > 3 else ''\n"
             "reply = table.get(tid, {'rc': 1, 'stderr': 'thread not found'})\n"
+            "__import__('time').sleep(reply.get('sleep', 0))\n"
             "if reply.get('rc', 0):\n"
             "    sys.stderr.write(reply.get('stderr', 'error') + '\\n')\n"
             "    raise SystemExit(reply['rc'])\n"
@@ -2875,6 +2889,19 @@ def _check():
             set_replies({build: thread(build)})
             shown = await watcher.show_many("host-a", list(watcher.entries.values()))
             assert set(shown) == {build} and shown[build][0]["thread"]["id"] == build, shown
+            # A slow thread fails alone: the threads after it are each read on their own, and next time it goes last.
+            global SHOW_SECONDS
+            saved_show, SHOW_SECONDS = SHOW_SECONDS, -8  # The batch limit, SHOW_SECONDS + 5 a thread, is 2 seconds.
+            try:
+                set_replies({build: {"sleep": 60}, other: thread(other)})
+                assert await watcher.show_many("host-a", list(watcher.entries.values())) == {
+                    build: (None, "timed out")}
+                watcher.entries[("host-a", build)]["failed_since"] = time.time()
+                shown = await watcher.show_many("host-a", list(watcher.entries.values()))
+                assert shown[build] == (None, "timed out") and shown[other][0]["thread"]["id"] == other, shown
+            finally:
+                SHOW_SECONDS = saved_show
+            watcher.entries[("host-a", build)]["failed_since"] = None
             told = await news({build: thread(build), other: {"rc": 1, "stderr": "thread not found"}})
             assert len(told) == 1 and ("host-a", other) not in watcher.entries, told
             # Each machine's news goes out as soon as that machine is read.
@@ -3386,7 +3413,7 @@ def _check():
                                "sleep 60 &\ncli=$!\ntrap 'kill -TERM \"$cli\"' TERM\n"
                                "wait \"$cli\"\nwhile kill -0 \"$cli\" 2>/dev/null; do wait \"$cli\"; done\n")
             wrapper.chmod(0o755)
-            assert asyncio.run(output_of(["sh", "-c", f"{wrapper}; echo next"], 1)) == (None, "timed out")
+            assert asyncio.run(output_of(["sh", "-c", f"{wrapper}; echo next"], 1)) == ("", "timed out")
             time.sleep(0.2)
             assert not work_dir.exists(), "A timed-out t3 call skipped its wrapper's cleanup."
             try:
