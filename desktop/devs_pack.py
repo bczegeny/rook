@@ -1381,3 +1381,4 @@ import icons_tools3; BUILDERS.update(icons_tools3.BUILDERS); eval_targets = icon
 import icons_writing; icons_writing.register()  # noqa: E402,E702  Writing icon concepts, round two (desktop/icons_writing.py).
 import icons_read; icons_read.register()  # noqa: E402,E702  Reading and prism icon concepts (desktop/icons_read.py).
 import icons_read7; icons_read7.register()  # noqa: E402,E702  Reading icons, round seven (desktop/icons_read7.py).
+import icons_git4; icons_git4.register()  # noqa: E402,E702  Git icons, round four (desktop/icons_git4.py).

@@ -212,6 +212,11 @@
     "prism3":      {"kind": "tool3d",   "role": "search",   "persp": 310.0},
     "read7_a":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
     "read7_b":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
-    "read7_c":     {"kind": "read3d",   "role": "reading",  "persp": 320.0}
+    "read7_c":     {"kind": "read3d",   "role": "reading",  "persp": 320.0},
+    "git4_a":      {"kind": "icon3d",   "role": "git",      "persp": 320.0},
+    "git4_b":      {"kind": "icon3d",   "role": "git",      "persp": 320.0},
+    "git4_c":      {"kind": "icon3d",   "role": "git",      "persp": 320.0},
+    "git4_d":      {"kind": "icon3d",   "role": "git",      "persp": 320.0},
+    "git4_e":      {"kind": "icon3d",   "role": "git",      "persp": 320.0}
   }
 }

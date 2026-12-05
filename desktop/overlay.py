@@ -460,7 +460,7 @@ ACTIVITY_FORMS = {"find_npc": "figure2_a", "find_quest": "exclaim2_a", "find_ite
                   "t3_project_clone": ("overlook3_b", "overlook3_d"), "t3_environment_links": ("overlook3_b", "overlook3_d"),
                   "t3_environment_read": ("overlook3_b", "overlook3_d"), "orchestrator_capabilities": ("overlook3_b", "overlook3_d"), "threads": ("overlook3_b", "overlook3_d"),
                   "t3_thread_interrupt": "power",
-                  "screenshot": "eye2_c", "media": ("film2_b", "film3_c"), "git": "branch3_a",
+                  "screenshot": "eye2_c", "media": ("film2_b", "film3_c"), "git": "git4_d",
                   "windows": ("tiles2_a", "tiles2_c"), "service": "power2_a",
                   "timer": "hourglass", "background": ("spinner2_b", "spinner2_c")}
 # Finding something shows the prism. File search and search commands show it built, the inner crystal first and its
@@ -1321,6 +1321,8 @@ SHAPES = {"figure": _shape_figure, "exclaim": _shape_exclaim, "chest": _shape_ch
           "message2_c": _shape_message, "message3_a": _shape_message,
           "overlook3_b": _shape_overlook, "overlook3_d": _shape_overlook, "cog2_a": _shape_cog,
           "eye2_c": _shape_eye, "branch3_a": _shape_branch, "film2_b": _shape_film, "film3_c": _shape_film,
+          "git4_a": _shape_branch, "git4_b": _shape_branch, "git4_c": _shape_branch,
+          "git4_d": _shape_branch, "git4_e": _shape_branch,  # Git round four (icons_git4.py).
           "tiles2_a": _shape_tiles, "tiles2_c": _shape_tiles, "power2_a": _shape_power,
           "pickaxe3_e": _shape_pickaxe, "coins2_a": _shape_coins, "coins2_c": _shape_coins,
           "pickaxe2_a": _shape_pickaxe,
