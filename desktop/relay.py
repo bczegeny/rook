@@ -831,7 +831,9 @@ def settings_command(argv):
         names = [n for n in (medium_voice("/health") or {}).get("voices", ()) if isinstance(n, str)] or MEDIUM_VOICES
         # The short names first, so "Quiet" is quiet-pilot and not also the server's folder for it.
         short = [{"name": n} for n in MEDIUM_VOICES if n in names]
-        fit = short and match_voice(str(value), short)[0] or match_voice(str(value), [{"name": n} for n in names])[0]
+        renamed = settings.renamed_voice(str(value))  # An old name, such as Southern Ember, picks the voice's new one.
+        fit = (short and match_voice(str(value), short)[0] or match_voice(str(value), [{"name": n} for n in names])[0]
+               or (renamed if renamed in names else None))
         if not fit:
             leave(f"There is no medium voice named {value!r}. The medium voices are {', '.join(names)}.")
         value = fit

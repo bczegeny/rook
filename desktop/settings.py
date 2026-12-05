@@ -120,17 +120,19 @@ MEDIUM_VOICE_URL = os.environ.get("ROOK_MEDIUM_VOICE_URL", "").strip().rstrip("/
 # The two speech-to-text models a public install offers, by AirType model name. Unset keeps AirType's own choice.
 RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-tdt-0.6b-v3-int8"}
 MEDIUM_VOICES = ("late-night-architect", "quiet-pilot",
-                 "fireside-alto", "southern-ember",
+                 "fireside-alto", "ember",
                  "coastal-calm", "lone-star",
                  "soft-synth")  # The first is the default. The server's /health lists its own.
 # Each medium voice's name and a few words on how it sounds. Each turn names the voice in use with these words.
 MEDIUM_VOICE_LOOKS = {"late-night-architect": "Late Night Architect - a midnight desk friend a step ahead",
                       "quiet-pilot": "Quiet Pilot - a calm mission lead",
                       "fireside-alto": "Fireside Alto - a warm, witty partner across the table",
-                      "southern-ember": "Southern Ember - porch-at-dusk charm",
+                      "ember": "Ember - calm, warm and inviting",
                       "coastal-calm": "Coastal Calm - a breezy friend at sunset",
                       "lone-star": "Lone Star - a dry, laconic rancher",
                       "soft-synth": "Soft Synth - warm, with the odd systems-check aside"}
+# An old medium voice name, and the name the voice goes by now. A saved old name reads as the new one.
+MEDIUM_VOICE_RENAMES = {"southern-ember": "ember"}
 MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
@@ -174,7 +176,7 @@ def valid(data):
     found = {}
     for key, value in (data.items() if isinstance(data, dict) else ()):
         if key in ("voice", "voice_medium", "font", "light_dust", "theme") and isinstance(value, str) and value.strip():
-            found[key] = value.strip()
+            found[key] = MEDIUM_VOICE_RENAMES.get(value.strip(), value.strip()) if key == "voice_medium" else value.strip()
         elif key == "voice_engine" and value in VOICE_ENGINES:
             found[key] = value
         elif key == "stage" and isinstance(value, str) and value.strip().lower() in STAGES:
@@ -751,6 +753,12 @@ def talk_keys_in_force(saved, flag):
 
 def fold(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c)).strip()
+
+
+def renamed_voice(name):
+    """The new name of the old medium voice that name holds every word of, such as ember for "the southern ember"."""
+    said = set(fold(name).replace("-", " ").split())
+    return next((new for old, new in MEDIUM_VOICE_RENAMES.items() if set(old.split("-")) <= said), None)
 
 
 def match_voice(name, catalogue, kind="voice"):

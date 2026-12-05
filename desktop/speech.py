@@ -28,7 +28,7 @@ import desk
 # 3 s since 2026-12-02: 2.5 s fell back twice while the voice server's machine was busy with tests.
 FIRST_AUDIO_SECONDS = 3.0
 # A female medium voice falls back to this female small voice. A male one falls back to the owner's own voice.
-FEMALE_MEDIUM_VOICES = {"fireside-alto", "southern-ember", "coastal-calm"}
+FEMALE_MEDIUM_VOICES = {"fireside-alto", "ember", "coastal-calm"}
 FEMALE_FALLBACK_VOICE = "Lottie"
 # A medium voice stream that sends nothing for this long mid-item stops that item.
 STALL_SECONDS = 10

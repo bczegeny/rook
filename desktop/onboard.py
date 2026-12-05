@@ -1082,7 +1082,8 @@ def onboard_command(argv):
     except ValueError as error:
         sys.exit(str(error))
     unchosen = fold(choices["voice"]) == "none"  # The audition could not play: the voice stays as it is.
-    voice = None if unchosen else match_voice(choices["voice"], [{"name": m} for m in MEDIUM_VOICES])[0]
+    voice = None if unchosen else (match_voice(choices["voice"], [{"name": m} for m in MEDIUM_VOICES])[0]
+                                   or settings.renamed_voice(choices["voice"]))  # An old name, such as Southern Ember.
     setting = "voice_medium" if voice else "voice"
     if not voice and not unchosen:
         catalogue, error = voices()
