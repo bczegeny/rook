@@ -755,6 +755,12 @@ def fold(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c)).strip()
 
 
+def renamed_voice(name):
+    """The new name of the old medium voice that name holds every word of, such as ember for "the southern ember"."""
+    said = set(fold(name).replace("-", " ").split())
+    return next((new for old, new in MEDIUM_VOICE_RENAMES.items() if set(old.split("-")) <= said), None)
+
+
 def match_voice(name, catalogue, kind="voice"):
     """Return (name, error) from a catalogue of voices, or of fonts with kind="font". A near miss counts only
     when exactly one entry fits it."""
