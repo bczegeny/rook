@@ -611,8 +611,8 @@ class Watcher:
             return None, str(exc)
         try:
             output, error = await asyncio.wait_for(process.communicate(), seconds)
-        except asyncio.CancelledError:  # Rook stops its tasks at shutdown. The command still ends cleanly.
-            await end_group(process)
+        except asyncio.CancelledError:  # Rook stops its tasks at shutdown. A cancel never waits.
+            let_go(process)
             raise
         except TimeoutError:
             await end_group(process)
@@ -627,8 +627,8 @@ class Watcher:
     async def show_many(self, machine, entries):
         """{thread: (its JSON, None)} for one machine's threads, read with one command, so a machine over SSH pays one
         connection. A thread whose read failed is left out, for its own read to name the error. A command that failed
-        whole gives each thread its error. A timeout keeps every thread read before it, and fails only the one it cut
-        off. The ones after that never started, so each gets its own read."""
+        whole gives each thread its error. A timeout keeps every thread read before it. The one it cut off and the ones
+        after it are left out, so each one's own read says whether it fails."""
         entry = machines().get(machine)
         if not entry:
             return {}
@@ -641,8 +641,6 @@ class Watcher:
         if error and not sections and error != "timed out":  # A command that never started leaves each to its own read.
             return {} if output is None else {e["thread"]: (None, error) for e in entries}
         shown = {}
-        if error and len(sections) < len(entries):
-            shown[entries[len(sections)]["thread"]] = (None, error)
         for e, (ok, text) in zip(entries, sections):
             try:
                 detail = json.loads(text[text.find("{"):]) if ok else None
@@ -2069,8 +2067,8 @@ async def output_of(command, seconds):
         await process.wait()
     try:
         await asyncio.wait_for(drain(), seconds)
-    except asyncio.CancelledError:  # Rook stops its tasks at shutdown. The command still ends cleanly.
-        await end_group(process)
+    except asyncio.CancelledError:  # Rook stops its tasks at shutdown. A cancel never waits.
+        let_go(process)
         raise
     except TimeoutError:
         await end_group(process)
@@ -2090,10 +2088,24 @@ async def end_group(process):
             os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except asyncio.CancelledError:  # TERM is out already. A SIGKILL now would skip the wrapper's cleanup.
+        let_go(process)
+        raise
     # A child in another session may still hold the output open, and wait() would wait on it. asyncio has no public
     # way to stop that wait, so this closes the pipes through the process's transport.
     process._transport.close()
     await process.wait()
+
+
+def let_go(process):
+    """A cancel's cleanup, which never waits: TERM to the command's whole group, so T3's wrapper cleans up on its own,
+    and our ends of its pipes closed. Not the process transport: closing that SIGKILLs a leader that still runs, and in
+    show() the leader is the wrapper itself."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    for fd in (1, 2):
+        if pipe := process._transport.get_pipe_transport(fd):
+            pipe.close()
 
 
 def run(argv, seconds):
@@ -2113,6 +2125,10 @@ def run(argv, seconds):
             except (OSError, ValueError):  # The group is gone, or its last output is not whole text.
                 pass
             raise timeout
+        except KeyboardInterrupt:  # A Ctrl-C reaches only this caller, since the command has a session of its own.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            raise
     return subprocess.CompletedProcess(argv, process.returncode, output, error)
 
 
@@ -2901,16 +2917,20 @@ def _check():
             set_replies({build: thread(build)})
             shown = await watcher.show_many("host-a", list(watcher.entries.values()))
             assert set(shown) == {build} and shown[build][0]["thread"]["id"] == build, shown
-            # A slow thread fails alone: the threads after it are each read on their own, and next time it goes last.
+            # A slow thread holds up no other. A timeout keeps what was read before it. The thread it cut off and the
+            # ones after it are left to their own reads, and next time a thread that failed goes last.
             global SHOW_SECONDS
             saved_show, SHOW_SECONDS = SHOW_SECONDS, -8  # The batch limit, SHOW_SECONDS + 5 a thread, is 2 seconds.
             try:
                 set_replies({build: {"sleep": 60}, other: thread(other)})
-                assert await watcher.show_many("host-a", list(watcher.entries.values())) == {
-                    build: (None, "timed out")}
+                assert await watcher.show_many("host-a", list(watcher.entries.values())) == {}
                 watcher.entries[("host-a", build)]["failed_since"] = time.time()
-                shown = await watcher.show_many("host-a", list(watcher.entries.values()))
-                assert shown[build] == (None, "timed out") and shown[other][0]["thread"]["id"] == other, shown
+                for limit in (2, 4, 8):  # More room only when this machine is slow to answer the fast read.
+                    SHOW_SECONDS = limit - 10
+                    shown = await watcher.show_many("host-a", list(watcher.entries.values()))
+                    if other in shown:
+                        break
+                assert set(shown) == {other} and shown[other][0]["thread"]["id"] == other, shown
             finally:
                 SHOW_SECONDS = saved_show
             watcher.entries[("host-a", build)]["failed_since"] = None
@@ -3418,30 +3438,32 @@ def _check():
             assert logs[-1] == "roster_unreachable", logs
             # A timed-out call gets TERM first, as T3's own t3 wrapper needs: its EXIT trap then stops the mount helper
             # it started in a session of its own and removes its temp folder. A SIGKILL skipped both.
-            wrapper, helper, work_dir = bin_dir / "t3-wrapper", bin_dir / "t3-mount-helper", base / "t3-work"
-            hup, helper_pid = Path(f"{helper}.hup"), Path(f"{helper}.pid")
-            helper.write_text(f"#!{sys.executable}\nimport os, pathlib, signal, time\nos.setsid()\n"
-                              f"signal.signal(signal.SIGHUP, lambda *_: (pathlib.Path({str(hup)!r}).touch(), os._exit(0)))\n"
-                              f"pathlib.Path({str(helper_pid)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n")
-            wrapper.write_text(f"#!/bin/sh\nwork={work_dir}; mkdir \"$work\"\ntrap '' TERM\n{helper} &\nmounter=$!\n"
+            # The mount helper starts first, in a session of its own, and is ready before the call's limit starts. The
+            # wrapper takes its pid as $1, where T3's wrapper takes $! of the helper it starts.
+            wrapper, work_dir, ready = bin_dir / "t3-wrapper", base / "t3-work", base / "t3-helper.ready"
+            helper = subprocess.Popen([sys.executable, "-c", "import pathlib, signal, sys, time\n"
+                                       "signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))\n"
+                                       f"pathlib.Path({str(ready)!r}).touch()\ntime.sleep(60)\nsys.exit(1)\n"],
+                                      start_new_session=True)
+            wrapper.write_text(f"#!/bin/sh\nwork={work_dir}; mkdir \"$work\"\nmounter=$1\n"
                                "trap 'kill -HUP \"$mounter\"; rm -rf \"$work\"' EXIT\ntrap 'exit 130' INT TERM HUP\n"
                                "sleep 60 &\ncli=$!\ntrap 'kill -TERM \"$cli\"' TERM\n"
                                "wait \"$cli\"\nwhile kill -0 \"$cli\" 2>/dev/null; do wait \"$cli\"; done\n")
-            helper.chmod(0o755)
             wrapper.chmod(0o755)
             try:
-                assert asyncio.run(output_of(["sh", "-c", f"{wrapper}; echo next"], 1)) == ("", "timed out")
+                for _ in range(100):
+                    if ready.exists():
+                        break
+                    time.sleep(0.05)
+                assert ready.exists(), "The mount helper stand-in never started."
+                assert asyncio.run(output_of(["sh", "-c", f"{wrapper} {helper.pid}; echo next"], 1)) == ("", "timed out")
                 # output_of returns once the wrapper has closed its output, so its EXIT trap has run by now.
                 assert not work_dir.exists(), "A timed-out t3 call skipped its wrapper's cleanup."
-                for _ in range(50):  # The helper marks the HUP that the wrapper's trap sends it.
-                    if hup.exists():
-                        break
-                    time.sleep(0.1)
-                assert hup.exists(), "A timed-out t3 call left its mount helper running."
+                assert helper.wait(5) == 0, "A timed-out t3 call left its mount helper running."  # 0: it got the HUP.
             finally:  # A helper that never got its HUP is stopped here, so a failed check leaves nothing behind.
-                with contextlib.suppress(OSError, ValueError):
-                    if not hup.exists():
-                        os.kill(int(helper_pid.read_text()), signal.SIGKILL)
+                if helper.poll() is None:
+                    helper.kill()
+                    helper.wait()
 
             # The refresh waits while the owner uses Rook or plays, and lists this machine only every
             # LOCAL_ROSTER_SECONDS. Saved rows are unconfirmed until a refresh runs.
