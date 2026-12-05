@@ -1677,23 +1677,14 @@ def on_quietly(machine, *args):
 # The global scan's one command on a machine: list each project, then read each unsettled thread that runs or waits, and
 # each child of its background tasks. It prints one JSON line. ponytail: needs python3 there; a machine without it logs.
 SCAN_SCRIPT = r"""
-import json, os, signal, subprocess, sys
+import json, subprocess, sys
 t3, scopes = sys.argv[1], sys.argv[2:]
-now = {}  # The t3 call that runs now, in a session of its own, and whether it got its one TERM.
-def stop(*_):  # The scan's own TERM passes one TERM to that call, unless read() sent it one, and ends the scan.
-    if now.get("p") and not now.get("termed"):
-        now["p"].terminate()
-    os._exit(143)
-signal.signal(signal.SIGTERM, stop)
 def read(*args):
     try:
-        p = subprocess.Popen([t3, *args, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             start_new_session=True)
-        now.update(p=p, termed=False)
+        p = subprocess.Popen([t3, *args, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             out = p.communicate(timeout=20)[0]
         except subprocess.TimeoutExpired:
-            now["termed"] = True
             p.terminate()  # TERM first: the t3 wrapper traps it and unmounts T3. A SIGKILL would leave the mount.
             try:
                 p.communicate(timeout=5)
