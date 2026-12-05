@@ -368,7 +368,10 @@ def check_settings():
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "Late Night Architect").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "late-night architect").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "Architect").stdout
-        assert "Saved voice_medium = observatory-keeper." in run_cli("set", "voice_medium", "previous").stdout
+        assert "Saved voice_medium = cedar-baritone." in run_cli("set", "voice_medium", "Cedar Baritone").stdout
+        assert "Saved voice_medium = quiet-pilot." in run_cli("set", "voice_medium", "Quiet Pilot").stdout
+        assert "Saved voice_medium = cedar-baritone." in run_cli("set", "voice_medium", "previous").stdout
+        assert "Saved voice_medium = observatory-keeper." in run_cli("set", "voice_medium", "Observatory Keeper").stdout
         assert "Saved voice_engine = small." in run_cli("set", "voice_engine", "previous").stdout
         # agent setting: claude, antigravity, and codex with model prefix validation.
         cx_set = run_cli("set", "agent", "codex")
@@ -383,7 +386,8 @@ def check_settings():
         assert run_cli("set", "agent", "claude").returncode == 0
         before_bad_voice = settings_path.read_text()
         assert "small or medium" in run_cli("set", "voice_engine", "large").stderr
-        assert "late-night-architect, velvet-wit, jarvis-poe, observatory-keeper" in run_cli("set", "voice_medium", "Bob").stderr
+        assert ("late-night-architect, velvet-wit, jarvis-poe, observatory-keeper, cedar-baritone, quiet-pilot"
+                in run_cli("set", "voice_medium", "Bob").stderr)
         assert settings_path.read_text() == before_bad_voice
 
         # Safe writes: preserve unknown keys and file mode, refuse corrupt file, survive concurrent writers.
