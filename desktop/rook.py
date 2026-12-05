@@ -2382,13 +2382,14 @@ def waiting_line(item, now, title=None, unread=None):
 
 def waiting_block(items, now, title=None, unread=None, from_start=False, start_failed=None, marked=(), log=None):
     """The list of what waits on the owner, for every turn's own text: every open and later item, whole. items is
-    mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title
-    or None. unread is {machine: since, or None}, where a read of T3 failed. from_start says the fresh read failed in
-    the turn that carries the startup report, and items come from that report's own read. start_failed is {machine:
-    whether a scan read it since}, for each machine whose T3 the startup refresh could not read. marked names other
-    sources the startup refresh could not read, such as github: their items are marked, and they get no T3 line. A row
-    it cannot show is a line of its own, with its id and where to read it, and log(event, **fields) records it; the
-    other rows show as usual. It reads and writes nothing else."""
+    mailbox.waiting's list, or None when the mailbox could not be read. title(machine, thread) gives a thread's title or
+    None. unread is {machine: since, or None}, where a scan of T3 failed, and {(machine, thread): since}, where only
+    that thread's read failed. from_start says the fresh read failed in the turn that carries the startup report, and
+    items come from that report's own read. start_failed is {machine: whether a scan read it since}, for each machine
+    whose T3 the startup refresh could not read. marked names other sources the startup refresh could not read, such as
+    github: their items are marked, and they get no T3 line. A row it cannot show is a line of its own, with its id and
+    where to read it, and log(event, **fields) records it; the other rows show as usual. It reads and writes nothing
+    else."""
     render = relay.settings.render
 
     def line(item):
@@ -2412,8 +2413,15 @@ def waiting_block(items, now, title=None, unread=None, from_start=False, start_f
                  *(line(item) for item in items)]
     else:
         lines = [render(f"The mailbox now: nothing waits on {OWNER}.")]
-    for machine, since in sorted((unread or {}).items()):
-        lines.append(f"A read of T3 on {machine} has failed "
+    for key, since in sorted((unread or {}).items(), key=lambda pair: pair[0] if type(pair[0]) is tuple else pair[:1]):
+        if type(key) is tuple:  # One thread: its own line names it, and only its items are marked.
+            machine, thread = key
+            name = title(machine, thread) if title else None
+            named = f'"{name}" ' if name else ""
+            lines.append(f"A read of T3 thread {named}{thread} on {machine} has failed since "
+                         f"{held_since(since)}, so what waits in it may be missing from this list.")
+            continue
+        lines.append(f"A read of T3 on {key} has failed "
                      + (f"since {held_since(since)}" if since is not None else "in its last scan")
                      + ", so what waits there may be missing from this list.")
     for source, scanned in sorted((start_failed or {}).items()):
@@ -4231,13 +4239,17 @@ class Companion:
         return None
 
     def t3_unread(self):
-        """{machine: since, or None when only a failed scan says so}: where the watcher's last read of T3 failed, from
-        what it already keeps. It reads nothing."""
+        """Where the watcher's last read of T3 failed, from what it already keeps: {machine: since, or None when only a
+        failed scan says so} for a machine whose scan failed, and {(machine, thread): since} for a thread whose own read
+        failed on a machine whose scan did not. The machine's mark covers its threads. It reads nothing."""
         watcher = getattr(self, "watcher", None)
         down = dict.fromkeys(getattr(watcher, "scan_errors", None) or {})
         for (machine, thread), entry in (getattr(watcher, "entries", None) or {}).items():
             if (since := entry.get("failed_since")) and not thread.startswith(watch.HERDR):
-                down[machine] = min(since, down.get(machine) or since)
+                if machine in down:
+                    down[machine] = min(since, down[machine] or since)
+                else:
+                    down[machine, thread] = since
         return down
 
     def roster_lines(self):
