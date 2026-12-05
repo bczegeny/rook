@@ -1524,8 +1524,7 @@ def send_receipt(row):
     def t3(*args):
         argv = watch.t3_on(row["machine"] or watch.local_machine(), *args)
         try:
-            done = argv and subprocess.run(argv, capture_output=True, text=True, timeout=SEND_LOOKUP_SECONDS,
-                                           stdin=subprocess.DEVNULL)
+            done = argv and watch.run(argv, SEND_LOOKUP_SECONDS)  # A timeout lets a t3 wrapper clean up.
             return json.loads(done.stdout) if done and done.returncode == 0 else None
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return None

@@ -1965,8 +1965,7 @@ FOLDER_STATE = ('if [ ! -e "$1" ]; then echo missing; elif [ ! -d "$1" ]; then e
 def run_on(machine, *args, timeout=60):
     """Run a command on a machine, as the machine table says, and return (exit code, output, error)."""
     try:
-        done = subprocess.run(watch.on(machine, *args), capture_output=True, text=True, timeout=timeout,
-                              stdin=subprocess.DEVNULL)
+        done = watch.run(watch.on(machine, *args), timeout)  # A timeout lets a t3 wrapper clean up.
     except (OSError, subprocess.TimeoutExpired) as error:
         return 1, "", str(error)
     return done.returncode, done.stdout, done.stderr
