@@ -2088,8 +2088,8 @@ async def end_group(process):
             os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    except asyncio.CancelledError:  # TERM is out already. A SIGKILL now would skip the wrapper's cleanup.
-        let_go(process)
+    except asyncio.CancelledError:  # TERM is out already. Another signal now would kill the wrapper's cleanup.
+        let_go(process, term=False)
         raise
     # A child in another session may still hold the output open, and wait() would wait on it. asyncio has no public
     # way to stop that wait, so this closes the pipes through the process's transport.
@@ -2097,12 +2097,13 @@ async def end_group(process):
     await process.wait()
 
 
-def let_go(process):
-    """A cancel's cleanup, which never waits: TERM to the command's whole group, so T3's wrapper cleans up on its own,
-    and our ends of its pipes closed. Not the process transport: closing that SIGKILLs a leader that still runs, and in
-    show() the leader is the wrapper itself."""
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
+def let_go(process, term=True):
+    """A cancel's cleanup, which never waits: TERM to the command's whole group unless one went out already, so T3's
+    wrapper cleans up on its own, and our ends of its pipes closed. Not the process transport: closing that SIGKILLs a
+    leader that still runs, and in show() the leader is the wrapper itself."""
+    if term:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
     for fd in (1, 2):
         if pipe := process._transport.get_pipe_transport(fd):
             pipe.close()
@@ -3441,22 +3442,27 @@ def _check():
             # The mount helper starts first, in a session of its own, and is ready before the call's limit starts. The
             # wrapper takes its pid as $1, where T3's wrapper takes $! of the helper it starts.
             wrapper, work_dir, ready = bin_dir / "t3-wrapper", base / "t3-work", base / "t3-helper.ready"
+            armed = base / "t3-wrapper.armed"  # The wrapper made it past its traps.
+            wrapper.write_text(f"#!/bin/sh\nwork={work_dir}\nmounter=$1\n"
+                               "trap 'kill -HUP \"$mounter\"; rm -rf \"$work\"' EXIT\ntrap 'exit 130' INT TERM HUP\n"
+                               f"mkdir \"$work\"\n: > {armed}\nsleep 60 &\ncli=$!\ntrap 'kill -TERM \"$cli\"' TERM\n"
+                               "wait \"$cli\"\nwhile kill -0 \"$cli\" 2>/dev/null; do wait \"$cli\"; done\n")
+            wrapper.chmod(0o755)
             helper = subprocess.Popen([sys.executable, "-c", "import pathlib, signal, sys, time\n"
                                        "signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))\n"
                                        f"pathlib.Path({str(ready)!r}).touch()\ntime.sleep(60)\nsys.exit(1)\n"],
                                       start_new_session=True)
-            wrapper.write_text(f"#!/bin/sh\nwork={work_dir}; mkdir \"$work\"\nmounter=$1\n"
-                               "trap 'kill -HUP \"$mounter\"; rm -rf \"$work\"' EXIT\ntrap 'exit 130' INT TERM HUP\n"
-                               "sleep 60 &\ncli=$!\ntrap 'kill -TERM \"$cli\"' TERM\n"
-                               "wait \"$cli\"\nwhile kill -0 \"$cli\" 2>/dev/null; do wait \"$cli\"; done\n")
-            wrapper.chmod(0o755)
             try:
                 for _ in range(100):
                     if ready.exists():
                         break
                     time.sleep(0.05)
                 assert ready.exists(), "The mount helper stand-in never started."
-                assert asyncio.run(output_of(["sh", "-c", f"{wrapper} {helper.pid}; echo next"], 1)) == ("", "timed out")
+                for limit in (1, 2, 4):  # More room only when this machine is slow to start the wrapper.
+                    result = asyncio.run(output_of(["sh", "-c", f"{wrapper} {helper.pid}; echo next"], limit))
+                    if armed.exists():
+                        break
+                assert armed.exists() and result == ("", "timed out"), result
                 # output_of returns once the wrapper has closed its output, so its EXIT trap has run by now.
                 assert not work_dir.exists(), "A timed-out t3 call skipped its wrapper's cleanup."
                 assert helper.wait(5) == 0, "A timed-out t3 call left its mount helper running."  # 0: it got the HUP.
