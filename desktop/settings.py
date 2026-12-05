@@ -119,7 +119,7 @@ VOICE_ENGINES = ("small", "medium")
 MEDIUM_VOICE_URL = os.environ.get("ROOK_MEDIUM_VOICE_URL", "").strip().rstrip("/")
 # The two speech-to-text models a public install offers, by AirType model name. Unset keeps AirType's own choice.
 RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-tdt-0.6b-v3-int8"}
-MEDIUM_VOICES = ("late-night-architect", "velvet-wit", "jarvis-poe", "observatory-keeper",
+MEDIUM_VOICES = ("late-night-architect", "velvet-wit", "observatory-keeper",
                  "cedar-baritone", "quiet-pilot",
                  "fireside-alto", "southern-ember",
                  "coastal-calm", "lone-star")  # The first is the default. The server's /health lists its own.

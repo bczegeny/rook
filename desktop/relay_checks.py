@@ -387,7 +387,7 @@ def check_settings():
         assert run_cli("set", "agent", "claude").returncode == 0
         before_bad_voice = settings_path.read_text()
         assert "small or medium" in run_cli("set", "voice_engine", "large").stderr
-        assert ("late-night-architect, velvet-wit, jarvis-poe, observatory-keeper, cedar-baritone, quiet-pilot, "
+        assert ("late-night-architect, velvet-wit, observatory-keeper, cedar-baritone, quiet-pilot, "
                 "fireside-alto" in run_cli("set", "voice_medium", "Bob").stderr)
         assert settings_path.read_text() == before_bad_voice
 
