@@ -11,6 +11,11 @@ real volume, lit by the key light, never a thin line of dust. Fewer, bolder part
 - git4_c, Fork: a solid Y. A stem rises from a commit ring and splits into two branches, each ending in its own ring,
   one swinging forward in depth and one back. Each beat the branches draw together and merge into one line, their
   rings meeting as one, and then part again.
+- git4_d, Graph: the commit graph as a solid in space, each commit a chunky lit coin on a thick square trunk, and a
+  branch out and forward to its own coin. It swings slowly about a three-quarter view, so the coins show their edges
+  and the branch parts from the trunk in parallax.
+- git4_e, Carved: the fork mark carved as one deep solid, with a filled face, a bright bevel, clean ring holes and side
+  walls that catch the light as it swings slowly about a three-quarter view.
 
 The tubes are drawn as their half that faces the viewer: each grain keeps its place along the tube and across it as
 seen, so a tube always reads as a round solid bar and no grain is spent on a back that no one sees. No bead or
@@ -290,12 +295,162 @@ def _fork():
 
 
 # ---------------------------------------------------------------------------
+# Round two of this module, after the coordinator's review: a/b/c read as flat glyphs in dust rope, seen face on.
+# D and E are sculpted solids with filled, lit faces, seen at a three-quarter angle and swung slowly, so the turn
+# shows their depth, as prism3's turn shows its. A swing, not a whole turn: seen from behind or edge on, a branch
+# hides behind its trunk and the mark stops reading as git. They use icons_wow2's rigid solids: each face is lit by
+# its own normal, and a face that turns away goes dark.
+# ---------------------------------------------------------------------------
+
+def _bar(n, a, b, h, rng, wf=0.85, we=1.1):
+    """A square bar from a to b, h its half width: four filled faces and four bright edges, no end caps (each end
+    meets a commit)."""
+    t = _unit(tuple(q - p for p, q in zip(a, b)))
+    u = _unit((t[1], -t[0], 0.0)) if abs(t[2]) < 0.9 else (1.0, 0.0, 0.0)  # Across the bar, in the graph's plane.
+    w = (t[1] * u[2] - t[2] * u[1], t[2] * u[0] - t[0] * u[2], t[0] * u[1] - t[1] * u[0])
+    run = tuple(q - p for p, q in zip(a, b))
+    faces, edges = [], []
+    for nrm, side in ((u, w), (w, u)):
+        for k in (-1.0, 1.0):
+            o = tuple(a[i] + k * h * nrm[i] - h * side[i] for i in range(3))
+            faces.append(w2._quad(o, run, tuple(2 * h * c for c in side), tuple(k * c for c in nrm), wf))
+    for ku in (-1.0, 1.0):
+        for kw in (-1.0, 1.0):
+            off = tuple(h * (ku * u[i] + kw * w[i]) for i in range(3))
+            edges.append(w2._seg(tuple(p + o for p, o in zip(a, off)), tuple(p + o for p, o in zip(b, off)),
+                                 _unit(tuple(ku * u[i] + kw * w[i] for i in range(3))), we, 0.15))
+    return w2._mesh(n, faces, edges, rng, 0.4)
+
+
+def _swing(T, mid, reach, period, start):
+    """A slow swing about a three-quarter view: still until start - 1, then eased in, then a sine."""
+    return mid + reach * _eased_in(T, start - 1.0, 1.0) * sin(TAU * (T - start) / period)
+
+
+# ---------------------------------------------------------------------------
+# D: Graph. The commit graph as a solid in space: each commit a chunky coin facing the viewer, its face filled and
+# its rim bright, on a thick square trunk; a branch leaves the middle commit out and forward to its own commit. It
+# swings slowly about a three-quarter view, so the coins show their edges and the branch parts from the trunk.
+# ---------------------------------------------------------------------------
+
+GR_R, GR_H, GR_BAR = 11.5, 4.0, 3.3  # A commit's radius and half thickness, and a bar's half width.
+GR_MAIN = (40.0, 2.0, -38.0)  # The trunk's commits' y, foot to head.
+GR_TIP = (34.0, -24.0, 18.0)  # The branch's commit: right, up, and forward.
+GR_MID, GR_REACH, GR_SWAY, GR_PITCH = 0.42, 0.32, 6.5, -0.3  # The swing's middle and reach (rad), period, pitch.
+GR_START = 2.0  # The swing starts as the dust lands (form seconds).
+
+
+def _coin_commit(n, c, rng):
+    faces = [w2._annulus(GR_H, 0.0, GR_R, 1.0, 0.72), w2._band(GR_R, -GR_H, GR_H, 0.85)]
+    edges = [w2._circle(GR_H, GR_R, 1.0, 1.2)]
+    return w2._xf(w2._mesh(n, faces, edges, rng, 0.4), w2.I3, c)
+
+
+def _graph():
+    arrive = (0.0, 0.15, 0.3)  # The trunk and its commits; the branch's bar; the branch's commit.
+    foot, mid, head = ((0.0, y, 0.0) for y in GR_MAIN)
+    d = _unit(tuple(e - m for e, m in zip(GR_TIP, mid)))
+    leave = tuple(m + (GR_R + 1.0) * c for m, c in zip(mid, d))
+    reach = tuple(e - (GR_R + 1.0) * c for e, c in zip(GR_TIP, d))
+
+    def parts(rng):
+        trunk = (_coin_commit(118, foot, rng) + _coin_commit(118, mid, rng) + _coin_commit(118, head, rng)
+                 + _bar(46, (0.0, GR_MAIN[0] - GR_R, 0.0), (0.0, GR_MAIN[1] + GR_R, 0.0), GR_BAR, rng)
+                 + _bar(50, (0.0, GR_MAIN[1] - GR_R, 0.0), (0.0, GR_MAIN[2] + GR_R, 0.0), GR_BAR, rng))
+        return [trunk, _bar(72, leave, reach, GR_BAR, rng), _coin_commit(118, GR_TIP, rng)]
+
+    def frame(T):
+        pose = (w2._ry(_swing(T, GR_MID, GR_REACH, GR_SWAY, GR_START)), w2.O3, 1.0)
+        return _view(0.0, GR_PITCH), (pose, pose, pose), None
+    return _Sketch("Graph", arrive, parts, frame)
+
+
+# ---------------------------------------------------------------------------
+# E: Carved. The fork mark (a Y: a stem from one commit ring splitting to two) carved as one deep solid: a filled
+# front face, a bright bevel round its outline, ring holes cut clean through, and side walls that show at a
+# three-quarter view. It swings slowly, so the walls catch the light.
+# ---------------------------------------------------------------------------
+
+CV_R, CV_W, CV_DEPTH = 14.0, 5.0, 7.5  # A ring's radius to its stroke's middle; a stroke's half width; half depth.
+CV_Y, CV_X, CV_SPLIT = 38.0, 27.0, 8.0  # The rings' y, the top rings' x, and where the stem splits.
+CV_MID, CV_REACH, CV_SWAY, CV_PITCH = 0.45, 0.3, 6.5, -0.26  # The swing's middle and reach (rad), period, pitch.
+CV_START = 2.0
+
+
+def _carved_shape():
+    """The mark as rings and stroke segments: (inside(x, y), boundary curves as (length, point and outward normal))."""
+    r, w = CV_R, CV_W
+    rings = [(0.0, CV_Y), (-CV_X, -CV_Y), (CV_X, -CV_Y)]
+    segs = [((0.0, CV_Y - r), (0.0, CV_SPLIT))]
+    for x in (-CV_X, CV_X):
+        arm = _cubic((0.0, CV_SPLIT, 0.0), (0.0, CV_SPLIT - 15.0, 0.0), (x, -CV_Y + r + 15.0, 0.0), (x, -CV_Y + r, 0.0))
+        pts = [arm(k / 12) for k in range(13)]
+        segs += [(p[:2], q[:2]) for p, q in zip(pts, pts[1:])]
+
+    def near(px, py, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        f = max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(px - a[0] - f * dx, py - a[1] - f * dy)
+
+    def inside(px, py):
+        holes = any(math.hypot(px - cx, py - cy) < r - w for cx, cy in rings)
+        return not holes and (any(abs(math.hypot(px - cx, py - cy) - r) <= w for cx, cy in rings)
+                              or any(near(px, py, a, b) <= w for a, b in segs))
+
+    curves = []
+    for cx, cy in rings:
+        for rad, k in ((r + w, 1.0), (r - w, -1.0)):
+            curves.append((TAU * rad, lambda s, cx=cx, cy=cy, rad=rad, k=k:
+                           ((cx + rad * cos(TAU * s), cy + rad * sin(TAU * s)), (k * cos(TAU * s), k * sin(TAU * s)))))
+    for a, b in segs:
+        nx, ny = _unit((b[1] - a[1], a[0] - b[0], 0.0))[:2]
+        for k in (-1.0, 1.0):
+            curves.append((math.dist(a, b), lambda s, a=a, b=b, nx=k * nx, ny=k * ny:
+                           ((a[0] + (b[0] - a[0]) * s + w * nx, a[1] + (b[1] - a[1]) * s + w * ny), (nx, ny))))
+    return inside, curves
+
+
+def _carved():
+    inside, curves = _carved_shape()
+    arrive = (0.0, 0.12)  # The face; the bevel and walls.
+    bx, by = CV_X + CV_R + CV_W, CV_Y + CV_R + CV_W
+
+    def outline(rng, count):
+        """Points on the solid's true outline: each curve's points that no other stroke covers."""
+        pts, total = [], sum(ln for ln, _ in curves)
+        for ln, f in curves:
+            m = max(4, int(5000 * ln / total))
+            for i in range(m):
+                (px, py), (nx, ny) = f((i + rng.random()) / m)
+                if not inside(px + 0.9 * nx, py + 0.9 * ny) and inside(px - 0.9 * nx, py - 0.9 * ny):
+                    pts.append((px, py, nx, ny))
+        return [pts[int(i * len(pts) / count)] for i in range(count)]
+
+    def parts(rng):
+        face = []
+        for s, t in w2._even(6000, rng):  # The front face: an even lattice, kept where the mark is.
+            px, py = -bx + 2 * bx * s, -by + 2 * by * t
+            if inside(px, py):
+                face.append((px, py, CV_DEPTH, 0.0, 0.0, 1.0, 0.8, 0.0))
+        face = [face[int(i * len(face) / 280)] for i in range(280)]
+        rim = [(px, py, CV_DEPTH - 0.4, *_unit((nx, ny, 0.9)), 1.15, 0.0) for px, py, nx, ny in outline(rng, 200)]
+        walls = [(px, py, rng.uniform(-CV_DEPTH, CV_DEPTH - 1.2), nx, ny, 0.0, 0.85, 0.0)
+                 for px, py, nx, ny in outline(rng, 160)]
+        return [face, rim + walls]
+
+    def frame(T):
+        pose = (w2._ry(_swing(T, CV_MID, CV_REACH, CV_SWAY, CV_START)), w2.O3, 1.0)
+        return _view(0.0, CV_PITCH), (pose, pose), None
+    return _Sketch("Carved", arrive, parts, frame)
+
+
+# ---------------------------------------------------------------------------
 # The registry, in devs_pack's contract, through icons_wow2's machinery, as icons_read7.
 # ---------------------------------------------------------------------------
 
-SKETCHES = {"git4_a": _branch, "git4_b": _pull, "git4_c": _fork}
+SKETCHES = {"git4_a": _branch, "git4_b": _pull, "git4_c": _fork, "git4_d": _graph, "git4_e": _carved}
 SPANS = {"git4_a": FK_SWAY, "git4_b": 2 * (PL_DRAW + PL_HOLD + PL_DIM + PL_REST),  # One whole cycle, sway included.
-         "git4_c": 2 * (FY_JOIN + FY_MERGED + FY_PART + FY_HOLD)}
+         "git4_c": 2 * (FY_JOIN + FY_MERGED + FY_PART + FY_HOLD), "git4_d": GR_SWAY, "git4_e": CV_SWAY}
 
 
 def _fit(name):
