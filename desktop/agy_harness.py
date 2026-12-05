@@ -542,9 +542,9 @@ class Antigravity(Harness):
     short = "Antigravity"  # In the permission card: "Antigravity requests Bash."
     # agy reports a tool call after it has started the tool, so a request with no tool mark may have run one.
     marks_tools_first = False
-    # The defaults, when the settings name none. Low thinking for a voice: on the same turn Neon took 14.7 seconds at
-    # low and 22.1 at medium, mostly in its last step, with the same answer. agent_effort medium or high restores more.
-    model, effort = "gemini-4-neon", "low"
+    # The defaults, when the settings name none. The owner chose medium over low (2026-12-05), though on one turn Neon
+    # took 14.7 seconds at low and 22.1 at medium. agent_effort low trades thinking for speed.
+    model, effort = "gemini-4-neon", "medium"
     # Rook's setup deadline (rook.py setup_deadline): agy falls back when it has sent nothing for setup_quiet seconds,
     # or at setup_limit in all. A working agy streams something every few seconds: in every captured turn its first
     # message came within 6 seconds. The first start of a day took over 30 seconds, and the next one 12.

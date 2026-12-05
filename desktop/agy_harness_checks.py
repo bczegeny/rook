@@ -405,7 +405,7 @@ def check():
     # A failed handshake, such as a missing sign-in, ends agy, so the stream ends and Rook falls back.
     killed = []
     agy = Antigravity()
-    assert (agy.model, agy.effort, Antigravity("gemini-4-carbon", "max").effort) == ("gemini-4-neon", "low", "max")
+    assert (agy.model, agy.effort, Antigravity("gemini-4-carbon", "max").effort) == ("gemini-4-neon", "medium", "max")
     agy.command("PROMPT", {}, "s", None, ())
     agy.begin(SimpleNamespace(pid=None, kill=lambda: killed.append(1), stdin=SimpleNamespace(write=lambda line: None)),
               "s", "setup", "Setup.")
