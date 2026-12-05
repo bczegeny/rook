@@ -10,6 +10,7 @@ blocked or done, with the reply from Pi's session file or else the screen. Stand
 """
 
 import asyncio
+import contextlib
 from datetime import datetime
 import hashlib
 import json
@@ -21,6 +22,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -50,6 +52,7 @@ GAME_SCAN_SECONDS = 90
 RECHECK_SECONDS = 3  # The fresh count read before a blocked agent's news is handed over.
 SHOW_SECONDS = 25  # One t3 thread show, local or over SSH, may take this long before it counts as failed.
 PENDING_SECONDS = 8  # One read of T3's pending request details, local or over SSH.
+STOP_SECONDS = 5  # A timed-out command gets this long after TERM to clean up, before SIGKILL.
 KEEP_SECONDS = 30 * 60  # A thread that finished with nothing pending is watched this much longer.
 QUIET_SECONDS = 40 * 60  # A busy thread with no new item this long gets a silent "quiet since" mark.
 UNREACHABLE_SECONDS = 2 * 3600  # A thread that cannot be read this long is dropped quietly.
@@ -602,15 +605,17 @@ class Watcher:
             return None, f"No machine named {entry['machine']}." + (f" ({err})" if err else "")
         try:
             process = await asyncio.create_subprocess_exec(
-                *command,
+                *command, start_new_session=True,
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         except OSError as exc:
             return None, str(exc)
         try:
             output, error = await asyncio.wait_for(process.communicate(), seconds)
+        except asyncio.CancelledError:  # Rook stops its tasks at shutdown. A cancel never waits.
+            let_go(process)
+            raise
         except TimeoutError:
-            process.kill()
-            await process.wait()
+            await end_group(process)
             return None, "timed out"
         if process.returncode:
             return None, (error.decode(errors="replace").strip().splitlines() or [f"exit {process.returncode}"])[-1]
@@ -622,16 +627,19 @@ class Watcher:
     async def show_many(self, machine, entries):
         """{thread: (its JSON, None)} for one machine's threads, read with one command, so a machine over SSH pays one
         connection. A thread whose read failed is left out, for its own read to name the error. A command that failed
-        whole gives each thread its error."""
+        whole gives each thread its error. A timeout keeps every thread read before it. The one it cut off and the ones
+        after it are left out, so each one's own read says whether it fails."""
         entry = machines().get(machine)
         if not entry:
             return {}
+        # A thread whose last read failed goes last, so a slow one holds up no other.
+        entries = sorted(entries, key=lambda e: bool(e.get("failed_since")))
         script = "; ".join(f"{shlex.quote(entry['t3'])} thread show {shlex.quote(e['thread'])} --messages 6 --json "
                            "2>/dev/null; printf '\\n##%s\\n' $?" for e in entries)
         output, error = await output_of(on_quietly(machine, "sh", "-c", script), SHOW_SECONDS + 5 * len(entries))
         sections = split_sections(output or "")
-        if error and not sections:  # A command that never started leaves each thread to its own read.
-            return {} if output is None and error != "timed out" else {e["thread"]: (None, error) for e in entries}
+        if error and not sections and error != "timed out":  # A command that never started leaves each to its own read.
+            return {} if output is None else {e["thread"]: (None, error) for e in entries}
         shown = {}
         for e, (ok, text) in zip(entries, sections):
             try:
@@ -1673,8 +1681,20 @@ import json, subprocess, sys
 t3, scopes = sys.argv[1], sys.argv[2:]
 def read(*args):
     try:
-        done = subprocess.run([t3, *args, "--json"], capture_output=True, text=True, timeout=20)
-        return json.loads(done.stdout) if done.returncode == 0 else None
+        p = subprocess.Popen([t3, *args, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out = p.communicate(timeout=20)[0]
+        except subprocess.TimeoutExpired:
+            p.terminate()  # TERM first: the t3 wrapper traps it and unmounts T3. A SIGKILL would leave the mount.
+            try:
+                p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.stdout.close()
+                p.stderr.close()
+                p.wait(5)
+            return None
+        return json.loads(out) if p.returncode == 0 else None
     except Exception:
         return None
 ids = []
@@ -2031,23 +2051,108 @@ print(json.dumps({"ok": True, "requests": out}))
 
 
 async def output_of(command, seconds):
-    """(stdout, None) of a command, or (None, an error). It never hangs past seconds."""
+    """(stdout, None) of a command, (what it printed before the limit, "timed out"), or (None, an error). It never
+    hangs past seconds."""
     try:
         # A session of its own, so a timeout kills the whole group: sh and every t3 it started.
         process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL, start_new_session=True,
                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError as exc:
         return None, str(exc)
-    try:
-        output, _ = await asyncio.wait_for(process.communicate(), seconds)
-    except TimeoutError:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    chunks = []
+
+    async def drain():  # Its own reads, so what came before a timeout is kept.
+        while chunk := await process.stdout.read(65536):
+            chunks.append(chunk)
         await process.wait()
-        return None, "timed out"
-    return output.decode(errors="replace"), None if process.returncode == 0 else f"exit {process.returncode}"
+    try:
+        await asyncio.wait_for(drain(), seconds)
+    except asyncio.CancelledError:  # Rook stops its tasks at shutdown. A cancel never waits.
+        let_go(process)
+        raise
+    except TimeoutError:
+        await end_group(process)
+        return b"".join(chunks).decode(errors="replace"), "timed out"
+    return b"".join(chunks).decode(errors="replace"), None if process.returncode == 0 else f"exit {process.returncode}"
+
+
+async def end_group(process):
+    """End a timed-out command that runs in a session of its own. TERM goes to its whole group first: T3's t3 wrapper
+    traps it, ends its CLI, unmounts T3 and stops its mount helper, which runs in a session of its own. A SIGKILL skips
+    that trap and leaves the mount behind. Only a group still open after STOP_SECONDS gets SIGKILL."""
+    try:
+        with contextlib.suppress(OSError):  # A signal that fails must not skip the wait or the pipe close.
+            os.killpg(process.pid, signal.SIGTERM)
+        await asyncio.wait_for(asyncio.gather(process.communicate(), group_gone(process)), STOP_SECONDS)
+    except TimeoutError:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    except asyncio.CancelledError:  # TERM is out already. Another signal now would kill the wrapper's cleanup.
+        let_go(process, term=False)
+        raise
+    # A child in another session may still hold the output open, and wait() would wait on it. asyncio has no public
+    # way to stop that wait, so this closes the pipes through the process's transport.
+    process._transport.close()
+    await process.wait()
+
+
+async def group_gone(process):
+    """Return once the command and its whole group have ended. An end of output is no proof: the scan's Python exits
+    on TERM at once, while the t3 wrapper it started still cleans up on pipes of its own."""
+    with contextlib.suppress(ProcessLookupError):  # No one is left in the group.
+        while True:
+            await asyncio.sleep(0.1)
+            if process.returncode is not None:  # Reaped, so its id now names only the group.
+                with contextlib.suppress(PermissionError):  # The group is there, but one we may not signal.
+                    os.killpg(process.pid, 0)
+
+
+def stop_group(process):
+    """run()'s end_group: TERM to the whole group, then SIGKILL to any of it still alive STOP_SECONDS later."""
+    deadline = time.monotonic() + STOP_SECONDS
+    gone = False
+    try:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):  # ValueError: output not whole text.
+            process.communicate(timeout=STOP_SECONDS)
+        while not gone and time.monotonic() < deadline:  # Its output can end before its group does, as in group_gone().
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                gone = True
+            except PermissionError:  # The group is there, but one we may not signal.
+                pass
+            time.sleep(0.1)
+    finally:  # Also when a Ctrl-C cuts the grace short: the rest of the group dies before any exception leaves.
+        if not gone:
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+
+
+def let_go(process, term=True):
+    """A cancel's cleanup, which never waits: TERM to the command's whole group unless one went out already, so T3's
+    wrapper cleans up on its own, and our ends of its pipes closed. Not the process transport: closing that SIGKILLs a
+    leader that still runs, and in show() the leader is the wrapper itself."""
+    if term:
+        with contextlib.suppress(OSError):  # A signal that fails must not replace the cancel or skip the pipe close.
+            os.killpg(process.pid, signal.SIGTERM)
+    for fd in (1, 2):
+        if pipe := process._transport.get_pipe_transport(fd):
+            pipe.close()
+
+
+def run(argv, seconds):
+    """subprocess.run of argv with no stdin and its output captured as text, for a command that may run t3. A timeout
+    raises TimeoutExpired as subprocess.run does, but ends the command as end_group does."""
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=True) as process:
+        try:
+            output, error = process.communicate(timeout=seconds)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):  # Ctrl-C reaches only us: the command has a session.
+            stop_group(process)
+            raise
+    return subprocess.CompletedProcess(argv, process.returncode, output, error)
 
 
 async def refresh_roster(roster, log, projects=None, local=True):
@@ -2072,8 +2177,9 @@ async def refresh_roster(roster, log, projects=None, local=True):
         output, error = await output_of(on_quietly(machine, "sh", "-c", script), LIST_SECONDS)
         if error:
             log("roster_unreachable", machine=machine, error=error)
+        sections = split_sections(output or "")  # A timeout keeps the projects listed before it.
+        if error and not sections:
             return
-        sections = split_sections(output)
         fresh, done = {}, set()
         for (scope, name), (ok, text) in zip(scopes.items(), sections):
             try:
@@ -2200,6 +2306,7 @@ def _check():
             f"table = json.loads(pathlib.Path({str(t3_replies)!r}).read_text())\n"
             "tid = sys.argv[3] if len(sys.argv) > 3 else ''\n"
             "reply = table.get(tid, {'rc': 1, 'stderr': 'thread not found'})\n"
+            "__import__('time').sleep(reply.get('sleep', 0))\n"
             "if reply.get('rc', 0):\n"
             "    sys.stderr.write(reply.get('stderr', 'error') + '\\n')\n"
             "    raise SystemExit(reply['rc'])\n"
@@ -2833,6 +2940,23 @@ def _check():
             set_replies({build: thread(build)})
             shown = await watcher.show_many("host-a", list(watcher.entries.values()))
             assert set(shown) == {build} and shown[build][0]["thread"]["id"] == build, shown
+            # A slow thread holds up no other. A timeout keeps what was read before it. The thread it cut off and the
+            # ones after it are left to their own reads, and next time a thread that failed goes last.
+            global SHOW_SECONDS
+            saved_show, SHOW_SECONDS = SHOW_SECONDS, -8  # The batch limit, SHOW_SECONDS + 5 a thread, is 2 seconds.
+            try:
+                set_replies({build: {"sleep": 60}, other: thread(other)})
+                assert await watcher.show_many("host-a", list(watcher.entries.values())) == {}
+                watcher.entries[("host-a", build)]["failed_since"] = time.time()
+                for limit in (2, 4, 8):  # More room only when this machine is slow to answer the fast read.
+                    SHOW_SECONDS = limit - 10
+                    shown = await watcher.show_many("host-a", list(watcher.entries.values()))
+                    if other in shown:
+                        break
+                assert set(shown) == {other} and shown[other][0]["thread"]["id"] == other, shown
+            finally:
+                SHOW_SECONDS = saved_show
+            watcher.entries[("host-a", build)]["failed_since"] = None
             told = await news({build: thread(build), other: {"rc": 1, "stderr": "thread not found"}})
             assert len(told) == 1 and ("host-a", other) not in watcher.entries, told
             # Each machine's news goes out as soon as that machine is read.
@@ -3335,6 +3459,44 @@ def _check():
             except ProcessLookupError:
                 pass
             assert logs[-1] == "roster_unreachable", logs
+            # A timed-out call gets TERM first, as T3's own t3 wrapper needs: its EXIT trap then stops the mount helper
+            # it started in a session of its own and removes its temp folder. A SIGKILL skipped both.
+            # The mount helper starts first, in a session of its own, and is ready before the call's limit starts. The
+            # wrapper takes its pid as $1, where T3's wrapper takes $! of the helper it starts.
+            wrapper, work_dir, ready = bin_dir / "t3-wrapper", base / "t3-work", base / "t3-helper.ready"
+            armed = base / "t3-wrapper.armed"  # The wrapper made it past its last trap.
+            wrapper.write_text(f"#!/bin/sh\nwork={work_dir}\nmounter=$1\n"
+                               "trap 'kill -HUP \"$mounter\"; rm -rf \"$work\"' EXIT\ntrap 'exit 130' INT TERM HUP\n"
+                               f"mkdir \"$work\"\nsleep 60 &\ncli=$!\ntrap 'kill -TERM \"$cli\"' TERM\n: > {armed}\n"
+                               "wait \"$cli\"\nwhile kill -0 \"$cli\" 2>/dev/null; do wait \"$cli\"; done\n")
+            wrapper.chmod(0o755)
+            helper = None
+            try:
+                for limit in (1, 2, 4):  # More room only when this machine is slow to start the wrapper.
+                    if helper:  # A run cut before the wrapper was armed proves nothing, and it may have used the HUP.
+                        helper.kill()
+                        helper.wait()
+                    ready.unlink(missing_ok=True)
+                    helper = subprocess.Popen([sys.executable, "-c", "import pathlib, signal, sys, time\n"
+                                               "signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))\n"
+                                               f"pathlib.Path({str(ready)!r}).touch()\ntime.sleep(60)\nsys.exit(1)\n"],
+                                              start_new_session=True)
+                    for _ in range(100):
+                        if ready.exists():
+                            break
+                        time.sleep(0.05)
+                    assert ready.exists(), "The mount helper stand-in never started."
+                    result = asyncio.run(output_of(["sh", "-c", f"{wrapper} {helper.pid}; echo next"], limit))
+                    if armed.exists():
+                        break
+                assert armed.exists() and result == ("", "timed out"), result
+                # output_of returns once the wrapper has closed its output, so its EXIT trap has run by now.
+                assert not work_dir.exists(), "A timed-out t3 call skipped its wrapper's cleanup."
+                assert helper.wait(5) == 0, "A timed-out t3 call left its mount helper running."  # 0: it got the HUP.
+            finally:  # A helper that never got its HUP is stopped here, so a failed check leaves nothing behind.
+                if helper and helper.poll() is None:
+                    helper.kill()
+                    helper.wait()
 
             # The refresh waits while the owner uses Rook or plays, and lists this machine only every
             # LOCAL_ROSTER_SECONDS. Saved rows are unconfirmed until a refresh runs.

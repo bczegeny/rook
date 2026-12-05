@@ -1715,16 +1715,16 @@ def check_restart():
             watch.add(entries, "t-1")
             assert ("alice", "t-1") in entries
             seen_argv = []
-            real_run = subprocess.run
-            def fake_run(argv, **kw):
+            real_run = watch.run
+            def fake_run(argv, seconds):
                 seen_argv.append(argv)
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"thread": {"pendingRequestCount": 0}}), "")
-            subprocess.run = fake_run
+            watch.run = fake_run
             try:
                 assert send_receipt({"machine": None, "tool": "t3_pending_request", "thread": "t-1", "digest": ""}) == ("landed", "no question waits")
                 assert seen_argv and seen_argv[0][0] == "t3", seen_argv
             finally:
-                subprocess.run = real_run
+                watch.run = real_run
             # Fix 2: no build threads -> clean short prompt with no handoff/Fable/Opus/Neon/bare Auto.
             empty_sec = _build_threads_prompt_section()
             for bad in ("handoff", "Fable", "Opus", "Neon", "Auto "):

@@ -165,13 +165,7 @@ def _github_author(run_cmd, deadline):
 def _run_cmd(argv, timeout):
     """Run argv with no stdin and a timeout. Return (returncode, stdout, stderr)."""
     try:
-        done = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=max(0.5, timeout),
-        )
+        done = watch.run(argv, max(0.5, timeout))  # A timeout lets a t3 wrapper clean up.
         return done.returncode, done.stdout, done.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "timed out"
