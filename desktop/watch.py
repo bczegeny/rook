@@ -2081,13 +2081,12 @@ async def end_group(process):
     traps it, ends its CLI, unmounts T3 and stops its mount helper, which runs in a session of its own. A SIGKILL skips
     that trap and leaves the mount behind. Only a group still open after STOP_SECONDS gets SIGKILL."""
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        with contextlib.suppress(OSError):  # A signal that fails must not skip the wait or the pipe close.
+            os.killpg(process.pid, signal.SIGTERM)
         await asyncio.wait_for(asyncio.gather(process.communicate(), group_gone(process)), STOP_SECONDS)
     except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(OSError):
             os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
     except asyncio.CancelledError:  # TERM is out already. Another signal now would kill the wrapper's cleanup.
         let_go(process, term=False)
         raise
@@ -2100,24 +2099,35 @@ async def end_group(process):
 async def group_gone(process):
     """Return once the command and its whole group have ended. An end of output is no proof: the scan's Python exits
     on TERM at once, while the t3 wrapper it started still cleans up on pipes of its own."""
-    with contextlib.suppress(OSError):  # No one is left in the group.
+    with contextlib.suppress(ProcessLookupError):  # No one is left in the group.
         while True:
             await asyncio.sleep(0.1)
             if process.returncode is not None:  # Reaped, so its id now names only the group.
-                os.killpg(process.pid, 0)
+                with contextlib.suppress(PermissionError):  # The group is there, but one we may not signal.
+                    os.killpg(process.pid, 0)
 
 
 def stop_group(process):
     """run()'s end_group: TERM to the whole group, then SIGKILL to any of it still alive STOP_SECONDS later."""
     deadline = time.monotonic() + STOP_SECONDS
-    with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):  # ValueError: output not whole text.
-        os.killpg(process.pid, signal.SIGTERM)
-        process.communicate(timeout=STOP_SECONDS)
-    with contextlib.suppress(OSError):  # No one is left in the group.
-        while time.monotonic() < deadline:  # Its output can end before its group does, as in group_gone().
-            os.killpg(process.pid, 0)
+    gone = False
+    try:
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):  # ValueError: output not whole text.
+            process.communicate(timeout=STOP_SECONDS)
+        while not gone and time.monotonic() < deadline:  # Its output can end before its group does, as in group_gone().
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                gone = True
+            except PermissionError:  # The group is there, but one we may not signal.
+                pass
             time.sleep(0.1)
-        os.killpg(process.pid, signal.SIGKILL)
+    finally:  # Also when a Ctrl-C cuts the grace short: the rest of the group dies before any exception leaves.
+        if not gone:
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
 
 
 def let_go(process, term=True):
@@ -2125,7 +2135,7 @@ def let_go(process, term=True):
     wrapper cleans up on its own, and our ends of its pipes closed. Not the process transport: closing that SIGKILLs a
     leader that still runs, and in show() the leader is the wrapper itself."""
     if term:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(OSError):  # A signal that fails must not replace the cancel or skip the pipe close.
             os.killpg(process.pid, signal.SIGTERM)
     for fd in (1, 2):
         if pipe := process._transport.get_pipe_transport(fd):
