@@ -261,8 +261,9 @@ class Handler(BaseHTTPRequestHandler):
         if not text or len(text) > MAX_TEXT:
             return self.reply(400, {"error": f"text must be 1 to {MAX_TEXT} characters"})
         voice = body.get("voice") or DEFAULT_VOICE
-        if voice not in VOICES:
-            return self.reply(400, {"error": f"unknown voice {voice!r}; use one of {sorted(VOICES)}"})
+        if voice not in VOICES:  # A saved voice this server no longer has, such as a retired one, speaks as the default.
+            print(f"There is no voice {voice!r}, so {DEFAULT_VOICE} speaks.", file=sys.stderr, flush=True)
+            voice = DEFAULT_VOICE
         temp = body.get("temperature")
         temp = TEMPERATURE["default"] if temp is None else temp
         if isinstance(temp, bool) or not isinstance(temp, (int, float)) or temp != temp:

@@ -31,10 +31,10 @@ SCRIPT = Path(__file__).resolve().with_name("relay.py")
 
 
 # The onboarding voice audition. The voice in use speaks first, then the medium voices chosen to offer
-# (2026-11-24: Late-Night Architect and Velvet Wit). Each sample has range: warmth, a little humour, and a question,
+# (2026-12-05: Late-Night Architect and Fireside Alto). Each sample has range: warmth, a little humour, and a question,
 # about eight seconds each. The samples go through the running speech worker, so they keep the live speed, volume
 # and expressiveness: only the voice differs.
-OFFERED = ("late-night-architect", "velvet-wit")
+OFFERED = ("late-night-architect", "fireside-alto")
 SMALL_OFFERED = ("Miles", "Bryony")
 SAMPLES = ("Good morning! The build passed overnight, and it seemed rather proud of itself. "
            "Shall I read you the two reviews waiting?",
@@ -164,6 +164,8 @@ def audition_command(argv):
     health = medium_voice("/health") if engine == "medium" else None
     names = (health or {}).get("voices") or ()
     current = values.get("voice_medium") if engine == "medium" else values.get("voice")
+    if engine == "medium" and current not in names:  # A retired voice speaks as the server's default.
+        current = (health or {}).get("default_voice")
     medium = bool(health and health.get("loaded") and current in names)
     if medium:
         picks = [v for v in dict.fromkeys((current, *OFFERED)) if v in names]

@@ -360,19 +360,19 @@ def check_settings():
         added = json.loads((cfg_home / "rook/pronunciations.json").read_text())["senses"]["small"]
         assert added == {"lead": {"spelling": "leed", "sense": "the metal"}}, added
         (cfg_home / "rook/pronunciations.json").write_text(before_senses)
-        assert "Saved voice_medium = velvet-wit." in run_cli("set", "voice_medium", "Velvet Wit").stdout
+        assert "Saved voice_medium = southern-ember." in run_cli("set", "voice_medium", "Southern Ember").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "previous").stdout
-        assert "Saved voice_medium = observatory-keeper." in run_cli("set", "voice_medium", "Observatory Keeper").stdout
-        assert json.loads(settings_path.read_text())["voice_medium"] == "observatory-keeper"
-        assert "Saved voice_medium = observatory-keeper." in run_cli("set", "voice_medium", "the observatory keeper").stdout
+        assert "Saved voice_medium = coastal-calm." in run_cli("set", "voice_medium", "Coastal Calm").stdout
+        assert json.loads(settings_path.read_text())["voice_medium"] == "coastal-calm"
+        assert "Saved voice_medium = southern-ember." in run_cli("set", "voice_medium", "the southern ember").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "Late Night Architect").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "late-night architect").stdout
         assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "Architect").stdout
-        assert "Saved voice_medium = cedar-baritone." in run_cli("set", "voice_medium", "Cedar Baritone").stdout
+        assert "Saved voice_medium = lone-star." in run_cli("set", "voice_medium", "Lone Star").stdout
         assert "Saved voice_medium = quiet-pilot." in run_cli("set", "voice_medium", "Quiet Pilot").stdout
         assert "Saved voice_medium = fireside-alto." in run_cli("set", "voice_medium", "Fireside Alto").stdout
         assert "Saved voice_medium = quiet-pilot." in run_cli("set", "voice_medium", "previous").stdout
-        assert "Saved voice_medium = observatory-keeper." in run_cli("set", "voice_medium", "Observatory Keeper").stdout
+        assert "Saved voice_medium = coastal-calm." in run_cli("set", "voice_medium", "Coastal Calm").stdout
         assert "Saved voice_engine = small." in run_cli("set", "voice_engine", "previous").stdout
         # agent setting: claude, antigravity, and codex with model prefix validation.
         cx_set = run_cli("set", "agent", "codex")
@@ -387,7 +387,7 @@ def check_settings():
         assert run_cli("set", "agent", "claude").returncode == 0
         before_bad_voice = settings_path.read_text()
         assert "small or medium" in run_cli("set", "voice_engine", "large").stderr
-        assert ("late-night-architect, velvet-wit, observatory-keeper, cedar-baritone, quiet-pilot, "
+        assert ("late-night-architect, quiet-pilot, "
                 "fireside-alto" in run_cli("set", "voice_medium", "Bob").stderr)
         assert settings_path.read_text() == before_bad_voice
 
@@ -710,8 +710,8 @@ def check_settings():
             assert files() == before, "An audition must save nothing."
             asked[:] = []
             dry = run_cli("onboard", "--name", "Test Owner", "--key", "rightalt", "--permissions", "Full",
-                          "--voice", "Velvet Wit", "--dry-run")
-            assert dry.returncode == 0 and dry.stdout.startswith("Dry run: nothing changed.") and "velvet-wit" in dry.stdout \
+                          "--voice", "Fireside Alto", "--dry-run")
+            assert dry.returncode == 0 and dry.stdout.startswith("Dry run: nothing changed.") and "fireside-alto" in dry.stdout \
                 and "talk_keys RightAlt" in dry.stdout and "permission_mode full" in dry.stdout \
                 and "owner_name Test Owner" in dry.stdout, (dry.stdout, dry.stderr)
             assert files() == before and not asked, asked
@@ -725,7 +725,7 @@ def check_settings():
             none = run_cli("onboard", "--voice", "none", "--dry-run")
             assert none.returncode == 0 and "the voice stays as it is" in none.stdout and files() == before, none.stdout
             refuse.append("engine")  # Rook refuses the apply: every choice stays as it was, in one write.
-            failed = run_cli("onboard", "--name", "Test Owner", "--voice", "velvet wit")
+            failed = run_cli("onboard", "--name", "Test Owner", "--voice", "fireside alto")
             refuse.clear()
             assert failed.returncode != 0 and "nothing changed" in failed.stderr, (failed.stdout, failed.stderr)
             assert files() == before, "A refused apply leaves the settings as they were."

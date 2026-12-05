@@ -54,7 +54,7 @@ relay.py pronounce sense add WORD SPELLING SENSE [--voice small|medium]|sense re
                             lists it from Rook's next start.
                             medium-fixes off stops Rook's built-in respellings on the medium voice, for a larger
                             model that says the words right. The owner's own entries still apply.
-relay.py audition           Play two medium voices, Late-Night Architect then Velvet Wit, through the running
+relay.py audition           Play two medium voices, Late-Night Architect then Fireside Alto, through the running
                             Rook. Without the medium voice it plays two small voices. It saves nothing.
 relay.py onboard --scan [--as t3|herdr|pi|none]
                             Print what onboarding detects: system, agent, memory, coding tools, machines, code

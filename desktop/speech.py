@@ -510,7 +510,7 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
 
     def ask(method, path, timeout, mark_loaded=True):
         """Send GET /health or POST /load, wait up to timeout seconds, and note whether the model is loaded."""
-        nonlocal not_ready, temp_range, voice
+        nonlocal not_ready, temp_range
         connection = connect(server.hostname, port, timeout=timeout)
         try:
             connection.request(method, path)
@@ -519,12 +519,6 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                 data = json.loads(answer.read() or b"{}")
                 if found := temperature_range(data):
                     temp_range = found
-                # A saved voice the server no longer has, such as a retired one, speaks as the server's default.
-                if isinstance(data, dict) and isinstance(names := data.get("voices"), list) and voice not in names \
-                        and isinstance(fallback := data.get("default_voice"), str) and fallback in names:
-                    print(f"The medium voice server has no {voice}, so it uses {fallback}.",
-                          file=sys.stderr, flush=True)
-                    voice = fallback
                 if isinstance(data, dict) and data.get("loaded") is True:
                     if mark_loaded:
                         loaded.set()
@@ -935,14 +929,13 @@ def check_words():
         wav.writeframes(b"\x00\x00" * 240)
     wav_bytes = wav_buf.getvalue()
     med_seen, small_seen, med_fail, load_done = [], [], [False], threading.Event()
-    med_voice, health_extra = [], [{}]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_GET(self):
-            body = json.dumps({"loaded": True, **health_extra[0]}).encode()
+            body = json.dumps({"loaded": True}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -953,7 +946,6 @@ def check_words():
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             if self.path == "/tts":
                 med_seen.append(json.loads(raw)["text"])
-                med_voice.append(json.loads(raw)["voice"])
                 if med_fail[0]:
                     self.send_response(503)
                     self.send_header("Content-Length", "0")
@@ -990,10 +982,6 @@ def check_words():
             assert med_seen[-1] == want, med_seen[-1]
             # Direct small voice selection.
             assert b"".join(gen(raw, threading.Event(), {"voice": "Miles"})) and small_seen[-1] == want, small_seen[-1]
-        health_extra[0] = {"voices": ["late-night-architect"], "default_voice": "late-night-architect"}
-        retired = medium(f"http://127.0.0.1:{srv.server_address[1]}", "jarvis-poe", 24000, small_standin)
-        assert b"".join(retired("Hello.", threading.Event())) and med_voice[-1] == "late-night-architect", med_voice
-        health_extra[0] = {}
         # Rook writes the sense spelling, and the plain word reaches the voice as it is.
         assert b"".join(gen("It is lighve now, where I live.", threading.Event()))
         assert med_seen[-1] == "It is lyeve now, where I live.", med_seen[-1]  # A retired spelling becomes today's.
