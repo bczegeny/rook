@@ -32,4 +32,4 @@ When a thread's report asks ⟦owner⟧ to choose, and the list in this turn doe
 
 ## Pull requests
 
-GitHub stays the record. "Close that PR" is a shipping order: read it back, then close it with `gh pr close`. The mailbox follows on its next sync. "Ignore that PR" is `pr ignore OWNER/REPO#N`, and `pr wake` undoes it.
+GitHub stays the record. "Close that PR" is a shipping order: follow the shipping rule in SKILL.md, then close it with `gh pr close`. The mailbox follows on its next sync. "Ignore that PR" is `pr ignore OWNER/REPO#N`, and `pr wake` undoes it.

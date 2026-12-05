@@ -18,10 +18,10 @@ Say the number, the title, the author, the state, and the checks: passing, faili
 
 ## A merge
 
-A merge is a shipping order, so read it back first, as SKILL.md says: the repository, the pull request numbers, and the environment. After ⟦owner⟧'s yes, send it to the project's main thread with this line in the constraints:
+A merge is a shipping order, so follow the shipping rule in SKILL.md. When ⟦owner⟧ just said yes to merging these pull requests, say what you are doing and send it with no second confirmation. Read it back only when that rule asks for it. Send it to the project's main thread with this line in the constraints:
 
 ```text
-Before you merge, verify with GitHub that the signed-in account has administrator rights on the repository. Run the required checks. Stop and report on any failing check or open review finding. Merge only the pull requests named above. Deploy only where the read-back said.
+Before you merge, verify with GitHub that the signed-in account has administrator rights on the repository. Run the required checks. Stop and report on any failing check or open review finding. Merge only the pull requests named above. Deploy only where this brief says.
 ```
 
 When a third party approved the order, such as "merge ready, merge in this order", quote it in the "Authorized by:" line from brief.md.
