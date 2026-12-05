@@ -1677,14 +1677,23 @@ def on_quietly(machine, *args):
 # The global scan's one command on a machine: list each project, then read each unsettled thread that runs or waits, and
 # each child of its background tasks. It prints one JSON line. ponytail: needs python3 there; a machine without it logs.
 SCAN_SCRIPT = r"""
-import json, subprocess, sys
+import json, os, signal, subprocess, sys
 t3, scopes = sys.argv[1], sys.argv[2:]
+now = {}  # The t3 call that runs now, in a session of its own, and whether it got its one TERM.
+def stop(*_):  # The scan's own TERM passes one TERM to that call, unless read() sent it one, and ends the scan.
+    if now.get("p") and not now.get("termed"):
+        now["p"].terminate()
+    os._exit(143)
+signal.signal(signal.SIGTERM, stop)
 def read(*args):
     try:
-        p = subprocess.Popen([t3, *args, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p = subprocess.Popen([t3, *args, "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+        now.update(p=p, termed=False)
         try:
             out = p.communicate(timeout=20)[0]
         except subprocess.TimeoutExpired:
+            now["termed"] = True
             p.terminate()  # TERM first: the t3 wrapper traps it and unmounts T3. A SIGKILL would leave the mount.
             try:
                 p.communicate(timeout=5)
@@ -3442,23 +3451,28 @@ def _check():
             # The mount helper starts first, in a session of its own, and is ready before the call's limit starts. The
             # wrapper takes its pid as $1, where T3's wrapper takes $! of the helper it starts.
             wrapper, work_dir, ready = bin_dir / "t3-wrapper", base / "t3-work", base / "t3-helper.ready"
-            armed = base / "t3-wrapper.armed"  # The wrapper made it past its traps.
+            armed = base / "t3-wrapper.armed"  # The wrapper made it past its last trap.
             wrapper.write_text(f"#!/bin/sh\nwork={work_dir}\nmounter=$1\n"
                                "trap 'kill -HUP \"$mounter\"; rm -rf \"$work\"' EXIT\ntrap 'exit 130' INT TERM HUP\n"
-                               f"mkdir \"$work\"\n: > {armed}\nsleep 60 &\ncli=$!\ntrap 'kill -TERM \"$cli\"' TERM\n"
+                               f"mkdir \"$work\"\nsleep 60 &\ncli=$!\ntrap 'kill -TERM \"$cli\"' TERM\n: > {armed}\n"
                                "wait \"$cli\"\nwhile kill -0 \"$cli\" 2>/dev/null; do wait \"$cli\"; done\n")
             wrapper.chmod(0o755)
-            helper = subprocess.Popen([sys.executable, "-c", "import pathlib, signal, sys, time\n"
-                                       "signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))\n"
-                                       f"pathlib.Path({str(ready)!r}).touch()\ntime.sleep(60)\nsys.exit(1)\n"],
-                                      start_new_session=True)
+            helper = None
             try:
-                for _ in range(100):
-                    if ready.exists():
-                        break
-                    time.sleep(0.05)
-                assert ready.exists(), "The mount helper stand-in never started."
                 for limit in (1, 2, 4):  # More room only when this machine is slow to start the wrapper.
+                    if helper:  # A run cut before the wrapper was armed proves nothing, and it may have used the HUP.
+                        helper.kill()
+                        helper.wait()
+                    ready.unlink(missing_ok=True)
+                    helper = subprocess.Popen([sys.executable, "-c", "import pathlib, signal, sys, time\n"
+                                               "signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))\n"
+                                               f"pathlib.Path({str(ready)!r}).touch()\ntime.sleep(60)\nsys.exit(1)\n"],
+                                              start_new_session=True)
+                    for _ in range(100):
+                        if ready.exists():
+                            break
+                        time.sleep(0.05)
+                    assert ready.exists(), "The mount helper stand-in never started."
                     result = asyncio.run(output_of(["sh", "-c", f"{wrapper} {helper.pid}; echo next"], limit))
                     if armed.exists():
                         break
@@ -3467,7 +3481,7 @@ def _check():
                 assert not work_dir.exists(), "A timed-out t3 call skipped its wrapper's cleanup."
                 assert helper.wait(5) == 0, "A timed-out t3 call left its mount helper running."  # 0: it got the HUP.
             finally:  # A helper that never got its HUP is stopped here, so a failed check leaves nothing behind.
-                if helper.poll() is None:
+                if helper and helper.poll() is None:
                     helper.kill()
                     helper.wait()
 
