@@ -611,6 +611,9 @@ class Watcher:
             return None, str(exc)
         try:
             output, error = await asyncio.wait_for(process.communicate(), seconds)
+        except asyncio.CancelledError:  # Rook stops its tasks at shutdown. The command still ends cleanly.
+            await end_group(process)
+            raise
         except TimeoutError:
             await end_group(process)
             return None, "timed out"
@@ -1689,6 +1692,9 @@ def read(*args):
                 p.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 p.kill()
+                p.stdout.close()
+                p.stderr.close()
+                p.wait(5)
             return None
         return json.loads(out) if p.returncode == 0 else None
     except Exception:
@@ -2063,6 +2069,9 @@ async def output_of(command, seconds):
         await process.wait()
     try:
         await asyncio.wait_for(drain(), seconds)
+    except asyncio.CancelledError:  # Rook stops its tasks at shutdown. The command still ends cleanly.
+        await end_group(process)
+        raise
     except TimeoutError:
         await end_group(process)
         return b"".join(chunks).decode(errors="replace"), "timed out"
@@ -2081,6 +2090,9 @@ async def end_group(process):
             os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    # A child in another session may still hold the output open, and wait() would wait on it. asyncio has no public
+    # way to stop that wait, so this closes the pipes through the process's transport.
+    process._transport.close()
     await process.wait()
 
 
@@ -2091,16 +2103,16 @@ def run(argv, seconds):
                           start_new_session=True) as process:
         try:
             output, error = process.communicate(timeout=seconds)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as timeout:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.communicate(timeout=STOP_SECONDS)
             except subprocess.TimeoutExpired:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (OSError, ValueError):  # The group is gone, or its last output is not whole text.
                 pass
-            raise
+            raise timeout
     return subprocess.CompletedProcess(argv, process.returncode, output, error)
 
 
@@ -3406,21 +3418,30 @@ def _check():
             assert logs[-1] == "roster_unreachable", logs
             # A timed-out call gets TERM first, as T3's own t3 wrapper needs: its EXIT trap then stops the mount helper
             # it started in a session of its own and removes its temp folder. A SIGKILL skipped both.
-            wrapper, helper, work_dir = bin_dir / "t3-wrapper", base / "t3-helper.pid", base / "t3-work"
-            wrapper.write_text(f"#!/bin/sh\nwork={work_dir}; mkdir \"$work\"\ntrap '' TERM\n"
-                               f"setsid sh -c 'echo $$ > {helper}; exec sleep 60' &\nmounter=$!\n"
+            wrapper, helper, work_dir = bin_dir / "t3-wrapper", bin_dir / "t3-mount-helper", base / "t3-work"
+            hup, helper_pid = Path(f"{helper}.hup"), Path(f"{helper}.pid")
+            helper.write_text(f"#!{sys.executable}\nimport os, pathlib, signal, time\nos.setsid()\n"
+                              f"signal.signal(signal.SIGHUP, lambda *_: (pathlib.Path({str(hup)!r}).touch(), os._exit(0)))\n"
+                              f"pathlib.Path({str(helper_pid)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n")
+            wrapper.write_text(f"#!/bin/sh\nwork={work_dir}; mkdir \"$work\"\ntrap '' TERM\n{helper} &\nmounter=$!\n"
                                "trap 'kill -HUP \"$mounter\"; rm -rf \"$work\"' EXIT\ntrap 'exit 130' INT TERM HUP\n"
                                "sleep 60 &\ncli=$!\ntrap 'kill -TERM \"$cli\"' TERM\n"
                                "wait \"$cli\"\nwhile kill -0 \"$cli\" 2>/dev/null; do wait \"$cli\"; done\n")
+            helper.chmod(0o755)
             wrapper.chmod(0o755)
-            assert asyncio.run(output_of(["sh", "-c", f"{wrapper}; echo next"], 1)) == ("", "timed out")
-            time.sleep(0.2)
-            assert not work_dir.exists(), "A timed-out t3 call skipped its wrapper's cleanup."
             try:
-                os.kill(int(helper.read_text()), 0)
-                raise AssertionError("A timed-out t3 call left its mount helper running.")
-            except ProcessLookupError:
-                pass
+                assert asyncio.run(output_of(["sh", "-c", f"{wrapper}; echo next"], 1)) == ("", "timed out")
+                # output_of returns once the wrapper has closed its output, so its EXIT trap has run by now.
+                assert not work_dir.exists(), "A timed-out t3 call skipped its wrapper's cleanup."
+                for _ in range(50):  # The helper marks the HUP that the wrapper's trap sends it.
+                    if hup.exists():
+                        break
+                    time.sleep(0.1)
+                assert hup.exists(), "A timed-out t3 call left its mount helper running."
+            finally:  # A helper that never got its HUP is stopped here, so a failed check leaves nothing behind.
+                with contextlib.suppress(OSError, ValueError):
+                    if not hup.exists():
+                        os.kill(int(helper_pid.read_text()), signal.SIGKILL)
 
             # The refresh waits while the owner uses Rook or plays, and lists this machine only every
             # LOCAL_ROSTER_SECONDS. Saved rows are unconfirmed until a refresh runs.
