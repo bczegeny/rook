@@ -2082,7 +2082,7 @@ async def end_group(process):
     that trap and leaves the mount behind. Only a group still open after STOP_SECONDS gets SIGKILL."""
     try:
         os.killpg(process.pid, signal.SIGTERM)
-        await asyncio.wait_for(process.communicate(), STOP_SECONDS)  # Done once no one in it holds its output.
+        await asyncio.wait_for(asyncio.gather(process.communicate(), group_gone(process)), STOP_SECONDS)
     except TimeoutError:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
@@ -2095,6 +2095,29 @@ async def end_group(process):
     # way to stop that wait, so this closes the pipes through the process's transport.
     process._transport.close()
     await process.wait()
+
+
+async def group_gone(process):
+    """Return once the command and its whole group have ended. An end of output is no proof: the scan's Python exits
+    on TERM at once, while the t3 wrapper it started still cleans up on pipes of its own."""
+    with contextlib.suppress(OSError):  # No one is left in the group.
+        while True:
+            await asyncio.sleep(0.1)
+            if process.returncode is not None:  # Reaped, so its id now names only the group.
+                os.killpg(process.pid, 0)
+
+
+def stop_group(process):
+    """run()'s end_group: TERM to the whole group, then SIGKILL to any of it still alive STOP_SECONDS later."""
+    deadline = time.monotonic() + STOP_SECONDS
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):  # ValueError: output not whole text.
+        os.killpg(process.pid, signal.SIGTERM)
+        process.communicate(timeout=STOP_SECONDS)
+    with contextlib.suppress(OSError):  # No one is left in the group.
+        while time.monotonic() < deadline:  # Its output can end before its group does, as in group_gone().
+            os.killpg(process.pid, 0)
+            time.sleep(0.1)
+        os.killpg(process.pid, signal.SIGKILL)
 
 
 def let_go(process, term=True):
@@ -2116,19 +2139,8 @@ def run(argv, seconds):
                           start_new_session=True) as process:
         try:
             output, error = process.communicate(timeout=seconds)
-        except subprocess.TimeoutExpired as timeout:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-                process.communicate(timeout=STOP_SECONDS)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            except (OSError, ValueError):  # The group is gone, or its last output is not whole text.
-                pass
-            raise timeout
-        except KeyboardInterrupt:  # A Ctrl-C reaches only this caller, since the command has a session of its own.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGTERM)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):  # Ctrl-C reaches only us: the command has a session.
+            stop_group(process)
             raise
     return subprocess.CompletedProcess(argv, process.returncode, output, error)
 
