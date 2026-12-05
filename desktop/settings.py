@@ -122,7 +122,7 @@ RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-t
 MEDIUM_VOICES = ("late-night-architect", "quiet-pilot",
                  "fireside-alto", "southern-ember",
                  "coastal-calm", "lone-star",
-                 "soft-synth-robot-medium")  # The first is the default. The server's /health lists its own.
+                 "soft-synth")  # The first is the default. The server's /health lists its own.
 # Each medium voice's name and a few words on how it sounds. Each turn names the voice in use with these words.
 MEDIUM_VOICE_LOOKS = {"late-night-architect": "Late Night Architect - a midnight desk friend a step ahead",
                       "quiet-pilot": "Quiet Pilot - a calm mission lead",
@@ -130,7 +130,7 @@ MEDIUM_VOICE_LOOKS = {"late-night-architect": "Late Night Architect - a midnight
                       "southern-ember": "Southern Ember - porch-at-dusk charm",
                       "coastal-calm": "Coastal Calm - a breezy friend at sunset",
                       "lone-star": "Lone Star - a dry, laconic rancher",
-                      "soft-synth-robot-medium": "Soft Synth Robot - warm, with the odd systems-check aside"}
+                      "soft-synth": "Soft Synth - warm, with the odd systems-check aside"}
 MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
@@ -766,6 +766,9 @@ def match_voice(name, catalogue, kind="voice"):
         for key in (fold(n), *fold(n).replace("-", " ").split()):
             keys.setdefault(key, set()).add(n)
     fits = set().union(*(keys[key] for key in difflib.get_close_matches(wanted, keys, n=5, cutoff=0.8)), keys.get(wanted, set()))
+    if not fits:  # A request that holds a whole name of two words or more, such as "the soft synth robot" for soft-synth.
+        said = set(wanted.replace("-", " ").split())  # One-word names stay out: "sans serif" is not serif.
+        fits = {n for n in names if len(words := set(fold(n).replace("-", " ").split())) > 1 and words <= said}
     if len(fits) == 1:
         return fits.pop(), None
     if fits:
