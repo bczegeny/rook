@@ -27,6 +27,9 @@ import desk
 # The medium voice must send its first sound within this many seconds, or the item uses the small voice.
 # 3 s since 2026-12-02: 2.5 s fell back twice while the voice server's machine was busy with tests.
 FIRST_AUDIO_SECONDS = 3.0
+# A female medium voice falls back to this female small voice. A male one falls back to the owner's own voice.
+FEMALE_MEDIUM_VOICES = {"fireside-alto", "southern-ember", "coastal-calm"}
+FEMALE_FALLBACK_VOICE = "Lottie"
 # A medium voice stream that sends nothing for this long mid-item stops that item.
 STALL_SECONDS = 10
 # A cold load of the medium voice model takes 8 to 11 seconds. It runs in the background.
@@ -359,6 +362,11 @@ def load(args):
                          temperature=args.temperature, conditions={"duration_delta": args.pace} if args.pace else None)
         voice = args.voice or "Miles"
         model.synth("Ready.", voice=voice)  # Downloads a catalog voice now, not on the first reply.
+        if args.engine == "qwen":  # The female fallback downloads now too. Offline, it waits for its first use.
+            try:
+                model.synth("Ready.", voice=FEMALE_FALLBACK_VOICE)
+            except Exception as error:
+                print(f"The female fallback voice is not ready: {error}", file=sys.stderr, flush=True)
 
         def generate(text, stop, voices=None):  # voices may name another voice for this item only.
             with model.stream(respell(text), voice=(voices or {}).get("voice") or voice) as audio:
@@ -815,7 +823,8 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
         fallbacks += 1
         generate.problem = f"The small voice spoke this item, because the medium voice failed: {reason}"
         print(f"Medium voice fallback {fallbacks} (request {request}): {reason}", file=sys.stderr, flush=True)
-        yield from small(text, stop, voices)
+        female = (voices.get("voice_medium") or voice) in FEMALE_MEDIUM_VOICES
+        yield from small(text, stop, {**voices, "voice": FEMALE_FALLBACK_VOICE} if female else voices)
 
     def warm(report):
         """Send one short /tts when no medium request went out for WARM_IDLE_SECONDS, so a server gone cold wakes
@@ -929,6 +938,7 @@ def check_words():
         wav.writeframes(b"\x00\x00" * 240)
     wav_bytes = wav_buf.getvalue()
     med_seen, small_seen, med_fail, load_done = [], [], [False], threading.Event()
+    small_voice = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -963,6 +973,7 @@ def check_words():
 
     def small_standin(text, stop, voices=None):
         small_seen.append(respell(text))
+        small_voice.append((voices or {}).get("voice"))
         yield b"\x00\x00" * 240
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -1076,6 +1087,10 @@ def check_words():
             assert b"".join(gen(raw, threading.Event())) and small_seen[-1] == want, small_seen[-1]
         # The small voice speaks when the medium voice fails: the medium spelling becomes the small one.
         assert b"".join(gen("It is lighve now.", threading.Event())) and small_seen[-1] == "It is lyve now.", small_seen[-1]
+        # A male medium voice falls back to the owner's small voice, and a female one to the female small voice.
+        assert small_voice[-1] is None, small_voice
+        female = medium(f"http://127.0.0.1:{srv.server_address[1]}", "fireside-alto", 24000, small_standin)
+        assert b"".join(female("Hello.", threading.Event())) and small_voice[-1] == FEMALE_FALLBACK_VOICE, small_voice
         load_done.wait(2.0)
     finally:
         srv.shutdown()
