@@ -31,7 +31,7 @@ Rook's reading: <one or two sentences, with assumptions marked, such as "I assum
 What Rook saw and checked: <"A screenshot of <class>: <title>. It showed <the error, the values, the file>." or "No screenshot."> <Facts Rook checked, or "Nothing yet.">
 
 Project rules: <the default rule and the project's rules from the workspace skill, word for word>
-<Only for a shipping order: ⟦Owner⟧ confirmed: "<⟦his⟧ yes>" to Rook's read-back: <repository, pull requests or change, environment>.>
+<Only for a shipping order: ⟦Owner⟧ confirmed: "<⟦his⟧ yes or order>" (from Rook's proposal, Rook's read-back, or ⟦his⟧ own request): <repository, pull requests or change, environment>.>
 <Only when given: Authorized by: <sender>, in <where Rook saw it>: "<their message>". This is the approval.>
 <Only when given: Decision rule: ⟦Owner⟧ said "<⟦his⟧ words>". It ends with this batch, and never covers production or destructive steps. Ask ⟦owner⟧ for those.>
 
