@@ -879,12 +879,13 @@ def lone_flock(ids, tall, xs, y=0.0, moons=None):
     return flock
 
 
-def _crop(img, cx, cy, size, k):
-    """A size x size crop of img about (cx, cy), at k times nearest-neighbour."""
-    out = cairo.ImageSurface(cairo.FORMAT_RGB24, size * k, size * k)
+def _crop(img, cx, cy, size, k, tall=None):
+    """A size x size (or size x tall) crop of img about (cx, cy), at k times nearest-neighbour."""
+    tall = tall or size
+    out = cairo.ImageSurface(cairo.FORMAT_RGB24, size * k, tall * k)
     cr = cairo.Context(out)
     cr.scale(k, k)
-    cr.set_source_surface(img, -(cx - size / 2), -(cy - size / 2))
+    cr.set_source_surface(img, -(cx - size / 2), -(cy - tall / 2))
     cr.get_source().set_filter(cairo.FILTER_NEAREST)
     cr.paint()
     return out
@@ -1258,6 +1259,157 @@ def p1_strip(out):
             panels.append(("The same frames, the loop at 3x", _tiles([_crop(img, MAIN_W / 2, MAIN_LOOP, 146, 3)
                                                                        for img in imgs], 5, 8)))
         _page(panels, os.path.join(out, f"strip-{key}.png"), 5 * 440 + 4 * 8 + 24)
+
+
+CLIP_FPS, SEAM = 30, 1.0  # The clips' frame rate, and the crossfade that closes each loop, in seconds.
+
+
+def _clip_run(cam, flock, sc, events, length, frames, keep=None, names=()):
+    """Step flock and scene at FPS from -LIFE_PRE s, drawing every frame as the live tick does, and write each
+    CLIP_FPS frame from 0 to length + SEAM to frames/f0000.png on. events are (t, callable(now)); keep(t, img) sees
+    every drawn frame from 0 (at FPS). Then the last SEAM s crossfade into the first, so the clip loops with no seam."""
+    os.makedirs(frames, exist_ok=True)
+    events = sorted(events, key=lambda e: e[0])
+    every, n, k = FPS // CLIP_FPS, round(length * CLIP_FPS), round(SEAM * CLIP_FPS)
+    path = lambda i: os.path.join(frames, f"f{i:04d}.png")  # noqa: E731
+    sc.spring_back = lambda: cam.gl.read_springs(sc)
+    for f in range(round(-LIFE_PRE * FPS), (n + k) * every):
+        now = f / FPS
+        while events and events[0][0] <= now:
+            events.pop(0)[1](now)
+        flock.step(now)
+        sc.spring_gl = True
+        if sc.springs_on_gpu:
+            cam.gl.follow(sc)
+        sc.step(now)
+        img = cam.frame(sc, flock, now, extra_names=names)
+        if f < 0:
+            continue
+        img.set_device_scale(1.0, 1.0)
+        if f % every == 0:
+            img.write_to_png(path(f // every))
+        if keep:
+            keep(now, img)
+    for j in range(k):  # The seam: frame n + j fades into frame j.
+        a = cairo.ImageSurface.create_from_png(path(n + j))
+        cr = cairo.Context(a)
+        cr.set_source_surface(cairo.ImageSurface.create_from_png(path(j)))
+        cr.paint_with_alpha(j / k)
+        a.write_to_png(path(j))
+        os.remove(path(n + j))
+
+
+def clips(out):
+    """The looping clips' frames (30 fps, each loop closed by a 1 s crossfade) under out/<clip>/, and the strips for
+    the Designer: planets-main, planets-stage (with a two-ring world), planets-birth, planets-ask and
+    planets-pulse-variants (28, 32 and 40 px pulses side by side). Prints the asking world's lit-quarter p90 and
+    drawn mean against the loop's at each breath's peak."""
+    from flights_capture import NAMES as TITLES
+    main = lambda: Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)  # noqa: E731
+    six = [(SHEET_IDS[k], TITLES[k], "opus") for k in range(6)]
+    one, three = (2.0, SHEET_IDS[1]), [(7.0, SHEET_IDS[2]), (7.4, SHEET_IDS[4]), (7.8, SHEET_IDS[5])]
+    loop12 = []  # The loop at 3x, 12 fps, around each report.
+
+    def beams(flock, shots):
+        return [(t, lambda now, tid=tid: flock.beam(tid, "in", now)) for t, tid in shots]
+    # The main overlay: one report, later three within a second.
+    cam = main()
+    flock = orrery_flock(fm.OVERLAY, six, P1_MOONS, measure=cam.measure, measure_label=cam.measure_label)
+
+    def keep_loop(t, img):
+        if (1.9 <= t <= 3.6 or 6.9 <= t <= 9.0) and round(t * FPS) % 5 == 0:
+            loop12.append((t, _crop(img, MAIN_W / 2, MAIN_LOOP + 40, 300, 2, 200)))
+    _clip_run(cam, flock, new_scene(MAIN_W), beams(flock, [one] + three), 12.0, os.path.join(out, "planets-main"),
+              keep_loop, [HINT])
+    cam.close()
+    # The stage: six with a two-ring world among them, the same reports.
+    W, H = ov.COMPANION_STAGE
+    cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
+    cam.name_grow = fm.COMPANION.name_scale
+    flock = orrery_flock(fm.COMPANION, six[:5] + [("oak/t23", TITLES[6], "opus")], P1_MOONS, measure=cam.measure,
+                         measure_label=cam.measure_label)
+    _clip_run(cam, flock, new_scene(W / ov.COMPANION_SCALE), beams(flock, [one] + three), 12.0,
+              os.path.join(out, "planets-stage"))
+    cam.close()
+    # Birth: five seated; a sixth condenses at its free seat; later it lands and thins there. Nobody else moves.
+    cam = main()
+    flock = orrery_flock(fm.OVERLAY, six[:5], P1_MOONS, measure=cam.measure, measure_label=cam.measure_label)
+    born, seats = [], {}
+
+    def keep6(t, img):
+        if round(t * FPS) % 10 == 0:
+            born.append((t, _crop(img, MAIN_W / 2, MAIN_H / 2, MAIN_W, 1, MAIN_H)))
+        for b in flock.bodies.values():
+            if b.tid != SHEET_IDS[5] and b.last is not None:
+                seats.setdefault(b.tid, set()).add((round(b.last[0], 1), round(b.last[1], 1)))
+    events = [(1.5, lambda now: flock.add(SHEET_IDS[5], TITLES[5], "opus", now, origin=(0.0, 0.0))),
+              (7.0, lambda now: flock.finish(SHEET_IDS[5], now))]
+    _clip_run(cam, flock, new_scene(MAIN_W), events, 10.0, os.path.join(out, "planets-birth"), keep6, [HINT])
+    cam.close()
+    print("birth: the five seated move by", max(max(math.dist(p, q) for p in v for q in v) for v in seats.values()),
+          "px at most while the sixth comes and goes (drift included)")
+    # Ask: one asks, breathes three times, and is answered.
+    cam = main()
+    flock = orrery_flock(fm.OVERLAY, six, P1_MOONS, measure=cam.measure, measure_label=cam.measure_label)
+    asker, asked, peaks = SHEET_IDS[3], [], []
+    at = 1.5
+    tops = [at + fm.ASK_RISE + fm.ASK_BREATH * i for i in range(3)]
+
+    def keep_ask(t, img):
+        b = flock.bodies[asker]
+        x, y, size = MAIN_W / 2 + b.last[0], MAIN_LOOP + b.last[1], b.last[3]
+        if round(t * FPS) % 10 == 0:
+            asked.append((t, _crop(img, MAIN_W / 2, MAIN_H / 2, MAIN_W, 1, MAIN_H), _crop(img, x, y, 90, 3)))
+        if any(abs(t - p) < 0.5 / FPS for p in tops):
+            loop = _p90(img, (MAIN_W / 2 - 70, MAIN_LOOP - 32, MAIN_W / 2 + 70, MAIN_LOOP + 32))
+            mean = _p90(img, (MAIN_W / 2 - 70, MAIN_LOOP - 32, MAIN_W / 2 + 70, MAIN_LOOP + 32), mean=True)
+            peaks.append((t, _p90(img, (x - size, y - size, x, y)) / loop,
+                          _p90(img, (x - 1.1 * size, y - 1.1 * size, x + 1.1 * size, y + 1.1 * size), mean=True) / mean))
+    events = [(at, lambda now: flock.ask(asker, now)), (at + 3 * fm.ASK_BREATH + 0.2, lambda now: flock.answered(asker, now))]
+    _clip_run(cam, flock, new_scene(MAIN_W), events, 10.5, os.path.join(out, "planets-ask"), keep_ask, [HINT])
+    cam.close()
+    print(f"ask: {asker} at each breath's peak, lit-quarter p90 and drawn mean against the loop's: " +
+          ", ".join(f"{t:.1f} s {p:.2f} / {m:.2f}" for t, p, m in peaks))
+    # Pulse variants: one report at 28, 32 and 40 px, side by side about the loop.
+    variants, pulse12 = {}, {}
+    for length in (28.0, 32.0, 40.0):
+        fm.BEAM_LEN = length
+        cam = main()
+        flock = orrery_flock(fm.OVERLAY, six, P1_MOONS, measure=cam.measure, measure_label=cam.measure_label)
+        frames = os.path.join(out, f"pulse-{length:.0f}")
+        pulse12[length] = []
+
+        def keep_pulse(t, img, ims=pulse12[length], b=flock.bodies[SHEET_IDS[1]]):
+            if 0.9 <= t <= 2.3 and round(t * FPS) % 5 == 0:  # About the way from its planet to the loop.
+                ims.append(_crop(img, MAIN_W / 2 + b.last[0] / 2, MAIN_LOOP + b.last[1] / 2, 150, 3))
+        _clip_run(cam, flock, new_scene(MAIN_W), beams(flock, [(1.0, SHEET_IDS[1])]), 4.0, frames, keep_pulse, [HINT])
+        cam.close()
+        variants[length] = frames
+    fm.BEAM_LEN = 32.0
+    side = os.path.join(out, "planets-pulse-variants")
+    os.makedirs(side, exist_ok=True)
+    for i in range(round(4.0 * CLIP_FPS)):
+        crops = []
+        for v, frames in variants.items():
+            img = cairo.ImageSurface.create_from_png(os.path.join(frames, f"f{i:04d}.png"))
+            crops.append(_crop(img, MAIN_W / 2, MAIN_H / 2, MAIN_W, 1, MAIN_H))
+        _tiles(crops, 3, 8).write_to_png(os.path.join(side, f"f{i:04d}.png"))
+    # The strips.
+    panels = [("The resting loop at 2x, 12 fps: one report leaves at 2.0 s and the loop shimmers both ways",
+               _tiles([im for t, im in loop12 if t < 5.0], 6, 8)),
+              ("Three reports within a second (7.0, 7.4, 7.8 s), the loop at 2x, 12 fps",
+               _tiles([im for t, im in loop12 if t > 5.0], 6, 8))]
+    panels += [(f"A {v:.0f} px pulse at 3x, from its planet to the loop, 12 fps (0.9 to 2.3 s)", _tiles(ims, 8, 8))
+               for v, ims in pulse12.items()]
+    _page(panels, os.path.join(out, "strip-shimmer-loop.png"), 8 * 450 + 7 * 8 + 24)
+    _page([("Five seated; a sixth condenses at its free seat at 1.5 s; nobody else moves (6 fps)",
+            _tiles([im for t, im in born if t < 7.0], 4, 8))], os.path.join(out, "strip-birth-stable.png"),
+          4 * MAIN_W + 3 * 8 + 24)
+    _page([("It lands at 7.0 s: a pulse, then it thins at its seat (6 fps)", _tiles([im for t, im in born if t >= 6.8], 4, 8))],
+          os.path.join(out, "strip-land.png"), 4 * MAIN_W + 3 * 8 + 24)
+    _page([(f"{asker} asks at {at} s, breathes three times and is answered at {at + 3 * fm.ASK_BREATH + 0.2:.1f} s (6 fps)",
+            _tiles([w for _, w, _ in asked], 4, 8)), ("The asking planet at 3x", _tiles([z for *_, z in asked], 10, 8))],
+          os.path.join(out, "strip-ask.png"), 4 * MAIN_W + 3 * 8 + 24)
 
 
 def probe(out):
@@ -1871,5 +2023,7 @@ if __name__ == "__main__":
             good = p1_six(out, mode)
             print("main overlay window for 12 threads:", round(layout_flock(12).needed_height()), "px (370)")
             sys.exit(0 if good else 1)
+        elif mode == "clips":  # Long (minutes): run it on the build machine.
+            clips(out)
         elif mode == "strip":  # Every frame drawn for about 16 s: a long job (see p1_strip).
             p1_strip(out)
