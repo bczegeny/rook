@@ -540,15 +540,15 @@ class Stage:
 # under the loop's brightness, so the loop stays the hero.
 RINGS = ((110.0, 4), (190.0, 6), (270.0, None))  # (radius, seats); the last ring holds the rest.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS)
+                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=0.9)
 # The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
 # 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
 # or below the loop, where the title block and the send fan live.
 COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain_rad=1.22, trace=120, tilt=0.21,
                   box=(385.0, -172.0, 188.0))
-# The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness, with no names.
+# The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-               grains=120, dim=0.6, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS)
+               grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS)
 HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
 HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
 NAME_ROOM = 60.0  # Half the widest name a seat keeps room for.
