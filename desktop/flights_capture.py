@@ -220,18 +220,18 @@ def hover(out, at):
         (1.6, {"state": "thinking"}), (1.7, {"activity": "t3_thread_send"}),
         (1.75, {"send": [{"id": "k0", "name": "Tech", "flight": "oak/t0", "outcome": "pending"}]}),
         (4.6, {"send": [{"id": "k0", "outcome": "landed"}]}), (5.4, {"state": "ready"}), (5.4, at_loop(True)),
-        (6.6, {"flights": roster([0] + base)}),
-        (8.6, {"flights": roster([0] + base, young={0: 1})}), (8.9, {"flights": roster([0] + base, young={0: 2})}),
-        (9.2, {"flights": roster([0] + base, young={0: 3})}),
-        (10.2, pulse(0, "out")),
-        (11.0, {"flights": roster([0] + base, asking=(0,), young={0: 3})}),
-        (11.6, at_body("oak/t1")),
-        (14.0, {"flights": roster([0] + base, young={0: 2})}), (14.0, at_loop(True)),
-        (14.6, pulse(0, "in")),
-        (15.6, {"flights": roster(base, landed=(0,))}),
-        (19.2, at_loop(False)),
+        (8.4, {"flights": roster([0] + base)}),
+        (10.4, {"flights": roster([0] + base, young={0: 1})}), (10.7, {"flights": roster([0] + base, young={0: 2})}),
+        (11.0, {"flights": roster([0] + base, young={0: 3})}),
+        (12.0, pulse(0, "out")),
+        (12.8, {"flights": roster([0] + base, asking=(0,), young={0: 3})}),
+        (13.4, at_body("oak/t1")),
+        (15.8, {"flights": roster([0] + base, young={0: 2})}), (15.8, at_loop(True)),
+        (16.4, pulse(0, "in")),
+        (17.4, {"flights": roster(base, landed=(0,))}),
+        (21.0, at_loop(False)),
     ]
-    run(cam, st, sc, script, 21.5, out, at, "hover")
+    run(cam, st, sc, script, 23.5, out, at, "hover")
     cam.close()
 
 
