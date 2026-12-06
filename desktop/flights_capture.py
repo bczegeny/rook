@@ -501,7 +501,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -573,6 +573,17 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+
+
+def check_strand_birth():
+    """On the stage, a send's flight is born at its strand's end, and the fan row's name, mark and lit head give way."""
+    sc, clock, run = live(ids=(0, 1), staged=True)
+    feed(sc, {"state": "thinking"}, clock.t)
+    feed(sc, {"send": [{"id": "k5", "name": "Pi Agent", "flight": "oak/t5", "outcome": "pending"}]}, clock.t)
+    run(2.7)
+    feed(sc, {"flights": roster([0, 1, 5])}, clock.t)
+    row, body = sc.dispatch.rows[0], sc.flights.flock.bodies["oak/t5"]
+    assert row["familiar"] and body.origin is not None and sc.dispatch.reveal_rows(clock.t) == [], "born from it"
 
 
 def check_list_edges():

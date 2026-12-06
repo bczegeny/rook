@@ -4534,7 +4534,7 @@ class DispatchState:
         rows: list[float] = []
         for row in self.rows:
             t_r = self._reveal_at(row, t)
-            if 0.0 <= t_r < REVEAL_SECONDS:
+            if 0.0 <= t_r < REVEAL_SECONDS and not row.get("familiar"):
                 geometry = self._row_geometry(row, self._rooms[0 if row["side"] < 0 else 1])
                 sx, sy = _name_spot(row, geometry, row["ex"], row["y_off"] + y_off)
                 rows += _reveal_rows(geometry, t_r, "left" if row["side"] > 0 else "right", sx, sy)
@@ -4598,7 +4598,7 @@ class DispatchState:
         for row in self.rows:
             head, arrive, since = self._row_timing(row, t)
             show = arrive * (1.0 - out)
-            if show <= 0.005:
+            if show <= 0.005 or row.get("familiar"):  # A flight's body takes over its name and its mark.
                 continue
             lost = row["outcome"] == "not-landed"
             dim = 0.55 if lost else (0.80 if row["outcome"] == "unknown" else 1.0)
@@ -4613,7 +4613,7 @@ class DispatchState:
             # A row whose strand had not landed when the teardown began shows no mark or subtitle.
             landed_ok = self.hold == 0.0 or t <= self.end_at or self.end_at >= row["begin"] + DISPATCH_TRAVEL
             # 1) Outcome mark at strand end (rows still pending at 8 s close quietly with no mark).
-            if (landed_ok and head >= 1.0 and not row["more"] and not row.get("familiar")
+            if (landed_ok and head >= 1.0 and not row["more"]
                     and not (row["outcome"] is None and out > 0.001)):
                 m_show = show * _smooth((t - row["begin"] - DISPATCH_TRAVEL) / 0.12)  # It fades in as the strand lands.
                 cr.save()
@@ -4967,7 +4967,7 @@ class DispatchState:
         for row, rtex in zip(self.rows, row_texs):
             head, arrive, since = self._row_timing(row, t)
             show = arrive * (1.0 - out)
-            if show <= 0.005:
+            if show <= 0.005 or row.get("familiar"):  # A flight's body takes over its name and its mark.
                 continue
             lost = row["outcome"] == "not-landed"
             dim = 0.55 if lost else (0.80 if row["outcome"] == "unknown" else 1.0)
@@ -4979,7 +4979,7 @@ class DispatchState:
             # A row whose strand had not landed when the teardown began shows no mark or subtitle.
             landed_ok = self.hold == 0.0 or t <= self.end_at or self.end_at >= row["begin"] + DISPATCH_TRAVEL
             # 1) Outcome mark (rows still pending at 8 s close quietly with no mark)
-            if (landed_ok and head >= 1.0 and not row["more"] and not row.get("familiar")
+            if (landed_ok and head >= 1.0 and not row["more"]
                     and not (row["outcome"] is None and out > 0.001)):
                 m_show = show * _smooth((t - row["begin"] - DISPATCH_TRAVEL) / 0.12)  # It fades in as the strand lands.
                 if row["outcome"] is None:
