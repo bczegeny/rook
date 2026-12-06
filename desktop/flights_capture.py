@@ -545,7 +545,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -777,6 +777,32 @@ def check_landed_lines():
     run(1.0)
     assert len(lines()) == 5 and flock.landed[renamed[2]["id"]].name == "Renamed Pass", lines()
     assert sum("Renamed Pass" in text for text in lines()) == 1, "a renamed flight keeps one line"
+
+
+def check_window_height():
+    """At 20 threads with the view open, the main overlay's drawing area grows downward until every body's box and
+    name sits inside it; once the view closes, the area and the input region are today's again."""
+    sc, clock, run = live(range(20))
+    opened(sc, clock, run)
+    run(2.0)
+    fl = sc.flights
+    extra = fl.extra_height()
+    top, bottom = -sc.rest_pad, sc.lift + ov.ORB_H + extra - sc.rest_pad  # The drawn area, loop-relative.
+    assert extra > 0 and len(fl.boxes) == 20, (extra, len(fl.boxes))
+    for _, bx, by, bw, bh in fl.boxes:
+        assert -ov.WIDTH / 2 <= bx and bx + bw <= ov.WIDTH / 2 and top <= by and by + bh <= bottom, (by + bh, bottom)
+    names = [s for s in fl.spots if s[7] == "name"]
+    assert len(names) == 20, len(names)
+    for text, x, y, _a, _t, anchor, grow, kind in names:
+        geo = fl.geometry(text, grow, kind)
+        sx, sy = fl.corner(geo, x, y, anchor)
+        ix, iy, iw, ih = geo[0]
+        assert -ov.WIDTH / 2 <= sx + ix and sx + ix + iw <= ov.WIDTH / 2 and sy + iy + ih <= bottom, text
+    point(sc, clock.t)
+    run(ov.VIEW_HOVER_GRACE + 3.0)
+    assert not fl.visible() and fl.extra_height() == 0 and fl.boxes == [], "closed: today's area"
+    loop = (ov.WIDTH / 2 - ov.LOOP_HIT[0] / 2, sc.rest_pad - ov.LOOP_HIT[1] / 2, *ov.LOOP_HIT)
+    assert rects(sc) == [tuple(int(round(v)) for v in loop)], rects(sc)
 
 
 def check_early_landing():

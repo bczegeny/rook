@@ -5285,6 +5285,14 @@ class FlightsState:
         if self.flock is not None:
             self.flock.hover(hit)
 
+    def extra_height(self):
+        """How far the main overlay's drawing area grows downward while the view shows, so no seat is cut off (the
+        model seats rows under the window past twelve threads). 0 on the stage, which has room, and once it closes."""
+        box = self.flock.stage.box if self.flock is not None else None
+        if self.staged or box is None or not self.visible():
+            return 0
+        return max(0, math.ceil(self.flock.needed_height() - (box[2] - box[1])))
+
     def clear_hover(self):
         """The window was rebuilt or moved: no leave may follow, so the hover and its body boxes end here."""
         self.hover_on, self.hover_until, self.boxes = False, -math.inf, []
@@ -14380,9 +14388,11 @@ class Overlay(Gtk.Application):
         else:
             guide = self.scene.guide_shown and self.scene.guide_shown[2]  # At home it may be wider than the loop.
             width = min(WIDTH, max(ORB_W, 2 * math.ceil(self.scene.guide_w / 2 + GUIDE_MARGIN))) if guide else ORB_W
+            grow = 0
             if self.scene.flights is not None and self.scene.flights.visible():
                 width = WIDTH  # The flights' orbit, inside the window the loop already has.
-            size = (width, self.scene.lift + ORB_H)
+                grow = self.scene.flights.extra_height()  # Rows of seats under it, past twelve threads.
+            size = (width, self.scene.lift + ORB_H + grow)
             win_w = WIDTH
         if self._centred:
             # The compositor centres the window, so it grows and shrinks about the presence in the same commit as the
