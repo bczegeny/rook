@@ -492,7 +492,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends,):
+    for case in (check_hover_ends, check_faults):
         case()
     print("flights: ok")
 
@@ -526,6 +526,27 @@ def rects(sc, stage=None):
                                  in_game=False, details="", answer_open=False, caption_area=widget,
                                  _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
     return ov.Overlay._input_rects(stub)
+
+
+def check_faults():
+    """A fault in a list, a pulse, the pointer or the names turns flights off, and the rest of the message and the
+    frame go on."""
+    def boom(*_args):
+        raise RuntimeError("a test fault")
+    for message in ({"flights": roster([0])}, {"flight_pulse": {"id": "oak/t0", "way": "in"}}):
+        sc, clock, run = live()
+        sc.flights.apply = sc.flights.pulse = boom
+        feed(sc, dict(message, activity="t3_thread_send"), clock.t)
+        assert sc.flights is None and sc.activity == "t3_thread_send", f"{list(message)[0]}: contained"
+    sc, clock, run = live()
+    sc.flights.pointer = boom
+    stub = types.SimpleNamespace(scene=sc, answer="", companion_stage=None, _on_loop=lambda x, y: True,
+                                 _flights_at=lambda x, y: (0.0, 0.0))
+    ov.Overlay._loop_pointer(stub, 10, 10)
+    assert sc.flights is None, "the pointer: contained"
+    sc, clock, run = live()
+    ov.Overlay._append_flight_names(types.SimpleNamespace(scene=sc, _flight_names=boom), None, 0.0, 0.0, 1.0)
+    assert sc.flights is None and run(0.1) == [], "the names: contained"
 
 
 def opened(sc, clock, run):

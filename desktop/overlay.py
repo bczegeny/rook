@@ -6159,9 +6159,15 @@ class Scene:
         if isinstance(msg.get("flights"), list) and self.flights_view != "off":
             if self.flights is None:
                 self.flights = FlightsState(self.flights_view, self.flights_staged)
-            self.flights.apply(msg["flights"], now, self)
+            try:  # A fault turns flights off; the rest of this message still applies.
+                self.flights.apply(msg["flights"], now, self)
+            except Exception as error:
+                self.flights_fault("a list", error)
         if isinstance(msg.get("flight_pulse"), dict) and self.flights is not None:
-            self.flights.pulse(msg["flight_pulse"].get("id"), msg["flight_pulse"].get("way"), now, self)
+            try:
+                self.flights.pulse(msg["flight_pulse"].get("id"), msg["flight_pulse"].get("way"), now, self)
+            except Exception as error:
+                self.flights_fault("a pulse", error)
         if isinstance(msg.get("activity"), str) and msg["activity"] != self.activity:
             self.activity, self.activity_at, self.activity_detail = msg["activity"], now, ""
         if isinstance(msg.get("activity_detail"), str) and self.activity:
@@ -12577,6 +12583,13 @@ class Overlay(Gtk.Application):
         return True
 
     def _append_flight_names(self, snap, cx, cy, scale):
+        """The flights' names, or, on any fault, flights off: the rest of the frame still draws."""
+        try:
+            self._flight_names(snap, cx, cy, scale)
+        except Exception as error:
+            self.scene.flights_fault("names", error)
+
+    def _flight_names(self, snap, cx, cy, scale):
         """The flights' names about the loop's centre (cx, cy), from cached textures: each revealed in the Filament
         lettering's dust as the fan's names are, then faded with its body and the view."""
         flights = self.scene.flights
@@ -13905,7 +13918,10 @@ class Overlay(Gtk.Application):
     def _loop_pointer(self, x, y):
         self.scene.rest_hint = bool(self.answer) and self._on_loop(x, y)
         if self.scene.flights is not None:  # The flights' full view opens while the pointer rests on the loop.
-            self.scene.flights.pointer(self._on_loop(x, y), time.monotonic(), self._flights_at(x, y))
+            try:
+                self.scene.flights.pointer(self._on_loop(x, y), time.monotonic(), self._flights_at(x, y))
+            except Exception as error:
+                self.scene.flights_fault("the pointer", error)
         if getattr(self, "companion_stage", None) is not None:  # READ MORE over the panel's captions.
             self.scene.caption_hint = self._on_stage_captions(x, y)
 
