@@ -899,28 +899,46 @@ def _planets_row(ids, tall, pitch, t=4.0):
     return img, [x - 600.0 for x in xs], flock
 
 
-def p1_sheet(out):
+def _quarters(img, cx, cy, half):
+    """The light in the upper-left and lower-right quarters of a square 2 * half px about (cx, cy) on img."""
+    img.flush()
+    w, stride, data = img.get_width(), img.get_stride(), img.get_data()
+    sums = [0, 0]
+    for y in range(round(cy - half), round(cy + half)):
+        for x in range(round(cx - half), round(cx + half)):
+            if (x < cx) == (y < cy):
+                o = y * stride + x * 4
+                sums[x >= cx] += data[o] + data[o + 1] + data[o + 2]
+    return sums
+
+
+def p1_sheet(out, ids=SHEET_IDS, name="p1-sheet.png", note=""):
     """p1-sheet.png: twelve planets from twelve ids at 1:1 (33 px), then each at 4x nearest-neighbour at 33 px and at
-    24 px, the main overlay's largest and smallest."""
+    24 px, the main overlay's largest and smallest. Prints each crop's upper-left light over its lower-right."""
     panels = []
-    big, xs33, flock = _planets_row(SHEET_IDS, 33.0, 92)
-    panels.append(("Twelve ids at 1:1, 33 px across: " + ", ".join(SHEET_IDS), big))
-    small, xs24, _ = _planets_row(SHEET_IDS, 24.0, 92)
-    for label, img, xs in (("33 px", big, xs33), ("24 px", small, xs24)):
+    cols = (len(ids) + 1) // 2
+    big, xs33, flock = _planets_row(ids, 33.0, 92)
+    at33 = [(flock.bodies[t].last[0] - 600.0, flock.bodies[t].last[1] + 55.0) for t in ids]  # Drift moves them a little.
+    panels.append((f"{len(ids)} ids at 1:1, 33 px across: " + ", ".join(ids) + note, big))
+    small, xs24, flock24 = _planets_row(ids, 24.0, 92)
+    at24 = [(flock24.bodies[t].last[0] - 600.0, flock24.bodies[t].last[1] + 55.0) for t in ids]
+    for label, img, xs, at in (("33 px", big, xs33, at33), ("24 px", small, xs24, at24)):
+        print(label, "upper-left light over lower-right about each body's centre, per id:",
+              ", ".join(f"{t} {a / max(1, b):.1f}" for t, (a, b) in zip(ids, (_quarters(img, x, y, 44) for x, y in at))))
         crops = [_crop(img, x, 55, 92, 4) for x in xs]
-        panels.append((f"The same twelve at {label}, 4x nearest-neighbour (each crop 92 px square)",
-                       _tiles(crops[:6], 6, 8)))
-        panels.append(("", _tiles(crops[6:], 6, 8)))
-    _page(panels, os.path.join(out, "p1-sheet.png"), max(img.get_width() for _, img in panels) + 24)
+        panels.append((f"The same at {label}, 4x nearest-neighbour (each crop 92 px square)",
+                       _tiles(crops[:cols], cols, 8)))
+        panels.append(("", _tiles(crops[cols:], cols, 8)))
+    _page(panels, os.path.join(out, name), max(img.get_width() for _, img in panels) + 24)
     return flock
 
 
 P1_MOONS = {"oak/t0": 2, "oak/t3": 4}
 
 
-def p1_six(out):
+def p1_six(out, prefix="p1"):
     """p1-main-6.png and p1-stage-6.png: six threads with real-length titles, two with moonlets (2 and 4), one
-    asking."""
+    asking. Prints, per planet with moonlets, how many show apart from its disc and the least gaps in px."""
     from flights_capture import NAMES as TITLES
     W, H = ov.COMPANION_STAGE
     threads = [(SHEET_IDS[k], TITLES[k], "opus") for k in range(6)]
@@ -934,8 +952,19 @@ def p1_six(out):
                              measure_label=cam.measure_label)
         img = _settle(cam, flock, new_scene(MAIN_W if stage is fm.OVERLAY else W / ov.COMPANION_SCALE), 4.0)
         cam.close()
+        for tid, n in P1_MOONS.items():
+            b = flock.bodies[tid]
+            size = b.last[3] * (ov.COMPANION_SCALE if stage is fm.COMPANION else 1.0)
+            spots = [(yg.at[0] * size, yg.at[1] * size, yg.at[3] / b.last[3] * size) for yg in b.young
+                     if yg.at is not None and not (yg.at[2] < 0.0 and math.hypot(*yg.at[:2]) < 1.0 + yg.at[3] / b.last[3])]
+            limb = min([math.hypot(x, y) - size - r for x, y, r in spots] or [0.0])
+            apart = min([math.hypot(p[0] - q[0], p[1] - q[1]) - p[2] - q[2] for i, p in enumerate(spots)
+                         for q in spots[i + 1:]] or [0.0])
+            print(f"{where} {tid} ({b.name}): {len(spots)} of {n} moonlets clear of the disc; the least gap to the "
+                  f"limb {limb:.1f} px, between two {apart:.1f} px; clump {2 * min(r for *_, r in spots):.1f} to "
+                  f"{2 * max(r for *_, r in spots):.1f} px across")
         _page([(f"Six threads with real-length titles; {SHEET_IDS[0]} has 2 moonlets, {SHEET_IDS[3]} has 4, "
-                f"{SHEET_IDS[1]} asks (still, breathing)", img)], os.path.join(out, f"p1-{where}-6.png"),
+                f"{SHEET_IDS[1]} asks (still, breathing)", img)], os.path.join(out, f"{prefix}-{where}-6.png"),
               img.get_width() + 24)
 
 
@@ -1142,36 +1171,43 @@ def planet_checks():
     """The Designer's tests the model can measure without GL: 1 (centre and peak), 2 (no grain between bodies), 3
     (neighbour pairs), 4 (two processes), 5 (moonlets hide and count), 8 (shimmer), 9 (asking) and 10 (grains)."""
     ok = True
-    # 1: at 24 and 33 px every planet shows its limb, a curved band, and a ring or a storm; its centre is never its
-    # brightest part, and no grain outshines its limb's peak.
-    worst_c, worst_p, bare = 0.0, 0.0, []
+    # 1: at 24 and 33 px every planet shows its limb and a curved band; it is lit from the upper
+    # left (its upper-left quarter 2.5 times its lower-right at least), its centre is never its brightest part, and
+    # nothing behind it shows across its disc (band grains on the far side, rings behind it).
+    worst_c, worst_q, back, bare = 0.0, 1e9, 0.0, []
     for tall in (24.0, 33.0):
         for k in range(200):
             tid = f"oak/t{k}"
             sp = fm.planet_spec(tid)
             bands, storm = fm.rails(sp, tall)
-            if bands < 1 or (sp.rings == "none" and not storm):
+            if bands < 1:  # A ringless world goes without a storm 20% of the time: its bands carry it.
                 bare.append((tid, tall))
             b = fm.Body(tid, tid, "opus", 0.0, None, 0.0, fm.OVERLAY, 7)
             for ph in (0.0, 7.0, 19.0):
                 b.phase = ph
-                pts = fm._planet_shape(fm.build_planet(tid, 160, tall), b.mats(), 0.0, 0.0, tall / 2, 1.0, 1.0, 1.0)
-                limb = max(pts[i + 2] for i, g in zip(range(0, len(pts), 11), fm.build_planet(tid, 160, tall))
-                           if g[4] == 2)
-                centre = max([pts[i + 2] for i in range(0, len(pts), 11) if math.hypot(pts[i], pts[i + 1]) < 0.35 *
-                              tall / 2] or [0.0])
-                worst_c = max(worst_c, centre / limb)
-                worst_p = max(worst_p, max(pts[i + 2] for i in range(0, len(pts), 11)) / limb)
-    print(f"test 1: 400 planets at 24 and 33 px: {len(bare)} lack a band or both a ring and a storm; centre at most "
-          f"{worst_c:.2f} of the limb's peak (under 1); brightest grain {worst_p:.2f} of it (1.00 or less)")
-    ok &= not bare and worst_c < 1.0 and worst_p <= 1.0001
+                grains = fm.build_planet(tid, 160, tall)
+                pts = fm._planet_shape(grains, b.mats(), 0.0, 0.0, tall / 2, 1.0, 1.0, 1.0)
+                rows = [(pts[i], pts[i + 1], pts[i + 2], g[4]) for i, g in zip(range(0, len(pts), 11), grains)]
+                centre = max([v for x, y, v, _ in rows if math.hypot(x, y) < 0.35 * tall / 2] or [0.0])
+                worst_c = max(worst_c, centre / max(v for *_, v, _ in rows))
+                ul = sum(v for x, y, v, _ in rows if x < 0 and y < 0)
+                worst_q = min(worst_q, ul / max(1e-9, sum(v for x, y, v, _ in rows if x > 0 and y > 0)))
+                for (x, y, v, part), zn, held in zip(rows, pts[3::11], fm._still(grains, b.mats())):
+                    if part == 1 and held[2] < 0.0 and math.hypot(held[0], held[1]) < 0.95:
+                        back = max(back, v)  # A ring behind the planet, inside its disc.
+                    elif part in (0, 3) and zn < 0.0:
+                        back = max(back, v)  # A band or storm grain on the far side.
+    print(f"test 1: 400 planets at 24 and 33 px: {len(bare)} lack a band; upper-left "
+          f"quarter at least {worst_q:.1f} times the lower-right (2.5); centre at most {worst_c:.2f} of the brightest "
+          f"grain (under 1); brightest grain behind the disc {back:.3f} (0)")
+    ok &= not bare and worst_c < 1.0 and worst_q >= 2.5 and back <= 0.001
     # 3: neighbour pairs.
     rng = random.Random(7)
     pairs = [(f"x{rng.getrandbits(40)}", f"x{rng.getrandbits(40)}") for _ in range(5000)]
 
     def differ(a, b):
         tilt = (a.tilt > 0) != (b.tilt > 0) or abs(math.degrees(a.tilt - b.tilt)) >= 20.0
-        return (a.rings != b.rings) + tilt + (a.band_n != b.band_n) >= 2
+        return (a.rings != b.rings) + tilt + (fm.rails(a, 33.0)[0] != fm.rails(b, 33.0)[0]) >= 2  # Bands shown.
     good = sum(differ(fm.planet_spec(a), fm.planet_spec(b)) for a, b in pairs)
     print(f"test 3: {good} of {len(pairs)} random pairs differ in 2 of the 3 silhouette cues "
           f"({100.0 * good / len(pairs):.1f}%; 90 wanted, the rules' ceiling about 90.3)")
@@ -1187,7 +1223,7 @@ def planet_checks():
     flock = layout_flock(10)
     for c in range(6):
         flock.spawn("t5", f"t5c{c}", -20.0)
-    stray, hidden_lit, apart, frames, pool = 0.0, 0.0, 0, 0, 0
+    stray, hidden_lit, apart, frames, pool, clear = 0.0, 0.0, 0, 0, 0, 1e9
     for f in range(-120, round(24.0 * FPS)):
         now = f / FPS
         flock.step(now)
@@ -1204,6 +1240,8 @@ def planet_checks():
                 seg = [rows[i * 11 + 2] for i in fm.slot_range(yg.slot, yg.grains) if i * 11 + 2 < len(rows)]
                 if zv < 0.0 and math.hypot(xv, yv) < 1.0 - s / size:  # Wholly behind the disc.
                     hidden_lit = max([hidden_lit] + seg)
+                if zv >= 0.0 and yg.k < fm.DEBRIS:  # In front: its gap to the limb, px.
+                    clear = min(clear, (math.hypot(xv, yv) - 1.0) * size - s)
         b = flock.bodies["t0"]  # Three moonlets: apart enough to count, each a moonlet's width from the others.
         spots = [(b.last[0] + yg.at[0] * b.last[3], b.last[1] + yg.at[1] * b.last[3]) for yg in b.young
                  if yg.at is not None and not (yg.at[2] < 0.0 and math.hypot(*yg.at[:2]) < 1.0)]
@@ -1216,11 +1254,12 @@ def planet_checks():
                 stray = max(stray, min(math.hypot(rows[i] - cx, rows[i + 1] - cy) - r for cx, cy, r in centres))
     print(f"test 2: the farthest lit grain outside its planet's system {stray:.2f} px (0: nothing between bodies)")
     print(f"test 5: brightest moonlet grain wholly behind its disc {hidden_lit:.3f} (0); three moonlets countable "
-          f"(7 px apart, hidden ones aside) in {100.0 * apart / frames:.0f}% of frames; six on one planet: "
+          f"(7 px apart, hidden ones aside) in {100.0 * apart / frames:.0f}% of frames; a moonlet in front clears the "
+          f"limb by {clear:.1f} px at least (over 0); six on one planet: "
           f"{sum(1 for y_ in flock.bodies['t5'].young if y_.k >= fm.DEBRIS)} of them as debris")
     print(f"test 10: ten threads with {sum(len(o.young) for o in flock.bodies.values())} moonlets take {pool} slots "
           f"(1800)")
-    ok &= stray <= 0.01 and hidden_lit <= 0.01 and pool <= fm.POOL
+    ok &= stray <= 0.01 and hidden_lit <= 0.01 and pool <= fm.POOL and clear > 0.0
     # 8: one hit peaks at +55%; three in one second at one point stay at +70% or less; all ends within 1.4 s.
     flock = fm.Familiars(fm.OVERLAY)
     flock.hits = [(0.2, 0.0, fm.SHIMMER_PEAK)]
@@ -1247,7 +1286,7 @@ def planet_checks():
         flock.step(now)
         rows = flock.rows(now)
         if f == 0:
-            limbs, still = [], []
+            limbs, still, total = [], [], []
         if f < 0:
             continue
         peaks = {}
@@ -1255,12 +1294,18 @@ def planet_checks():
             idx = [i for i, g in zip(fm.slot_range(o.slot, len(o.grains)), o.grains) if g[4] == 2 and g[3]]
             peaks[o.tid] = max(rows[i * 11 + 2] for i in idx)
         limbs.append((now, peaks["t1"] / max(v for k, v in peaks.items() if k != "t1")))
+        total.append((now, sum(rows[i * 11 + 2] for i in fm.slot_range(asker.slot, len(asker.grains))) +
+                      sum(rows[i * 11 + 2] for yg in asker.young if yg.slot is not None
+                          for i in fm.slot_range(yg.slot, yg.grains))))
         still.append((now, asker.rate, min(o.rate for o in flock.bodies.values() if o is not asker)))
     windows = [max(r for t, r in limbs if w <= t < w + 2.0) for w in [k * 0.5 for k in range(21)]]
+    swing = max(min(v for t, v in total if w <= t < w + 2.0) / max(v for t, v in total if w <= t < w + 2.0)
+                for w in [k * 0.5 for k in range(21)])
     print(f"test 9: the asking limb against the brightest other, best in each 2 s window: least {min(windows):.2f} "
-          f"(1.4); its spin rate after 1.3 s {max(r for t, r, _ in still if t > 1.3):.2f} (0), the others' least "
+          f"(1.4); its total light's least over its most in any 2 s window, at most {swing:.2f} (0.45); "
+          f"its spin rate after 1.3 s {max(r for t, r, _ in still if t > 1.3):.2f} (0), the others' least "
           f"{min(o for _, _, o in still):.2f}")
-    ok &= min(windows) >= 1.4 and max(r for t, r, _ in still if t > 1.3) == 0.0 and min(o for _, _, o in still) > 0.5
+    ok &= min(windows) >= 1.4 and swing <= 0.45 and max(r for t, r, _ in still if t > 1.3) == 0.0 and min(o for _, _, o in still) > 0.5
     return ok
 
 
@@ -1592,5 +1637,9 @@ if __name__ == "__main__":
             p1_sheet(out)
             p1_six(out)
             p1_life(out)
+        elif mode == "p2":
+            p1_sheet(out, SHEET_IDS + ["oak/t23", "oak/t16"], "p2-sheet.png",
+                     "; oak/t23 has two rings, oak/t16 a halo")
+            p1_six(out, "p2")
         elif mode == "strip":  # Every frame drawn for about 16 s: a long job (see p1_strip).
             p1_strip(out)

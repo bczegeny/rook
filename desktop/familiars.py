@@ -118,16 +118,19 @@ def _rz(a):
 PLANET = "planet"
 RING_KINDS = ("none", "one", "two", "halo")
 RING_ODDS = (35, 35, 15, 15)
-TILTS = (-30.0, -9.0, 9.0, 30.0)  # Axial tilt classes in degrees: any two differ in sign or by 20 degrees or more.
+TILTS = (-35.0, -15.0, 15.0, 35.0)  # Axial tilt classes in degrees: any two differ in sign or by 20 degrees or more,
+# and none is under 15 either way, so a ringless world always shows its tilt.
+BAND_LAT = 0.7  # The most a band's latitude reaches, in radians: nearer the pole, a band and the limb close a loop.
 BAND_COUNTS = (2, 3, 4)
 LIMB_SHARE = 0.25  # The limb's share of a planet's lit grains.
 KEY_ANGLE = math.atan2(KEY[1], KEY[0])  # The key light's direction on screen: the upper left.
 MOON_ORBIT = (2.1, 2.2, 2.3, 2.38)  # Moonlet orbits in parent radii, inner first; the system stays inside 2.6.
 MOON_LAP = (14.0, 17.3, 20.6, 24.0)  # Seconds a lap takes on each orbit: the inner ones move faster.
-MOON_GRAINS = 10  # Slots a moonlet takes: an irregular clump of 6 to 10 lit grains.
+MOON_GRAINS = 10  # Slots a moonlet takes: a filled clump of 8 to 10 lit grains.
 DEBRIS = 4  # From the fifth moonlet on, each is a short stretch of sparse debris on the outer orbit.
 SYSTEM = 2.6  # A planet's whole system (rings and moonlets) about its centre, in its radii.
-SYSTEM_TALL = 1.45  # How far above and below its centre its system reaches, in its radii.
+SYSTEM_TALL = 1.85  # How far above and below its centre its system reaches, in its radii (the outer moonlet's orbit).
+MOON_ASPECT = 0.68  # The moonlets' orbit seen from the viewer: open enough that the inner one clears the disc by 0.2 R.
 
 
 def planet_spec(key):
@@ -141,21 +144,22 @@ def planet_spec(key):
     kind = r.choices(range(4), RING_ODDS)[0]
     sp.rings = RING_KINDS[kind]
     cls = r.randrange(3)
-    sp.band_n = BAND_COUNTS[cls]
-    sp.tilt = math.radians(TILTS[(cls + kind) % 4] + r.uniform(-0.5, 0.5))
+    sp.band_n = BAND_COUNTS[cls] - (kind > 0)  # A ringed world: one band fewer, as its ring takes their grains.
+    sp.tilt = math.radians(TILTS[(sp.band_n + kind) % 4])  # Two worlds with one band count differ in tilt.
     sp.pitch = r.uniform(0.36, 0.5)  # The axis tips toward the viewer: the bands curve, seen from a little above.
     sp.ring_roll = math.radians(r.uniform(-25.0, 25.0))
     sp.ring_pitch = math.asin(r.uniform(0.18, 0.35))  # The ring's aspect, 0.18 to 0.35.
     outer = r.uniform(1.6, 1.9)
     sp.ring_r = {"none": (), "one": (outer,), "two": (outer - r.uniform(0.2, 0.28), outer), "halo": (outer,)}[sp.rings]
-    sp.storm = sp.rings == "none" or r.random() < 0.23  # Every world shows a ring or a storm; half have a storm.
-    lats = []
-    if sp.storm:  # The storm rides the upper band, well off the centre line: never low and centred.
-        lats.append(r.uniform(-0.95, -0.5))
-    while len(lats) < sp.band_n:
-        lat = r.uniform(-1.05, 1.05)
+    sp.storm = r.random() < (0.8 if sp.rings == "none" else 0.23)  # A ringless world has a storm 80% of the time.
+    lats = [r.uniform(-0.6, -0.35)]  # One band on the lit upper side, off the centre line; a storm rides it.
+    for _ in range(200):  # Bounded: three bands can leave no room for a fourth 0.3 from them all.
+        if len(lats) == sp.band_n:
+            break
+        lat = r.uniform(-BAND_LAT, BAND_LAT)
         if all(abs(lat - o) > 0.3 for o in lats):
             lats.append(lat)
+    sp.band_n = len(lats)
     sp.bands = lats  # The storm's band first.
     sp.storm_at, sp.storm_span = r.uniform(0.0, TAU), math.radians(r.uniform(20.0, 40.0))
     sp.lap = r.uniform(18.0, 40.0)  # Seconds one spin takes. Every planet spins the same way.
@@ -167,15 +171,15 @@ def planet_spec(key):
 
 
 def moon_spec(key):
-    """A moonlet's clump: 6 to 10 grains on an irregular outline about its centre (radius about 1)."""
+    """A moonlet's clump: 8 to 10 grains filling an irregular disc about its centre (radius 1), its radius 0.15 to
+    0.21 of its parent's, so 5 to 7 px across beside a 33 px planet."""
     r = random.Random(zlib.crc32(key.encode("utf-8")))
-    n = r.randint(6, 10)
+    n = r.randint(8, 10)
     pts = []
     for i in range(n):
-        a = TAU * (i + r.uniform(-0.3, 0.3)) / n
-        rr = r.uniform(0.25, 0.5) if i % 4 == 3 else r.uniform(0.75, 1.15)
+        a, rr = 2.39996 * i + r.uniform(-0.4, 0.4), math.sqrt((i + 0.5) / n) * r.uniform(0.85, 1.0)
         pts.append((rr * cos(a), rr * sin(a)))
-    return types.SimpleNamespace(pts=pts, size=r.uniform(0.18, 0.25), tone=r.choice((0, 1, 1, 2)))
+    return types.SimpleNamespace(pts=pts, size=r.uniform(0.15, 0.21), tone=r.choice((0, 1, 1, 2)))
 
 
 def rails(sp, tall):
@@ -183,7 +187,7 @@ def rails(sp, tall):
     24 px and 7 at 33 px. Past that, bands go first (never under 2), then the storm."""
     cap = 5 + int(max(0.0, min(2.0, 2.0 * (tall - 24.0) / 9.0)))
     rings = {"none": 0, "one": 1, "two": 2, "halo": 1}[sp.rings]
-    bands, storm = sp.band_n, sp.storm
+    bands, storm = min(sp.band_n, 3 if tall < 28.5 else 4), sp.storm  # At most 3 bands at 24 px, 4 at 33.
     while 1 + bands + rings + storm > cap and bands > 2:
         bands -= 1
     if 1 + bands + rings + storm > cap:
@@ -191,13 +195,16 @@ def rails(sp, tall):
     return bands, storm
 
 
-BAND_SPAN = 1.4 * math.pi  # A band's grains ride its near side only, this far round, so none is spent out of view.
-_BAND0 = math.pi / 2.0 - BAND_SPAN / 2.0
+def _band_span(lat, mt):
+    """How far round a band at lat is in view under the tilt mt, in radians: its grains ride that arc only, so none
+    is spent behind the planet."""
+    k = -mt[7] * sin(lat) / (mt[8] * cos(lat))  # In view where sin(psi) > k.
+    return math.pi - 2.0 * math.asin(max(-1.0, min(1.0, k)))  # It meets the limb at both ends.
 
 
-def _band(lat, u):
+def _band(lat, u, span):
     """A band's point at u (0 to 1) along its near side, in body units before its turn (see _planet_shape)."""
-    psi = math.pi / 2.0 + BAND_SPAN * (u - 0.5)
+    psi = math.pi / 2.0 + span * (u - 0.5)
     return cos(lat) * cos(psi), sin(lat), cos(lat) * sin(psi)
 
 
@@ -212,7 +219,8 @@ def _planet_paths(sp, tall):
         return rad * cos(psi), rad * sin(psi), 0.0
     out.append((limb, None, 2, 0.0, 0.35, None))
     for lat in sp.bands[:bands]:
-        out.append((lambda u, lat=lat: _band(lat, u), 0.68, 3, 0.25, 0.65, lat))
+        span = _band_span(lat, _rx(-sp.pitch))
+        out.append((lambda u, lat=lat, span=span: _band(lat, u, span), 0.68, 3, 0.25, 0.65, lat))
     if storm:  # A short arc on the upper band, 20 to 40 degrees long, a little brighter; it turns with the spin.
         lat = sp.bands[0]
 
@@ -223,8 +231,8 @@ def _planet_paths(sp, tall):
     for rr in sp.ring_r:
         gap = sp.rings == "halo"
 
-        def ring(u, rr=rr, gap=gap):
-            psi = TAU * (u * 0.86 + 0.57 if gap else u)  # A halo is a sparse ellipse with a gap, at the back.
+        def ring(u, rr=rr):
+            psi = TAU * u
             return rr * cos(psi), 0.0, rr * sin(psi)
         out.append((ring, 0.4 if gap else 0.7, 1, 0.55, 1.0, None))
     return out
@@ -257,9 +265,12 @@ def build_planet(key, n, tall):
             for g in range(m):
                 u = (g + 0.5) / m
                 x, y, z = (cos(lat), u, sin(lat)) if part == 3 else fn(u)  # A band keeps its latitude's cos and sin.
+                if part == 1 and sp.rings == "halo":  # A halo: diffuse dust, each grain off the line in and out.
+                    k = rng.uniform(0.8, 1.12)
+                    x, y, z = x * k, rng.uniform(-0.1, 0.1), z * k
                 tone = min(2, max(0, rng.choice((0, 1, 1, 2)) + sp.tone))
-                if glow is None:  # The limb: lit arc at 1.0 round the key light, the night side at 0.25.
-                    glow = 0.25 + 0.75 * smooth((cos(TAU * u - KEY_ANGLE) + 0.2) / 0.6)
+                if glow is None:  # The limb: lit by the key light like every surface grain (see _lit).
+                    glow = _lit(x, y, 0.0)
                     grains.append((x, y, z, glow, part, tone, rng.uniform(0.35, 0.95), o0 + (o1 - o0) * rng.random()))
                     glow = None
                     continue
@@ -271,31 +282,44 @@ def build_planet(key, n, tall):
 
 
 _KX, _KY = cos(KEY_ANGLE), sin(KEY_ANGLE)
+_LIGHT = tuple(v / math.sqrt(0.5 ** 2 + 0.6 ** 2 + 0.62 ** 2) for v in (-0.5, -0.6, 0.62))  # Upper left, toward us.
+
+
+SCREEN_GAMMA = 2.2  # The overlay writes sRGB: a grain's value v shows on screen as about v ** (1 / 2.2).
+
+
+def _lit(x, y, z):
+    """A planet grain's light by its surface normal (x, y, z) (y down, z toward the viewer): on screen 0.18 on the
+    night side up to 1 where the surface faces the key light."""
+    return (0.18 + 0.82 * max(0.0, x * _LIGHT[0] + y * _LIGHT[1] + z * _LIGHT[2])) ** SCREEN_GAMMA
 
 
 _STILL = {}
 
 
-def _still(grains, m1):
-    """Per grain of a planet, (x, y, z, brightness) for its limb and rings, which hold still, or None for a turning
-    grain: worked out once per planet and size, not every frame."""
+def _still(grains, mats):
+    """Per grain of a planet, (x, y, z, brightness) for its limb and rings, which hold still, its run in radians for a
+    band grain (see _band_span), or None for the storm: worked out once per planet and size, not every frame."""
+    m1, mt = mats[1], mats[2]
     key = (id(grains), m1)
     if key not in _STILL:
         if len(_STILL) > 256:
             _STILL.clear()
         out = []
         for gx, gy, gz, glow, part, *_ in grains:
-            if not glow or part not in (1, 2):
+            if part == 3:
+                out.append(_band_span(math.atan2(gz, gx), mt))
+            elif not glow or part not in (1, 2):
                 out.append(None)
             elif part == 2:
                 out.append((gx, gy, 0.0, glow))
             else:
                 xv, yv, zv = m1[0] * gx + m1[1] * gy + m1[2] * gz, m1[3] * gx + m1[4] * gy + m1[5] * gz, \
                     m1[6] * gx + m1[7] * gy + m1[8] * gz
-                rr = math.hypot(gx, gz) or 1.0
-                b = glow * (0.75 + 0.25 * smooth(((xv * _KX + yv * _KY) / rr + 0.5) / 1.0))
-                if zv < 0.0:
-                    b *= 0.55 * (1.0 - smooth((1.08 - math.hypot(xv, yv)) / 0.14))
+                rr = math.hypot(xv, yv) or 1.0
+                b = glow * _lit(xv / rr, yv / rr, 0.0)  # Lit on the key light's side, like the limb.
+                if zv < 0.0:  # Behind the planet: dimmer, and gone where the disc covers it.
+                    b *= 0.55 * smooth((math.hypot(xv, yv) - 0.97) / 0.1)
                 out.append((xv, yv, zv, b))
         _STILL[key] = (grains, out)  # The grains held too, so their id is never reused while this lives.
     return _STILL[key][1]
@@ -303,26 +327,27 @@ def _still(grains, m1):
 
 def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
     """A planet's grains as dust rows at (bx, by), s px per unit. mats (see Body.mats): m0 turns its surface, m1
-    holds its rings, mt tilts its bands, whose grains flow along them by flow (a share of their run) as it spins. light
+    holds its rings, mt tilts its bands, whose grains flow along them by flow (radians) as it spins. light
     scales it all, and breath its limb and bands again (an asking planet breathes). Its surface keeps a terminator (the far
     35% of the disc at 0.15 to 0.25) and fades out round the back at the limb; a ring dims behind the planet and
     vanishes where the disc hides it. flare (angle, k): the limb on that side rises to 1.3 times as a pulse leaves."""
     m0, m1, mt, flow = mats
+    breath **= SCREEN_GAMMA  # The breath's range is on screen.
     out = []
     ext = out.extend
-    for (gx, gy, gz, glow, part, tone, base, _), held in zip(grains, _still(grains, m1)):
-        if held is not None:  # The limb and the rings: still.
+    for (gx, gy, gz, glow, part, tone, base, _), held in zip(grains, _still(grains, mats)):
+        if held.__class__ is tuple:  # The limb and the rings: still.
             xv, yv, zv, b = held
+            b *= breath
             if part == 2:
-                b *= breath
                 if flare is not None:
                     b *= 1.0 + 0.3 * flare[1] * smooth((cos(math.atan2(gy, gx) - flare[0]) - 0.5) / 0.5)
         else:
             if part == 3:  # A band: its grains flow along its near side and fade in and out at the ends of their run.
-                f = (gy + flow) % 1.0
+                f = (gy + flow / held) % 1.0  # held: the run in radians, so every band turns at the spin's rate.
                 if f < 0.1 or f > 0.9:
                     glow *= smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
-                psi = _BAND0 + BAND_SPAN * f  # As _band, with its latitude's cos (gx) and sin (gz) kept.
+                psi = 1.5707963 + held * (f - 0.5)  # As _band, with its latitude's cos (gx) and sin (gz) kept.
                 gx, gy, gz = gx * cos(psi), gz, gx * sin(psi)
             if not glow:
                 ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
@@ -330,10 +355,10 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
             m = m0 if part == 0 else mt
             xv, yv, zv = m[0] * gx + m[1] * gy + m[2] * gz, m[3] * gx + m[4] * gy + m[5] * gz, m[6] * gx + m[7] * gy + \
                 m[8] * gz
-            sk = xv * _KX + yv * _KY  # The terminator and the fade round the back; flat past their ends.
-            b = glow * breath * (1.0 if sk >= 0.3 else 0.3 if sk <= -0.3 else 0.3 + 0.7 * smooth((sk + 0.3) / 0.6))
-            if zv < 0.18:
-                b *= smooth((zv + 0.12) / 0.3)
+            if zv <= 0.0:  # The far side of the sphere: hidden, so the planet reads solid.
+                ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
+                continue
+            b = glow * breath * _lit(xv, yv, zv) * (1.0 if zv >= 0.1 else smooth(zv / 0.1))
         q = s / (1.0 - zv * PERSP * 0.5)
         zn = 0.45 * zv
         ext((bx + xv * q, by + yv * q, b * light, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0), 0.0, 0.0,
@@ -341,23 +366,25 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
     return out
 
 
+LIMB_PEAK = _lit(_LIGHT[0] / math.hypot(*_LIGHT[:2]), _LIGHT[1] / math.hypot(*_LIGHT[:2]), 0.0)  # The limb's best.
+
+
 def _moon_shape(ms, cx, cy, s, light, rad, n):
-    """A moonlet's clump at (cx, cy), s px its radius, in n slots: its outline grains lit on the key light's side (0.7 of
-    its parent's limb at most), its inner grains dimmer, and the rest unlit."""
+    """A moonlet's filled clump at (cx, cy), s px its radius, in n slots: 0.6 to 0.7 of its parent's limb peak, its
+    key-light side the brighter. The slots past its grains are unlit."""
     out = []
     for i in range(n):
         if i >= len(ms.pts):
             out.extend((cx, cy, 0.0, 0.0, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
             continue
         px, py = ms.pts[i]
-        rr = math.hypot(px, py) or 1.0
-        lit = 0.25 + 0.75 * smooth(((px * _KX + py * _KY) / rr + 0.3) / 0.9) if rr > 0.6 else 0.4
-        out.extend((cx + px * s, cy + py * s, 0.7 * lit * light, 0.0, 0.0, 0.0, rad * 0.9, 0.5 + 0.04 * i, 1.0,
+        b = LIMB_PEAK * (0.6 + 0.1 * smooth((px * _KX + py * _KY + 1.0) / 2.0)) ** SCREEN_GAMMA
+        out.extend((cx + px * s, cy + py * s, b * light, 0.0, 0.0, 0.0, rad * 0.9, 0.5 + 0.04 * i, 1.0,
                     float(ms.tone), 1.0))
     return out
 
 
-CONDENSE = 1.4  # Seconds a new planet takes to draw in out of ambient dust and find its rails.
+CONDENSE = 1.6  # Seconds a new planet takes to draw in out of ambient dust and find its rails.
 THIN = 1.0  # Seconds a landed planet takes to let go of its rails and thin into ambient dust.
 
 
@@ -375,7 +402,7 @@ def _condense(pts, orders, cx, cy, r, t, length=CONDENSE, start=0):
     out = list(pts)
     for n in range(0, len(pts), 11):
         o = orders[n // 11]
-        k = (t - 0.45 * length * o) / (0.55 * length)
+        k = (t - 0.4 * length * o) / (0.6 * length)
         if k >= 1.0:
             continue
         if k <= 0.0:
@@ -409,7 +436,8 @@ def _thin(pts, orders, cx, cy, r, t, length=THIN, start=0):
         e = smooth(min(1.0, k))
         ang, f = _cloud(start + n // 11)
         tx, ty = pts[n] - cx, pts[n + 1] - cy
-        a, rr = math.atan2(ty, tx) + 0.3 * e, math.hypot(tx, ty) + r * (0.2 + 0.5 * f) * e
+        rt = math.hypot(tx, ty)
+        a, rr = math.atan2(ty, tx) + 0.3 * e, min(max(rt, 3.0 * r), rt + r * (0.2 + 0.5 * f) * e)  # Within 3 r.
         out[n], out[n + 1] = cx + rr * cos(a), cy + rr * sin(a)
         out[n + 2] = pts[n + 2] * (1.0 - e)
         out[n + 3] = pts[n + 3] * (1.0 - e)
@@ -828,14 +856,13 @@ class Body:
         sp = self.spec
         spin = TAU * self.phase / sp.lap
         tilt = _mul(_rz(sp.tilt), _rx(-sp.pitch))
-        return _mul(tilt, _ry(spin)), _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch)), tilt, -spin / BAND_SPAN
+        return _mul(tilt, _ry(spin)), _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch)), tilt, -spin
 
     def moon_plane(self):
-        """The plane its moonlets orbit in: its rings', or its equator's when it has none."""
+        """The plane its moonlets orbit in: rolled a little with its rings or its axis, and open to MOON_ASPECT, so a
+        moonlet never touches the disc and the disc hides it only while it passes behind."""
         sp = self.spec
-        if sp.rings == "none":
-            return _mul(_rz(sp.tilt), _rx(-sp.pitch))
-        return _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch))
+        return _mul(_rz(0.25 * (sp.tilt if sp.rings == "none" else sp.ring_roll)), _rx(-math.asin(MOON_ASPECT)))
 
     def home(self, now, ahead=0.0):
         """Its seat's place (x, y, z) at now, or ahead seconds later if nothing changes meanwhile."""
@@ -1435,7 +1462,7 @@ class Familiars:
         breath = b.breath(now)
         light = LOOP_REST * self.stage.dim * (1.0 - 0.45 * smooth(b.behind))
         if breath == 1.0 and self.quiet:  # Another planet asks: this one settles.
-            light *= 1.0 - (1.0 - QUIET) * self.quiet
+            light *= (1.0 - (1.0 - QUIET) * self.quiet) ** SCREEN_GAMMA
         flare = None
         for tid, at, a, _ in self.beams:  # A pulse leaving: the limb on its side rises for 200 ms.
             if tid == b.tid and 0.0 <= now - at < FLARE:
@@ -1460,7 +1487,8 @@ class Familiars:
         b.low = extent(b.plan)[2] * size  # Its name starts under its system: its moonlets never cross it.
         for yg in b.young:
             if yg.slot is not None:
-                chunks.append((yg.slot, self._young_rows(b, yg, now, x, y, size, light, rad)))
+                chunks.append((yg.slot, self._young_rows(b, yg, now, x, y, size, light * breath ** SCREEN_GAMMA,
+                                                         rad)))
         return chunks
 
     def _loop_angle(self, x, y):
