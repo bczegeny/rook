@@ -307,6 +307,8 @@ def orrery_flock(stage, threads, moons, asking=(), start=-8.0, measure=None):
     for tid in asking:
         flock.ask(tid, start - 6.0)
     shrink, spread = fm.count_scale(len(threads))
+    if stage.stands:
+        shrink = fm.stands_px(len(threads)) / fm.stands_px(1)
     for b in flock.bodies.values():
         b.shrink, b.spread = shrink, spread
     return flock

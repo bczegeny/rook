@@ -441,10 +441,10 @@ class Stage:
     orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
     every body and name stays 24 px inside; grains is the most grains a body takes."""
     def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
-                 grains=176, dim=1.0, names=True):
+                 grains=176, dim=1.0, names=True, stands=False):
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
         self.trace, self.tilt, self.warp, self.box, self.grains = trace, tilt, warp, box, grains
-        self.dim, self.names = dim, names
+        self.dim, self.names, self.stands = dim, names, stands  # stands: bodies take STANDS' heights, not size.
 
     def at(self, th, spread=1.0):
         """Orbit place for angle th: x, y, and depth z (1 in front, below the loop; -1 behind, above it). spread
@@ -460,21 +460,53 @@ class Stage:
 # The main overlay. Its window starts at the screen's top edge and the loop rests 62 to 72 px below it, so nothing sits
 # above the loop: a wide, flat orbit tilted 12 degrees, whose near arc swings beside and below the loop, clear under
 # the "LAST ANSWER" hint (HINT_BOX), and whose far arc passes behind the loop at the loop's own height, dimmed, its
-# name faded. A body is about a fifth of the loop's height (its dome; the bell's arms hang below) and a little under
-# the loop's brightness, so the loop stays the hero.
+# name faded. A body stands at STANDS' share of the loop's height and a little under the loop's brightness, so the
+# loop stays the hero.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=130, box=(370.0, -47.0, 303.0))
+                grains=160, box=(370.0, -47.0, 303.0), stands=True)
 # The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
 # 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
 # or below the loop, where the title block and the send fan live.
 COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain_rad=1.22, trace=120, tilt=0.21,
                   box=(385.0, -172.0, 188.0))
-# The always-on main overlay: the same orbit, relaxed and smaller, dimmed to the resting loop, with no names, inside
-# today's resting window.
-ALWAYS = Stage(rx=200.0, ry=40.0, cy=40.0, size=7.0, name_scale=1.0, grain_rad=1.0, tilt=0.21, warp=-0.3, grains=80,
-               dim=0.62, names=False, box=(370.0, -47.0, 303.0))
+# The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness, with no names.
+ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
+               grains=120, dim=0.6, names=False, box=(370.0, -47.0, 303.0), stands=True)
 HINT_BOX = (56.0, 38.0, 55.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, top and bottom.
 YOUNG = 0.45  # A young body's size against its parent's.
+LOOP_H = 60.0  # The resting loop's height on the main overlay, in px.
+# A parent body's height (dome and arms, without its young) against the loop's, by the most threads it shares with.
+STANDS = ((3, 0.55), (6, 0.48), (None, 0.40))
+
+
+def stands_px(n):
+    """How tall a parent body stands on the main overlay with n threads: never under 24 px."""
+    return max(24.0, next(f for most, f in STANDS if most is None or n <= most) * LOOP_H)
+
+
+_EXTENT = {}
+
+
+def extent(plan):
+    """A plan's body at rest, per unit of its size: (half width, top, bottom, dome centre y, dome radius, height). The
+    height is what it stands: its height, or three quarters of its width when it lies wider (the pod, the star). The
+    dome is the bell's head without its arms, and the whole body for the others."""
+    if plan not in _EXTENT:
+        grains = build(plan, 400)
+        b = Body("x", "x", plan, 0.0, None, 0.9, None, 7)
+        box, dome = [1e9, -1e9, 1e9, -1e9], [1e9, -1e9, 1e9, -1e9]
+        for k in range(40):
+            b.phase = 0.7 * k
+            m0, m1 = b.pose(0.0, 100.0, 50.0, 1.0)
+            for g in grains:
+                m = m1 if g[8] else m0
+                x, y = m[0] * g[0] + m[1] * g[1] + m[2] * g[2], m[3] * g[0] + m[4] * g[1] + m[5] * g[2]
+                for bb in (box, dome) if plan != "bell" or g[7] // LEVELS != SWAY else (box,):
+                    bb[:] = min(bb[0], x), max(bb[1], x), min(bb[2], y), max(bb[3], y)
+        hw = max(-box[0], box[1])
+        _EXTENT[plan] = (hw, box[2], box[3], (dome[2] + dome[3]) / 2,
+                         max(dome[1] - dome[0], dome[3] - dome[2]) / 2, max(box[3] - box[2], 1.5 * hw))
+    return _EXTENT[plan]
 
 
 def count_scale(n):
@@ -540,7 +572,7 @@ class Body:
         self.shrink, self.spread = 1.0, 1.0  # Its size and its orbit's width for the number of threads on screen.
         self.old = None  # (slot, grains, since): the grain set it crossfades out of after a new budget.
         self.fil = None
-        self.low = reach(self.plan) * stage.size  # How far below its centre its name starts: its body, then its young.
+        self.low = reach(self.plan) * (stage.size if stage else 1.0)  # How far below its centre its name starts.
         self.name_a = 1.0  # Its name's alpha: it fades over 0.3 s while the name would sit on the loop.
         self.name_half = 0.0  # Half its name's width, so the stage can keep the name inside its edge.
         self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
@@ -581,7 +613,10 @@ class Body:
             z = oz * glide
         else:
             x, y, z, unfurl = ox, oy, oz, 1.0
-        size = st.size * self.shrink * (1.0 + 0.16 * z) * unfurl
+        if st.stands:  # Its height is the loop's share for the count, whatever its family.
+            size = stands_px(1) / extent(self.plan)[5] * self.shrink * unfurl
+        else:
+            size = st.size * self.shrink * (1.0 + 0.16 * z) * unfurl
         if st.box is not None:
             # The orbit gives way at the stage's edge, never the name: the body and its name stay 24 px inside.
             hw, top, bottom = st.box
@@ -861,6 +896,8 @@ class Familiars:
         self.last_t = now
         n = sum(1 for b in self.bodies.values() if b.finish_at is None)
         shrink, spread = count_scale(n)
+        if self.stage.stands:
+            shrink = stands_px(n) / stands_px(1)
         for b in self.bodies.values():
             # Eased toward the count's size and width: about a second and a half to settle, never a jump.
             e = 1.0 - math.exp(-dt / 0.5)
