@@ -437,8 +437,8 @@ def slot_range(slot, n):
 class Stage:
     """Where the orbit sits, in the presence's logical pixels about its centre, how big a body is, how big its name
     is against the fan's names, and whether a whisper-thin trace of the orbit shows (the companion display). tilt
-    turns the orbit in the screen's plane; warp speeds a body through the top and bottom of the orbit, so bodies sit
-    at its sides, clear of the send fan and the title block; box (half width, top, bottom) is the stage's edge, which
+    turns the orbit in the screen's plane; warp below 0 speeds a body through the orbit's ends, so bodies on a flat
+    orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
     every body and name stays 24 px inside; grains is the most grains a body takes."""
     def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
                  grains=176, dim=1.0, names=True):
@@ -462,16 +462,17 @@ class Stage:
 # the "LAST ANSWER" hint (HINT_BOX), and whose far arc passes behind the loop at the loop's own height, dimmed, its
 # name faded. A body is about a fifth of the loop's height (its dome; the bell's arms hang below) and a little under
 # the loop's brightness, so the loop stays the hero.
-OVERLAY = Stage(rx=184.0, ry=44.5, cy=44.5, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, grains=130)
+OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
+                grains=130, box=(370.0, -47.0, 303.0))
 # The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
-# 12 degrees, out to about 80 px from its edges, bodies sped through its top and bottom, where the title block and the
-# send fan live.
+# 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
+# or below the loop, where the title block and the send fan live.
 COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain_rad=1.22, trace=120, tilt=0.21,
-                  warp=0.22, box=(385.0, -172.0, 188.0))
+                  box=(385.0, -172.0, 188.0))
 # The always-on main overlay: the same orbit, relaxed and smaller, dimmed to the resting loop, with no names, inside
 # today's resting window.
-ALWAYS = Stage(rx=150.0, ry=38.0, cy=38.0, size=7.0, name_scale=1.0, grain_rad=1.0, tilt=0.21, grains=80, dim=0.62,
-               names=False)
+ALWAYS = Stage(rx=200.0, ry=40.0, cy=40.0, size=7.0, name_scale=1.0, grain_rad=1.0, tilt=0.21, warp=-0.3, grains=80,
+               dim=0.62, names=False, box=(370.0, -47.0, 303.0))
 HINT_BOX = (56.0, 38.0, 55.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, top and bottom.
 YOUNG = 0.45  # A young body's size against its parent's.
 
@@ -717,6 +718,7 @@ class Familiars:
         self.landed = []  # (name, when it landed): finished work, shown as quiet lines on the companion stage.
         self.hovered, self.hover_a = None, 0.0  # The body under the pointer, and its detail line's alpha.
         self.gid0 = gid0
+        self.light = False  # Set for the light theme: ink-gold rows.
         self.nb, self.ny, self.nh = budget(1, 0, stage.grains, stage.trace + FIL)
         self.tick_ms = []
         self.last_t = None
@@ -983,6 +985,16 @@ class Familiars:
             out += ZERO * (POOL - at)
             for i in self.sparks:
                 out[i] *= SPARK_EVEN
+            if self.light:
+                # The light theme paints each grain as gold ink; its shader reads brightness as opacity, which leaves
+                # a dim grain too faint. Ink weight carries the key light instead: every grain gets a firm floor, and
+                # a lit grain takes the nearer, deeper ink of the loop's own front.
+                for i in range(2, len(out), 11):
+                    d = out[i]
+                    if d > 0.002:
+                        out[i] = 0.5 + 0.75 * d
+                        z = out[i + 1] + 0.9 * (d - 0.45)
+                        out[i + 1] = -1.0 if z < -1.0 else 1.0 if z > 1.0 else z
         self.tick_ms.append(1000.0 * (_time.perf_counter() - began))
         return out
 
@@ -1304,7 +1316,7 @@ class Familiars:
         x, y = b.last[0], b.last[1]
         top = y + b.low + 6.0 + 16.0 * self.stage.name_scale
         young = sum(1 for yg in b.young if yg.gone is None)
-        words = [w for w in (b.model, _ago(now - b.since, short=True),
+        words = [w for w in (model_label(b.model), _ago(now - b.since, short=True),
                              f"{young} subagent{'' if young == 1 else 's'}" if young else None, b.doing) if w]
         others = []
         for o in self.bodies.values():
@@ -1315,14 +1327,34 @@ class Familiars:
                 if o.name_a > 0.01:
                     ot = oy + o.low + 6.0
                     others.append((ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * self.stage.name_scale))
+        edge = self.stage.box[0] - 24.0 if self.stage.box else 1e9
         while words:
             text = " \u00b7 ".join(words)
             half = 0.82 * self.measure(text) / 2.0  # The small caps run about 0.82 of the name's width.
+            if half > edge:
+                words.pop()
+                continue
+            x = max(-edge + half, min(edge - half, b.last[0]))  # It stays inside the stage's edge.
             box = (x - half - 4.0, top - 2.0, x + half + 4.0, top + 13.0 * self.stage.name_scale)
             if not any(box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3] for o in others):
                 return [(text, x, top, 0.8 * self.hover_a * b.name_a, 9.0, "c")]
             words.pop()
         return []
+
+
+def model_label(model):
+    """A model id as the detail line shows it: "claude-opus-5-5" as "Opus 5.5", "gpt-6.2-sol" as "GPT 6.2 Sol"."""
+    if not model:
+        return None
+    out = []
+    for w in re.split(r"[-_ /]+", model.strip()):
+        if not w or w.lower() == "claude":
+            continue
+        if w.isdigit() and out and out[-1][-1:].isdigit():
+            out[-1] += "." + w
+        else:
+            out.append(w.upper() if w.lower() in ("gpt", "glm") else w[:1].upper() + w[1:])
+    return " ".join(out) or model
 
 
 def _ago(seconds, short=False):

@@ -51,11 +51,15 @@ THEME = os.environ.get("FAM_THEME", "dark")  # "light" draws the light theme's i
 
 
 def setup_engine():
-    ov._use_theme(THEME)
+    ov._use_theme("dark")
     with open(os.path.join(HERE, "..", "themes", "devs", "manifest.json")) as f:
         pack = json.load(f)
     ov._use_pack_text(pack)  # The Devs pack's Filament lettering, as the live overlay has it.
     assert ov.LETTERING, "no Filament lettering"
+    global FILAMENT
+    FILAMENT = ov.LETTERING
+    if THEME != "dark":  # The light theme's grains; the stills keep the Filament names only to place them.
+        ov._use_theme(THEME)
     ov.FORM_FOR_STATE["listening"] = "helix"
     ov._paint_reveal_rows = lambda *_: None  # The GL frame draws the reveal grains.
 
@@ -101,6 +105,8 @@ class Camera:
             sprite, geo, sx, sy = self._name(name, x, top, anchor, kind)
             if 0.0 <= t_r < ov.REVEAL_SECONDS:
                 reveal += ov._reveal_rows(geo, t_r, ORIGIN[anchor], sx, sy)
+        if flock:
+            flock.light = THEME == "light"
         rows = flock.rows(now) if flock else []
         orig = type(sc).dispatch_gl_rows
 
@@ -147,6 +153,7 @@ class Camera:
         return image
 
     def _name(self, name, x, top, anchor="c", kind="name"):
+        ov.LETTERING = ov.LETTERING or FILAMENT  # A new light-theme scene drops the pack's lettering.
         key = (name, kind)
         if key not in self.sprites:
             probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
@@ -198,7 +205,7 @@ def life_script():
              (S + 0.05, {"send": [{"id": "t0", "name": "Tech"}]}),
              (0.9, {"send": [{"id": "t0", "outcome": "landed"}]}), (1.0, {"state": "ready"})]
     events = [
-        (0.52, "birth", "t0", "Tech", "opus"),
+        (0.52, "birth", "t0", "Tech", "opus", 0.7),  # It takes a seat on the near arc, below and right of the loop.
         (2.9, "attend", "t0"),  # A report goes in: it tips toward the loop.
         (3.2, "spawn", "t0", "c1"), (3.5, "spawn", "t0", "c2"), (3.8, "spawn", "t0", "c3"),
         (5.0, "retire", "t0", "c2"),
@@ -217,7 +224,7 @@ def run_events(flock, sc, events, t, now):
         if kind == "birth":
             origin, back = strand_end(sc, now)
             sc.familiar_mark = origin
-            b = flock.add(e[2], e[3], e[4], now, origin=(origin[0] - 4.0, origin[1]))
+            b = flock.add(e[2], e[3], e[4], now, origin=(origin[0] - 4.0, origin[1]), seat=e[5] if len(e) > 5 else None)
             b.back = back
         elif kind == "spawn":
             flock.spawn(e[2], e[3], now)
@@ -272,8 +279,8 @@ def play(cam, sc, flock, scene, events, length, pre, out, at, tag):
 
 def life(out, at, plain=False):
     """The life clip; plain plays the same send with no Familiars at all, as live Rook shows it today."""
-    W, H, SCALE = 760, 340, 1.0
-    cam = Camera(W, H, SCALE, W / 2, H / 2 - 10)
+    W, H, SCALE = 760, 420, 1.0
+    cam = Camera(W, H, SCALE, W / 2, 110)  # Room above for the send device, and below for the orbit's near arc.
     sc = new_scene(W)
     flock = fm.Familiars(fm.OVERLAY, measure=cam.measure)
     cam.no_head = not plain
