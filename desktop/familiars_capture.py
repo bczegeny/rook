@@ -984,6 +984,69 @@ def p1_life(out):
     return b
 
 
+def p1_strip(out):
+    """The 6 fps strip on the main overlay, every frame drawn as the live tick draws it: a send becomes a planet that
+    condenses at its seat; a second send fans out while a seated planet pulses to the loop, and the loop shimmers; one
+    asks (its pulse, then stillness and a breath) and is answered; one lands. Writes each 6 fps frame, and one page per
+    part of strip-*.png."""
+    from flights_capture import NAMES as TITLES
+    cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+    threads = [(SHEET_IDS[k], TITLES[k], "opus") for k in range(6)]
+    flock = orrery_flock(fm.OVERLAY, threads, P1_MOONS, measure=cam.measure, measure_label=cam.measure_label)
+    sc = new_scene(MAIN_W)
+    hand_names_to({"new"})
+    S = -2.4  # As life_script: the send form starts here, and its strand fires near 0.
+    scene = [(-LIFE_PRE, {"state": "ready"}), (S - 0.1, {"state": "thinking"}), (S, {"activity": "t3_thread_send"}),
+             (S + 0.05, {"send": [{"id": "new", "name": TITLES[6]}]}),
+             (0.9, {"send": [{"id": "new", "outcome": "landed"}]}), (1.0, {"state": "ready"}),
+             (1.7, {"state": "thinking"}), (1.8, {"activity": "t3_thread_send"}),
+              (1.85, {"send": [{"id": "f1", "name": "Docs Pass"}, {"id": "f2", "name": "Voice Takes"}]}),
+              (5.3, {"send": [{"id": "f1", "outcome": "landed"}, {"id": "f2", "outcome": "landed"}]}),
+              (5.4, {"state": "ready"})]
+    scene.sort(key=lambda s: s[0])
+    events = [(0.52, "birth", "new", TITLES[6], "opus"), (4.3, "pulse", SHEET_IDS[1]), (6.6, "ask", SHEET_IDS[3]),
+              (10.4, "answered", SHEET_IDS[3]), (10.8, "finish", SHEET_IDS[2])]
+    length, pre = 12.6, LIFE_PRE
+    sc.spring_back = lambda: cam.gl.read_springs(sc)
+    shots = []
+    for step in range(round(-pre * FPS), round(length * FPS) + 1):
+        t = step / FPS
+        while scene and scene[0][0] <= t:
+            sc.handle(scene.pop(0)[1], t + pre)
+        while events and events[0][1] == "pulse" and events[0][0] <= t:
+            flock.beam(events.pop(0)[2], "in", t + pre)
+        run_events(flock, sc, events, t, t + pre)
+        cam.no_head = t < 1.5  # The strand that becomes a planet draws no lit head; the second fan's do.
+        flock.step(t + pre)
+        sc.spring_gl = True
+        if sc.springs_on_gpu:
+            cam.gl.follow(sc)
+        sc.step(t + pre)
+        image = cam.frame(sc, flock, t + pre, extra_names=[HINT])
+        if step >= 0 and step % (FPS // 6) == 0:
+            image.write_to_png(os.path.join(out, f"strip-{t:05.2f}.png"))
+            shots.append((t, image))
+    cam.close()
+    parts = [("birth", "A send becomes a planet: it condenses at its seat, its name once it has", 0.0, 2.5),
+             ("pulse-fan", "A second send fans out (curved strands, lettered) while a seated planet pulses to the "
+              "loop (one straight packet)", 3.5, 5.0),
+             ("shimmer", "The pulse lands and the shimmer runs both ways round the loop (the loop at 3x below)", 4.5,
+              6.0),
+             ("ask", "One asks: a pulse, then its spin and moonlets stop and its limb and bands breathe; the others "
+              "settle to 0.8; answered at 10.4 s", 6.5, 10.6),
+             ("land", "One lands: a pulse, then it thins into dust at its seat", 10.8, 12.6)]
+    for key, text, t0, t1 in parts:
+        imgs = [img for t, img in shots if t0 - 1e-6 <= t <= t1 + 1e-6]
+        for img in imgs:
+            img.set_device_scale(1.0, 1.0)
+        panels = [(f"{text} ({t0:.1f} to {t1:.1f} s, every 1/6 s)",
+                   _tiles([_crop(img, MAIN_W / 2, 150, 440, 1) for img in imgs], 5, 8))]
+        if key == "shimmer":
+            panels.append(("The same frames, the loop at 3x", _tiles([_crop(img, MAIN_W / 2, MAIN_LOOP, 146, 3)
+                                                                       for img in imgs], 5, 8)))
+        _page(panels, os.path.join(out, f"strip-{key}.png"), 5 * 440 + 4 * 8 + 24)
+
+
 def probe(out):
     """The loop's rest grains against a probe row of brightness 1.0: their brightest pixels, as a ratio."""
     cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
@@ -1519,3 +1582,5 @@ if __name__ == "__main__":
             p1_sheet(out)
             p1_six(out)
             p1_life(out)
+        elif mode == "strip":  # Every frame drawn for about 16 s: a long job (see p1_strip).
+            p1_strip(out)
