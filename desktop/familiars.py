@@ -1234,6 +1234,7 @@ class Familiars:
         self.pool = Pool()
         self.bodies = {}
         self.order = []
+        self.due = None  # (at, ids): bodies added since the last pass, budgeted and seated together (see _flush).
         self.room = None  # Its name room on a ring stage with rooms: kept until a seat must fall under the window.
         self.lap_at = []  # API: kept for the overlay; the model asks for no lap of light now (see hits).
         self.beams = []  # (tid, at, a, flight): pulses of light from a planet to the loop (see beam).
@@ -1253,19 +1254,36 @@ class Familiars:
 
     # Events. --------------------------------------------------------------------------------------------------------
     def add(self, tid, name, family, at, origin=None, seat=None, later=False):
-        """A new body. later leaves its budget and seating to placed(), so many arrivals at once cost one pass."""
+        """A new body. Its budget and seat wait for one pass with every body that arrives before the next frame (see
+        _flush); later leaves them to placed()."""
         seed = sum(map(ord, tid)) * 7919 % 100003
         if seat is None:
             seat = self._nearest_seat(origin) if origin is not None else random.Random(seed).uniform(0, TAU)
         b = Body(tid, name, family, at, origin, seat, self.stage, seed)
         b.name_half = self.measure(name) / 2.0
-        if not later:
-            self._rebudget(at, coming=1)  # Make room first: the others shrink to the new count's share.
         self.bodies[tid] = b
         self.order.append(tid)
         if not later:
-            self.placed(at)
+            self.due = (at, (self.due[1] if self.due else ()) + (tid,))
         return b
+
+    def _flush(self):
+        """The bodies added since the last pass take their budget and seats in one pass, before anything reads or
+        changes the budget: the frame (step) and every budget change (_rebudget) come here first."""
+        if self.due is None:
+            return
+        at, ids = self.due
+        self.due = None
+        every = self.bodies  # Make room first: the others shrink to the new count's share.
+        self.bodies = {tid: b for tid, b in every.items() if tid not in ids}
+        self._rebudget(at, coming=sum(1 for tid in ids if tid in every and every[tid].finish_at is None))
+        self.bodies = every
+        self._rebudget(at)
+        order = self.order
+        for k in range(1, len(ids) + 1):  # Seated one at a time, in arrival order, as each would be alone.
+            self.order = [tid for tid in order if tid not in ids[k:]]
+            self._respace(at)
+        self.order = order
 
     def needed_height(self):
         """API: the window height in px the stage needs for the bodies here now: its own (370 on the main overlay), or
@@ -1464,6 +1482,7 @@ class Familiars:
     def _rebudget(self, now, coming=0):
         """Set the grain counts for what is on screen now (and coming more bodies), and give a new body its slots.
         _settle then brings the others to the new count, one at a time."""
+        self._flush()
         self._free_old(now)
         live = [b for b in self.bodies.values() if b.finish_at is None]
         self.n_live = len(live) + coming
@@ -1536,6 +1555,7 @@ class Familiars:
     # The frame. -----------------------------------------------------------------------------------------------------
     def step(self, now):
         """Advance each body's own clock: its motion slows to near still while it asks."""
+        self._flush()
         dt = 0.0 if self.last_t is None else max(0.0, min(0.1, now - self.last_t))
         self.last_t = now
         for b in self.bodies.values():  # Each event has its own window: past it, the event is dropped.
