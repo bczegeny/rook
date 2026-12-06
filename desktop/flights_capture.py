@@ -37,8 +37,16 @@ LIGHT = "--light" in sys.argv
 FAMILIES = [("claudeAgent", "claude-opus-5-5"), ("antigravity", "gemini-3-pro"), ("codex", "gpt-6.2-sol"),
             ("herdr", None), ("claudeAgent", "claude-fable-5-2"), ("pi", None), ("codex", "gpt-6.1-terra"),
             ("antigravity", "claude-opus-5-5"), ("claudeAgent", "claude-haiku-5-5"), ("herdr", None)]
-NAMES = ["Tech", "Neon Review", "Feed", "Herdr Pane", "Landing Page", "Pi Agent", "Parity Gate", "Docs Pass",
-         "Voice Takes", "Night Build"]
+NAMES = [  # Invented thread titles at real length, 27 to 45 characters.
+    "Installer suites from a tagless clone", "Neon review of the landing pass",
+    "Feed reader keeps its place on reload", "Herdr pane titles follow the thread",
+    "Landing page copy and the pricing table", "Pi agent answers through the relay",
+    "Parity gate against the main branch", "Docs pass on the onboarding guide", "Voice takes for the restart report",
+    "Night build of phone assets", "Dust shader keeps its grain count steady", "Settings sync between two desktops",
+    "Update check reads the release tag", "Caption area wraps a long last answer",
+    "Subagent counts in the detail under its name", "Memory notes pruned by the nightly job",
+    "Talk key holds while the window moves", "Release checks from a fresh worktree",
+    "Stage stills at four times their size", "Landed lines fade once they are read"]
 T0 = round(time.time())
 
 
@@ -225,7 +233,7 @@ def hover(out, at):
         (0.0, {"state": "ready"}), (0.0, {"flights_view": "hover"}), (0.0, {"flights": roster(base)}),
         (0.6, at_loop(True)),
         (1.6, {"state": "thinking"}), (1.7, {"activity": "t3_thread_send"}),
-        (1.75, {"send": [{"id": "k0", "name": "Tech", "flight": "oak/t0", "outcome": "pending"}]}),
+        (1.75, {"send": [{"id": "k0", "name": NAMES[0], "flight": "oak/t0", "outcome": "pending"}]}),
         (4.6, {"send": [{"id": "k0", "outcome": "landed"}]}), (5.4, {"state": "ready"}), (8.0, at_loop(True)),
         (8.4, {"flights": roster([0] + base)}),
         (10.4, {"flights": roster([0] + base, young={0: 1})}), (10.7, {"flights": roster([0] + base, young={0: 2})}),
@@ -266,7 +274,7 @@ def stage(out, at):
     script = [
         (0.0, {"state": "ready"}), (0.0, {"flights": roster(five, asking=(1,), young={0: 3, 3: 1}, landed=landed)}),
         (1.4, {"state": "thinking"}), (1.5, {"activity": "t3_thread_send"}),
-        (1.55, {"send": [{"id": "k5", "name": "Pi Agent", "flight": "oak/t5", "outcome": "pending"}]}),
+        (1.55, {"send": [{"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}]}),
         (4.3, {"flights": roster(five + [5], asking=(1,), young={0: 3, 3: 1}, landed=landed)}),
         (4.6, {"send": [{"id": "k5", "outcome": "landed"}]}), (6.8, {"state": "ready"}),
         (8.0, {"flights": roster(five + [5], asking=(1,), young={0: 3, 2: 1, 3: 1}, landed=landed)}),
@@ -364,7 +372,7 @@ def births(out):
         if staged:
             script = [(0.0, {"state": "ready"}), (0.0, {"flights": roster(five, asking=(1,), young={0: 3, 3: 1})}),
                       (1.4, {"state": "thinking"}), (1.5, {"activity": "t3_thread_send"}),
-                      (1.55, {"send": [{"id": "k5", "name": "Pi Agent", "flight": "oak/t5", "outcome": "pending"}]}),
+                      (1.55, {"send": [{"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}]}),
                       (4.3, {"flights": roster(five + [5], asking=(1,), young={0: 3, 3: 1})}),
                       (4.6, {"send": [{"id": "k5", "outcome": "landed"}]}), (6.8, {"state": "ready"})]
             at = [4.35, 4.7, 5.1, 5.6, 6.2, 7.0]
@@ -581,7 +589,7 @@ def check():
     assert any(len(r) for r in [fm.pulse_rows(fl.flock, fl.pulses, t[0], ov.REPLAY_PULSE_SECONDS)])
     # Landing: it pours home, the loop laps, and the stage's lines would list it.
     feed(sc, {"flights": roster([1, 2], asking=(1,), landed=(0,))}, t[0])
-    assert b0.finish_at is not None and fl.flock.landed["oak/t0"].name == "Tech"
+    assert b0.finish_at is not None and fl.flock.landed["oak/t0"].name == NAMES[0]
     run_for(4.0)
     assert "oak/t0" not in fl.flock.bodies and sc.replay_pulse_at > t[0] - 4.0, "it poured home and the loop lapped"
     # A hostile string: cleaned, capped, and laid out with no error.
@@ -715,7 +723,7 @@ def check_strand_birth():
     """On the stage, a send's flight is born at its strand's end, and the fan row's name, mark and lit head give way."""
     sc, clock, run = live(ids=(0, 1), staged=True)
     feed(sc, {"state": "thinking"}, clock.t)
-    feed(sc, {"send": [{"id": "k5", "name": "Pi Agent", "flight": "oak/t5", "outcome": "pending"}]}, clock.t)
+    feed(sc, {"send": [{"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}]}, clock.t)
     run(2.7)
     feed(sc, {"flights": roster([0, 1, 5])}, clock.t)
     row, body = sc.dispatch.rows[0], sc.flights.flock.bodies["oak/t5"]
@@ -729,10 +737,10 @@ def check_list_edges():
     twice["children"] += twice["children"]
     feed(sc, {"flights": [twice, dict(flight(0), name="Other"), flight(1)]}, clock.t)
     flock = sc.flights.flock
-    assert len(flock.bodies) == 2 and len(flock.bodies["oak/t0"].young) == 2 and flock.bodies["oak/t0"].name == "Tech"
+    assert len(flock.bodies) == 2 and len(flock.bodies["oak/t0"].young) == 2 and flock.bodies["oak/t0"].name == NAMES[0]
     opened(sc, clock, run)
     half = flock.bodies["oak/t0"].name_half
-    feed(sc, {"flights": [dict(flight(0), name="A much longer name"), flight(1)]}, clock.t)
+    feed(sc, {"flights": [dict(flight(0), name=NAMES[0] + " and its installer"), flight(1)]}, clock.t)
     assert flock.bodies["oak/t0"].name_half > half, "a rename re-measures"
     _, bx, by, bw, bh = sc.flights.boxes[0]
     stub = types.SimpleNamespace(scene=sc, carry="before", _flights_at=lambda x, y: (x, y), _on_loop=lambda x, y: False)
@@ -1040,7 +1048,7 @@ def check_give_way():
     run(1.0)
     assert sc.home and sc.flights.visible()
     feed(sc, {"state": "thinking"}, clock.t)  # A send as the turn starts: the fan anchors at the resting loop's height.
-    feed(sc, {"send": [{"id": "k0", "name": "Tech", "flight": "oak/t0", "outcome": "pending"}]}, clock.t)
+    feed(sc, {"send": [{"id": "k0", "name": NAMES[0], "flight": "oak/t0", "outcome": "pending"}]}, clock.t)
     run(1.0)
     assert sc.dispatch.rest_anchor and sc.dispatch_active(clock.t) and not sc.flights.visible(), "a send fan"
 
