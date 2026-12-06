@@ -14793,6 +14793,7 @@ def check_media():
             },
         }
 
+    saved_mac_helper = os.environ.get("ROOK_MAC_HELPER")  # Section 4u replaces it with a stand-in.
     try:
         # 1. Classification rule unit checks across all key video vs music cases.
         win_focus_yt = {"address": "0x1", "pid": 100, "class": "chromium", "visible": True, "hidden": False,
@@ -16338,6 +16339,8 @@ def check_media():
         print("Media attention, control, and ducking: all checks passed.")
     finally:
         os.environ.pop("ROOK_MAC_HELPER", None)
+        if saved_mac_helper is not None:
+            os.environ["ROOK_MAC_HELPER"] = saved_mac_helper
         hypr_stop.set()
         hypr_srv.close()
         hypr_thread.join(2)

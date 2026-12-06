@@ -998,6 +998,7 @@ _MAC_PLAYER_COMMAND = """function run(argv) {
 MAC_KEY_BUS = "mac.app."
 # Those apps, by bundle id. A helper process of one (com.google.Chrome.helper) counts as that app.
 # Safari is left out: its sound comes from com.apple.WebKit.GPU, which every app with a web view shares.
+# Firefox may play from org.mozilla.plugincontainer, which Thunderbird shares too: left out until a real Mac shows it.
 MAC_KEY_APPS = {"com.google.Chrome": "Chrome", "org.mozilla.firefox": "Firefox", "com.microsoft.edgemac": "Edge",
                 "com.brave.Browser": "Brave Browser", "company.thebrowser.Browser": "Arc",
                 "com.vivaldi.Vivaldi": "Vivaldi", "com.operasoftware.Opera": "Opera",
@@ -1230,7 +1231,7 @@ class _Mac(_Linux):
     def _mac_other_output(self, timeout):
         """Every app that plays sound now, from CoreAudio, as (object id, pid, bundle id) rows, without Rook. Rook
         speaks from its own child process (speech.py), so a child of Rook is Rook too. A pid that ps cannot place
-        counts as silence, as a failed read does. None when CoreAudio or ps cannot tell, and [] below macOS 14.2."""
+        counts as silence. None when CoreAudio or ps cannot tell, and [] below macOS 14.2."""
         rows = _mac_output_apps()
         if rows is None:
             return None
@@ -1285,9 +1286,12 @@ class _Mac(_Linux):
             return False, f"{name} is {'not playing' if method == 'Pause' else 'already playing'}."
         if not apps and self._key_state(name, heard) is None:
             return False, f"{name} is not running."
+        left = deadline - time.monotonic()
+        if left <= 0:  # A helper killed as it runs out could still press the key.
+            return False, "Timed out before pressing the play/pause key."
         try:
             done = subprocess.run([helper, "--media-key", "play"], stdin=subprocess.DEVNULL, capture_output=True,
-                                  text=True, timeout=max(0.0, deadline - time.monotonic()))
+                                  text=True, timeout=left)
             answer = json.loads(done.stdout.strip().splitlines()[-1])
         except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
             return False, f"Could not run RookHelper: {error}"
@@ -1304,16 +1308,17 @@ class _Mac(_Linux):
         mine.rows, mine.stale_at, mine.heard = rows, time.monotonic() + timeout, None
         listed = [{"bus": bus, "pid": None, "process": name} for bus, name, bundle, _ in self._players
                   if bundle in rows]
-        if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
+        left = deadline - time.monotonic()
+        if os.environ.get("ROOK_DISABLE_MEDIA") == "1" or left <= 0:
             return listed
-        heard = self._mac_other_output(max(0.0, deadline - time.monotonic()))
-        mine.heard = (heard,)  # mpris_properties uses it once, in this pass.
+        heard = self._mac_other_output(left)
         # A browser or video player is a player only while it alone makes sound, decided once here, before anything
         # pauses. So pausing Spotify first never leaves the play/pause key free to start Spotify again.
         apps = self._mac_apps(heard)
         if apps and len(apps) == 1 and (name := next(iter(apps))) in MAC_KEY_APPS.values():
             pid = next(pid for _, pid, bundle in heard if self._key_name(bundle) == name)
             listed.append({"bus": MAC_KEY_BUS + name, "pid": pid, "process": name})
+            mine.heard = (name, heard)  # mpris_properties uses it once, for this player, in this pass.
         return listed
 
     def mpris_properties(self, bus_name, interface, timeout=0.5):
@@ -1326,8 +1331,8 @@ class _Mac(_Linux):
             import time
             mine = self._player_pass
             cached, mine.heard = getattr(mine, "heard", None), None
-            fresh = cached is not None and getattr(mine, "stale_at", 0) >= time.monotonic()
-            state = self._key_state(name, cached[0] if fresh else self._mac_other_output(timeout))
+            fresh = cached is not None and cached[0] == name and getattr(mine, "stale_at", 0) >= time.monotonic()
+            state = self._key_state(name, cached[1] if fresh else self._mac_other_output(timeout))
             return {"PlaybackStatus": state} if state else {}
         player = next((p for p in self._players if p[0] == bus_name), None)
         if player is None:
@@ -2692,6 +2697,18 @@ def _check():
                     assert mac.mpris_call(key_bus, "Play")[0] is False and keys() == [], broken
                     assert mac.sink_inputs() == [], broken  # Other sound is unknown, as below 14.2.
                 parents_ok[0], globals()["_mac_output_apps"] = True, output_apps
+                # A pass that lists no browser leaves no read behind, whether it heard silence or could not tell. So
+                # a status read right after, on the same thread, is fresh: Chrome plays now.
+                alive[:] = [chrome]
+                for before, ps_works in (([], True), ([chrome], False)):
+                    heard[:], parents_ok[0] = before, ps_works
+                    assert mac.mpris_list() == []
+                    heard[:], parents_ok[0] = [chrome], True
+                    assert mac.mpris_properties(key_bus, player) == {"PlaybackStatus": "Playing"}, before
+                # No time left: no CoreAudio read in the list, and no helper run.
+                assert mac.mpris_list(timeout=0) == []
+                assert mac.mpris_call(key_bus, "Pause", timeout=0) == (
+                    False, "Timed out before pressing the play/pause key.") and keys() == []
                 # Two apps other than Spotify and Music play: no player and no key, since it could reach either.
                 heard[:] = [chrome, game]
                 assert mac.mpris_list() == []
