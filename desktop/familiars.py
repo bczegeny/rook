@@ -74,6 +74,29 @@ def smoother(p):
     return p * p * p * (p * (6.0 * p - 15.0) + 10.0)
 
 
+def _wave(d, age, far, run, sigma, strength):
+    """One hit's wave at d from it (in far's units), age s after it: (its bump, its sparkle calm). The front eases out
+    to far in run s; the bump falls evenly over those run s, to nothing as the front reaches far. The calm is 1 within 2 sigma of the front, eases in over
+    the sigma ahead of that, and eases back over SHIMMER_CALM_BACK s once the front is 2 sigma past (or has stopped)."""
+    p = min(1.0, age / run)
+    f = far * ease_out(p)
+    bump = strength * (1.0 - p) * exp(-0.5 * ((d - f) / sigma) ** 2) if p < 1.0 else 0.0
+    x = d - f
+    if x >= -2.0 * sigma:
+        return bump, (1.0 if x <= 2.0 * sigma else smooth((3.0 * sigma - x) / sigma)) if p < 1.0 else \
+            1.0 - smooth((age - run) / SHIMMER_CALM_BACK)
+    past = min(1.0, (d + 2.0 * sigma) / far)  # Where the front was 2 sigma past d, as a share of its way.
+    gone = run * (1.0 - (1.0 - past) ** (1.0 / 3.0)) if past < 1.0 else run  # When (ease_out undone).
+    return bump, 1.0 - smooth((age - gone) / SHIMMER_CALM_BACK)
+
+
+def _clip(total):
+    """Waves that add past SHIMMER_PEAK soft-clip, so the total never passes SHIMMER_MOST."""
+    if total <= SHIMMER_PEAK:
+        return total
+    return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) / (SHIMMER_MOST - SHIMMER_PEAK))
+
+
 def ease_out(p):
     p = 0.0 if p <= 0.0 else 1.0 if p >= 1.0 else p
     return 1.0 - (1.0 - p) ** 3
@@ -1307,42 +1330,55 @@ class Familiars:
 
     def shimmer(self, u, now):
         """API: how much brighter the loop's grain at u (0 to 1 along the loop, see hits) is now, as a share of its
-        own light: a Gaussian bump of sigma SHIMMER_SIGMA (a share of the path) runs both ways from each hit, from
-        +55% at the hit down to nothing once it is half the path away, over SHIMMER_TIME s, eased out. Bumps add and
-        then soft-clip, so the total never passes +70%. Only brightness changes: the loop's grains never move."""
+        own light: from each hit a Gaussian bump of sigma SHIMMER_SIGMA (a share of the path) runs both ways, its front
+        eased out to half the path away in SHIMMER_RUN s, from +120% at the hit falling evenly to nothing then. Bumps
+        add and then soft-clip, so the total never passes SHIMMER_MOST. Only brightness changes: the loop's grains
+        never move."""
         total = 0.0
         for hu, at, strength in self.hits:
             age = now - at
-            if not 0.0 <= age < SHIMMER_TIME:
-                continue
-            f = 0.5 * ease_out(age / SHIMMER_TIME)  # How far each front has run, as a share of the path.
-            d = abs((u - hu + 0.5) % 1.0 - 0.5)  # The way round from the hit, either way.
-            total += strength * (1.0 - f / 0.5) * exp(-0.5 * ((d - f) / SHIMMER_SIGMA) ** 2)
-        if total <= SHIMMER_PEAK:
-            return total
-        return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) /
-                                                                         (SHIMMER_MOST - SHIMMER_PEAK))
+            if 0.0 <= age < SHIMMER_RUN:
+                total += _wave(abs((u - hu + 0.5) % 1.0 - 0.5), age, 0.5, SHIMMER_RUN, SHIMMER_SIGMA, strength)[0]
+        return _clip(total)
+
+    def sparkle_calm(self, u, now):
+        """API: how far the loop's grain at u has its sparkle calmed now, 0 to 1: within 2 sigma of a front its
+        sparkle boost (the look's sparkle_boost, 2.25) eases to 1.0, so the wave is the only change there; once the
+        front has passed, it eases back over SHIMMER_CALM_BACK s. The overlay scales the grain's sparkle boost to
+        boost - (boost - 1) * calm."""
+        calm = 0.0
+        for hu, at, strength in self.hits:
+            age = now - at
+            if 0.0 <= age:
+                calm = max(calm, _wave(abs((u - hu + 0.5) % 1.0 - 0.5), age, 0.5, SHIMMER_RUN, SHIMMER_SIGMA,
+                                       strength)[1])
+        return calm
+
+    def _form_hits(self, x, y, now, longer):
+        """(distance from its hit, age) per hit, for a grain at (x, y) on a form whose longer side is longer px."""
+        for hu, at, _ in self.hits:
+            a = TAU * hu
+            yield math.hypot(x - 60.0 * sin(a), y - self.loop_y - 52.0 * sin(a) * cos(a)), now - at
 
     def shimmer_at(self, x, y, now, longer):
         """API: the shimmer on a presence form that is not the resting loop (a send, listening, thinking, speaking):
-        how much brighter its grain at (x, y) is now, as a share of its own light. From each hit point a Gaussian
-        bump of sigma SHIMMER_FORM_SIGMA times longer (the form's longer side, px) runs out through the form by
-        straight-line distance, across longer in SHIMMER_FORM_RUN s, from +55% down to nothing over SHIMMER_TIME s.
-        Bumps add and soft-clip as on the loop. Only brightness changes; nothing is drawn where the form has no
-        grain."""
+        how much brighter its grain at (x, y) is now, as a share of its own light. From each hit a Gaussian bump of
+        sigma SHIMMER_FORM_SIGMA times longer (the form's longer side, px) runs out through the form by straight-line
+        distance, across longer in SHIMMER_FORM_RUN s, from +120% falling evenly to nothing then. Bumps add and
+        soft-clip as on the loop. Only brightness changes; nothing is drawn where the form has no grain."""
         total, sigma = 0.0, max(1.0, SHIMMER_FORM_SIGMA * longer)
-        for hu, at, strength in self.hits:
-            age = now - at
-            if not 0.0 <= age < SHIMMER_TIME:
-                continue
-            a = TAU * hu
-            d = math.hypot(x - 60.0 * sin(a), y - self.loop_y - 52.0 * sin(a) * cos(a))
-            f = longer * ease_out(min(1.0, age / SHIMMER_FORM_RUN))
-            total += strength * (1.0 - age / SHIMMER_TIME) * exp(-0.5 * ((d - f) / sigma) ** 2)
-        if total <= SHIMMER_PEAK:
-            return total
-        return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) /
-                                                                         (SHIMMER_MOST - SHIMMER_PEAK))
+        for (d, age), (_, _, strength) in zip(self._form_hits(x, y, now, longer), self.hits):
+            if 0.0 <= age < SHIMMER_FORM_RUN:
+                total += _wave(d, age, longer, SHIMMER_FORM_RUN, sigma, strength)[0]
+        return _clip(total)
+
+    def sparkle_calm_at(self, x, y, now, longer):
+        """API: sparkle_calm for a grain at (x, y) on a form that is not the resting loop (see shimmer_at)."""
+        calm, sigma = 0.0, max(1.0, SHIMMER_FORM_SIGMA * longer)
+        for (d, age), (_, _, strength) in zip(self._form_hits(x, y, now, longer), self.hits):
+            if 0.0 <= age:
+                calm = max(calm, _wave(d, age, longer, SHIMMER_FORM_RUN, sigma, strength)[1])
+        return calm
 
     def finish(self, tid, at):
         b = self.bodies[tid]
@@ -1505,7 +1541,7 @@ class Familiars:
         for b in self.bodies.values():  # Each event has its own window: past it, the event is dropped.
             b.attend = [at for at in b.attend if now - at < 2.6]
         self.beams = [bm for bm in self.beams if now < bm[1] + 1.5 * bm[3] + 0.1]  # Its tail is absorbed after.
-        self.hits = [h for h in self.hits if now < h[1] + SHIMMER_TIME]
+        self.hits = [h for h in self.hits if now < h[1] + max(SHIMMER_RUN, SHIMMER_FORM_RUN) + SHIMMER_CALM_BACK]
         asking = any(b.asking_at is not None and b.answered_at is None and b.finish_at is None
                      for b in self.bodies.values())
         self.quiet += max(-dt / 0.6, min(dt / 0.6, (1.0 if asking else 0.0) - self.quiet))
@@ -2418,8 +2454,11 @@ FLARE = 0.2  # Seconds the limb rises to 1.3 times on a pulse's side as it leave
 BEAM_GAP = 0.4  # The least time between two pulses from one planet; extras queue.
 BEAM_TIME = 0.5  # Seconds a pulse's head takes from the limb to the loop, at an even speed.
 BEAM_LEN, BEAM_HEAD = 32.0, 1.6  # A pulse's streak: its length in px (at most 40% of its way) and its head's light.
-SHIMMER_TIME, SHIMMER_SIGMA = 1.2, 0.06  # The loop's shimmer: how long it runs, and its bump's sigma (path share).
-SHIMMER_PEAK, SHIMMER_MOST = 0.55, 0.7  # One hit's bump, and the most that overlapping hits add up to.
+SHIMMER_RUN, SHIMMER_SIGMA = 1.6, 0.09  # The loop's shimmer: seconds its fronts take to run half the path, and its
+# bump's sigma (a share of the path).
+SHIMMER_CALM_BACK = 0.3  # Seconds a grain's sparkle takes to come back once a front has passed it.
+SHIMMER_TIME = SHIMMER_RUN + 0.2  # Seconds a hit is kept: its wave, then the last sparkle coming back.
+SHIMMER_PEAK, SHIMMER_MOST = 1.2, 1.5  # One hit's bump, and the most that overlapping hits add up to.
 SHIMMER_FORM_SIGMA, SHIMMER_FORM_RUN = 0.12, 1.0  # On another form: the bump's sigma (a share of its longer side), and
 # the seconds its front takes to cross the form.
 MOON_CONDENSE, MOON_THIN = 0.8, 0.8  # Seconds a moonlet takes to condense, and to thin.
