@@ -143,6 +143,7 @@ GRAIN_INK = 1.0  # A grain's visible core across, in px (its sprite's half-light
 SYSTEM = 2.67  # A planet's whole system (rings and moons) about its centre, in its radii: the moons' orbit and the
 # largest moon (2.35 + 0.32), a little past 2.6, as the moon's clearance of the limb comes first.
 SYSTEM_TALL = 1.92  # How far above and below its centre its system reaches, in its radii (the moons' orbit).
+BARE = (1.95, 1.45)  # A planet's system with no moon, half width and half height in its radii: its rings at most.
 MOON_ASPECT = 0.68  # The moonlets' orbit seen from the viewer: open enough that the inner one clears the disc by 0.2 R.
 
 
@@ -1033,6 +1034,7 @@ class Body:
         r = random.Random(seed)
         self.rhythm = 1.0  # Its spin and its moonlets' laps keep the generator's periods.
         self.phase = r.uniform(0, 40.0)
+        self.joined = born  # When it joined: a newborn waits SEAT_WAIT s at most for a clear place (see step).
         self.moon_lead = 0.0  # Its moons' lead on its clock: how far they drifted on while it held still.
         self.rate = 1.0
         self.theta = seat  # Orbit angle now; it eases toward its seat as the set changes.
@@ -1147,6 +1149,11 @@ class Body:
                 foot = self.xy[1] + DRIFT
             y = _soft_limit(y, top + 24.0 + r, foot)
         return x, y, z, size
+
+    def system(self):
+        """Its system's half width and half height in its radii, from what it has: with a moon, the moons' orbit
+        (SYSTEM, SYSTEM_TALL); without, its disc and rings (BARE)."""
+        return (SYSTEM, SYSTEM_TALL) if any(y.gone is None for y in self.young) else BARE
 
     def name_span(self, x, half=None):
         """Where its name draws (left, right) under its body at x: centred, or slid to stay inside its room's stretch
@@ -1543,11 +1550,13 @@ class Familiars:
             for k, y in enumerate(live):
                 y.place = k if y.place is None else y.place + (k - y.place) * (1.0 - math.exp(-dt / 0.8))
             at = b.place(now)  # Once per body and frame.
-            if b.origin is not None and 0.0 <= now - b.born < 0.05:  # Its seat may still be opening as the others
-                r, h = SYSTEM * at[3], SYSTEM_TALL * at[3]  # move round: it condenses once they have made room.
-                if any(_gap((at[0] - r, at[1] - h, at[0] + r, at[1] + h), (
-                        o.last[0] - SYSTEM * o.last[3], o.last[1] - SYSTEM_TALL * o.last[3],
-                        o.last[0] + SYSTEM * o.last[3], o.last[1] + SYSTEM_TALL * o.last[3])) <= 0.0
+            # Its seat may still be opening as the others move round: it condenses once they have made room, or once
+            # it has waited SEAT_WAIT s.
+            if b.origin is not None and 0.0 <= now - b.born < 0.05 and now - b.joined < SEAT_WAIT:
+                w, h = b.system()
+                if any(_gap((at[0] - w * at[3], at[1] - h * at[3], at[0] + w * at[3], at[1] + h * at[3]), (
+                        o.last[0] - o.system()[0] * o.last[3], o.last[1] - o.system()[1] * o.last[3],
+                        o.last[0] + o.system()[0] * o.last[3], o.last[1] + o.system()[1] * o.last[3])) <= 0.0
                        for o in self.bodies.values() if o is not b and o.last is not None):
                     b.born = now
             # A seated planet always shows its name. One condensing on screen holds its name at nothing until it has
@@ -2413,6 +2422,8 @@ UNWIND, FLIGHT, SETTLE = 0.0, THIN, 0.2  # API: a landed planet thins over FLIGH
 LOOP_REST = 1.0  # The loop's rest grain's brightness in dust rows: a limb's lit arc matches it.
 QUIET = 0.8  # The other planets' light while one asks.
 ASK_BREATH, ASK_RISE, ASK_LOW, ASK_HIGH = 2.0, 0.6, 0.55, 1.35  # An asking planet's breath: period, first rise, range.
+SEAT_WAIT = 1.5  # Seconds a newborn waits for a clear place at most: then it condenses at its seat regardless, as a
+# thread must always show.
 GLIDE = 1.8  # Seconds a body takes to glide to a new seat, on an ease in and out with no overshoot.
 NAME_OUT = 0.25  # Seconds a name takes to fade out before its body glides, and back in once it rests.
 FLARE = 0.2  # Seconds the limb rises to 1.3 times on a pulse's side as it leaves.

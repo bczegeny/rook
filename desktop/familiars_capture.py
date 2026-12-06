@@ -1048,13 +1048,16 @@ def haze_check():
 
 
 def seats_check(seed=7):
-    """12: stable seats on the main overlay. Twelve threads join one at a time, then end in a random order. A seated
+    """12: stable seats on the main overlay. Twelve threads join one at a time, then end in a random order; two of
+    them gain a first moon and lose it again on the way. A seated
     body moves only when the flock takes a narrower name room; no two names meet on any frame; every body's system and
     every name stays inside the window (its width, and its height as needed_height grows it)."""
     flock = fm.Familiars(fm.OVERLAY)
     order = list(range(12))
     random.Random(seed).shuffle(order)
     events = [(1.0 + 2.5 * k, "add", k) for k in range(12)] + [(35.0 + 2.5 * i, "end", k) for i, k in enumerate(order)]
+    events += [(9.0, "moon", 1), (14.0, "unmoon", 1), (24.0, "moon", 5), (31.0, "unmoon", 5)]  # A first moon, a last.
+    events.sort()
     hw, top, _ = fm.OVERLAY.box
     seen, room = {}, None
     stray = needed = meets = outside = frames = 0
@@ -1064,6 +1067,10 @@ def seats_check(seed=7):
             if now <= at < now + 1.0 / FPS:
                 if kind == "add":
                     flock.add(f"t{k}", *LAYOUT[k], now)
+                elif kind == "moon":
+                    flock.spawn(f"t{k}", f"t{k}m", now)
+                elif kind == "unmoon":
+                    flock.retire(f"t{k}", f"t{k}m", now)
                 else:
                     flock.finish(f"t{k}", now)
         flock.step(now)
@@ -1083,7 +1090,7 @@ def seats_check(seed=7):
                       or b.last[1] + fm.SYSTEM_TALL * b.last[3] > bottom for b in flock.bodies.values()
                       if b.last is not None and b.finish_at is None)
         outside += sys_out or any(x0 < -hw or x1 > hw or t < top or t + 14.0 > bottom for x0, t, x1, _ in boxes)
-    print(f"test 12: twelve threads join, then end in a random order: {stray} moves not needed (0), {needed} moves "
+    print(f"test 12: twelve threads join (two gain a first moon and lose it), then end in a random order: {stray} moves not needed (0), {needed} moves "
           f"when the name room narrowed; {meets} of {frames} frames with names that meet (0); {outside} frames with a "
           f"body or name outside the window (0)")
     return stray == 0 and meets == 0 and outside == 0
@@ -1385,6 +1392,44 @@ def clips(out):
           os.path.join(out, "strip-ask.png"), 4 * MAIN_W + 3 * 8 + 24)
 
 
+def visible_check():
+    """14: every thread shows: for 1 to 15 threads on the main overlay and the stage, each with 0, 2 or 4 moons, the
+    last to join has a lit body within 3 s. Returns the cases that failed."""
+    bad, slow, capped = [], 0.0, []
+    for stage in (fm.OVERLAY, fm.COMPANION):
+        for moons in (0, 2, 4):
+            for n in range(1, 16):
+                flock = fm.Familiars(stage)
+                for k in range(n):
+                    if k == n - 1:
+                        for f in range(-60, 0):  # The others settle first.
+                            flock.step(f / 30)
+                            flock.rows(f / 30)
+                    tid = f"oak/t{k}"
+                    at = -3.0 if k < n - 1 else 0.0
+                    b = flock.add(tid, LAYOUT[k][0], LAYOUT[k][1], at, origin=(0.0, 0.0) if k == n - 1 else None)
+                    for c in range(moons):
+                        flock.spawn(tid, f"{tid}c{c}", at)
+                seen = None
+                for f in range(0, 91):
+                    flock.step(f / 30)
+                    flock.rows(f / 30)
+                    if b.last is not None and any(b.last[4][i] > 0.05 for i in range(2, len(b.last[4]), 11)):
+                        seen = f / 30
+                        break
+                if seen is None:
+                    bad.append(("main" if stage is fm.OVERLAY else "stage", n, moons))
+                else:
+                    slow = max(slow, seen)
+                    if b.born - b.joined >= fm.SEAT_WAIT - 0.05:  # It found no clear place and took its seat anyway.
+                        capped.append(("main" if stage is fm.OVERLAY else "stage", n, moons))
+    print(f"test 14: 1 to 15 threads, 0, 2 and 4 moons each, main overlay and stage: {len(bad)} of 90 newborns without "
+          f"a lit body within 3 s (0); the slowest showed after {slow:.2f} s; {len(capped)} took their seat after the "
+          f"{fm.SEAT_WAIT} s wait with no clear place" + (f" {capped}" if capped else "") +
+          (f"; failed: {bad}" if bad else ""))
+    return not bad
+
+
 def probe(out):
     """The loop's rest grains against a probe row of brightness 1.0: their brightest pixels, as a ratio."""
     cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
@@ -1436,18 +1481,20 @@ def condense_check(stage, n):
             for name, *_, a in shown_names(flock, now):
                 if name == b.shown:
                     out["leak"] = max(out["leak"], a)
-        if not parts:
-            parts = {"limb": [i for i, g in enumerate(b.grains) if g[4] == 2 and g[3]],
+        if b.old is not None:  # Crossfading to a new grain count: not settled yet.
+            continue
+        if parts.get("of") is not b.grains:  # Its parts, again whenever its grains are rebuilt for the count.
+            parts = {"of": b.grains, "limb": [i for i, g in enumerate(b.grains) if g[4] == 2 and g[3]],
                      "bands": [i for i, g in enumerate(b.grains) if g[4] in (0, 3) and g[3]],
                      "rings": [i for i, g in enumerate(b.grains) if g[4] == 1 and g[3]]}
         light = fm.LOOP_REST * stage.dim * (1.0 - 0.45 * fm.smooth(b.behind))  # As _body_rows lights it.
         if b.breath(now) == 1.0 and flock.quiet:
-            light *= 1.0 - (1.0 - fm.QUIET) * flock.quiet
+            light *= (1.0 - (1.0 - fm.QUIET) * flock.quiet) ** fm.SCREEN_GAMMA
         settled = fm._planet_shape(b.grains, b.mats(), x, y, size, light, b.breath(now), 1.0)
         for o, k in flock._sparks(b):  # Its sparkle slots, evened out as _body_rows draws them.
             settled[o] *= k
         for part, idx in parts.items():
-            if part not in done and idx and all(math.hypot(pts[i * 11] - settled[i * 11], pts[i * 11 + 1] - settled[
+            if part != "of" and part not in done and idx and all(math.hypot(pts[i * 11] - settled[i * 11], pts[i * 11 + 1] - settled[
                     i * 11 + 1]) < 0.5 and abs(pts[i * 11 + 2] - settled[i * 11 + 2]) < 0.002 for i in idx):
                 done[part] = now - b.born
         moons = [y_ for y_ in b.young if y_.slot is not None]
@@ -1456,9 +1503,9 @@ def condense_check(stage, n):
             done["moons"] = now - b.born
         for o in flock.bodies.values():
             if o is not b and o.last is not None:
-                r = fm.SYSTEM * o.last[3]
-                box = (o.last[0] - r, o.last[1] - fm.SYSTEM_TALL * o.last[3], o.last[0] + r,
-                       o.last[1] + fm.SYSTEM_TALL * o.last[3])
+                w, h = o.system()  # Its box as the seats see it: what the world has now.
+                box = (o.last[0] - w * o.last[3], o.last[1] - h * o.last[3], o.last[0] + w * o.last[3],
+                       o.last[1] + h * o.last[3])
                 out["gap"] = min([out["gap"]] + [fm._gap((px, py, px, py), box) for px, py in lit])
     for part in ("limb", "bands", "rings", "moons"):
         out[part] = done.get(part, 0.0 if part == "rings" and not parts.get("rings") else 9.9)
@@ -1997,6 +2044,10 @@ if __name__ == "__main__":
                      "; oak/t23 has two rings, oak/t16 a halo", moon_id="oak/t0")
             good = p1_six(out, mode)
             print("main overlay window for 12 threads:", round(layout_flock(12).needed_height()), "px (370)")
+            sys.exit(0 if good else 1)
+        elif mode == "visible":
+            good = visible_check()
+            print("ok" if good else "FAILED")
             sys.exit(0 if good else 1)
         elif mode == "clips":  # Long (minutes): run it on the build machine.
             clips(out)
