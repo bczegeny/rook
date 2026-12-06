@@ -1134,6 +1134,9 @@ def check_settings():
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
             assert "Fn is not a talk key" in run_cli("set", "talk_keys", "Fn").stderr
+            # A Mac refuses Caps Lock and keys its keyboard lacks, each with a plain sentence.
+            assert not settings.mac_key_refusal("RightMeta") and "Caps Lock" in settings.mac_key_refusal("CapsLock")
+            assert "no such key" in settings.mac_key_refusal("ScrollLock") + settings.mac_key_refusal("F21")
             assert run_cli("set", "talk_keys", "+F13").returncode == 0
             assert json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15", "F13"]
             assert run_cli("set", "talk_keys", "-f15").returncode == 0

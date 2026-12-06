@@ -38,7 +38,7 @@ You may change exactly the settings in this table yourself. Everything else abou
 | `projects_folder` | Where a new project starts on this machine | A folder path. Unset means the machine table's code folder |
 | `screenshots` | Whether each request carries a screenshot of the focused window | `on` (the default) or `off` |
 | `recogniser_model` | Which speech-to-text model hears ⟦owner⟧. `en` is Parakeet English, `multi` is Parakeet in 25 European languages. It takes effect at the next start | `en` or `multi` |
-| `talk_keys` | The keys ⟦owner⟧ holds to talk. It applies at once | A comma list, such as `RightCtrl,F15,F14`, or `none`. `+F13` adds a key and `-F13` drops one. Right Alt waits a moment, so typing with it does not start you listening |
+| `talk_keys` | The keys ⟦owner⟧ holds to talk. It applies at once | A comma list, such as `RightCtrl,F15,F14`, or `none`. `+F13` adds a key and `-F13` drops one. Right Alt waits a moment, so typing with it does not start you listening. On a Mac: `RightAlt` (Right Option), `RightMeta` (Right Command), `RightCtrl` (Right Control), `RightShift`, or `F13` to `F20`. Each modifier key waits a moment. Function keys stay silent while a password field has focus |
 
 Change only what ⟦owner⟧ asks for. A new voice keeps the current speed, volume, and expressiveness.
 

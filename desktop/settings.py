@@ -62,6 +62,8 @@ TALK_KEY_NAMES = ("RightAlt", "RightCtrl", "RightShift", "RightMeta", "CapsLock"
                   *(f"F{n}" for n in range(13, 25)))
 CHORD_KEYS = ("RightAlt",)
 HOLD_KEYS = "RightAlt" if desk.IS_MAC else "RightCtrl,F15,F14"  # rook.py's --hold-key default: Right Option on a Mac.
+# The talk keys RookHelper hears on a Mac. Right Shift works, but onboarding does not offer it.
+MAC_TALK_KEY_NAMES = ("RightAlt", "RightMeta", "RightCtrl", "RightShift", *(f"F{n}" for n in range(13, 21)))
 # Where Rook hands coding work: T3 Code (the default), Herdr, Pi, or none yet.
 ORCHESTRATORS = ("t3", "herdr", "pi", "none")
 ORCHESTRATOR = "t3"
@@ -749,6 +751,21 @@ def talk_keys_in_force(saved, flag):
     if "talk_keys" in valid({"talk_keys": saved.get("talk_keys")}):
         return list(saved["talk_keys"]), "settings file"
     return [name.strip() for name in (flag or "").split(",") if name.strip()], "--hold-key"
+
+
+def key_words(name):
+    """A talk key name as a person says it, such as Right Control, or on a Mac Right Option and Right Command."""
+    words = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", name).replace("Ctrl", "Control")
+    return words.replace("Alt", "Option").replace("Meta", "Command") if desk.IS_MAC else words
+
+
+def mac_key_refusal(name):
+    """The sentence that says why a Mac cannot use a talk key, or None when it can."""
+    if name in MAC_TALK_KEY_NAMES:
+        return None
+    if name == "CapsLock":
+        return "Caps Lock cannot be a talk key on a Mac, because macOS reports only that it locks or unlocks."
+    return f"{key_words(name)} cannot be a talk key on a Mac, because a Mac keyboard has no such key."
 
 
 def fold(text):

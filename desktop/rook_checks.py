@@ -1862,6 +1862,22 @@ def check_agent():
     assert keys == {ecodes.KEY_RIGHTCTRL, ecodes.KEY_F15, ecodes.KEY_F14}
     assert c.arm_talk_keys({"talk_keys": ["RightAlt"]}) == ["RightAlt"]
     assert keys is c.talk_keys and keys == chords == {ecodes.KEY_RIGHTALT}
+    # On a Mac, RookHelper reads the keys. A change writes one talk_keys line to its stdin, the saved keys a Mac lacks
+    # drop out, and a list with none of its keys arms the default, never none.
+    sent, was_mac = [], _desk.IS_MAC
+    c.mac_helper = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=sent.append))
+    try:
+        _desk.IS_MAC = True
+        assert c.arm_talk_keys({"talk_keys": ["RightMeta", "CapsLock", "F13"]}) == ["RightMeta", "F13"]
+        assert c.arm_talk_keys({"talk_keys": ["RightMeta", "F13"]}) == ["RightMeta", "F13"]  # Unchanged: no line.
+        default = relay.settings.HOLD_KEYS.split(",")
+        assert c.arm_talk_keys({"talk_keys": ["CapsLock"]}) == c.talk_key_names == default
+        assert [json.loads(line) for line in sent] == [{"event": "talk_keys", "keys": ["RightMeta", "F13"]},
+                                                       {"event": "talk_keys", "keys": default}], sent
+        assert keys == {ecodes.KEY_RIGHTALT}  # The Linux key reader's sets stay as they were.
+    finally:
+        _desk.IS_MAC = was_mac
+        del c.mac_helper
 
     async def chord():
         fired = []

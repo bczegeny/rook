@@ -2231,18 +2231,22 @@ def _check():
     router = MacTalkRouter(tap_seconds=0.35, on_start=_start, on_stop=_stop, on_cancel=_cancel,
                            is_talking=lambda: talking[0])
     # 1. Hold >= 0.35s then release stops recording.
-    assert router.handle({"type": "talk_key", "action": "down", "key": "RightOption", "ts": 1.0}) == "started"
-    assert router.handle({"type": "talk_key", "action": "up", "key": "RightOption", "held": 0.6, "ts": 1.6}) == "stopped"
+    assert router.handle({"type": "talk_key", "action": "down", "key": "RightAlt", "ts": 1.0}) == "started"
+    assert router.handle({"type": "talk_key", "action": "up", "key": "RightAlt", "held": 0.6, "ts": 1.6}) == "stopped"
     # 2. Quick tap switches to toggle; next press stops.
-    assert router.handle({"type": "talk_key", "action": "down", "key": "RightOption", "ts": 2.0}) == "started"
-    assert router.handle({"type": "talk_key", "action": "up", "key": "RightOption", "held": 0.1, "ts": 2.1}) == "toggled"
+    assert router.handle({"type": "talk_key", "action": "down", "key": "RightAlt", "ts": 2.0}) == "started"
+    assert router.handle({"type": "talk_key", "action": "up", "key": "RightAlt", "held": 0.1, "ts": 2.1}) == "toggled"
     assert talking[0] is True
-    assert router.handle({"type": "talk_key", "action": "down", "key": "RightOption", "ts": 3.0}) == "stopped"
+    assert router.handle({"type": "talk_key", "action": "down", "key": "RightAlt", "ts": 3.0}) == "stopped"
     # 3. Chord cancel (another key pressed while Right Option held) discards silently.
-    assert router.handle({"type": "talk_key", "action": "down", "key": "RightOption", "ts": 4.0}) == "started"
-    assert router.handle({"type": "talk_key", "action": "chord_cancel", "key": "RightOption", "ts": 4.05}) == "cancelled"
-    assert router.handle({"type": "talk_key", "action": "up", "key": "RightOption", "held": 0.2, "ts": 4.2}) == "ignored"
-    assert log == ["start", "stop", "start", "stop", "start", "cancel"], log
+    assert router.handle({"type": "talk_key", "action": "down", "key": "RightAlt", "ts": 4.0}) == "started"
+    assert router.handle({"type": "talk_key", "action": "chord_cancel", "key": "RightAlt", "ts": 4.05}) == "cancelled"
+    assert router.handle({"type": "talk_key", "action": "up", "key": "RightAlt", "held": 0.2, "ts": 4.2}) == "ignored"
+    # 4. Several armed keys: only the key that started the talk stops it.
+    assert router.handle({"type": "talk_key", "action": "down", "key": "RightMeta", "ts": 5.0}) == "started"
+    assert router.handle({"type": "talk_key", "action": "up", "key": "F13", "held": 0.5, "ts": 5.5}) == "ignored"
+    assert router.handle({"type": "talk_key", "action": "up", "key": "RightMeta", "held": 0.6, "ts": 5.6}) == "stopped"
+    assert log == ["start", "stop", "start", "stop", "start", "cancel", "start", "stop"], log
 
     # find_session: live sockets only, newest first, and a variable that is set never changes.
     import socket

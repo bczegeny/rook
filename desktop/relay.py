@@ -819,6 +819,8 @@ def settings_command(argv):
             if None in fit:
                 leave(f"{names[fit.index(None)]} is not a talk key Rook knows. Choose from "
                          f"{', '.join(settings.TALK_KEY_NAMES)}, or none.")
+            if desk.IS_MAC and change != "-" and (why := next(filter(None, map(settings.mac_key_refusal, fit)), None)):
+                leave(why)
             if change:
                 held = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0]
                 fit = held + fit if change == "+" else [k for k in held if k not in fit]

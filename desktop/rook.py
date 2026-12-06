@@ -6166,6 +6166,7 @@ class Companion:
                 if arg == "keys" and _desk.IS_MAC:  # Whether the helper's key tap is live, from its own line.
                     found["ready"] = None if self.mac_keys is None else self.mac_keys.get("type") == "keys_ready"
                     found["reason"] = (self.mac_keys or {}).get("reason")
+                    found["keys"] = (self.mac_keys or {}).get("keys")
                 return found
             if arg == "desktop" and _desk.IS_MAC:  # The panel is RookHelper's window.
                 helper = getattr(self, "mac_helper", None)
@@ -7120,8 +7121,14 @@ class Companion:
         """Fill the talk key sets in place from the talk_keys setting, else --hold-key, so the key reader uses them at
         once. Return the names. An unknown name raises ValueError."""
         names = relay.settings.talk_keys_in_force(saved, getattr(self.args, "hold_key", None))[0]
-        if _desk.IS_MAC:  # RookHelper hears Right Option only, whatever key was saved.
-            names = ["RightAlt"]
+        if _desk.IS_MAC:  # RookHelper reads the keys: the saved ones a Mac has, else the default, never none.
+            names = ([name for name in names if name in relay.settings.MAC_TALK_KEY_NAMES]
+                     or relay.settings.HOLD_KEYS.split(","))
+            helper = getattr(self, "mac_helper", None)
+            if names != self.talk_key_names and helper and helper.returncode is None:
+                helper.stdin.write((json.dumps({"event": "talk_keys", "keys": names}) + "\n").encode())
+            self.talk_key_names = names
+            return names
         codes = {name: getattr(ecodes, "KEY_" + name.upper(), None) for name in names} if ecodes is not None else {}
         if bad := next((name for name, code in codes.items() if not isinstance(code, int)), None):
             raise ValueError(f"Unknown hold key {bad!r}. Use keys like RightCtrl,F15, or an empty value for none.")
@@ -10042,6 +10049,11 @@ class Companion:
                 continue
             if isinstance(event, dict) and event.get("type") in ("keys_ready", "keys_unavailable"):
                 self.mac_keys = event  # relay.py verify's keys row reads it through probe keys.
+            if isinstance(event, dict) and event.get("type") == "talk_keys_armed" and self.mac_keys \
+                    and self.mac_keys.get("type") == "keys_ready":
+                self.mac_keys = {**self.mac_keys, "keys": event.get("keys")}
+            if isinstance(event, dict) and event.get("type") == "talk_keys_refused":
+                self.log("talk_keys_refused", reason=event.get("reason"))
             if isinstance(event, dict) and event.get("type") == "talk_key":
                 self.last_key = time.monotonic()
                 self.save_presence()
@@ -10078,10 +10090,11 @@ class Companion:
             hint += " starts a recording, and a second press sends it. Press and say nothing to silence Rook."
         elif _desk.IS_MAC and self.use_keys:  # RookHelper reads the key; the names are what talk_keys reports.
             saved = relay.read_settings()[0]
-            self.arm_talk_keys(saved)
-            hint = "Hold Right Option to talk, or tap it to start and tap it again to send."
-            if (wanted := relay.settings.talk_keys_in_force(saved, self.args.hold_key)[0]) != ["RightAlt"]:
-                hint += f" The saved talk key {', '.join(wanted) or 'none'} does not work on a Mac."
+            names = " or ".join(map(relay.settings.key_words, self.arm_talk_keys(saved)))
+            hint = f"Hold {names} to talk, or tap it to start and tap it again to send."
+            wanted = relay.settings.talk_keys_in_force(saved, self.args.hold_key)[0]
+            if (dropped := [name for name in wanted if name not in relay.settings.MAC_TALK_KEY_NAMES]) or not wanted:
+                hint += f" The saved talk key {', '.join(dropped) or 'none'} does not work on a Mac."
         else:
             hint = "Send requests through relay.py ask or the phone app."
         self._ready_hint = hint
@@ -10334,7 +10347,7 @@ class Companion:
                 helper_env = {**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token}
                 helper_args = [str(mac_helper_path), "--url", f"http://127.0.0.1:{self.phone.server.port}/presence"]
                 if getattr(self.args, "keys", False):
-                    helper_args.append("--enable-keys")
+                    helper_args += ["--enable-keys", "--talk-keys", ",".join(self.talk_key_names)]
                 self.mac_helper = await asyncio.create_subprocess_exec(
                     *helper_args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=helper_env
                 )
