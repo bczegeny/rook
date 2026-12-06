@@ -859,11 +859,12 @@ def check_answers():
     feed(sc, {"flights": roster([0, 1])}, clock.t)
     assert not sc.flights.visible() and b.ask_p == 0.0, "an unseen answer"
     sc, clock, run = live(view="always")
-    feed(sc, {"flights": roster([0, 1], asking=(0,))}, clock.t)
+    feed(sc, {"flights": roster([0, 1, 2], asking=(0, 2))}, clock.t)  # oak/t2 is born asking.
     run(1.0)
     opened(sc, clock, run)  # The hover seats every body afresh on the full stage.
     b = sc.flights.flock.bodies["oak/t0"]
     assert sc.flights.flock.stage is fm.OVERLAY and b.asking_at is not None and b.answered_at is None, "still asking"
+    assert sc.flights.flock.bodies["oak/t2"].asking_at is not None, "born asking"
 
 
 def check_long_name():
