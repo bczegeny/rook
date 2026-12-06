@@ -30,6 +30,7 @@ if _HERE not in sys.path:
 import desk  # noqa: E402
 import journal  # noqa: E402
 import memory  # noqa: E402
+import recall  # noqa: E402
 import settings  # noqa: E402
 import work  # noqa: E402
 
@@ -263,7 +264,38 @@ def _duplicate_section(day_dups, week_dups):
     return "## Duplicate transcript sends across targets\n\n" + "\n".join(lines) + "\n"
 
 
-def _tallies_md(day_rows, week_rows, calls, day_dups=(), week_dups=()):
+def _searches(since, until):
+    """Each memory search with since <= at < until, oldest first, from recall.py's search log. A missing or unreadable
+    file gives none."""
+    found = []
+    try:
+        with recall.log_path().open(errors="replace") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                at = row.get("at") if isinstance(row, dict) else None
+                if isinstance(at, (int, float)) and not isinstance(at, bool) and since <= at < until:
+                    found.append(row)
+    except OSError:
+        return []
+    return sorted(found, key=lambda row: row["at"])
+
+
+def _searches_section(day_searches, week_searches):
+    if not day_searches and not week_searches:
+        return "## Memory searches\n\n- none\n"
+    misses = [sum(1 for row in rows if row.get("match") == "none") for rows in (day_searches, week_searches)]
+    words = {"all": "all words", "any": "any word", "none": "no match"}
+    lines = [f"- window {len(day_searches)} searches, week before {len(week_searches)}. With no hits: window "
+             f"{misses[0]}, week before {misses[1]}."]
+    lines += [f'- {when(row["at"])}: "{_item(str(row.get("query")))}", {words.get(match, match) if isinstance(match := row.get("match"), str) else match}, '
+              f'{row.get("notes")} notes, {row.get("turns")} turns, {row.get("ms")} ms' for row in day_searches]
+    return "## Memory searches\n\n" + "\n".join(lines) + "\n"
+
+
+def _tallies_md(day_rows, week_rows, calls, day_dups=(), week_dups=(), day_searches=(), week_searches=()):
     def table(title, key_of, sort=None):
         day, week = Counter(), Counter()
         for rows, count in ((day_rows, day), (week_rows, week)):
@@ -283,6 +315,7 @@ def _tallies_md(day_rows, week_rows, calls, day_dups=(), week_dups=()):
               lambda r: [f"{r['state']}, reason {r['reason'] or 'none'}"] if r["state"] != "closed" or r["reason"]
               else []),
         _duplicate_section(day_dups, week_dups),
+        _searches_section(day_searches, week_searches),
         "# Repeated calls over the window and the week before it, together\n\n"
         "Only calls since the calls table began are here. Repeated means two or more calls.\n",
         _repeats("Commands run in two or more calls", calls,
@@ -471,9 +504,11 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
                 memory._write_private_atomic(brief, "")
             return False, f"Reflection failed: the journal could not be read ({error}).", ""
         day_dups, week_dups = _duplicate_sends(start, now), _duplicate_sends(start - WEEK, start)
+        day_searches, week_searches = _searches(start, now), _searches(start - WEEK, start)
         memory._write_private_atomic(where / "day.md", _day_md(day_rows, start, now, calls))
         memory._write_private_atomic(where / "week.md", _week_md(week_rows, start - WEEK, start))
-        memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows, calls, day_dups, week_dups))
+        memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows, calls, day_dups, week_dups,
+                                                                     day_searches, week_searches))
         memory._write_private_atomic(where / "work.md", _work_md(start))
         _skills(where / "skills")
         before = _version(brief)
@@ -683,6 +718,7 @@ def check():
         runner.run(test)
     assert runner.summarize(verbose=False) == (0, 5), "command_head's examples"
     assert "- Bash: window 2, week before 0" in tallies, tallies
+    assert "## Memory searches\n\n- none\n" in tallies, tallies  # No search log yet.
     assert "- interrupted, reason stopped: window 0, week before 1" in tallies, tallies
     work_md = text("work.md")
     assert "OPEN-WISH" in work_md and "FRESH-WISH " + "x" * 5000 in work_md and "OLD-WISH" not in work_md
@@ -905,6 +941,23 @@ def check():
     assert "2 targets, cross-project yes, 118 chars (a:p1, b:p2)" in tallies_dups, tallies_dups
     assert "0 targets, cross-project no, 0 chars" in tallies_dups, tallies_dups
     tlog.unlink()
+
+    # Memory searches from recall.py's log surface in tallies.md: each one in the window, and counts for the week.
+    recall.log_path().write_text("\n".join([
+        json.dumps({"at": now - DAY - 600, "query": "older words", "match": "all", "turns": 1, "notes": 0, "ms": 3.0,
+                    "note_files": []}),
+        json.dumps({"at": now - 600, "query": "postgres migration", "match": "all", "turns": 3, "notes": 2, "ms": 6.1,
+                    "note_files": ["/notes/decisions.md"]}),
+        json.dumps({"at": now - 300, "query": "kumquat", "match": "none", "turns": 0, "notes": 0, "ms": 2.4,
+                    "note_files": []}),
+        json.dumps({"at": "bad"}), "[1]", "not-json",
+    ]) + "\n")
+    searched = _tallies_md([], [], {}, (), (), _searches(now - DAY, now), _searches(now - DAY - WEEK, now - DAY))
+    assert ("## Memory searches\n\n- window 2 searches, week before 1. With no hits: window 1, week before 0.\n"
+            f'- {when(now - 600)}: "postgres migration", all words, 2 notes, 3 turns, 6.1 ms\n'
+            f'- {when(now - 300)}: "kumquat", no match, 0 notes, 0 turns, 2.4 ms\n') in searched, searched
+    assert "older words" not in searched
+    recall.log_path().unlink()
 
     # An unreadable journal ends the pass with a message, and leaves no old brief.
     db.rename(db.with_name("moved.db"))

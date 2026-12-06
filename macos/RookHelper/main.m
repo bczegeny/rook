@@ -2,6 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <WebKit/WebKit.h>
 #include <errno.h>
 #include <signal.h>
@@ -765,6 +766,108 @@ static int runRequestAccess(NSString *grant) {
     return runCheckAccess();
 }
 
+// Screenshot mode: the front app's front window only, never a screen region, another window or Rook's own panel.
+// It prints one JSON line (app, title, width, height, jpeg as base64, or error) and exits. ScreenCaptureKit answers
+// on a queue of its own, so each answer hops to the main queue, which the main run loop serves until it exits.
+static void finishCapture(NSDictionary *payload) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        emitJSON(payload);
+        exit(payload[@"error"] ? 1 : 0);
+    });
+}
+
+static int runCaptureFocused(double maxWidth) {
+    if (!isfinite(maxWidth) || maxWidth <= 0) {
+        emitJSON(@{@"error": @"Usage: RookHelper --capture-focused --max-width PIXELS"});
+        return 2;
+    }
+    [NSApplication sharedApplication];  // Connects to the window server before any window call.
+    if (!CGPreflightScreenCaptureAccess()) {  // Read only: a screenshot never opens macOS's prompt.
+        emitJSON(@{@"error": @"Screen Recording is not allowed for Rook.app."});
+        return 1;
+    }
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!front || [front.bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier]) {
+        emitJSON(@{@"error": @"No other app is in front."});
+        return 1;
+    }
+    pid_t pid = front.processIdentifier;
+    NSString *app = front.localizedName ?: @"";
+    // Front to back, so the first visible normal-layer window of the front app is its front window. An invisible
+    // or tiny helper window is skipped. Rook's panel floats above layer 0, so it never matches.
+    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSMutableArray<NSNumber *> *windowIDs = [NSMutableArray array];
+    for (NSDictionary *info in infos) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid
+            || [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0
+            || [info[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+        id boundsInfo = info[(__bridge NSString *)kCGWindowBounds];
+        CGRect bounds = CGRectZero;
+        if (![boundsInfo isKindOfClass:[NSDictionary class]]
+            || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsInfo, &bounds)
+            || bounds.size.width <= 1 || bounds.size.height <= 1) continue;
+        id number = info[(__bridge NSString *)kCGWindowNumber];
+        if ([number isKindOfClass:[NSNumber class]]) [windowIDs addObject:number];
+    }
+    if (windowIDs.count == 0) {
+        emitJSON(@{@"error": @"The front app has no window on screen."});
+        return 1;
+    }
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+                                                 completionHandler:^(SCShareableContent *content, NSError *error) {
+        SCWindow *window = nil;
+        for (NSNumber *wanted in windowIDs) {  // The frontmost one that ScreenCaptureKit lists.
+            for (SCWindow *candidate in content.windows) {
+                if (candidate.windowID == wanted.unsignedIntValue) {
+                    window = candidate;
+                    break;
+                }
+            }
+            if (window) break;
+        }
+        if (!window) {
+            finishCapture(@{@"error": error.localizedDescription ?: @"ScreenCaptureKit does not list the front window."});
+            return;
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+        double scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1.0;
+        double width = filter.contentRect.size.width * scale, height = filter.contentRect.size.height * scale;
+        if (!(width >= 1 && height >= 1)) {  // Also refuses a size that is not a number.
+            finishCapture(@{@"error": @"The front window has no size."});
+            return;
+        }
+        double shrink = MIN(1.0, maxWidth / width);  // The window's own pixels, at most maxWidth wide.
+        SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+        config.width = (size_t)MAX(1.0, round(width * shrink));
+        config.height = (size_t)MAX(1.0, round(height * shrink));
+        config.scalesToFit = YES;
+        config.showsCursor = NO;
+        config.ignoreShadowsSingleWindow = YES;  // The shadow never shrinks or clips the window in the image.
+        NSString *title = window.title ?: @"";
+        [SCScreenshotManager captureImageWithFilter:filter configuration:config
+                                  completionHandler:^(CGImageRef image, NSError *captureError) {
+            if (!image) {
+                finishCapture(@{@"error": captureError.localizedDescription ?: @"The capture returned no image."});
+                return;
+            }
+            // The image lives only for this handler, so it is encoded here. Quality 0.8 matches grim's default.
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+            NSData *jpeg = [rep representationUsingType:NSBitmapImageFileTypeJPEG
+                                             properties:@{NSImageCompressionFactor: @0.8}];
+            if (jpeg.length == 0) {
+                finishCapture(@{@"error": @"The window could not be encoded as JPEG."});
+                return;
+            }
+            finishCapture(@{@"app": app, @"title": title, @"width": @(CGImageGetWidth(image)),
+                            @"height": @(CGImageGetHeight(image)), @"jpeg": [jpeg base64EncodedStringWithOptions:0]});
+        }];
+    }];
+    CFRunLoopRun();  // On the main thread it waits on the main queue, so it returns only if stopped.
+    emitJSON(@{@"error": @"The capture ended with no answer."});
+    return 1;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc == 1 || (argc == 2 && strncmp(argv[1], "-psn_", 5) == 0)) {
@@ -778,6 +881,9 @@ int main(int argc, const char *argv[]) {
         }
         if (strcmp(argv[1], "--request-access") == 0) {
             return runRequestAccess(argc > 2 ? [NSString stringWithUTF8String:argv[2]] : @"");
+        }
+        if (strcmp(argv[1], "--capture-focused") == 0) {
+            return runCaptureFocused(argc > 3 && strcmp(argv[2], "--max-width") == 0 ? atof(argv[3]) : 0.0);
         }
         NSString *url = @"http://127.0.0.1:47326/presence";
         CGFloat width = 220.0;

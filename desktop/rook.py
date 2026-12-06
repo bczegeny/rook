@@ -3119,6 +3119,7 @@ class Companion:
         self.hush_paused = []
         self.back_at = 0.0  # When the last hold for the owner's absence ended, on the wall clock.
         self.last_key = 0.0  # When a key was last pressed on a keyboard Rook reads. 0 means none yet: the owner is away.
+        self.lock_read = None  # The platform's lock read in flight, with no Hyprland (a Mac).
         self.presence_saved = 0.0  # When presence.json was last written, on the monotonic clock.
         try:  # A key or request before a restart counts as if Rook had not stopped, but not one before the boot.
             seen = float(json.loads((STATE / "presence.json").read_text())["at"])
@@ -3332,6 +3333,22 @@ class Companion:
                 if hasattr(self, "loop") and getattr(self, "speech_gap_handle", None) is None:
                     self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
             send(self.overlay, payload)
+        helper = getattr(self, "mac_helper", None)
+        pipe = helper.stdin if helper and helper.returncode is None else None
+        # A helper that stops reading fills the pipe. Above asyncio's own high-water mark the line is skipped. A skipped
+        # level is harmless. A skipped caption leaves the panel without that piece's words, or a cleared one on screen
+        # until the next caption or the listening state.
+        if (_desk.IS_MAC and pipe and not pipe.is_closing()
+                and pipe.transport.get_write_buffer_size() <= pipe.transport.get_write_buffer_limits()[1]):
+            # The Mac panel has no overlay: RookHelper passes these lines to its presence page.
+            shown = {key: fields[key] for key in ("caption", "seconds", "seconds_left") if key in fields}
+            try:
+                if "caption" in shown or "seconds_left" in shown:
+                    send(helper, {"event": "caption", **shown})
+                if "level" in fields:
+                    send(helper, {"event": "level", "level": fields["level"]})
+            except (OSError, RuntimeError):  # A panel that is gone never stops Rook speaking.
+                pass
 
     def note_sent_quote(self, turn, tool_name, tool_input, result_content, is_error):
         """Passively log when one request turn sends the exact same long spoken quote to two or more confirmed
@@ -3604,6 +3621,16 @@ class Companion:
                      f"you answer from memory, read the notes that relate. When {OWNER} states a goal or a "
                      f"standing preference, or asks you to remind {pn('him')} of something, save it with "
                      f"{memory.agents_dir() / 'bin/remember'} \"<fact and why>\". Keep notes short.\n\n")) + render(
+                  f"You can search your past conversations with {OWNER} and your memory notes in one step: run "
+                  f"{_desk.python_exe()} {ROOT}/desktop/recall.py search followed by a few words. It prints the "
+                  "matching note passages and the matching turns, each with its date, who said it, and the words "
+                  f"around the match. Search before you answer when {OWNER} refers to an earlier conversation, a "
+                  "decision, a person, a place or a fact that is not in your memory index or in the recent "
+                  "conversation you were given. Search also before you say that you do not know or do not remember "
+                  f"something {pn('he')} may have told you before. Use two to four distinctive words, such as names "
+                  "and key terms, not a whole sentence. When nothing matches, try other words once, then say what you "
+                  "could not find. Do not search when your index or the recent conversation already answers it, or "
+                  "for general knowledge.\n\n") + render(
                   "While the nightly_reflection setting is on, as it is by default, a reflection pass reviews your "
                   "own work each night. Its brief and its ledger of what it raised "
                   f"are brief.md and ledger.md in {_desk.state_dir() / 'rook/reflection'}. When {OWNER} asks what the "
@@ -3846,6 +3873,14 @@ class Companion:
         or no image when the focused window cannot be identified with certainty."""
         if relay.read_settings()[0].get("screenshots") == "off":  # The person turned screenshots off.
             return "Images: none. Screenshots are off in Rook's settings.", []
+        if capture_focused := getattr(_desk.PLATFORM, "capture_focused", None):
+            # A Mac: Rook.app's helper finds the front app's front window and captures that window only.
+            found = await capture_focused(2000, SHOT_SECONDS)
+            if not found:
+                return "Images: none. The focused window could not be captured.", []
+            named, shot = found
+            self.window_shot = shot, named  # submit() leaves it out when the agent already has this exact frame.
+            return f"Images: 1 is the focused window ({named}).", [shot]
         if not _desk.PLATFORM.supports_capture:
             return "Images: none. Window capture is not on this system yet.", []
         if not window:
@@ -7024,9 +7059,22 @@ class Companion:
         with its own shell over the compositor's session lock. Rook reads that lock from Hyprland's monitor list as
         Omarchy's script does, over the socket, so no process starts: an active lock blocks every monitor from going
         solitary with LOCK, and a monitor with no workspace yet reports no reason. The script runs only when the
-        socket gives no monitor list."""
+        socket gives no monitor list. With no Hyprland, the platform reads the lock itself: a Mac reads its session.
+        A Mac's helper hears only the talk key, so each read there also counts any key press on the Mac as the owner's."""
         if not _desk.PLATFORM.supports_hyprland:
-            return None
+            def read():  # The clock is read with the idle time, so a slow lock read does not move the key press.
+                idle = _desk.PLATFORM.seconds_since_key()
+                return time.monotonic(), idle, _desk.PLATFORM.screen_locked()
+            if self.lock_read is None or self.lock_read.done():  # One read at a time: a hung WindowServer holds one thread.
+                self.lock_read = asyncio.ensure_future(asyncio.to_thread(read))
+            try:
+                now, idle, locked = await asyncio.wait_for(asyncio.shield(self.lock_read), TURN_PROBE_SECONDS)
+            except TimeoutError:
+                return None
+            if idle is not None and idle >= 0 and now - idle > self.last_key:  # As on Linux, a key while locked counts.
+                self.last_key = now - idle
+                self.save_presence()
+            return locked
         monitors = await self.hyprctl("monitors")
         if isinstance(monitors, list):
             blockers = [monitor.get("solitaryBlockedBy") or [] for monitor in monitors if isinstance(monitor, dict)]
@@ -10349,7 +10397,8 @@ class Companion:
                 await self.phone_task
             if self.phone.server is not None:
                 helper_env = {**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token}
-                helper_args = [str(mac_helper_path), "--url", f"http://127.0.0.1:{self.phone.server.port}/presence"]
+                helper_args = [str(mac_helper_path), "--url", f"http://127.0.0.1:{self.phone.server.port}/presence",
+                               "--width", "560", "--height", "340"]  # Room for the captions under the form.
                 if getattr(self.args, "keys", False):
                     helper_args += ["--enable-keys", "--talk-keys", ",".join(self.talk_key_names)]
                 self.mac_helper = await asyncio.create_subprocess_exec(
