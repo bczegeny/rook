@@ -811,10 +811,12 @@ class Body:
         else:
             size = st.size * self.shrink * (1.0 + 0.16 * z) * unfurl
         if st.box is not None:
-            # The orbit gives way at the stage's edge, never the name: the body and its name stay 24 px inside.
+            # The orbit gives way at the stage's edge, never the name: the body, its trail of young and its name stay
+            # 24 px inside.
             hw, top, bottom = st.box
             r = reach(self.plan) * size
-            side = max(0.0, hw - 24.0 - max(r, self.name_half))
+            n = sum(1 for y in self.young if y.gone is None)
+            side = max(0.0, hw - 24.0 - max(r, self.name_half, trail_reach(self.plan, n, size)[0] if n else 0.0))
             x = _soft_limit(x, -side, side)
             foot = bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale
             if self.xy is not None and self.xy[1] + DRIFT > foot:  # A seat in the rows under the window, which grows.
@@ -1221,7 +1223,8 @@ class Familiars:
 
     def _on_loop(self, b, now, at=None):
         """Whether its name or its body would meet the loop or the "LAST ANSWER" hint, or its body is behind the loop:
-        then the name fades out. at is its place now, when the caller has it."""
+        then the name fades out. While it glides in from its strand, another body or name counts too. at is its
+        place now, when the caller has it."""
         x, y, z, size = at = at or b.place(now)
         lx, ly = LOOP_BOX
         top = y + b.low + NAME_GAP
@@ -1231,6 +1234,13 @@ class Familiars:
         if self.stage.hint:
             hx, hy0, hy1 = self.stage.hint
             keep.append((-hx, self.loop_y + hy0, hx, self.loop_y + hy1))
+        if b.origin is not None and now < b.born + 2.7:  # The glide ends 2.7 s after birth (see Body.place).
+            for o in self.bodies.values():
+                if o is not b and o.last is not None:
+                    ox, oy, _, osize, _ = o.last
+                    orr, ot = reach(o.plan) * osize, oy + o.low + NAME_GAP
+                    keep += [(ox - orr, oy - orr, ox + orr, oy + orr),
+                             (ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * self.stage.name_scale)]
         return any(_gap(a, k) < 0.0 for a in boxes for k in keep) or self._behind(b, now, at)
 
     def _behind(self, b, now, at=None):
@@ -1939,7 +1949,7 @@ LANDED_GAP = 16.0  # The least gap from a landed column to any body, young, name
 # API: landed lines are lettered at LANDED_SCALE of a label's size on the stage, LANDED_PITCH px apart, so twenty and
 # more fit beside six bodies.
 LANDED_SCALE, LANDED_PITCH = 0.75, 12.0
-GIVE_MOST = 0.4  # The narrowest an orbit's half gets for landed lines: its end still clears the loop.
+GIVE_MOST = 0.37  # The narrowest an orbit's half gets for landed lines: its end still clears the loop by 20 px.
 
 
 UNWIND, FLIGHT, SETTLE = 1.0, 0.85, 0.4

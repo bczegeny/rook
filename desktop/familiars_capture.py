@@ -813,6 +813,87 @@ def young_still(out):
     _page(panels, os.path.join(out, "v4-young.png"), panels[0][1].get_width() + 24)
 
 
+def _settle(cam, flock, sc, t, pre=8.0, hover=None, hover_at=None):
+    """Step the flock and the scene from -pre to t at FPS (hovering hover from hover_at) and take the frame at t."""
+    for f in range(round(-pre * FPS), round(t * FPS) + 1):
+        now = f / FPS
+        if hover is not None and now >= hover_at:
+            flock.hover(hover)
+        flock.step(now)
+        flock.rows(now)
+        flock.landed_lines(now)
+        sc.step(now)
+    return cam.frame(sc, flock, t, extra_names=[HINT] if flock.stage.hint else ())
+
+
+def _tiles(images, cols, gap=12):
+    """Images in a grid, cols wide, on the page's ground."""
+    w, h = images[0].get_width(), images[0].get_height()
+    rows = -(-len(images) // cols)
+    out = cairo.ImageSurface(cairo.FORMAT_RGB24, cols * w + (cols - 1) * gap, rows * h + (rows - 1) * gap)
+    cr = cairo.Context(out)
+    cr.set_source_rgb(0.02, 0.02, 0.025)
+    cr.paint()
+    for k, img in enumerate(images):
+        img.set_device_scale(1.0, 1.0)
+        cr.set_source_surface(img, (k % cols) * (w + gap), (k // cols) * (h + gap))
+        cr.paint()
+    return out
+
+
+def v4(out):
+    """The v4 stills: the stage's detail line, the main overlay's detail line and tether by LAST ANSWER, the birth
+    path, the young, the landed lines, and 15 and 20 threads."""
+    W, H = ov.COMPANION_STAGE
+    cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
+    cam.name_grow = fm.COMPANION.name_scale
+    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",), measure=cam.measure,
+                         measure_label=cam.measure_label)
+    for b in flock.bodies.values():  # Turned back, so Tech sits in front, left of the loop.
+        b.theta, b.seat, b.seat_from = b.theta - 1.65, b.seat - 1.65, b.seat_from - 1.65
+    flock.detail("t0", model="claude-opus-5-5", doing="Writing the landing copy",
+                 since=-260.0)
+    flock.land("d0", "Docs Pass", -250.0)
+    flock.land("d1", "Voice Takes", -70.0)
+    sc = new_scene(W / ov.COMPANION_SCALE)
+    sc.handle({"state": "ready"}, -8.0)
+    img = _settle(cam, flock, sc, 4.0, hover="t0", hover_at=2.0)
+    cam.close()
+    _page([("Tech hovered left of the loop on the companion stage: its detail line ends under its name's right end and "
+            "grows away from the loop, clear of the landed lines", img)], os.path.join(out, "v4-stage-detail.png"), W)
+
+    cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+    flock = layout_flock(6, measure=cam.measure)
+    flock.measure_label = cam.measure_label
+    flock.detail("t0", model="claude-opus-5-5", doing="Writing the landing copy for the new release page",
+                 since=-260.0)
+    img = _settle(cam, flock, new_scene(MAIN_W), 4.0, hover="t0", hover_at=2.0)
+    cam.close()
+    _page([("Six threads, Tech hovered beside LAST ANSWER; Neon Review asks, its tether clear of the hint", img)],
+          os.path.join(out, "v4-hover-detail.png"), MAIN_W + 24)
+
+    frames = []
+    for t in (0.2, 1.0, 1.5, 2.0, 2.5, 3.4):
+        cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+        flock = birth_flock()
+        flock.measure = cam.measure
+        for b in flock.bodies.values():
+            b.name_half = cam.measure(b.name) / 2.0
+        frames.append(_settle(cam, flock, new_scene(MAIN_W), t, pre=1.0))
+        cam.close()
+    _page([("Neon Review born where its strand landed, right of the loop, glides round under the loop to its seat on "
+            "the left; its name holds hidden until it is clear (0.2, 1.0, 1.5, 2.0, 2.5, 3.4 s)", _tiles(frames, 2))],
+          os.path.join(out, "v4-birth.png"), 2 * MAIN_W + 36)
+
+    young_still(out)
+    landed_still(out)
+    shots = []
+    for n in (15, 20):
+        img, flock = layout_still(n, out)
+        shots.append((f"{n} threads, the window grown to {img.get_height()} px; rows offset by half a column", img))
+    _page(shots, os.path.join(out, "v4-15.png"), MAIN_W + 24)
+
+
 def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
@@ -970,6 +1051,8 @@ if __name__ == "__main__":
                 img, flock = layout_still(n, out)
                 img.write_to_png(os.path.join(out, f"layout-{n}.png"))
                 print(n, "threads:", flock.pool.total(), "grains in use")
+        elif mode == "v4":
+            v4(out)
         elif mode == "young":
             young_still(out)
         elif mode == "landed":
