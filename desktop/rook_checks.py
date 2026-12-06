@@ -5472,6 +5472,29 @@ def check_speech():
         finally:
             speech.prompted = before
         assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
+        # On a Mac, RookHelper's pipe gets each caption and level as one line for its presence page. Linux: no line.
+        # A broken pipe never raises into show().
+        piped = []
+        c.mac_helper = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=piped.append, is_closing=lambda: False))
+        was_mac = _desk.IS_MAC
+        try:
+            _desk.IS_MAC = False
+            Companion.show(c, None, caption="Here it is.", seconds=1.2)
+            assert piped == [], piped
+            _desk.IS_MAC = True
+            Companion.show(c, None, caption="Here it is.", seconds=1.2)
+            Companion.show(c, None, level=0.3)
+            Companion.show(c, None, caption="")
+            assert [json.loads(line) for line in piped] == [{"event": "caption", "caption": "Here it is.", "seconds": 1.2},
+                                                            {"event": "level", "level": 0.3},
+                                                            {"event": "caption", "caption": ""}], piped
+
+            def broken(_):
+                raise BrokenPipeError
+            c.mac_helper.stdin.write = broken
+            Companion.show(c, None, caption="Still here.", seconds=1.0)
+        finally:
+            _desk.IS_MAC = was_mac
         speech.check_words()
 
         # 18. Opt-in spoken thoughts and between-tool beats: sanitization, prompt rule, freshness backpressure, and isolation.

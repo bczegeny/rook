@@ -3332,6 +3332,17 @@ class Companion:
                 if hasattr(self, "loop") and getattr(self, "speech_gap_handle", None) is None:
                     self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
             send(self.overlay, payload)
+        helper = getattr(self, "mac_helper", None)
+        if _desk.IS_MAC and helper and helper.returncode is None and not helper.stdin.is_closing():
+            # The Mac panel has no overlay: RookHelper passes these lines to its presence page.
+            shown = {key: fields[key] for key in ("caption", "seconds", "seconds_left") if key in fields}
+            try:
+                if "caption" in shown or "seconds_left" in shown:
+                    send(helper, {"event": "caption", **shown})
+                if "level" in fields:
+                    send(helper, {"event": "level", "level": fields["level"]})
+            except (OSError, RuntimeError):  # A panel that is gone never stops Rook speaking.
+                pass
 
     def note_sent_quote(self, turn, tool_name, tool_input, result_content, is_error):
         """Passively log when one request turn sends the exact same long spoken quote to two or more confirmed
@@ -10332,7 +10343,8 @@ class Companion:
                 await self.phone_task
             if self.phone.server is not None:
                 helper_env = {**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token}
-                helper_args = [str(mac_helper_path), "--url", f"http://127.0.0.1:{self.phone.server.port}/presence"]
+                helper_args = [str(mac_helper_path), "--url", f"http://127.0.0.1:{self.phone.server.port}/presence",
+                               "--width", "560", "--height", "340"]  # Room for the captions under the form.
                 if getattr(self.args, "keys", False):
                     helper_args.append("--enable-keys")
                 self.mac_helper = await asyncio.create_subprocess_exec(

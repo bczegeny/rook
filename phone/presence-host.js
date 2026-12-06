@@ -25,6 +25,148 @@
     return [state.dark ? "dark" : "resting", null, null];
   }
 
+  // Captions, timed as the Linux overlay times them (desktop/overlay.py: Caption and _caption_pages). Times are seconds.
+  const WORD_IN = 0.26, WORD_RISE = 6, SENTENCE_LEAD = 0.25, SENTENCE_OUT = 0.4, NEARLY_GONE = 0.63, BLINK = 0.12;
+  const HOLD = 0.5, CAPTION_OUT = 0.6, QUICK_OUT = 0.15, FINISH_SPEED = 5, CATCH_UP = 1.5, SECONDS_PER_CHAR = 0.053;
+  const easeAway = (p) => 0.5 + 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, p)));
+  const easeOut = (p) => 1 - (1 - Math.min(1, Math.max(0, p))) ** 3;
+  const weight = (w) => w.length + 1 + (/[.!?]$/.test(w) ? 8 : /[,;:]$/.test(w) ? 4 : 0);
+  let captions = [];
+  let frameAt = null;
+
+  function pagesOf(words, box) {
+    // Pages of at most two lines. A page ends at the last clause break in the second half of what fits, and a short
+    // last page moves the break back, so no page holds a word or two alone.
+    const lines = parseFloat(getComputedStyle(box).lineHeight);
+    const fits = (part) => { box.textContent = part.join(" "); return box.offsetHeight <= 2 * lines + 1; };
+    const clause = (w) => /[,;:]$|^[-–—]$/.test(w);
+    const len = (part) => part.join(" ").length;
+    const pages = [];
+    while (words.length) {
+      if (fits(words)) { pages.push(words); break; }
+      let n = 1;
+      while (n + 1 < words.length && fits(words.slice(0, n + 1))) n++;
+      let cut = n;
+      for (let k = n; k > Math.floor(n / 2); k--) if (clause(words[k - 1])) { cut = k; break; }
+      if (fits(words.slice(cut)) && 2 * len(words.slice(cut)) < len(words.slice(0, cut))) {
+        let early = null;
+        for (let k = cut - 1; k > 0; k--) if (clause(words[k - 1]) && fits(words.slice(k))) { early = k; break; }
+        if (early === null) {
+          early = cut;
+          while (early > 1 && len(words.slice(early)) < len(words.slice(0, early)) && fits(words.slice(early - 1))) early--;
+        }
+        cut = early;
+      }
+      pages.push(words.slice(0, cut));
+      words = words.slice(cut);
+    }
+    box.textContent = "";
+    return pages;
+  }
+
+  function newCaption(text, seconds) {
+    if (typeof seconds !== "number" || seconds <= 0) seconds = text.length * SECONDS_PER_CHAR;
+    const root = document.getElementById("caption");
+    const box = root.appendChild(document.createElement("div"));
+    box.style.visibility = "hidden";
+    const words = text.split(/\s+/).filter(Boolean);
+    const sentences = [[]];
+    for (const w of words) {
+      sentences.at(-1).push(w);
+      if (/[.!?]$/.test(w)) sentences.push([]);
+    }
+    const total = words.reduce((sum, w) => sum + weight(w), 0);
+    let at = 0;
+    const pages = sentences.filter((s) => s.length).flatMap((s) => pagesOf(s, box)).map((page) => {
+      const el = root.appendChild(document.createElement("div"));
+      const said = el.appendChild(document.createElement("span"));
+      const unsaid = el.appendChild(document.createElement("span"));
+      said.className = "plate";
+      const timed = page.map((w) => {
+        const span = document.createElement("span");
+        span.textContent = w;
+        unsaid.append(span, " ");
+        const word = { span, at: (seconds * at) / total };
+        at += weight(w);
+        return word;
+      });
+      return { el, said, words: timed, first: timed[0].at, fadeAt: Infinity, fadeFor: SENTENCE_OUT };
+    });
+    box.remove();
+    for (let i = 1; i < pages.length; i++) {
+      const [old, next] = [pages[i - 1], pages[i]];
+      old.fadeAt = Math.max(next.first - SENTENCE_LEAD, old.words.at(-1).at + 0.6 * WORD_IN);
+      old.fadeFor = Math.min(SENTENCE_OUT, Math.max(QUICK_OUT, (next.first + BLINK - old.fadeAt) / NEARLY_GONE));
+      const hold = Math.min(BLINK, Math.max(0, old.fadeAt + NEARLY_GONE * old.fadeFor - next.first));
+      for (const word of next.words) word.at += hold;
+      next.first = next.words[0].at;
+    }
+    return {
+      pages, seconds, reveal: pages.length ? pages.at(-1).words.at(-1).at + WORD_IN : 0,
+      clock: 0, speed: 1, voice: null, ended: false, fadeAt: Infinity, fadeFor: CAPTION_OUT,
+    };
+  }
+
+  function fadeCaption(c, now, seconds) {
+    if (now + seconds < c.fadeAt + c.fadeFor) [c.fadeAt, c.fadeFor] = [now, seconds];
+  }
+
+  function drawCaptions(ms) {
+    const now = ms / 1000;
+    const dt = frameAt === null ? 0 : Math.min(0.1, now - frameAt);
+    frameAt = now;
+    for (const c of captions) {
+      let speed = c.speed;
+      if (c.voice !== null) {
+        c.voice += dt * speed;
+        speed = Math.max(0, speed + (c.voice - c.clock) / CATCH_UP);
+      }
+      c.clock += dt * (c.ended ? FINISH_SPEED : speed);
+      if (c.ended && c.clock >= c.reveal && c.fadeAt === Infinity) c.fadeAt = now + HOLD;
+      const alpha = now < c.fadeAt ? 1 : easeAway((now - c.fadeAt) / c.fadeFor);
+      for (const page of c.pages) {
+        const out = c.clock < page.first ? 0 : easeAway((c.clock - page.fadeAt) / page.fadeFor);
+        page.el.style.opacity = out * alpha;
+        for (const word of page.words) {
+          const e = easeOut((c.clock - word.at) / WORD_IN);
+          if (e <= 0) break;
+          if (word.span.parentNode !== page.said) page.said.append(...(page.said.firstChild ? [" "] : []), word.span);
+          word.span.style.opacity = e;
+          word.span.style.top = `${WORD_RISE * (1 - e)}px`;
+        }
+      }
+    }
+    for (const c of captions) if (now >= c.fadeAt + c.fadeFor) for (const page of c.pages) page.el.remove();
+    captions = captions.filter((c) => now < c.fadeAt + c.fadeFor);
+    frameAt = captions.length ? frameAt : null;
+    if (captions.length) requestAnimationFrame(drawCaptions);
+  }
+
+  function applyCaption(data) {
+    const now = performance.now() / 1000;
+    const start = !captions.length;
+    if (typeof data.caption === "string" && data.caption.trim()) {
+      const showing = captions.filter((c) => now < c.fadeAt + c.fadeFor);
+      for (const c of showing) fadeCaption(c, now, BLINK / NEARLY_GONE);
+      captions.push(newCaption(data.caption, data.seconds));
+      if (showing.length) captions.at(-1).clock = -BLINK;  // The new first word waits until the old caption has nearly gone.
+    } else if (typeof data.caption === "string") {
+      for (const c of captions) c.ended = true;
+    } else if (typeof data.seconds_left === "number" && typeof data.seconds === "number" && captions.length
+               && !captions.at(-1).ended) {
+      const c = captions.at(-1);  // The voice's real length: the words follow the voice from here.
+      c.speed = c.seconds / Math.max(data.seconds, 0.1);
+      c.voice = c.seconds * (1 - data.seconds_left / Math.max(data.seconds, 0.1));
+    }
+    if (start && captions.length) requestAnimationFrame(drawCaptions);
+  }
+
+  function captionState(rook) {
+    const now = performance.now() / 1000;
+    if (rook === "listening") for (const c of captions) fadeCaption(c, now, QUICK_OUT);
+    else if (["result", "error", "hidden"].includes(rook)) for (const c of captions) c.ended = true;
+  }
+
   function render() {
     if (!presence) return;
     const [mood, kind, n] = moodAndKind();
@@ -33,7 +175,12 @@
 
   function apply(kind, data) {
     if (!data || typeof data !== "object") return;
+    if (kind === "caption") {
+      applyCaption(data);
+      return;
+    }
     if (kind === "state") {
+      if (data.state !== undefined && data.state !== state.rook) captionState(data.state);
       if (data.state !== undefined) state.rook = data.state;
       if (data.dark !== undefined) state.dark = Boolean(data.dark);
       if (data.state === "ready") state.activity = null;
