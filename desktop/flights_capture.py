@@ -117,12 +117,17 @@ class Camera:
             sx, sy = fl.corner(geo, x, top, anchor)
             px, py = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale
             cr.set_source_surface(sprite, px, py)  # The sprite carries its own device scale.
-            if (tail := fl.tail(geo, sx, cut)) is not None:  # A cut name, or a line too wide for the stage, fades out.
+            tail, reveal = fl.tail(geo, sx, cut), 0.0 <= t_r < ov.REVEAL_SECONDS
+            if tail is not None and reveal:  # A cut name revealing: the reveal first, then its fade.
+                cr.push_group()
+                cr.mask(ov._reveal_mask(geo[0], t_r, ov.FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
+                cr.pop_group_to_source()
+            if tail is not None:  # A cut name, or a line too wide for the stage, fades out.
                 fade = cairo.LinearGradient(cx + tail[0], 0, cx + tail[1], 0)
-                fade.add_color_stop_rgba(0, 0, 0, 0, alpha)
+                fade.add_color_stop_rgba(0, 0, 0, 0, 1.0 if reveal else alpha)
                 fade.add_color_stop_rgba(1, 0, 0, 0, 0)
                 cr.mask(fade)
-            elif 0.0 <= t_r < ov.REVEAL_SECONDS:
+            elif reveal:
                 cr.mask(ov._reveal_mask(geo[0], t_r, ov.FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
             else:
                 cr.paint_with_alpha(alpha)
@@ -971,6 +976,31 @@ def check_name_cut():
     got = got.get_data()
     worst = max(abs(got[y * got_stride + i] - data[y * stride + i]) for y in range(h) for i in range(4 * w) if i % 4 != 3)
     assert worst <= 24, f"Cairo and GSK differ by {worst}"
+    # A cut name revealing (a pack's lettering): its grains stop at the cut, and both paths still draw it alike.
+    revealing = cut_spot[:4] + (0.3,) + cut_spot[5:]
+    fl.spots = []
+    plain = fl.gl_rows(clock.t, 0.0)
+    fl.spots = [revealing]
+    grains = fl.gl_rows(clock.t, 0.0)[len(plain):]
+    geo = fl.geometry(*revealing[:1], revealing[6], revealing[7])
+    end = fl.corner(geo, revealing[1], revealing[2], revealing[5])[0] + geo[0][0] + revealing[8]
+    assert grains and max(grains[0::11]) <= end, "no reveal grain past the cut"
+    image = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(image)
+    cr.set_source_rgb(0, 0, 0)
+    cr.paint()
+    Camera.names(types.SimpleNamespace(sprites={}, probe=stub._probe_cr), cr, sc, cx, cy, 1.0)
+    image.flush()
+    data = bytes(image.get_data())
+    snap = __import__("gi.repository.Gtk", fromlist=["Gtk"]).Snapshot()
+    snap.append_color(Gdk.RGBA(red=0, green=0, blue=0, alpha=1), Graphene.Rect().init(0, 0, w, h))
+    ov.Overlay._flight_names(stub, snap, cx, cy, 1.0)
+    renderer.realize(None)
+    texture = renderer.render_texture(snap.to_node(), Graphene.Rect().init(0, 0, w, h))
+    renderer.unrealize()
+    got = Gdk.TextureDownloader.new(texture).download_bytes()[0].get_data()
+    worst = max(abs(got[y * got_stride + i] - data[y * stride + i]) for y in range(h) for i in range(4 * w) if i % 4 != 3)
+    assert worst <= 24 and max(data) > 0, f"a revealing cut name: Cairo and GSK differ by {worst}"
     sc, clock, run = live(range(500))
     opened(sc, clock, run)
     assert sc.flights is not None and not sc.flights_faulted and len(sc.flights.flock.bodies) == 500, "500 threads"

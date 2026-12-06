@@ -5395,10 +5395,14 @@ class FlightsState:
         rows += familiars.pulse_rows(self.flock, self.pulses, now, REPLAY_PULSE_SECONDS, len(rows) // 11)
         if self.give < 1.0:
             rows[2::11] = [a * self.give for a in rows[2::11]]
-        for text, x, top, a, t_r, anchor, grow, kind, _cut in self.spots:
+        for text, x, top, a, t_r, anchor, grow, kind, cut in self.spots:
             if 0.0 <= t_r < REVEAL_SECONDS:  # A name's reveal grains, as the fan's names have.
                 geo = self.geometry(text, grow, kind)
-                reveal = _reveal_rows(geo, t_r, FLIGHT_NAME_ORIGIN[anchor], *self.corner(geo, x, top, anchor))
+                sx, sy = self.corner(geo, x, top, anchor)
+                reveal = _reveal_rows(geo, t_r, FLIGHT_NAME_ORIGIN[anchor], sx, sy)
+                if cut is not None:  # No grain letters the part past a cut name's end.
+                    end = sx + geo[0][0] + cut
+                    reveal = [v for i in range(0, len(reveal), 11) if reveal[i] <= end for v in reveal[i:i + 11]]
                 reveal[2::11] = [v * a for v in reveal[2::11]]
                 rows += reveal
         if y_off:
@@ -5443,8 +5447,6 @@ class FlightsState:
         for (text, x, top, a, t_r, anchor), kind, grow, cut in lines:
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
-                if cut is not None:
-                    t_r = -1.0  # A cut name shows at once: reveal grains would fall past its cut.
                 if self.edge is not None:
                     geo = self.geometry(text, grow, kind)
                     left = self.corner(geo, x, top, anchor)[0] + geo[0][0]
@@ -12708,12 +12710,12 @@ class Overlay(Gtk.Application):
             x0, y0 = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale  # On whole device pixels.
             ix, _, iw, _ = geo[0]
             tail = flights.tail(geo, sx, cut)
-            mask = None  # (from x, to x, [(offset, alpha)]): the reveal, or the tail of a cut name or a too wide line.
+            masks = []  # (from x, to x, [(offset, alpha)]): the tail of a cut name or a too wide line, and the reveal.
             if tail is not None:
-                mask = (cx + tail[0], cx + tail[1], [(0.0, 1.0), (1.0, 0.0)])
-            elif 0.0 <= t_r < REVEAL_SECONDS:
-                mask = (x0 + ix, x0 + ix + iw, _reveal_stops(t_r, FLIGHT_NAME_ORIGIN[anchor]))
-            if mask is not None:
+                masks.append((cx + tail[0], cx + tail[1], [(0.0, 1.0), (1.0, 0.0)]))
+            if 0.0 <= t_r < REVEAL_SECONDS:
+                masks.append((x0 + ix, x0 + ix + iw, _reveal_stops(t_r, FLIGHT_NAME_ORIGIN[anchor])))
+            for mask in masks:
                 stops = []
                 for p, a in mask[2]:
                     stop = Gsk.ColorStop()
@@ -12726,7 +12728,7 @@ class Overlay(Gtk.Application):
             snap.push_opacity(min(1.0, alpha))
             snap.append_texture(texture, Graphene.Rect().init(x0, y0, tw, th))
             snap.pop()
-            if mask is not None:
+            for _ in masks:
                 snap.pop()
 
     def _append_labels(self, snap, w, h, scale):
