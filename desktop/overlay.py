@@ -5138,6 +5138,8 @@ class FlightsState:
     def _rebuild(self, now, stage):
         """The stage changed: the same flights, seated afresh on the new stage's orbit, with no births."""
         landed = self.flock.landed if self.flock is not None else {}
+        for line in landed.values():
+            line.w = None  # Measured again at the new stage's scale.
         self.flock = None
         self._flock(stage).landed = landed
         for f in self.known.values():
@@ -6303,6 +6305,8 @@ class Scene:
             c.relayout()
         if self.flights is not None:
             self.flights.measured = False  # Its names are measured again in the new font as the view shows.
+            for line in self.flights.flock.landed.values() if self.flights.flock is not None else ():
+                line.w = None  # And its landed lines.
 
     def resting(self, now):
         return bool(self.captions) or now - max(self.state_at, self.caption_gone_at) < REST_SECONDS

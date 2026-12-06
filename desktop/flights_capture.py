@@ -863,6 +863,9 @@ def check_landed_lines():
     feed(sc, {"flights": back}, clock.t)  # Landed again inside the fade, with the same name.
     run(1.0)
     assert flock.landed["oak/t13"].gone is None and len(lines()) == 4, "back inside its fade: its line stays"
+    assert any(line.w is not None for line in flock.landed.values())
+    sc.refont()
+    assert all(line.w is None for line in flock.landed.values()), "a new font measures the lines again"
 
 
 def check_window_height():
