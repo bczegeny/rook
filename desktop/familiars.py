@@ -456,6 +456,7 @@ class Stage:
         self.rings, self._seats = rings, []  # rings: seats about the loop instead of an orbit (see seat()).
         self.hint = hint  # The "LAST ANSWER" hint's box under the loop, on the main overlay: (half width, top, bottom).
         self._boxes, self._rows = [], []  # The seats' boxes so far: bodies and names, and asking rows.
+        self._bottoms, self._under = [], None  # Each seat's lowest point (its name's foot), and the rows' top.
 
     def seat(self, k):
         """The k-th seat (x, y) about the loop's centre on a ring stage. Rings fill inside out: (radius, seats) each,
@@ -484,39 +485,68 @@ class Stage:
         tall = stands_px(k + 1)  # The body's height when this seat opens.
         group, row = _group_box(tall, side)
         low = group[3] + NAME_GAP + 10.0
+        def fits(x, y, below=False):
+            """The seat's boxes at (x, y) and its mirror's, if they clear everything: (core and name boxes, rows)."""
+            mine = [(x + group[0], y + group[1], x + group[2], y + group[3]),
+                    (x - NAME_ROOM, y + group[3], x + NAME_ROOM, y + low)]
+            mine += [(-x1, y0, -x0, y1) for x0, y0, x1, y1 in mine]  # And its mirror on the left.
+            # Its asking row runs out on the side away from the loop. Two rows may share room (two bodies seldom ask
+            # at once), but a row clears the loop, the hint, the edges and every body and name.
+            rbox = (x + row[0], y + row[1], x + row[2], y + row[3])
+            rows = [rbox, (-rbox[2], rbox[1], -rbox[0], rbox[3])]
+            if _apart(mine) and self._clear(mine, self._boxes + self._rows, below) and self._clear(
+                    rows, self._boxes, below):
+                return mine, rows
+            return None
+
         best = None
-        for step in range(100):  # Out from the ring's radius, 4 px at a time, near its own angle.
-            r = radius + 4.0 * step
-            for turn in (0, 3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18, 21, -21):
-                if not 0.0 <= want + turn <= 90.0:
-                    continue
-                phi = math.radians(want + turn)
-                x = side * r * cos(phi)
-                y = max(LOOP_TOP - group[1], min(r * sin(phi), bottom - EDGE_CLEAR - low))
-                mine = [(x + group[0], y + group[1], x + group[2], y + group[3]),
-                        (x - NAME_ROOM, y + group[3], x + NAME_ROOM, y + low)]
-                mine += [(-x1, y0, -x0, y1) for x0, y0, x1, y1 in mine]  # And its mirror on the left.
-                # Its asking row runs out on the side away from the loop. Two rows may share room (two bodies
-                # seldom ask at once), but a row clears the loop, the hint, the edges and every body and name.
-                rbox = (x + row[0], y + row[1], x + row[2], y + row[3])
-                rows = [rbox, (-rbox[2], rbox[1], -rbox[0], rbox[3])]
-                if _apart(mine) and self._clear(mine, self._boxes + self._rows) and self._clear(rows, self._boxes):
-                    best = (x, y, mine, rows)
+        # Out from the ring's radius, 4 px at a time, near its own angle; then at any angle.
+        for turns in ((0, 3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18, 21, -21),
+                      [t * s for t in range(0, 93, 3) for s in (1, -1)]):
+            for step in range(100):
+                r = radius + 4.0 * step
+                for turn in turns:
+                    if not 0.0 <= want + turn <= 90.0:
+                        continue
+                    phi = math.radians(want + turn)
+                    x = side * r * cos(phi)
+                    y = max(LOOP_TOP - group[1], min(r * sin(phi), bottom - EDGE_CLEAR - low))
+                    got = fits(x, y)
+                    if got:
+                        best = (x, y) + got
+                        break
+                if best:
                     break
             if best:
                 break
-        if best is None:  # Past what the window holds (about 12 threads), a seat stacks on the last ring.
-            x, y = side * radius, radius
-            return x, min(y, bottom - EDGE_CLEAR - low)
+        if best is None:
+            # Past what the window holds, rows under everything, each offset by half a column from the one above,
+            # filled from the middle out: the overlay grows its window down to hold them (see needed_height).
+            x0, x1 = min(group[0], -NAME_ROOM), max(group[2], row[2], NAME_ROOM)
+            col, pitch = x1 - x0 + 8.0, low - group[1] + 8.0
+            if self._under is None:  # The rows start under the lowest seat the window holds.
+                self._under = max(b[3] for b in self._boxes) + 8.0
+            first = self._under - group[1]
+            for n in range(400):
+                rank, j = divmod(n, 8)
+                x = 4.0 - x0 + (j + 0.5 * (rank % 2)) * col
+                y = first + rank * pitch
+                got = fits(x, y, below=True) if x + x1 <= hw - EDGE_CLEAR else None
+                if got:
+                    best = (x, y) + got
+                    break
         self._boxes = self._boxes + best[2]
         self._rows += best[3]
+        self._bottoms += [best[1] + low] * 2
         return best[0], best[1]
 
-    def _clear(self, mine, others):
+    def _clear(self, mine, others, below=False):
+        """Whether boxes clear the window's edges (all but its bottom, below), the hint, the loop, and others."""
         hw, top, bottom = self.box
         hx, hy0, hy1 = HINT_BOX
         for x0, y0, x1, y1 in mine:
-            if x0 < -hw + EDGE_CLEAR or x1 > hw - EDGE_CLEAR or y0 < top + EDGE_CLEAR or y1 > bottom - EDGE_CLEAR:
+            if x0 < -hw + EDGE_CLEAR or x1 > hw - EDGE_CLEAR or y0 < top + EDGE_CLEAR or (
+                    y1 > bottom - EDGE_CLEAR and not below):
                 return False
             if _gap((x0, y0, x1, y1), (-hx, hy0, hx, hy1)) < HINT_CLEAR:
                 return False
@@ -786,7 +816,10 @@ class Body:
             r = reach(self.plan) * size
             side = max(0.0, hw - 24.0 - max(r, self.name_half))
             x = _soft_limit(x, -side, side)
-            y = _soft_limit(y, top + 24.0 + r, bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale)
+            foot = bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale
+            if self.xy is not None and self.xy[1] + DRIFT > foot:  # A seat in the rows under the window, which grows.
+                foot = self.xy[1] + DRIFT
+            y = _soft_limit(y, top + 24.0 + r, foot)
         return x, y, z, size
 
     def attention(self, now):
@@ -966,6 +999,16 @@ class Familiars:
         if not later:
             self.placed(at)
         return b
+
+    def needed_height(self):
+        """API: the window height in px the stage needs for the bodies here now: its own (370 on the main overlay), or
+        more once a seat lies in the rows under it, so the overlay can grow its window downward. None with no box."""
+        st = self.stage
+        if st.box is None:
+            return None
+        hw, top, bottom = st.box
+        feet = [st._bottoms[b.seat_k] + EDGE_CLEAR for b in self.bodies.values() if b.seat_k is not None and st.rings]
+        return max([bottom] + feet) - top
 
     def placed(self, now):
         """The budget and the seats for every body now here."""
