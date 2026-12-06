@@ -338,7 +338,7 @@ def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
     W, H = round(240 * scale), round(170 * scale)
     cam = Camera(W, H, scale, W / 2 / scale - 420.0, H / 2 / scale - 14)  # The presence sits far off the frame.
     st = fm.Stage(rx=420.0 / math.sin(float(os.environ.get('FAM_SEAT', '0.9'))), ry=0.0, cy=0.0, size=fm.OVERLAY.size, name_scale=1.0,
-                  grains=fm.OVERLAY.grains)
+                  grains=fm.OVERLAY.grains, grain_rad=fm.OVERLAY.grain_rad, stands=True)
     flock = fm.Familiars(st, loop_y=0.0, measure=cam.measure)
     flock.add("x", NAMES[fam], fam, -30.0, seat=float(os.environ.get("FAM_SEAT", "0.9")))
     for c in range(moons):

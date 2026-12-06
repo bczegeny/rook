@@ -479,6 +479,7 @@ ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=
                grains=120, dim=0.6, names=False, box=(370.0, -47.0, 303.0), stands=True)
 HINT_BOX = (56.0, 38.0, 55.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, top and bottom.
 YOUNG = 0.45  # A young body's size against its parent's.
+NAME_GAP = 8.0  # A name's top below its parent body's bottom, in px.
 LOOP_H = 60.0  # The resting loop's height on the main overlay, in px.
 # A parent body's height (dome and arms, without its young) against the loop's, by the most threads it shares with.
 STANDS = ((3, 0.55), (6, 0.48), (None, 0.40))
@@ -546,7 +547,7 @@ class Young:
     def __init__(self, cid, born, k, seed):
         self.cid, self.born, self.gone, self.seed = cid, born, None, seed
         r = random.Random(seed)
-        self.angle = r.uniform(0, TAU)
+        self.angle = None  # Its place on its parent's upper arc, from straight up; step() eases it to its share.
         self.speed = (0.5 + 0.18 * r.random()) * (1 if k % 2 == 0 else -1)
         self.slot = self.hair = None
         self.grains = None
@@ -577,7 +578,7 @@ class Body:
         self.shrink, self.spread = 1.0, 1.0  # Its size and its orbit's width for the number of threads on screen.
         self.old = None  # (slot, grains, since): the grain set it crossfades out of after a new budget.
         self.fil = None
-        self.low = reach(self.plan) * (stage.size if stage else 1.0)  # How far below its centre its name starts.
+        self.low = reach(self.plan) * (stage.size if stage else 1.0)  # How far below its centre its body ends.
         self.name_a = 1.0  # Its name's alpha: it fades over 0.3 s while the name would sit on the loop.
         self.name_half = 0.0  # Half its name's width, so the stage can keep the name inside its edge.
         self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
@@ -628,7 +629,7 @@ class Body:
             r = reach(self.plan) * size
             side = hw - 24.0 - max(r, self.name_half)
             x = _soft_limit(x, -side, side)
-            y = _soft_limit(y, top + 24.0 + r, bottom - 24.0 - self.low - 6.0 - 14.0 * st.name_scale)
+            y = _soft_limit(y, top + 24.0 + r, bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale)
         return x, y, z, size
 
     def attention(self, now):
@@ -731,6 +732,26 @@ class Body:
             if c >= 0.0 and c % BREATH < 1.0:
                 out.append(-0.2 + 1.4 * smoother(c % BREATH / 1.0))
         return out
+
+
+def young_arc(plan):
+    """(dome centre y, ring radius, widest angle) of the young's arc about a parent, per unit of its size. The young sit
+    1.6 dome radii out, on the upper three quarters of the circle at most, and never lower than the body's own bottom,
+    so a young never hangs below its parent or meets its name."""
+    hw, top, bottom, dcy, dr, _ = extent(plan)
+    yh = YOUNG * (bottom - top) / 2.0
+    R = max(1.6 * dr, dr + YOUNG * max(hw, (bottom - top) / 2.0) + 0.1)
+    return dcy, R, min(0.75 * math.pi, math.acos(max(-1.0, min(1.0, (dcy + yh - bottom) / R))))
+
+
+def young_angle(b, k, n, ask):
+    """Where the k-th of n young sits on its parent's upper arc, from straight up: spread evenly, all swinging slowly
+    together along the arc (still while it asks), each its own little way, never past the arc's ends."""
+    widest = young_arc(b.plan)[2]
+    step = 2.0 * widest / (n + 1)
+    a = -widest + step * (k + 1) + (0.45 * step * sin(TAU * b.phase / 13.0) + 0.06 * sin(0.5 * b.phase + 1.7 * k)) * (
+        1.0 - ask)
+    return max(-widest, min(widest, a))
 
 
 def to_loop_yaw(theta, x):
@@ -918,8 +939,10 @@ class Familiars:
             b.seat += orbit * dt
             b.seat_from += orbit * dt
             b.theta = b.seat_from + (b.seat - b.seat_from) * k
-            for y in b.young:
-                y.angle += dt * y.speed * (1.0 - ask)
+            live = [y for y in b.young if y.gone is None]
+            for k, y in enumerate(live):
+                want = young_angle(b, k, len(live), ask)
+                y.angle = want if y.angle is None else y.angle + (want - y.angle) * (1.0 - math.exp(-dt / 0.8))
             want = 0.0 if self._on_loop(b, now) else 1.0
             b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
             want = 1.0 if self._behind(b, now) else 0.0  # Dimmed while it passes behind the loop.
@@ -942,7 +965,7 @@ class Familiars:
         """Whether its name would sit on the loop, or its body is behind the loop: then the name fades out."""
         x, y, z, size = b.place(now)
         lx, ly = 70.0, 32.0  # The loop's half extent, grains and all, about (0, loop_y).
-        top = y + b.low + 6.0
+        top = y + b.low + NAME_GAP
         name = abs(x) < lx + b.name_half and top < self.loop_y + ly and top + 14.0 * self.stage.name_scale > \
             self.loop_y - ly
         return name or self._behind(b, now)
@@ -1065,10 +1088,7 @@ class Familiars:
             pts = self._unwind(b, pts, now)
         b.last = (x, y, z, size, pts)
         chunks.append((b.slot, pts))
-        # Its name starts below its body, or below its young's ring while it has young.
-        grown = max((smoother((now - yg.born) / 1.35) * (1.0 if yg.gone is None else 1.0 - smoother(
-            (now - yg.gone) / 0.85)) for yg in b.young), default=0.0)
-        b.low = reach(b.plan) * size + grown * (2.0 * reach(b.plan, True) * size * YOUNG + 7.0)
+        b.low = extent(b.plan)[2] * size  # Its name starts under its own body: the young sit above, never below.
         for yg in b.young:
             if yg.slot is not None:
                 chunks += self._young_rows(b, yg, now, x, y, z, size, m0, table, light, ask)
@@ -1186,24 +1206,27 @@ class Familiars:
         out = []
         bud = smoother(t / 1.35)
         home = 0.0 if yg.gone is None else smoother((now - yg.gone) / 0.85)
-        k = b.young.index(yg)
-        rp = reach(b.plan) * bsize
+        live = [y for y in b.young if y.gone is None]
+        k = live.index(yg) if yg in live else len(live)
+        hw, top, bottom, _, dr, _ = extent(b.plan)
+        dcy, R, _ = young_arc(b.plan)
         s_full = bsize * YOUNG
-        ry_ = reach(b.plan, True) * s_full
-        # Working, it circles its parent on a tilted ring whose nearest pass still clears the parent by 3 px.
-        clear = rp + ry_ + 3.0 + 2.0 * (k % 3)
-        ang = yg.angle
-        ox, oy, oz = 1.3 * clear * cos(ang), -clear * sin(ang), sin(ang)
-        # Asking, the young hang still in a row under the parent. They swing round it to get there, never across it.
+        dy0 = dcy * bsize  # The dome's centre below the body's.
+        ang = yg.angle if yg.angle is not None else young_angle(b, k, len(live), ask)
+        # Working, it sits on its parent's upper arc.
+        ox, oy, oz = R * bsize * sin(ang), dy0 - R * bsize * cos(ang), 0.0
+        # Asking, the young hang still in one row on the side away from the loop, at the body's mid-height, 3 px
+        # apart. They swing over the top to get there, never across the parent or below it.
         g = b.gather(now)
+        side = 1.0 if bx >= 0.0 else -1.0
+        yw = hw * s_full
         if g > 0.0:
-            row_x = (k - (len(b.young) - 1) / 2.0) * (2.0 * ry_ + 4.0)
-            row_y = rp + ry_ + 3.0
-            a0, r0 = math.atan2(oy, ox), math.hypot(ox, oy)
-            a1, r1 = math.atan2(row_y, row_x), math.hypot(row_x, row_y)
+            row_x, row_y = side * (hw * bsize + 3.0 + yw + k * (2.0 * yw + 3.0)), 0.0
+            a0, r0 = math.atan2(ox, dy0 - oy), math.hypot(ox, oy - dy0)
+            a1, r1 = math.atan2(row_x, dy0 - row_y), math.hypot(row_x, row_y - dy0)
             a = a0 + ((a1 - a0 + math.pi) % TAU - math.pi) * g
             r = r0 + (r1 - r0) * g
-            ox, oy, oz = r * cos(a), r * sin(a), oz * (1.0 - g)
+            ox, oy = r * sin(a), dy0 - r * cos(a)
         cx, cy = bx + ox, by + oy
         s = s_full * (0.55 + 0.45 * bud) * (1.0 - 0.45 * home)
         m = _mul(_rz(0.3 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(0.4), _ry(0.6 * b.phase + yg.seed)))
@@ -1211,12 +1234,20 @@ class Familiars:
             m = _mul(_rz(0.25 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(-0.32), _ry(0.35 * sin(0.4 * b.phase + yg.seed))))
         depth = 0.82 + 0.18 * oz
         pts = self._shape(yg.grains, m, m, table, cx, cy, s, light * depth, self.stage.grain_rad * 0.95)
-        # The hair of dust from the parent's rim to the young.
-        dx, dy = cx - bx, cy - by
+        # The hair of dust from the parent's dome to the young; asking, a short curved hair from the one before it.
+        dx, dy = cx - bx, cy - (by + dy0)
         d = math.hypot(dx, dy) or 1.0
         ux, uy = dx / d, dy / d
-        p0 = (bx + ux * rp * 0.85, by + uy * rp * 0.85)
-        p2 = (cx - ux * ry_ * 0.9, cy - uy * ry_ * 0.9)
+        p0 = (bx + ux * dr * bsize * 0.9, by + dy0 + uy * dr * bsize * 0.9)
+        if g > 0.0:
+            cx0 = bx + side * hw * bsize * 0.9 if k == 0 else bx + side * (hw * bsize + 3.0 + yw + (k - 1) * (
+                2.0 * yw + 3.0) + 0.9 * yw)
+            p0 = (p0[0] + (cx0 - p0[0]) * g, p0[1] + (by - p0[1]) * g)
+        dx, dy = cx - p0[0], cy - p0[1]
+        d = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / d, dy / d
+        ry_ = 0.9 * yw
+        p2 = (cx - ux * ry_, cy - uy * ry_)
         if bud < 1.0 or home > 0.0:
             # It buds off the parent's rim where the hair starts, and goes home the same way: never across the parent.
             pts = list(pts)
@@ -1232,7 +1263,9 @@ class Familiars:
         nh = 10
         hair = []
         sway = -0.22 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - ask)
-        p1 = ((p0[0] + p2[0]) / 2 - uy * d * sway * 0.5, (p0[1] + p2[1]) / 2 + ux * d * sway * 0.5)
+        up = -1.0 if ux > 0 else 1.0  # Its perpendicular that points up the screen.
+        bow = sway + 0.5 * up * g  # Asking, each hair bows up a little: a short curve, never a straight leg.
+        p1 = ((p0[0] + p2[0]) / 2 - uy * d * bow * 0.5, (p0[1] + p2[1]) / 2 + ux * d * bow * 0.5)
         show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (yg.gone or 1e9)) / 0.6))
         span = math.dist(p0, p2)
         a_h = 0.5 * show * min(1.0, span / 8.0) * self.stage.dim
@@ -1290,8 +1323,7 @@ class Familiars:
 
     # Names. ---------------------------------------------------------------------------------------------------------
     def names(self, now):
-        """(name, x, top y, alpha, reveal seconds, anchor) per body. One rule: centred below its body, 6 px under it (or
-        under its young's ring). The name fades out over 0.3 s while it would sit on the loop or its body passes
+        """(name, x, top y, alpha, reveal seconds, anchor) per body. One rule: centred below its own body, NAME_GAP under it. The name fades out over 0.3 s while it would sit on the loop or its body passes
         behind the loop, and dissolves as its body unwinds. The always-on view shows no names."""
         out = []
         if not self.stage.names:
@@ -1307,7 +1339,7 @@ class Familiars:
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
             if a > 0.01:
-                out.append((b.name, x, y + b.low + 6.0, a, reveal, "c"))
+                out.append((b.name, x, y + b.low + NAME_GAP, a, reveal, "c"))
         return out
 
 
@@ -1356,7 +1388,7 @@ class Familiars:
         if b is None or b.last is None or self.hover_a <= 0.01 or not self.stage.names:
             return []
         x, y = b.last[0], b.last[1]
-        top = y + b.low + 6.0 + 16.0 * self.stage.name_scale
+        top = y + b.low + NAME_GAP + 16.0 * self.stage.name_scale
         young = sum(1 for yg in b.young if yg.gone is None)
         words = [w for w in (model_label(b.model), _ago(now - b.since, short=True),
                              f"{young} subagent{'' if young == 1 else 's'}" if young else None, b.doing) if w]
@@ -1367,7 +1399,7 @@ class Familiars:
                 r = reach(o.plan) * o.last[3]
                 others.append((ox - r, oy - r, ox + r, oy + r))  # Its body.
                 if o.name_a > 0.01:
-                    ot = oy + o.low + 6.0
+                    ot = oy + o.low + NAME_GAP
                     others.append((ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * self.stage.name_scale))
         edge = self.stage.box[0] - 24.0 if self.stage.box else 1e9
         while words:
