@@ -15,6 +15,7 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 
 # Isolated mode (-I) omits this script's folder from sys.path; put it first so sibling imports resolve.
 _HERE = str(Path(__file__).resolve().parent)
@@ -49,6 +50,18 @@ class Stale(sqlite3.DatabaseError):
     """The index is of another version, or the journal it was built from was replaced."""
 
 
+class JournalError(Exception):
+    """The journal could not be read. It is not the index's fault, so the index stays as it is."""
+
+
+def _read(record, sql, args=()):
+    """Rows from the journal. Its faults become JournalError, so they never cost the index a rebuild."""
+    try:
+        yield from record.execute(sql, args)
+    except sqlite3.DatabaseError as error:
+        raise JournalError(type(error).__name__) from error
+
+
 def index_path():
     return desk.state_dir() / "rook/search.db"
 
@@ -65,9 +78,10 @@ def notes_dir():
         return desk.data_dir() / "rook/memory"
     import subprocess  # Here: own mode does not pay for its import.
     try:  # Exit 3 means memory is off in that folder: the search covers the journal only.
+        # The time-out is memory._resolve_shared_dir's own, for the same command.
         done = subprocess.run([str(home / ".agents/bin/memory-dir"), "--start", str(home / "Work")],
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    except OSError:
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     return Path(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
 
@@ -95,7 +109,11 @@ def _open_index():
     """search.db, private and in WAL mode, with its tables, inside an open write transaction."""
     path = index_path()
     desk.ensure_dir(path.parent)
-    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))  # SQLite gives -wal and -shm its mode.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)  # SQLite gives -wal and -shm this mode.
+    finally:
+        os.close(fd)
     conn = sqlite3.connect(str(path), timeout=BUSY_SECONDS, isolation_level=None)
     try:
         conn.execute("PRAGMA journal_mode = WAL")
@@ -120,11 +138,18 @@ def _open_journal():
         return None
     # Not Path.as_uri(): on Python 3.14 it imports urllib.request, which costs a search 30 ms or more.
     uri = str(path.resolve()).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
-    conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True)
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'").fetchone():
+    try:
+        conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True)
+    except sqlite3.DatabaseError as error:
+        raise JournalError(type(error).__name__) from error
+    try:
+        if next(_read(conn, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"), None):
+            return conn
+    except BaseException:
         conn.close()
-        return None
-    return conn
+        raise
+    conn.close()
+    return None
 
 
 def _paragraphs(text):
@@ -141,15 +166,41 @@ def _paragraphs(text):
         yield first, "\n".join(lines)
 
 
-def _catch_up(conn, record, now):
+def _note_files(folder):
+    """Each note in folder, as path -> (mtime_ns, size), or None when the folder cannot be listed now, so the notes
+    the index knows stay. Links are skipped, as memory.py skips them."""
+    found = {}
+    if not folder:
+        return found
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".md") or entry.name.startswith(".") or entry.name == "MEMORY.md":
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        info = entry.stat(follow_symlinks=False)
+                        found[entry.path] = (info.st_mtime_ns, info.st_size)
+                except OSError:  # Gone since the listing.
+                    pass
+    except (FileNotFoundError, NotADirectoryError):  # No folder: its notes are gone.
+        return {}
+    except OSError:
+        return None
+    return found
+
+
+def _catch_up(conn, record, folder, now):
     """Bring the index up to the journal and the notes folder, in the open transaction, and commit."""
     settled = int((conn.execute("SELECT value FROM meta WHERE key = 'settled'").fetchone() or (0,))[0])
+    high = max(settled, conn.execute("SELECT max(seq) FROM seen").fetchone()[0] or 0)  # What the index holds.
     if record:
-        if (record.execute("SELECT max(seq) FROM requests").fetchone()[0] or 0) < settled:
+        if (next(_read(record, "SELECT max(seq) FROM requests"))[0] or 0) < high:
             raise Stale("the journal was replaced")
         moving = True
-        for seq, at, updated, state, text, answer in record.execute(
-                "SELECT seq, at, updated, state, text, answer FROM requests WHERE seq > ? ORDER BY seq", (settled,)):
+        for seq, at, updated, state, text, answer in _read(
+                record, "SELECT seq, at, updated, state, text, answer FROM requests WHERE seq > ? ORDER BY seq",
+                (settled,)):
             was = conn.execute("SELECT updated FROM seen WHERE seq = ?", (seq,)).fetchone()
             keep = state not in ("empty", "hearing")  # No words, or words not yet transcribed.
             if was and (not keep or was[0] != updated):
@@ -161,19 +212,12 @@ def _catch_up(conn, record, now):
             # A row stuck in flight holds settled back only until Rook's next start ends it (journal.settle_start).
             moving = moving and state in journal.ENDED and updated < now - SETTLE_SECONDS
             settled = seq if moving else settled
-    elif settled:
+    elif high:
         raise Stale("the journal is gone")
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('settled', ?)", (settled,))
-    folder, found = notes_dir(), {}
-    try:
-        for entry in list(os.scandir(folder)) if folder else ():
-            if entry.name.endswith(".md") and not entry.name.startswith(".") and entry.name != "MEMORY.md" \
-                    and entry.is_file():
-                info = entry.stat()
-                found[entry.path] = (info.st_mtime_ns, info.st_size)
-    except OSError:  # No folder yet, or a file gone since the scan: the next search sees it.
-        pass
     known = {path: (mtime, size) for path, mtime, size in conn.execute("SELECT path, mtime_ns, size FROM files")}
+    found = _note_files(folder)
+    found = known if found is None else found
     for path in known.keys() - found.keys():
         conn.execute("DELETE FROM notes WHERE path = ?", (path,))
         conn.execute("DELETE FROM files WHERE path = ?", (path,))
@@ -183,8 +227,9 @@ def _catch_up(conn, record, now):
         conn.execute("DELETE FROM notes WHERE path = ?", (path,))
         conn.execute("DELETE FROM files WHERE path = ?", (path,))
         try:
-            text = Path(path).read_text(errors="replace")
-        except OSError:  # Gone since the scan: the next search sees it gone.
+            with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:  # Gone, or replaced by a link, since the scan: the next search sees it.
             continue
         conn.executemany("INSERT INTO notes (path, line, body) VALUES (?, ?, ?)",
                          [(path, line, body) for line, body in _paragraphs(text)])
@@ -192,17 +237,27 @@ def _catch_up(conn, record, now):
     conn.execute("COMMIT")
 
 
-def _indexed(work):
-    """work(index, journal, now) on a caught-up index. A damaged or stale index is deleted and built once more.
-    Return (code, result): code 0 with work's result, or 1 after one plain line on stderr."""
+def _indexed(work, fresh=False):
+    """work(index, journal, now) on a caught-up index, built from nothing when fresh. A damaged or stale index is
+    deleted and built once more. Return (code, result): code 0 with work's result, or 1 after one plain line on
+    stderr."""
+    folder = notes_dir()  # Before the index's write lock: in shared mode it runs a command.
     for attempt in (1, 2):
         conn = record = None
         try:
+            if fresh:
+                _delete_index()
             now = time.time()
             conn = _open_index()
             record = _open_journal()
-            _catch_up(conn, record, now)
+            _catch_up(conn, record, folder, now)
             return 0, work(conn, record, now)
+        except JournalError as error:  # Never the index's fault, so it stays.
+            print(f"Search failed: the journal could not be read ({error}).", file=sys.stderr)
+            return 1, None
+        except OSError as error:
+            print(f"Search failed: {error}.", file=sys.stderr)
+            return 1, None
         except sqlite3.DatabaseError as error:
             # The message can hold the query's words, which stay out of stderr and the system journal.
             if "locked" in str(error):
@@ -215,11 +270,11 @@ def _indexed(work):
             if attempt == 2:
                 print(f"Search failed: the search index could not be built ({type(error).__name__}).", file=sys.stderr)
                 return 1, None
-            _delete_index()
-        finally:
+        finally:  # Closed before the next attempt deletes the file.
             for open_conn in (record, conn):
                 if open_conn:
                     open_conn.close()
+        fresh = True
 
 
 def _fts5_works():
@@ -244,10 +299,10 @@ def _hits(conn, record, match, now):
         # The request's words count double: they are short, and usually the owner's.
         ranked = conn.execute(
             "SELECT t.rowid FROM (SELECT rowid, bm25(turns, 2.0, 1.0) AS score FROM turns WHERE turns MATCH ?) t "
-            "JOIN seen ON seen.seq = t.rowid ORDER BY t.score / (1 + (? - seen.at) / 86400.0 / ?)",
+            "JOIN seen ON seen.seq = t.rowid ORDER BY t.score / (1 + max(0.0, ? - seen.at) / 86400.0 / ?)",
             (match, now, RECENCY_DAYS))
         for (seq,) in ranked:
-            row = record.execute("SELECT at, source, text, answer, draft FROM requests WHERE seq = ?", (seq,)).fetchone()
+            row = next(_read(record, "SELECT at, source, text, answer, draft FROM requests WHERE seq = ?", (seq,)), None)
             if row:
                 turns.append(row)
                 if len(turns) == MOST_TURNS:
@@ -260,11 +315,11 @@ def _marked(notes, turns, match):
     mem = sqlite3.connect(":memory:")
     try:
         mem.execute(f"CREATE VIRTUAL TABLE t USING fts5(a, b, tokenize = '{TOKENIZE}')")
-        rows = [(body[:NOTE_WHOLE], "") for _, _, body in notes] + [(text, answer or "") for _, _, text, answer, _ in turns]
+        rows = [(body, "") for _, _, body in notes] + [(text, answer or "") for _, _, text, answer, _ in turns]
         mem.executemany("INSERT INTO t (rowid, a, b) VALUES (?, ?, ?)", [(n, *row) for n, row in enumerate(rows)])
         marks = {n: found for n, *found in mem.execute(
-            "SELECT rowid, highlight(t, 0, '«', '»'), snippet(t, 0, '«', '»', '…', ?), snippet(t, 1, '«', '»', '…', ?) "
-            "FROM t WHERE t MATCH ?", (REQUEST_TOKENS, ANSWER_TOKENS, match))}
+            "SELECT rowid, highlight(t, 0, '«', '»'), snippet(t, 0, '«', '»', '…', ?), snippet(t, 0, '«', '»', '…', ?), "
+            "snippet(t, 1, '«', '»', '…', ?) FROM t WHERE t MATCH ?", (REQUEST_TOKENS, ANSWER_TOKENS, ANSWER_TOKENS, match))}
     finally:
         mem.close()
 
@@ -272,11 +327,12 @@ def _marked(notes, turns, match):
         return " ".join(text.split())
     out = []
     for n, (a, b) in enumerate(rows):
-        whole, part, answer = marks.get(n, (a, a, b))  # A note cut before its match shows plain.
-        if n < len(notes):
-            out.append(flat(whole) + (" …" if len(notes[n][2]) > NOTE_WHOLE else ""))
+        cut = a[:NOTE_WHOLE] + " …" if len(a) > NOTE_WHOLE else a
+        whole, request, note, answer = marks.get(n, (a, cut, cut, b))  # Plain, if a row ever fails to match.
+        if n < len(notes):  # A long paragraph shows the words around its match.
+            out.append(flat(whole if len(a) <= NOTE_WHOLE else note))
         else:
-            out.append((flat(whole if len(a) <= REQUEST_WHOLE else part), flat(answer) if b.strip() else ""))
+            out.append((flat(whole if len(a) <= REQUEST_WHOLE else request), flat(answer) if b.strip() else ""))
     return out[:len(notes)], out[len(notes):]
 
 
@@ -291,7 +347,8 @@ def _shown(path):
 
 def search(query):
     """Print the notes and turns that match query, log the search, and return the exit code."""
-    words = re.findall(r"\w+", query)
+    # NFC first, so a letter and its combining accent are one word. The tokenizer splits words at "_", so this does.
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", query))
     if not words:
         print(NO_WORDS, file=sys.stderr)
         return 2
@@ -303,17 +360,17 @@ def search(query):
             notes, turns = _hits(conn, record, match, now)
             if notes or turns or len(words) == 1:
                 break
-        return any_word, match, notes, turns, (time.perf_counter() - start) * 1000
+        ms = (time.perf_counter() - start) * 1000
+        return any_word, notes, turns, ms, _marked(notes, turns, match) if notes or turns else ((), ())
     code, found = _indexed(work)
     if code:
         return code
-    any_word, match, notes, turns, ms = found
+    any_word, notes, turns, ms, (note_words, turn_words) = found
     _log({"at": time.time(), "query": shown, "match": "none" if not (notes or turns) else "any" if any_word else "all",
           "turns": len(turns), "notes": len(notes), "ms": round(ms, 1), "note_files": [path for path, _, _ in notes]})
     if not (notes or turns):
         print(f'No turn or note matches "{shown}", with all the words or with any of them.')
         return 0
-    note_words, turn_words = _marked(notes, turns, match)
     out = [f'Search for "{shown}" ({"any word" if any_word else "all words"}): {_plural(len(notes), "note")}, '
            f'{_plural(len(turns), "turn")}, {ms:.0f} ms.']
     if notes:
@@ -334,7 +391,7 @@ def _log(row):
     """One line in search.jsonl for the nightly reflection. The query is the owner's words: it stays in this file."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
     try:
-        with os.fdopen(os.open(log_path(), flags, 0o600), "a") as out:
+        with os.fdopen(os.open(log_path(), flags, 0o600), "a", encoding="utf-8") as out:
             os.fchmod(out.fileno(), 0o600)
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError as error:
@@ -342,9 +399,8 @@ def _log(row):
 
 
 def rebuild():
-    _delete_index()
     code, counts = _indexed(lambda conn, record, now: [conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-                                                       for table in ("seen", "notes")])
+                                                       for table in ("seen", "notes")], fresh=True)
     if not code:
         print(f"Rebuilt the search index: {_plural(counts[0], 'turn')} and {_plural(counts[1], 'note paragraph')}.")
     return code
@@ -384,7 +440,8 @@ def check():
         assert code == 0 and not err, (words, code, out, err)
         return out
 
-    for contentless in (True, False):  # Both kinds of turns table: an older SQLite gets the stored one.
+    modes = (True, False) if CONTENTLESS else (False,)  # Each kind of turns table this SQLite can run.
+    for contentless in modes:
         CONTENTLESS = contentless
         for name in ("XDG_STATE_HOME", "XDG_DATA_HOME"):
             os.environ[name] = str(base / f"{name.lower()}-{contentless}")
@@ -406,12 +463,14 @@ def check():
         notes = desk.data_dir() / "rook/memory"
         notes.mkdir(parents=True)
         (notes / "decisions.md").write_text("# Decisions\n\nThe owner chose Postgres over SQLite\nfor the dashboards.\n\n"
-                                            "Tea at four.\n")
+                                            "Tea at four, on a naïve plan.\n")
         (notes / "MEMORY.md").write_text("- Postgres is in the index already.\n")
         (notes / ".hidden.md").write_text("Postgres in a dot file.\n")
         (notes / "sub").mkdir()
         (notes / "sub/deep.md").write_text("Postgres in a subfolder.\n")
         (notes / "long.md").write_text("Pelican " + "word " * 200 + "albatross at the end.\n")
+        (base / f"outside-{contentless}.md").write_text("A quokka lives outside the notes folder.\n")
+        (notes / "linked.md").symlink_to(base / f"outside-{contentless}.md")
         record.conn.close()
         db = Path(journal.MAILBOX)
         before = hashlib.sha256(db.read_bytes()).hexdigest()
@@ -439,9 +498,38 @@ def check():
         out = found("migrations")
         assert "a message from watch:\n  Request: The build thread finished the «migration» script.\n  Rook (unfinished " \
                "answer): Reading the thread's" in out and ", 2 turns," in out, out
-        # A long note shows its start, cut; a match past the cut shows plain.
+        # A long note shows the words around its match, even past its first 600 characters.
         out = found("albatross")
-        assert "«Pelican» word word" in found("pelican") and out.endswith(" wo …\n") and "«" not in out, out
+        assert "«Pelican» word word" in found("pelican") and "word «albatross» at the end." in out, out
+        # A letter with a combining accent is one word, as the tokenizer reads it. A linked note is not read.
+        assert "on a «naïve» plan." in found("nai\u0308ve")
+        assert found("quokka").startswith("No turn or note matches")
+        # A note that vanishes during the scan leaves the others in the index.
+        real_scandir = os.scandir
+
+        class Vanished:
+            def __init__(self, entry):
+                self.entry, self.name, self.path = entry, entry.name, entry.path
+
+            def is_file(self, follow_symlinks=True):
+                return self.entry.is_file(follow_symlinks=follow_symlinks)
+
+            def stat(self, follow_symlinks=True):
+                if self.name == "a-gone.md":
+                    raise FileNotFoundError(self.path)
+                return self.entry.stat(follow_symlinks=follow_symlinks)
+
+        @contextlib.contextmanager
+        def vanishing(path):
+            with real_scandir(path) as entries:
+                yield [Vanished(entry) for entry in sorted(entries, key=lambda entry: entry.name)]
+        (notes / "a-gone.md").write_text("Gone.\n")
+        os.scandir = vanishing
+        try:
+            assert "«Pelican»" in found("pelican") and "«Tea»" in found("tea")
+        finally:
+            os.scandir = real_scandir
+        (notes / "a-gone.md").unlink()
         # No turn has all the words, so any word ranks, and none at all prints the no-match line.
         assert found("zebra", "kumquat").startswith('Search for "zebra kumquat" (any word): 0 notes, 1 turn,')
         assert found("xylophone") == 'No turn or note matches "xylophone", with all the words or with any of them.\n'
@@ -465,7 +553,7 @@ def check():
             code, out, err = run("search", query)
             assert code in (0, 2) and (out or err) and "Error" not in err and "Traceback" not in err, (query, out, err)
         assert "«Postgres»" in found("postgres*")
-        for words in ((), ("*", "--", "!")):
+        for words in ((), ("*", "--", "!"), ("___",)):
             assert run("search", *words) == (2, "", NO_WORDS + "\n"), words
 
         # One log row per search, private, with the query; a failed search and a rebuild add none.
@@ -517,6 +605,48 @@ def check():
         assert "«fresh»" in found("fresh")
         record.conn.close()
 
+    # An index built for the other kind of turns table is built again.
+    if len(modes) == 2:
+        CONTENTLESS = True
+        assert "«fresh»" in found("fresh")
+        conn = sqlite3.connect(index_path())
+        assert conn.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()[0] == f"{VERSION} contentless"
+        conn.close()
+
+    # A journal that is not a database fails the search in one line, and leaves the index as it was.
+    index = index_path().read_bytes()
+    db.rename(db.with_name("kept.db"))
+    db.write_bytes(b"not a journal " * 300)
+    code, out, err = run("search", "fresh")
+    db.with_name("kept.db").replace(db)
+    assert (code, out, err) == (1, "", "Search failed: the journal could not be read (DatabaseError).\n"), err
+    assert index_path().read_bytes() == index
+    # A search.db that is a link fails in one line, and nothing follows the link.
+    _delete_index()
+    target = base / "elsewhere.db"
+    index_path().symlink_to(target)
+    code, out, err = run("search", "fresh")
+    assert code == 1 and not out and err.startswith("Search failed: ") and err.count("\n") == 1, err
+    assert not target.exists()
+    index_path().unlink()
+
+    # A journal replaced before any row settled still builds the index again.
+    os.environ["XDG_STATE_HOME"] = str(base / "replaced-state")
+    record = journal.Journal().open()
+    record.accept("r1", "s3", "typed", "An ocelot passed.", at=time.time())
+    record.accept("r2", "s3", "typed", "A lynx passed.", at=time.time())
+    assert "«lynx»" in found("lynx")
+    record.conn.close()
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(journal.MAILBOX) + suffix).unlink(missing_ok=True)
+    record = journal.Journal().open()
+    record.accept("r3", "s4", "typed", "A heron passed.", at=time.time())
+    record.conn.close()
+    assert "«heron»" in found("heron")
+    conn = sqlite3.connect(index_path())
+    assert conn.execute("SELECT count(*) FROM seen").fetchone()[0] == 1
+    conn.close()
+
     # A search that waits too long for another one's catch-up says so, and keeps the index.
     BUSY_SECONDS = 0.1
     holder = sqlite3.connect(index_path(), isolation_level=None)
@@ -527,7 +657,7 @@ def check():
     holder.close()
     BUSY_SECONDS = 2
     assert (code, out) == (1, "") and err == "Another search is updating the search index. Try again in a moment.\n"
-    assert len(logged()) == count and "«fresh»" in found("fresh")
+    assert len(logged()) == count and "«heron»" in found("heron")
 
     # Without FTS5, one plain line, exit 1, and nothing logged. Here a tokenizer that does not exist stands in for it.
     TOKENIZE, count = "no-such-tokenizer", len(logged())
@@ -558,8 +688,8 @@ def check():
     import subprocess
     done = subprocess.run([sys.executable, __file__, "search"], capture_output=True, text=True)
     assert (done.returncode, done.stdout, done.stderr) == (2, "", NO_WORDS + "\n"), done
-    print(f"Recall: all checks passed, with the contentless and the stored turns table "
-          f"(SQLite {sqlite3.sqlite_version}).")
+    print(f"Recall: all checks passed, with the {' and the '.join('contentless' if m else 'stored' for m in modes)} "
+          f"turns table (SQLite {sqlite3.sqlite_version}).")
 
 
 if __name__ == "__main__":

@@ -290,7 +290,7 @@ def _searches_section(day_searches, week_searches):
     words = {"all": "all words", "any": "any word", "none": "no match"}
     lines = [f"- window {len(day_searches)} searches, week before {len(week_searches)}. With no hits: window "
              f"{misses[0]}, week before {misses[1]}."]
-    lines += [f'- {when(row["at"])}: "{_item(str(row.get("query")))}", {words.get(row.get("match"), row.get("match"))}, '
+    lines += [f'- {when(row["at"])}: "{_item(str(row.get("query")))}", {words.get(match, match) if isinstance(match := row.get("match"), str) else match}, '
               f'{row.get("notes")} notes, {row.get("turns")} turns, {row.get("ms")} ms' for row in day_searches]
     return "## Memory searches\n\n" + "\n".join(lines) + "\n"
 
