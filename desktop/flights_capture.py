@@ -492,7 +492,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache):
         case()
     print("flights: ok")
 
@@ -563,6 +563,25 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+
+
+def check_name_cache():
+    """With more than 64 names on screen, a second frame makes no sprite again."""
+    fs = ov.FlightsState()
+    fs.spots = [(f"NAME {k}", 0.0, 0.0, 1.0, -1.0, "c", 1.0, "name") for k in range(80)]
+    made, sprite, to_texture = [], ov._flight_sprite, ov.DispatchState._surface_to_texture
+    ov._flight_sprite = lambda *a: made.append(a) or sprite(*a)
+    ov.DispatchState._surface_to_texture = staticmethod(lambda _sprite: None)
+    noop = types.SimpleNamespace(push_opacity=lambda *_: None, append_texture=lambda *_: None, pop=lambda: None)
+    stub = types.SimpleNamespace(scene=types.SimpleNamespace(flights=fs), _name_textures={},
+                                 _probe_cr=cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)))
+    try:
+        ov.Overlay._flight_names(stub, noop, 0.0, 0.0, 1.0)
+        first = len(made)
+        ov.Overlay._flight_names(stub, noop, 0.0, 0.0, 1.0)
+    finally:
+        ov._flight_sprite, ov.DispatchState._surface_to_texture = sprite, to_texture
+    assert first == 80 and len(made) == 80, "the second frame reuses every texture"
 
 
 def check_reused_ids():

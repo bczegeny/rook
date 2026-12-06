@@ -1911,8 +1911,8 @@ def _type_geometry(text, font, spacing):
     Cached per text and font."""
     key = (text, font.to_string(), spacing)
     if key not in _TYPE_GEOMETRY:
-        if len(_TYPE_GEOMETRY) > 64:
-            _TYPE_GEOMETRY.clear()
+        while len(_TYPE_GEOMETRY) > 64:  # The oldest goes, so what is on screen stays.
+            del _TYPE_GEOMETRY[next(iter(_TYPE_GEOMETRY))]
         layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
         layout.set_font_description(font)
         if spacing:
@@ -5351,8 +5351,8 @@ class FlightsState:
         """Where _flight_sprite's letters sit in it (see _type_geometry)."""
         key = (text, grow, kind, id(LETTERING), id(PALETTE))
         if key not in self._geometry:
-            if len(self._geometry) > 256:
-                self._geometry.clear()
+            while len(self._geometry) > max(256, 2 * len(self.spots)):  # The oldest goes; what is on screen stays.
+                del self._geometry[next(iter(self._geometry))]
             font, spacing = (LETTERING[kind]["font"], LETTERING[kind]["spacing"]) if LETTERING else (
                 LABEL_FONT, LABEL_SPACING)
             self._geometry[key] = _type_geometry(text, _grown(font, grow), spacing * grow)
@@ -12603,8 +12603,8 @@ class Overlay(Gtk.Application):
         for text, x, top, alpha, t_r, anchor, grow, kind in flights.spots if flights is not None else ():
             key = ("flight", text, scale, grow, kind, id(LETTERING), id(PALETTE))
             if key not in self._name_textures:
-                if len(self._name_textures) > 64:
-                    self._name_textures.clear()
+                while len(self._name_textures) > max(64, 2 * len(flights.spots)):  # The oldest goes; on screen stays.
+                    del self._name_textures[next(iter(self._name_textures))]
                 sprite = _flight_sprite(self._probe_cr, text, scale, grow, kind)
                 self._name_textures[key] = (DispatchState._surface_to_texture(sprite),
                                             sprite.get_width() / scale, sprite.get_height() / scale)
