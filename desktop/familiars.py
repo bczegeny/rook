@@ -1261,6 +1261,8 @@ class Familiars:
             seat = self._nearest_seat(origin) if origin is not None else random.Random(seed).uniform(0, TAU)
         b = Body(tid, name, family, at, origin, seat, self.stage, seed)
         b.name_half = self.measure(name) / 2.0
+        if later:
+            self._flush()  # The bodies due before it come first, as they arrived.
         self.bodies[tid] = b
         self.order.append(tid)
         if not later:
@@ -1341,6 +1343,7 @@ class Familiars:
         b = self.bodies.get(tid)
         if way != "in" or b is None:
             return
+        self._flush()  # A due body has no place yet.
         # Spent pulses and hits go here too, before the queue's clamp: step prunes them only while the view shows.
         self.beams = [bm for bm in self.beams if at < bm[1] + 1.5 * bm[3] + 0.1]
         self.hits = [h for h in self.hits if at < h[1] + SHIMMER_TIME]
@@ -1785,6 +1788,7 @@ class Familiars:
         return z < 0.0 and abs(x) < 70.0 + r and abs(y - self.loop_y) < 32.0 + r
 
     def _drop(self, b):
+        self._flush()
         if self.hovered == b.tid:
             self.hovered = None
         self._respace(self.last_t or 0.0, without=b)
