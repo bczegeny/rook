@@ -221,7 +221,7 @@ def hover(out, at):
         (0.6, at_loop(True)),
         (1.6, {"state": "thinking"}), (1.7, {"activity": "t3_thread_send"}),
         (1.75, {"send": [{"id": "k0", "name": "Tech", "flight": "oak/t0", "outcome": "pending"}]}),
-        (4.6, {"send": [{"id": "k0", "outcome": "landed"}]}), (5.4, {"state": "ready"}), (5.4, at_loop(True)),
+        (4.6, {"send": [{"id": "k0", "outcome": "landed"}]}), (5.4, {"state": "ready"}), (8.0, at_loop(True)),
         (8.4, {"flights": roster([0] + base)}),
         (10.4, {"flights": roster([0] + base, young={0: 1})}), (10.7, {"flights": roster([0] + base, young={0: 2})}),
         (11.0, {"flights": roster([0] + base, young={0: 3})}),
@@ -362,8 +362,9 @@ def gsk(out):
         st, sc = settled(6, staged)
         cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
         sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
-        point(sc, 0.0, on_loop=True)
         for step in range(round(6.0 * FPS)):
+            if step == FPS:
+                point(sc, step / FPS, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
             centre, k = tick(cam, st, sc, step / FPS)
             sc.dispatch_gl_rows(step / FPS)
         cairo_image = cam.draw(sc, centre, k)
@@ -373,6 +374,7 @@ def gsk(out):
         snap.append_texture(Gdk.MemoryTexture.new(cam.W, cam.H, Gdk.MemoryFormat.B8G8R8X8, GLib.Bytes.new(
             bytes(plain.get_data())), plain.get_stride()), Graphene.Rect().init(0, 0, cam.w, cam.h))
         stub = types.SimpleNamespace(scene=sc, _name_textures={}, _probe_cr=cam.probe)
+        stub._flight_names = lambda *a: ov.Overlay._flight_names(stub, *a)
         if staged:  # As _snapshot_stage: at the presence's size, about its box's corner (the whole stage here).
             snap.save()
             snap.scale(k, k)
