@@ -2399,8 +2399,8 @@ def check_agent():
                 finally:
                     relay.settings.CONFIG = relay.CONFIG = old_cfg
                     (agents / "hooks/memory-context.sh").unlink(missing_ok=True)
-                    if made_agents:  # Not there yet when an own mode assert failed.
-                        shutil.rmtree(agents, ignore_errors=True)
+                    if made_agents and agents.exists():  # Not there yet when an own mode assert failed.
+                        shutil.rmtree(agents)
                 # The setup turn carries the delegate skill as each agent reads its own rendered copy, and the person's
                 # workspace skill, both with no frontmatter. No tool call loads them.
                 def strings(value):

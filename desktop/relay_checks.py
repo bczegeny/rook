@@ -1154,8 +1154,9 @@ def check_settings():
                             "memory index and tells the agent how to save a note. relay.py memory remove-shared "
                             "removes the shared memory system for every agent.\n"), told
             told = run_cli("set", "memory", "on", HOME=str(shared_home)).stdout
-            assert told == ("Saved memory = on. recall.py search works again at once. Rook's memory lines and session "
-                            "start hook come back at its next start.\n"), told
+            assert told == ("Saved memory = on. recall.py search works again at once. Rook's memory lines come back at "
+                            "its next start, and Rook runs your session start hook again on agents other than Claude "
+                            "Code.\n"), told
             keys = run_cli("set", "talk_keys", "rightctrl, F15")
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
