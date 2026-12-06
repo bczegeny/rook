@@ -11,7 +11,8 @@ Run from the repo root, under scripts/capped with scratch XDG folders and no dis
   /usr/bin/python desktop/flights_capture.py sheet OUT            stills at 3, 6, 10 and 15 threads, both surfaces
   /usr/bin/python desktop/flights_capture.py families OUT         sheet-4x.png: each family, working and asking, 4x
   /usr/bin/python desktop/flights_capture.py gsk OUT              the names through GSK, as live, against Cairo
-  /usr/bin/python desktop/flights_capture.py perf                 Python tick times at 0, 3, 6 and 10 threads
+  /usr/bin/python desktop/flights_capture.py planets OUT [T ...]  six threads on each surface: a report's pulse and shimmer
+  /usr/bin/python desktop/flights_capture.py perf [N ...]         Python tick times at 0, 3, 6, 10 and 20 threads, or N
 With T, only stills at those seconds; without, every frame at 60 fps as fNNNN.png. --light draws the light theme.
 """
 import ctypes
@@ -224,7 +225,7 @@ def pulse(fid, way):
 
 def hover(out, at):
     """A full life on the main overlay: the view opens; the owner's send to a new thread plays (flights give way to
-    the turn); back home its flight is born, works, buds three young, is spoken to, asks, finishes and pours home."""
+    the turn); back home its planet condenses, works, gains three moons, is spoken to, asks, lands and thins away."""
     setup()
     cam = Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
     st, sc = main_scene()
@@ -284,6 +285,22 @@ def stage(out, at):
     ]
     run(cam, st, sc, script, 18.0, out, at, "stage")
     cam.close()
+
+
+def planets(out, at):
+    """Six real-length threads on each surface, two with two moons and one asking, the view open on the main overlay:
+    one reports at 3.0 s (its pulse flies to the loop, and the loop shimmers both ways from where it lands), one lands
+    at 5.5 s. Tags main and stage."""
+    setup()
+    six = range(6)
+    for staged in (False, True):
+        st, sc = stage_scene() if staged else main_scene()
+        cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H + grown(6), 1.0)
+        script = [(0.0, {"state": "ready"}), (0.0, {"flights": roster(six, asking=(4,), young={0: 2, 3: 2})}),
+                  (1.0, at_loop(not staged)), (3.0, pulse(2, "in")),
+                  (5.5, {"flights": roster(range(5), asking=(4,), young={0: 2, 3: 2}, landed=(5,))})]
+        run(cam, st, sc, script, 8.0, out, at, "stage" if staged else "main")
+        cam.close()
 
 
 def settled(n, staged, landed=0):
@@ -489,25 +506,27 @@ def gsk(out):
         cam.close()
 
 
-def perf():
-    """The Python side of a tick (the stage's step, the scene's step and the draw's rows) at 0, 3, 6, 10 and 20
-    threads, with three, two and one young on the first three, on the main overlay (hover open), the stage, and the
-    main overlay with the view never opened."""
+def perf(counts=(0, 3, 6, 10, 20)):
+    """The Python side of a tick (the stage's step, the scene's step and the draw's rows) at each count of threads,
+    with two moons on each and one asking, on the main overlay (hover open), the stage, and the main overlay with the
+    view never opened. One thread reports every 2 s, so a pulse and its shimmer run most of the time."""
     setup()
     cam = Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)  # The springs run on the GL context, as live.
     result = {}
     for surface in ("main", "stage", "never opened"):
-        for n in (0, 3, 6, 10, 20):
+        for n in counts:
             st, sc = stage_scene() if surface == "stage" else main_scene()
             sc.spring_back = lambda sc=sc: cam.gl.read_springs(sc)
             feed(sc, {"state": "ready"}, 0.0)
             if n:
-                feed(sc, {"flights": roster(range(n), asking=(1,), young={0: 3, 2: 2, 3: 1})}, 0.0)
+                feed(sc, {"flights": roster(range(n), asking=(1,), young={k: 2 for k in range(n)})}, 0.0)
             ticks = []
             for step in range(round(14 * FPS)):
                 now = step / FPS
                 if step == FPS and surface != "never opened":
                     point(sc, now, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
+                if n and step % (2 * FPS) == FPS:
+                    feed(sc, pulse(0, "in"), now)
                 began = time.perf_counter()
                 tick(cam, st, sc, now)
                 rows = sc.dispatch_gl_rows(now)
@@ -558,7 +577,7 @@ def check():
     assert set(fl.flock.bodies) == {"oak/t0", "oak/t1"} and not fl.visible(), "hidden at rest in the hover view"
     assert fl.settled and all(b.name_half == 0.0 for b in fl.flock.bodies.values()), "unseen, nothing is measured"
     feed(sc, {"flight_pulse": {"id": "oak/t0", "way": "in"}}, t[0])
-    assert sc.replay_pulse_at == t[0], "unseen, a report still laps the loop"
+    assert [h[0] for h in fl.flock.hits] and sc.replay_pulse_at == -math.inf, "unseen, a report still shimmers"
     point(sc, t[0], on_loop=True)
     rows = run_for(1.5)
     assert all(b.name_half > 0.0 for b in fl.flock.bodies.values()), "names measured once the view shows"
@@ -578,7 +597,7 @@ def check():
     # Births, young, asking and pulses while the view is open.
     feed(sc, {"flights": roster([0, 1, 2], asking=(1,), young={0: 2})}, t[0])
     b0, b1 = fl.flock.bodies["oak/t0"], fl.flock.bodies["oak/t1"]
-    assert "oak/t2" in fl.flock.bodies and fl.flock.bodies["oak/t2"].origin is not None, "born from the loop"
+    assert "oak/t2" in fl.flock.bodies and fl.flock.bodies["oak/t2"].origin is not None, "born on screen"
     assert len([y for y in b0.young if y.gone is None]) == 2 and b1.asking_at == t[0] and b1.answered_at is None
     run_for(1.0)
     feed(sc, {"flights": roster([0, 1, 2], young={0: 1})}, t[0])
@@ -588,14 +607,14 @@ def check():
     feed(sc, {"flight_pulse": {"id": "oak/t0", "way": "out"}}, t[0])
     feed(sc, {"flight_pulse": {"id": "oak/t0", "way": "in"}}, t[0])
     feed(sc, {"flight_pulse": {"id": "oak/none", "way": "sideways"}}, t[0])
-    assert b0.attend[-1] == t[0] and len(fl.pulses) == 2 and fl.laps, "pulses run"
+    assert b0.attend[-1] == t[0] and [bm[0] for bm in fl.flock.beams].count("oak/t0") == 1, "one pulse: in"
     run_for(0.2)
-    assert any(len(r) for r in [fm.pulse_rows(fl.flock, fl.pulses, t[0], ov.REPLAY_PULSE_SECONDS)])
-    # Landing: it pours home, the loop laps, and the stage's lines would list it.
+    assert fm.pulse_rows(fl.flock, (), t[0]), "the pulse flies"
+    # Landing: it thins in place, and the stage's lines would list it.
     feed(sc, {"flights": roster([1, 2], asking=(1,), landed=(0,))}, t[0])
     assert b0.finish_at is not None and fl.flock.landed["oak/t0"].name == NAMES[0]
     run_for(4.0)
-    assert "oak/t0" not in fl.flock.bodies and sc.replay_pulse_at > t[0] - 4.0, "it poured home and the loop lapped"
+    assert "oak/t0" not in fl.flock.bodies and sc.replay_pulse_at == -math.inf, "it thinned, and no lap ran"
     # A hostile string: cleaned, capped, and laid out with no error.
     evil = "\ud800<b>x</b>\x00\x07‮" + "W" * 5000
     feed(sc, {"flights": roster([1, 2]) + [{"id": evil, "name": evil, "agent": evil, "model": None,
@@ -638,7 +657,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_pulses, check_form_shimmer, check_ask_and_land, check_bodies, check_hidden_paths, check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -675,7 +694,7 @@ def rects(sc, stage=None):
 
 
 def check_pool():
-    """Past 30 bodies and young each hair holds the budget's grains, rows keep every slot in place, a fold touches
+    """Past 30 bodies and young each moon holds its slots, rows keep every slot in place, a fold touches
     only its own slots, a crowd past the budget's floors grows the pool and hides no one, and at 100 threads with no
     young, or 30 with 60 young and one asking, every body and young has slots and every body a name."""
     flock, clock = fm.Familiars(fm.OVERLAY), types.SimpleNamespace(t=0.0)
@@ -696,9 +715,7 @@ def check_pool():
             flock.spawn(f"p{k}", f"p{k}c{c}", clock.t)
     rows = frames(30)
     young = [y for b in flock.bodies.values() for y in b.young]
-    held = dict(flock.pool.used)
-    assert len(young) == 24 and all(y.slot is not None and (held[y.hair] if isinstance(y.hair, int) else sum(
-        n for _, n in y.hair)) == y.nh for y in young) and min(y.nh for y in young) < 10, "each hair fills its slots"
+    assert len(young) == 24 and all(y.slot is not None for y in young), "each moon has its slots"
     fm.fold(flock, rows, clock.t, 0.5)
     assert len(rows) <= fm.POOL * 11
     for k in range(12, 100):
@@ -719,19 +736,31 @@ def check_pool():
         bodies = list(flock.bodies.values())
         named = {name for name, *_ in flock.names(clock.t)}
         assert len(bodies) == n and all(b.slot is not None and b.last is not None for b in bodies), n
-        assert sum(1 for b in bodies for y in b.young if y.slot is not None and y.hair is not None) == 2 * len(young)
+        assert sum(1 for b in bodies for y in b.young if y.slot is not None) == 2 * len(young)
         assert all(b.shown in named for b in bodies), ("every body has a name", n)
 
 
 def check_strand_birth():
-    """On the stage, a send's flight is born at its strand's end, and the fan row's name, mark and lit head give way."""
-    sc, clock, run = live(ids=(0, 1), staged=True)
-    feed(sc, {"state": "thinking"}, clock.t)
-    feed(sc, {"send": [{"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}]}, clock.t)
-    run(2.7)
-    feed(sc, {"flights": roster([0, 1, 5])}, clock.t)
-    row, body = sc.dispatch.rows[0], sc.flights.flock.bodies["oak/t5"]
-    assert row["familiar"] and body.origin is not None and sc.dispatch.reveal_rows(clock.t) == [], "born from it"
+    """On the stage, a send's flight is born at its strand's end, and the fan row's name, mark and lit head give way:
+    the head (the engine's 14 px row) never draws once the planet is in, while a twin send with no planet draws it."""
+    heads = []
+    for planet in (True, False):
+        sc, clock, run = live(ids=(0, 1), staged=True)
+        feed(sc, {"state": "thinking"}, clock.t)
+        feed(sc, {"send": [{"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}]}, clock.t)
+        run(0.3)
+        if planet:
+            feed(sc, {"flights": roster([0, 1, 5])}, clock.t)
+            row, body = sc.dispatch.rows[0], sc.flights.flock.bodies["oak/t5"]
+            assert row["familiar"] and body.origin is not None, "born from it"
+        drawn = 0
+        for _ in range(round(2.4 * FPS)):
+            run(1 / FPS)
+            drawn += sum(1 for v in sc.dispatch.eval_gl_rows(clock.t)[6::11] if v == 14.0)
+        heads.append(drawn)
+        if planet:
+            assert sc.dispatch.reveal_rows(clock.t) == [], "no fan name for it"
+    assert heads[0] == 0 < heads[1], ("no lit head once it is a planet", heads)
 
 
 def check_list_edges():
@@ -757,22 +786,29 @@ def check_list_edges():
 
 
 def check_answers():
-    """An answer frees the asking filament once it has gone; one that comes unseen ends the pose at once."""
+    """An answer ends the asking stillness and the planet spins again; one that comes unseen ends the pose at once. A
+    stage change seats an asking planet afresh, still asking."""
     sc, clock, run = live()
     opened(sc, clock, run)
     feed(sc, {"flights": roster([0, 1], asking=(0,))}, clock.t)
     run(2.5)
     b = sc.flights.flock.bodies["oak/t0"]
-    assert b.fil is not None and b.ask_p == 1.0
+    assert b.ask_p == 1.0 and b.rate == 0.0
     feed(sc, {"flights": roster([0, 1])}, clock.t)
     run(2.5)
-    assert b.fil is None and b.ask_p == 0.0, "the filament's slots come back"
+    assert b.ask_p == 0.0 and b.rate > 0.5, "it spins again"
     feed(sc, {"flights": roster([0, 1], asking=(0,))}, clock.t)
     run(2.5)
     feed(sc, {"state": "thinking"}, clock.t)
     run(0.5)
     feed(sc, {"flights": roster([0, 1])}, clock.t)
-    assert not sc.flights.visible() and b.fil is None and b.ask_p == b.gather_p == b.fil_p == 0.0, "an unseen answer"
+    assert not sc.flights.visible() and b.ask_p == 0.0, "an unseen answer"
+    sc, clock, run = live(view="always")
+    feed(sc, {"flights": roster([0, 1], asking=(0,))}, clock.t)
+    run(1.0)
+    opened(sc, clock, run)  # The hover seats every body afresh on the full stage.
+    b = sc.flights.flock.bodies["oak/t0"]
+    assert sc.flights.flock.stage is fm.OVERLAY and b.asking_at is not None and b.answered_at is None, "still asking"
 
 
 def check_long_name():
@@ -852,13 +888,15 @@ def check_bounded():
     for k in range(3000):
         now = k * 0.5
         flock.attend("a", now)
+        flock.beam("b", "in", now)
         flock.land(f"d{k}", f"Done {k}", now)
         flock.unland(f"d{k - 2}")
         flock.step(now)
         flock.rows(now)
         flock.landed_lines(now)
     a = flock.bodies["a"]
-    assert len(a.attend) <= 6 and not a.bands and len(flock.landed) <= 4 and not hasattr(flock, "tick_ms")
+    assert len(a.attend) <= 6 and len(flock.beams) <= 4 and len(flock.hits) <= 4 and len(flock.landed) <= 4
+    assert not hasattr(flock, "tick_ms")
 
 
 def check_landed_lines():
@@ -1295,9 +1333,8 @@ def check_theme_wraps():
 def check_wide_words():
     """Hovered at 3 threads on both surfaces, a 72 and a 200 character word, and an 80 character word then "fix"; and
     at 10 threads the 200 character word on the lowest body. The stage shows the whole name at 3, and at least a first
-    part on its lowest body at 10. The main overlay shows a
-    first part of more than one word or piece, holding at least what the name shows, or leaves the name lit; never
-    both, never neither. Every detail line stays inside the window. A name of only spaces raises nothing."""
+    part on its lowest body at 10. The main overlay shows the whole name, a first part of more than one word or piece
+    holding at least what the name shows, or leaves the name lit; never both, never neither. Every detail line stays inside the window. A name of only spaces raises nothing."""
     long = "Installersuitesfromataglesscloneandtheparitygateagainstmainandthephonebundle" * 3
     outcomes = []
     for staged in (False, True):
@@ -1336,8 +1373,8 @@ def check_wide_words():
                 outcome = "first part"
             else:
                 outcome = "lit name"
-            assert outcome == "whole" if staged and n == 3 else outcome in ("first part", "lit name") if not staged else (
-                outcome != "lit name"), (staged, n, len(name), outcome)  # The stage's lowest of 10 has no room for 4 lines.
+            if staged:  # The stage's lowest of 10 has no room for 4 lines. The main overlay may show any of the three.
+                assert outcome == "whole" if n == 3 else outcome != "lit name", (staged, n, len(name), outcome)
             hw, top, bottom = fl.flock.stage.box
             grow = 0.0 if staged else fl.extra_height()
             y0, y1 = (top, bottom) if staged else (max(top, -62.0), min(bottom + grow, LIFT + ov.ORB_H + grow - 72.0))
@@ -1359,6 +1396,170 @@ def check_wide_words():
         flock.step(clock.t)
         flock.names(clock.t)
         flock.details(clock.t)
+
+
+def grains(slot, used):
+    """The pool indices a body's or moon's slot holds: one run (its start), or a list of (start, count) runs."""
+    runs = slot if isinstance(slot, list) else [(slot, used[slot])]
+    return [k for start, count in runs for k in range(start, start + count)]
+
+
+def lit_and_bodied(sc, clock, run, n, why):
+    """Rook's own dust is lit, and every one of the n threads has a seated, drawn body."""
+    run(1.5)
+    if not sc.flights_staged:
+        opened(sc, clock, run)
+    run(1.5)
+    depth = [b for _, _, b in goals(sc).values()]
+    assert sc.swarm_vis > 0.99 and sum(depth) / len(depth) > 0.2, (why, "Rook's own dust is lit")
+    flock = sc.flights.flock
+    bodies = [b for b in flock.bodies.values() if b.finish_at is None]
+    assert len(bodies) == n and all(b.slot is not None and b.last is not None for b in bodies), (why, "every body")
+    rows, used = flock.rows(clock.t), dict(flock.pool.used)
+    assert all(max(rows[11 * k + 2] for k in grains(b.slot, used)) > 0.05 for b in bodies), (
+        why, "every body draws")
+
+
+def check_bodies():
+    """Fifteen threads all have bodies, on the main overlay and on the stage."""
+    for staged in (False, True):
+        sc, clock, run = live(range(15), staged=staged)
+        lit_and_bodied(sc, clock, run, 15, "stage" if staged else "main")
+
+
+def check_hidden_paths():
+    """The overlay starts dark with a list, then dark ends; hidden, the monitors change twice, then it shows; it comes
+    back from hidden with reports queued. While hidden the overlay steps nothing (Overlay._tick returns early). In each,
+    on both surfaces, Rook's own dust is lit and every thread has a body."""
+    for staged in (False, True):
+        sc, clock, run = live((), staged=staged)
+        feed(sc, {"dark": True}, clock.t)
+        feed(sc, {"flights": roster(range(6))}, clock.t)
+        sc.flights_hidden, clock.t = True, clock.t + 40.0
+        feed(sc, {"dark": False}, clock.t)
+        sc.flights_hidden = False
+        lit_and_bodied(sc, clock, run, 6, "dark start")
+        sc, clock, run = live(range(6), staged=staged)
+        sc.flights_hidden = True
+        run(1 / FPS)
+        win = types.SimpleNamespace(get_visible=lambda: False, set_visible=lambda _v: None)
+        stub = types.SimpleNamespace(win=win, scene=sc, _place=lambda _why: None, monitor=None, left=0, top=0)
+        for _ in range(2):
+            ov.Overlay._replace(stub, "the monitors changed")
+            clock.t += 0.3
+        sc.flights_hidden = False
+        lit_and_bodied(sc, clock, run, 6, "replaced twice while hidden")
+        sc, clock, run = live(range(6), staged=staged)
+        sc.flights_hidden = True
+        run(1 / FPS)
+        for k in (0, 0, 3):
+            feed(sc, pulse(k, "in"), clock.t)
+            clock.t += 0.5
+        sc.flights_hidden = False
+        assert len(sc.flights.flock.hits) == 3, "the reports queued while hidden still land"
+        lit_and_bodied(sc, clock, run, 6, "back from hidden with reports queued")
+
+
+def goals(sc):
+    """This frame's place and brightness goal of each drawn grain, by index: what the springs (on the chip, as live,
+    or in Python) pull it to, and the light it draws at."""
+    if not sc.springs_on_gpu:
+        return {i: (sc.x[i], sc.y[i], sc.depth[i]) for i in sc.idx}
+    g = sc.spring_steps[-1][8]
+    return {i: (g[4 * k], g[4 * k + 1], g[4 * k + 2]) for k, i in enumerate(sc.idx)}
+
+
+def twin_frame(run, rrun, sc, ref):
+    """One frame of a scene and its reference twin: both rows, and each grain's goals, checked not to move."""
+    rows, rrows = run(1 / FPS), rrun(1 / FPS)
+    g, r = goals(sc), goals(ref)
+    assert max(max(abs(g[i][0] - r[i][0]), abs(g[i][1] - r[i][1])) for i in g) <= 0.5, "no grain moves"
+    return rows, rrows, {i: g[i][2] / r[i][2] if r[i][2] > 0.0 else 1.0 for i in g}
+
+
+def loop_u(sc, now):
+    """Each drawn grain's place along the resting loop, 0 to 1, as the loop's targets put it (u = a / 2 pi)."""
+    points, tau = ov._form("loop"), 2 * math.pi
+    flow = now * tau / ov.LOOP_PERIOD
+    return {i: (points[i][0] + flow) / tau % 1.0 for i in sc.idx}
+
+
+def check_pulses():
+    """A report ("in") flies a pulse from the planet to the loop, and a shimmer runs both ways round the loop from where
+    it lands: brightness only, no loop grain moves. A send ("out") draws nothing new. A twin scene with no pulse is the
+    reference."""
+    (sc, clock, run), (ref, rclock, rrun) = live(), live()
+    for s, c, r in ((sc, clock, run), (ref, rclock, rrun)):
+        opened(s, c, r)
+    feed(sc, pulse(0, "out"), clock.t)
+    assert run(0.3) == rrun(0.3) and goals(sc) == goals(ref) and not sc.flights.flock.hits, "a send draws nothing"
+    feed(sc, pulse(0, "in"), clock.t)
+    u0, hit = sc.flights.flock.hits[0][:2]
+    flew, spread = False, []
+    while clock.t < hit + 1.0:
+        rows, rrows, light = twin_frame(run, rrun, sc, ref)
+        flew |= clock.t < hit and len(rows) > len(rrows)
+        if clock.t >= hit:
+            u = loop_u(sc, clock.t)
+            lit = [(u[i] - u0 + 0.5) % 1.0 - 0.5 for i in sc.idx if light[i] > 1.03]
+            peak = max(sc.idx, key=lambda i: light[i])
+            spread.append((clock.t - hit, lit, (u[peak] - u0 + 0.5) % 1.0 - 0.5))
+    assert flew, "the pulse flies before it lands"
+    t, lit, peak = spread[0]
+    assert t < 1.5 / FPS and lit and abs(peak) < 0.06, "it starts at the hit point"
+    reach = [(t, min(lit), max(lit)) for t, lit, _ in spread if lit and t < 0.5]
+    assert all(lo < -0.1 and hi > 0.1 for t, lo, hi in reach if t > 0.1), "it runs both ways"
+    assert reach[-1][2] - reach[-1][1] > reach[0][2] - reach[0][1] + 0.3, "and travels"
+    assert not [lit for t, lit, _ in spread if t > fm.SHIMMER_TIME + 0.05 and lit], "then it is gone"
+
+
+def check_form_shimmer():
+    """A report during a send or while Rook speaks brightens that form's own grains, moves none, and draws no loop and
+    no pulse: the flights give way to the turn. Each frame's targets are taken again with no hit live, as the
+    reference."""
+    send = [{"state": "thinking"}, {"activity": "t3_thread_send"},
+            {"send": [{"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}]}]
+    for msgs in ([{"state": "speaking"}], send):
+        sc, clock, run = live()
+        for m in msgs:
+            feed(sc, m, clock.t)
+        run(1.5)
+        flock = sc.flights.flock
+        assert sc.form != "loop" and not sc.flights.visible(), msgs[0]
+        feed(sc, pulse(0, "in"), clock.t)
+        hit, brighter = flock.hits[0][1], 0
+        while clock.t < hit + 0.6:
+            run(1 / FPS)
+            assert sc.flights.gl_rows(clock.t, 0.0) == [], "no ghost loop and no pulse"
+            tx, ty, tb = sc._targets(sc.form, clock.t)
+            assert all(abs(tb[i] - g[2]) < 1e-9 for i, g in goals(sc).items()), "the frame drew these targets"
+            hits, flock.hits = flock.hits, []
+            rx, ry, rb = sc._targets(sc.form, clock.t)
+            flock.hits = hits
+            assert max(max(abs(tx[i] - rx[i]), abs(ty[i] - ry[i])) for i in sc.idx) <= 0.5, "no grain moves"
+            brighter = max(brighter, sum(1 for i in sc.idx if tb[i] > 1.05 * rb[i]))
+        assert brighter >= 20, (sc.form, "the form's own grains shimmer")
+
+
+def check_ask_and_land():
+    """Asking stops the planet's spin and it breathes; a landed planet leaves nothing 1.2 s after it starts to thin."""
+    sc, clock, run = live((0, 1, 2))
+    opened(sc, clock, run)
+    feed(sc, {"flights": roster((0, 1, 2), asking=(1,))}, clock.t)
+    run(1.5)
+    flock = sc.flights.flock
+    asker, others = flock.bodies["oak/t1"], [flock.bodies["oak/t0"], flock.bodies["oak/t2"]]
+    breath = []
+    for _ in range(FPS):
+        run(1 / FPS)
+        breath.append(asker.breath(clock.t))
+        assert asker.rate == 0.0 and min(b.rate for b in others) > 0.5, "the asker holds still, the others spin"
+    assert max(breath) - min(breath) > 0.1, "and it breathes"
+    feed(sc, {"flights": roster((1, 2), asking=(1,), landed=(0,))}, clock.t)
+    run(flock.bodies["oak/t0"].finish_at + 1.2 - clock.t)  # It thins from the moment its last pulse lands.
+    b, rows, used = flock.bodies.get("oak/t0"), flock.rows(clock.t), dict(flock.pool.used)
+    slots = [] if b is None else [s for s in [b.slot] + [y.slot for y in b.young] if s is not None]
+    assert all(rows[11 * k + 2] < 0.005 for s in slots for k in grains(s, used) if 11 * k < len(rows)), "nothing left"
 
 
 def check_faults():
@@ -1426,11 +1627,11 @@ if __name__ == "__main__":
     if mode == "check":
         check()
     elif mode == "perf":
-        print(json.dumps(perf(), indent=1))
+        print(json.dumps(perf(tuple(int(a) for a in args[1:]) or (0, 3, 6, 10, 20)), indent=1))
     else:
         out = os.path.abspath(args[1])
         os.makedirs(out, exist_ok=True)
         at = [float(a) for a in args[2:]]
         {"hover": lambda: hover(out, at), "always": lambda: always(out, at), "stage": lambda: stage(out, at),
          "sheet": lambda: sheet(out), "gsk": lambda: gsk(out), "families": lambda: families(out),
-         "births": lambda: births(out)}[mode]()
+         "births": lambda: births(out), "planets": lambda: planets(out, at)}[mode]()
