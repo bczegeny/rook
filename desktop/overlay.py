@@ -5057,17 +5057,20 @@ def _flight_sprite(cr, text, scale, grow, kind="name"):
 
 
 def _parse_flights(items):
-    """The daemon's flights list, cleaned: each string as the fan cleans a title, unknown states dropped."""
-    out = []
+    """The daemon's flights list, cleaned: each string as the fan cleans a title, unknown states dropped, and each id
+    once (its first entry)."""
+    out, seen = [], set()
     for f in items if isinstance(items, list) else ():
         if not isinstance(f, dict) or f.get("state") not in FLIGHT_STATES:
             continue
         fid = _clean_dispatch_text(f.get("id"))
-        if not fid:
+        if not fid or fid in seen:
             continue
-        kids = []
+        seen.add(fid)
+        kids, kid_ids = [], set()
         for c in f.get("children") if isinstance(f.get("children"), list) else ():
-            if isinstance(c, dict) and (cid := _clean_dispatch_text(c.get("id"))):
+            if isinstance(c, dict) and (cid := _clean_dispatch_text(c.get("id"))) and cid not in kid_ids:
+                kid_ids.add(cid)
                 kids.append({"id": cid, "name": _clean_dispatch_text(c.get("name")),
                              "model": _clean_dispatch_text(c.get("model"), 60), "since": _flight_seconds(c.get("since")),
                              "doing": _clean_dispatch_text(c.get("doing"))})
@@ -5171,7 +5174,8 @@ class FlightsState:
             if b is None:
                 self._born(f, now, scene)
                 continue
-            b.name = f["name"]
+            if b.name != f["name"]:
+                b.name, b.name_half = f["name"], flock.measure(f["name"]) / 2.0
             self._detail(f, now)
             if f["state"] == "asking" and (b.asking_at is None or b.answered_at is not None):
                 flock.ask(fid, now)
@@ -5179,8 +5183,8 @@ class FlightsState:
                 flock.answered(fid, now)
             elif f["state"] == "working" and b.asking_at is not None and b.answered_at is None:
                 familiars.answered_now(flock, fid, now)  # Unseen, the pose ends at once.
-            kids = [c["id"] for c in f["children"]]
-            live = [y.cid for y in b.young if y.gone is None]
+            kids = dict.fromkeys(c["id"] for c in f["children"])  # In order, each once.
+            live = dict.fromkeys(y.cid for y in b.young if y.gone is None)
             for cid in kids:
                 if cid not in live:
                     flock.spawn(fid, cid, now)
@@ -13826,12 +13830,19 @@ class Overlay(Gtk.Application):
         return (base_left, self.top) != self.home_xy
 
     def _carry_begin(self, _gesture, x, y):
+        fl, at = self.scene.flights, self._flights_at(x, y)
+        if (fl is not None and at is not None and not self._on_loop(x, y)
+                and any(bx <= at[0] <= bx + bw and by <= at[1] <= by + bh for _, bx, by, bw, bh in fl.boxes)):
+            self.carry = None  # A press on a flight's body moves nothing: only the loop carries Rook.
+            return
         self.carry = [_hypr_socket("j/cursorpos"), (self.left, self.top), (x, y), False]
 
     def _carry_update(self, _gesture, dx, dy):
         """Move Rook with the pointer once it has moved DRAG_START pixels. A new drag cancels the wait or the flight
         home. In the game too, so the owner can move Rook off a button under it. Without Hyprland's placement Rook
         stays put, and the press is only a click."""
+        if self.carry is None:
+            return
         start, (x0, y0), _, moving = self.carry
         if not moving:
             if math.hypot(dx, dy) < DRAG_START:
@@ -13866,6 +13877,8 @@ class Overlay(Gtk.Application):
                         "shift": bool(gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)})
 
     def _carry_end(self, gesture, _dx, _dy):
+        if self.carry is None:
+            return
         _, _, (x, y), moving = self.carry
         self.carry = None
         if not moving:

@@ -499,7 +499,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges):
         case()
     print("flights: ok")
 
@@ -570,6 +570,26 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+
+
+def check_list_edges():
+    """A repeated id counts once, a rename re-measures the name, and a press on a body's box carries nothing."""
+    sc, clock, run = live(ids=())
+    twice = flight(0, young=2)
+    twice["children"] += twice["children"]
+    feed(sc, {"flights": [twice, dict(flight(0), name="Other"), flight(1)]}, clock.t)
+    flock = sc.flights.flock
+    assert len(flock.bodies) == 2 and len(flock.bodies["oak/t0"].young) == 2 and flock.bodies["oak/t0"].name == "Tech"
+    half = flock.bodies["oak/t0"].name_half
+    feed(sc, {"flights": [dict(flight(0), name="A much longer name"), flight(1)]}, clock.t)
+    assert flock.bodies["oak/t0"].name_half > half, "a rename re-measures"
+    opened(sc, clock, run)
+    _, bx, by, bw, bh = sc.flights.boxes[0]
+    stub = types.SimpleNamespace(scene=sc, carry="before", _flights_at=lambda x, y: (x, y), _on_loop=lambda x, y: False)
+    ov.Overlay._carry_begin(stub, None, bx + bw / 2, by + bh / 2)
+    assert stub.carry is None, "a press on a body's box carries nothing"
+    ov.Overlay._carry_update(stub, None, 300.0, 0.0)
+    ov.Overlay._carry_end(stub, None, 300.0, 0.0)
 
 
 def check_answers():
