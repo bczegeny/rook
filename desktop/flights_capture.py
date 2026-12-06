@@ -295,6 +295,8 @@ def sheet(out):
             sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
             point(sc, 0.0, on_loop=True)
             for step in range(round(6.0 * FPS)):
+                if step == FPS:
+                    point(sc, step / FPS, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
                 centre, k = tick(cam, st, sc, step / FPS)
                 sc.dispatch_gl_rows(step / FPS)
             image = cam.draw(sc, centre, k)
@@ -411,6 +413,8 @@ def perf():
             ticks = []
             for step in range(round(14 * FPS)):
                 now = step / FPS
+                if step == FPS:
+                    point(sc, now, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
                 began = time.perf_counter()
                 tick(cam, st, sc, now)
                 rows = sc.dispatch_gl_rows(now)
