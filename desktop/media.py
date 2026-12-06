@@ -575,8 +575,11 @@ def control(action, target=None, timeout=1.0):
     return True, "\n".join(lines)
 
 
-def _stream_is_duckable(stream, own_pid):
-    """Whether a PipeWire sink input is a real user playback stream that may be ducked."""
+def _stream_is_duckable(stream, own_pid, fixed_ok=False):
+    """Whether a PipeWire sink input is a real user playback stream that may be ducked. A fixed stream (a Mac app with
+    no volume of its own) never is; fixed_ok lets audible_streams count one."""
+    if stream.get("fixed") and not fixed_ok:
+        return False
     if stream.get("corked") or stream.get("mute"):
         return False
     if stream.get("passive") or stream.get("virtual"):
@@ -634,19 +637,20 @@ def audible_streams(timeout=0.4):
 
     A stream counts when it could be ducked (uncorked, unmuted, not Rook's own pw-play voice, not a system
     filter) and its loudest channel is above AUDIBLE_FLOOR, so music ducked to 25 percent still counts. A
-    stream whose MPRIS players are all paused or stopped counts as silent, such as a video Rook paused. A
+    stream whose MPRIS players are all paused or stopped counts as silent, such as a video Rook paused. A fixed
+    stream (a Mac app with no volume of its own) has no such player, so a paused player never silences it. A
     failed stream list counts as silence, as before this check.
     """
     raw = _desk.sink_inputs(timeout=timeout) or []
     own_pid = os.getpid()
-    loud = [s for s in raw if _stream_is_duckable(s, own_pid) and max(s["volumes"]) > AUDIBLE_FLOOR]
+    loud = [s for s in raw if _stream_is_duckable(s, own_pid, fixed_ok=True) and max(s["volumes"]) > AUDIBLE_FLOOR]
     if not loud:
         return []
     players = list_players(timeout=timeout)
     still = [p for p in players if p["status"] != "Playing"]
     playing = [p for p in players if p["status"] == "Playing"]
     return [s.get("app") or s.get("binary") or str(s["index"]) for s in loud
-            if any(_stream_matches_player(s, p) for p in playing)
+            if s.get("fixed") or any(_stream_matches_player(s, p) for p in playing)
             or not any(_stream_matches_player(s, p) for p in still)]
 
 
@@ -799,6 +803,7 @@ class Ducker:
             })
 
             applied = False
+            landed = set()  # Streams whose last step was set. Any other may sit part way down.
             for step in range(1, self.steps + 1):
                 if self._cancel.is_set():
                     break
@@ -807,13 +812,16 @@ class Ducker:
                     vals = [round(s + (t - s) * frac) for s, t in zip(start_vols, rec["target"])]
                     ok, _ = _desk.set_sink_input_volume(rec["index"], vals, timeout=timeout)
                     applied = applied or ok
+                    if ok and step == self.steps:
+                        landed.add(rec["index"])
                 if step < self.steps and self.step_seconds > 0:
                     if self._cancel.wait(self.step_seconds):
                         break
 
             if not self._cancel.is_set():
                 for rec, _ in to_duck:
-                    rec["ramping"] = False
+                    if rec["index"] in landed:
+                        rec["ramping"] = False
                 _write_private_json(self.state_path, {
                     "version": 1,
                     "ducked_at": time.time(),
@@ -914,6 +922,8 @@ class Ducker:
                 verify_raw = _desk.sink_inputs(timeout=timeout)
                 verify_map = {s["index"]: s for s in verify_raw} if verify_raw is not None else None
                 for rec, _, label in to_restore:
+                    if steps > 1 and not final_ok.get(rec["index"]):  # A ramp cut short: it may sit anywhere between.
+                        rec["ramping"] = True
                     if not final_ok.get(rec["index"]) or verify_map is None:
                         remaining.append(rec)
                         result["failed"].append(label)
