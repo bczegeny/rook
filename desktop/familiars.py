@@ -2177,19 +2177,25 @@ class Familiars:
         headings, doings = {}, {}  # The wraps of its whole name and of what it does, per width, once a call.
 
         def heading(wide, partial):
-            """The whole name in at most two lines, balanced, no wider than wide (or its widest word), or nothing.
-            partial: else its first words, dropping words from its end, never fewer than its shown text has. A lone
-            word wider than wide is broken by letters, the one case with no word break."""
+            """The whole name in as many lines as it needs, no wider than wide, balanced. partial: else its first part
+            in at most two lines: its first words, dropping words from its end (never fewer than its shown text has),
+            or the first lines of its wrap. A word no detail line could hold breaks by letters; nothing is dropped."""
+            if not head:
+                return []
             key = (round(wide, 1), partial)
             if key not in headings:
-                ws, got = list(head), []
-                if len(ws) == 1 and measure(ws[0]) > wide:
-                    got = _letters(ws[0], min(wide, 2.0 * edge), measure, 2)
-                    ws = []
-                wide2 = min(2.0 * edge, max([wide] + [measure(w) for w in ws]))  # No word cut by letters.
-                while ws and not got:
-                    got = _balanced(" ".join(ws), wide2, measure) or []
-                    if not partial or len(ws) <= len(b.shown.split()):
+                ws, widest = list(head), min(DETAIL_WIDE, 2.0 * edge)
+                # A word no detail line could hold breaks by letters; any other widens the lines to it (fit decides).
+                wide = min(2.0 * edge, max([wide] + [w for w in map(measure, ws) if w <= widest]))
+                got, cap = [], len(b.name) + 1  # A line holds a letter at least: cap is never reached.
+                while ws:
+                    text = " ".join(ws)
+                    lines = _wrap([text], wide, measure, cap) or []
+                    if lines and (not partial or len(lines) <= 2):
+                        got = _balanced(text, wide, measure, cap)
+                        break
+                    if not partial or len(ws) <= max(1, len(b.shown.split())):
+                        got = lines[:2] if partial else []  # Its first part: the start of its wrap, nothing left out.
                         break
                     ws.pop()
                 headings[key] = got
@@ -2270,16 +2276,16 @@ class Familiars:
 DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
 
 
-def _balanced(text, room, measure):
-    """text in at most two lines no wider than room (see _wrap), balanced: the narrowest width that keeps the same
+def _balanced(text, room, measure, most=2):
+    """text in at most `most` lines no wider than room (see _wrap), balanced: the narrowest width that keeps the same
     number of lines, so no word is left alone on the last; None if it needs more."""
-    got = _wrap([text], room, measure)
+    got = _wrap([text], room, measure, most)
     if got and len(got) > 1:
         lo, hi = min(room, max((measure(w) for w in text.split()), default=room)), room
         for _ in range(8):
             mid = (lo + hi) / 2.0
-            lo, hi = (lo, mid) if len(_wrap([text], mid, measure) or ()) == len(got) else (mid, hi)
-        got = _wrap([text], hi, measure) or got
+            lo, hi = (lo, mid) if len(_wrap([text], mid, measure, most) or ()) == len(got) else (mid, hi)
+        got = _wrap([text], hi, measure, most) or got
     return got
 
 
@@ -2301,18 +2307,20 @@ def _letters(word, room, measure, most):
 def _wrap(words, room, measure, most=2):
     """The detail line's words in at most `most` lines no wider than room, broken between its parts, or between the
     words of a part too wide alone; None as soon as another line would start. A word wider than room alone (a long path)
-    is cut at room, by letters, with no ellipsis: nothing runs past the margin."""
+    breaks by letters across lines, with no ellipsis: nothing runs past the margin, and no letter is dropped."""
     lines, cur = [], ""
     for part in words:
         for i, w in enumerate([part] if measure(part) <= room else part.split(" ")):
             if measure(w) > room:
-                lo, hi = 0, len(w)
-                while lo < hi:  # The longest start of the word that fits.
-                    mid = (lo + hi + 1) // 2
-                    lo, hi = (mid, hi) if measure(w[:mid]) <= room else (lo, mid - 1)
-                if not lo:  # Narrower than one letter: no lines here, so a wider room is tried.
+                pieces = _letters(w, room, measure, len(w))
+                if not pieces:  # Narrower than one letter: no lines here, so a wider room is tried.
                     return None
-                w = w[:lo]
+                for piece in ([cur] if cur else []) + pieces[:-1]:
+                    lines.append(piece)
+                    if len(lines) >= most:
+                        return None
+                cur = pieces[-1]
+                continue
             t = cur + (" " if i else " \u00b7 ") + w if cur else w
             if measure(t) <= room:
                 cur = t

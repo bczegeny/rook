@@ -638,7 +638,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -1211,7 +1211,7 @@ def check_hover_survey():
     """Hovering each body at 3, 6 and 10 threads on both surfaces: on the stage every body shows its whole name and
     its model line; on the main overlay at least as many as today show their whole name (the rest keep their name
     lit), and no detail line comes within 5 px of another body, name or the loop."""
-    whole = {3: 3, 6: 5, 10: 5}  # The main overlay's rows leave some bodies no honest room (see Familiars.details).
+    whole = {3: 3, 6: 6, 10: 9}  # The main overlay's rows leave some bodies no honest room (see Familiars.details).
     for staged in (False, True):
         for n in (3, 6, 10):
             counts, least = hover_survey(n, staged)
@@ -1219,6 +1219,50 @@ def check_hover_survey():
                   "least gap", round(least, 1), flush=True)
             assert counts[0] >= (n if staged else whole[n]) and least >= 5.0, (staged, n, counts, least)
             assert not staged or counts[1] == n, ("the stage shows every model line", n, counts)
+
+
+def check_wide_words():
+    """At 3 threads on both surfaces, hovered: a 72 and a 200 character word, and an 80 character word then "fix",
+    show either their whole name or its first part with nothing left out, and never an empty detail with the name
+    hidden. A name of only spaces given straight to the model raises nothing."""
+    long = "Installersuitesfromataglesscloneandtheparitygateagainstmainandthephonebundle" * 3
+    outcomes = []
+    for staged in (False, True):
+        for name in (long[:72], long[:200], long[:80] + " fix"):
+            sc, clock, run = live(ids=(), staged=staged)
+            feed(sc, {"flights": [dict(flight(0), name=name), flight(1), flight(2)]}, clock.t)
+            if not staged:
+                opened(sc, clock, run)
+            run(2.0)
+            fl = sc.flights
+            b = fl.flock.bodies[flight(0)["id"]]
+            point(sc, clock.t, tid=b.tid)
+            run(0.8)
+            labels = [s[0] for s in fl.spots if s[7] == "label" and s[6] == fl.flock.stage.name_scale]
+            model = ov._cased(fm.model_label(b.model), "label")
+            head = labels[:next((k for k, line in enumerate(labels) if model in line), len(labels))]
+            bare = lambda text: text.replace(" ", "")
+            want, got = bare(ov._cased(name, "label")), bare("".join(head))
+            lit = any(s[7] == "name" and s[0] == ov._cased(b.shown, "name") for s in fl.spots)
+            if got and got == want:
+                outcome = "whole"
+            elif got and want.startswith(got):
+                outcome = "first part"
+            else:
+                assert not labels and lit, ("never an empty detail with the name hidden", staged, len(name), labels)
+                outcome = "lit name"
+            outcomes.append(f"{'stage' if staged else 'main'} {len(name)}: {outcome}")
+    print("wide words hovered:", "; ".join(outcomes), flush=True)
+    sc, clock, run = live(ids=(0, 1, 2))
+    opened(sc, clock, run)
+    flock = sc.flights.flock
+    flock.bodies[flight(0)["id"]].name = "   "
+    flock.hover(flight(0)["id"])
+    for _ in range(30):
+        clock.t += 1 / FPS
+        flock.step(clock.t)
+        flock.names(clock.t)
+        flock.details(clock.t)
 
 
 def check_faults():
