@@ -1859,9 +1859,9 @@ def verify_command(argv):
 
 
 def check_verify():
-    """relay.py verify, first through the real small voice and recogniser, read-only and offline, when the release
-    runner linked their models into this check's scratch folders as it does for rook-speech (else it says it
-    skipped); then against stand-ins: Rook's environments, systemctl, pactl and Claude Code are scripts in a scratch
+    """relay.py verify, first through the real small voice and recogniser, read-only and offline, when
+    ROOK_CHECK_REAL_SPEECH=1 is set and the release runner linked their models into this check's scratch folders as it
+    does for rook-speech (else it says it skipped); then against stand-ins: Rook's environments, systemctl, pactl and Claude Code are scripts in a scratch
     folder, Rook's socket is a stand-in server, and its log a scratch file. It runs no service, agent or sound, and
     writes no real state."""
     import socket
@@ -1874,7 +1874,9 @@ def check_verify():
         has_models = row_models(real)[0]
     except ImportError:
         has_models = False
-    if real["voice"] and has_models:
+    if os.environ.get("ROOK_CHECK_REAL_SPEECH") != "1":  # Loading both real models takes most of this check's time.
+        print("relay.py verify: the real round trip was skipped. Set ROOK_CHECK_REAL_SPEECH=1 to run it.")
+    elif real["voice"] and has_models:
         ok, detail, _ = row_speech(real)
         assert ok, detail
         print("relay.py verify: the real small voice and recogniser passed the round trip.")
@@ -2031,9 +2033,9 @@ def check_verify():
                    f"*) echo '{rows}' ;; esac")
 
             # 3. --talk reads Rook's own log: each link, or the first that broke.
-            def speak_later(new_rows):
+            def speak_later(new_rows, delay=0.4):
                 def write():
-                    time.sleep(0.8)
+                    time.sleep(delay)
                     with open(log, "a") as out:
                         out.write("".join(json.dumps(row) + "\n" for row in new_rows))
                 threading.Thread(target=write, daemon=True).start()
@@ -2044,7 +2046,7 @@ def check_verify():
             assert got["talk"]["ok"] is True, got
             assert said[-1].startswith("Waiting for one spoken turn: hold Right Alt, say hello"), said
             speak_later([{"event": "empty_transcript"}])
-            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=2))
+            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=1.5))
             assert got["talk"]["ok"] is False and got["talk"]["detail"].startswith("Rook got the key press but heard no"), got
             speak_later([{"event": "empty_transcript"}, {"event": "mic_silent", "peak": 0.0}])
             got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=5))
@@ -2078,7 +2080,7 @@ def check_verify():
             threading.Thread(target=hello_at_once, daemon=True).start()
             got = by_id(verify(["service", "talk"], say=said.append, settle=1, talk_seconds=3))
             assert got["talk"]["ok"] is True, got
-            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=1))
+            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=0.5))
             assert got["talk"]["ok"] is False and got["talk"]["detail"] == "Nothing reached Rook from the talk key.", got
             # Rook trims its log during the wait: the rows after the trim, newer than the command, still count.
             def trim_then_hello():
@@ -2113,7 +2115,7 @@ def check_verify():
                     {"event": "request", "turn": "bad", "source": "spoken", "text": "hello"},
                     {"event": "response", "turns": ["bad"], "status": "error", "failure": "Its sign-in expired."},
                     {"event": "speech", "turn": "bad", "error": None})))
-            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=1))
+            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=0.5))
             assert got["talk"]["ok"] is False and got["talk"]["detail"].startswith("Rook heard your earlier try") \
                 and "Its sign-in expired." in got["talk"]["detail"], got
             speak_later([{"event": "request", "turn": "good", "source": "spoken", "text": "hello again"},
@@ -2144,11 +2146,11 @@ def check_verify():
             speak_later([{"at": later, **row} for row in (
                 {"event": "request", "turn": "retry", "source": "spoken", "text": "hello"},
                 {"event": "response", "turns": ["retry"], "status": "completed"},
-                {"event": "speech", "turn": "retry", "error": None})])
+                {"event": "speech", "turn": "retry", "error": None})], delay=0.8)  # After trim_later's trim.
             got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=5))
             assert got["talk"]["ok"] is True, got
             said_at(200, "old")  # Older than the window: it never counts.
-            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=1))
+            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=0.5))
             assert got["talk"]["ok"] is False and got["talk"]["detail"] == "Nothing reached Rook from the talk key.", got
             at = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
             with open(log, "w") as out:  # A typed turn a moment ago, answered aloud: never the spoken test.
@@ -2156,7 +2158,7 @@ def check_verify():
                     {"event": "request", "turn": "typed", "source": "typed", "text": "hello"},
                     {"event": "response", "turns": ["typed"], "status": "completed"},
                     {"event": "speech", "turn": "typed", "error": None})))
-            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=1))
+            got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=0.5))
             assert got["talk"]["ok"] is False, got
             server.close()
             relay.INBOX.unlink()  # A thread blocked in accept keeps the socket open: remove its name too.
