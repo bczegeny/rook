@@ -27,6 +27,9 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+if __name__ == "__main__" and [a for a in sys.argv[1:] if a not in ("--light", "--2x")][:1] in ([], ["check"]):
+    import desk  # The check refuses before overlay's import writes caches; renders and perf go on.
+    desk.refuse_real_state()
 import cairo  # noqa: E402
 import familiars as fm  # noqa: E402
 import familiars_capture as fc  # noqa: E402  (the windowless GL context and the engine's set-up)

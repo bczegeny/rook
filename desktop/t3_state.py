@@ -284,6 +284,8 @@ def check():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
+        import desk  # Here only: another machine runs this file alone over SSH, with no desk beside it.
+        desk.refuse_real_state()
         check()
     else:  # Another machine runs this source over SSH: print what is in flight there, or null.
         print(json.dumps(read()))

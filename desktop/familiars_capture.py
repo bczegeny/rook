@@ -21,6 +21,9 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+if __name__ == "__main__" and sys.argv[1:2] in ([], ["check"], ["core"], ["seats"], ["haze"], ["planets"], ["visible"]):
+    import desk  # The checks refuse before overlay's import writes caches; the renders go on.
+    desk.refuse_real_state()
 import cairo  # noqa: E402
 import familiars as fm  # noqa: E402
 import overlay as ov  # noqa: E402
