@@ -699,7 +699,7 @@ def long_room(stage, n, seconds=8.0):
     st = stage
     lx, ly = fm.LOOP_BOX
     keep = [(-lx, -ly, lx, ly)] + ([(-st.hint[0], st.hint[1], st.hint[0], st.hint[2])] if st.hint else [])
-    worst = {"unnamed": 0, "over": -1e9, "loop": 1e9, "names": 1e9, "pull": 0.0}
+    worst = {"unnamed": 0, "over": -1e9, "loop": 1e9, "names": 1e9, "row": 1e9, "pull": 0.0}
     pulls = []
     for short in (False, True):
         flock = long_flock(stage, n, short=short)
@@ -722,6 +722,8 @@ def long_room(stage, n, seconds=8.0):
                 box = (x0, top, x1, top + 14.0 * st.name_scale)
                 worst["loop"] = min([worst["loop"]] + [fm._gap(box, k) for k in keep])
                 worst["names"] = min([worst["names"]] + [fm._gap(box, o) for o in boxes])
+                worst["row"] = min([worst["row"]] + [max(o[0] - box[2], box[0] - o[2]) for o in boxes
+                                                      if o[1] < box[3] and box[1] < o[3]])  # Names on one row.
                 boxes.append(box)
             for b in flock.bodies.values():  # Bodies and young: not the orbit's trace or an asking tether.
                 for slot, count in [(b.slot, len(b.grains))] + [(y.slot, len(y.grains)) for y in b.young if y.slot]:
@@ -766,7 +768,7 @@ def newborn_room(stage, n, way, seconds=3.5):
     """Over a birth, every frame: the least gap from the newborn's unfurled body (its lit grains' box) to any other
     body or young (theirs), and from its shown name to any other name; and whether it went gathered."""
     flock, b = newborn(stage, n, way)
-    body, names = 1e9, 1e9
+    body, names, leak = 1e9, 1e9, 0.0
     for f in range(round(seconds * FPS)):
         now = f / FPS
         flock.step(now)
@@ -788,7 +790,11 @@ def newborn_room(stage, n, way, seconds=3.5):
         boxes = {name: (x0, top, x1, top + 14.0 * ns) for name, x0, top, x1, a in shown_names(flock, now) if a > 0.01}
         if "Newborn" in boxes:
             names = min([names] + [fm._gap(boxes["Newborn"], v) for k, v in boxes.items() if k != "Newborn"])
-    return body, names, b.route is None
+        # Below its settled light or size (not drawn, still gathering off its strand or the loop, travelling
+        # gathered, or not yet unfurled), its name shows not at all.
+        if b.slot is None or now < b.born + 2.0 or b.gathered > 0.01 or b.last[3] < b.size(b.last[2]) - 1e-6:
+            leak = max([leak] + [a for name, *_, a in shown_names(flock, now) if name == "Newborn"])
+    return body, names, b.route is None, leak
 
 
 LANDED_NAMES = ["Docs Pass", "Voice Takes", "Installer", "Release Notes", "Parity Gate", "Herdr Pane Sync", "Pi Agent",
@@ -1151,26 +1157,53 @@ def check(timed=True):
     print(f"landed lines on the stage: {shown} of 19 show beside six bodies; least gap from a line to a grain, name, "
           f"detail line or another line {gap:.1f} px")
     ok &= shown == 19 and gap > 0.0
-    worst = [1e9, 1e9]
+    worst = [1e9, 1e9, 0.0]
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (3, 6, 10):
             for way in ("loop", "strand"):
-                body, names, held = newborn_room(stage, n, way)
-                worst = [min(worst[0], body), min(worst[1], names)]
+                body, names, held, leak = newborn_room(stage, n, way)
+                worst = [min(worst[0], body), min(worst[1], names), max(worst[2], leak)]
                 print(f"  birth from the {way} on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} "
                       f"threads: body {body:.0f} px, name {names:.0f} px from the others" +
                       (" (it went gathered)" if held else ""))
     print(f"births: least gap from a newborn's unfurled body to another body or young {worst[0]:.1f} px, from its "
-          f"shown name to another name {worst[1]:.1f} px")
-    ok &= worst[0] > 0.0 and worst[1] > 0.0
+          f"shown name to another name {worst[1]:.1f} px; its name's most alpha before its body settles "
+          f"{worst[2]:.3f} (0)")
+    ok &= worst[0] > 0.0 and worst[1] > 0.0 and worst[2] == 0.0
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (6, 10):
             w = long_room(stage, n)
             print(f"long names on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads: "
                   f"{w['unnamed']} settled bodies without a name; a name passes its room by {w['over']:.1f} px at most; "
-                  f"least gap to the loop or the hint {w['loop']:.1f} px; between names {w['names']:.1f} px; "
+                  f"least gap to the loop or the hint {w['loop']:.1f} px; between names {w['names']:.1f} px, on one row "
+                  f"{w['row']:.1f} px ({fm.NAME_SPACE * stage.name_scale:.1f}); "
                   f"pulled in {w['pull']:.1f} px more than with short names")
             ok &= w["unnamed"] == 0 and w["over"] <= 0.01 and w["loop"] > 0.0 and w["names"] > 0.0 and w["pull"] <= 0.5
+            ok &= w["row"] >= fm.NAME_SPACE * stage.name_scale - 0.5
+    for stage in (fm.OVERLAY, fm.COMPANION):  # Hovered, a cut name gives way to its detail; an uncut one stays.
+        for short in (False, True):
+            flock = long_flock(stage, 6, short=short)
+            b = flock.bodies["t3"]  # 200 characters: cut.
+            for f in range(-120, 60):
+                if f == 0:
+                    flock.hover("t3")
+                flock.step(f / FPS)
+                flock.rows(f / FPS)
+            now = 59 / FPS
+            ns = stage.name_scale
+            mine = [a for name, *_, a in shown_names(flock, now) if name == b.name]
+            lines = flock.details(now)
+            first = lines[0][2] - (4.0 * ns if lines and lines[0][5] != "c" else 0.0) if lines else None
+            top = b.last[1] + b.low + fm.NAME_GAP
+            where = "stage" if stage is fm.COMPANION else "main overlay"
+            if short:
+                print(f"hover on the {where}, whole name: name alpha {mine[0] if mine else 0.0:.2f}, detail "
+                      f"{first - top if first is not None else float('nan'):.1f} px under the name's top (16 x scale)")
+                ok &= bool(mine) and mine[0] > 0.2 and first is not None and abs(first - top - 16.0 * ns) <= 1.0
+            else:
+                print(f"hover on the {where}, cut name: name alpha {mine[0] if mine else 0.0:.2f} (0), detail's first "
+                      f"line {first - top if first is not None else float('nan'):.1f} px from the name's top (0)")
+                ok &= not mine and first is not None and abs(first - top) <= 1.0
     st = copy.deepcopy(fm.OVERLAY)  # A fresh main overlay: none of its seats solved yet.
     st._seats, st._boxes, st._rows, st._bottoms, st._under, st._next_rank = [], [], [], [], None, 0
     began = time.perf_counter()
