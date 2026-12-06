@@ -145,6 +145,7 @@ def call_streams(streams, own_pid=None):
                 "name": props.get("application.name"),
                 "pid": str(owner),
                 "binary": props.get("application.process.binary"),
+                "stream": stream.get("index"),  # A new call opens a new stream, so a released call ends with its own.
             })
     return callers
 
@@ -2818,8 +2819,8 @@ def _check():
             ]
             assert [c["pid"] for c in call_streams(sample_streams, own_pid=999)] == ["105", "106", "107"]
             assert call_streams(sample_streams, own_pid=105) == [
-                {"name": "Chromium", "pid": "106", "binary": "chromium"},
-                {"name": "MeetApp", "pid": "107", "binary": "meetapp"},
+                {"name": "Chromium", "pid": "106", "binary": "chromium", "stream": None},
+                {"name": "MeetApp", "pid": "107", "binary": "meetapp", "stream": None},
             ]
             # Verify macOS CoreAudio output selection skips virtual defaults (like BlackHole) when hardware output exists.
             mac_devs = [

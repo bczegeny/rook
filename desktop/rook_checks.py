@@ -4480,9 +4480,41 @@ def check_dark():
                     if str(command) in Path(f"/proc/{pid}/cmdline").read_text():
                         os.kill(pid, signal.SIGKILL)
             shutil.rmtree(scratch)
+    async def call_release():
+        """relay.py call muted releases the call on now. A new caller, a new call, or call back holds again."""
+        c = Companion.__new__(Companion)
+        c.__dict__.update(call_release=None, log=lambda event, **fields: None)
+        discord = {"name": "Chromium", "pid": "106", "binary": "chromium", "stream": 41}
+        zoom = {"name": "Zoom", "pid": "108", "binary": "zoom", "stream": 42}
+        reads = []
+
+        async def streams(timeout=None):
+            return reads[0]
+        c.microphone_streams = streams
+        reads[:] = [[]]
+        assert not (await c.call_request("muted"))["ok"] and c.call_release is None  # No call: nothing to release.
+        reads[:] = [None]
+        assert not (await c.call_request("muted"))["ok"] and c.call_release is None
+        reads[:] = [[discord]]
+        assert await c.microphone_busy() == [discord]  # Normal protection without a release.
+        assert (await c.call_request("muted"))["released"]
+        assert await c.microphone_busy() == [] and delivery("inbox", call=[]) == ("deliver", None)
+        reads[:] = [None]
+        assert await c.microphone_busy() is None and c.call_release  # An unknown read still holds, and ends nothing.
+        reads[:] = [[discord, zoom]]
+        assert await c.microphone_busy() == [zoom]  # A second app's call is not covered.
+        reads[:] = [[{**discord, "stream": 43}]]  # The same browser in a new call: a new stream holds again.
+        assert await c.microphone_busy() == [{**discord, "stream": 43}] and c.call_release is None
+        assert not (await c.call_request("status"))["released"]
+        reads[:] = [[discord]]
+        await c.call_request("muted")
+        assert (await c.call_request("status"))["released"]
+        assert not (await c.call_request("back"))["released"] and await c.microphone_busy() == [discord]
+
     asyncio.run(run())
     asyncio.run(held())
     asyncio.run(plugin_feed())
+    asyncio.run(call_release())
     print("Dark turn speech: all checks passed.")
 
 
