@@ -492,7 +492,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults):
+    for case in (check_hover_ends, check_faults, check_give_way):
         case()
     print("flights: ok")
 
@@ -526,6 +526,22 @@ def rects(sc, stage=None):
                                  in_game=False, details="", answer_open=False, caption_area=widget,
                                  _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
     return ov.Overlay._input_rects(stub)
+
+
+def check_give_way():
+    """Flights give way to the answer panel, and on the main overlay to a send fan, even one from a quiet turn."""
+    sc, clock, run = live()
+    opened(sc, clock, run)
+    sc.flights_panel = True
+    run(1.0)
+    assert not sc.flights.visible() and sc.flights.boxes == [], "the answer panel"
+    sc, clock, run = live(view="always")
+    run(1.0)
+    assert sc.home and sc.flights.visible()
+    feed(sc, {"state": "thinking"}, clock.t)  # A send as the turn starts: the fan anchors at the resting loop's height.
+    feed(sc, {"send": [{"id": "k0", "name": "Tech", "flight": "oak/t0", "outcome": "pending"}]}, clock.t)
+    run(1.0)
+    assert sc.dispatch.rest_anchor and sc.dispatch_active(clock.t) and not sc.flights.visible(), "a send fan"
 
 
 def check_faults():

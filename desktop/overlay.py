@@ -5216,7 +5216,8 @@ class FlightsState:
     def _fan_at_loop(scene, now):
         """A send fan shows at the resting loop's height (as on the companion stage), so a flight may be born from
         its strand. Where a turn takes the presence down (the main overlay), flights give way to the fan instead."""
-        return scene.dispatch_active(now) and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0
+        return (scene.flights_staged and scene.dispatch_active(now)
+                and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0)
 
     def _finish(self, fid, now, scene):
         if self.visible():
@@ -5283,8 +5284,8 @@ class FlightsState:
         out = (staged or hovered or (self.view == "always" and scene.game_origin is None)) and want is self.flock.stage
         # Only the GL dust frame draws flights: while Cairo draws the swarm (no GL, a flipbook pack, the reading surface,
         # a flight home after a drag) they ease out and then cost nothing.
-        give = not scene.dark and scene.view is None and scene.spring_gl and (
-            (scene.home and scene.form == "loop") or self._fan_at_loop(scene, now))
+        give = not scene.dark and scene.view is None and scene.spring_gl and not scene.flights_panel and (
+            (scene.home and scene.form == "loop" and not scene.dispatch_active(now)) or self._fan_at_loop(scene, now))
         if not self.flock.bodies and not (self.staged and self.flock.landed):
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
         if not give or scene.flights_hidden:
@@ -5486,6 +5487,7 @@ class Scene:
         self.flights = None  # The live threads around the loop (FlightsState), once a list comes and the view is on.
         self.flights_staged = False  # On the companion stage: set by the window.
         self.flights_hidden = False  # The overlay is hiding (dark, or a game without the game mode): set by the window.
+        self.flights_panel = False  # The answer panel is open or opening, which flights give way to: set by the window.
         # The media viewer's act, while it shows (see Portal), and how far its look has taken over the swarm's.
         self.view = None
         self.view_mix = 0.0
@@ -14169,6 +14171,7 @@ class Overlay(Gtk.Application):
             self._step_stage(now)
         self.scene.flights_staged = self.companion_stage is not None
         self.scene.flights_hidden = not show
+        self.scene.flights_panel = self.answer_open or self.answer_mix > 0 or self._stage_panel
         try:
             self.scene.step(now, self._held())
         except Exception as error:
