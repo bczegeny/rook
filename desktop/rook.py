@@ -3119,6 +3119,7 @@ class Companion:
         self.hush_paused = []
         self.back_at = 0.0  # When the last hold for the owner's absence ended, on the wall clock.
         self.last_key = 0.0  # When a key was last pressed on a keyboard Rook reads. 0 means none yet: the owner is away.
+        self.lock_read = None  # The platform's lock read in flight, with no Hyprland (a Mac).
         self.presence_saved = 0.0  # When presence.json was last written, on the monotonic clock.
         try:  # A key or request before a restart counts as if Rook had not stopped, but not one before the boot.
             seen = float(json.loads((STATE / "presence.json").read_text())["at"])
@@ -7026,10 +7027,17 @@ class Companion:
         socket gives no monitor list. With no Hyprland, the platform reads the lock itself: a Mac reads its session.
         A Mac's helper hears only the talk key, so each read there also counts any key press on the Mac as the owner's."""
         if not _desk.PLATFORM.supports_hyprland:
-            idle, locked = await asyncio.to_thread(
-                lambda: (_desk.PLATFORM.seconds_since_key(), _desk.PLATFORM.screen_locked()))
-            if idle is not None and idle >= 0 and time.monotonic() - idle > self.last_key:
-                self.last_key = time.monotonic() - idle
+            def read():  # The clock is read with the idle time, so a slow lock read does not move the key press.
+                idle = _desk.PLATFORM.seconds_since_key()
+                return time.monotonic(), idle, _desk.PLATFORM.screen_locked()
+            if self.lock_read is None or self.lock_read.done():  # One read at a time: a hung WindowServer holds one thread.
+                self.lock_read = asyncio.ensure_future(asyncio.to_thread(read))
+            try:
+                now, idle, locked = await asyncio.wait_for(asyncio.shield(self.lock_read), TURN_PROBE_SECONDS)
+            except TimeoutError:
+                return None
+            if idle is not None and idle >= 0 and now - idle > self.last_key:  # As on Linux, a key while locked counts.
+                self.last_key = now - idle
                 self.save_presence()
             return locked
         monitors = await self.hyprctl("monitors")

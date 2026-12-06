@@ -16340,7 +16340,7 @@ def check_desktop():
             loop=asyncio.get_running_loop(), game=game, session="s-desk",
             agent=SimpleNamespace(returncode=None, stdout=None), agent_name="claude",
             agent_deaths=[], fallback=None, agent_told=True, agent_note=None,
-            warming=False, warm_waits=0, pending_turns=set(), latest_turn=None,
+            warming=False, warm_waits=0, pending_turns=set(), latest_turn=None, lock_read=None,
             turn_spoken=[], turn_tools=[], turn_timing=None, pending_timing=None,
             scene_steps=0, held_note=None, spoke_at=None, playing=set(),
             silenced_at=None, silenced_turn=None, missed_events=0, fired=[],
@@ -16372,7 +16372,7 @@ def check_desktop():
 
     async def run_desktop_checks():
         global LOCK_CHECK, INPUT, TAP_SECONDS, HOTPLUG_SETTLE_SECONDS, HOTPLUG_RETRY_SECONDS, KEY_POLL_SECONDS
-        global list_devices, InputDevice, INBOX, MODEL_PREFERENCES, read_preferences, t3_server
+        global TURN_PROBE_SECONDS, list_devices, InputDevice, INBOX, MODEL_PREFERENCES, read_preferences, t3_server
         hypr = _HyprStandIn(rt / "hypr/desk/.socket.sock")
         wl = _WaylandStandIn(rt / "wl-check", ["win-narrow", "win-wide"])
         try:
@@ -16827,6 +16827,9 @@ def check_desktop():
                     lock_cfg.write_text(json.dumps({"rc": 0}))
                     lock_log.unlink(missing_ok=True)
                     reqs_before = len(hypr.requests)
+                    # Stand-in reads, so the check runs the same on a real Mac, where the frameworks load.
+                    _desk.PLATFORM.screen_locked = lambda: None
+                    _desk.PLATFORM.seconds_since_key = lambda: None
                     assert await c_lk.screen_locked() is None, "supports_hyprland=False: screen_locked must return None"
                     assert len(hypr.requests) == reqs_before and not lock_log.exists(), (
                         "supports_hyprland=False: screen_locked must not touch Hyprland socket or LOCK_CHECK"
@@ -16835,7 +16838,7 @@ def check_desktop():
                     for answer in (True, False):
                         _desk.PLATFORM.screen_locked = lambda answer=answer: answer
                         assert await c_lk.screen_locked() is answer, f"platform lock {answer} must reach Rook"
-                    del _desk.PLATFORM.screen_locked
+                    _desk.PLATFORM.screen_locked = lambda: None
                     assert len(hypr.requests) == reqs_before and not lock_log.exists()
                     # A key press anywhere on the Mac counts as the owner's at each lock read; an unread one changes nothing.
                     c_lk.last_key = 0.0
@@ -16844,7 +16847,24 @@ def check_desktop():
                     _desk.PLATFORM.seconds_since_key = lambda: 5.0
                     await c_lk.screen_locked()
                     assert abs(time.monotonic() - 5.0 - c_lk.last_key) < 1, "a Mac key press must move last_key"
-                    del _desk.PLATFORM.seconds_since_key
+                    # A key time older than last_key (no key since boot reads as the uptime), negative or NaN: no change.
+                    for idle in (6.0, 1e9, -1.0, float("nan")):
+                        kept = c_lk.last_key
+                        _desk.PLATFORM.seconds_since_key = lambda idle=idle: idle
+                        await c_lk.screen_locked()
+                        assert c_lk.last_key == kept, f"key time {idle} must leave last_key alone"
+                    # A hung read returns None after TURN_PROBE_SECONDS. A later read waits on it, not on a second thread.
+                    hung, release = [], threading.Event()
+                    _desk.PLATFORM.screen_locked = lambda: (hung.append(1), release.wait(5))[0]
+                    saved_probe, TURN_PROBE_SECONDS = TURN_PROBE_SECONDS, 0.05
+                    try:
+                        assert await c_lk.screen_locked() is None and await c_lk.screen_locked() is None
+                        assert hung == [1], f"one hung read must hold one thread, got {len(hung)}"
+                    finally:
+                        TURN_PROBE_SECONDS = saved_probe
+                        release.set()
+                    await c_lk.lock_read
+                    del _desk.PLATFORM.screen_locked, _desk.PLATFORM.seconds_since_key
                     c_lk.last_key = 0.0
                     # Active window: hyprctl() returns None immediately, touching neither socket nor CLI.
                     hypr.replies["activewindow"] = normal_win

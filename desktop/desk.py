@@ -910,10 +910,11 @@ def _session_locked(session):
 
 
 def _mac_session(keys):
-    """The current window server session's values for keys, as booleans, or None with no session (an ssh shell).
+    """The current window server session's values for keys, as booleans, or None with no session. Over ssh, with the
+    owner logged in at the screen, it still reads the console session.
     A key that is missing, or holds something other than a boolean or a number, is left out."""
     import ctypes
-    from ctypes import byref, c_bool, c_char_p, c_int64, c_long, c_uint32, c_ulong, c_void_p
+    from ctypes import byref, c_char_p, c_int64, c_long, c_uint8, c_uint32, c_ulong, c_void_p
     cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     cg.CGSessionCopyCurrentDictionary.argtypes = []
@@ -927,11 +928,11 @@ def _mac_session(keys):
     cf.CFBooleanGetTypeID.argtypes = []
     cf.CFBooleanGetTypeID.restype = c_ulong
     cf.CFBooleanGetValue.argtypes = [c_void_p]
-    cf.CFBooleanGetValue.restype = c_bool
+    cf.CFBooleanGetValue.restype = c_uint8  # Apple's Boolean is an unsigned char.
     cf.CFNumberGetTypeID.argtypes = []
     cf.CFNumberGetTypeID.restype = c_ulong
     cf.CFNumberGetValue.argtypes = [c_void_p, c_long, c_void_p]
-    cf.CFNumberGetValue.restype = c_bool
+    cf.CFNumberGetValue.restype = c_uint8  # Apple's Boolean is an unsigned char.
     cf.CFRelease.argtypes = [c_void_p]
     cf.CFRelease.restype = None
     info = cg.CGSessionCopyCurrentDictionary()  # The Copy rule: released below.
@@ -1036,7 +1037,8 @@ class _Mac(_Linux):
             return None
 
     def seconds_since_key(self):
-        """Seconds since any key press on this Mac, read from the HID system state, or None when it cannot be read."""
+        """Seconds since any key press on this Mac, read from the HID system state, or None when it cannot be read.
+        Only hardware keys count, not keys sent by remote control. With none since boot, it is about the uptime."""
         try:
             import ctypes
             cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
@@ -2177,12 +2179,26 @@ def _check():
             }
             assert mac.stage_command() is None
             assert not mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() == []
-            # The Mac lock read: None off a Mac (no frameworks) and with no session; True when locked or switched away.
-            assert IS_MAC or (mac.screen_locked() is None and mac.seconds_since_key() is None)
-            assert _session_locked(None) is None and _session_locked({}) is False
-            assert _session_locked({_SESSION_LOCKED: True, _SESSION_ON_CONSOLE: True}) is True
-            assert _session_locked({_SESSION_LOCKED: False, _SESSION_ON_CONSOLE: True}) is False
-            assert _session_locked({_SESSION_ON_CONSOLE: False}) is True
+            # The Mac lock read through a stand-in session: locked, unlocked, another user in front, no session, and a
+            # failed load. Missing keys read as unlocked. Off a Mac the key time cannot be read.
+            orig_session = _mac_session
+
+            def failing(error):
+                def read(keys):
+                    raise error()
+                return read
+            try:
+                for session, want in (({_SESSION_LOCKED: True, _SESSION_ON_CONSOLE: True}, True),
+                                      ({_SESSION_LOCKED: False, _SESSION_ON_CONSOLE: True}, False),
+                                      ({_SESSION_ON_CONSOLE: False}, True), ({}, False), (None, None)):
+                    globals()["_mac_session"] = lambda keys, session=session: session
+                    assert mac.screen_locked() is want, (session, want)
+                for error in (OSError, AttributeError):
+                    globals()["_mac_session"] = failing(error)
+                    assert mac.screen_locked() is None, error
+            finally:
+                globals()["_mac_session"] = orig_session
+            assert IS_MAC or mac.seconds_since_key() is None
             # Verify macOS microphone_busy matches Linux caller-dict / None-on-error contract and ROOK_MIC_IGNORE.
             orig_mic, orig_cam = _mac_mic_apps, _mac_camera_active
             try:
