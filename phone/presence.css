@@ -29,12 +29,23 @@ html, body {
   text-shadow: 0 0 4px rgb(9 12 26 / 0.95), 0 0 10px rgb(9 12 26 / 0.9);
 }
 
+/* Each page, and the box that measures them, keeps its own height and the plate's room at both sides. */
 #caption > div {
   grid-area: 1 / 1;
+  align-self: start;
+  padding-inline: 11px;
 }
 
 #caption span span {
   position: relative;
+}
+
+#caption .plate {
+  display: inline-block;
+}
+
+#caption .plate:empty {
+  display: none;
 }
 
 #caption .plate + span {
@@ -46,12 +57,16 @@ html, body {
     text-shadow: none;
   }
 
+  /* A line is as tall as its plate before the plate shows, so no line moves when its first word comes in. */
+  #caption > div > div {
+    line-height: calc(1.35em + 12px);
+  }
+
   #caption .plate {
+    line-height: 1.35;
     padding: 6px 11px;
     margin-inline: -11px;
     border-radius: 8px;
     background: rgb(54 54 54 / 0.94);
-    -webkit-box-decoration-break: clone;
-    box-decoration-break: clone;
   }
 }

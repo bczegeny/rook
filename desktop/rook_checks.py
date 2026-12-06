@@ -5473,9 +5473,11 @@ def check_speech():
             speech.prompted = before
         assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
         # On a Mac, RookHelper's pipe gets each caption and level as one line for its presence page. Linux: no line.
-        # A broken pipe never raises into show().
-        piped = []
-        c.mac_helper = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=piped.append, is_closing=lambda: False))
+        # A broken pipe never raises into show(). A missing, closing or full pipe gets no line and no error.
+        piped, buffered = [], [0]
+        transport = SimpleNamespace(get_write_buffer_size=lambda: buffered[0], get_write_buffer_limits=lambda: (16, 64))
+        c.mac_helper = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=piped.append, is_closing=lambda: False,
+                                                                              transport=transport))
         was_mac = _desk.IS_MAC
         try:
             _desk.IS_MAC = False
@@ -5488,6 +5490,16 @@ def check_speech():
             assert [json.loads(line) for line in piped] == [{"event": "caption", "caption": "Here it is.", "seconds": 1.2},
                                                             {"event": "level", "level": 0.3},
                                                             {"event": "caption", "caption": ""}], piped
+            buffered[0] = 65
+            Companion.show(c, None, caption="Too full.", seconds=1.0)
+            buffered[0] = 0
+            c.mac_helper.stdin.is_closing = lambda: True
+            Companion.show(c, None, caption="Closing.", seconds=1.0)
+            stdin, c.mac_helper.stdin = c.mac_helper.stdin, None
+            Companion.show(c, None, level=0.2)
+            c.mac_helper.stdin = stdin
+            stdin.is_closing = lambda: False
+            assert len(piped) == 3, piped
 
             def broken(_):
                 raise BrokenPipeError

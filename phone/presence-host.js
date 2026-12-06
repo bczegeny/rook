@@ -35,15 +35,33 @@
   let frameAt = null;
 
   function pagesOf(words, box) {
-    // Pages of at most two lines. A page ends at the last clause break in the second half of what fits, and a short
-    // last page moves the break back, so no page holds a word or two alone.
+    // Pages of at most two lines, each page a list of its lines. A page ends at the last clause break in the second
+    // half of what fits, and a short last page moves the break back, so no page holds a word or two alone. The box
+    // keeps the plate's room at both sides, so a line with its plate fits the caption's width.
     const lines = parseFloat(getComputedStyle(box).lineHeight);
     const fits = (part) => { box.textContent = part.join(" "); return box.offsetHeight <= 2 * lines + 1; };
     const clause = (w) => /[,;:]$|^[-–—]$/.test(w);
     const len = (part) => part.join(" ").length;
+    const linesOf = (part) => {
+      box.replaceChildren(...part.flatMap((w, k) => {
+        const span = document.createElement("span");
+        span.textContent = w;
+        return k ? [" ", span] : [span];
+      }));
+      const out = [];
+      let top = null;
+      for (const span of box.children) {
+        if (span.offsetTop !== top) {
+          top = span.offsetTop;
+          out.push([]);
+        }
+        out.at(-1).push(span.textContent);
+      }
+      return out;
+    };
     const pages = [];
     while (words.length) {
-      if (fits(words)) { pages.push(words); break; }
+      if (fits(words)) { pages.push(linesOf(words)); break; }
       let n = 1;
       while (n + 1 < words.length && fits(words.slice(0, n + 1))) n++;
       let cut = n;
@@ -57,7 +75,7 @@
         }
         cut = early;
       }
-      pages.push(words.slice(0, cut));
+      pages.push(linesOf(words.slice(0, cut)));
       words = words.slice(cut);
     }
     box.textContent = "";
@@ -65,7 +83,7 @@
   }
 
   function newCaption(text, seconds) {
-    if (typeof seconds !== "number" || seconds <= 0) seconds = text.length * SECONDS_PER_CHAR;
+    if (!Number.isFinite(seconds) || seconds <= 0) seconds = text.length * SECONDS_PER_CHAR;
     const root = document.getElementById("caption");
     const box = root.appendChild(document.createElement("div"));
     box.style.visibility = "hidden";
@@ -78,19 +96,25 @@
     const total = words.reduce((sum, w) => sum + weight(w), 0);
     let at = 0;
     const pages = sentences.filter((s) => s.length).flatMap((s) => pagesOf(s, box)).map((page) => {
+      // A page starts unseen. Each line is a block of its own with its own plate, so plates never overlap and a
+      // word never changes line as its plate grows.
       const el = root.appendChild(document.createElement("div"));
-      const said = el.appendChild(document.createElement("span"));
-      const unsaid = el.appendChild(document.createElement("span"));
-      said.className = "plate";
-      const timed = page.map((w) => {
-        const span = document.createElement("span");
-        span.textContent = w;
-        unsaid.append(span, " ");
-        const word = { span, at: (seconds * at) / total };
-        at += weight(w);
-        return word;
+      el.style.opacity = 0;
+      const timed = page.flatMap((line) => {
+        const row = el.appendChild(document.createElement("div"));
+        const said = row.appendChild(document.createElement("span"));
+        const unsaid = row.appendChild(document.createElement("span"));
+        said.className = "plate";
+        return line.map((w, k) => {
+          const span = document.createElement("span");
+          span.textContent = w;
+          unsaid.append(...(k ? [" "] : []), span);
+          const word = { span, said, at: (seconds * at) / total, done: false };
+          at += weight(w);
+          return word;
+        });
       });
-      return { el, said, words: timed, first: timed[0].at, fadeAt: Infinity, fadeFor: SENTENCE_OUT };
+      return { el, words: timed, first: timed[0].at, fadeAt: Infinity, fadeFor: SENTENCE_OUT, opacity: 0 };
     });
     box.remove();
     for (let i = 1; i < pages.length; i++) {
@@ -126,13 +150,16 @@
       const alpha = now < c.fadeAt ? 1 : easeAway((now - c.fadeAt) / c.fadeFor);
       for (const page of c.pages) {
         const out = c.clock < page.first ? 0 : easeAway((c.clock - page.fadeAt) / page.fadeFor);
-        page.el.style.opacity = out * alpha;
+        if (out * alpha !== page.opacity) page.el.style.opacity = page.opacity = out * alpha;
+        if (!page.opacity) continue;  // Unseen: not started yet, or faded out. Its words wait.
         for (const word of page.words) {
+          if (word.done) continue;
           const e = easeOut((c.clock - word.at) / WORD_IN);
           if (e <= 0) break;
-          if (word.span.parentNode !== page.said) page.said.append(...(page.said.firstChild ? [" "] : []), word.span);
+          if (word.span.parentNode !== word.said) word.said.append(...(word.said.firstChild ? [" "] : []), word.span);
           word.span.style.opacity = e;
           word.span.style.top = `${WORD_RISE * (1 - e)}px`;
+          word.done = e >= 1;
         }
       }
     }
@@ -152,7 +179,7 @@
       if (showing.length) captions.at(-1).clock = -BLINK;  // The new first word waits until the old caption has nearly gone.
     } else if (typeof data.caption === "string") {
       for (const c of captions) c.ended = true;
-    } else if (typeof data.seconds_left === "number" && typeof data.seconds === "number" && captions.length
+    } else if (Number.isFinite(data.seconds_left) && Number.isFinite(data.seconds) && captions.length
                && !captions.at(-1).ended) {
       const c = captions.at(-1);  // The voice's real length: the words follow the voice from here.
       c.speed = c.seconds / Math.max(data.seconds, 0.1);

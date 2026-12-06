@@ -3333,7 +3333,12 @@ class Companion:
                     self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
             send(self.overlay, payload)
         helper = getattr(self, "mac_helper", None)
-        if _desk.IS_MAC and helper and helper.returncode is None and not helper.stdin.is_closing():
+        pipe = helper.stdin if helper and helper.returncode is None else None
+        # A helper that stops reading fills the pipe. Above asyncio's own high-water mark the line is skipped. A skipped
+        # level is harmless. A skipped caption leaves the panel without that piece's words, or a cleared one on screen
+        # until the next caption or the listening state.
+        if (_desk.IS_MAC and pipe and not pipe.is_closing()
+                and pipe.transport.get_write_buffer_size() <= pipe.transport.get_write_buffer_limits()[1]):
             # The Mac panel has no overlay: RookHelper passes these lines to its presence page.
             shown = {key: fields[key] for key in ("caption", "seconds", "seconds_left") if key in fields}
             try:
