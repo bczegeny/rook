@@ -664,6 +664,56 @@ def birth_room(seconds=4.0):
     return gap, leak
 
 
+def newborn(stage, n, way, measure=None):
+    """n - 1 threads of LAYOUT seated on stage, and a new one born at 0 from the loop (way "loop") or from a send
+    strand's far end right of the loop ("strand")."""
+    flock = layout_flock(n - 1, stage, measure=measure)
+    for f in range(-120, 0):
+        flock.step(f / FPS)
+        flock.rows(f / FPS)
+    b = flock.add("nb", "Newborn", "neon", 0.0)
+    if measure:
+        b.name_half = measure(b.name) / 2.0
+    if way == "loop":
+        lx, ly = fm.loop_point(flock, *b.home(0.0)[:2])
+        d = math.hypot(lx, ly) or 1.0
+        b.origin, b.back = (lx, ly), (-lx / d, -ly / d)
+    else:
+        b.origin, b.back = ((168.0, -4.0) if stage.rings else (230.0, 30.0)), (-1.0, 0.0)
+    return flock, b
+
+
+def newborn_room(stage, n, way, seconds=3.5):
+    """Over a birth, every frame: the least gap from the newborn's unfurled body (its lit grains' box) to any other
+    body or young (theirs), and from its shown name to any other name; and whether it went gathered."""
+    flock, b = newborn(stage, n, way)
+    body, names = 1e9, 1e9
+    for f in range(round(seconds * FPS)):
+        now = f / FPS
+        flock.step(now)
+        rows = flock.rows(now)
+
+        def box(slot, count):
+            pts = [(rows[i * 11], rows[i * 11 + 1]) for i in fm.slot_range(slot, count) if rows[i * 11 + 2] > 0.02]
+            return (min(x for x, _ in pts), min(y for _, y in pts), max(x for x, _ in pts),
+                    max(y for _, y in pts)) if pts else None
+
+        if b.slot is not None and b.gathered < 0.01 and (mine := box(b.slot, len(b.grains))):
+            for o in flock.bodies.values():
+                if o is not b and o.slot is not None:
+                    for slot, count in [(o.slot, len(o.grains))] + [(y.slot, len(y.grains)) for y in o.young
+                                                                     if y.slot is not None]:
+                        if (other := box(slot, count)):
+                            body = min(body, fm._gap(mine, other))
+        shown = flock.names(now)
+        ns = flock.stage.name_scale
+        boxes = {name: (x - flock.measure(name) / 2, top, x + flock.measure(name) / 2, top + 14.0 * ns)
+                 for name, x, top, a, _, _ in shown if a > 0.01}
+        if "Newborn" in boxes:
+            names = min([names] + [fm._gap(boxes["Newborn"], v) for k, v in boxes.items() if k != "Newborn"])
+    return body, names, b.route is None
+
+
 LANDED_NAMES = ["Docs Pass", "Voice Takes", "Installer", "Release Notes", "Parity Gate", "Herdr Pane Sync", "Pi Agent",
                 "Phone App", "Wake Word", "Memory Prune", "Talk Keys", "Neon Review", "Landing Page Copy", "Feed",
                 "Tailscale Check", "Lettering", "Night Volume", "Restart Report", "Grain Budget", "Seat Solver"]
@@ -894,6 +944,36 @@ def v4(out):
     _page(shots, os.path.join(out, "v4-15.png"), MAIN_W + 24)
 
 
+def v5(out):
+    """The v5 birth strips: a birth from the loop among five seated threads on the main overlay, and from a strand
+    beside five on the stage, six frames each."""
+    W, H = ov.COMPANION_STAGE
+    for name, stage, way, size in (("main", fm.OVERLAY, "loop", (MAIN_W, MAIN_H)), ("stage", fm.COMPANION, "strand", (W, H))):
+        frames = []
+        for t in (0.3, 1.2, 1.6, 2.0, 2.4, 3.2):
+            if stage is fm.OVERLAY:
+                cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+            else:
+                cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
+                cam.name_grow = fm.COMPANION.name_scale
+            flock, b = newborn(stage, 6, way, measure=cam.measure)
+            flock.measure_label = cam.measure_label
+            sc = new_scene(size[0] / (1.0 if stage is fm.OVERLAY else ov.COMPANION_SCALE))
+            for f in range(-120, round(t * FPS) + 1):
+                now = f / FPS
+                if now >= 0.0:
+                    flock.step(now)
+                    flock.rows(now)
+                    flock.landed_lines(now)
+                sc.step(now)
+            frames.append(cam.frame(sc, flock, t, extra_names=[HINT] if flock.stage.hint else ()))
+            cam.close()
+        how = "gathered, small and dim, as no clear way" if b.route is None else "on a way clear of the seated bodies, as one"
+        _page([(f"Newborn born from the {way} beside five seated threads on the {'main overlay' if name == 'main' else 'stage'}"
+                f": it travels {how} exists; its name holds until clear (0.3, 1.2, 1.6, 2.0, 2.4, 3.2 s)",
+                _tiles(frames, 2))], os.path.join(out, f"v5-birth-{name}.png"), 2 * frames[0].get_width() + 36)
+
+
 def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
@@ -965,6 +1045,18 @@ def check(timed=True):
     print(f"landed lines on the stage: {shown} of 19 show beside six bodies; least gap from a line to a grain, name, "
           f"detail line or another line {gap:.1f} px")
     ok &= shown == 19 and gap > 0.0
+    worst = [1e9, 1e9]
+    for stage in (fm.OVERLAY, fm.COMPANION):
+        for n in (3, 6, 10):
+            for way in ("loop", "strand"):
+                body, names, held = newborn_room(stage, n, way)
+                worst = [min(worst[0], body), min(worst[1], names)]
+                print(f"  birth from the {way} on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} "
+                      f"threads: body {body:.0f} px, name {names:.0f} px from the others" +
+                      (" (it went gathered)" if held else ""))
+    print(f"births: least gap from a newborn's unfurled body to another body or young {worst[0]:.1f} px, from its "
+          f"shown name to another name {worst[1]:.1f} px")
+    ok &= worst[0] > 0.0 and worst[1] > 0.0
     gap, leak = birth_room()
     print(f"birth round the loop: least gap from the new body to the loop's box {gap:.0f} px (20); its name shows "
           f"{leak:.2f} at most while it meets the loop or the hint (0)")
@@ -1053,6 +1145,8 @@ if __name__ == "__main__":
                 print(n, "threads:", flock.pool.total(), "grains in use")
         elif mode == "v4":
             v4(out)
+        elif mode == "v5":
+            v5(out)
         elif mode == "young":
             young_still(out)
         elif mode == "landed":
