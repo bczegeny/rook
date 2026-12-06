@@ -364,10 +364,10 @@ def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
     """One family on its own, settled and working (or asking), with its young: (image, body centre in pixels)."""
     W, H = round(300 * scale), round(170 * scale)
     cam = Camera(W, H, scale, W / 2 / scale - 420.0, H / 2 / scale - 14)  # The presence sits far off the frame.
-    st = fm.Stage(rx=420.0 / math.sin(float(os.environ.get('FAM_SEAT', '0.9'))), ry=0.0, cy=0.0, size=fm.OVERLAY.size, name_scale=1.0,
+    st = fm.Stage(rx=420.0 / math.sin(0.9), ry=0.0, cy=0.0, size=fm.OVERLAY.size, name_scale=1.0,
                   grains=fm.OVERLAY.grains, grain_rad=fm.OVERLAY.grain_rad, stands=True)
     flock = fm.Familiars(st, loop_y=0.0, measure=cam.measure)
-    flock.add("x", NAMES[fam], fam, -30.0, seat=float(os.environ.get("FAM_SEAT", "0.9")))
+    flock.add("x", NAMES[fam], fam, -30.0, seat=0.9)
     for c in range(moons):
         flock.spawn("x", f"c{c}", -20.0 + c)
     if ask:
@@ -376,9 +376,8 @@ def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
     sc.handle({"state": "hidden"}, 0.0)
     for f in range(-60, round(t * FPS)):
         flock.step(f / FPS)
-    seat = float(os.environ.get("FAM_SEAT", "0.9"))
     for b in flock.bodies.values():
-        b.theta = b.seat = b.seat_from = seat
+        b.theta = b.seat = b.seat_from = 0.9
     flock.rows(t)
     sc.step(t)
     image = cam.frame(sc, flock, t)
@@ -779,6 +778,36 @@ def landed_still(out):
     _page(panels, os.path.join(out, "v4-landed.png"), W)
 
 
+def young_still(out):
+    """v4-young.png: each family working and asking with three young, at the main overlay's size: 1:1, then 4x
+    nearest-neighbour crops. The loop is far to the left, so the young trail right."""
+    fams = (("opus", "Bell"), ("sol", "Star"), ("herdr", "Pod"), ("neon", "Whorl"))
+    crop, k = (132, 70), 4
+    panels = []
+    for fam, label in fams:
+        shots = [family_still(fam, out, moons=3, ask=ask) for ask in (False, True)]
+        row = cairo.ImageSurface(cairo.FORMAT_RGB24, 2 * 300 + 2 * k * crop[0] + 3 * 12, k * crop[1])
+        cr = cairo.Context(row)
+        x = 0
+        for img, _ in shots:
+            cr.set_source_surface(img, x, (row.get_height() - img.get_height()) / 2)
+            cr.paint()
+            x += 300 + 12
+        for img, (bx, by) in shots:
+            cr.save()
+            cr.rectangle(x, 0, k * crop[0], k * crop[1])
+            cr.clip()
+            cr.translate(x, 0)
+            cr.scale(k, k)
+            cr.set_source_surface(img, -(bx + 44 - crop[0] / 2), -(by + 2 - crop[1] / 2))
+            cr.get_source().set_filter(cairo.FILTER_NEAREST)
+            cr.paint()
+            cr.restore()
+            x += k * crop[0] + 12
+        panels.append((f"The {label} with three young: working, then asking, at 1:1; the same at 4x", row))
+    _page(panels, os.path.join(out, "v4-young.png"), panels[0][1].get_width() + 24)
+
+
 def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
@@ -929,6 +958,8 @@ if __name__ == "__main__":
                 img, flock = layout_still(n, out)
                 img.write_to_png(os.path.join(out, f"layout-{n}.png"))
                 print(n, "threads:", flock.pool.total(), "grains in use")
+        elif mode == "young":
+            young_still(out)
         elif mode == "landed":
             landed_still(out)
         elif mode == "sheet":

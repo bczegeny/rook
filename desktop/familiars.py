@@ -601,21 +601,21 @@ def _apart(boxes):
 
 
 def _group_box(tall, side):
-    """The boxes about a parent's centre that it with its young on their arc, and its asking row of three (on side),
+    """The boxes about a parent's centre that it with a trail of three young (on side), and its asking row of three,
     can take for any family standing tall px, with DRIFT all round: ((x0, y0, x1, y1), row box)."""
     x0 = y0 = rx = 1e9
     x1 = y1 = ry = -1e9
     for plan in PLANS:
         hw, top, bottom, dcy, dr, height = extent(plan)
         s = tall / height
-        dcy_, R, widest = young_arc(plan)
-        yr = YOUNG * max(hw, (bottom - top) / 2.0)
-        reach_x = R * sin(min(widest, math.pi / 2)) + yr
+        out, up = trail_reach(plan, 3, s)
         row = hw + (3.0 + 3.0 * 3.0) / s + 6.0 * YOUNG * hw  # Three young in a row, 3 px apart.
-        x0, x1 = min(x0, -reach_x * s), max(x1, reach_x * s)
+        x0, x1 = min(x0, -max(hw, reach(plan)) * s), max(x1, out)
         rx, ry = min(rx, -row * s), max(ry, row * s)
-        y0 = min(y0, (dcy_ - R - yr) * s)
+        y0 = min(y0, -reach(plan) * s, up)
         y1 = max(y1, bottom * s)
+    if side < 0:
+        x0, x1 = -x1, -x0
     yr_ = YOUNG * max(extent(p)[0] for p in PLANS) * tall / min(extent(p)[5] for p in PLANS)
     row = (0.0, -yr_, ry, yr_) if side > 0 else (rx, -yr_, 0.0, yr_)
     return (x0 - DRIFT, y0 - DRIFT, x1 + DRIFT, y1 + DRIFT), tuple(v + d for v, d in zip(row, (-DRIFT, -DRIFT, DRIFT,
@@ -685,12 +685,12 @@ FIL = 36  # Grains in an asking filament.
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Young:
-    __slots__ = ("cid", "born", "gone", "angle", "speed", "slot", "grains", "hair", "nh", "seed")
+    __slots__ = ("cid", "born", "gone", "place", "speed", "slot", "grains", "hair", "nh", "seed")
 
     def __init__(self, cid, born, k, seed):
         self.cid, self.born, self.gone, self.seed = cid, born, None, seed
         r = random.Random(seed)
-        self.angle = None  # Its place on its parent's upper arc, from straight up; step() eases it to its share.
+        self.place = None  # Its place in its parent's trail, 0 nearest; step() eases it to its share.
         self.speed = (0.5 + 0.18 * r.random()) * (1 if k % 2 == 0 else -1)
         self.slot = self.hair = None
         self.nh = 0  # Its hair's grains: the budget's count when it took its slots.
@@ -891,24 +891,28 @@ class Body:
         return out
 
 
-def young_arc(plan):
-    """(dome centre y, ring radius, widest angle) of the young's arc about a parent, per unit of its size. The young sit
-    1.6 dome radii out, on the upper three quarters of the circle at most, and never lower than the body's own bottom,
-    so a young never hangs below its parent or meets its name."""
+def young_trail(plan, place, s, side=1.0):
+    """Where a working young sits about its parent's centre, (x, y) in px, at its place in the trail (0 nearest, eased
+    between whole places) for a parent of size s: on the side away from the loop, each one further out and a little
+    higher than the last, in a zigzag, from just over the parent's mid-height up. side runs from -1 (left) to 1; in
+    between, the trail swings over the parent's top."""
     hw, top, bottom, dcy, dr, _ = extent(plan)
-    yh = YOUNG * (bottom - top) / 2.0
-    R = max(1.6 * dr, dr + YOUNG * max(hw, (bottom - top) / 2.0) + 0.1)
-    return dcy, R, min(0.75 * math.pi, math.acos(max(-1.0, min(1.0, (dcy + yh - bottom) / R))))
+    yw = YOUNG * hw * s
+    x = hw * s + 4.0 + yw + place * (2.0 * yw + 6.0)
+    y = -hw * s * (0.1 + 0.12 * place + 0.22 * (0.5 - 0.5 * cos(math.pi * place)))
+    if side != 1.0:
+        dy0 = dcy * s
+        phi, r = math.atan2(x, dy0 - y) * side, math.hypot(x, y - dy0)
+        x, y = r * sin(phi), dy0 - r * cos(phi)
+    return x, y
 
 
-def young_angle(b, k, n, ask):
-    """Where the k-th of n young sits on its parent's upper arc, from straight up: spread evenly, all swinging slowly
-    together along the arc (still while it asks), each its own little way, never past the arc's ends."""
-    widest = young_arc(b.plan)[2]
-    step = 2.0 * widest / (n + 1)
-    a = -widest + step * (k + 1) + (0.45 * step * sin(TAU * b.phase / 13.0) + 0.06 * sin(0.5 * b.phase + 1.7 * k)) * (
-        1.0 - ask)
-    return max(-widest, min(widest, a))
+def trail_reach(plan, n, s):
+    """How far a trail of n young reaches out from its parent's centre, and how high (px, negative up)."""
+    hw, top, bottom = extent(plan)[:3]
+    yr = YOUNG * max(hw, (bottom - top) / 2.0) * s
+    spots = [young_trail(plan, k, s) for k in range(n)] or [(0.0, 0.0)]
+    return max(x for x, _ in spots) + yr + 2.0, min(y for _, y in spots) - yr - 2.0  # 2 px of drift.
 
 
 def to_loop_yaw(theta, x):
@@ -1149,8 +1153,7 @@ class Familiars:
             b.theta = b.seat_from + (b.seat - b.seat_from) * k
             live = [y for y in b.young if y.gone is None]
             for k, y in enumerate(live):
-                want = young_angle(b, k, len(live), ask)
-                y.angle = want if y.angle is None else y.angle + (want - y.angle) * (1.0 - math.exp(-dt / 0.8))
+                y.place = k if y.place is None else y.place + (k - y.place) * (1.0 - math.exp(-dt / 0.8))
             at = b.place(now)  # Once per body and frame.
             want = 0.0 if self._on_loop(b, now, at) else 1.0
             if b.name_at is None:
@@ -1461,25 +1464,24 @@ class Familiars:
         out = []
         bud = smoother(t / 1.35)
         home = 0.0 if yg.gone is None else smoother((now - yg.gone) / 0.85)
-        hw, top, bottom, _, dr, _ = extent(b.plan)
-        dcy, R, _ = young_arc(b.plan)
+        hw, top, bottom, dcy, dr, _ = extent(b.plan)
         s_full = bsize * YOUNG
         dy0 = dcy * bsize  # The dome's centre below the body's.
-        ang = yg.angle if yg.angle is not None else young_angle(b, k, len(live), ask)
-        # Working, it sits on its parent's upper arc.
-        ox, oy, oz = R * bsize * sin(ang), dy0 - R * bsize * cos(ang), 0.0
-        # Asking, the young hang still in one row on the side away from the loop, at the body's mid-height, 3 px
-        # apart. They swing over the top to get there, never across the parent or below it.
-        g = b.gather(now)
+        place = yg.place if yg.place is not None else k
+        # Working, the young trail on the side away from the loop (see young_trail), drifting slowly. A body on the
+        # orbit that passes the loop's middle swings its trail over its top to the other side.
         side = 1.0 if bx >= 0.0 else -1.0
+        swing = side * smoother(min(1.0, abs(bx) / 40.0))
+        drift = 0.08 * hw * bsize * (1.0 - ask)
+        ph = TAU * b.phase / 11.0 + 1.7 * place
+        ox, oy = young_trail(b.plan, place, bsize, swing)
+        ox, oy, oz = ox + drift * sin(ph), oy + drift * sin(0.77 * ph + 1.3), 0.0
+        # Asking, they go still in one level row on the same side, at the body's mid-height, 3 px apart.
+        g = b.gather(now)
         yw = hw * s_full
         if g > 0.0:
-            row_x, row_y = side * (hw * bsize + 3.0 + yw + k * (2.0 * yw + 3.0)), 0.0
-            a0, r0 = math.atan2(ox, dy0 - oy), math.hypot(ox, oy - dy0)
-            a1, r1 = math.atan2(row_x, dy0 - row_y), math.hypot(row_x, row_y - dy0)
-            a = a0 + ((a1 - a0 + math.pi) % TAU - math.pi) * g
-            r = r0 + (r1 - r0) * g
-            ox, oy = r * sin(a), dy0 - r * cos(a)
+            row_x = side * (hw * bsize + 3.0 + yw + place * (2.0 * yw + 3.0))
+            ox, oy = ox + (row_x - ox) * g, oy * (1.0 - g)
         cx, cy = bx + ox, by + oy
         s = s_full * (0.55 + 0.45 * bud) * (1.0 - 0.45 * home)
         m = _mul(_rz(0.3 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(0.4), _ry(0.6 * b.phase + yg.seed)))
@@ -1487,15 +1489,25 @@ class Familiars:
             m = _mul(_rz(0.25 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(-0.32), _ry(0.35 * sin(0.4 * b.phase + yg.seed))))
         depth = 0.82 + 0.18 * oz
         pts = self._shape(yg.grains, m, m, table, cx, cy, s, light * depth, self.stage.grain_rad * 0.95)
-        # The hair of dust from the parent's dome to the young; asking, a short curved hair from the one before it.
+        # A short curved hair of dust from the one before it in the trail (the parent's rim for the first). It buds
+        # off the parent's rim, and goes home the same way.
         dx, dy = cx - bx, cy - (by + dy0)
         d = math.hypot(dx, dy) or 1.0
         ux, uy = dx / d, dy / d
-        p0 = (bx + ux * dr * bsize * 0.9, by + dy0 + uy * dr * bsize * 0.9)
-        if g > 0.0:
-            cx0 = bx + side * hw * bsize * 0.9 if k == 0 else bx + side * (hw * bsize + 3.0 + yw + (k - 1) * (
-                2.0 * yw + 3.0) + 0.9 * yw)
-            p0 = (p0[0] + (cx0 - p0[0]) * g, p0[1] + (by - p0[1]) * g)
+        root = (bx + ux * dr * bsize * 0.9, by + dy0 + uy * dr * bsize * 0.9)
+        if place > 0.5:
+            px, py = young_trail(b.plan, place - 1.0, bsize, swing)
+            if g > 0.0:
+                px, py = px + (side * (hw * bsize + 3.0 + yw + (place - 1.0) * (2.0 * yw + 3.0)) - px) * g, py * (1.0 - g)
+            qx, qy = cx - (bx + px), cy - (by + py)
+            q = math.hypot(qx, qy) or 1.0
+            p0 = (bx + px + qx / q * 0.9 * yw, by + py + qy / q * 0.9 * yw)
+        else:
+            p0 = root
+            if g > 0.0:
+                p0 = (p0[0] + (bx + side * hw * bsize * 0.9 - p0[0]) * g, p0[1] + (by - p0[1]) * g)
+        grown = bud * (1.0 - home)
+        p0 = (root[0] + (p0[0] - root[0]) * grown, root[1] + (p0[1] - root[1]) * grown)
         dx, dy = cx - p0[0], cy - p0[1]
         d = math.hypot(dx, dy) or 1.0
         ux, uy = dx / d, dy / d
@@ -1508,16 +1520,17 @@ class Familiars:
                 n = i * 11
                 o = yg.grains[i][11]
                 kk = ease_out((t - 0.4 * o) / 0.8) if home == 0.0 else 1.0 - smoother((now - yg.gone - 0.35 - 0.3 * o) / 0.6)
-                pts[n] = p0[0] + (pts[n] - p0[0]) * kk
-                pts[n + 1] = p0[1] + (pts[n + 1] - p0[1]) * kk
+                pts[n] = root[0] + (pts[n] - root[0]) * kk
+                pts[n + 1] = root[1] + (pts[n + 1] - root[1]) * kk
                 fade = smooth(t / 0.25) if home == 0.0 else 1.0 - smooth((now - yg.gone - 0.75) / 0.3)
                 pts[n + 2] *= fade * (0.35 + 0.65 * kk)
         out.append((yg.slot, pts))
         nh = yg.nh
         hair = []
-        sway = -0.22 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - ask)
         up = -1.0 if ux > 0 else 1.0  # Its perpendicular that points up the screen.
-        bow = sway + 0.5 * up * g  # Asking, each hair bows up a little: a short curve, never a straight leg.
+        # Working, the hairs bow one way and the next, so the trail reads as a soft wave; asking, each bows up a
+        # little. A short curve, never a straight leg.
+        bow = 0.3 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - g) + 0.5 * up * g
         p1 = ((p0[0] + p2[0]) / 2 - uy * d * bow * 0.5, (p0[1] + p2[1]) / 2 + ux * d * bow * 0.5)
         show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (1e9 if yg.gone is None else yg.gone)) / 0.6))
         span = math.dist(p0, p2)
@@ -1681,8 +1694,8 @@ class Familiars:
         return tuple(boxes)
 
     def _give(self, shrink, spread):
-        """How far the orbit's left and right halves narrow, 1 (not at all) down to GIVE_MOST, so no body, young,
-        asking row or name on them comes within LANDED_GAP of a landed column. Solved only when the columns, the count
+        """How far the orbit's left and right halves narrow, 1 (not at all) down to GIVE_MOST, so no body, young or
+        name on them comes within LANDED_GAP of a landed column. Solved only when the columns, the count
         or a body's reach changes."""
         boxes = self.landed_boxes()
         live = [b for b in self.bodies.values() if b.finish_at is None]
@@ -1698,13 +1711,12 @@ class Familiars:
             return 1.0
         st, ns = self.stage, self.stage.name_scale
         x0, y0, x1, y1 = box[0] - LANDED_GAP, box[1] - LANDED_GAP, box[2] + LANDED_GAP, box[3] + LANDED_GAP
+        big = st.size * shrink * 1.16  # A body's size in front, its largest: each reach is taken at that size.
         reach_ = []
         for b in live:
-            hw, top, bottom, dcy, dr, _ = extent(b.plan)
-            _, R, _ = young_arc(b.plan)
-            n = len(b.young)
-            ask = b.asking_at is not None and b.answered_at is None
-            reach_.append((b.name_half, reach(b.plan), R, hw, dcy, n, ask, b.low + NAME_GAP + 14.0 * ns))
+            out, up = trail_reach(b.plan, len(b.young), big)  # Its trail reaches further out than its asking row.
+            inner = max(b.name_half, reach(b.plan) * big)
+            reach_.append((inner, max(inner, out), max(reach(b.plan) * big, -up), b.low + NAME_GAP + 14.0 * ns))
 
         def clear(f):
             sides = (f, 1.0) if side == 0 else (1.0, f)
@@ -1712,12 +1724,7 @@ class Familiars:
                 x, y, z = st.at(TAU * i / 48, spread, sides)
                 if (x < 0.0) != (side == 0):
                     continue
-                s = st.size * shrink * (1.0 + 0.16 * z)
-                for nh, rb, R, hw, dcy, n, ask, low in reach_:
-                    yw = hw * s * YOUNG
-                    inner = max(nh, rb * s, (R * s + yw) if n else 0.0)
-                    outer = max(inner, (hw * s + 3.0 + n * (2.0 * yw + 3.0)) if ask and n else 0.0)
-                    up = max(rb * s, (R - dcy) * s + yw if n else 0.0)
+                for inner, outer, up, low in reach_:
                     bx0, bx1 = (x - outer, x + inner) if x < 0.0 else (x - inner, x + outer)
                     if bx0 < x1 and x0 < bx1 and y - up < y1 and y0 < y + low:
                         return False
