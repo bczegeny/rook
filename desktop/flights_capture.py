@@ -4,7 +4,9 @@ no window opens. A scripted list goes in as JSON lines through Scene.handle, the
 pointer through FlightsState.pointer, the call the overlay's loop hover makes.
 
 Run from the repo root, under scripts/capped with scratch XDG folders and no display (see AGENTS.md):
-  /usr/bin/python desktop/flights_capture.py check                the model's self-check and a scripted case, no GL
+  /usr/bin/python desktop/flights_capture.py check                the named check: sampled cases, no GL, under a minute
+  /usr/bin/python desktop/flights_capture.py sweep                by hand: every count, the 100 and 500 thread lists, and
+                                                                  the model's full self-check (several minutes)
   /usr/bin/python desktop/flights_capture.py hover OUT [T ...]    a full life on the main overlay, hover view
   /usr/bin/python desktop/flights_capture.py always OUT [T ...]   the always view, then a hover over it
   /usr/bin/python desktop/flights_capture.py stage OUT [T ...]    six threads on the companion stage
@@ -37,6 +39,7 @@ REST_PAD, LIFT = 72, 172  # The resting loop and the working canvas on a 1440 px
 PAPER = (0.91, 0.895, 0.86)  # A light desktop behind the light theme's stills.
 LIGHT = "--light" in sys.argv
 SCALE = 2.0 if "--2x" in sys.argv else 1.0  # The camera's scale, for the clip mode's 2x frames.
+SWEEP = False  # The sweep mode: every count, the big lists and the model's full self-check (see check).
 FAMILIES = [("claudeAgent", "claude-opus-5-5"), ("antigravity", "gemini-3-pro"), ("codex", "gpt-6.2-sol"),
             ("herdr", None), ("claudeAgent", "claude-fable-5-2"), ("pi", None), ("codex", "gpt-6.1-terra"),
             ("antigravity", "claude-opus-5-5"), ("claudeAgent", "claude-haiku-5-5"), ("herdr", None)]
@@ -579,14 +582,15 @@ def perf(counts=(0, 3, 6, 10, 20)):
 
 
 def check():
-    """The model's own self-check, then a scripted FlightsState case with no display and no GL: birth, a young that
-    buds and goes home, asking and its answer, landing, pulses, the views, the pointer's region, a hostile string and
-    an empty list."""
+    """A scripted FlightsState case with no display and no GL: birth, a young that buds and goes home, asking and its
+    answer, landing, pulses, the views, the pointer's region, a hostile string and an empty list; then the named cases.
+    The sweep (SWEEP) runs the model's full self-check first, and every count in the cases."""
     fc.setup_engine()
-    try:
-        fc.check(timed=False)  # The named check asserts no wall-clock time; perf mode measures it.
-    except SystemExit as done:
-        assert not done.code, "the Familiars model's self-check failed"
+    if SWEEP:
+        try:
+            fc.check(timed=False)  # It asserts no wall-clock time; perf mode measures it.
+        except SystemExit as done:
+            assert not done.code, "the Familiars model's self-check failed"
     assert fm.family_of("claudeAgent", "claude-opus-5-5") == "bell" and fm.family_of("antigravity", None) == "whorl"
     assert fm.family_of("antigravity", "claude-opus-5-5") == "bell" and fm.family_of("codex", "gpt-6.2-sol") == "star"
     assert fm.family_of("herdr", None) == fm.family_of(None, None) == fm.family_of("pi", "x") == "pod"
@@ -732,8 +736,8 @@ def rects(sc, stage=None):
 
 def check_pool():
     """Past 30 bodies and young each moon holds its slots, rows keep every slot in place, a fold touches
-    only its own slots, a crowd past the budget's floors grows the pool and hides no one, and at 100 threads with no
-    young, or 30 with 60 young and one asking, every body and young has slots and every body a name."""
+    only its own slots, a crowd past the budget's floors grows the pool and hides no one, and at 30 threads with 60
+    young and one asking (and in the sweep at 100 with no young), every body and young has slots and every body a name."""
     flock, clock = fm.Familiars(fm.OVERLAY), types.SimpleNamespace(t=0.0)
 
     def frames(n):
@@ -764,7 +768,7 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body keeps its slots"
-    for n, young, asking in ((100, {}, ()), (30, {k: 2 for k in range(30)}, (1,))):
+    for n, young, asking in ((((100, {}, ()),) if SWEEP else ()) + ((30, {k: 2 for k in range(30)}, (1,)),)):
         sc, clock, run = live(range(n))
         feed(sc, {"flights": roster(range(n), asking=asking, young=young)}, clock.t)
         point(sc, clock.t, on_loop=True)
@@ -1053,7 +1057,7 @@ def check_window_height():
 
 def check_grow_bounded():
     """The drawing area never grows past the monitor's bottom (1440 px tall when unknown), a fault in the size turns
-    flights off, and a list of 500 threads raises nothing."""
+    flights off, and (in the sweep) a list of 500 threads raises nothing."""
     sc, clock, run = live((0, 1))
     stub = types.SimpleNamespace(scene=sc, bounds=(0, 0, 2560, 1440), top=8)
     sc.flights.extra_height = lambda: 13700
@@ -1065,6 +1069,8 @@ def check_grow_bounded():
         raise RuntimeError("a test fault")
     sc.flights.extra_height = boom
     assert ov.Overlay._flights_grow(stub) == 0 and sc.flights is None and sc.flights_faulted, "contained"
+    if not SWEEP:  # A new body costs about 0.1 s to build: 500 of them are for the sweep.
+        return
     sc, clock, run = live((0, 1))
     feed(sc, {"flights": roster(range(500))}, clock.t)
     point(sc, clock.t, on_loop=True)
@@ -1077,8 +1083,7 @@ def check_grow_bounded():
 def check_name_cut():
     """A 60 character word draws only to its room's end and fades over the last NAME_FADE px, with no ink past it; a
     12 character name draws whole; the Cairo and the GSK paths draw them alike. A renamed body's shown text cross-fades.
-    A name showing some of its words gives way, hovered, to its detail, which starts with the whole name. And 500
-    threads solve with no fault."""
+    A name showing some of its words gives way, hovered, to its detail, which starts with the whole name."""
     gi = __import__("gi")
     gi.require_version("Gsk", "4.0")
     from gi.repository import Gdk, Graphene, Gsk
@@ -1175,9 +1180,6 @@ def check_name_cut():
     assert " ".join(s[0] for s in labels).startswith(ov._cased(words, "label")), "the detail starts with the whole name"
     top = [fl.corner(fl.geometry(s[0], s[6], s[7]), s[1], s[2], s[5])[1] for s in (labels[0], word_spot)]
     assert abs(top[0] - top[1]) < 2.0 and ov._cased(short, "name") in [s[0] for s in fl.spots], "in its place"
-    sc, clock, run = live(range(500))
-    opened(sc, clock, run)
-    assert sc.flights is not None and not sc.flights_faulted and len(sc.flights.flock.bodies) == 500, "500 threads"
 
 
 def check_early_landing():
@@ -1377,7 +1379,8 @@ def check_hover_survey():
     # Some have no honest room (see details).
     whole = {False: {3: 3, 6: 6, 10: 7, 15: 10}, True: {3: 3, 6: 6, 10: 9}}
     for staged in (False, True):
-        for n in (3, 6, 10) + (() if staged else (15,)):  # At 15 the main window has grown.
+        # At 15 the main window has grown. The named check samples the counts that ever fell short; the sweep, all.
+        for n in ((3, 6, 10) + (() if staged else (15,))) if SWEEP else (6, 10) if staged else (10, 15):
             counts, least, _ = hover_survey(n, staged)
             print("hover", "stage" if staged else "main", n, "whole name, model line, nothing:", counts,
                   "least gap", round(least[0], 1), "to", least[1], flush=True)
@@ -1727,7 +1730,8 @@ def check_hover_ends():
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if a not in ("--light", "--2x")]
     mode = args[0]
-    if mode == "check":
+    if mode in ("check", "sweep"):
+        SWEEP = mode == "sweep"
         check()
     elif mode == "perf":
         print(json.dumps(perf(tuple(int(a) for a in args[1:]) or (0, 3, 6, 10, 20)), indent=1))
