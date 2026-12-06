@@ -5045,6 +5045,15 @@ def _flight_seconds(value):
         value) else None
 
 
+def _flight_sprite(cr, text, scale, grow):
+    """A flight's name or line: the pack's name lettering, or, where it does not apply (the light theme, a chosen
+    font), the label style of the theme, ink with its hairline in the light theme."""
+    if LETTERING:
+        return _lettering_sprite(cr, text, scale, "name", None, grow)[0]
+    return _word_sprite(cr, text, scale, _grown(LABEL_FONT, grow), PALETTE["label"], LABEL_SPACING * grow,
+                        PALETTE["label_halos"], PALETTE["label_halo"], PALETTE["label_outline"])[0]
+
+
 def _parse_flights(items):
     """The daemon's flights list, cleaned: each string as the fan cleans a title, unknown states dropped."""
     out = []
@@ -5096,6 +5105,8 @@ class FlightsState:
         self.dodge = {}  # Each name's fade away from the label under the loop.
         self.spots = []  # The names this frame: (text, x, top, alpha, reveal seconds, anchor, grow), loop-relative.
         self.label_box = None  # The resting label's box, loop-relative, that no name may meet.
+        self.boxes = []  # (id, x, y, w, h) of each body the pointer may rest on, loop-relative, while the view is open.
+        self.pointed, self.detail_k = None, 0.0  # The body the pointer rests on, and its detail line's fade.
         self.last = None
         self._geometry = {}
 
@@ -5179,7 +5190,7 @@ class FlightsState:
         that row's mark gives way to it; else from the loop's nearest point. Hidden, it simply takes its seat."""
         if not self.visible():
             return self._add(f, now)
-        ds = scene.dispatch if scene.dispatch_active(now) else None
+        ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         row = next((r for r in ds.rows if r.get("flight") == f["id"] and not r["more"]), None) if ds else None
         if row is not None:
             path = ds.row_path(row)
@@ -5194,6 +5205,12 @@ class FlightsState:
         d = math.hypot(lx, ly) or 1.0
         b.origin, b.back = (lx, ly), (-lx / d, -ly / d)  # It streams out of the loop, its trail toward the crossing.
         return b
+
+    @staticmethod
+    def _fan_at_loop(scene, now):
+        """A send fan shows at the resting loop's height (as on the companion stage), so a flight may be born from
+        its strand. Where a turn takes the presence down (the main overlay), flights give way to the fan instead."""
+        return scene.dispatch_active(now) and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0
 
     def _finish(self, fid, now, scene):
         if self.visible():
@@ -5218,11 +5235,72 @@ class FlightsState:
             self.laps.append(now + REPLAY_PULSE_SECONDS)  # The loop's lap as the band reaches it.
         self.pulses.append((fid, way, now))
 
-    def pointer(self, on, now):
-        """The pointer is on the resting loop, or has left it: the full view closes VIEW_HOVER_GRACE s later."""
+    def pointer(self, on_loop, now, at=None):
+        """The pointer moved: on the resting loop or not, and where, loop-relative (None once it has left). Resting on
+        a body's box while the view is open keeps it open and shows that body's detail line. Off every box, the view
+        closes VIEW_HOVER_GRACE s later. A click does nothing."""
+        hit = None
+        if at is not None:
+            hit = next((tid for tid, x, y, w, h in self.boxes if x <= at[0] <= x + w and y <= at[1] <= y + h), None)
+        on = on_loop or hit is not None
         if self.hover_on and not on:
             self.hover_until = now + VIEW_HOVER_GRACE
-        self.hover_on = on
+        self.hover_on, self.pointed = on, hit
+
+    def body_boxes(self):
+        """Each body's small box, loop-relative, while the full view is open: the pointer may rest there."""
+        if not self.visible() or self.full < 0.5:
+            return []
+        out = []
+        for b in self.flock.bodies.values():
+            if b.last is not None and b.finish_at is None:
+                x, y, _, size, _ = b.last
+                r = size * 1.3
+                out.append((b.tid, x - r, y - r, 2 * r, 2 * r))
+        return out
+
+    def detail(self, f):
+        """A body's detail line: its model, how long it has run, its subagents, and what it is doing."""
+        parts = [f["model"] or f["agent"]]
+        if f["since"]:
+            minutes = max(0, int((time.time() - f["since"]) // 60))  # Whole minutes, so the text changes once a minute.
+            parts.append(f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min")
+        if n := len(f["children"]):
+            parts.append(f"{n} subagent" + ("s" if n > 1 else ""))
+        if f["doing"] and f["doing"] != f["name"]:
+            parts.append(_short_name(f["doing"]))
+        return _cased(" · ".join(p for p in parts if p), "name")
+
+    def _meets(self, text, x, top, anchor, grow):
+        """True when a line's ink would meet the resting label's box."""
+        box = self.label_box
+        if box is None:
+            return False
+        geo = self.geometry(text, grow)
+        sx, sy = self.corner(geo, x, top, anchor)
+        ix, iy, iw, ih = geo[0]
+        return (sx + ix < box[0] + box[2] and box[0] < sx + ix + iw and sy + iy < box[1] + box[3]
+                and box[1] < sy + iy + ih)
+
+    def _detail_spot(self, dt):
+        """The pointed body's detail line, under its name with the name's anchor, faded in once it is pointed at."""
+        b = self.flock.bodies.get(self.pointed) if self.pointed else None
+        f = self.known.get(self.pointed) if self.pointed else None
+        if b is None or f is None or b.last is None:
+            self.detail_k = 0.0
+            return None
+        self.detail_k += (1.0 - self.detail_k) * _glide(dt, 0.11)
+        text = _cased(_short_name(b.name), "name")
+        named = [s for s in self.spots if s[0] == text]
+        if not named:
+            return None
+        _, x, top, a, _, anchor, grow = min(named, key=lambda s: (s[1] - b.last[0]) ** 2 + (s[2] - b.last[1]) ** 2)
+        line, g = self.detail(f), grow * 0.7
+        ih, dh = self.geometry(text, grow)[0][3], self.geometry(line, g)[0][3]
+        top = top + ih + 5 if anchor == "c" else top + ih / 2 + 5 + dh / 2
+        if self._meets(line, x, top, anchor, g):
+            return None
+        return (line, x, top, a * self.detail_k, -1.0, anchor, g)
 
     # ---- the frame ----
     def step(self, scene, now, staged):
@@ -5234,8 +5312,10 @@ class FlightsState:
         hovered = self.hover_on or now < self.hover_until
         out = staged or hovered or (self.view == "always" and scene.game_origin is None)
         full = staged or hovered
-        give = not scene.dark and scene.view is None and (
-            (scene.home and scene.form == "loop") or scene.dispatch_active(now))
+        # Only the GL dust frame draws flights: while Cairo draws the swarm (no GL, a flipbook pack, the reading surface,
+        # a flight home after a drag) they ease out and then cost nothing.
+        give = not scene.dark and scene.view is None and scene.spring_gl and (
+            (scene.home and scene.form == "loop") or self._fan_at_loop(scene, now))
         if not self.flock.bodies and not self.landed:
             out = full = give = False  # Nothing in flight: nothing grows, and the canvas keeps its size.
 
@@ -5252,7 +5332,7 @@ class FlightsState:
         self.flock.lap_at = [lap for lap in self.flock.lap_at if lap > now]
         self.pulses = [p for p in self.pulses if now - p[2] < REPLAY_PULSE_SECONDS]
         if not self.visible():
-            self.spots = []
+            self.spots, self.boxes, self.pointed = [], [], None
             for b in list(self.flock.bodies.values()):  # What was on its way home when the view hid arrives at once.
                 if b.finish_at is not None:
                     familiars.drop_now(self.flock, b.tid)
@@ -5268,6 +5348,7 @@ class FlightsState:
             for f in back:
                 self._settle(f, now)
         self.name_spots(now, dt)
+        self.boxes = self.body_boxes()
 
     def gl_rows(self, now, y_off):
         """Every flights grain this frame as the dust engine's rows, about the working centre; [] while hidden."""
@@ -5300,12 +5381,14 @@ class FlightsState:
         return familiars.COMPANION.name_scale if self.staged else familiars.OVERLAY.name_scale
 
     def geometry(self, text, grow):
-        key = (text, grow, id(LETTERING))
+        """Where _flight_sprite's letters sit in it (see _type_geometry)."""
+        key = (text, grow, id(LETTERING), id(PALETTE))
         if key not in self._geometry:
             if len(self._geometry) > 256:
                 self._geometry.clear()
-            kind = LETTERING["name"]
-            self._geometry[key] = _type_geometry(text, _grown(kind["font"], grow), kind["spacing"] * grow)
+            font, spacing = (LETTERING["name"]["font"], LETTERING["name"]["spacing"]) if LETTERING else (
+                LABEL_FONT, LABEL_SPACING)
+            self._geometry[key] = _type_geometry(text, _grown(font, grow), spacing * grow)
         return self._geometry[key]
 
     @staticmethod
@@ -5319,24 +5402,21 @@ class FlightsState:
     def name_spots(self, now, dt):
         """This frame's names: the model's, faded with the view, and away from the resting label's box."""
         self.spots = []
-        if not LETTERING or not self.visible():
+        if not self.visible():
             return self.spots
         fade = self.give * self.full * _smooth((self.out - 0.7) / 0.3)
         grow = self.grow()
         if fade > 0.004:
             for name, x, top, a, t_r, anchor in self.flock.names(now):
                 text = _cased(_short_name(name), "name")
-                geo = self.geometry(text, grow)
-                sx, sy = self.corner(geo, x, top, anchor)
-                ix, iy, iw, ih = geo[0]
-                box = self.label_box
-                meets = box is not None and (sx + ix < box[0] + box[2] and box[0] < sx + ix + iw
-                                             and sy + iy < box[1] + box[3] and box[1] < sy + iy + ih)
+                meets = self._meets(text, x, top, anchor, grow)
                 d = self.dodge.get(text, 1.0)
                 d += ((0.0 if meets else 1.0) - d) * _glide(dt, 0.11)
                 self.dodge[text] = d
-                if a * fade * d > 0.004:
-                    self.spots.append((text, x, top, a * fade * d, t_r, anchor, grow))
+                if a * fade * d > 0.004:  # Only the pack's lettering has a dust reveal.
+                    self.spots.append((text, x, top, a * fade * d, t_r if LETTERING else -1.0, anchor, grow))
+        if fade > 0.004 and (line := self._detail_spot(dt)) is not None and line[3] > 0.004:
+            self.spots.append(line)
         if self.staged:
             self.spots += self.landed_spots(fade)
         return self.spots
@@ -12580,7 +12660,7 @@ class Overlay(Gtk.Application):
             if key not in self._name_textures:
                 if len(self._name_textures) > 64:
                     self._name_textures.clear()
-                sprite = _lettering_sprite(self._probe_cr, text, scale, "name", None, grow)[0]
+                sprite = _flight_sprite(self._probe_cr, text, scale, grow)
                 self._name_textures[key] = (DispatchState._surface_to_texture(sprite),
                                             sprite.get_width() / scale, sprite.get_height() / scale)
             texture, tw, th = self._name_textures[key]
@@ -13901,9 +13981,18 @@ class Overlay(Gtk.Application):
     def _loop_pointer(self, x, y):
         self.scene.rest_hint = bool(self.answer) and self._on_loop(x, y)
         if self.scene.flights is not None:  # The flights' full view opens while the pointer rests on the loop.
-            self.scene.flights.pointer(self._on_loop(x, y), time.monotonic())
+            self.scene.flights.pointer(self._on_loop(x, y), time.monotonic(), self._flights_at(x, y))
         if getattr(self, "companion_stage", None) is not None:  # READ MORE over the panel's captions.
             self.scene.caption_hint = self._on_stage_captions(x, y)
+
+    def _flights_at(self, x, y):
+        """The pointer about the resting loop's centre, in the flights' units, or None once it has left the area."""
+        if x < 0 and y < 0:
+            return None
+        if (stage := getattr(self, "companion_stage", None)) is not None:
+            cx, cy = stage.centre(self.scene.last)
+            return (x - cx) / stage.zoom, (y - cy) / stage.zoom
+        return x - self._canvas_cx(self.area.get_width() or self._win_width), y - self.scene.rest_pad
 
     def _on_stage_captions(self, x, y):
         """True when (x, y) on the companion stage is on its captions, while they can open the answer."""
@@ -14395,6 +14484,9 @@ class Overlay(Gtk.Application):
             elif loop:
                 rects.append((area[0] + cx - LOOP_HIT[0] * k / 2, area[1] + cy - LOOP_HIT[1] * k / 2,
                               LOOP_HIT[0] * k, LOOP_HIT[1] * k))
+            for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
+                k = stage.zoom  # Each body the pointer may rest on while the flights' view is open.
+                rects.append((area[0] + cx + bx_ * k, area[1] + cy + by_ * k, bw_ * k, bh_ * k))
             if self.details.strip() and not self.answer_open and (caption := stage.caption_rect(scene)):
                 rects.append((area[0] + caption[0], area[1] + caption[1], caption[2], caption[3]))
         elif (working or loop) and (area := origin(self.area)):
@@ -14404,6 +14496,9 @@ class Overlay(Gtk.Application):
                 rects.append((x + cx_a - ORB / 2, y + scene.lift, ORB, ORB_H))
             else:
                 rects.append((x + cx_a - LOOP_HIT[0] / 2, y + scene.rest_pad - LOOP_HIT[1] / 2, *LOOP_HIT))
+                for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
+                    # Each body the pointer may rest on, only while the flights' view is open.
+                    rects.append((x + cx_a + bx_, y + scene.rest_pad + by_, bw_, bh_))
         if self.card.get_visible() and (card := origin(self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))

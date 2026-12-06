@@ -1,49 +1,65 @@
-"""Stills, clips and tick times of the live flights (FlightsState in overlay.py), captured offscreen as
+"""Clips, stills, tick times and the named check of the live flights (FlightsState in overlay.py), offscreen as
 docs/banner/capture.py does: the overlay's real Scene, CompanionStage and dust engine in a surfaceless EGL context, so
 no window opens. A scripted list goes in as JSON lines through Scene.handle, the path the overlay's stdin takes, and the
 pointer through FlightsState.pointer, the call the overlay's loop hover makes.
 
 Run from the repo root, under scripts/capped with scratch XDG folders and no display (see AGENTS.md):
-  /usr/bin/python desktop/flights_capture.py main OUT [T ...]   six threads, the hover view opening and closing
-  /usr/bin/python desktop/flights_capture.py stage OUT [T ...]  six threads on the companion stage
-  /usr/bin/python desktop/flights_capture.py perf               Python tick times at 0, 3, 6 and 10 threads
-With T, only stills at those seconds; without, every frame at 60 fps as fNNNN.png.
+  /usr/bin/python desktop/flights_capture.py check                the model's self-check and a scripted case, no GL
+  /usr/bin/python desktop/flights_capture.py hover OUT [T ...]    a full life on the main overlay, hover view
+  /usr/bin/python desktop/flights_capture.py always OUT [T ...]   the always view, then a hover over it
+  /usr/bin/python desktop/flights_capture.py stage OUT [T ...]    six threads on the companion stage
+  /usr/bin/python desktop/flights_capture.py sheet OUT            stills at 3, 6 and 10 threads, both surfaces
+  /usr/bin/python desktop/flights_capture.py gsk OUT              the names through GSK, as live, against Cairo
+  /usr/bin/python desktop/flights_capture.py perf                 Python tick times at 0, 3, 6 and 10 threads
+With T, only stills at those seconds; without, every frame at 60 fps as fNNNN.png. --light draws the light theme.
 """
+import ctypes
+import inspect
 import json
 import math
 import os
 import sys
 import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cairo  # noqa: E402
-import familiars_capture as fc  # noqa: E402  (the windowless GL context and engine set-up)
+import familiars as fm  # noqa: E402
+import familiars_capture as fc  # noqa: E402  (the windowless GL context and the engine's set-up)
 import overlay as ov  # noqa: E402
 
 FPS = 60
 REST_PAD, LIFT = 72, 172  # The resting loop and the working canvas on a 1440 px tall monitor, as _placement gives.
+PAPER = (0.91, 0.895, 0.86)  # A light desktop behind the light theme's stills.
+LIGHT = "--light" in sys.argv
 FAMILIES = [("claudeAgent", "claude-opus-5-5"), ("antigravity", "gemini-3-pro"), ("codex", "gpt-6.2-sol"),
             ("herdr", None), ("claudeAgent", "claude-fable-5-2"), ("pi", None), ("codex", "gpt-6.1-terra"),
             ("antigravity", "claude-opus-5-5"), ("claudeAgent", "claude-haiku-5-5"), ("herdr", None)]
 NAMES = ["Tech", "Neon Review", "Feed", "Herdr Pane", "Landing Page", "Pi Agent", "Parity Gate", "Docs Pass",
          "Voice Takes", "Night Build"]
+T0 = round(time.time())
 
 
 def flight(k, state="working", young=0):
     agent, model = FAMILIES[k % len(FAMILIES)]
-    now = round(time.time())
     return {"id": f"oak/t{k}", "name": NAMES[k % len(NAMES)], "agent": agent, "model": model, "machine": "oak",
-            "state": state, "since": now - 600 * (k + 1), "finished": now - 60 * k if state == "landed" else None,
-            "doing": f"{NAMES[k % len(NAMES)]} work", "children": [
-                {"id": f"oak/t{k}c{c}", "name": f"Helper {c}", "model": model, "state": "working", "since": now,
+            "state": state, "since": T0 - 420 * (k + 1), "finished": T0 - 300 * k if state == "landed" else None,
+            "doing": f"{NAMES[k % len(NAMES)]} pass", "children": [
+                {"id": f"oak/t{k}c{c}", "name": f"Helper {c}", "model": model, "state": "working", "since": T0,
                  "doing": "A subagent"} for c in range(young)]}
 
 
-def roster(n, asking=(), young=None, landed=()):
+def roster(ids, asking=(), young=None, landed=()):
     young = young or {}
-    return [flight(k, "asking" if k in asking else "working", young.get(k, 0)) for k in range(n)] + [
+    return [flight(k, "asking" if k in asking else "working", young.get(k, 0)) for k in ids] + [
         flight(k, "landed") for k in landed]
+
+
+def setup():
+    fc.setup_engine()
+    if LIGHT:
+        ov._use_theme("light")
 
 
 class Camera:
@@ -55,7 +71,6 @@ class Camera:
         self.gl = ov._DustGL(None, self.ctx)
         W, H = round(w * scale), round(h * scale)
         self.pixels = bytearray(W * H * 4)
-        import ctypes
         read, gl, pixels = ctypes.CDLL("libOpenGL.so.0").glReadPixels, self.gl, self.pixels
 
         def build(tex, sync, bw, bh):
@@ -68,19 +83,26 @@ class Camera:
         self.probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
         self.sprites = {}
 
-    def draw(self, sc, centre, k=1.0):
-        """The frame as an RGB image. centre is the working centre in units of k logical px (the stage's zoom)."""
+    def dust(self, sc, centre, k=1.0):
         cx, cy = centre
         self.gl.draw_main(sc, self.w / k, self.h / k, centre, self.scale * k, sc.main_scrim(self.scale * k, cx, cy))
-        dust = cairo.ImageSurface.create_for_data(self.pixels, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4)
+        return cairo.ImageSurface.create_for_data(self.pixels, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4)
+
+    def draw(self, sc, centre, k=1.0, names=True):
+        """The frame as an RGB image. centre is the working centre in units of k logical px (the stage's zoom)."""
+        cx, cy = centre
+        dust = self.dust(sc, centre, k)
         image = cairo.ImageSurface(cairo.FORMAT_RGB24, self.W, self.H)
         cr = cairo.Context(image)
+        cr.set_source_rgb(*(PAPER if LIGHT else (0, 0, 0)))
+        cr.paint()
         cr.set_source_surface(dust, 0, 0)
         cr.paint()
         cr.scale(self.scale * k, self.scale * k)
         sc._label(cr, cx, cy)
         sc.draw_dispatch_overlay(cr, cx, cy, sc.last)
-        self.names(cr, sc, cx, cy + sc.rest_y_offset(), self.scale * k)
+        if names:
+            self.names(cr, sc, cx, cy + sc.rest_y_offset(), self.scale * k)
         return image
 
     def names(self, cr, sc, cx, cy, scale):
@@ -89,7 +111,7 @@ class Camera:
         for text, x, top, alpha, t_r, anchor, grow in fl.spots if fl is not None else ():
             key = (text, scale, grow)
             if key not in self.sprites:
-                self.sprites[key] = ov._lettering_sprite(self.probe, text, scale, "name", None, grow)[0]
+                self.sprites[key] = ov._flight_sprite(self.probe, text, scale, grow)
             sprite, geo = self.sprites[key], fl.geometry(text, grow)
             sx, sy = fl.corner(geo, x, top, anchor)
             px, py = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale
@@ -111,7 +133,7 @@ def feed(sc, msg, now):
 def main_scene():
     sc = ov.Scene(0.0)
     sc.lift, sc.rest_pad, sc.monitor_width = LIFT, REST_PAD, 2560
-    return sc
+    return None, sc
 
 
 def stage_scene():
@@ -122,10 +144,40 @@ def stage_scene():
     return st, sc
 
 
-def run(cam, sc, script, length, out, at, tag, stage=None, hover=()):
-    """Step at 60 fps from 0 to length; feed each (t, message) as it comes; write the wanted frames."""
+def point(sc, now, on_loop=False, tid=None):
+    """The pointer: on the loop, on a body (by id), or gone (neither). As _loop_pointer calls it."""
+    fl = sc.flights
+    if fl is None:
+        return
+    at = None
+    if tid is not None and (b := fl.flock.bodies.get(tid)) is not None and b.last is not None:
+        at = b.last[:2]
+    elif on_loop:
+        at = (0.0, 0.0)
+    sc.rest_hint = on_loop  # As _loop_pointer sets it when there is a last answer.
+    fl.pointer(on_loop, now, at)
+
+
+def tick(cam, st, sc, now):
+    """One frame's Python side, as Overlay._tick and the draw run it. Returns the presence's centre and zoom."""
+    if st is not None:
+        st.step(sc, now)
+    sc.spring_gl = True
+    if sc.springs_on_gpu:
+        cam.gl.follow(sc)
+    sc.step(now)
+    if st is None:
+        return (cam.w / 2, sc.lift + ov.ORB / 2), 1.0
+    k = st.zoom
+    centre = st.box(now, cam.scale, wide=True)[1]
+    if sc.flights is not None:
+        sc.flights.stage_rect = (-centre[0], -centre[1], st.w / k, st.h / k)
+    return centre, k
+
+
+def run(cam, st, sc, script, length, out, at, tag):
+    """Step at 60 fps from 0 to length; play each (t, message or pointer call) as it comes; write wanted frames."""
     script = sorted(script, key=lambda s: s[0])
-    hover = sorted(hover)
     frames = round(length * FPS)
     wanted = {round(a * FPS) for a in at} if at else set(range(frames))
     sc.spring_back = lambda: cam.gl.read_springs(sc)
@@ -133,104 +185,324 @@ def run(cam, sc, script, length, out, at, tag, stage=None, hover=()):
     for step in range(frames):
         now = step / FPS
         while script and script[0][0] <= now:
-            feed(sc, script.pop(0)[1], now)
-        while hover and hover[0][0] <= now:
-            on = hover.pop(0)[1]
-            sc.rest_hint = on  # As _loop_pointer sets it when there is a last answer.
-            if sc.flights is not None:
-                sc.flights.pointer(on, now)
-        if stage is not None:
-            stage.step(sc, now)
-        sc.spring_gl = True
-        if sc.springs_on_gpu:
-            cam.gl.follow(sc)
-        sc.step(now)
-        if stage is not None:
-            k = stage.zoom
-            (bx, by, bw, bh), centre = stage.box(now, cam.scale, wide=True)
-            if sc.flights is not None:
-                sc.flights.stage_rect = (-centre[0], -centre[1], stage.w / k, stage.h / k)
-        else:
-            k, centre = 1.0, (cam.w / 2, sc.lift + ov.ORB / 2)
+            what = script.pop(0)[1]
+            what(sc, now) if callable(what) else feed(sc, what, now)
+        centre, k = tick(cam, st, sc, now)
         if step not in wanted:
             sc.dispatch_gl_rows(now)  # The draw's Python side, so the model's state stays as a real frame leaves it.
             continue
-        image = cam.draw(sc, centre, k)
-        image.write_to_png(os.path.join(out, f"{tag}{now:05.2f}.png" if at else f"f{step:04d}.png"))
+        cam.draw(sc, centre, k).write_to_png(os.path.join(out, f"{tag}{now:05.2f}.png" if at else f"f{step:04d}.png"))
     print(f"{tag}: {frames} frames in {time.perf_counter() - began:.1f} s")
 
 
-def main(out, at):
-    fc.setup_engine()
+def at_loop(on):
+    return lambda sc, now: point(sc, now, on_loop=on)
+
+
+def at_body(tid):
+    return lambda sc, now: point(sc, now, tid=tid)
+
+
+def pulse(fid, way):
+    return {"flight_pulse": {"id": f"oak/t{fid}", "way": way}}
+
+
+def hover(out, at):
+    """A full life on the main overlay: the view opens; the owner's send to a new thread plays (flights give way to
+    the turn); back home its flight is born, works, buds three young, is spoken to, asks, finishes and pours home."""
+    setup()
     cam = Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
-    sc = main_scene()
-    script = [(0.0, {"state": "ready"}), (0.0, {"flights_view": "hover"}),
-              (0.5, {"flights": roster(6, young={0: 3, 2: 2, 3: 1})}),
-              (4.0, {"flights": roster(6, asking=(1,), young={0: 3, 2: 2, 3: 1})})]
-    run(cam, sc, script, 9.5, out, at, "main", hover=[(1.5, True), (6.0, False)])
+    st, sc = main_scene()
+    base = [1, 3]
+    script = [
+        (0.0, {"state": "ready"}), (0.0, {"flights_view": "hover"}), (0.0, {"flights": roster(base)}),
+        (0.6, at_loop(True)),
+        (1.6, {"state": "thinking"}), (1.7, {"activity": "t3_thread_send"}),
+        (1.75, {"send": [{"id": "k0", "name": "Tech", "flight": "oak/t0", "outcome": "pending"}]}),
+        (4.6, {"send": [{"id": "k0", "outcome": "landed"}]}), (5.4, {"state": "ready"}), (5.4, at_loop(True)),
+        (6.6, {"flights": roster([0] + base)}),
+        (8.6, {"flights": roster([0] + base, young={0: 1})}), (8.9, {"flights": roster([0] + base, young={0: 2})}),
+        (9.2, {"flights": roster([0] + base, young={0: 3})}),
+        (10.2, pulse(0, "out")),
+        (11.0, {"flights": roster([0] + base, asking=(0,), young={0: 3})}),
+        (11.6, at_body("oak/t1")),
+        (14.0, {"flights": roster([0] + base, young={0: 2})}), (14.0, at_loop(True)),
+        (14.6, pulse(0, "in")),
+        (15.6, {"flights": roster(base, landed=(0,))}),
+        (19.2, at_loop(False)),
+    ]
+    run(cam, st, sc, script, 21.5, out, at, "hover")
+    cam.close()
+
+
+def always(out, at):
+    """The always view: six threads, relaxed and dimmed with no names; a report comes in; then a hover opens it."""
+    setup()
+    cam = Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
+    st, sc = main_scene()
+    six = range(6)
+    script = [(0.0, {"state": "ready"}), (0.0, {"flights_view": "always"}),
+              (0.0, {"flights": roster(six, asking=(1,), young={0: 2, 2: 1})}),
+              (3.0, pulse(2, "in")), (5.5, at_loop(True)), (9.0, at_loop(False)),
+              (10.5, {"flights": roster(range(5), asking=(1,), young={0: 2, 2: 1}, landed=(5,))})]
+    run(cam, st, sc, script, 14.0, out, at, "always")
     cam.close()
 
 
 def stage(out, at):
-    fc.setup_engine()
+    """The companion stage: five threads, one asking, then the owner's send to a sixth, born from its strand; a young
+    buds, a report comes in, one finishes and its landed line condenses; the pointer rests on a body."""
+    setup()
     st, sc = stage_scene()
     cam = Camera(st.w, st.h, 1.0)
-    live = roster(6, asking=(1,), young={0: 3, 2: 2, 3: 1}, landed=(7, 8))
-    script = [(0.0, {"state": "ready"}), (0.0, {"flights": live}),
-              (4.0, {"flights": live[:5] + [dict(live[5], state="landed", finished=round(time.time()))] + live[6:]})]
-    run(cam, sc, script, 9.0, out, at, "stage", stage=st)
+    five, landed = [0, 1, 2, 3, 4], (7, 8)
+    script = [
+        (0.0, {"state": "ready"}), (0.0, {"flights": roster(five, asking=(1,), young={0: 3, 3: 1}, landed=landed)}),
+        (1.4, {"state": "thinking"}), (1.5, {"activity": "t3_thread_send"}),
+        (1.55, {"send": [{"id": "k5", "name": "Pi Agent", "flight": "oak/t5", "outcome": "pending"}]}),
+        (4.3, {"flights": roster(five + [5], asking=(1,), young={0: 3, 3: 1}, landed=landed)}),
+        (4.6, {"send": [{"id": "k5", "outcome": "landed"}]}), (6.8, {"state": "ready"}),
+        (8.0, {"flights": roster(five + [5], asking=(1,), young={0: 3, 2: 1, 3: 1}, landed=landed)}),
+        (9.0, pulse(3, "in")),
+        (10.5, {"flights": roster([0, 1, 3, 4, 5], asking=(1,), young={0: 3, 3: 1}, landed=(2,) + landed)}),
+        (13.5, at_body("oak/t0")), (16.5, lambda sc, now: point(sc, now)),
+    ]
+    run(cam, st, sc, script, 18.0, out, at, "stage")
     cam.close()
+
+
+def settled(n, staged, seconds=6.0):
+    """A scene with n threads, one asking and young on the first three, settled for seconds with the view open."""
+    st, sc = stage_scene() if staged else main_scene()
+    feed(sc, {"state": "ready"}, 0.0)
+    feed(sc, {"flights_view": "always"}, 0.0)
+    feed(sc, {"flights": roster(range(n), asking=(1,) if n > 1 else (), young={0: 3, 2: 2, 3: 1})}, 0.0)
+    return st, sc
+
+
+def sheet(out):
+    """Stills at 3, 6 and 10 threads on the main overlay (hover open) and the stage, one tile each, in one theme."""
+    setup()
+    theme = "light" if LIGHT else "dark"
+    for staged in (False, True):
+        tiles = []
+        for n in (3, 6, 10):
+            st, sc = settled(n, staged)
+            cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
+            sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
+            point(sc, 0.0, on_loop=True)
+            for step in range(round(6.0 * FPS)):
+                centre, k = tick(cam, st, sc, step / FPS)
+                sc.dispatch_gl_rows(step / FPS)
+            image = cam.draw(sc, centre, k)
+            tag = f"{'stage' if staged else 'main'}-{n}-{theme}"
+            image.write_to_png(os.path.join(out, f"still-{tag}.png"))
+            tiles.append(image)
+            cam.close()
+        w, h = tiles[0].get_width(), tiles[0].get_height()
+        board = cairo.ImageSurface(cairo.FORMAT_RGB24, w, 3 * h + 4)
+        cr = cairo.Context(board)
+        for row, tile in enumerate(tiles):
+            cr.set_source_surface(tile, 0, row * (h + 2))
+            cr.paint()
+        board.write_to_png(os.path.join(out, f"sheet-{'stage' if staged else 'main'}-{theme}.png"))
+
+
+def gsk(out):
+    """The names through GSK, the live overlay's own path (Overlay._append_flight_names, as _snapshot_main and
+    _snapshot_stage call it), rendered offscreen, against this capture's Cairo names of the same frame."""
+    gi = __import__("gi")
+    gi.require_version("Gsk", "4.0")
+    from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk
+    setup()
+    for staged in (False, True):
+        st, sc = settled(6, staged)
+        cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
+        sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
+        point(sc, 0.0, on_loop=True)
+        for step in range(round(6.0 * FPS)):
+            centre, k = tick(cam, st, sc, step / FPS)
+            sc.dispatch_gl_rows(step / FPS)
+        cairo_image = cam.draw(sc, centre, k)
+        plain = cam.draw(sc, centre, k, names=False)  # The same frame with no names, under GSK's.
+        plain.flush()
+        snap = Gtk.Snapshot()
+        snap.append_texture(Gdk.MemoryTexture.new(cam.W, cam.H, Gdk.MemoryFormat.B8G8R8X8, GLib.Bytes.new(
+            bytes(plain.get_data())), plain.get_stride()), Graphene.Rect().init(0, 0, cam.w, cam.h))
+        stub = types.SimpleNamespace(scene=sc, _name_textures={}, _probe_cr=cam.probe)
+        if staged:  # As _snapshot_stage: at the presence's size, about its box's corner (the whole stage here).
+            snap.save()
+            snap.scale(k, k)
+            ov.Overlay._append_flight_names(stub, snap, centre[0], centre[1] + sc.rest_y_offset(), cam.scale * k)
+            snap.restore()
+        else:  # As _append_labels.
+            ov.Overlay._append_flight_names(stub, snap, centre[0], centre[1] + sc.rest_y_offset(), cam.scale)
+        renderer = Gsk.CairoRenderer()
+        renderer.realize(None)
+        texture = renderer.render_texture(snap.to_node(), Graphene.Rect().init(0, 0, cam.w, cam.h))
+        renderer.unrealize()
+        tag = "stage" if staged else "main"
+        texture.save_to_png(os.path.join(out, f"gsk-{tag}.png"))
+        cairo_image.write_to_png(os.path.join(out, f"cairo-{tag}.png"))
+        a = cairo.ImageSurface.create_from_png(os.path.join(out, f"gsk-{tag}.png"))
+        b = cairo.ImageSurface.create_from_png(os.path.join(out, f"cairo-{tag}.png"))
+        da, db = bytes(a.get_data()), bytes(b.get_data())
+        diffs = [abs(da[i] - db[i]) for i in range(0, min(len(da), len(db))) if i % 4 != 3]
+        print(f"{tag}: GSK against Cairo, mean channel difference {sum(diffs) / len(diffs):.3f}, "
+              f"max {max(diffs)}, {sum(1 for d in diffs if d > 24)} channels over 24")
+        cam.close()
 
 
 def perf():
     """The Python side of a tick (the stage's step, the scene's step and the draw's rows) at 0, 3, 6 and 10
     threads, with three, two and one young on the first three, on the main overlay (hover open) and the stage."""
-    fc.setup_engine()
+    setup()
     cam = Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)  # The springs run on the GL context, as live.
     result = {}
     for surface in ("main", "stage"):
         for n in (0, 3, 6, 10):
-            st, sc = stage_scene() if surface == "stage" else (None, main_scene())
+            st, sc = stage_scene() if surface == "stage" else main_scene()
             sc.spring_back = lambda sc=sc: cam.gl.read_springs(sc)
             feed(sc, {"state": "ready"}, 0.0)
             if n:
-                feed(sc, {"flights": roster(n, asking=(1,), young={0: 3, 2: 2, 3: 1})}, 0.0)
-            if sc.flights is not None and surface == "main":
-                sc.flights.pointer(True, 0.0)
+                feed(sc, {"flights": roster(range(n), asking=(1,), young={0: 3, 2: 2, 3: 1})}, 0.0)
+            point(sc, 0.0, on_loop=True)
             ticks = []
             for step in range(round(14 * FPS)):
                 now = step / FPS
                 began = time.perf_counter()
-                if st is not None:
-                    st.step(sc, now)
-                sc.spring_gl = True
-                if sc.springs_on_gpu:
-                    cam.gl.follow(sc)
-                sc.step(now)
-                if st is not None and sc.flights is not None:
-                    k = st.zoom
-                    centre = st.box(now, 1.0, wide=True)[1]
-                    sc.flights.stage_rect = (-centre[0], -centre[1], st.w / k, st.h / k)
+                tick(cam, st, sc, now)
                 rows = sc.dispatch_gl_rows(now)
                 if step >= 4 * FPS:  # After the births and the open have settled.
                     ticks.append(1000 * (time.perf_counter() - began))
             ticks.sort()
-            fl = sc.flights
-            share = sorted(fl.flock.tick_ms[-len(ticks):]) if fl is not None and fl.flock.tick_ms else [0.0]
             result[f"{surface} {n}"] = {"tick_mean": round(sum(ticks) / len(ticks), 3),
                                         "tick_p95": round(ticks[int(0.95 * len(ticks))], 3),
-                                        "model_rows_mean": round(sum(share) / len(share), 3),
-                                        "grains": len(rows) // 11}
+                                        "flights_on": sc.flights is not None, "rows": len(rows) // 11}
             print(surface, n, result[f"{surface} {n}"], flush=True)
     cam.close()
     return result
 
 
+def check():
+    """The model's own self-check, then a scripted FlightsState case with no display and no GL: birth, a young that
+    buds and goes home, asking and its answer, landing, pulses, the views, the pointer's region, a hostile string and
+    an empty list."""
+    fc.setup_engine()
+    try:
+        fc.check()
+    except SystemExit as done:
+        assert not done.code, "the Familiars model's self-check failed"
+    assert fm.family_of("claudeAgent", "claude-opus-5-5") == "opus" and fm.family_of("antigravity", None) == "neon"
+    assert fm.family_of("antigravity", "claude-opus-5-5") == "opus" and fm.family_of("codex", "gpt-6.2-sol") == "sol"
+    assert fm.family_of("herdr", None) == fm.family_of(None, None) == fm.family_of("pi", "x") == "pi"
+    _, sc = main_scene()
+    t = [0.0]
+
+    def run_for(seconds):
+        for _ in range(round(seconds * FPS)):
+            t[0] += 1 / FPS
+            sc.spring_gl = True  # As the overlay sets it while the GL frame draws the swarm.
+            sc.step(t[0])
+            rows = sc.dispatch_gl_rows(t[0])
+            assert all(math.isfinite(v) for v in rows)
+        return rows
+
+    feed(sc, {"state": "ready"}, 0.0)
+    feed(sc, {"flights": []}, 0.0)
+    fl = sc.flights
+    run_for(1.0)
+    assert fl.out == 0.0 and not fl.visible() and sc.dispatch_gl_rows(t[0]) == [], "an empty list draws nothing"
+    feed(sc, {"flights": roster([0, 1])}, t[0])
+    run_for(1.0)
+    assert set(fl.flock.bodies) == {"oak/t0", "oak/t1"} and not fl.visible(), "hidden at rest in the hover view"
+    feed(sc, {"flight_pulse": {"id": "oak/t0", "way": "in"}}, t[0])
+    assert sc.replay_pulse_at == t[0], "unseen, a report still laps the loop"
+    point(sc, t[0], on_loop=True)
+    rows = run_for(1.5)
+    assert fl.out == 1.0 and fl.full == 1.0 and len(rows) // 11 >= fm.POOL and fl.spots, "the hover opens the view"
+    boxes = fl.boxes
+    assert len(boxes) == 2
+    win = types.SimpleNamespace(get_x=lambda: 0, get_y=lambda: 0, get_width=lambda: ov.WIDTH, get_height=lambda: 370)
+    widget = types.SimpleNamespace(compute_bounds=lambda _w: (True, win), get_visible=lambda: False,
+                                   get_width=lambda: ov.WIDTH)
+    stub = types.SimpleNamespace(scene=sc, companion_stage=None, area=widget, win=None, card=widget, answer="a",
+                                 in_game=False, details="", answer_open=False, caption_area=widget,
+                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
+    assert len(ov.Overlay._input_rects(stub)) == 3, "the region grows by each body's box while the view is open"
+    point(sc, t[0], tid="oak/t1")
+    run_for(0.6)
+    assert fl.pointed == "oak/t1" and fl.hover_on and any("·" in s[0] for s in fl.spots), "a body's detail line"
+    # Births, young, asking and pulses while the view is open.
+    feed(sc, {"flights": roster([0, 1, 2], asking=(1,), young={0: 2})}, t[0])
+    b0, b1 = fl.flock.bodies["oak/t0"], fl.flock.bodies["oak/t1"]
+    assert "oak/t2" in fl.flock.bodies and fl.flock.bodies["oak/t2"].origin is not None, "born from the loop"
+    assert len([y for y in b0.young if y.gone is None]) == 2 and b1.asking_at == t[0] and b1.answered_at is None
+    run_for(1.0)
+    feed(sc, {"flights": roster([0, 1, 2], young={0: 1})}, t[0])
+    assert len([y for y in b0.young if y.gone is None]) == 1 and b1.answered_at == t[0], "a young home, an answer"
+    feed(sc, {"flights": roster([0, 1, 2], asking=(1,), young={0: 1})}, t[0])
+    assert b1.answered_at is None and b1.asking_at == t[0], "a second ask shows again"
+    feed(sc, {"flight_pulse": {"id": "oak/t0", "way": "out"}}, t[0])
+    feed(sc, {"flight_pulse": {"id": "oak/t0", "way": "in"}}, t[0])
+    feed(sc, {"flight_pulse": {"id": "oak/none", "way": "sideways"}}, t[0])
+    assert b0.attend[-1] == t[0] and len(fl.pulses) == 2 and fl.laps, "pulses run"
+    run_for(0.2)
+    assert any(len(r) for r in [fm.pulse_rows(fl.flock, fl.pulses, t[0], ov.REPLAY_PULSE_SECONDS)])
+    # Landing: it pours home, the loop laps, and the stage's lines would list it.
+    feed(sc, {"flights": roster([1, 2], asking=(1,), landed=(0,))}, t[0])
+    assert b0.finish_at is not None and [f["id"] for f in fl.landed] == ["oak/t0"]
+    run_for(4.0)
+    assert "oak/t0" not in fl.flock.bodies and sc.replay_pulse_at > t[0] - 4.0, "it poured home and the loop lapped"
+    # A hostile string: cleaned, capped, and laid out with no error.
+    evil = "\ud800<b>x</b>\x00\x07‮" + "W" * 5000
+    feed(sc, {"flights": roster([1, 2]) + [{"id": evil, "name": evil, "agent": evil, "model": None,
+                                            "state": "working", "since": "soon", "doing": evil, "children": "x"},
+                                           {"id": "", "state": "working"}, "junk", {"id": "z", "state": "gone"}]},
+         t[0])
+    run_for(3.0)
+    hostile = [b for b in fl.flock.bodies.values() if b.tid not in ("oak/t1", "oak/t2")]
+    assert len(hostile) == 1 and len(hostile[0].name) <= ov.DISPATCH_RAW_CAP
+    for s in fl.spots:
+        s[0].encode("utf-8")
+        assert not any(ord(c) < 32 for c in s[0])
+    # Leaving: the view closes after the grace, and the region shrinks back to the loop's box.
+    point(sc, t[0])
+    run_for(ov.VIEW_HOVER_GRACE + ov.DISPATCH_OUT + 0.2)
+    assert not fl.visible() and fl.boxes == [] and len(ov.Overlay._input_rects(stub)) == 1, "closed, region back"
+    # The views: always keeps them out with no names; off drops everything; an unknown view changes nothing.
+    feed(sc, {"flights_view": "always"}, t[0])
+    run_for(1.0)
+    assert fl.visible() and fl.full == 0.0 and not fl.spots, "always: out, dimmed, no names"
+    feed(sc, {"flights_view": "sideways"}, t[0])
+    assert sc.flights_view == "always"
+    feed(sc, {"state": "listening"}, t[0])
+    run_for(1.0)
+    assert not fl.visible(), "flights give way to a turn"
+    feed(sc, {"state": "ready"}, t[0])
+    sc.spring_gl = False
+    sc.step(t[0] + 3.0)
+    assert not fl.visible() or fl.give < 1.0, "Cairo drawing the swarm hides them"
+    feed(sc, {"flights": []}, t[0])
+    run_for(5.0)
+    assert not fl.flock.bodies and not fl.visible(), "an empty list: every flight pours home"
+    feed(sc, {"flights_view": "off"}, t[0])
+    feed(sc, {"flights": roster([0])}, t[0])
+    assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
+    assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
+    print("flights: ok")
+
+
 if __name__ == "__main__":
-    mode = sys.argv[1]
-    if mode == "perf":
+    args = [a for a in sys.argv[1:] if a != "--light"]
+    mode = args[0]
+    if mode == "check":
+        check()
+    elif mode == "perf":
         print(json.dumps(perf(), indent=1))
     else:
-        out = os.path.abspath(sys.argv[2])
+        out = os.path.abspath(args[1])
         os.makedirs(out, exist_ok=True)
-        {"main": main, "stage": stage}[mode](out, [float(a) for a in sys.argv[3:]])
+        at = [float(a) for a in args[2:]]
+        {"hover": lambda: hover(out, at), "always": lambda: always(out, at), "stage": lambda: stage(out, at),
+         "sheet": lambda: sheet(out), "gsk": lambda: gsk(out)}[mode]()
