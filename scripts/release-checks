@@ -131,6 +131,7 @@ run watch "$SYS_PY" desktop/watch.py
 run mailbox "$SYS_PY" desktop/mailbox.py
 run journal "$SYS_PY" desktop/journal.py
 run reflect "$SYS_PY" desktop/reflect.py
+run recall "$SYS_PY" desktop/recall.py --check
 run agent-inbox "$SYS_PY" desktop/agent_inbox.py --check
 run render "$SYS_PY" desktop/render.py --check
 run server "$PY" desktop/server.py --check
