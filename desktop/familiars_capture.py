@@ -91,6 +91,10 @@ class Camera:
         """A name's ink width in logical px, in the stage's lettering."""
         return self._name(name, 0.0, 0.0)[1][0][2]
 
+    def measure_label(self, text):
+        """A label's ink width in logical px (the landed and detail lines)."""
+        return self._name(text, 0.0, 0.0, "c", "label")[1][0][2]
+
     def frame(self, sc, flock, now, extra_names=()):
         """The frame at now as a Cairo image: the engine's dust with the Familiars' grains, then the labels, the
         fan's names and the Familiars' names in Filament lettering."""
@@ -310,8 +314,8 @@ ORRERY_EVENTS = [(1.4, "spawn", "t4", "t4c0"), (3.0, "attend", "t5"), (3.4, "hov
                  (6.6, "hover", None)]
 
 
-def orrery_flock(stage, threads, moons, asking=(), start=-8.0, measure=None):
-    flock = fm.Familiars(stage, measure=measure)
+def orrery_flock(stage, threads, moons, asking=(), start=-8.0, measure=None, measure_label=None):
+    flock = fm.Familiars(stage, measure=measure, measure_label=measure_label)
     for k, (tid, name, fam) in enumerate(threads):
         flock.add(tid, name, fam, start - 30.0, seat=0.55 + fm.TAU * k / len(threads))
     for tid, n in moons.items():
@@ -333,7 +337,8 @@ def orrery(out, at):
     cam = Camera(W, H, SCALE, W / 2 / SCALE, 344 / SCALE)
     cam.name_grow = fm.COMPANION.name_scale
     sc = new_scene(W / SCALE)
-    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",), measure=cam.measure)
+    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",), measure=cam.measure,
+                         measure_label=cam.measure_label)
     flock.detail("t0", model="claude-opus-5-5", doing="Writing the landing copy", since=-260.0)
     flock.landed = [("Docs Pass", -250.0), ("Voice Takes", -70.0)]  # Two earlier flights, landed 4 min and 1 min ago.
     pre = 8.0
@@ -639,6 +644,23 @@ def check():
     print(f"families: {len(kinds) - len(wrong)} of {len(kinds)} agent and model pairs right" +
           (f"; wrong: {wrong}" if wrong else ""))
     ok &= not wrong
+    # Each stage body hovered in turn, over a whole lap: its detail line stays 24 px inside the stage, 520 px at most.
+    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",))
+    edge, worst = fm.COMPANION.box[0] - 24.0, 1e9
+    for tid, _, _ in ORRERY:
+        flock.detail(tid, model="claude-opus-5-5", doing="Writing the landing copy for the new release page",
+                     since=-260.0)
+    for f in range(0, round(120.0 * FPS), 5):
+        now = f / FPS
+        flock.hover(ORRERY[f // 600 % len(ORRERY)][0])
+        flock.step(now)
+        flock.rows(now)
+        for text, x, _, _, _, anchor in flock.details(now):
+            w = flock.measure_label(text)
+            x0 = x - w if anchor == "r" else x if anchor == "l" else x - w / 2.0
+            worst = min(worst, edge - (x0 + w), x0 + edge, fm.DETAIL_WIDE - w)
+    print(f"detail line: least room inside the stage's 24 px margin and the 520 px width {worst:.0f} px")
+    ok &= worst >= 0.0
     for n in (1, 3, 6, 10):
         g = room(n)
         print(f"main overlay {n:2d} threads: least gap to the loop {g['loop']:.0f} px (20), to the hint {g['hint']:.0f} px "
