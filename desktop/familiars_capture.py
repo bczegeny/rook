@@ -171,7 +171,8 @@ class Camera:
         key = (name, kind)
         if key not in self.sprites:
             probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
-            grow = self.name_grow * (fm.LANDED_SCALE if kind == "landed" else 1.0)  # Landed lines: smaller labels.
+            # Landed lines: smaller labels. Names: NAME_SIZE of the stage's lettering, so the bodies lead.
+            grow = self.name_grow * (fm.LANDED_SCALE if kind == "landed" else fm.NAME_SIZE if kind == "name" else 1.0)
             kind = "label" if kind == "landed" else kind
             text = ov._cased(name, kind)  # The whole name: no ellipsis inside a name.
             sprite = ov._lettering_sprite(probe, text, self.SCALE, kind, None, grow)[0]
@@ -736,6 +737,71 @@ def long_room(stage, n, seconds=8.0):
     return worst
 
 
+def detail_room(stage, n):
+    """Hover each body of n long-named threads in turn: the least gap from any detail line's box to another body's or
+    any young's grains and hair, another name, the loop, the hint and the landed columns; and how many showed none."""
+    st, ns = stage, stage.name_scale
+    lx, ly = fm.LOOP_BOX
+    keep = [(-lx, -ly, lx, ly)] + ([(-st.hint[0], st.hint[1], st.hint[0], st.hint[2])] if st.hint else [])
+    flock = long_flock(stage, n)
+    for f in range(-120, 0):
+        flock.step(f / FPS)
+        flock.rows(f / FPS)
+    least, empty, f = 1e9, 0, 0
+    for tid, b in flock.bodies.items():
+        flock.hover(tid)
+        for _ in range(36):  # Its detail settles in, then is measured over the last frames.
+            now = f / FPS
+            f += 1
+            flock.step(now)
+            rows = flock.rows(now)
+            lines = flock.details(now)  # As the overlay asks for it each frame.
+        shown = [a for name, *_, a in shown_names(flock, now) if name == b.shown]
+        empty += not lines and not (shown and shown[0] > 0.2)  # Its detail, or else its own name, says whose it is.
+        empty += len({(round(x, 1), anchor) for _, x, _, _, _, anchor in lines}) > 1  # One alignment for all lines.
+        boxes = []
+        for text, x, yy, _, _, anchor in lines:
+            w = flock.measure_label(text)
+            x0 = x - w if anchor == "r" else x if anchor == "l" else x - w / 2.0
+            t = yy - (4.0 * ns if anchor != "c" else 0.0)
+            boxes.append((x0, t, x0 + w, t + 11.0 * ns))
+        others = list(keep) + [c for c in flock.landed_boxes() if c]
+        others += [(x0, top, x1, top + 14.0 * ns) for name, x0, top, x1, a in shown_names(flock, now) if name != b.shown]
+        for o in flock.bodies.values():
+            slots = [(y.slot, len(y.grains)) for y in o.young if y.slot is not None] + [
+                (y.hair, y.nh) for y in o.young if y.hair is not None]
+            if o is not b:
+                slots.append((o.slot, len(o.grains)))
+            others += [(rows[i * 11], rows[i * 11 + 1]) * 2 for s_, c in slots for i in fm.slot_range(s_, c)
+                       if rows[i * 11 + 2] > 0.02]
+        least = min([least] + [fm._gap(bx, o) for bx in boxes for o in others])
+    return least, empty
+
+
+def word_cuts(stage, titles, n):
+    """Run n threads named from titles in turn: the shown texts that end inside a word (other than a lone word too
+    wide for its room), the most a shown text passes its room by, and the settled bodies that ever lack a name."""
+    flock = layout_flock(n, stage)
+    for k, b in enumerate(flock.bodies.values()):
+        b.name = titles[k % len(titles)]
+    mid, over, unnamed = [], -1e9, 0
+    for f in range(-120, 120):
+        now = f / FPS
+        flock.step(now)
+        flock.rows(now)
+        if f < 0:
+            continue
+        shown = {name: (x1 - x0, a) for name, x0, top, x1, a in shown_names(flock, now)}
+        unnamed = max(unnamed, n - sum(1 for _, a in shown.values() if a > 0.2))
+        for b in flock.bodies.values():
+            whole = b.name == b.shown or b.name.startswith(b.shown + " ")
+            if not whole and not (b.cut is not None and b.shown == b.name.split(" ")[0]) and b.name not in mid:
+                mid.append(b.name)
+            if b.shown in shown:
+                over = max(over, shown[b.shown][0] - stage.name_room)
+    return mid, over, unnamed
+
+
 def shown_names(flock, now):
     """(name, left, top, right, alpha) for each name as it draws, cut at its room."""
     out = []
@@ -954,6 +1020,7 @@ def _settle(cam, flock, sc, t, pre=8.0, hover=None, hover_at=None):
         flock.step(now)
         flock.rows(now)
         flock.landed_lines(now)
+        flock.details(now)  # As the overlay asks for it each frame.
         sc.step(now)
     return cam.frame(sc, flock, t, extra_names=[HINT] if flock.stage.hint else ())
 
@@ -1086,6 +1153,31 @@ def v5_names(out):
               img.get_width() + 24)
 
 
+def v6(out):
+    """The v6 stills: six threads named with the invented real-length titles on the main overlay and the stage, as
+    they rest and with a cut name hovered."""
+    from flights_capture import NAMES as TITLES
+    W, H = ov.COMPANION_STAGE
+    for where, stage in (("main", fm.OVERLAY), ("stage", fm.COMPANION)):
+        for hover in (None, "t1"):
+            if stage is fm.OVERLAY:
+                cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+            else:
+                cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
+                cam.name_grow = fm.COMPANION.name_scale
+            flock = layout_flock(6, stage, measure=cam.measure)
+            flock.measure_label = cam.measure_label
+            for b, text in zip(flock.bodies.values(), TITLES):
+                b.name = text
+            flock.detail("t1", model="claude-opus-5-5", doing="Reading the landing pass", since=-260.0)
+            img = _settle(cam, flock, new_scene(MAIN_W if stage is fm.OVERLAY else W / ov.COMPANION_SCALE), 4.0,
+                          hover=hover, hover_at=2.0)
+            cam.close()
+            name = f"v6-hover-{where}.png" if hover else f"v6-names-{where}-6.png"
+            what = "one cut name hovered" if hover else "at rest"
+            _page([(f"Six real-length titles, {what}", img)], os.path.join(out, name), img.get_width() + 24)
+
+
 def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
@@ -1189,9 +1281,10 @@ def check(timed=True):
                     flock.hover("t3")
                 flock.step(f / FPS)
                 flock.rows(f / FPS)
+                flock.details(f / FPS)  # As the overlay asks for it each frame.
             now = 59 / FPS
             ns = stage.name_scale
-            mine = [a for name, *_, a in shown_names(flock, now) if name == b.name]
+            mine = [a for name, *_, a in shown_names(flock, now) if name == b.shown]
             lines = flock.details(now)
             first = lines[0][2] - (4.0 * ns if lines and lines[0][5] != "c" else 0.0) if lines else None
             top = b.last[1] + b.low + fm.NAME_GAP
@@ -1204,6 +1297,112 @@ def check(timed=True):
                 print(f"hover on the {where}, cut name: name alpha {mine[0] if mine else 0.0:.2f} (0), detail's first "
                       f"line {first - top if first is not None else float('nan'):.1f} px from the name's top (0)")
                 ok &= not mine and first is not None and abs(first - top) <= 1.0
+    from flights_capture import NAMES as TITLES  # The builder's invented thread titles, at real length.
+    titles = list(TITLES) + [LONG[3], "AntidisestablishmentarianismFloccinaucinihilipilificationism"]
+    for stage in (fm.OVERLAY, fm.COMPANION):
+        for k in range(0, len(titles), 10):
+            group = titles[k:k + 10]
+            mid, over, unnamed = word_cuts(stage, group, len(group))
+            print(f"word cuts on the {'stage' if stage is fm.COMPANION else 'main overlay'}, titles {k + 1} to "
+                  f"{k + len(group)}: {len(mid)} shown texts end inside a word{(' ' + repr(mid)) if mid else ''}; a text "
+                  f"passes its room by {over:.1f} px at most; {unnamed} settled bodies without a name")
+            ok &= not mid and over <= 0.01 and not unnamed
+    for stage in (fm.OVERLAY, fm.COMPANION):  # Names stay still: over two full orbits, no shown text changes.
+        edge = stage.box[0] - 24.0
+        for n in (6, 10, 20):
+            flock = long_flock(stage, n) if n <= 10 else layout_flock(n, stage)
+            changes, seen, bad = 0, None, 0
+            for f in range(-60, round(2.0 * fm.TAU / fm.ORBIT * 30.0)):
+                flock.step(f / 30.0)
+                flock.rows(f / 30.0)
+                now_shown = tuple(b.shown for b in flock.bodies.values())
+                if f >= 0 and seen is not None and now_shown != seen:
+                    changes += 1
+                seen = now_shown
+                for b in flock.bodies.values():  # Every name's stretch: in order, inside the stage, its floor wide.
+                    if b.last is not None:
+                        x0, x1 = b.name_span(b.last[0])
+                        bad += b.span[0] > b.span[1] or x0 < -edge - 0.01 or x1 > edge + 0.01 or (
+                            b.room_w < fm.NAME_FLOOR)
+            print(f"names over two orbits on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads:"
+                  f" {changes} changes of a shown text (0); {bad} frames a name's stretch was out of order, left the "
+                  f"stage or was under its floor (0)")
+            ok &= not changes and not bad
+    # Two bodies closer than the row gap: the name stays whole, inside the stage, at least its floor wide.
+    for stage, xs in ((fm.COMPANION, (352.0, 348.0)), (fm.COMPANION, (300.0, 260.0))):
+        flock = long_flock(stage, 2)
+        for f in range(-60, 0):
+            flock.step(f / FPS)
+            flock.rows(f / FPS)
+        a, b = flock.bodies.values()
+        for o, x in zip((a, b), xs):
+            o.last = (x, 40.0) + o.last[2:]
+        flock._cut()
+        x0, x1 = a.name_span(xs[0])
+        edge = stage.box[0] - 24.0
+        good = a.span[0] <= a.span[1] and -edge - 0.01 <= x0 and x1 <= edge + 0.01 and a.room_w >= fm.NAME_FLOOR
+        print(f"bodies at x = {xs[0]:.0f} and {xs[1]:.0f} on the stage: the name draws {x0:.1f} to {x1:.1f} "
+              f"({x1 - x0:.1f} px, room {a.room_w:.0f}), inside the stage: {good}")
+        ok &= good
+    flock = long_flock(fm.OVERLAY, 3)  # A finishing body passes 10 px from a seated one: the seated name stays centred.
+    for f in range(-60, 0):
+        flock.step(f / FPS)
+        flock.rows(f / FPS)
+    a, b = list(flock.bodies.values())[:2]
+    flock.finish(b.tid, -0.5)
+    b.last = (a.last[0] + 10.0, a.last[1]) + b.last[2:]
+    flock._cut()
+    x0, x1 = a.name_span(a.last[0])
+    print(f"a finishing body 10 px from a seated one: its name's middle {((x0 + x1) / 2.0 - a.last[0]):+.1f} px from "
+          f"its body (0)")
+    ok &= abs((x0 + x1) / 2.0 - a.last[0]) < 0.5
+    # A hovered cut body lands, is dropped and resumes: its name shows. One whose detail finds no room keeps its name.
+    for spaced in (True, False):
+        flock = long_flock(fm.OVERLAY, 6)
+        if not spaced:
+            flock.measure_label = lambda text: 1e4
+        b = flock.bodies["t3"]
+        for f in range(-60, 60):
+            if f == 0:
+                flock.hover("t3")
+            flock.step(f / FPS)
+            flock.rows(f / FPS)
+            flock.details(f / FPS)
+        if spaced:
+            name, plan = b.name, b.family
+            flock.finish("t3", 1.0)
+            fm.drop_now(flock, "t3")
+            b = flock.add("t3", name, plan, 1.2)
+            for f in range(72, 360):
+                flock.step(f / FPS)
+                flock.rows(f / FPS)
+                flock.details(f / FPS)
+        now = flock.last_t
+        shown = [a for name, *_, a in shown_names(flock, now) if name == b.shown]
+        what = "landed, dropped and resumed" if spaced else "hovered with no room for its detail"
+        print(f"a cut body {what}: its name's alpha {shown[0] if shown else 0.0:.2f}; hovered "
+              f"{flock.hovered is not None}")
+        ok &= bool(shown) and shown[0] > 0.2
+    flock = fm.Familiars(fm.OVERLAY)  # One birth among 100 threads: its frame's cost.
+    for k in range(100):
+        flock.add(f"h{k}", f"Thread {k}", "opus", -30.0, later=True)
+    flock.placed(-30.0)
+    for f in range(-60, 0):
+        flock.step(f / FPS)
+        flock.rows(f / FPS)
+    nb = flock.add("nb", "Newborn", "neon", 0.0)
+    nb.origin, nb.back = (168.0, -4.0), (-1.0, 0.0)
+    began = time.perf_counter()
+    flock.step(0.0)
+    flock.rows(0.0)
+    print(f"one birth frame among 100 threads: {1000 * (time.perf_counter() - began):.1f} ms")
+    for stage in (fm.OVERLAY, fm.COMPANION):
+        for n in (6, 10):
+            least, empty = detail_room(stage, n)
+            print(f"hover detail on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads, each "
+                  f"body in turn: least gap to bodies, young, hair, names, the loop, the hint and landed lines "
+                  f"{least:.1f} px ({8.0 * stage.name_scale:.1f}); {empty} showed nothing or broke one alignment")
+            ok &= least >= 8.0 * stage.name_scale - 0.01 and not empty
     st = copy.deepcopy(fm.OVERLAY)  # A fresh main overlay: none of its seats solved yet.
     st._seats, st._boxes, st._rows, st._bottoms, st._under, st._next_rank = [], [], [], [], None, 0
     began = time.perf_counter()
@@ -1307,6 +1506,8 @@ if __name__ == "__main__":
             v5(out)
         elif mode == "v5-names":
             v5_names(out)
+        elif mode == "v6":
+            v6(out)
         elif mode == "young":
             young_still(out)
         elif mode == "landed":
