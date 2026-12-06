@@ -5748,7 +5748,7 @@ def check_speech():
             written = "Nginx is lyeve."
             sp, _, _, resp = await stream_answer(written, [written])
             assert [m["text"] for _, m in sp] == [written] and resp["spoken"] == written, (sp, resp)
-            assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lyeve."
+            assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lie've."
         finally:
             speech.PRONUNCIATIONS.unlink()
         # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.

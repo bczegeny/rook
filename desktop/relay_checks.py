@@ -347,11 +347,14 @@ def check_settings():
         # A sense spelling maps back to one word on screen: its own word, or another entry's spelling or word, is refused.
         before_senses = (cfg_home / "rook/pronunciations.json").read_text()
         for spelling, why in (("Tear", "is the word itself"), ("lyve", 'is already the spelling of "live"'),
+                              ("Lie\u2019ve", 'is already the spelling of "live"'),
                               ("live", "is already a word with its own spelling")):
             refused = run_cli("pronounce", "sense", "add", "tear", spelling, "the noun for a drop from the eye")
             assert refused.returncode and why in refused.stderr, (spelling, refused.stdout, refused.stderr)
         refused = run_cli("pronounce", "sense", "add", "LYVE", "lahyve", "the adjective")
         assert refused.returncode and '"LYVE" is already the spelling of "live"' in refused.stderr, refused.stderr
+        refused = run_cli("pronounce", "sense", "add", "Lie’ve", "lahyve", "the adjective")
+        assert refused.returncode and 'is already the spelling of "live"' in refused.stderr, refused.stderr
         assert (cfg_home / "rook/pronunciations.json").read_text() == before_senses
         # An add replaces the word in every case form, and stores its spelling in lowercase.
         (cfg_home / "rook/pronunciations.json").write_text(json.dumps({"senses": {"small": {
