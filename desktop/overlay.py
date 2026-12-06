@@ -5378,7 +5378,8 @@ class FlightsState:
             for f in [f for fid, f in self.known.items() if f["state"] != "landed" and fid not in self.flock.bodies]:
                 self._born(f, now, scene)
         self.name_spots(now)
-        self.boxes = [] if scene.flights_hidden else self.body_boxes()  # A hiding overlay takes no box, at once.
+        # Closing (a cleared hover, the grace's end, a give-way) or hiding: no box, at once, while the view eases out.
+        self.boxes = self.body_boxes() if out and give and not scene.flights_hidden else []
 
     def gl_rows(self, now, y_off):
         """Every flights grain this frame as the dust engine's rows, about the working centre; [] while hidden."""
@@ -15970,10 +15971,24 @@ def _check_placement():
                 return 999
 
             def hovering(scene):
-                """The flights' view open under the pointer, with one body's box in the input region."""
-                scene.flights = FlightsState()
-                scene.flights.hover_on, scene.flights.boxes = True, [("oak/t0", 0.0, 0.0, 9.0, 9.0)]
+                """The flights' view open under the pointer, with a body's box in the input region."""
+                scene.handle({"state": "ready"}, 0.0)
+                scene.handle({"flights": [{"id": "oak/t0", "name": "Tech", "agent": "codex", "model": None,
+                                           "state": "working", "since": 0, "children": []}]}, 0.0)
+                for k in range(150):
+                    if k == 60:
+                        scene.flights.pointer(True, k / 60, (0.0, 0.0))
+                    scene.spring_gl = True
+                    scene.step(k / 60)
+                    scene.dispatch_gl_rows(k / 60)  # The draw's side: each body's last place, which its box needs.
+                assert scene.flights.boxes and scene.flights.hover_on, "the view is open"
                 return scene.flights
+
+            def closed(fl, scene):
+                """One tick after the clear: no body's box is left in the input region."""
+                scene.spring_gl = True
+                scene.step(150 / 60)
+                return not fl.hover_on and fl.boxes == []
 
             def make_stub_overlay(display_names):
                 ov = Overlay.__new__(Overlay)
@@ -16198,10 +16213,8 @@ def _check_placement():
                     scattered = []
                     orig_scatter = ov.scene.scatter
                     ov.scene.scatter = lambda: scattered.append(1) or orig_scatter()
-                    fl = hovering(ov.scene)
                     assert ov._follow_focus() is False
                     assert ov.monitor.get_connector() == "DP-2" and scattered == [1], (ov.monitor, scattered)
-                    assert not fl.hover_on and fl.boxes == [], "a move ends the flights' hover: no leave may follow"
                     # Back at rest, _check_focus detects focus moved back to DP-1 via .socket.sock.
                     ov.scene = Scene(0.0)
                     m_d1["focused"], m_d2["focused"] = True, False
@@ -16253,13 +16266,15 @@ def _check_placement():
                     fl = hovering(ov.scene)
                     ov._replace("the monitors changed")
                     assert ov.monitor.get_connector() == "DP-1"
-                    assert not fl.hover_on and fl.boxes == [], "a rebuild ends the flights' hover"
+                    assert closed(fl, ov.scene), "a rebuild ends the flights' hover"
                     # Plugged back in: the once-a-second check brings Rook back to it.
                     hypr_state["monitors"] = [m_d1, m_d2]
                     write_state()
                     timers.clear()
                     assert ov._check_focus() is True and ov._focus_name == "DP-2", ov._focus_name
+                    fl = hovering(ov.scene)
                     assert ov._follow_focus() is False and ov.monitor.get_connector() == "DP-2"
+                    assert closed(fl, ov.scene), "a move ends the flights' hover: no leave may follow"
                     # Off: Rook follows the focused monitor again at once.
                     ov._set_companion_screen(None)
                     assert ov.companion_screen is None and ov.monitor.get_connector() == "DP-1"
@@ -16309,7 +16324,7 @@ def _check_placement():
                     fl = hovering(ov.scene)
                     ov._set_focus(True)
                     assert ov.in_game and ov.monitor.get_connector() == "DP-1" and not timers, timers
-                    assert not fl.hover_on and fl.boxes == [], "entering the game ends the flights' hover"
+                    assert closed(fl, ov.scene), "entering the game ends the flights' hover"
                     # The game takes focus back inside the wait, once or in a quick double toggle: each wait is
                     # cancelled, and Rook never moves.
                     into_game(False)
