@@ -592,6 +592,7 @@ def _group_box(tall, side):
                                                                                                DRIFT)))
 YOUNG = 0.45  # A young body's size against its parent's.
 NAME_GAP = 8.0  # A name's top below its parent body's bottom, in px.
+NAME_MID = 0.85  # A name's brightness at mid depth: 0.7 behind, 1.0 in front.
 LOOP_H = 60.0  # The resting loop's height on the main overlay, in px.
 # A parent body's height (dome and arms, without its young) against the loop's, by the most threads it shares with.
 STANDS = ((3, 0.55), (6, 0.48), (None, 0.40))
@@ -886,11 +887,13 @@ def to_loop_yaw(theta, x):
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Familiars:
-    def __init__(self, stage=OVERLAY, loop_y=0.0, measure=None, gid0=0):
-        """measure(name) is a name's width in px in the stage's lettering; gid0 is the instance number the dust shader
-        gives the pool's first slot (0 when flights rows come first among the extra rows)."""
+    def __init__(self, stage=OVERLAY, loop_y=0.0, measure=None, gid0=0, measure_label=None):
+        """measure(name) is a name's width in px in the stage's lettering, and measure_label(text) a label's (the
+        landed and detail lines); gid0 is the instance number the dust shader gives the pool's first slot (0 when
+        flights rows come first among the extra rows)."""
         self.stage, self.loop_y = stage, loop_y
         self.measure = measure or (lambda name: 10.0 * len(name) * stage.name_scale)
+        self.measure_label = measure_label or (lambda text: 0.82 * self.measure(text))
         # The shader makes about one grain in eight a sparkle by its instance number and draws it 2.25 times as bright.
         # On a small body that reads as a lit spot beside the rail, so the pool evens those slots out.
         self.sparks = [i * 11 + 2 for i in range(POOL) if (((i + gid0) * 2654435761) & 0xFFFFFFFF) % 100 < 12]
@@ -1487,7 +1490,7 @@ class Familiars:
             # A body born from a send strand takes over its name there: the name reveals at the strand's end as the
             # strand lands and rides under the body from the first frame, so it never stays behind at the strand.
             reveal = now - b.born
-            a = (0.7 + 0.3 * (0.5 + 0.5 * z)) * b.name_a
+            a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
             if a > 0.01:
@@ -1512,7 +1515,8 @@ class Familiars:
         for k, (name, at) in enumerate(shown):
             # Each newer line pushes it up one line, eased as the newer one arrives.
             lift = sum(smoother((now - later) / 0.6) for _, later in shown[k + 1:])
-            a = 0.62 * smooth((now - at) / 0.5) * (1.0 - smooth((now - at - keep) / 1.0))
+            # 0.7 of a name's brightness at mid depth, so a landed line never competes with a live body's name.
+            a = 0.7 * NAME_MID * smooth((now - at) / 0.5) * (1.0 - smooth((now - at - keep) / 1.0))
             if len(shown) - k > LANDED_MAX:
                 a *= 1.0 - smooth((now - shown[k + LANDED_MAX][1]) / 0.6)
             if a > 0.01:
@@ -1538,14 +1542,19 @@ class Familiars:
                 b.since = since
 
     def details(self, now):
-        """(text, x, top y, alpha, reveal seconds, anchor) for the hovered body: one small line under its name (model,
-        how long it has run, how many subagents, and what it is doing). It drops words from its end rather than meet a
-        neighbour's name or body, and shows nothing if even its first word would."""
+        """(text, x, y, alpha, reveal seconds, anchor) per line for the hovered body: a small line under its name (model,
+        how long it has run, how many subagents, and what it is doing), at most DETAIL_WIDE wide and 24 px inside the
+        stage. It wraps between words onto a second line, and it ends under its name's end in the stage's right third
+        (starts under its start in the left third). It drops words from its end rather than meet a neighbour's name or
+        body, and shows nothing if even its first word would. y is a centred line's top, or a left or right anchored
+        line's middle."""
         b = self.bodies.get(self.hovered)
         if b is None or b.last is None or self.hover_a <= 0.01 or not self.stage.names:
             return []
+        st = self.stage
+        ns = st.name_scale
         x, y = b.last[0], b.last[1]
-        top = y + b.low + NAME_GAP + 16.0 * self.stage.name_scale
+        top = y + b.low + NAME_GAP + 16.0 * ns
         young = sum(1 for yg in b.young if yg.gone is None)
         words = [w for w in (model_label(b.model), _ago(now - b.since, short=True),
                              f"{young} subagent{'' if young == 1 else 's'}" if young else None, b.doing) if w]
@@ -1557,20 +1566,54 @@ class Familiars:
                 others.append((ox - r, oy - r, ox + r, oy + r))  # Its body.
                 if o.name_a > 0.01:
                     ot = oy + o.low + NAME_GAP
-                    others.append((ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * self.stage.name_scale))
-        edge = self.stage.box[0] - 24.0 if self.stage.box else 1e9
+                    others.append((ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * ns))
+        edge = st.box[0] - 24.0 if st.box else 1e9  # 24 px inside the stage's edge.
+        # In the stage's right third it ends under its name's end; in the left third it starts under its name's start.
+        anchor = "r" if x > edge / 3.0 else "l" if x < -edge / 3.0 else "c"
+        at = x + b.name_half if anchor == "r" else x - b.name_half if anchor == "l" else x
+        at = max(-edge, min(edge, at))
+        room = min(DETAIL_WIDE, at + edge if anchor == "r" else edge - at if anchor == "l" else 2.0 * (edge - abs(at)))
         while words:
-            text = " \u00b7 ".join(words)
-            half = 0.82 * self.measure(text) / 2.0  # The small caps run about 0.82 of the name's width.
-            if half > edge:
-                words.pop()
-                continue
-            x = max(-edge + half, min(edge - half, b.last[0]))  # It stays inside the stage's edge.
-            box = (x - half - 4.0, top - 2.0, x + half + 4.0, top + 13.0 * self.stage.name_scale)
-            if not any(box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3] for o in others):
-                return [(text, x, top, 0.8 * self.hover_a * b.name_a, 9.0, "c")]
-            words.pop()
+            # It tries its full width, then each break into two lines, so it wraps before it drops a word.
+            joined = lambda ws: self.measure_label(" · ".join(ws))
+            for wide in [room] + [min(room, max(joined(words[:i]), joined(words[i:]))) for i in range(1, len(words))]:
+                lines = _wrap(words, wide, self.measure_label)
+                if len(lines) <= 2:
+                  boxes = []
+                  for k, line in enumerate(lines):
+                      w = self.measure_label(line)
+                      x0 = at - w if anchor == "r" else at if anchor == "l" else at - w / 2.0
+                      t = top + k * 14.0 * ns
+                      boxes.append((x0 - 4.0, t - 2.0, x0 + w + 4.0, t + 13.0 * ns))
+                  if not any(bx[0] < o[2] and o[0] < bx[2] and bx[1] < o[3] and o[1] < bx[3] for bx in boxes
+                             for o in others):
+                      a = 0.8 * self.hover_a * b.name_a
+                      # A left or right anchored line is placed by its middle; a centred one by its top.
+                      return [(line, at, top + k * 14.0 * ns + (4.0 * ns if anchor != "c" else 0.0), a, 9.0, anchor)
+                              for k, line in enumerate(lines)]
+            words.pop()  # It drops words from its end rather than meet a neighbour, or run past two lines.
         return []
+
+
+DETAIL_WIDE = 520.0  # The detail line's widest, in px.
+
+
+def _wrap(words, room, measure):
+    """The detail line's words in lines no wider than room, broken between its parts, or between the words of one
+    part that is too wide alone."""
+    lines, cur = [], ""
+    for part in words:
+        for i, w in enumerate([part] if measure(part) <= room else part.split(" ")):
+            t = cur + (" " if i else " \u00b7 ") + w if cur else w
+            if measure(t) <= room:
+                cur = t
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+    if cur:
+        lines.append(cur)
+    return lines
 
 
 def model_label(model):
