@@ -623,6 +623,26 @@ def long_room(stage, n, seconds=8.0, landed=0):
     return worst
 
 
+def orbit_names(stage, n, orbits=2.0):
+    """n threads on stage over that many full orbits: how many times a shown text changed, and in how many frames a name's
+    stretch was out of order, left the stage or was under its floor."""
+    edge = stage.box[0] - 24.0
+    flock = long_flock(stage, n) if n <= 10 else layout_flock(n, stage)
+    changes, seen, bad = 0, None, 0
+    for f in range(-60, round(orbits * fm.TAU / fm.ORBIT * 30.0)):
+        flock.step(f / 30.0)
+        flock.rows(f / 30.0)
+        now_shown = tuple(b.shown for b in flock.bodies.values())
+        if f >= 0 and seen is not None and now_shown != seen:
+            changes += 1
+        seen = now_shown
+        for b in flock.bodies.values():  # Every name's stretch: in order, inside the stage, its floor wide.
+            if b.last is not None:
+                x0, x1 = b.name_span(b.last[0])
+                bad += b.span[0] > b.span[1] or x0 < -edge - 0.01 or x1 > edge + 0.01 or b.room_w < fm.NAME_FLOOR
+    return changes, bad
+
+
 def detail_room(stage, n):
     """Hover each body of n long-named threads in turn: the least gap from any detail line's box to another body's or
     any young's grains and hair, another name, the loop, the hint and the landed stacks; and how many showed none."""
@@ -1030,12 +1050,12 @@ def bloom_input(rows, x0, y0, w, h):
             for cy in ((y + 0.5) * 2.0 - 0.5 for y in range((h + 1) // 2))]
 
 
-def haze_check():
-    """11: no pixel passes the engine's bloom knee from two or more planet grains: 200 ids at 24 and 33 px, each with
-    two moons, at two moments of its spin."""
+def haze_check(count=200):
+    """11: no pixel passes the engine's bloom knee from two or more planet grains: count ids at 24 and 33 px, each
+    with two moons, at two moments of its spin."""
     worst, over = (0.0, ""), []
     for tall in (24.0, 33.0):
-        for k in range(200):
+        for k in range(count):
             tid = f"oak/t{k}"
             flock = lone_flock([tid], tall, [0.0], moons={tid: 2})
             b = flock.bodies[tid]
@@ -1050,7 +1070,7 @@ def haze_check():
                 worst = max(worst, (v, f"{tid} at {tall:.0f} px"))
                 if v > fm.BLOOM_KNEE:
                     over.append(f"{tid} {tall:.0f} px {v:.2f}")
-    print(f"test 11: 400 worlds with two moons, two moments each: the highest bloom input from stacked planet grains "
+    print(f"test 11: {2 * count} worlds with two moons, two moments each: the highest bloom input from stacked planet grains "
           f"{worst[0]:.3f} ({worst[1]}), {len(over)} over the knee {fm.BLOOM_KNEE}" +
           (": " + ", ".join(over[:12]) if over else ""))
     return not over
@@ -1675,17 +1695,15 @@ def condense_check(stage, n):
     return out
 
 
-def planet_checks():
-    """The Designer's tests the model can measure without GL: 1 (centre and peak), 2 (no grain between bodies), 3
-    (neighbour pairs), 4 (two processes), 5 (moonlets hide and count), 8 (shimmer), 9 (asking) and 10 (grains)."""
-    ok = True
+def lit_night(count=200):
+    """Test 1 over the first count ids: whether it holds (see planet_checks)."""
     # 1: at 24 and 33 px every planet shows its limb and a curved band; it is lit from the upper
     # left (its lit grains 1.8 to 3.5 times its night ones), bright enough beside the loop, its centre never
     # brighter than its lit side, and
     # nothing behind it shows across its disc (band grains on the far side, rings behind it).
     worst_c, worst_q, most_q, back, bare, means = 0.0, 1e9, 0.0, 0.0, [], []
     for tall in (24.0, 33.0):
-        for k in range(200):
+        for k in range(count):
             tid = f"oak/t{k}"
             sp = fm.planet_spec(tid)
             bands, storm = fm.rails(sp, tall)
@@ -1716,11 +1734,18 @@ def planet_checks():
                         back = max(back, v)  # A ring behind the planet, inside its disc.
                     elif part in (0, 3) and zn < 0.0:
                         back = max(back, v)  # A band or storm grain on the far side.
-    print(f"test 1: 400 planets at 24 and 33 px: {len(bare)} lack a band; upper-left "
+    print(f"test 1: {2 * count} planets at 24 and 33 px: {len(bare)} lack a band; upper-left "
           f"lit grains {worst_q:.2f} to {most_q:.2f} times the night ones on screen (1.8 to 3.5); its drawn grains' mean on screen "
           f"{min(means):.2f} of a loop rest grain at least (judged against the loop in the p3 frames); centre at most {worst_c:.2f} of the brightest "
           f"grain (1.00 or less: the lit side may match it, never pass it); brightest grain behind the disc {back:.3f} (0)")
-    ok &= not bare and worst_c <= 1.0 and back <= 0.001 and 1.8 <= worst_q and most_q <= 3.5
+    return not bare and worst_c <= 1.0 and back <= 0.001 and 1.8 <= worst_q and most_q <= 3.5
+
+
+def planet_checks():
+    """The Designer's tests the model can measure without GL: 1 (centre and peak), 2 (no grain between bodies), 3
+    (neighbour pairs), 4 (two processes), 5 (moonlets hide and count), 8 (shimmer), 9 (asking) and 10 (grains)."""
+    ok = True
+    ok &= lit_night()
     glow = world_glow()
     print(f"glow: the twelve worlds' total light on screen, in loop rest grains: {sum(t for t, _ in glow) / 12:.1f} on average "
           f"(least {min(t for t, _ in glow):.1f}); 90th-percentile grain {sum(p for _, p in glow) / 12:.2f}")
@@ -1871,6 +1896,36 @@ def planet_digest():
         flock.step(f / FPS)
         rows = flock.rows(f / FPS)
     return hashlib.sha256(repr([round(v, 9) for v in rows]).encode()).hexdigest()
+
+
+def core(count=30):
+    """The fast core: one honest sample of each guard that has caught a real fault, for every deploy (about 20 s on
+    the build machine). check stays the full sweep, run by hand. count: the ids for the lit/night ratio and the bloom
+    cap, at their fixed sizes. Returns whether every bar held."""
+    ok = lit_night(count)
+    ok &= haze_check(count)
+    changes, bad = orbit_names(fm.COMPANION, 10, 0.5)  # Every body passes five seats' places.
+    print(f"names over half an orbit on the stage at 10 threads: {changes} changes of a shown text (0); {bad} frames a "
+          f"name's stretch was out of order, left the stage or was under its floor (0)")
+    ok &= not changes and not bad
+    gap, shown, honest = landed_room(20, 60.0)  # Each of the six hovered once.
+    print(f"landed lines on the stage: 20 land and one leaves; {shown} show, and with the fold's count they "
+          f"{'add up' if honest else 'DO NOT add up'} to the 19 landed; least gap {gap:.1f} px")
+    ok &= honest and gap > 0.0
+    ok &= landing_seats_check()
+    for n in (6, 10, 15):  # A birth shows within 3 s; no name crosses another body; names and bodies keep apart.
+        c = visible_case(fm.COMPANION, n, 2)
+        good = c["seen"] is not None and c["born"] >= 0.0 and c["body"][0] >= 2.0 and c["names"][0] > 0.0 and (
+            not c["over"])
+        print(f"the stage at {n} threads, two moons each: the newborn lit after {c['seen']} s; least body gap "
+              f"{c['body'][0]:.1f} px (2); least name gap {c['names'][0]:.1f} px (0); {len(c['over'])} frames a name "
+              f"crossed another body (0)" + ("" if good else " FAILED"))
+        ok &= good
+    least, empty = detail_room(fm.COMPANION, 6)
+    print(f"hover detail on the stage at 6 threads: least gap {least:.1f} px ({8.0 * fm.COMPANION.name_scale:.1f}); "
+          f"{empty} showed nothing or broke one alignment (0)")
+    ok &= least >= 8.0 * fm.COMPANION.name_scale - 0.01 and not empty
+    return ok
 
 
 def check(timed=True):
@@ -2040,22 +2095,8 @@ def check(timed=True):
                   f"passes its room by {over:.1f} px at most; {unnamed} settled bodies without a name")
             ok &= not mid and over <= 0.01 and not unnamed
     for stage in (fm.OVERLAY, fm.COMPANION):  # Names stay still: over two full orbits, no shown text changes.
-        edge = stage.box[0] - 24.0
         for n in (6, 10, 20):
-            flock = long_flock(stage, n) if n <= 10 else layout_flock(n, stage)
-            changes, seen, bad = 0, None, 0
-            for f in range(-60, round(2.0 * fm.TAU / fm.ORBIT * 30.0)):
-                flock.step(f / 30.0)
-                flock.rows(f / 30.0)
-                now_shown = tuple(b.shown for b in flock.bodies.values())
-                if f >= 0 and seen is not None and now_shown != seen:
-                    changes += 1
-                seen = now_shown
-                for b in flock.bodies.values():  # Every name's stretch: in order, inside the stage, its floor wide.
-                    if b.last is not None:
-                        x0, x1 = b.name_span(b.last[0])
-                        bad += b.span[0] > b.span[1] or x0 < -edge - 0.01 or x1 > edge + 0.01 or (
-                            b.room_w < fm.NAME_FLOOR)
+            changes, bad = orbit_names(stage, n)
             print(f"names over two orbits on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads:"
                   f" {changes} changes of a shown text (0); {bad} frames a name's stretch was out of order, left the "
                   f"stage or was under its floor (0)")
@@ -2205,6 +2246,10 @@ if __name__ == "__main__":
     mode, rest = sys.argv[1], sys.argv[2:]
     if mode == "check":
         check()
+    elif mode == "core":  # The fast core for every deploy (see core).
+        good = core()
+        print("ok" if good else "FAILED")
+        sys.exit(0 if good else 1)
     elif mode == "seats":
         good = all([seats_check(seed) for seed in (7, 11, 23)] + [landing_seats_check()])
         print("ok" if good else "FAILED")
