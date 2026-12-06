@@ -621,7 +621,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -889,6 +889,29 @@ def check_window_height():
     assert not fl.visible() and fl.extra_height() == 0 and fl.boxes == [], "closed: today's area"
     loop = (ov.WIDTH / 2 - ov.LOOP_HIT[0] / 2, sc.rest_pad - ov.LOOP_HIT[1] / 2, *ov.LOOP_HIT)
     assert rects(sc) == [tuple(int(round(v)) for v in loop)], rects(sc)
+
+
+def check_grow_bounded():
+    """The drawing area never grows past the monitor's bottom (1440 px tall when unknown), a fault in the size turns
+    flights off, and a list of 500 threads raises nothing."""
+    sc, clock, run = live((0, 1))
+    stub = types.SimpleNamespace(scene=sc, bounds=(0, 0, 2560, 1440), top=8)
+    sc.flights.extra_height = lambda: 13700
+    assert sc.lift + ov.ORB_H + ov.Overlay._flights_grow(stub) == 1440 - 8, "the monitor's bottom"
+    stub.bounds = None
+    assert sc.lift + ov.ORB_H + ov.Overlay._flights_grow(stub) == 1440, "a monitor not known"
+
+    def boom():
+        raise RuntimeError("a test fault")
+    sc.flights.extra_height = boom
+    assert ov.Overlay._flights_grow(stub) == 0 and sc.flights is None and sc.flights_faulted, "contained"
+    sc, clock, run = live((0, 1))
+    feed(sc, {"flights": roster(range(500))}, clock.t)
+    point(sc, clock.t, on_loop=True)
+    run(0.5)
+    stub = types.SimpleNamespace(scene=sc, bounds=(0, 0, 2560, 1440), top=8)
+    grow = ov.Overlay._flights_grow(stub) if sc.flights is not None else 0
+    assert sc.lift + ov.ORB_H + grow <= 1440 - 8, grow
 
 
 def check_early_landing():

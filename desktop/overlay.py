@@ -14373,6 +14373,17 @@ class Overlay(Gtk.Application):
                 return False
         return self._again(self._pace(now, show))
 
+    def _flights_grow(self):
+        """How far the drawing area grows down for the flights' rows of seats: never past the monitor's bottom (1440 px
+        tall when the monitor is not known), and nothing on a fault, which turns flights off."""
+        try:
+            grow = self.scene.flights.extra_height()
+        except Exception as error:
+            self.scene.flights_fault("size", error)
+            return 0
+        room = int(self.bounds[3] - self.top) if self.bounds is not None and self.top is not None else 1440
+        return max(0, min(grow, room - self.scene.lift - ORB_H))
+
     def _size_canvas(self, now):
         """A scene or active dispatch fan gets the width it needs without ever shifting the presence on screen."""
         if getattr(self, "companion_stage", None) is not None:
@@ -14393,7 +14404,7 @@ class Overlay(Gtk.Application):
             grow = 0
             if self.scene.flights is not None and self.scene.flights.visible():
                 width = WIDTH  # The flights' orbit, inside the window the loop already has.
-                grow = self.scene.flights.extra_height()  # Rows of seats under it, past twelve threads.
+                grow = self._flights_grow()  # Rows of seats under it, past twelve threads.
             size = (width, self.scene.lift + ORB_H + grow)
             win_w = WIDTH
         if self._centred:
