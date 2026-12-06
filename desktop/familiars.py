@@ -2178,20 +2178,18 @@ class Familiars:
             return []
 
         def fit(anchor, at, lines):
-            """The lines placed at anchor and at, or None if one would leave the stage or meet any of others."""
+            """The lines placed at anchor and at, or None if one would leave the stage or meet any of others. Every
+            line shares one alignment, slid inward together as far as the widest needs."""
+            widths = [measure(line) for line in lines]
+            most = max(widths, default=0.0)
+            if most > 2.0 * edge:
+                return None
+            at = max(at, -edge + most) if anchor == "r" else min(at, edge - most) if anchor == "l" else max(
+                -edge + most / 2.0, min(edge - most / 2.0, at))
             placed = []
-            for k, line in enumerate(lines):
-                w = measure(line)
-                if w > 2.0 * edge:
-                    return None
-                if anchor == "r":
-                    right = max(at, -edge + w)
-                    left, ax = right - w, right
-                elif anchor == "l":
-                    left = ax = min(at, edge - w)
-                else:
-                    left = max(-edge, min(edge - w, at - w / 2.0))
-                    ax = left + w / 2.0
+            for k, (line, w) in enumerate(zip(lines, widths)):
+                left = at - w if anchor == "r" else at if anchor == "l" else at - w / 2.0
+                ax = at
                 t = top + k * 14.0 * ns
                 box = (left - 4.0, t - 2.0, left + w + 4.0, t + 13.0 * ns)
                 if any(box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3] for o in others):

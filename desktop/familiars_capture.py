@@ -758,6 +758,7 @@ def detail_room(stage, n):
             lines = flock.details(now)  # As the overlay asks for it each frame.
         shown = [a for name, *_, a in shown_names(flock, now) if name == b.shown]
         empty += not lines and not (shown and shown[0] > 0.2)  # Its detail, or else its own name, says whose it is.
+        empty += len({(round(x, 1), anchor) for _, x, _, _, _, anchor in lines}) > 1  # One alignment for all lines.
         boxes = []
         for text, x, yy, _, _, anchor in lines:
             w = flock.measure_label(text)
@@ -1374,7 +1375,7 @@ def check(timed=True):
             least, empty = detail_room(stage, n)
             print(f"hover detail on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads, each "
                   f"body in turn: least gap to bodies, young, hair, names, the loop, the hint and landed lines "
-                  f"{least:.1f} px ({8.0 * stage.name_scale:.1f}); {empty} showed nothing")
+                  f"{least:.1f} px ({8.0 * stage.name_scale:.1f}); {empty} showed nothing or broke one alignment")
             ok &= least >= 8.0 * stage.name_scale - 0.01 and not empty
     st = copy.deepcopy(fm.OVERLAY)  # A fresh main overlay: none of its seats solved yet.
     st._seats, st._boxes, st._rows, st._bottoms, st._under, st._next_rank = [], [], [], [], None, 0
