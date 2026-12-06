@@ -5094,11 +5094,13 @@ def _flight_font():
 
 
 class FlightsState:
-    """The live threads around the resting loop (the flights_view setting): each thread in flight is a body of the
-    Familiars model (familiars.py), each running subagent a young on a hair of dust. The daemon sends the whole list
+    """The live threads around the resting loop (the flights_view setting): each thread in flight is a gold-dust planet
+    of the Familiars model (familiars.py), each running subagent a mini-moon. The daemon sends the whole list
     ({"flights": [...]}) when it changes; each list is turned into events by comparing it with the last one, by id: a
-    new id is born, asking starts and ends the asking pose, a child buds or goes home, and a landed or vanished id
-    pours into the loop as the loop takes a lap of light. Pulses ({"flight_pulse": ...}) run a strand of light.
+    new id condenses at its seat, asking stops its spin and it breathes, a child's moon comes or thins away, and a
+    landed or vanished id thins into dust in place. A report ({"flight_pulse": ..., way "in"}) flies a short pulse from
+    the planet to the loop, and a shimmer runs both ways round the loop from where it lands (Scene._shimmer); on any
+    other form the shimmer runs through that form's grains. A send (way "out") draws nothing new.
 
     Views: hover opens the full view (the OVERLAY stage, with names) while the pointer is on the resting loop and
     closes it VIEW_HOVER_GRACE s after it leaves; always keeps the model's relaxed ALWAYS stage out, and a hover folds
@@ -5112,8 +5114,6 @@ class FlightsState:
         self.flock = None  # The Familiars of the stage in use: made on first use, and again when the stage changes.
         self.staged = staged  # On the companion stage.
         self.known = {}  # The last list, by id.
-        self.pulses = []  # (id, way, at) strands of light running now.
-        self.laps = []  # When the loop takes a lap of light for news that came in.
         self.hover_on, self.hover_until = False, -math.inf
         self.out_p = self.give_p = 0.0  # Linear progress of the open and of give-way.
         self.out = self.give = 0.0  # The same, eased.
@@ -5155,15 +5155,15 @@ class FlightsState:
                 self._add(f, now, later=True)
         self.flock.placed(now)
 
-    def _add(self, f, now, origin=None, back=None, later=False):
+    def _add(self, f, now, origin=None, later=False):
         flock = self.flock
-        b = flock.add(f["id"], f["name"], familiars.family_of(f["agent"], f["model"]), now, later=later)
-        if origin is not None:
-            b.origin, b.back = origin, back
+        b = flock.add(f["id"], f["name"], familiars.family_of(f["agent"], f["model"]), now, origin=origin, later=later)
         self._detail(f, now)
         for c in f["children"]:
             flock.spawn(f["id"], c["id"], now)
-        if f["state"] == "asking":
+        if f["state"] == "asking" and later:
+            b.asking_at = now  # Seated afresh, it keeps asking: no new question, so no pulse (and no seat yet).
+        elif f["state"] == "asking":
             flock.ask(f["id"], now)
         return b
 
@@ -5231,8 +5231,9 @@ class FlightsState:
         self.known = {f["id"]: f for f in flights}
 
     def _born(self, f, now, scene):
-        """A new flight. Shown, it is born from the far end of its send's strand when the fan shows that send, and
-        that row's mark gives way to it; else from the loop's nearest point. Hidden, it simply takes its seat."""
+        """A new flight. Shown, it condenses at the seat nearest the far end of its send's strand when the fan shows
+        that send, and that row's head and name give way to it; else it condenses at its own seat. Hidden, it simply
+        takes its seat."""
         if not self.visible():
             return self._add(f, now)
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
@@ -5242,14 +5243,12 @@ class FlightsState:
             (ex, ey), (bx, by) = ds._at3(path, 1.0), ds._at3(path, 0.9)
             d = math.hypot(ex - bx, ey - by) or 1.0
             y = ey + scene.dispatch_y_offset() - scene.rest_y_offset()
-            b = self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y), ((bx - ex) / d, (by - ey) / d))
+            b = self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y))
+            b.back = ((bx - ex) / d, (by - ey) / d)
             row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
             return b
         b = self._add(f, now)
-        x, y = b.xy if self.flock.stage.rings else self.flock.stage.at(b.seat)[:2]
-        lx, ly = familiars.loop_point(self.flock, x, y)
-        d = math.hypot(lx, ly) or 1.0
-        b.origin, b.back = (lx, ly), (-lx / d, -ly / d)  # It streams out of the loop, its trail toward the crossing.
+        b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
         return b
 
     @staticmethod
@@ -5263,25 +5262,22 @@ class FlightsState:
         if self.visible():
             self.flock.finish(fid, now)
         else:
+            self.flock.beam(fid, "in", now)  # Unseen, only its shimmer shows.
             self.flock.land(fid, self.flock.bodies[fid].name, now)
             familiars.drop_now(self.flock, fid)
-            scene.replay_pulse_at = now  # Unseen, only the loop's lap shows.
 
     def pulse(self, fid, way, now, scene):
-        """A message went out to that thread (out) or its news was queued for Rook (in)."""
+        """A message went out to that thread (out: nothing new is drawn) or its news was queued for Rook (in: a pulse
+        to the loop, drawn while the view shows, and its shimmer on whatever form shows)."""
         fid = _clean_dispatch_text(fid)
         if way not in ("out", "in") or self.flock is None:
             return
         b = self.flock.bodies.get(fid)
-        if b is None or b.finish_at is not None or not self.visible():
-            if way == "in":
-                scene.replay_pulse_at = now
+        if b is None or b.finish_at is not None:
             return
         if way == "out":
             self.flock.attend(fid, now)
-        else:
-            self.laps.append(now + REPLAY_PULSE_SECONDS)  # The loop's lap as the band reaches it.
-        self.pulses.append((fid, way, now))
+        self.flock.beam(fid, way, now)
 
     def pointer(self, on_loop, now, at=None):
         """The pointer moved: on the resting loop or not, and where, loop-relative (None once it has left). Resting on
@@ -5354,12 +5350,9 @@ class FlightsState:
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
         if want is not self.flock.stage and not self.visible():
             self._rebuild(now, want)
-        for lap in [lap for lap in self.laps if lap <= now] + [lap for lap in self.flock.lap_at if lap <= now]:
-            scene.replay_pulse_at = lap
-        self.laps = [lap for lap in self.laps if lap > now]
-        self.flock.lap_at = [lap for lap in self.flock.lap_at if lap > now]
-        self.pulses = [p for p in self.pulses if now - p[2] < REPLAY_PULSE_SECONDS]
         if not self.visible():
+            if self.flock.hits:  # The model's step drops spent hits only while it shows: no shimmer is left to cost.
+                self.flock.hits = [h for h in self.flock.hits if now < h[1] + familiars.SHIMMER_TIME]
             if self.settled:
                 return
             self.settled, self.measured = True, False
@@ -5396,7 +5389,7 @@ class FlightsState:
         rows = self.flock.rows(now)
         if self.out < 1.0:
             familiars.fold(self.flock, rows, now, self.out)
-        rows += familiars.pulse_rows(self.flock, self.pulses, now, REPLAY_PULSE_SECONDS, len(rows) // 11)
+        rows += familiars.pulse_rows(self.flock, (), now, None, len(rows) // 11)  # pulse took each in (Familiars.beam).
         if self.give < 1.0:
             rows[2::11] = [a * self.give for a in rows[2::11]]
         for text, x, top, a, t_r, anchor, grow, kind, cut in self.spots:
@@ -5459,7 +5452,7 @@ class FlightsState:
         names = flock.names(now)
         lines = [(n, "name", grow * familiars.NAME_SIZE, cut) for n, cut in zip(names, flock.name_cuts)] + [
             (n, "label", grow, None) for n in flock.details(now)] + [
-            (n, "label", small, None) for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay: none.
+            (p[:6], "label", small, p[6]) for p in (flock.landed_parts(now) if self.staged else ())]  # Main: none.
         for (text, x, top, a, t_r, anchor), kind, grow, cut in lines:
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
@@ -6661,12 +6654,31 @@ class Scene:
         if name in FORM_FIT:
             k, dx, dy = FORM_FIT[name]
             tx, ty = [x * k + dx for x in tx], [y * k + dy for y in ty]
+        flock = self.flights.flock if self.flights is not None else None
+        if flock is not None and flock.hits and name == self.form != "loop":
+            # A pulse landed while another form shows: its shimmer runs out through this form's own grains from the
+            # hit point, about the form's centre, brightness only (Familiars.shimmer_at). The loop takes its own (see
+            # _form_targets).
+            xs, ys = [tx[i] for i in self.idx], [ty[i] for i in self.idx]
+            left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
+            cx, cy, longer = (left + right) / 2, (top + bottom) / 2, max(right - left, bottom - top)
+            at, tb = flock.shimmer_at, list(tb)
+            self._shimmer(tb, lambda i: at(tx[i] - cx, ty[i] - cy, now, longer))
         if self.companion_home is not None and name != "render":
             # The companion stage's panel scene: every form but its diagram is the presence's own, at its size and place, so
             # the grains come out of the presence and go back into it (see CompanionStage.open_panel).
             hx, hy, k = self.companion_home
             tx, ty = [hx + x * k for x in tx], [hy + y * k for y in ty]
         return tx, ty, tb
+
+    def _shimmer(self, tb, light):
+        """Each grain's brightness tb[i] times 1 + light(i), for a pulse's shimmer. A fault turns flights off; Rook's
+        own dust keeps its light."""
+        try:
+            for i in self.idx:
+                tb[i] *= 1 + light(i)
+        except Exception as error:
+            self.flights_fault("the shimmer", error)
 
     def _rest_look(self, look, points, flow, tb, now):
         """REST_LOOK on the loop's brightness tb: the dim rest with its flecks, and the quiet turn's glare."""
@@ -6734,6 +6746,11 @@ class Scene:
                     tb[i] *= 1 + glow * (QUIET_LIFT + QUIET_PEAK * pulse)
             if lit is not None:
                 self.replay_pulse(tb, lit, now, points, flow)
+            flock = self.flights.flock if self.flights is not None else None
+            if flock is not None and flock.hits and self.form == "loop":
+                # A thread's pulse landed: its shimmer runs both ways round the loop, brightness only (Familiars.shimmer).
+                shimmer, tau = flock.shimmer, 2 * math.pi
+                self._shimmer(tb, lambda i: shimmer((points[i][0] + flow) / tau % 1.0, now))
             return tx, ty, tb
         if name in SHAPE_MOTION:
             return self._shape_motion(name, points, now - self.form_at)

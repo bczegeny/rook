@@ -1,32 +1,30 @@
-"""Flights, direction B: Familiars. The overlay's FlightsState draws it live, through the entry points at the end.
+"""Flights: planets. The overlay's FlightsState draws it live, through the entry points at the end.
 
-Every live thread is a small living body that Rook breathes out of its own gold dust, and each running subagent is a
-smaller one of the same kind that keeps close to it on a hair of dust. There are no faces. A body's character is its
-build, its posture and its rhythm:
+Every live thread is a small planet of Rook's gold dust, generated from its thread id, so the same thread always
+looks the same and two neighbours read as different worlds: its rings (none, one, two or a halo), its axial tilt, its
+bands and storm, its spin, its density and its tone all come from a stable hash of the id. Each running subagent is a
+moonlet, a small irregular clump of dust on its own orbit. Nothing joins a planet to its moonlets or to the loop.
 
-- Opus, the Bell: a ribbed bell with a doubled rim and four trailing arms. It swims in place: a slow contraction runs
-  from its crown to its rim, and its arms sway behind the beat.
-- Neon, the Whorl: a chambered shell, a coil of ribs that grows outward to an open mouth. It rocks slowly, and a soft
-  light runs from its innermost chamber out to the mouth.
-- Sol, the Star: an open ring with five swept, tapering arms. It turns slowly in its own plane, tilts like a head
-  that listens, and its arms lift and settle in turn, a slow wave round the star.
-- Herdr and Pi, the Pod: a ribbed seed pod with trailing filaments. It rolls about its long axis, swims nose first
-  round its orbit, and its filaments wave behind it.
-
-States are motion and brightness only. Working: the body's own motion. Asking: it turns to face the loop, goes
-still, gathers its young into a level ring and breathes light down a faint filament to the loop. Finishing: it
-unwinds, grain by grain along its own paths, into the loop, and the loop takes one lap of light.
+A planet is drawn by its lines of dust, never a filled disc: a crisp limb lit from the upper left, latitude bands that
+curve with its tilt, a short storm arc, and rings in true perspective that the disc hides behind it. States are motion
+and light only. Working: it spins slowly and its moonlets go round. Reporting: one short straight packet of light
+leaves its limb for the loop's nearest point, and the loop shimmers from there (see Familiars.beam and shimmer).
+Asking: the same pulse, then it stops its spin, its moonlets hold still, and its light breathes. Landing: one pulse,
+then it lets go of its rails and thins into dust at its seat. A new thread condenses out of sparse dust at its seat.
 
 Every grain is drawn by the overlay's own dust shader as an extra 11-float row, the way DispatchState draws its
 strands. Rows live in a fixed pool of slots, so a grain keeps its instance number (the shader picks sparkles by it)
-for its whole life. A settled body costs one rotation of its own small point set per frame; nothing runs a spring.
+for its whole life. A settled planet costs one rotation of its own small point set per frame; nothing runs a spring.
 """
 
 from __future__ import annotations
 
+import bisect
 import math
 import random
 import re
+import types
+import zlib
 
 TAU = 2.0 * math.pi
 sin, cos, exp, sqrt = math.sin, math.cos, math.exp, math.sqrt
@@ -110,261 +108,577 @@ def _rz(a):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Body plans. A plan is a set of paths in the body's own space (radius about 1, y down, z toward the viewer). Grains
-# are spread evenly by length along the paths, so every grain rides a line and nothing smudges. Each grain keeps
-# (x, y, z, nx, ny, nz, glow, j, part, tone, base, order): j picks its row in the body's per-frame motion table (kind
-# times LEVELS plus its level along the body), part picks which of the body's two rotations moves it, and order is
-# when it leaves as the body unwinds.
+# Planets. Every thread is a small planet of gold dust generated from its id, so the same thread always looks the same,
+# and each running subagent a moonlet. A planet is drawn by its lines of dust, never a filled disc: its limb (fixed to
+# the view, brightest where the key light falls), latitude bands and a storm arc on its turning surface, and rings or a
+# halo. Body units: the planet's radius is 1, y down, z toward the viewer. A grain record is (x, y, z, glow, part,
+# tone, base, order): part 0 rides the turning surface, 1 the rings, 2 the limb, and 3 a band, where x is its latitude
+# and y its place along the band's near side; order is when it condenses (0 first).
 # ---------------------------------------------------------------------------------------------------------------------
 
-LEVELS = 12
-RIGID, PULSE, SWAY = 0, 1, 2
-KINDS = {"bell": (0, 1, 2), "whorl": (0,), "pod": (0, 1, 2), "star": (0, 1, 2, 3, 4, 5, 6, 7)}
+PLANET = "planet"
+RING_KINDS = ("none", "one", "two", "halo")
+HALO = (1.35, 1.9)  # A halo's band, inner and outer radius against the planet's.
+BAND_GLOW, RING_GLOW = 0.9, 1.0  # A band's and a ring's light at full facing, as a share of LIT_PEAK. Two rings: both
+# at 1.0.
+RING_ODDS = (35, 35, 15, 15)
+TILTS = (-35.0, -15.0, 15.0, 35.0)  # Axial tilt classes in degrees: any two differ in sign or by 20 degrees or more,
+# and none is under 15 either way, so a ringless world always shows its tilt.
+BAND_LAT = 0.7  # The most a band's latitude reaches, in radians: nearer the pole, a band and the limb close a loop.
+BAND_COUNTS = (2, 3, 4)
+LIMB_SHARE = 0.25  # The limb's share of a planet's lit grains.
+KEY_ANGLE = math.atan2(KEY[1], KEY[0])  # The key light's direction on screen: the upper left.
+MOON_ORBIT = (2.35,) * 4  # The moons' one orbit in parent radii: the largest moon's edge clears the smallest planet's
+# limb (24 px, its seed 8% under) by 3 px where the orbit passes nearest (MOON_ASPECT of it).
+MOON_LAP = (18.0,) * 4  # Seconds a lap takes.
+MOON_PHASES = (0.0, 0.2, 0.4, 0.6)  # Each moon's place on the orbit, in laps: no two face each other across the
+# disc, so a pair passes level on either side (it could read as ears or eyes) for 0.4 s at most.
+MOON_CREEP = 0.3  # Held still (asking or landing) with a pair level, its moons drift on at this share until clear.
+MOON_GRAINS = 28  # Slots a moon takes: its limb closed at MOON_STEP and a few grains on its lit face.
+MOON_STEP = 1.4  # A moon's limb grains sit this many px apart, so it reads as a round body.
+MOON_CRESCENT = 0.74  # Its lit crescent's grains sit this far from its middle, in its radii: within 0.3 of its limb.
+DEBRIS = 4  # From the fifth moonlet on, each is a small moon (DEBRIS_SIZE) in the free arc of the orbit.
+RING_GAP = 2.0  # Two rings keep at least this many px between their grains' edges all the way round.
+GRAIN_INK = 1.0  # A grain's visible core across, in px (its sprite's half-light width).
+SYSTEM = 2.67  # A planet's whole system (rings and moons) about its centre, in its radii: the moons' orbit and the
+# largest moon (2.35 + 0.32), a little past 2.6, as the moon's clearance of the limb comes first.
+SYSTEM_TALL = 1.92  # How far above and below its centre its system reaches, in its radii (the moons' orbit).
+BARE = (1.95, 1.45)  # A planet's system with no moon, half width and half height in its radii: its rings at most.
+MOON_ASPECT = 0.68  # The moonlets' orbit seen from the viewer: open enough that the inner one clears the disc by 0.2 R.
 
 
-class Path:
-    __slots__ = ("fn", "glow", "kind", "part", "core", "weight", "closed")
+def planet_spec(key):
+    """The generator's choices for the planet of id key, by a stable hash (the same in every process).
 
-    def __init__(self, fn, glow=lambda u: 1.0, kind=RIGID, part=0, core=True, weight=1.0, closed=False):
-        self.fn, self.glow, self.kind, self.part, self.core, self.weight, self.closed = fn, glow, kind, part, core, \
-            weight, closed
+    The ring kind takes its odds. The band count, and with the ring kind the axial tilt class, come from one draw, so
+    two worlds with the same ring differ in both their bands and their tilt unless they drew the same class: at 1:1 the
+    silhouette, not the bands alone, tells two worlds apart."""
+    r = random.Random(zlib.crc32(key.encode("utf-8")))
+    sp = types.SimpleNamespace()
+    kind = r.choices(range(4), RING_ODDS)[0]
+    sp.rings = RING_KINDS[kind]
+    cls = r.randrange(3)
+    sp.band_n = BAND_COUNTS[cls] - (kind > 0)  # A ringed world: one band fewer, as its ring takes their grains.
+    sp.pitch = r.uniform(0.36, 0.5)  # The axis tips toward the viewer: the bands curve, seen from a little above.
+    roll, aspect = r.uniform(-25.0, 25.0), r.uniform(0.18, 0.35)  # The ring's roll and aspect.
+    if sp.rings == "two":  # Two rings open to 0.40 to 0.45 and roll 15 to 25 degrees either way: never a level eye.
+        roll, aspect = math.copysign(15.0 + 0.4 * abs(roll), roll), 0.40 + 0.05 * (aspect - 0.18) / 0.17
+    sp.ring_roll, sp.ring_pitch = math.radians(roll), math.asin(aspect)
+    outer = r.uniform(1.6, 1.9)
+    sp.ring_r = {"none": (), "one": (outer,), "two": (1.5, 1.9), "halo": (HALO[1],)}[sp.rings]
+    sp.storm = r.random() < (0.8 if sp.rings == "none" else 0.23)  # A ringless world has a storm 80% of the time.
+    lats = [r.uniform(-0.6, -0.35)]  # One band on the lit upper side, off the centre line; a storm rides it.
+    low = 0.75 - sp.pitch  # Seen from above, a lower band's nearest point sits at sin(lat + pitch): kept well inside.
+    for _ in range(200):  # Bounded: three bands can leave no room for a fourth 0.25 from them all.
+        if len(lats) == sp.band_n:
+            break
+        lat = r.uniform(-BAND_LAT, low)
+        if all(abs(lat - o) > 0.25 for o in lats):
+            lats.append(lat)
+    sp.band_n = len(lats)
+    sp.tilt = math.radians(TILTS[(sp.band_n + kind) % 4])  # Two worlds with one band count differ in tilt.
+    sp.bands = lats  # The storm's band first.
+    sp.storm_at, sp.storm_span = r.uniform(0.0, TAU), math.radians(r.uniform(20.0, 40.0))
+    sp.lap = r.uniform(18.0, 40.0)  # Seconds one spin takes. Every planet spins the same way.
+    sp.density = r.uniform(0.85, 1.15)
+    sp.tone = r.choice((-1, 0, 1))  # One DUST_TONES step warmer (-1) or paler (1), or neither.
+    sp.size = r.uniform(0.92, 1.08)
+    sp.moon_at = r.uniform(0.0, TAU)
+    return sp
 
 
-FRONT_RIB = 2  # The bell's rib that faces the key light while it sways: its brightest line.
+def moon_spec(key):
+    """A moon: a tiny sphere, its radius 0.26 to 0.32 of its parent's (8 to 10 px across beside a 33 px planet), its
+    lit peak 0.85 to 0.95 of its parent's."""
+    r = random.Random(zlib.crc32(key.encode("utf-8")))
+    return types.SimpleNamespace(size=r.uniform(0.26, 0.32), peak=r.uniform(0.85, 0.95), tone=r.choice((0, 1, 1, 2)))
 
 
-def _bell_paths():
-    rim_a = 1.2
-    def r(a):
-        return 0.92 * sin(a) / sin(rim_a)
-    def y(a):
-        return -0.78 + 0.86 * (1.0 - cos(a)) / (1.0 - cos(rim_a))
-    paths = []
-    for k in range(8):
-        psi = TAU * k / 8 + 0.2
-        def rib(u, psi=psi):
-            a = 0.36 + u * (rim_a - 0.36)
-            n = _norm(sin(a) * cos(psi), -cos(a), sin(a) * sin(psi))
-            return (r(a) * cos(psi), y(a), r(a) * sin(psi)) + n + (u,)
-        front = k == FRONT_RIB
-        paths.append(Path(rib, (lambda u: 0.55 + 0.45 * smooth(u / 0.3)) if front else
-                          (lambda u: 0.45 + 0.4 * smooth(u / 0.3)), PULSE, core=k % 2 == 0, weight=1.5 if front else 1.0))
-    def rim(u, inner=1.0, dy=0.0):
+def rails(sp, tall):
+    """The rails a planet draws at tall px across: its limb, its bands, its storm and its rings, at most 5 rails at
+    24 px and 7 at 33 px. Past that, bands go first (never under 2), then the storm."""
+    cap = 5 + int(max(0.0, min(2.0, 2.0 * (tall - 24.0) / 9.0)))
+    rings = {"none": 0, "one": 1, "two": 2, "halo": 1}[sp.rings]
+    bands, storm = min(sp.band_n, 3 if tall < 28.5 else 4), sp.storm  # At most 3 bands at 24 px, 4 at 33.
+    while 1 + bands + rings + storm > cap and bands > 2:
+        bands -= 1
+    if 1 + bands + rings + storm > cap:
+        storm = False
+    return bands, storm
+
+
+BAND_INSET = 0.85  # A band's arc stays this far from the centre on screen at most: 0.15 R inside the limb, so its
+# grains never bunch against the limb into a haze.
+
+
+def _band_r(lat, psi, mt):
+    """A band point's distance from the centre on screen, in radii."""
+    x, y, z = cos(lat) * cos(psi), sin(lat), cos(lat) * sin(psi)
+    return math.hypot(mt[0] * x + mt[1] * y + mt[2] * z, mt[3] * x + mt[4] * y + mt[5] * z)
+
+
+def _band_span(lat, mt):
+    """How far round a band at lat runs under the tilt mt, in radians, centred on its nearest point: in view, and
+    BAND_INSET from the centre at most. Its grains ride that arc only. At least 0.2 rad (see the latitudes' bounds)."""
+    k = -mt[7] * sin(lat) / (mt[8] * cos(lat))  # In view where sin(psi) > k.
+    lo, hi = 0.0, (math.pi - 2.0 * math.asin(max(-1.0, min(1.0, k)))) / 2.0
+    if _band_r(lat, math.pi / 2.0 + hi, mt) > BAND_INSET:
+        for _ in range(24):  # The half-run whose end sits at BAND_INSET.
+            mid = (lo + hi) / 2.0
+            lo, hi = (mid, hi) if _band_r(lat, math.pi / 2.0 + mid, mt) <= BAND_INSET else (lo, mid)
+    return max(0.2, 2.0 * lo if lo else 2.0 * hi)
+
+
+def _band(lat, u, span):
+    """A band's point at u (0 to 1) along its near side, in body units before its turn (see _planet_shape)."""
+    psi = math.pi / 2.0 + span * (u - 0.5)
+    return cos(lat) * cos(psi), sin(lat), cos(lat) * sin(psi)
+
+
+def _planet_paths(sp, tall):
+    """(rail, glow, part, order from, order to, latitude) for each rail. Order: the limb condenses first, then the
+    bands, then the rings."""
+    bands, storm = rails(sp, tall)
+    out = []
+
+    def limb(u, rad=1.0):
         psi = TAU * u
-        n = _norm(0.8 * cos(psi), 0.35, 0.8 * sin(psi))
-        return (inner * r(rim_a) * cos(psi), y(rim_a) + dy, inner * r(rim_a) * sin(psi)) + n + (1.0,)
-    paths.append(Path(rim, lambda u: 1.0, PULSE, weight=1.3, closed=True))
-    paths.append(Path(lambda u: rim(u, 0.78, 0.1), lambda u: 0.5, PULSE, core=False, weight=0.8, closed=True))
-    for k in range(4):
-        psi = TAU * (k + 0.5) / 4 + 0.2
-        def arm(u, psi=psi):
-            rr = 0.66 * r(rim_a) * (1.0 - 0.55 * u) + 0.1 * sin(math.pi * u)
-            a = psi + 0.9 * u  # A slow twist down the arm, so the arms read in depth.
-            # Its normal points out from the bell's axis, so the near arms catch the light and the far ones fall dim.
-            return (rr * cos(a), y(rim_a) + 0.08 + 1.25 * u, rr * sin(a), cos(a), 0.0, sin(a), u)
-        paths.append(Path(arm, lambda u: 0.8 * (1.0 - 0.55 * u), SWAY, core=k % 2 == 0, weight=0.7))
-    return paths
+        return rad * cos(psi), rad * sin(psi), 0.0
+    out.append((limb, None, 2, 0.0, 0.35, None))
+    for lat in sp.bands[:bands]:
+        span = _band_span(lat, _rx(-sp.pitch))
+        out.append((lambda u, lat=lat, span=span: _band(lat, u, span), BAND_GLOW, 3, 0.25, 0.65, lat))
+    if storm:  # A short arc on the upper band, 20 to 40 degrees long, a little brighter; it turns with the spin.
+        lat = sp.bands[0]
+
+        def arc(u, lat=lat):
+            psi = sp.storm_at + sp.storm_span * (u - 0.5)
+            return cos(lat) * cos(psi) * 1.01, sin(lat) * 1.01, cos(lat) * sin(psi) * 1.01
+        out.append((arc, min(1.0, BAND_GLOW * 1.2), 0, 0.4, 0.7, None))
+    two = sp.rings == "two" and (sp.ring_r[1] - sp.ring_r[0]) * tall / 2.0 * sin(sp.ring_pitch) - GRAIN_INK >= RING_GAP
+    for rr in sp.ring_r if two or sp.rings != "two" else sp.ring_r[:1]:  # Where the gap at the front would close,
+        gap = sp.rings == "halo"  # the inner ring draws alone.
+
+        def ring(u, rr=rr):
+            psi = TAU * u
+            return rr * cos(psi), 0.0, rr * sin(psi)
+        out.append((ring, 0.5 if gap else 1.0 if sp.rings == "two" and rr == sp.ring_r[0] else RING_GLOW, 1, 0.55, 1.0,
+                    None))
+    return out
 
 
-WHORL_END = 0.35  # The mouth's angle on the coil.
+def _mul_pt(m, p):
+    """Point p turned by the 3 x 3 matrix m."""
+    x, y, z = p
+    return m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z
 
 
-def _whorl_paths():
-    span = 7.4
-    def centre(t):
-        th = WHORL_END - span * (1.0 - t)
-        rc = 0.30 * exp(1.21 * t)
-        return th, rc, 0.36 * rc
-    paths = []
-    def keel(t):
-        th, rc, tr = centre(t)
-        n = _norm(0.75 * cos(th), 0.75 * sin(th), 0.66)
-        return ((rc + tr) * cos(th), (rc + tr) * sin(th), 0.0) + n + (t,)
-    # The outer lip of the first turn is the brightest line; the inner turns step down to half.
-    paths.append(Path(keel, lambda t: 0.5 + 0.5 * smooth((t - 0.45) / 0.5), weight=1.3))
-    for side in (-1.0, 1.0):
-        def flank(t, side=side):
-            th, rc, tr = centre(t)
-            n = _norm(0.3 * cos(th), 0.3 * sin(th), side)
-            return (rc * cos(th), rc * sin(th), side * 0.92 * tr) + n + (t,)
-        paths.append(Path(flank, lambda t: 0.35 + 0.35 * smooth(t / 0.6), core=False, weight=0.8))
-    ribs = [0.97 - 0.073 * k for k in range(10)]
-    for k, t0 in enumerate(ribs):
-        def rib(u, t0=t0):
-            th, rc, tr = centre(t0)
-            ph = -math.pi / 2 + math.pi * u
-            n = _norm(cos(ph) * cos(th), cos(ph) * sin(th), sin(ph))
-            return ((rc + tr * cos(ph)) * cos(th), (rc + tr * cos(ph)) * sin(th), tr * sin(ph)) + n + (t0,)
-        paths.append(Path(rib, lambda u, t0=t0: 0.42 + 0.38 * smooth((t0 - 0.3) / 0.6), core=k % 3 == 0, weight=0.9))
-    def mouth(u):
-        th, rc, tr = centre(1.0)
-        ph = TAU * u
-        n = _norm(cos(ph) * cos(th), cos(ph) * sin(th), sin(ph))
-        return ((rc + 1.08 * tr * cos(ph)) * cos(th), (rc + 1.08 * tr * cos(ph)) * sin(th), 1.08 * tr * sin(ph)) + n \
-            + (1.0,)
-    paths.append(Path(mouth, lambda u: 0.85, weight=1.2, closed=True))
-    return paths
+def _hidden_ring(p, m1):
+    """Whether a ring point p (body units) sits behind the planet, inside its disc, under the ring turn m1."""
+    x, y, z = p
+    xv, yv, zv = m1[0] * x + m1[1] * y + m1[2] * z, m1[3] * x + m1[4] * y + m1[5] * z, m1[6] * x + m1[7] * y + m1[8] * z
+    return zv < 0.0 and math.hypot(xv, yv) < 1.02
 
 
-ARM = 3  # Kinds ARM .. ARM + 4: one per arm of the star, so a wave can run round its arms.
+_ARCLEN = {}
+_PLANETS = {}
 
 
-def _star_paths():
-    """A domed centre disc and five arms. Each arm is a tapered tube of three rails, a ridge along its back and a
-    rail down each flank, so it stays a solid as the star tips and turns and its arms foreshorten. The light picks
-    its brightest line: the outer rail of whichever arm faces the upper left."""
-    paths = []
-    def disc(u, r=0.3, lift=0.0, up=0.55):
-        psi = TAU * u
-        return (r * cos(psi), lift, r * sin(psi)) + _norm((1.0 - up) * cos(psi), -up, (1.0 - up) * sin(psi)) + (0.0,)
-    paths.append(Path(disc, lambda u: 0.85, weight=1.15, closed=True))
-    paths.append(Path(lambda u: disc(u, 0.14, -0.09, 0.85), lambda u: 0.6, core=False, weight=0.8, closed=True))
-    for k in range(5):
-        psi = TAU * k / 5 + 0.3
-        for side, up in ((0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)):
-            def rail(u, psi=psi, side=side, up=up):
-                r = 0.27 + 0.8 * u
-                a = psi + 0.18 * u * u  # Each arm sweeps a little, all the same way, as a star turns.
-                w = 0.155 * (1.0 - u) ** 0.9 + 0.015  # The tube's half width and half height taper to the tip.
-                h = 0.15 * (1.0 - u) ** 0.9 + 0.012
-                ca, sa = cos(a), sin(a)
-                x, z = r * ca - side * w * sa, r * sa + side * w * ca
-                n = _norm(-side * sa * 0.9, -0.45 - 0.55 * up, side * ca * 0.9)
-                return (x, 0.1 * u * u - h * up, z) + n + (u,)  # The arms droop a little: a domed back.
-            ridge = side == 0.0
-            paths.append(Path(rail, (lambda u: 0.8 + 0.2 * (1.0 - u)) if ridge else (lambda u: 0.75 + 0.25 * (1.0 - u)),
-                              ARM + k, core=ridge, weight=0.9 if ridge else 1.0))
-    return paths
+def build_planet(key, n, tall):
+    """n grain records for the planet of id key at tall px across: LIMB_SHARE of its lit grains on its limb, the rest
+    spread by length along its other rails, its density's share of the slots lit and the rest unlit, so every planet
+    takes the same slots and the pool's budget holds."""
+    tall_k = tall  # The exact size: its rails change at 28.5 and 33 px, so two sizes that round alike may differ.
+    if (key, n, tall_k) not in _PLANETS:
+        if len(_PLANETS) > 512:
+            _PLANETS.clear()
+        sp = planet_spec(key)
+        paths = _planet_paths(sp, tall)
+        lit = min(n, max(16, round(n * sp.density / 1.15)))
+        lengths = []
+        for fn, *_ in paths:
+            pts = [fn(i / 40.0) for i in range(41)]
+            lengths.append(sum(math.dist(a, b) for a, b in zip(pts, pts[1:])))
+        rest = sum(lengths[1:]) or 1.0
+        counts = [round(lit * LIMB_SHARE)] + [max(3, round(lit * (1.0 - LIMB_SHARE) * L / rest)) for L in lengths[1:]]
+        rng = random.Random(zlib.crc32(key.encode("utf-8")) + n)
+        grains = []
+        m1 = _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch))
+        for (fn, glow, part, o0, o1, lat), m in zip(paths, counts):
+            seen = None
+            if part == 1:  # A ring holds still: its slots go to the part the disc does not hide, evenly spaced on
+                # screen, so its grains never bunch at the ring's ends (the engine's bloom would stack there).
+                seen, run = [k / 400.0 for k in range(400) if not _hidden_ring(fn(k / 400.0), m1)] or [0.0], [0.0]
+                pts = [_mul_pt(m1, fn(u)) for u in seen]
+                for a, b in zip(pts, pts[1:]):
+                    run.append(run[-1] + min(math.dist(a[:2], b[:2]), 0.2))  # A jump across the hidden part: none.
+                seen = [seen[min(len(seen) - 1, bisect.bisect_left(run, run[-1] * (g + 0.5) / m))] for g in range(m)]
+            for g in range(m):
+                u = (g + 0.5) / m
+                if seen is not None:
+                    u = seen[g]
+                x, y, z = (cos(lat), u, sin(lat)) if part == 3 else fn(u)  # A band keeps its latitude's cos and sin.
+                if part == 1 and sp.rings == "halo":  # A halo: a sparse wide band of dust, with no hard edge.
+                    rr = rng.uniform(*HALO)
+                    k, edge = rr / HALO[1], min(rr - HALO[0], HALO[1] - rr) / (HALO[1] - HALO[0])
+                    x, y, z = x * k, rng.uniform(-0.04, 0.04), z * k
+                    grains.append((x, y, z, rng.uniform(0.35, 0.5) * smooth(edge / 0.25) / 0.5 * glow, part,
+                                   min(2, max(0, rng.choice((0, 1, 1, 2)) + sp.tone)), rng.uniform(0.35, 0.95),
+                                   o0 + (o1 - o0) * rng.random()))
+                    continue
+                tone = min(2, max(0, rng.choice((0, 1, 1, 2)) + sp.tone))
+                if glow is None:  # The limb: lit by the key light like every surface grain (see _lit).
+                    glow = _lit(x, y, 0.0)
+                    grains.append((x, y, z, glow, part, tone, rng.uniform(0.35, 0.95), o0 + (o1 - o0) * rng.random()))
+                    glow = None
+                    continue
+                grains.append((x, y, z, glow, part, tone, rng.uniform(0.35, 0.95), o0 + (o1 - o0) * rng.random()))
+        grains = grains[:n]
+        grains += [(0.0, 0.0, 0.0, 0.0, 2, 1, 0.5, 1.0)] * (n - len(grains))
+        caps, dense = _caps(grains, sp, tall)
+        _CAPS[id(grains)] = (grains, caps, dense)
+        _PLANETS[(key, n, tall_k)] = grains
+    return _PLANETS[(key, n, tall_k)]
 
 
-POD_SEAM = math.pi  # Its seam's angle about the long axis: on top, where the key light falls.
+_KX, _KY = cos(KEY_ANGLE), sin(KEY_ANGLE)
+_LIGHT = tuple(v / math.sqrt(0.5 ** 2 + 0.6 ** 2 + 0.62 ** 2) for v in (-0.5, -0.6, 0.62))  # Upper left, toward us.
 
 
-def _pod_paths():
-    """A closed seed pod with pointed tips: five meridian rails from tip to tip, the seam on top doubled, a hoop at its
-    waist, and three short fronds that curl from its tail."""
-    half, R = 0.86, 0.6
-    def rho(x):
-        v = 1.0 - (x / half) ** 2
-        return R * (v if v > 0.0 else 0.0) ** 0.92
-    paths = []
-    rails = [(POD_SEAM - 0.07, True), (POD_SEAM + 0.07, True)] + [(POD_SEAM + TAU * k / 5, False) for k in (1, 2, 3, 4)]
-    for k, (psi, seam) in enumerate(rails):
-        def meridian(u, psi=psi):
-            x = half - 2.0 * half * u
-            a = psi + 0.5 * (u - 0.5)  # A slight twist, so its roll reads as a screw.
-            y, z = rho(x) * cos(a), rho(x) * sin(a)
-            return (x, y, z) + _norm(x / half ** 2, y / R ** 2, z / R ** 2) + (u,)
-        paths.append(Path(meridian, (lambda u: 0.55 + 0.45 * smooth(min(u, 1.0 - u) / 0.22)) if seam else
-                          (lambda u: 0.45 + 0.35 * smooth(min(u, 1.0 - u) / 0.22)), core=seam or k in (3, 5)))
-    def hoop(u):
-        psi = TAU * u
-        y, z = rho(0.12) * cos(psi), rho(0.12) * sin(psi)
-        return (0.12, y, z) + _norm(0.1, cos(psi), sin(psi)) + (0.5,)
-    paths.append(Path(hoop, lambda u: 0.6, core=False, weight=0.8, closed=True))
-    for k in range(3):
-        psi = POD_SEAM + TAU * k / 3 + 0.6
-        def frond(u, psi=psi):
-            # Integrate a heading that turns faster and faster: a short frond that curls back on itself.
-            s, X, Y, steps = 0.62 * u, 0.0, 0.0, 16
-            for i in range(steps):
-                v = (i + 0.5) / steps * s / 0.62
-                h = 0.3 + 3.6 * v ** 1.5
-                X, Y = X + cos(h) * s / steps, Y + sin(h) * s / steps
-            return (-half - 0.02 - X, Y * cos(psi), Y * sin(psi), 0.0, 0.0, 0.0, u)
-        paths.append(Path(frond, lambda u: 0.85 * (1.0 - 0.4 * u), SWAY, core=k == 0, weight=1.0))
-    return paths
+SCREEN_GAMMA = 2.2  # The overlay writes sRGB: a planet grain meant to show at v of a loop rest grain takes v ** 2.2.
+LIT_PEAK = 1.1  # On screen, a planet grain's light where its surface faces the key light, against a loop rest grain.
+NIGHT_FLOOR = 0.30  # Its light on the night side, as a share of LIT_PEAK: faint, never empty.
+RING_FLOOR = 0.45  # A ring's night-side floor: higher than the body's, as the ring is the cue at 24 px.
+LIGHT_EDGES = (-0.2, 0.9)  # The light's curve: a smoothstep of the facing (n . L) between these, so the terminator
+# wraps past the middle of the disc.
 
 
-PLANS = {"bell": _bell_paths, "whorl": _whorl_paths, "star": _star_paths, "pod": _pod_paths}
-_PLAN_CACHE = {}
-_ARCS = {}  # Per plan and young: its paths and their arc lengths, which do not depend on the grain count.
+def _light(face, floor):
+    """The light for a facing (n . L) with a night-side floor: LIT_PEAK at full, floor of it on the night side."""
+    return LIT_PEAK * (floor + (1.0 - floor) * smooth((face - LIGHT_EDGES[0]) / (LIGHT_EDGES[1] - LIGHT_EDGES[0])))
 
 
-def _arc(path, samples=40):
-    pts = [path.fn(i / samples)[:3] for i in range(samples + 1)]
-    cum = [0.0]
-    for a, b in zip(pts, pts[1:]):
-        cum.append(cum[-1] + math.dist(a, b))
-    return cum
+def _lit(x, y, z):
+    """A planet grain's light by its surface normal (x, y, z) (y down, z toward the viewer)."""
+    return _light(x * _LIGHT[0] + y * _LIGHT[1] + z * _LIGHT[2], NIGHT_FLOOR)
 
 
-def build(plan, n, young=False, seed=0):
-    """n grain records for a plan, spread evenly by length along its paths (only its core paths for a young one)."""
-    key = (plan, n, young)
-    if key in _PLAN_CACHE:
-        return _PLAN_CACHE[key]
-    rng = random.Random(seed or sum(map(ord, plan)) + n)
-    if (plan, young) not in _ARCS:
-        paths = [p for p in PLANS[plan]() if p.core or not young]
-        _ARCS[(plan, young)] = (paths, [_arc(p) for p in paths])
-    paths, arcs = _ARCS[(plan, young)]
-    lengths = [a[-1] * p.weight for a, p in zip(arcs, paths)]
-    total = sum(lengths)
-    counts = [max(3, int(n * L / total)) for L in lengths]
-    while sum(counts) > n:
-        counts[counts.index(max(counts))] -= 1
-    k = 0
-    while sum(counts) < n:
-        counts[k % len(counts)] += 1
-        k += 1
-    grains = []
-    for pi, (path, cum, m) in enumerate(zip(paths, arcs, counts)):
-        L = cum[-1]
-        for g in range(m):
-            d = L * ((g + 0.5) / m if path.closed or path.kind == SWAY else g / max(1, m - 1) * 0.98 + 0.01)
-            i = 0
-            while i < len(cum) - 2 and cum[i + 1] < d:
-                i += 1
-            u = (i + (d - cum[i]) / ((cum[i + 1] - cum[i]) or 1.0)) / (len(cum) - 1)
-            x, y, z, nx, ny, nz, lvl = path.fn(u)
-            j = path.kind * LEVELS + min(LEVELS - 1, int(lvl * LEVELS))
-            # Unwind order: a spiral from the far tip of each path back toward the body, path by path.
-            order = (0.62 * ((math.atan2(z, x) / TAU + 0.5 + 0.35 * lvl) % 1.0) + 0.38 * (1.0 - lvl))
-            grains.append((x, y, z, nx, ny, nz, path.glow(u), j, path.part, rng.choice((0, 1, 1, 2)),
-                           rng.uniform(0.35, 0.95), order))
-    # Centre the plan on its box, so every family turns about its own middle.
-    xs, ys = [g[0] for g in grains], [g[1] for g in grains]
-    ox, oy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
-    grains = [(g[0] - ox, g[1] - oy) + g[2:] for g in grains]
-    lo, hi = min(g[11] for g in grains), max(g[11] for g in grains)
-    grains = [g[:11] + ((g[11] - lo) / ((hi - lo) or 1.0),) for g in grains]
-    _PLAN_CACHE[key] = grains
-    return grains
+BLOOM_KNEE = 0.46  # The dust engine's bloom threshold (the Devs pack's bloom_threshold): the linear light, at half
+# resolution, past which a cluster of grains spreads into haze.
+BLOOM_PEAK, BLOOM_SIGMA = 0.077, 1.3  # One grain's share of the bloom input d px away, per unit of its light:
+# BLOOM_PEAK r^2 exp(-d^2 / 2 sigma^2), r its sprite's radius (from the engine's soft sprite and its downsample).
+TONE_LUM = (0.574, 0.694, 0.805)  # The Devs pack's three grain tones (tones_lin) as luminance.
+SPARK_LUM = 0.912  # Its sparkle colour (spark_lin) as luminance; a sparkle's core takes 2.25 times (sparkle_boost).
+SPARK_HALO = 0.8  # A sparkle's halo's share of the bloom input against its core's, per unit of its light.
+CAP_STEPS = 32  # A band's light caps: one for each 1/32 of its run.
+BLOOM_AIM = 0.75  # The caps aim this far under the knee: a band mixes grain tones and sizes, so its brightest few sit
+# above its mean.
+_CAPS = {}
 
 
-_REACH = {}
+def _spark(gid):
+    """Whether the engine draws instance gid as a sparkle (12% of them, by its hash: sparkle_fraction)."""
+    return (gid * 2654435761 & 0xFFFFFFFF) % 100 < 12
 
 
-def reach(plan, young=False):
-    """A plan's radius in body units: its farthest grain from its centre, so a body never passes it however it turns."""
-    if (plan, young) not in _REACH:
-        _REACH[(plan, young)] = max(sqrt(g[0] ** 2 + g[1] ** 2 + g[2] ** 2) for g in build(plan, 120, young))
-    return _REACH[(plan, young)]
+def _unboost(tone, base):
+    """The factor on a sparkle slot's light that takes its boost off: at its twinkle's peak (1.24) its core and its
+    halo then put no more into the bloom than a plain grain does. The halo (3.5 px, 0.28 of its light) counts SPARK_HALO
+    times a core's light there."""
+    nb = min(1.0, max(0.0, (base - 0.18) / 0.82))
+    return TONE_LUM[tone] * (0.38 + 0.5 * nb) / (SPARK_LUM * 1.24 * ((0.72 + 0.28 * nb) * 2.25 + SPARK_HALO))
 
 
-_BIRTH = {}
+def _spark_rows(gids, grains):
+    """(row offset, factor) for each grain with a close neighbour in a slot the engine draws as a sparkle (gids are
+    the grains' instances, in order): the factor takes the boost off (see _caps)."""
+    dense = _CAPS.get(id(grains), (None, None, [False] * len(grains)))[2]
+    return [(11 * i + 2, _unboost(g[5], g[6])) for i, (g, gid) in enumerate(zip(grains, gids))
+            if dense[i] and _spark(gid)]
 
 
-def _birth_order(plan, grains):
-    """When each grain arrives as a body is born, 0 to 1: the bell's rim first, then its ribs close toward the crown;
-    the others from the centre out; every family's arms, fronds and trailing limbs last. A spiral within each."""
-    key = id(grains)
-    if key not in _BIRTH:
+def _ink(b, tone, base):
+    """A grain's peak share of the bloom input at light b (before SCREEN_GAMMA), drawn as the engine draws a planet
+    grain on the main overlay: its soft sprite's colour, energy gain (1.22) and size."""
+    r = OVERLAY.grain_rad * 1.27 * (0.92 + 0.16 * base)  # A body at the front draws its grains largest.
+    nb = min(1.0, max(0.0, (base - 0.18) / 0.82))
+    return BLOOM_PEAK * r * r * TONE_LUM[tone] * (0.38 + 0.5 * nb) * 1.22 * LOOP_REST * b ** SCREEN_GAMMA
+
+
+def _caps(grains, sp, tall):
+    """Per grain, the factor on its light that keeps the summed light of the grains about it under BLOOM_KNEE: knee /
+    max(knee, sum) on screen, the sum taken over every planet grain's soft share, so a dense stretch eases down
+    smoothly instead of clipping flat. A band grain's is a table along its run (CAP_STEPS), as its grains flow; the
+    storm's is its own arc's, seen face on. As factors on light before SCREEN_GAMMA."""
+    R, sig2 = tall / 2.0, 2.0 * BLOOM_SIGMA * BLOOM_SIGMA  # tall: as drawn, its seed's size in it (see _tall).
+    m1 = _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch))
+    mt = _mul(_rz(sp.tilt), _rx(-sp.pitch))
+    held = _held(grains, m1, mt)
+    grid, still, lines = {}, {}, {}
+
+    def put(x, y, w, tag):
+        grid.setdefault((int(x // 4.0), int(y // 4.0)), []).append((x, y, w, tag))
+
+    def field(x, y, skip=False):  # skip: a band's own line (still grains are tagged None).
+        cx, cy, tot = int(x // 4.0), int(y // 4.0), 0.0
+        for k in ((cx + i, cy + j) for i in (-1, 0, 1) for j in (-1, 0, 1)):
+            for px, py, w, tag in grid.get(k, ()):
+                d2 = (px - x) ** 2 + (py - y) ** 2
+                if tag != skip and d2 < 16.0:
+                    tot += w * math.exp(-d2 / sig2)
+        return tot
+
+    for i, ((gx, gy, gz, glow, part, tone, base, _), h) in enumerate(zip(grains, held)):
+        if h.__class__ is tuple and h[3] > 0.0:
+            q = R / (1.0 - h[2] * PERSP * 0.5)
+            still[i] = (h[0] * q, h[1] * q)
+            put(h[0] * q, h[1] * q, _ink(h[3], tone, base), None)
+        elif part == 3 and glow:
+            lines.setdefault((gx, gz), []).append(i)
+    for key, idx in lines.items():
+        g, span, m = grains[idx[0]], held[idx[0]], len(idx)
+        ink = sum(_ink(1.0, grains[i][5], grains[i][6]) for i in idx) / m  # Its grains' mix of tones and sizes.
+
+        def at(f, key=key, g=g, span=span, ink=ink):
+            psi = 1.5707963 + span * (f - 0.5)
+            x, y, z = _mul_pt(mt, (key[0] * cos(psi), key[1], key[0] * sin(psi)))
+            q = R / (1.0 - z * PERSP * 0.5)
+            b = g[3] * _lit(x, y, z) * (1.0 if z >= 0.1 else smooth(z / 0.1)) * smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
+            return x * q, y * q, ink * b ** SCREEN_GAMMA
+        lines[key] = (idx, m, at, span)
+        for k in range(2 * m):  # Its line, as the other rails see it: its grains' light spread along their run.
+            x, y, w = at((k + 0.5) / (2 * m))
+            put(x, y, 0.5 * w, key)
+    caps, dense = [1.0] * len(grains), [g[4] in (0, 3) for g in grains]  # A band or storm grain is never alone.
+    storm = [i for i, g in enumerate(grains) if g[4] == 0 and g[3]]
+    psis = [(math.atan2(grains[i][2], grains[i][0]) - math.atan2(grains[storm[0]][2], grains[storm[0]][0]) + math.pi)
+            % TAU - math.pi for i in storm]  # Along its arc from its first grain, across the angle's wrap.
+    offs = [p - sum(psis) / len(psis) for p in psis] if storm else []
+    sglow = grains[storm[0]][3] if storm else 0.0
+    for i, (x, y) in still.items():
+        caps[i] = (BLOOM_AIM * BLOOM_KNEE / max(BLOOM_AIM * BLOOM_KNEE, field(x, y))) ** (1.0 / SCREEN_GAMMA)
+        cx, cy = int(x // 4.0), int(y // 4.0)
+        dense[i] = any(0.0 < (px - x) ** 2 + (py - y) ** 2 < 2.25 for k in (
+            (cx + a, cy + c) for a in (-1, 0, 1) for c in (-1, 0, 1)) for px, py, _, _ in grid.get(k, ()))
+    for key, (idx, m, at, span) in lines.items():
+        table = []
+        rides = storm and abs(math.atan2(key[1], key[0]) - sp.bands[0]) < 1e-9  # The storm rides this band.
+        for k in range(CAP_STEPS):
+            f = (k + 0.5) / CAP_STEPS
+            x, y, _ = at(f)
+            tot = field(x, y, key)
+            for off in offs if rides else ():  # The storm, centred here: its light and the band's share one cap.
+                psi = 1.5707963 + span * (f - 0.5) + off
+                px, py, pz = _mul_pt(mt, (key[0] * cos(psi) * 1.01, key[1] * 1.01, key[0] * sin(psi) * 1.01))
+                q = R / (1.0 - pz * PERSP * 0.5)
+                if pz > 0.0:
+                    tot += _ink(sglow * _lit(px, py, pz) * (1.0 if pz >= 0.1 else smooth(pz / 0.1)), 1, 0.65) * math.exp(
+                        -((px * q - x) ** 2 + (py * q - y) ** 2) / sig2)
+            for j in range(-16, 17):  # Its own grains: the one here and its neighbours along the run, out of reach,
+                px, py, w = at((f + j / m) % 1.0)  # past its ends too, where a band near the pole closes its loop.
+                tot += w * math.exp(-((px - x) ** 2 + (py - y) ** 2) / sig2)
+            table.append((BLOOM_AIM * BLOOM_KNEE / max(BLOOM_AIM * BLOOM_KNEE, tot)) ** (1.0 / SCREEN_GAMMA))
+        for i in idx:
+            caps[i] = tuple(table)
+        if rides:
+            for i in storm:
+                caps[i] = [span, tuple(table)]
+    return caps, dense
+
+
+_STILL = {}
+
+
+def _still(grains, mats):
+    """Per grain of a planet, (x, y, z, brightness) for its limb and rings, which hold still, [its run in radians, its
+    light cap along the run] for a band grain (see _band_span), and for a storm grain its band's: worked out once per
+    planet and size, not every frame. Each grain's light is capped so stacked grains stay under the engine's bloom
+    (see _caps)."""
+    m1, mt = mats[1], mats[2]
+    key = (id(grains), m1)
+    if key not in _STILL:
+        if len(_STILL) > 256:
+            _STILL.clear()
+        caps = _CAPS.get(id(grains), (None, [1.0] * len(grains), None))[1]
+        out = [[h, c] if h.__class__ is float else (h[0], h[1], h[2], h[3] * c) if h.__class__ is tuple else
+               c if c.__class__ is list else h for h, c in zip(_held(grains, m1, mt), caps)]  # A list: the storm's.
+        _STILL[key] = (grains, out)  # The grains held too, so their id is never reused while this lives.
+    return _STILL[key][1]
+
+
+def _held(grains, m1, mt):
+    """_still's records before the light caps: a band grain's is its run alone."""
+    out = []
+    for gx, gy, gz, glow, part, *_ in grains:
+        if part == 3:
+            out.append(_band_span(math.atan2(gz, gx), mt))
+        elif not glow or part not in (1, 2):
+            out.append(None)
+        elif part == 2:
+            out.append((gx, gy, 0.0, glow))
+        else:
+            xv, yv, zv = m1[0] * gx + m1[1] * gy + m1[2] * gz, m1[3] * gx + m1[4] * gy + m1[5] * gz, \
+                m1[6] * gx + m1[7] * gy + m1[8] * gz
+            rr = math.hypot(xv, yv) or 1.0
+            b = glow * _light((xv * _LIGHT[0] + yv * _LIGHT[1]) / rr, RING_FLOOR)  # Lit on the key light's side.
+            if zv < 0.0:  # Behind the planet: dimmer, and gone where the disc covers it.
+                b *= 0.55 * smooth((math.hypot(xv, yv) - 0.97) / 0.1)
+            elif rr < 1.0 and glow >= 0.7:  # Its front arc across the disc never fades.
+                b = max(b, 0.6 * LIT_PEAK)
+            out.append((xv, yv, zv, b))
+    return out
+
+
+def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
+    """A planet's grains as dust rows at (bx, by), s px per unit. mats (see Body.mats): m0 turns its surface, m1
+    holds its rings, mt tilts its bands, whose grains flow along them by flow (radians) as it spins. light
+    scales it all, and breath every grain again (an asking planet breathes). The key light shades it (see _lit); its
+    far side is hidden; a ring dims behind the planet and vanishes where the disc hides it. flare (angle, k): the limb
+    on that side rises to 1.3 times as a pulse leaves. Each grain's light is worked out as it shows on screen, then
+    raised to SCREEN_GAMMA once for the overlay's linear values."""
+    m0, m1, mt, flow = mats
+    out = []
+    ext = out.extend
+    for (gx, gy, gz, glow, part, tone, base, _), held in zip(grains, _still(grains, mats)):
+        if held.__class__ is tuple:  # The limb and the rings: still.
+            xv, yv, zv, b = held
+            b *= breath
+            if part == 2:
+                if flare is not None:
+                    b *= (1.0 + 0.3 * flare[1] * smooth((cos(math.atan2(gy, gx) - flare[0]) - 0.5) / 0.5)) ** (
+                        1.0 / SCREEN_GAMMA)  # 1.3 times on screen.
+        else:
+            if part == 3:  # A band: its grains flow along its near side and fade in and out at the ends of their run.
+                span, caps = held  # The run in radians, so every band turns at the spin's rate; the caps along it.
+                f = (gy + flow / span) % 1.0
+                glow *= caps[int(f * CAP_STEPS)] if caps.__class__ is tuple else caps
+                if f < 0.1 or f > 0.9:
+                    glow *= smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
+                psi = 1.5707963 + span * (f - 0.5)  # As _band, with its latitude's cos (gx) and sin (gz) kept.
+                gx, gy, gz = gx * cos(psi), gz, gx * sin(psi)
+            if not glow:
+                ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
+                continue
+            if part == 0 and held:  # The storm rides its band: it takes the band's cap where it is along the run, and
+                span, caps = held  # fades at the run's ends as the band does, 0.15 R inside the limb.
+                f = ((math.atan2(gz, gx) + flow + 1.5707963) % TAU - math.pi) / span + 0.5
+                glow *= caps[min(CAP_STEPS - 1, max(0, int(f * CAP_STEPS)))] * smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
+            m = m0 if part == 0 else mt
+            xv, yv, zv = m[0] * gx + m[1] * gy + m[2] * gz, m[3] * gx + m[4] * gy + m[5] * gz, m[6] * gx + m[7] * gy + \
+                m[8] * gz
+            if zv <= 0.0:  # The far side of the sphere: hidden, so the planet reads solid.
+                ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
+                continue
+            b = glow * breath * _lit(xv, yv, zv) * (1.0 if zv >= 0.1 else smooth(zv / 0.1))
+        q = s / (1.0 - zv * PERSP * 0.5)
+        zn = 0.45 * zv
+        ext((bx + xv * q, by + yv * q, b ** SCREEN_GAMMA * light, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0), 0.0, 0.0,
+             rad * (0.92 + 0.16 * base), base, 1.0, float(tone), 1.0))
+    return out
+
+
+
+
+_MOONS = {}
+
+
+def _moon_grains(ms, s, n, limb):
+    """A moon's grains at s px its radius, in n slots: (x, y, light before SCREEN_GAMMA) about its centre (radius 1).
+    Its limb is closed by limb grains (MOON_STEP apart at the size it first showed); the rest of up to five slots make
+    a crescent just inside its lit limb, at MOON_CRESCENT of its radius, so its middle stays empty (no mark there
+    reads as a face). The key light shades it like a planet (its own night side), at ms.peak of a planet's light,
+    capped like a planet's grains (see _caps)."""
+    key = (id(ms), round(s, 1), n, limb)
+    if key not in _MOONS:
+        if len(_MOONS) > 512:
+            _MOONS.clear()
+        pts = [(cos(TAU * (k + 0.5) / limb), sin(TAU * (k + 0.5) / limb), 0.0) for k in range(limb)]
+        r = MOON_CRESCENT
+        for a in (0.0, -0.45, 0.45, -0.9, 0.9)[:n - limb]:  # Its lit crescent, about the key light.
+            pts.append((r * cos(KEY_ANGLE + a), r * sin(KEY_ANGLE + a), math.sqrt(1.0 - r * r)))
+        light = [ms.peak * _lit(x, y, z) for x, y, z in pts]
+        ink = [_ink(b, ms.tone, 0.5) for b in light]
+        sig2 = 2.0 * BLOOM_SIGMA * BLOOM_SIGMA
         out = []
-        for g in grains:
-            kind, lvl = g[7] // LEVELS, (g[7] % LEVELS + 0.5) / LEVELS
-            ang = math.atan2(g[2], g[0]) / TAU + 0.5
-            if kind == SWAY:
-                o = 0.72 + 0.22 * lvl + 0.06 * ang
-            elif plan == "bell":
-                o = 0.6 * (1.0 - lvl) + 0.1 * ang
-            else:
-                o = 0.6 * lvl + 0.1 * ang
-            out.append(o)
-        lo, hi = min(out), max(out)
-        _BIRTH[key] = [(o - lo) / ((hi - lo) or 1.0) for o in out]
-    return _BIRTH[key]
+        for (x, y, _), b in zip(pts, light):
+            tot = sum(w * math.exp(-s * s * ((x - px) ** 2 + (y - py) ** 2) / sig2) for (px, py, _), w in zip(pts, ink))
+            out.append((x, y, b * (BLOOM_AIM * BLOOM_KNEE / max(BLOOM_AIM * BLOOM_KNEE, tot)) ** (1.0 / SCREEN_GAMMA)))
+        _MOONS[key] = (ms, out)
+    return _MOONS[key][1]
+
+
+def _moon_shape(ms, cx, cy, s, light, rad, n, limb):
+    """A moon at (cx, cy), s px its radius, in n slots (see _moon_grains). The slots past its grains are unlit."""
+    out = []
+    pts = _moon_grains(ms, s, n, limb)
+    for i in range(n):
+        if i >= len(pts):
+            out.extend((cx, cy, 0.0, 0.0, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
+            continue
+        px, py, b = pts[i]
+        out.extend((cx + px * s, cy + py * s, b ** SCREEN_GAMMA * light, 0.0, 0.0, 0.0, rad * 0.9, 0.5, 1.0,
+                    float(ms.tone), 1.0))
+    return out
+
+
+CONDENSE = 1.6  # Seconds a new planet takes to draw in out of ambient dust and find its rails.
+THIN = 1.0  # Seconds a landed planet takes to let go of its rails and thin into ambient dust.
+
+
+def _cloud(i):
+    """Grain i's place in the sparse cloud a planet condenses from and thins into: (angle, share), the same each time."""
+    return 2.39996 * i, (i * 0.618034) % 1.0
+
+
+def _condense(pts, orders, cx, cy, r, t, length=CONDENSE, start=0):
+    """pts (rows about (cx, cy), r px the planet's radius) as they are t s into condensing: each grain starts as sparse
+    ambient dust within 3 r and eases out onto its rail in its order (the limb first, then the bands, then the rings).
+    No grain gathers at the centre: each falls in from its own side. start: grain 0's index, so a set keeps its cloud."""
+    if t >= length:
+        return pts
+    out = list(pts)
+    for n in range(0, len(pts), 11):
+        o = orders[n // 11]
+        k = (t - 0.4 * length * o) / (0.6 * length)
+        if k >= 1.0:
+            continue
+        if k <= 0.0:
+            out[n + 2] = 0.0
+            continue
+        e = ease_out(k)
+        ang, f = _cloud(start + n // 11)
+        tx, ty = pts[n] - cx, pts[n + 1] - cy
+        rt = math.hypot(tx, ty)
+        at = math.atan2(ty, tx) if rt > 1e-6 else ang
+        rs = min(3.0 * r, max(rt + 0.25 * r, r * (1.35 + 1.65 * f)))  # Sparse, within 3 r, outside its own rail.
+        sa = at - 0.5 + 0.25 * (f - 0.5)
+        a, rr = sa + (at - sa) * e, rs + (rt - rs) * e
+        out[n], out[n + 1] = cx + rr * cos(a), cy + rr * sin(a)
+        out[n + 2] = pts[n + 2] * (0.12 + 0.88 * e) * smooth(k / 0.25)
+        out[n + 3] = pts[n + 3] * e
+    return out
+
+
+def _thin(pts, orders, cx, cy, r, t, length=THIN, start=0):
+    """pts as they are t s into thinning: the reverse of condensing, the rings first and the limb last. Each grain lets
+    go of its rail, drifts a little outward and round, and fades into ambient dust where it was."""
+    if t <= 0.0:
+        return pts
+    out = list(pts)
+    for n in range(0, len(pts), 11):
+        o = 1.0 - orders[n // 11]
+        k = (t - 0.4 * length * o) / (0.6 * length)
+        if k <= 0.0:
+            continue
+        e = smooth(min(1.0, k))
+        ang, f = _cloud(start + n // 11)
+        tx, ty = pts[n] - cx, pts[n + 1] - cy
+        rt = math.hypot(tx, ty)
+        a, rr = math.atan2(ty, tx) + 0.3 * e, min(max(rt, 3.0 * r), rt + r * (0.2 + 0.5 * f) * e)  # Within 3 r.
+        out[n], out[n + 1] = cx + rr * cos(a), cy + rr * sin(a)
+        out[n + 2] = pts[n + 2] * (1.0 - e)
+        out[n + 3] = pts[n + 3] * (1.0 - e)
+    return out
 
 
 def _soft_limit(v, lo, hi, w=16.0):
@@ -461,12 +775,20 @@ class Stage:
         self._bottoms, self._under = [], None  # Each seat's lowest point (its name's foot), and the rows' top.
         self._next_rank = 0  # The first row under the window that may still have room.
 
-    def use(self, n):
-        """Seat n threads: on a ring stage with rooms, the name room for the count, each room with its own seats,
-        solved once and kept."""
+    def room_for(self, n):
+        """API: the name room for n threads on a ring stage with rooms (see use)."""
+        return next(r for most, r in self.rooms if most is None or n <= most)
+
+    def inside(self, k):
+        """Whether seat k lies inside the window, not in the rows under it."""
+        self.seat(k)
+        return self._bottoms[k] <= self.box[2] - EDGE_CLEAR + 0.5
+
+    def use(self, room):
+        """API: seat with this name room (a width from rooms), each room with its own seats, solved once and kept. A
+        flock keeps its own room (see Familiars._respace); a stage may serve more than one flock."""
         if not self.rooms:
             return
-        room = next(r for most, r in self.rooms if most is None or n <= most)
         if room != self.name_room:
             self._solved[self.name_room] = (self._seats, self._boxes, self._rows, self._bottoms, self._under,
                                             self._next_rank)
@@ -576,12 +898,11 @@ class Stage:
                 return False
         return True
 
-    def at(self, th, spread=1.0, sides=(1.0, 1.0)):
+    def at(self, th, spread=1.0):
         """Orbit place for angle th: x, y, and depth z (1 in front, below the loop; -1 behind, above it). spread
-        widens the orbit as the count rises; sides narrows its left and right halves, where landed lines need room."""
+        widens the orbit as the count rises."""
         th = th + self.warp * sin(2.0 * th)
         x, y = self.rx * spread * sin(th), self.ry * (0.6 + 0.4 * spread * spread) * cos(th)
-        x *= sides[0] if x < 0.0 else sides[1]
         if self.tilt:
             c, s = cos(self.tilt), sin(self.tilt)
             x, y = x * c - y * s, x * s + y * c
@@ -599,12 +920,12 @@ HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the
 RINGS = ((110.0, 4), (190.0, 6), (270.0, None))  # (radius, seats); the last ring holds the rest.
 NAME_ROOMS = ((3, 240.0), (6, 200.0), (None, 150.0))  # The main overlay's name room by thread count: few, wider.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=0.9, hint=HINT_BOX,
+                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=1.0, hint=HINT_BOX,
                 rooms=NAME_ROOMS)
 # The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
 # 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
 # or below the loop, where the title block and the send fan live.
-COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain_rad=1.22, trace=120, tilt=0.21,
+COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=24.0, name_scale=0.8, grain_rad=1.22, tilt=0.21,
                   box=(385.0, -172.0, 188.0), name_room=300.0)
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
@@ -625,27 +946,6 @@ LOOP_TOP = -26.0  # The loop's top, about its centre: nothing on a ring stage ri
 LOOP_OUTLINE = [(60.0 * sin(TAU * i / 64), 52.0 * sin(TAU * i / 64) * cos(TAU * i / 64)) for i in range(64)]
 
 
-def _around_loop(p, q, k, pad):
-    """The point k (0 to 1) of the way from p to q about the loop's centre. Where the straight way would pass within
-    pad of the loop's box, it goes round the box's lower side instead (nothing passes above the loop), on an ellipse
-    that holds the box and pad, easing off it at both ends."""
-    hx, hy = LOOP_BOX[0] + pad, LOOP_BOX[1] + pad
-    if not any(abs(p[0] + (q[0] - p[0]) * i / 16.0) < hx and abs(p[1] + (q[1] - p[1]) * i / 16.0) < hy
-               for i in range(17)):
-        return p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k
-    A, B = hx * math.sqrt(2.0), hy * math.sqrt(2.0)  # The smallest such ellipse that holds the box.
-    tp, rp = math.atan2(p[1] / B, p[0] / A), math.hypot(p[0] / A, p[1] / B)
-    tq, rq = math.atan2(q[1] / B, q[0] / A), math.hypot(q[0] / A, q[1] / B)
-    d = (tq - tp) % TAU
-    if sin(tp + (d - TAU) / 2.0) > sin(tp + d / 2.0):  # The way whose middle is lower: round under the loop.
-        d -= TAU
-    th = tp + d * k
-    r = rp + (rq - rp) * k
-    lift = smoother(min(1.0, k / 0.2)) * smoother(min(1.0, (1.0 - k) / 0.2))
-    r += max(0.0, 1.0 - r) * lift
-    return A * r * cos(th), B * r * sin(th)
-
-
 def _gap(a, b):
     """The gap between two boxes (x0, y0, x1, y1): 0 or less when they meet."""
     dx = max(a[0] - b[2], b[0] - a[2])
@@ -660,26 +960,13 @@ def _apart(boxes):
 
 
 def _group_box(tall, side):
-    """The boxes about a parent's centre that it with a trail of three young (on side), and its asking row of three,
-    can take for any family standing tall px, with DRIFT all round: ((x0, y0, x1, y1), row box)."""
-    x0 = y0 = rx = 1e9
-    x1 = y1 = ry = -1e9
-    for plan in PLANS:
-        hw, top, bottom, dcy, dr, height = extent(plan)
-        s = tall / height
-        out, up = trail_reach(plan, 3, s)
-        row = hw + (3.0 + 3.0 * 3.0) / s + 6.0 * YOUNG * hw  # Three young in a row, 3 px apart.
-        x0, x1 = min(x0, -max(hw, reach(plan)) * s), max(x1, out)
-        rx, ry = min(rx, -row * s), max(ry, row * s)
-        y0 = min(y0, -reach(plan) * s, up)
-        y1 = max(y1, bottom * s)
-    if side < 0:
-        x0, x1 = -x1, -x0
-    yr_ = YOUNG * max(extent(p)[0] for p in PLANS) * tall / min(extent(p)[5] for p in PLANS)
-    row = (0.0, -yr_, ry, yr_) if side > 0 else (rx, -yr_, 0.0, yr_)
-    return (x0 - DRIFT, y0 - DRIFT, x1 + DRIFT, y1 + DRIFT), tuple(v + d for v, d in zip(row, (-DRIFT, -DRIFT, DRIFT,
-                                                                                               DRIFT)))
-YOUNG = 0.45  # A young body's size against its parent's.
+    """The boxes about a planet's centre that its whole system (rings and moonlets) takes at tall px across, with DRIFT
+    all round: ((x0, y0, x1, y1), row box). An asking planet's moonlets hold still in their orbits: its row is empty."""
+    r = tall / 2.0 * 1.08  # The seed may make a planet 8% larger.
+    box = (-SYSTEM * r - DRIFT, -SYSTEM_TALL * r - DRIFT, SYSTEM * r + DRIFT, SYSTEM_TALL * r + DRIFT)
+    return box, (-DRIFT, -DRIFT, DRIFT, DRIFT)
+
+
 NAME_GAP = 8.0  # A name's top below its parent body's bottom, in px.
 NAME_MID = 0.85  # A name's brightness at mid depth: 0.7 behind, 1.0 in front.
 LOOP_H = 60.0  # The resting loop's height on the main overlay, in px.
@@ -692,29 +979,10 @@ def stands_px(n):
     return max(24.0, next(f for most, f in STANDS if most is None or n <= most) * LOOP_H)
 
 
-_EXTENT = {}
-
-
 def extent(plan):
-    """A plan's body at rest, per unit of its size: (half width, top, bottom, dome centre y, dome radius, height). The
-    height is what it stands: its height, or three quarters of its width when it lies wider (the pod, the star). The
-    dome is the bell's head without its arms, and the whole body for the others."""
-    if plan not in _EXTENT:
-        grains = build(plan, 400)
-        b = Body("x", "x", plan, 0.0, None, 0.9, None, 7)
-        box, dome = [1e9, -1e9, 1e9, -1e9], [1e9, -1e9, 1e9, -1e9]
-        for k in range(40):
-            b.phase = 0.7 * k
-            m0, m1 = b.pose(0.0, 100.0, 50.0, 1.0)
-            for g in grains:
-                m = m1 if g[8] else m0
-                x, y = m[0] * g[0] + m[1] * g[1] + m[2] * g[2], m[3] * g[0] + m[4] * g[1] + m[5] * g[2]
-                for bb in (box, dome) if plan != "bell" or g[7] // LEVELS != SWAY else (box,):
-                    bb[:] = min(bb[0], x), max(bb[1], x), min(bb[2], y), max(bb[3], y)
-        hw = max(-box[0], box[1])
-        _EXTENT[plan] = (hw, box[2], box[3], (dome[2] + dome[3]) / 2,
-                         max(dome[1] - dome[0], dome[3] - dome[2]) / 2, max(box[3] - box[2], 1.5 * hw))
-    return _EXTENT[plan]
+    """A planet at rest, per unit of its radius: (half width, top, bottom, centre y, disc radius, height). It stands
+    its disc's height; its system (rings and moonlets) sets its width, top and bottom."""
+    return SYSTEM, -SYSTEM_TALL, SYSTEM_TALL, 0.0, 1.0, 2.0
 
 
 def count_scale(n):
@@ -725,18 +993,12 @@ def count_scale(n):
 
 
 def budget(bodies, young, cap=176, fixed=0):
-    """Grains per body, per young and per hair for this many on screen. fixed is what else the stage draws (its orbit
-    trace and the asking filaments). Everything together stays inside POOL, with room for one body arriving and one crossfading. Fewer
+    """Grains per planet, per moonlet and per hair for this many on screen (no hair: always 0). fixed is what else the
+    stage draws. Everything together stays inside POOL, with room for one planet arriving and one crossfading. Fewer
     grains each as the count rises, never a cap on the count."""
-    hair = 10 if bodies + young <= 30 else 6
-    room = POOL - fixed - hair * young
-    b = min(cap, room / (bodies + 0.28 * young + 2.0))  # Two bodies' room spare: one arriving, one crossfading.
-    y = int(min(46, max(12, 0.28 * b)))
-    b = int(max(24, min(b, (room - young * y) / (bodies + 2.0))))
-    return b, y, hair
-
-
-FIL = 36  # Grains in an asking filament.
+    room = POOL - fixed - MOON_GRAINS * young
+    b = int(max(24, min(cap, room / (bodies + 2.0))))  # Two planets' room spare: one arriving, one crossfading.
+    return b, MOON_GRAINS, 0
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -744,54 +1006,56 @@ FIL = 36  # Grains in an asking filament.
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Young:
-    __slots__ = ("cid", "born", "gone", "place", "speed", "slot", "grains", "hair", "nh", "seed", "box")
+    """A moonlet: an irregular clump of dust on its own orbit about its parent (see Familiars._young_rows)."""
+    __slots__ = ("cid", "born", "gone", "place", "slot", "grains", "hair", "nh", "box", "spec", "k", "at", "sparks",
+                 "limb")
 
-    def __init__(self, cid, born, k, seed):
-        self.cid, self.born, self.gone, self.seed = cid, born, None, seed
-        r = random.Random(seed)
-        self.place = None  # Its place in its parent's trail, 0 nearest; step() eases it to its share.
-        self.speed = (0.5 + 0.18 * r.random()) * (1 if k % 2 == 0 else -1)
-        self.slot = self.hair = None
-        self.nh = 0  # Its hair's grains: the budget's count when it took its slots.
+    def __init__(self, cid, born, k):
+        self.cid, self.born, self.gone = cid, born, None
+        self.place = None  # Its place among its parent's moonlets, 0 innermost; step() eases it to its share.
+        self.slot = self.hair = None  # API: hair is always None and nh 0. Nothing joins a moonlet to its parent.
+        self.nh = 0
         self.grains = None
-        self.box = None  # The box its body and hair took on the last frame drawn, so a detail line keeps off it.
+        self.spec = moon_spec(cid)
+        self.k = k
+        self.at = None  # (x, y, z, radius px) on the last frame drawn.
+        self.limb = None  # Its limb's grain count, set on its first frame and kept, so no grain jumps as it scales.
+        self.box = None  # The box it took on the last frame drawn, so a detail line keeps off it.
+        self.sparks = None  # Its sparkle slots' rows while its slot holds (see Familiars._young_rows).
 
 
 class Body:
     def __init__(self, tid, name, family, born, origin, seat, stage, seed):
-        self.tid, self.name, self.family, self.plan = tid, name, family, (family if family in PLANS else
-                                                                        FAMILY_PLAN.get(family) or plan_for(family))
+        self.tid, self.name, self.family, self.plan = tid, name, family, PLANET
+        self.spec = planet_spec(tid)
+        # API: origin is only whether it was born on screen (it then condenses at its seat); its value is not used.
         self.born, self.origin, self.stage = born, origin, stage
         r = random.Random(seed)
-        self.rhythm = 0.88 + 0.24 * r.random()  # Its own pace, so a group never moves in step.
+        self.rhythm = 1.0  # Its spin and its moonlets' laps keep the generator's periods.
         self.phase = r.uniform(0, 40.0)
+        self.joined = born  # When it joined: a newborn waits SEAT_WAIT s at most for a clear place (see step).
+        self.moon_lead = 0.0  # Its moons' lead on its clock: how far they drifted on while it held still.
         self.rate = 1.0
         self.theta = seat  # Orbit angle now; it eases toward its seat as the set changes.
         self.xy = self.xy_from = self.seat_k = None  # Its ring seat, where it left from, and the seat's number.
+        self.sparks = None  # Its sparkle slots' rows while its slot and grains hold (see Familiars._sparks).
         self.seat = seat
         self.seat_from, self.seat_at = seat, born
         self.asking_at = self.answered_at = None
         self.finish_at = None
-        self.attend = []  # Times it was spoken to or reported.
-        self.lean = []  # (time, x) of a neighbour that finished.
-        self.bands = []  # Times a travelling light crosses it (a young came home).
+        self.attend = []  # Times it was spoken to (a send): nothing new draws for these.
+        self.flare = None  # (angle, at): the limb on that side rises as a pulse leaves (see Familiars.beam).
+        self.beam_next = -math.inf  # The soonest its next pulse may leave: pulses are 0.4 s apart, extras queue.
         self.young = []
         self.slot = self.grains = None
+        self.rails = None  # The rails its grains were built for (see rails()): a change crossfades to the new set.
         self.last = None
         self.seed = seed
-        self.home_a = None  # Where on the loop it lands when it unwinds.
         self.shrink, self.spread = 1.0, 1.0  # Its size and its orbit's width for the number of threads on screen.
-        self.sides = (1.0, 1.0)  # How far its orbit's left and right halves give way to landed lines (the flock's).
         self.old = None  # (slot, grains, since): the grain set it crossfades out of after a new budget.
-        self.fil = None
         self.low = reach(self.plan) * (stage.size if stage else 1.0)  # How far below its centre its body ends.
         self.name_a = 1.0  # Its name's alpha: it fades over 0.3 s while the name would sit on the loop.
         self.name_at = None  # When its name first showed: a body born from a strand holds it back until it is clear.
-        # Its way in from its strand or the loop, chosen once at birth (see Familiars._route): "loop" round the loop,
-        # a curve's control point (x, y) round seated bodies, or None to travel gathered, small and dim, until it is
-        # within a body-width of its seat. "" until it is chosen.
-        self.route = ""
-        self.gathered = 0.0  # How far it is still held gathered (1 small and dim, 0 unfurled).
         self.name_half = 0.0  # Half the width of its shown text (see Familiars._cut).
         self.full = 0.0  # Half its whole name's width.
         self.half = 0.0  # Half the width its name draws: its shown text, or its room when one word is wider.
@@ -802,7 +1066,7 @@ class Body:
         self.swap = 0.0  # How far a hovered cut name has given way to its detail (see details).
         self.told = False  # Whether details() placed its detail on the last call: only then does a cut name give way.
         self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
-        self.ask_p = self.gather_p = self.fil_p = 0.0  # The asking ramps, moved by step().
+        self.ask_p = 0.0  # The asking ramp (how far its spin has stopped), moved by step().
         self.behind = 0.0  # How far it is dimmed for passing behind the loop.
 
     # Where it is, how big, and how it is turned. -------------------------------------------------------------------
@@ -810,70 +1074,68 @@ class Body:
         """How far it has turned to the loop and gone still, 0 to 1 (eased over 1.3 s in, 1 s out)."""
         return smoother(self.ask_p)
 
-    def gather(self, now):
-        """How far its young have gathered into their row: slower than the body's own turn, so they drift in."""
-        return smoother(self.gather_p)
-
     def _ramp(self, now, dt):
-        """Move the asking ramps toward the state now. A ramp moves at a set pace from wherever it is, so a body can
-        ask, be answered and ask again any number of times without a jump."""
+        """Move the asking ramp toward the state now. It moves at a set pace from wherever it is, so a planet can ask,
+        be answered and ask again any number of times without a jump."""
         on = self.asking_at is not None and now >= self.asking_at and (self.answered_at is None or
                                                                          now < self.answered_at)
-        def go(v, up, down, delay=0.0):
-            want = 1.0 if on and now >= self.asking_at + delay else 0.0
-            return min(want, v + dt / up) if want > v else max(want, v - dt / down)
-        self.ask_p = go(self.ask_p, 1.3, 1.0)
-        self.gather_p = go(self.gather_p, 2.2, 1.2, 0.2)
-        self.fil_p = go(self.fil_p, 0.9, 1.2, 0.5)
+        want = 1.0 if on else 0.0
+        self.ask_p = min(want, self.ask_p + dt / 1.3) if want > self.ask_p else max(want, self.ask_p - dt / 1.0)
+
+    def breath(self, now):
+        """Its limb's and bands' light while it asks: a first swell from 1 to 1.35 in 0.6 s, then from 1.35 to 0.55
+        and back every 2.0 s. Answered, it eases back to 1 over 0.5 s."""
+        if self.asking_at is None or now < self.asking_at:
+            return 1.0
+
+        def wave(t):
+            c = t % ASK_BREATH
+            if c < ASK_RISE:
+                lo = 1.0 if t < ASK_BREATH else ASK_LOW
+                return lo + (ASK_HIGH - lo) * smooth(c / ASK_RISE)
+            return ASK_LOW + (ASK_HIGH - ASK_LOW) * (1.0 - smooth((c - ASK_RISE) / (ASK_BREATH - ASK_RISE)))
+        if self.answered_at is None or now < self.answered_at:
+            return wave(now - self.asking_at)
+        v = wave(max(0.0, self.answered_at - self.asking_at))
+        return v + (1.0 - v) * smooth((now - self.answered_at) / 0.5)
+
+    def mats(self):
+        """(surface, rings, bands, flow) for _planet_shape: the surface turns about its tilted axis on its own clock,
+        the rings hold still, and the bands' grains flow the same way as the surface turns."""
+        sp = self.spec
+        spin = TAU * self.phase / sp.lap
+        tilt = _mul(_rz(sp.tilt), _rx(-sp.pitch))
+        return _mul(tilt, _ry(spin)), _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch)), tilt, -spin
+
+    def moon_plane(self):
+        """The plane its moonlets orbit in: rolled a little with its rings or its axis, and open to MOON_ASPECT, so a
+        moonlet never touches the disc and the disc hides it only while it passes behind."""
+        sp = self.spec
+        return _mul(_rz(0.25 * (sp.tilt if sp.rings == "none" else sp.ring_roll)), _rx(-math.asin(MOON_ASPECT)))
 
     def home(self, now, ahead=0.0):
         """Its seat's place (x, y, z) at now, or ahead seconds later if nothing changes meanwhile."""
         st = self.stage
         if st.rings:  # Its ring seat, eased from the last one, with a slow drift of its own.
-            k = smoother((now + ahead - self.seat_at) / 2.6)
+            k = smoother((now + ahead - self.seat_at) / GLIDE)
             (fx, fy), (sx, sy) = self.xy_from or self.xy, self.xy
             ph = self.phase
             return (fx + (sx - fx) * k + DRIFT * sin(0.13 * ph), fy + (sy - fy) * k + DRIFT * sin(0.17 * ph + 1.0),
                     1.0)
         theta = self.theta
         if ahead:  # The orbit's pace and the seat's own ease, as step() moves them.
-            k = smoother((now + ahead - self.seat_at) / 2.6)
+            k = smoother((now + ahead - self.seat_at) / GLIDE)
             theta = self.seat_from + ORBIT * ahead + (self.seat - self.seat_from) * k
-        return st.at(theta, self.spread, self.sides)
-
-    def way(self, now, ahead=0.0):
-        """Where it is (x, y, z), its size against its full size, and how far it is held gathered (1 small and dim, 0
-        unfurled) at now or ahead seconds later: at its seat, or on its way in from where it was born."""
-        ox, oy, oz = self.home(now, ahead)
-        t = now + ahead - self.born
-        if self.origin is None or t >= 2.7:
-            return ox, oy, oz, 1.0, 0.0
-        # Born where its strand landed (or at the loop), it glides to its seat, round the loop (never across it) when
-        # its way would pass within LOOP_CLEAR of the loop's box, or on a curve round seated bodies.
-        st = self.stage
-        glide = smoother((t - 0.95) / 1.75)
-        unfurl = 0.62 + 0.38 * smoother(t / 1.2)
-        r = reach(self.plan) * (stands_px(1) / extent(self.plan)[5] if st.stands else st.size)
-        if isinstance(self.route, tuple):  # A curve round seated bodies, through its control point's pull.
-            (px, py), (cx, cy) = self.origin, self.route
-            u, g = 1.0 - glide, glide
-            x, y = u * u * px + 2.0 * u * g * cx + g * g * ox, u * u * py + 2.0 * u * g * cy + g * g * oy
-        else:
-            x, y = _around_loop(self.origin, (ox, oy), glide, LOOP_CLEAR + r)
-        held = 0.0
-        if self.route is None:
-            # No clear way: it travels gathered, small and dim, and unfurls only within a body-width of its seat.
-            held = 1.0 - smoother(1.0 - math.hypot(ox - x, oy - y) / (2.0 * r))
-            unfurl *= 1.0 - 0.45 * held
-        return x, y, oz * glide, unfurl, held
+        return st.at(theta, self.spread)
 
     def place(self, now):
-        """Screen centre (x, y) about the presence, depth z, and size in px per unit of its radius."""
+        """Screen centre (x, y) about the presence, depth z, and size in px per unit of its radius. It condenses at
+        its seat: nothing travels."""
         st = self.stage
-        x, y, z, unfurl, self.gathered = self.way(now)
-        size = self.size(z, unfurl)
+        x, y, z = self.home(now)
+        size = self.size(z)
         if st.box is not None:
-            # The orbit gives way at the stage's edge: the body and its trail of young stay 24 px inside. Its name never
+            # The orbit gives way at the stage's edge: the planet and its moonlets stay 24 px inside. Its name never
             # pulls it: the name slides inward under it instead (see name_span).
             hw, top, bottom = st.box
             r = reach(self.plan) * size
@@ -885,6 +1147,11 @@ class Body:
                 foot = self.xy[1] + DRIFT
             y = _soft_limit(y, top + 24.0 + r, foot)
         return x, y, z, size
+
+    def system(self):
+        """Its system's half width and half height in its radii, from what it has: with a moon, the moons' orbit
+        (SYSTEM, SYSTEM_TALL); without, its disc and rings (BARE)."""
+        return (SYSTEM, SYSTEM_TALL) if any(y.gone is None for y in self.young) else BARE
 
     def name_span(self, x, half=None):
         """Where its name draws (left, right) under its body at x: centred, or slid to stay inside its room's stretch
@@ -902,155 +1169,33 @@ class Body:
         return x0, x0 + 2.0 * half
 
     def size(self, z, unfurl=1.0):
-        """Its size in px per unit of its radius at depth z."""
-        if self.stage.stands:  # Its height is the loop's share for the count, whatever its family.
-            return stands_px(1) / extent(self.plan)[5] * self.shrink * unfurl
-        return self.stage.size * self.shrink * (1.0 + 0.16 * z) * unfurl
+        """Its radius in px at depth z: the seat count sets it, and its seed may change it by 8% either way."""
+        if self.stage.stands:  # Its disc's height is the loop's share for the count.
+            return stands_px(1) / extent(self.plan)[5] * self.shrink * unfurl * self.spec.size
+        return self.stage.size * self.shrink * (1.0 + 0.16 * z) * unfurl * self.spec.size
 
     def room(self, x, y, size, pad=0.0):
-        """The boxes it takes at (x, y) at size, each pad wider all round: its body, its trail of young (on the side
-        away from the loop) and its name."""
+        """The boxes it takes at (x, y) at size, each pad wider all round: its disc and rings, its moonlets' orbits and
+        its name."""
         r = reach(self.plan) * size + pad
         boxes = [(x - r, y - r, x + r, y + r)]
         n = sum(1 for yg in self.young if yg.gone is None)
         if n:
             out, up = trail_reach(self.plan, n, size)
-            boxes.append((x - pad, y + up - pad, x + out + pad, y + pad) if x >= 0.0 else
-                         (x - out - pad, y + up - pad, x + pad, y + pad))
+            boxes.append((x - out - pad, y + up - pad, x + out + pad, y - up + pad))
         top = y + extent(self.plan)[2] * size + NAME_GAP
         x0, x1 = self.name_span(x)
         boxes.append((x0 - pad, top - pad, x1 + pad, top + 14.0 * self.stage.name_scale + pad))
         return boxes
 
-    def attention(self, now):
-        a = 0.0
-        for at in self.attend:
-            d = now - at
-            if 0.0 <= d < 2.6:
-                a = max(a, smoother(d / 0.7) * (1.0 - smoother((d - 1.5) / 1.1)))
-        return a
-
-    def pose(self, now, x, y, z):
-        """(matrix for part 0, matrix for part 1) of the body's own motion, blended toward facing the loop."""
-        ph = self.phase
-        ask = self.asking(now)
-        face = max(ask, 0.55 * self.attention(now))
-        to_loop = math.atan2(-y, -x)  # Screen direction from the body to the presence's centre.
-        side = -1.0 if x > 0 else 1.0
-        lean = 0.0
-        for at, lx in self.lean:
-            d = now - at
-            if 0.0 <= d < 2.8:  # About 4 degrees toward the gap over a second, then back.
-                lean += (1.0 if lx > x else -1.0) * 0.07 * smoother(d / 1.0) * (1.0 - smoother((d - 1.4) / 1.3))
-        p = self.plan
-        if p == "bell":
-            roll = (1 - face) * 0.13 * sin(0.42 * ph) + face * side * 0.42
-            pitch = 0.34 + 0.06 * sin(0.31 * ph) * (1 - face)
-            # It sways about its axis rather than spinning, so its front rib keeps facing the key light.
-            m0 = _mul(_rz(roll + lean), _mul(_rx(pitch), _ry(0.5 * sin(0.19 * ph))))
-            return m0, m0
-        if p == "whorl":
-            # The mouth turns to the loop: roll the coil so the mouth's direction points at the presence.
-            work = 0.42 * sin(0.21 * ph)
-            target = to_loop - WHORL_END
-            target = work + ((target - work + math.pi) % TAU - math.pi)
-            roll = work + (target - work) * face
-            yaw = (0.55 + 0.25 * sin(0.37 * ph)) * (1 - face) + 0.32 * face
-            m0 = _mul(_rz(roll + lean), _mul(_rx(0.18), _ry(yaw)))
-            return m0, m0
-        if p == "star":
-            # Its back tips toward us, so the disc reads as an ellipse and the far arms foreshorten. It turns slowly
-            # about its own axis and tilts like a listening head; asking, it tips its face to the loop.
-            roll = (1 - face) * 0.22 * sin(TAU * ph / 7.4) + face * side * 0.45
-            pitch = -0.78 - 0.08 * sin(0.27 * ph) * (1 - face) + 0.18 * face
-            m0 = _mul(_rz(roll + lean), _mul(_rx(pitch), _ry(0.22 * ph)))
-            return m0, m0
-        # The pod lies along its orbit with both tips always in view: it yaws a little but never end on, and rolls only
-        # a little about its long axis, so its seam stays on top. Asking, it goes level and still.
-        work = 1.0 - face
-        yaw = 0.4 * sin(0.17 * ph + 1.0) * work
-        roll = 0.45 * sin(0.29 * ph) * work
-        tilt = 0.2 * sin(0.23 * ph) * work + lean
-        m0 = _mul(_rz(tilt), _mul(_rx(-0.32), _mul(_ry(yaw), _rx(roll))))
-        return m0, m0
-
-    def table(self, now):
-        """The body's motion table for this frame: per kind and level, (radial scale, dx, dy, dz, glow)."""
-        ph, p = self.phase, self.plan
-        out = []
-        bands = self.band_at(now)
-        for kind in KINDS[p]:
-            for lv in range(LEVELS):
-                u = (lv + 0.5) / LEVELS
-                g = 1.0
-                if p == "whorl":
-                    head = (ph / 5.2) % 1.6 - 0.3
-                    g += 0.38 * exp(-((u - head) / 0.13) ** 2)
-                elif p == "star":
-                    head = (ph / 6.0) % 1.5 - 0.25
-                    g += 0.3 * exp(-((u - head) / 0.16) ** 2)
-                elif p == "pod" and kind != SWAY:
-                    head = 1.3 - (ph / 4.4) % 1.6
-                    g += 0.3 * exp(-((u - head) / 0.14) ** 2)
-                for band in bands:
-                    g += 0.45 * exp(-((u - band) / 0.18) ** 2)
-                if kind == PULSE:
-                    beat = 0.5 + 0.5 * sin(TAU * ph / 2.9 - 2.3 * u)
-                    out.append((1.0 - 0.085 * beat * (0.25 + 0.75 * u), 0.0, -0.05 * beat * u, 0.0, g))
-                elif kind == SWAY:
-                    w = TAU * ph / 3.6 - 3.2 * u
-                    a = u ** 1.4
-                    if p == "bell":
-                        beat = 0.5 + 0.5 * sin(TAU * ph / 2.9 - 2.3 - 1.2)
-                        out.append((1.0, 0.13 * a * sin(w), -0.12 * a * beat, 0.1 * a * cos(w), g))
-                    else:
-                        out.append((1.0, 0.0, 0.16 * a * sin(w), 0.12 * a * cos(0.8 * w), g))
-                elif kind >= ARM:
-                    # The arms lift and settle in turn, a slow wave round the star.
-                    w = sin(TAU * ph / 4.2 - TAU * (kind - ARM) / 5)
-                    out.append((1.0, 0.0, -0.2 * u * u * (0.5 + 0.5 * w), 0.0, g))
-                else:
-                    out.append((1.0, 0.0, 0.0, 0.0, g))
-        return out
-
-    def band_at(self, now):
-        """Where each travelling light is along the body now (0 crown to 1 tip): a young coming home, and each asking
-        breath, which runs down the body's rails and then on down the filament. Two can cross; they add."""
-        out = [-0.2 + 1.4 * smoother((now - at) / 1.1) for at in self.bands if 0.0 <= now - at < 1.1]
-        if self.asking_at is not None and (self.answered_at is None or now < self.answered_at):
-            c = now - self.asking_at - BREATH_LEAD
-            if c >= 0.0 and c % BREATH < 1.0:
-                out.append(-0.2 + 1.4 * smoother(c % BREATH / 1.0))
-        return out
-
-
-def young_trail(plan, place, s, side=1.0):
-    """Where a working young sits about its parent's centre, (x, y) in px, at its place in the trail (0 nearest, eased
-    between whole places) for a parent of size s: on the side away from the loop, each one further out and a little
-    higher than the last, in a zigzag, from just over the parent's mid-height up. side runs from -1 (left) to 1; in
-    between, the trail swings over the parent's top."""
-    hw, top, bottom, dcy, dr, _ = extent(plan)
-    yw = YOUNG * hw * s
-    x = hw * s + 4.0 + yw + place * (2.0 * yw + 6.0)
-    y = -hw * s * (0.1 + 0.12 * place + 0.22 * (0.5 - 0.5 * cos(math.pi * place)))
-    if side != 1.0:
-        dy0 = dcy * s
-        phi, r = math.atan2(x, dy0 - y) * side, math.hypot(x, y - dy0)
-        x, y = r * sin(phi), dy0 - r * cos(phi)
-    return x, y
-
-
 def trail_reach(plan, n, s):
-    """How far a trail of n young reaches out from its parent's centre, and how high (px, negative up)."""
-    hw, top, bottom = extent(plan)[:3]
-    yr = YOUNG * max(hw, (bottom - top) / 2.0) * s
-    spots = [young_trail(plan, k, s) for k in range(n)] or [(0.0, 0.0)]
-    return max(x for x, _ in spots) + yr + 2.0, min(y for _, y in spots) - yr - 2.0  # 2 px of drift.
+    """How far a planet's moonlets reach out from its centre, and how high (px, negative up), at s px its radius."""
+    return SYSTEM * s, -SYSTEM_TALL * s
 
 
-def to_loop_yaw(theta, x):
-    """How far the pod turns its heading (theta) to point its nose at the loop: a quarter turn inward."""
-    return math.pi / 2 if math.sin(theta) >= 0 else -math.pi / 2
+def reach(plan, young=False):
+    """A planet's disc and rings about its centre, in its radii (its moonlets: see trail_reach)."""
+    return 1.95
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1065,26 +1210,26 @@ class Familiars:
         self.stage, self.loop_y = stage, loop_y
         self.measure = measure or (lambda name: 10.0 * len(name) * stage.name_scale * NAME_SIZE)
         self.measure_label = measure_label or (lambda text: 0.82 * self.measure(text))
-        # The shader makes about one grain in eight a sparkle by its instance number and draws it 2.25 times as bright.
-        # On a small body that reads as a lit spot beside the rail, so the pool evens those slots out.
-        self.gid0, self.spark_n = gid0, POOL
-        self.sparks = [i * 11 + 2 for i in range(POOL) if (((i + gid0) * 2654435761) & 0xFFFFFFFF) % 100 < 12]
+        # The shader makes about one grain in eight a sparkle by its instance number; planets keep them, as the loop
+        # does. Only a pulse evens its sparkle slots out (see pulse_rows).
+        self.gid0 = gid0
         self.pool = Pool()
         self.bodies = {}
         self.order = []
-        self.lap_at = []  # When the loop should take a lap of light (the capture hands these to the scene).
+        self.room = None  # Its name room on a ring stage with rooms: kept until a seat must fall under the window.
+        self.lap_at = []  # API: kept for the overlay; the model asks for no lap of light now (see hits).
+        self.beams = []  # (tid, at, a, flight): pulses of light from a planet to the loop (see beam).
+        self.hits = []  # API: (u, at, strength) where and when a pulse reaches the loop (see shimmer).
+        self._pulses = set()  # The overlay's pulses already taken in (see pulse_rows).
+        self.quiet = 0.0  # How far the other planets have settled while one asks.
         self.landed = {}  # {flight id: Landed}: finished work, shown as quiet lines on the companion stage.
-        self.sides, self.landed_t = [1.0, 1.0], None  # The orbit's halves as they give way (see _give), eased.
-        self._give_key = self._give_want = None
+        self.landed_t, self.fold = None, None  # When the landed layout last ran (its glide); the fold line.
         self.hovered, self.hover_a = None, 0.0  # The body under the pointer, and its detail line's alpha.
         self._wraps = (None, {})  # The hovered body's wraps, kept while its texts and the lettering hold (see details).
         self.gid0 = gid0
         self.light = False  # Set for the light theme: ink-gold rows.
-        self.nb, self.ny, self.nh = budget(1, 0, stage.grains, stage.trace + FIL)
+        self.nb, self.ny, self.nh = budget(1, 0, stage.grains, stage.trace)
         self.last_t = None
-        # The stage's orbit trace holds its slots from the start (shown or not), so the budget always counts it.
-        self.trace_slot = self.pool.alloc(stage.trace) if stage.trace else None
-        self.trace_from, self.trace_live = (0.0, 0.0), False
         self.name_cuts = []  # Per name from the last names(): the width it is cut at, or None (see names).
         self._rooms_key = None  # The thread list the name rooms were last solved for (see _cut).
 
@@ -1112,6 +1257,8 @@ class Familiars:
             return None
         hw, top, bottom = st.box
         feet = []
+        if st.rings and st.rooms and self.room is not None:
+            st.use(self.room)
         for b in self.bodies.values() if st.rings else ():
             if b.finish_at is None and b.seat_k is not None:
                 feet.append(st._bottoms[b.seat_k] + EDGE_CLEAR)  # Seated for the count now (see _respace).
@@ -1126,7 +1273,8 @@ class Familiars:
 
     def spawn(self, tid, cid, at):
         b = self.bodies[tid]
-        y = Young(cid, at, len(b.young), b.seed + 31 * len(b.young) + 5)
+        taken = {y.k for y in b.young if y.gone is None}
+        y = Young(cid, at, next(k for k in range(len(taken) + 1) if k not in taken))
         b.young.append(y)
         self._rebudget(at)
 
@@ -1134,37 +1282,87 @@ class Familiars:
         b = self.bodies[tid]
         for y in b.young:
             if y.cid == cid and y.gone is None:
-                y.gone = at
-                b.bands.append(at + 1.05)  # The parent brightens once, a travelling light, as the young comes home.
+                y.gone = at  # It thins into dust on its orbit.
 
     def ask(self, tid, at):
         b = self.bodies[tid]
-        b.asking_at, b.answered_at = at, None  # A body can ask again after an answer.
-        if b.fil is None:
-            self._rebudget(at)  # Its filament's grains are counted before it draws them.
+        b.asking_at, b.answered_at = at, None  # A planet can ask again after an answer.
+        self.beam(tid, "in", at)  # The question goes to the loop as a pulse; then stillness and the breath.
 
     def answered(self, tid, at):
         self.bodies[tid].answered_at = at
 
     def attend(self, tid, at):
+        """A send to the thread: Rook's own send fan shows it, so the planet draws nothing new."""
         self.bodies[tid].attend.append(at)
+
+    def beam(self, tid, way, at):
+        """API: the thread reported (way "in": an update, a completion, a new question): one short straight packet of
+        light leaves its limb for the loop's nearest point, and where it lands the loop shimmers (see shimmer). A
+        send (way "out") draws nothing new. Pulses from one planet leave at least BEAM_GAP apart; extras queue."""
+        b = self.bodies.get(tid)
+        if way != "in" or b is None:
+            return
+        at = max(at, b.beam_next)
+        b.beam_next = at + BEAM_GAP
+        x, y = (b.last[0], b.last[1]) if b.last else b.place(at)[:2]
+        a = self._hit(x, y)
+        self.beams.append((tid, at, a, BEAM_TIME))
+        self.hits.append((a / TAU, at + BEAM_TIME, SHIMMER_PEAK))  # The hit flashes as the head arrives.
+
+    def shimmer(self, u, now):
+        """API: how much brighter the loop's grain at u (0 to 1 along the loop, see hits) is now, as a share of its
+        own light: a Gaussian bump of sigma SHIMMER_SIGMA (a share of the path) runs both ways from each hit, from
+        +55% at the hit down to nothing once it is half the path away, over SHIMMER_TIME s, eased out. Bumps add and
+        then soft-clip, so the total never passes +70%. Only brightness changes: the loop's grains never move."""
+        total = 0.0
+        for hu, at, strength in self.hits:
+            age = now - at
+            if not 0.0 <= age < SHIMMER_TIME:
+                continue
+            f = 0.5 * ease_out(age / SHIMMER_TIME)  # How far each front has run, as a share of the path.
+            d = abs((u - hu + 0.5) % 1.0 - 0.5)  # The way round from the hit, either way.
+            total += strength * (1.0 - f / 0.5) * exp(-0.5 * ((d - f) / SHIMMER_SIGMA) ** 2)
+        if total <= SHIMMER_PEAK:
+            return total
+        return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) /
+                                                                         (SHIMMER_MOST - SHIMMER_PEAK))
+
+    def shimmer_at(self, x, y, now, longer):
+        """API: the shimmer on a presence form that is not the resting loop (a send, listening, thinking, speaking):
+        how much brighter its grain at (x, y) is now, as a share of its own light. From each hit point a Gaussian
+        bump of sigma SHIMMER_FORM_SIGMA times longer (the form's longer side, px) runs out through the form by
+        straight-line distance, across longer in SHIMMER_FORM_RUN s, from +55% down to nothing over SHIMMER_TIME s.
+        Bumps add and soft-clip as on the loop. Only brightness changes; nothing is drawn where the form has no
+        grain."""
+        total, sigma = 0.0, max(1.0, SHIMMER_FORM_SIGMA * longer)
+        for hu, at, strength in self.hits:
+            age = now - at
+            if not 0.0 <= age < SHIMMER_TIME:
+                continue
+            a = TAU * hu
+            d = math.hypot(x - 60.0 * sin(a), y - self.loop_y - 52.0 * sin(a) * cos(a))
+            f = longer * ease_out(min(1.0, age / SHIMMER_FORM_RUN))
+            total += strength * (1.0 - age / SHIMMER_TIME) * exp(-0.5 * ((d - f) / sigma) ** 2)
+        if total <= SHIMMER_PEAK:
+            return total
+        return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) /
+                                                                         (SHIMMER_MOST - SHIMMER_PEAK))
 
     def finish(self, tid, at):
         b = self.bodies[tid]
         if self.hovered == tid:  # A finishing body is no longer pointed at: its detail goes.
             self.hovered = None
+        # One pulse to the loop; then, as the ending runs the birth backward, its moonlets thin first, then it lets
+        # go of its rails (rings, bands, limb) and thins into dust at its seat. Nothing pours into the loop.
+        self.beam(tid, "in", at)
         live = [y for y in b.young if y.gone is None]
         for k, y in enumerate(live):
-            y.gone = at + 0.12 * k
-        b.finish_at = at + (0.9 if live else 0.0)
+            y.gone = at + 0.1 * k
+        b.finish_at = max(b.beam_next - BEAM_GAP, at) + BEAM_TIME + (0.5 if live else 0.0)
         if b.asking_at is not None and b.answered_at is None:
             b.answered_at = at
-        x = b.last[0] if b.last else self.stage.at(b.theta)[0]
-        for o in self.bodies.values():
-            if o is not b and o.finish_at is None:
-                o.lean.append((b.finish_at + 0.4, x))
-        self.lap_at.append(b.finish_at + 0.5 * UNWIND + 0.8 * FLIGHT)  # As about half its grains have landed.
-        self.land(tid, b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has poured in.
+        self.land(tid, b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has thinned.
 
     # Layout. --------------------------------------------------------------------------------------------------------
     def _nearest_seat(self, origin):
@@ -1174,51 +1372,83 @@ class Familiars:
         return TAU * best / 72
 
     def _respace(self, now, without=None):
-        """Seats evenly round the orbit, in arrival order; a new arrival takes the widest gap."""
+        """Seats are stable. A body keeps its seat; a new one takes a free seat and nobody else moves; an ending
+        leaves its seat empty. The others move only when they must: on a ring stage, when a seat would fall under the
+        window in the flock's name room, it takes the next narrower room and everyone glides to its new seat (names
+        out first, see step); on an orbit, when the widest gap would seat a newcomer nearer than SEAT_CLEAR to a
+        neighbour, or an ending leaves two nearer than that for the bodies' larger size."""
         live = [self.bodies[t] for t in self.order if self.bodies[t].finish_at is None and self.bodies[t] is not without]
-        if self.stage.rings:
-            self.stage.use(len(live))  # The name room for the count, and its seats.
-            # A body keeps its seat. A new one takes the first free seat; when one frees, the outermost body glides
-            # in to fill it, so the rings stay filled from the inside out.
-            taken = {b.seat_k: b for b in live if b.seat_k is not None}
+        st = self.stage
+        if st.rings:
+            if st.rooms:
+                if self.room is None or not live:
+                    self.room = st.room_for(max(1, len(live)))
+                st.use(self.room)
+            taken = {b.seat_k for b in live if b.seat_k is not None}
             for b in live:
                 if b.seat_k is None:
-                    b.seat_k = next(i for i in range(len(live) + 1) if i not in taken)
-                    taken[b.seat_k] = b
-            while taken:
-                free = next(i for i in range(len(live) + 1) if i not in taken)
-                last = max(taken)
-                if free > last:
-                    break
-                b = taken.pop(last)
-                b.seat_k = free
-                taken[free] = b
+                    b.seat_k = next(i for i in range(len(taken) + 1) if i not in taken)
+                    taken.add(b.seat_k)
+            rooms = [r for _, r in st.rooms or ()]
+            if rooms and not all(st.inside(b.seat_k) for b in live) and rooms.index(self.room) < len(rooms) - 1:
+                for room in rooms[rooms.index(self.room) + 1:]:  # The next narrower room that holds them all.
+                    st.use(room)
+                    if all(st.inside(k) for k in range(len(live))) or room == rooms[-1]:
+                        break
+                self.room = room
+                for k, b in enumerate(live):  # Everyone takes a new seat, in arrival order.
+                    b.seat_k = k
+                    if b.last is None:  # A newcomer shows its name once the others have glided (see step).
+                        b.name_a = 0.0
             for b in live:
-                seat = self.stage.seat(b.seat_k)
+                seat = st.seat(b.seat_k)
                 if b.xy != seat:
+                    glide = b.xy is not None and b.last is not None  # Seated and drawn: it glides, names out first.
                     b.xy_from = b.last[:2] if b.last else seat
-                    b.xy, b.seat_at = seat, now
+                    b.xy, b.seat_at = seat, now + (NAME_OUT if glide else 0.0)
             return
+        new = [b for b in live if b.seat_k is None]  # On an orbit, seat_k only marks a body as placed.
+        old = [b for b in live if b.seat_k is not None]
+        for b in new:
+            b.seat_k = 0
         if len(live) <= 1:
             return
-        base = live[0].theta
-        for k, b in enumerate(live):
-            want = base + TAU * k / len(live)
-            b.seat_from = b.theta
-            b.seat = b.theta + ((want - b.theta + math.pi) % TAU - math.pi)
-            b.seat_at = now
+        shrink, spread = count_scale(len(live))
+        need = SEAT_CLEAR * shrink / spread  # The least seat angle at which two bodies keep apart all round.
+        if not new:  # An ending: the others keep their seats, unless two now sit too close for the bodies' size.
+            ths = sorted(o.theta % TAU for o in live)
+            if min((ths[(i + 1) % len(ths)] - t) % TAU or TAU for i, t in enumerate(ths)) >= need:
+                return
+        for b in new or live[:1]:  # The middle of the widest gap, if it is wide enough; else everyone spreads out evenly.
+            if old and new:
+                ths = sorted(o.theta % TAU for o in old)
+                gaps = [((ths[(i + 1) % len(ths)] - t) % TAU or TAU, t) for i, t in enumerate(ths)]
+                gap, t = max(gaps)
+                if gap / 2.0 >= max(0.5 * TAU / len(live), need):
+                    b.theta = b.seat = b.seat_from = t + gap / 2.0
+                    b.seat_at = now
+                    old.append(b)
+                    continue
+            base = (old or live)[0].theta
+            ring = sorted(live, key=lambda o: (o.theta - base) % TAU)  # In their order round it: none passes another.
+            for k, o in enumerate(ring):
+                want = base + TAU * k / len(ring)
+                o.seat_from = o.theta
+                o.seat = o.theta + ((want - o.theta + math.pi) % TAU - math.pi)
+                o.seat_at = now
+            return
 
     def _rebudget(self, now, coming=0):
         """Set the grain counts for what is on screen now (and coming more bodies), and give a new body its slots.
         _settle then brings the others to the new count, one at a time."""
         self._free_old(now)
         live = [b for b in self.bodies.values() if b.finish_at is None]
-        asking = sum(1 for b in live if b.fil is not None or (b.asking_at is not None and b.answered_at is None))
-        self.nb, self.ny, self.nh = budget(len(live) + coming, sum(1 for b in live for y in b.young if y.gone is None),
-                                           self.stage.grains, self.stage.trace + FIL * (asking + 1))
+        self.n_live = len(live) + coming
+        self.nb, self.ny, self.nh = budget(self.n_live, sum(1 for b in live for y in b.young if y.gone is None),
+                                           self.stage.grains, self.stage.trace)
         for b in self.bodies.values():
             if b.slot is None:
-                b.grains = build(b.plan, self.nb)
+                b.grains, b.rails = self._grains(b, self.nb)
                 b.slot = self._take(self.nb)
         self._settle(now)
 
@@ -1227,35 +1457,48 @@ class Familiars:
         counts do not churn): the old set fades out in its own slots as the new set fades in, so no grain pops and no
         slot changes hands while lit. The budget leaves room for that. Then any young still waiting takes its slots."""
         self._free_old(now)
-        nb, ny, nh = self.nb, self.ny, self.nh
+        nb, ny = self.nb, self.ny
         for b in self.bodies.values():  # A body not yet drawn has not been seen: it takes the count at once.
             if (b.last is None and b.slot is not None and len(b.grains) != nb
                     and self.pool.room() + len(b.grains) >= nb):
                 self.pool.free(b.slot)
-                b.grains = build(b.plan, nb)
+                b.grains, b.rails = self._grains(b, nb)
                 b.slot = self._take(nb)
         if not any(b.old is not None for b in self.bodies.values()):
             for b in self.bodies.values():
-                if b.finish_at is None and b.slot is not None and (len(b.grains) > nb or len(b.grains) < 0.8 * nb):
+                if b.finish_at is None and b.slot is not None and (len(b.grains) > nb or len(b.grains) < 0.8 * nb
+                                                                   or b.rails != rails(b.spec, self._tall(b))):
                     if self.pool.room() + len(b.grains) < nb:
                         continue  # No room to change it yet: it keeps its slots.
                     if self.pool.room() >= nb:
                         b.old = (b.slot, b.grains, now)
                     else:  # No room even for one crossfade (past the budget's floor): it swaps at once.
                         self.pool.free(b.slot)
-                    b.grains = build(b.plan, nb)
+                    b.grains, b.rails = self._grains(b, nb)
                     b.slot = self._take(nb)
                     break
         for b in self.bodies.values():  # A body with no slots yet takes them: the pool grows rather than hide it.
             if b.slot is None and b.finish_at is None:
-                b.grains = build(b.plan, nb)
+                b.grains, b.rails = self._grains(b, nb)
                 b.slot = self._take(nb)
         for b in self.bodies.values():
             for y in b.young:
                 if y.slot is None and y.gone is None:
-                    y.grains = build(b.plan, ny, young=True)
-                    y.slot, y.hair, y.nh = self._take(ny), self._take(nh), nh
-                    y.born = max(y.born, now)  # A young that waited for room buds now, not all at once.
+                    y.grains = ny
+                    y.slot = self._take(ny)
+                    y.born = max(y.born, now)  # A moonlet that waited for room condenses now, not all at once.
+
+    def _tall(self, b):
+        """b's disc's height in px for the count now (its rails depend on it)."""
+        n = max(1, getattr(self, "n_live", 1))
+        if self.stage.stands:
+            return stands_px(n) * b.spec.size
+        return 2.0 * self.stage.size * count_scale(n)[0] * b.spec.size
+
+    def _grains(self, b, n):
+        """(grain records, rails) for b at n grains and the count now."""
+        tall = self._tall(b)
+        return build_planet(b.tid, n, tall), rails(b.spec, tall)
 
     def _take(self, n):
         """n slots: the pool grows when even the smallest budget overflows it."""
@@ -1272,58 +1515,64 @@ class Familiars:
         """Advance each body's own clock: its motion slows to near still while it asks."""
         dt = 0.0 if self.last_t is None else max(0.0, min(0.1, now - self.last_t))
         self.last_t = now
-        for b in self.bodies.values():  # Each event's light has its own window: past it, the event is dropped.
+        for b in self.bodies.values():  # Each event has its own window: past it, the event is dropped.
             b.attend = [at for at in b.attend if now - at < 2.6]
-            b.lean = [(at, x) for at, x in b.lean if now - at < 2.8]
-            b.bands = [at for at in b.bands if now - at < 1.1]
+        self.beams = [bm for bm in self.beams if now < bm[1] + 1.5 * bm[3] + 0.1]  # Its tail is absorbed after.
+        self.hits = [h for h in self.hits if now < h[1] + SHIMMER_TIME]
+        asking = any(b.asking_at is not None and b.answered_at is None and b.finish_at is None
+                     for b in self.bodies.values())
+        self.quiet += max(-dt / 0.6, min(dt / 0.6, (1.0 if asking else 0.0) - self.quiet))
         n = sum(1 for b in self.bodies.values() if b.finish_at is None)
+        gliding = any(b.xy_from is not None and b.xy_from != b.xy and now < b.seat_at + GLIDE
+                      for b in self.bodies.values())
         shrink, spread = count_scale(n)
         if self.stage.stands:
             shrink = stands_px(n) / stands_px(1)
         e = 1.0 - math.exp(-dt / 0.5)
-        # The orbit's halves narrow for landed lines at 0.8 a second and widen again at 0.3, arriving exactly, so a
-        # new line can wait until they have (see landed_lines).
-        self.sides = [w if abs(w - s) <= dt * (0.8 if w < s else 0.3) else s + math.copysign(
-            dt * (0.8 if w < s else 0.3), w - s) for s, w in zip(self.sides, self._give(shrink, spread))]
         self._cut()
         for b in self.bodies.values():
             # Eased toward the count's size and width: about a second and a half to settle, never a jump.
-            b.sides = tuple(self.sides)
             b.shrink += (shrink - b.shrink) * e
             b.spread += (spread - b.spread) * e
             b._ramp(now, dt)
-            if b.fil is not None and b.fil_p <= 0.0 and b.answered_at is not None:  # Answered: its filament has gone.
-                self.pool.free(b.fil[0])
-                b.fil = None
             ask = b.asking(now)
             fin = 0.0 if b.finish_at is None else smooth((now - b.finish_at) / 1.2)
-            b.rate = (1.0 - ask) * (1.0 - 0.6 * fin)  # Asking, it goes still: stillness is the signal.
+            b.rate = (1.0 - ask) * (1.0 - fin)  # Asking, it stops its spin and its moonlets hold: stillness.
             b.phase += dt * b.rhythm * b.rate
+            if b.rate < MOON_CREEP and self._level(b, now):
+                b.moon_lead += dt * b.rhythm * (MOON_CREEP - b.rate)
             orbit = ORBIT
-            k = smoother((now - b.seat_at) / 2.6)
+            k = smoother((now - b.seat_at) / GLIDE)
             b.seat += orbit * dt
             b.seat_from += orbit * dt
             b.theta = b.seat_from + (b.seat - b.seat_from) * k
             live = [y for y in b.young if y.gone is None]
             for k, y in enumerate(live):
                 y.place = k if y.place is None else y.place + (k - y.place) * (1.0 - math.exp(-dt / 0.8))
-            if b.origin is not None and b.route == "":
-                self._route(b, now)
             at = b.place(now)  # Once per body and frame.
-            # Only on its way in does its name hold back: a seated body always shows its name. On its way in, it holds
-            # at nothing until its body is drawn at its settled light and size (gathered off its strand, unfurled, not
-            # travelling gathered) and clear, then fades in.
-            coming = b.origin is not None and now < b.born + 2.7
-            want = 0.0 if coming and (b.slot is None or now < b.born + 2.0 or b.gathered > 0.0 or self._on_loop(
-                b, now, at)) else 1.0
+            # Its seat may still be opening as the others move round: it condenses once they have made room, or once
+            # it has waited SEAT_WAIT s.
+            if b.origin is not None and 0.0 <= now - b.born < 0.05 and now - b.joined < SEAT_WAIT:
+                w, h = b.system()
+                if any(_gap((at[0] - w * at[3], at[1] - h * at[3], at[0] + w * at[3], at[1] + h * at[3]), (
+                        o.last[0] - o.system()[0] * o.last[3], o.last[1] - o.system()[1] * o.last[3],
+                        o.last[0] + o.system()[0] * o.last[3], o.last[1] + o.system()[1] * o.last[3])) <= 0.0
+                       for o in self.bodies.values() if o is not b and o.last is not None):
+                    b.born = now
+            # A seated planet always shows its name. One condensing on screen holds its name at nothing until it has
+            # found its rails, then fades it in.
+            hold = b.origin is not None and (b.slot is None or now < b.born + CONDENSE)
+            want = 0.0 if hold else 1.0
             if b.name_at is None:
-                if b.origin is None or want:  # A body born from a strand shows its name only once it is clear.
+                if b.origin is None or want:
                     b.name_at = b.born if b.origin is None else now
                 else:
                     b.name_a = 0.0
-            if not want:
-                b.name_a = 0.0  # On its way in, its name holds at nothing while it is not clear, then fades in.
-            b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
+            if hold:
+                b.name_a = 0.0
+            if b.xy_from is not None and b.xy_from != b.xy and now < b.seat_at + GLIDE or gliding and b.name_a < 1.0:
+                want = 0.0  # Gliding to a new seat: its name fades out first and back once it rests.
+            b.name_a += max(-dt / NAME_OUT, min(dt / NAME_OUT, want - b.name_a))
             # Hovered, a cut name gives way to its detail, which starts with the whole name; while the detail finds no
             # clear place, the cut name stays.
             want = 1.0 if self.hovered == b.tid and (b.shown != b.name or b.cut is not None) and b.told else 0.0
@@ -1339,9 +1588,8 @@ class Familiars:
             if b.finish_at is not None and now > b.finish_at + UNWIND + FLIGHT + SETTLE + 0.1:
                 self._drop(b)
             for y in list(b.young):
-                if y.gone is not None and now > y.gone + 1.4:
+                if y.gone is not None and now > y.gone + MOON_THIN + 0.1:
                     self.pool.free(y.slot)
-                    self.pool.free(y.hair)
                     b.young.remove(y)
 
     def _cut(self):
@@ -1353,7 +1601,7 @@ class Familiars:
         edge = st.box[0] - 24.0 if st.box is not None else 1e9
         full = {b: self.measure(b.name) for b in self.bodies.values()}
         key = (tuple((b.tid, b.name, b.seat_k, round(full[b], 1)) for b in self.bodies.values() if b.finish_at is None),
-               tuple(fid for fid, line in self.landed.items() if line.gone is None), st.name_room, self._give_want)
+               st.name_room)
         if key != self._rooms_key:
             self._rooms_key = key
             self._rooms(full)
@@ -1374,7 +1622,7 @@ class Familiars:
     def _rooms(self, full):
         """Each live body's room's width (b.room_w): the narrowest stretch its name has (see _stretches) where the
         bodies will sit: at their seats on the main overlay, and at every point of a full orbit on the stage, at the
-        count's size and width and the orbit's give for the landed lines. Never over name_room, never under
+        count's size and width. Never over name_room, never under
         NAME_FLOOR."""
         st = self.stage
         live = [b for b in self.bodies.values() if b.finish_at is None]
@@ -1384,12 +1632,11 @@ class Familiars:
             places = [{b: st.seat(b.seat_k) + (b.size(1.0),) for b in live if b.seat_k is not None}]
         else:
             shrink, spread = count_scale(len(live))
-            sides = self._give_want or (1.0, 1.0)
             places = []
             for i in range(48):
                 at = {}
                 for b in live:
-                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread, sides)
+                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread)
                     at[b] = (x, y, st.size * shrink * (1.0 + 0.16 * z))
                 places.append(at)
         narrowest = {}
@@ -1407,7 +1654,7 @@ class Familiars:
         the name's row crosses it, and of a neighbour's body that crosses the row, and the name slides within it."""
         st = self.stage
         ns = st.name_scale
-        space = NAME_SPACE * ns
+        space = NAME_SPACE * ns + (2.0 * DRIFT if st.rings else 0.0)  # Seated bodies drift about their seats.
         edge = st.box[0] - 24.0 if st.box is not None else 1e9
         room = lambda o: min(o.full, st.name_room / 2.0)
         lx, ly = LOOP_BOX
@@ -1453,78 +1700,6 @@ class Familiars:
             n -= 1
         return " ".join(words[:n]), None
 
-    def _on_loop(self, b, now, at=None):
-        """Whether its name or its body would meet the loop or the "LAST ANSWER" hint, or its body is behind the loop:
-        then the name fades out. On its way in from its strand or the loop, its name keeps NAME_GAP from those, and
-        from every other body, trail of young and name. at is its place now, when the caller has it."""
-        x, y, z, size = at = at or b.place(now)
-        lx, ly = LOOP_BOX
-        top = y + extent(b.plan)[2] * size + NAME_GAP  # Where names() sets it at this size.
-        r = reach(b.plan) * size
-        x0, x1 = b.name_span(x)
-        boxes = [(x0, top, x1, top + 14.0 * self.stage.name_scale), (x - r, y - r, x + r, y + r)]
-        keep = [(-lx, self.loop_y - ly, lx, self.loop_y + ly)]
-        if self.stage.hint:
-            hx, hy0, hy1 = self.stage.hint
-            keep.append((-hx, self.loop_y + hy0, hx, self.loop_y + hy1))
-        if b.origin is not None and now < b.born + 2.7:  # The way in ends 2.7 s after birth (see Body.way).
-            for o in self.bodies.values():
-                if o is not b and o.last is not None:
-                    keep += o.room(o.last[0], o.last[1], o.last[3])
-            return any(_gap(boxes[0], k) < NAME_GAP for k in keep) or any(
-                _gap(boxes[1], k) < 0.0 for k in keep) or self._behind(b, now, at)
-        return any(_gap(a, k) < 0.0 for a in boxes for k in keep) or self._behind(b, now, at)
-
-    def _route(self, b, now):
-        """b's way in, chosen once at its birth: round the loop as before when that is clear, else the shortest curve
-        that is, through a control point beside or under the seated bodies. Clear means its body keeps 8 px (the room
-        between seats) from every other body, trail of young and name, as they will be on the way, stays inside the
-        stage, and never heads in across the loop. With none, it travels gathered, small and dim, and unfurls by its
-        seat."""
-        st = self.stage
-        lx, ly = LOOP_BOX
-        pad = LOOP_CLEAR + reach(b.plan) * (stands_px(1) / extent(b.plan)[5] if st.stands else st.size)
-        others = [o for o in self.bodies.values() if o is not b]
-        b.route = None
-        if len(others) > 30:  # ponytail: past 30 others, no search; it travels gathered (a search costs ~150 ms).
-            return
-        ahead = [b.born - now + a for a in [0.0, 0.5] + [0.95 + 0.1 * k for k in range(18)]]  # From its birth.
-        seen = {a: [box for o in others for x, y, z, u, _ in [o.way(now, a)] for box in o.room(x, y, o.size(z, u))]
-                for a in ahead}
-        x, y, z, u, _ = b.way(now, ahead[-1])
-        r = reach(b.plan) * b.size(z, u)
-        if any(_gap((x - r, y - r, x + r, y + r), o) < 8.0 for o in seen[ahead[-1]]):
-            return  # Its seat itself is not clear yet: no way in is, so it travels gathered.
-        (px, py), (qx, qy) = b.origin, b.home(now, 2.7)[:2]
-        mx, my = (px + qx) / 2.0, (py + qy) / 2.0
-        curves = sorted(((mx + dx, my + dy) for dx in range(-240, 241, 40) for dy in range(-40, 241, 40)),
-                        key=lambda c: math.dist((px, py), c) + math.dist(c, (qx, qy)))
-        for route in ["loop"] + curves:
-            b.route = route
-            ok, out = True, 0.0
-            for a in ahead:
-                x, y, z, u, _ = b.way(now, a)
-                r = reach(b.plan) * b.size(z, u)
-                if route != "loop":  # A curve never heads in across the loop: inside its box and pad, only out.
-                    f = max(abs(x) / (lx + pad), abs(y - self.loop_y) / (ly + pad))
-                    if f < 1.0 and f < out - 1e-6:
-                        ok = False
-                        break
-                    out = max(out, f)
-                if st.box is not None:
-                    hw, top, bottom = st.box
-                    if abs(x) + r > hw - 24.0 or y - r < top + 24.0 or (not st.rings and y + r > bottom - 24.0):
-                        ok = False
-                        break
-                # Its grains trail behind it when it moves fast: where it was a little before must be clear too.
-                trail = [(x, y)] + [b.way(now, a - lag)[:2] for lag in (0.05, 0.1)]
-                if any(_gap((tx - r, ty - r, tx + r, ty + r), o) < 8.0 for tx, ty in trail for o in seen[a]):
-                    ok = False
-                    break
-            if ok:
-                return
-        b.route = None
-
     def _behind(self, b, now, at=None):
         """Whether its body is behind the loop and meets it on screen."""
         x, y, z, size = at or b.place(now)
@@ -1538,52 +1713,15 @@ class Familiars:
         self.pool.free(b.slot)
         for y in b.young:
             self.pool.free(y.slot)
-            self.pool.free(y.hair)
-        if b.fil is not None:
-            self.pool.free(b.fil[0])
         if b.old is not None:
             self.pool.free(b.old[0])
         del self.bodies[b.tid]
         self.order.remove(b.tid)
         self._rebudget(self.last_t or 0.0)  # Its room goes to the others, and to any body still waiting for slots.
 
-    def _trace(self, now):
-        """The orbit's whisper-thin trace: sparse static grains on the ellipse, brighter in front, flowing slowly the
-        way the bodies go. It fades in with the first body and out after the last."""
-        st, n = self.stage, self.stage.trace
-        if not n:
-            return None
-        live = any(b.finish_at is None for b in self.bodies.values())
-        if live != self.trace_live:
-            self.trace_live = live
-            self.trace_from = (now, self._trace_hide(now) if live else self._trace_show(now))
-        show = self._trace_show(now) if live else self._trace_hide(now)
-        if show <= 0.0:
-            return None
-        rows, flow = [], now * 0.052
-        for i in range(n):
-            th = TAU * (i + 0.5) / n + flow
-            x, y, z = st.at(th, self.spread(), self.sides)
-            a = show * st.dim * (0.07 + 0.1 * (0.5 + 0.5 * z)) * (0.6 + 0.4 * ((i * 0.618) % 1.0))
-            rows.extend((x, y, a, 0.4 * z, 0.0, 0.0, 0.75 * st.grain_rad, 0.4, 1.0, float(i % 3), 1.0))
-        return (self.trace_slot, rows)
-
-    def _trace_hide(self, now):
-        return self.trace_from[1] * (1.0 - smooth((now - self.trace_from[0]) / 1.5))
-
-    def spread(self):
-        return next(iter(self.bodies.values())).spread if self.bodies else 1.0
-
-    def _trace_show(self, now):
-        at, from_ = self.trace_from
-        return from_ + (1.0 - from_) * smooth((now - at) / 1.5)
-
     def rows(self, now):
         """Every flights grain as the dust engine's 11-float rows, relative to the presence centre, slot by slot."""
         chunks = []
-        trace = self._trace(now)
-        if trace is not None:
-            chunks.append(trace)
         for b in self.bodies.values():
             chunks += self._body_rows(b, now)
         pieces = []
@@ -1602,15 +1740,7 @@ class Familiars:
                 out += ZERO * (start - at)
             out += data
             at = start + len(data) // 11
-        if len(out) // 11 > self.spark_n:  # The pool grew past POOL: its new slots take sparkles by the same rule.
-            self.sparks += [i * 11 + 2 for i in range(self.spark_n, len(out) // 11)
-                            if (((i + self.gid0) * 2654435761) & 0xFFFFFFFF) % 100 < 12]
-            self.spark_n = len(out) // 11
         if out:
-            for i in self.sparks:  # The rows end at the last slot in use, not at the pool's end.
-                if i >= len(out):
-                    break
-                out[i] *= SPARK_EVEN
             if self.light:
                 # The light theme paints each grain as gold ink; its shader reads brightness as opacity, which leaves
                 # a dim grain too faint. Ink weight carries the key light instead: every grain gets a firm floor, and
@@ -1623,170 +1753,60 @@ class Familiars:
                         out[i + 1] = -1.0 if z < -1.0 else 1.0 if z > 1.0 else z
         return out
 
-    # One body. ------------------------------------------------------------------------------------------------------
+    # One planet. ----------------------------------------------------------------------------------------------------
     def _body_rows(self, b, now):
         if b.slot is None:
             return []
         x, y, z, size = b.place(now)
-        m0, m1 = b.pose(now, x, y, z)
-        table = b.table(now)
-        ask = b.asking(now)
-        t = now - b.born
-        light = LIGHT * self.stage.dim * (0.8 + 0.2 * (0.5 + 0.5 * z)) * (1.0 - 0.45 * smooth(b.behind))
-        light *= 1.0 - 0.5 * b.gathered  # Gathered on a way with no clear room, it travels dim.
+        mats = b.mats()
+        breath = b.breath(now)
+        light = LOOP_REST * self.stage.dim * (1.0 - 0.45 * smooth(b.behind))
+        if breath == 1.0 and self.quiet:  # Another planet asks: this one settles.
+            light *= (1.0 - (1.0 - QUIET) * self.quiet) ** SCREEN_GAMMA
+        flare = None
+        for tid, at, a, _ in self.beams:  # A pulse leaving: the limb on its side rises for 200 ms.
+            if tid == b.tid and 0.0 <= now - at < FLARE:
+                k = smooth((now - at) / 0.05) * (1.0 - smooth((now - at - FLARE + 0.05) / 0.05))
+                flare = (math.atan2(self.loop_y + 52.0 * sin(a) * cos(a) - y, 60.0 * sin(a) - x), k)
         rad = self.stage.grain_rad * (1.15 + 0.12 * z)
         chunks = []
         fade = 1.0
         if b.old is not None:
             k = smooth((now - b.old[2]) / XFADE)
             if k < 1.0:
-                chunks.append((b.old[0], self._shape(b.old[1], m0, m1, table, x, y, size, light * (1.0 - k), rad)))
+                old = _planet_shape(b.old[1], mats, x, y, size, light * (1.0 - k), breath, rad, flare)
+                for o, f in _spark_rows(self._gids(b.old[0], len(b.old[1])), b.old[1]):
+                    old[o] *= f
+                chunks.append((b.old[0], old))
                 fade = k
-        pts = self._shape(b.grains, m0, m1, table, x, y, size, light * fade, rad)
-        if b.origin is not None and t < 2.0:
-            pts = self._birth(b, pts, t)
+        pts = _planet_shape(b.grains, mats, x, y, size, light * fade, breath, rad, flare)
+        if b.origin is not None and now - b.born < CONDENSE:
+            pts = _condense(pts, [g[7] for g in b.grains], x, y, size, now - b.born)
         if b.finish_at is not None:
-            pts = self._unwind(b, pts, now, x, y)
+            pts = _thin(pts, [g[7] for g in b.grains], x, y, size, now - b.finish_at)
+        for o, k in self._sparks(b):
+            pts[o] *= k
         b.last = (x, y, z, size, pts)
         chunks.append((b.slot, pts))
-        b.low = extent(b.plan)[2] * size  # Its name starts under its own body: the young sit above, never below.
-        live = [y for y in b.young if y.gone is None]
-        order = {id(y): k for k, y in enumerate(live)}
+        b.low = extent(b.plan)[2] * size  # Its name starts under its system: its moonlets never cross it.
         for yg in b.young:
             if yg.slot is not None:
-                chunks += self._young_rows(b, yg, now, x, y, z, size, m0, table, light, ask, live,
-                                           order.get(id(yg), len(live)))
-        fil = self._filament(b, now, x, y, size, ask)
-        if fil is not None:
-            chunks.append(fil)
+                chunks.append((yg.slot, self._young_rows(b, yg, now, x, y, size, light * breath ** SCREEN_GAMMA,
+                                                         rad)))
         return chunks
 
-    @staticmethod
-    def _shape(grains, m0, m1, table, bx, by, s, light, rad):
-        a0, a1, a2, a3, a4, a5, a6, a7, a8 = m0
-        c0, c1, c2, c3, c4, c5, c6, c7, c8 = m1
-        kx, ky, kz = KEY
-        # The key light in each part's own space, so a grain's light is one dot product.
-        l0 = (a0 * kx + a3 * ky + a6 * kz, a1 * kx + a4 * ky + a7 * kz, a2 * kx + a5 * ky + a8 * kz)
-        l1 = (c0 * kx + c3 * ky + c6 * kz, c1 * kx + c4 * ky + c7 * kz, c2 * kx + c5 * ky + c8 * kz)
-        out = []
-        ext = out.extend
-        for gx, gy, gz, nx, ny, nz, glow, j, part, tone, base, _ in grains:
-            sxz, dx, dy, dz, gm = table[j]
-            px, py, pz = gx * sxz + dx, gy + dy, gz * sxz + dz
-            if part:
-                xv, yv, zv = c0 * px + c1 * py + c2 * pz, c3 * px + c4 * py + c5 * pz, c6 * px + c7 * py + c8 * pz
-                L = l1
-            else:
-                xv, yv, zv = a0 * px + a1 * py + a2 * pz, a3 * px + a4 * py + a5 * pz, a6 * px + a7 * py + a8 * pz
-                L = l0
-            q = s / (1.0 - zv * PERSP)
-            if nx or ny or nz:
-                # The key light from the upper left: each grain is its glow times half, plus half again as much as
-                # its rail faces the light. The far side falls to about half; the lit rail is the brightest line.
-                lit = nx * L[0] + ny * L[1] + nz * L[2]
-                b = glow * (0.5 + 0.5 * lit) if lit > 0.0 else glow * 0.5
-            else:
-                b = glow * 0.75
-            b *= gm * light * (0.86 + 0.14 * zv)
-            zn = 0.45 * zv
-            ext((bx + xv * q, by + yv * q, b, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0),
-                 0.0, 0.0, rad * (0.92 + 0.16 * base), base, 1.0, float(tone), 1.0))
-        return out
+    def _sparks(self, b):
+        """(row offset, factor) for each of b's grains that has a close neighbour and sits in a slot the engine draws
+        as a sparkle: the factor takes the sparkle's boost off, as a boosted grain among neighbours stacks into haze.
+        A lone grain keeps its sparkle (see _caps)."""
+        key = (b.slot, id(b.grains))
+        if b.sparks is None or b.sparks[0] != key:
+            b.sparks = (key, _spark_rows(self._gids(b.slot, len(b.grains)), b.grains))
+        return b.sparks[1]
 
-    def _birth(self, b, pts, t):
-        """The strand lands and the body gathers from it: the grains run up the strand behind its tip and spiral into
-        place in the body's own order (the bell's rim first, then its ribs close, its arms drop last). Each grain
-        fades up only as it travels, so nothing gathers into a ball at the tip."""
-        ox, oy = b.origin
-        back = b.back if hasattr(b, "back") else (-1.0, 0.0)
-        order = _birth_order(b.plan, b.grains)
-        out = list(pts)
-        for i, o in enumerate(order):
-            k = (t - 0.1 - 1.15 * o) / 0.8
-            if k >= 1.0:
-                continue
-            n = i * 11
-            if k <= 0.0:
-                out[n + 2] = 0.0
-                continue
-            e = smoother(k)
-            sx = ox + back[0] * (6.0 + 22.0 * o)  # It comes off the strand, each grain from its own place along it.
-            sy = oy + back[1] * (6.0 + 22.0 * o)
-            tx, ty = pts[n], pts[n + 1]
-            cxp, cyp = (sx + tx) / 2 - (ty - sy) * 0.35, (sy + ty) / 2 + (tx - sx) * 0.35  # A curl: they spiral in.
-            u = 1.0 - e
-            out[n] = u * u * sx + 2 * u * e * cxp + e * e * tx
-            out[n + 1] = u * u * sy + 2 * u * e * cyp + e * e * ty
-            out[n + 2] = pts[n + 2] * smooth(k / 0.6)
-        return out
-
-    def _unwind(self, b, pts, now, x, y):
-        """Grain by grain along its own paths, the body leaves for the loop: each grain flies a curved eased way to
-        a place on the loop, rides the loop's own flow there and fades into it."""
-        T = now - b.finish_at
-        if T <= 0.0:
-            return pts
-        out = list(pts)
-        if b.home_a is None:  # Where on the loop it lands: fixed once, at the loop's point nearest the body.
-            b.home_a = self._loop_angle(x, y)
-        for i, g in enumerate(b.grains):
-            o = g[11]
-            k = (T - UNWIND * o) / FLIGHT
-            if k <= 0.0:
-                continue
-            n = i * 11
-            # Each grain lands at its share of a short band round that point, then rides the loop's own flow.
-            a = b.home_a + 0.8 * (o - 0.5) + (T - UNWIND * o - FLIGHT) * TAU / LOOP_PERIOD
-            lx, ly = 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
-            sx, sy = pts[n], pts[n + 1]
-            if k < 1.0:
-                e = smoother(k)
-                mx, my = (sx + lx) / 2, (sy + ly) / 2
-                cxp, cyp = mx - (ly - sy) * 0.28, my + (lx - sx) * 0.28  # A curl to one side: it spins in.
-                u = 1.0 - e
-                out[n] = u * u * sx + 2 * u * e * cxp + e * e * lx
-                out[n + 1] = u * u * sy + 2 * u * e * cyp + e * e * ly
-                out[n + 2] = pts[n + 2] * (1.0 + 0.25 * sin(math.pi * k))
-            else:
-                fade = 1.0 - smooth((k - 1.0) * FLIGHT / SETTLE)
-                out[n], out[n + 1] = lx, ly
-                out[n + 2] = pts[n + 2] * fade
-            out[n + 3] = out[n + 3] * (1.0 - min(1.0, k))
-        return out
-
-    def tether(self, b, x, y, size):
-        """(p0, p1, p2): the hanging curve from a body at (x, y) to the loop, for its asking filament and its pulses.
-        It ends on the loop's lobe on the body's own side, at the point nearest the body that is clear of the hint by
-        HINT_CLEAR, and it hangs a little, as a hair does; where it would pass within HINT_CLEAR of the hint, it bows
-        out round it, away from the loop's middle."""
-        side = 1.0 if x >= 0.0 else -1.0
-        hint = self.stage.hint
-        hx, hy0, hy1 = hint or (0.0, 0.0, 0.0)
-        zone = (-hx - HINT_CLEAR, self.loop_y + hy0 - HINT_CLEAR, hx + HINT_CLEAR, self.loop_y + hy1 + HINT_CLEAR)
-        best, lx, ly = 1e18, side * 60.0, self.loop_y
-        for k in range(48):
-            a = math.pi * (k + 0.5) / 48  # One lobe: x = 60 sin a keeps the body's sign.
-            px, py = side * 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
-            d = math.hypot(px - x, py - y) or 1.0
-            ex, ey = px + (x - px) * 9.0 / d, py + (y - py) * 9.0 / d  # The tether's end, just off the loop.
-            if hint and zone[0] < ex < zone[2] and zone[1] < ey < zone[3]:
-                continue
-            if d < best:
-                best, lx, ly = d, px, py
-        dx, dy = lx - x, ly - y
-        d = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / d, dy / d
-        p0 = (x + ux * size * 1.05, y + uy * size * 1.05)
-        p2 = (lx - ux * 6.0, ly - uy * 6.0)
-        p1 = [(p0[0] + p2[0]) / 2 + 0.06 * d * abs(uy) * side, (p0[1] + p2[1]) / 2 + 0.1 * d]
-        for _ in range(24 if hint else 0):
-            if not any(zone[0] < v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0] < zone[2] and
-                       zone[1] < v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1] < zone[3]
-                       for u, v in ((i / 16.0, 1.0 - i / 16.0) for i in range(17))):
-                break
-            p1[0] += side * 6.0
-        return p0, tuple(p1), p2
+    def _gids(self, slot, n):
+        """The instance numbers the engine gives a grain set of n in slot."""
+        return [self.gid0 + i for i in slot_range(slot, n)]
 
     def _loop_angle(self, x, y):
         """The loop parameter a (x = 60 sin a, y = 52 sin a cos a) of the loop's point nearest (x, y)."""
@@ -1798,126 +1818,77 @@ class Familiars:
                 best, ba = d, a
         return ba
 
-    def _young_rows(self, b, yg, now, bx, by, bz, bsize, m0, table, light, ask, live, k):
-        """live is the parent's young still with it, and k this young's place among them (len(live) once it leaves)."""
-        t = now - yg.born
-        out = []
-        bud = smoother(t / 1.35)
-        home = 0.0 if yg.gone is None else smoother((now - yg.gone) / 0.85)
-        hw, top, bottom, dcy, dr, _ = extent(b.plan)
-        s_full = bsize * YOUNG
-        dy0 = dcy * bsize  # The dome's centre below the body's.
-        place = yg.place if yg.place is not None else k
-        # Working, the young trail on the side away from the loop (see young_trail), drifting slowly. A body on the
-        # orbit that passes the loop's middle swings its trail over its top to the other side.
-        side = 1.0 if bx >= 0.0 else -1.0
-        swing = side * smoother(min(1.0, abs(bx) / 40.0))
-        drift = 0.08 * hw * bsize * (1.0 - ask)
-        ph = TAU * b.phase / 11.0 + 1.7 * place
-        ox, oy = young_trail(b.plan, place, bsize, swing)
-        ox, oy, oz = ox + drift * sin(ph), oy + drift * sin(0.77 * ph + 1.3), 0.0
-        # Asking, they go still in one level row on the same side, at the body's mid-height, 3 px apart.
-        g = b.gather(now)
-        yw = hw * s_full
-        if g > 0.0:
-            row_x = side * (hw * bsize + 3.0 + yw + place * (2.0 * yw + 3.0))
-            ox, oy = ox + (row_x - ox) * g, oy * (1.0 - g)
-        cx, cy = bx + ox, by + oy
-        s = s_full * (0.55 + 0.45 * bud) * (1.0 - 0.45 * home)
-        m = _mul(_rz(0.3 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(0.4), _ry(0.6 * b.phase + yg.seed)))
-        if b.plan == "pod":  # A young pod keeps its tips in view, as its parent does.
-            m = _mul(_rz(0.25 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(-0.32), _ry(0.35 * sin(0.4 * b.phase + yg.seed))))
-        depth = 0.82 + 0.18 * oz
-        pts = self._shape(yg.grains, m, m, table, cx, cy, s, light * depth, self.stage.grain_rad * 0.95)
-        # A short curved hair of dust from the one before it in the trail (the parent's rim for the first). It buds
-        # off the parent's rim, and goes home the same way.
-        dx, dy = cx - bx, cy - (by + dy0)
-        d = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / d, dy / d
-        root = (bx + ux * dr * bsize * 0.9, by + dy0 + uy * dr * bsize * 0.9)
-        if place > 0.5:
-            px, py = young_trail(b.plan, place - 1.0, bsize, swing)
-            if g > 0.0:
-                px, py = px + (side * (hw * bsize + 3.0 + yw + (place - 1.0) * (2.0 * yw + 3.0)) - px) * g, py * (1.0 - g)
-            qx, qy = cx - (bx + px), cy - (by + py)
-            q = math.hypot(qx, qy) or 1.0
-            p0 = (bx + px + qx / q * 0.9 * yw, by + py + qy / q * 0.9 * yw)
-        else:
-            p0 = root
-            if g > 0.0:
-                p0 = (p0[0] + (bx + side * hw * bsize * 0.9 - p0[0]) * g, p0[1] + (by - p0[1]) * g)
-        grown = bud * (1.0 - home)
-        p0 = (root[0] + (p0[0] - root[0]) * grown, root[1] + (p0[1] - root[1]) * grown)
-        dx, dy = cx - p0[0], cy - p0[1]
-        d = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / d, dy / d
-        ry_ = 0.9 * yw
-        p2 = (cx - ux * ry_, cy - uy * ry_)
-        if bud < 1.0 or home > 0.0:
-            # It buds off the parent's rim where the hair starts, and goes home the same way: never across the parent.
-            pts = list(pts)
-            for i in range(len(pts) // 11):
-                n = i * 11
-                o = yg.grains[i][11]
-                kk = ease_out((t - 0.4 * o) / 0.8) if home == 0.0 else 1.0 - smoother((now - yg.gone - 0.35 - 0.3 * o) / 0.6)
-                pts[n] = root[0] + (pts[n] - root[0]) * kk
-                pts[n + 1] = root[1] + (pts[n + 1] - root[1]) * kk
-                fade = smooth(t / 0.25) if home == 0.0 else 1.0 - smooth((now - yg.gone - 0.75) / 0.3)
-                pts[n + 2] *= fade * (0.35 + 0.65 * kk)
-        out.append((yg.slot, pts))
-        nh = yg.nh
-        hair = []
-        up = -1.0 if ux > 0 else 1.0  # Its perpendicular that points up the screen.
-        # Working, the hairs bow one way and the next, so the trail reads as a soft wave; asking, each bows up a
-        # little. A short curve, never a straight leg.
-        bow = 0.3 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - g) + 0.5 * up * g
-        p1 = ((p0[0] + p2[0]) / 2 - uy * d * bow * 0.5, (p0[1] + p2[1]) / 2 + ux * d * bow * 0.5)
-        show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (1e9 if yg.gone is None else yg.gone)) / 0.6))
-        span = math.dist(p0, p2)
-        a_h = 0.5 * show * min(1.0, span / 8.0) * self.stage.dim
-        for i in range(nh):
-            u = ((i + 0.5) / nh + now * 0.32 * (1.0 - ask)) % 1.0
-            v = 1.0 - u
-            hx = v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0]
-            hy = v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1]
-            hair.extend((hx, hy, a_h * sin(math.pi * u) ** 1.5, 0.0, 0.0, 0.0, 0.8 * self.stage.grain_rad, 0.5,
-                         1.0, float(i % 3), 1.0))
-        out.append((yg.hair, hair))
-        yr = max(hw, (bottom - top) / 2.0) * s  # Its body's reach, turned any way, and its hair's curve.
-        yg.box = (min(cx - yr, p0[0], p1[0]), min(cy - yr, p0[1], p1[1]), max(cx + yr, p0[0], p1[0]),
-                  max(cy + yr, p0[1], p1[1]))
-        return out
+    def _hit(self, x, y):
+        """Where a pulse from (x, y) lands: the loop parameter of the loop's nearest point whose straight way from
+        (x, y) keeps HINT_CLEAR from the "LAST ANSWER" hint; from a seat under the hint none may, and then the point
+        whose way passes it widest."""
+        near = sorted((TAU * k / 96 for k in range(96)), key=lambda a: (60 * sin(a) - x) ** 2 + (
+            self.loop_y + 52 * sin(a) * cos(a) - y) ** 2)
+        hint = self.stage.hint
+        if not hint:
+            return near[0]
+        hx, hy0, hy1 = hint
+        zone = (-hx, self.loop_y + hy0, hx, self.loop_y + hy1)
+        best = (-1e9, near[0])
+        for a in near:
+            lx, ly = 60 * sin(a), self.loop_y + 52 * sin(a) * cos(a)
+            g = min(_gap((px, py, px, py), zone) for px, py in
+                    ((x + (lx - x) * i / 24.0, y + (ly - y) * i / 24.0) for i in range(25)))
+            if g >= HINT_CLEAR:
+                return a
+            best = max(best, (g, a))
+        return best[1]
 
-    @staticmethod
-    def _breath(b, now):
-        """The asking breath: the body fills with light (0 to 1) as each breath gathers, then lets it go."""
-        if b.asking_at is None:
-            return 0.0
-        c = (now - b.asking_at - BREATH_LEAD) % BREATH
-        return smooth(c / 1.0) * (1.0 - smooth((c - 1.1) / 0.9))
+    def moon_at(self, b, yg, now):
+        """Where moonlet yg is about its parent b: (x, y, z) in b's radii, on its own orbit in b's ring plane (or its
+        equator's), in the spin's direction, on b's clock, so it holds still while b asks. The first DEBRIS take the
+        orbit at MOON_PHASES; each one past them is a small moon (DEBRIS_SIZE) on the same orbit, in the free arc past
+        the fourth, 0.05 of a lap apart."""
+        k = yg.k
+        if k < DEBRIS:
+            ro, lap, w = MOON_ORBIT[k], MOON_LAP[k], b.spec.moon_at + TAU * MOON_PHASES[k]
+        else:  # ponytail: past nine children the arc reaches the first moon; spread it if that many ever happen.
+            ro, lap, w = MOON_ORBIT[3], MOON_LAP[3], b.spec.moon_at + TAU * (0.7 + 0.05 * (k - DEBRIS))
+        w -= TAU * (b.phase + b.moon_lead) / lap
+        m = b.moon_plane()
+        px, pz = ro * cos(w), ro * sin(w)
+        return m[0] * px + m[2] * pz, m[3] * px + m[5] * pz, m[6] * px + m[8] * pz
 
-    def _filament(self, b, now, x, y, size, ask):
-        """While asking: a faint filament from the body to the loop, and a slow breath of light down it."""
-        grow = smoother(b.fil_p)
-        if grow <= 0.0 or b.asking_at is None:
-            return None
-        p0, p1, p2 = self.tether(b, x, y, size)
-        n = FIL
-        if b.fil is None:
-            b.fil = (self._take(n), n)  # Counted in the budget since the ask.
-        c = (now - b.asking_at - BREATH_LEAD) % BREATH
-        head = -0.25 + 1.5 * smoother((c - 0.75) / 1.45)  # It takes over from the band down the body.
-        rows = []
-        for i in range(n):
-            u = (i + 0.5) / n
-            v = 1.0 - u
-            fx = v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0]
-            fy = v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1]
-            reach_ = smooth((grow * 1.5 - u) / 0.5)
-            ends = smooth(u / 0.08) * smooth((1.0 - u) / 0.12)
-            a_f = (0.2 + 0.75 * grow * exp(-((u - head) / 0.11) ** 2)) * reach_ * ends
-            rows.extend((fx, fy, a_f, 0.2, 0.0, 0.0, 0.85 * self.stage.grain_rad, 0.6, 1.0, float(i % 3), 1.0))
-        return (b.fil[0], rows)
+    def _level(self, b, now):
+        """Whether two of b's moons sit level (within 15 degrees) on either side of its disc, both in view."""
+        at = [self.moon_at(b, yg, now) for yg in b.young if yg.k < DEBRIS and yg.gone is None]
+        flat = [(x, z) for x, y, z in at if abs(y) < 0.268 * abs(x) and z > -0.2]  # tan 15 degrees
+        return any(x < 0.0 for x, _ in flat) and any(x > 0.0 for x, _ in flat)
+
+    def _young_rows(self, b, yg, now, bx, by, bsize, light, rad):
+        """A moonlet's clump (or a stretch of debris) on its orbit. The disc hides it while it passes behind. It
+        condenses after its parent has, and thins first when its parent lands."""
+        xv, yv, zv = self.moon_at(b, yg, now)
+        debris = yg.k >= DEBRIS
+        mr = (DEBRIS_SIZE if debris else yg.spec.size)  # Its radius against its parent's.
+        if zv < 0.0:  # Behind the disc: hidden where the disc covers it.
+            light *= smooth((math.hypot(xv, yv) - (1.0 - mr)) / (2.0 * mr))
+        light *= 0.86 + 0.14 * zv / MOON_ORBIT[-1]
+        cx, cy, s = bx + xv * bsize, by + yv * bsize, mr * bsize
+        n = yg.grains
+        if yg.limb is None:
+            yg.limb = max(8, min(n - 3, round(TAU * s / MOON_STEP)))
+        pts = _moon_shape(yg.spec, cx, cy, s, light, rad, n, yg.limb)
+        key = (yg.slot, n)  # Its grains are close: a sparkle slot among them loses its boost (see _sparks).
+        if yg.sparks is None or yg.sparks[0] != key:
+            yg.sparks = (key, [(11 * i + 2, _unboost(yg.spec.tone, 0.5)) for i, gid in enumerate(self._gids(yg.slot, n))
+                               if _spark(gid)])
+        for o, k in yg.sparks[1]:
+            pts[o] *= k
+        born = yg.born if b.origin is None else max(yg.born, b.born + 0.8 * CONDENSE)
+        orders = [i / max(1, n - 1) for i in range(n)]
+        if now - born < MOON_CONDENSE:
+            pts = _condense(pts, orders, cx, cy, max(s, 2.0), now - born, MOON_CONDENSE, start=yg.k * 17)
+        if yg.gone is not None:
+            pts = _thin(pts, orders, cx, cy, max(s, 2.0), now - yg.gone, MOON_THIN, start=yg.k * 17)
+        yg.at = (xv, yv, zv, s)
+        yg.box = (cx - s - 2.0, cy - s - 2.0, cx + s + 2.0, cy + s + 2.0)
+        return pts
 
     # Names. ---------------------------------------------------------------------------------------------------------
     def names(self, now):
@@ -1967,141 +1938,170 @@ class Familiars:
 
     # The companion stage's landed lines, and the hover detail line. --------------------------------------------------
     def land(self, fid, name, at):
-        """API: flight fid has landed at time at: its line shows until unland(fid), whatever the count. Landing again
-        renames it in place."""
+        """API: flight fid has landed at time at: its line shows until unland(fid), or is counted in the fold (see
+        _fold). Landing again renames it in place."""
         line = self.landed.get(fid)
         if line is None:
-            cols = [sum(1 for o in self.landed.values() if o.col == c) for c in (0, 1)]
-            # The left column first: the tilted orbit leaves the lower left free, and dips into the lower right.
-            self.landed[fid] = Landed(name, at, 0 if cols[0] < cols[1] + 5 else 1)
+            line = self.landed[fid] = Landed(name, at)
+            self._fold(at)
+            if line.folded is None:
+                line.stack = self._stack()
         else:
             line.name, line.at, line.gone, line.w = name, at, None, None
 
     def unland(self, fid):
-        """API: flight fid has left the feed: its line fades out, and the lines over it close up."""
+        """API: flight fid has left the feed: its line fades out, and its stack closes up."""
         line = self.landed.get(fid)
         if line is not None and line.gone is None:
             line.gone = self.last_t if self.last_t is not None else line.at
 
-    def landed_lines(self, now):
-        """(text, x, centre y, alpha, reveal seconds, anchor) per landed flight on the companion stage: its name once
-        and how long ago, in the stage's small caps at LANDED_SCALE, quiet. Every line shows, in two columns at the
-        stage's left and right edges, each newest at the bottom; the right one takes a line once the left holds five
-        more. The orbit's halves give way to the
-        columns (see _give), so no body, young, name or detail line ever meets them, and a line shows only once the
-        orbit has made its room."""
+    def _stack(self):
+        """The stack a new landed line keeps for life, as an index in LANDED_STACKS: the first in their order with
+        room at LANDED_PITCH, else the first with room at LANDED_TIGHT. A line still fading holds its place, so for
+        under half a second a stack may pass its room by one line (LANDED_GAP keeps 8 px of it)."""
+        counts = [0] * len(LANDED_STACKS)
+        for line in self.landed.values():
+            if line.stack is not None and line.folded is None:
+                counts[line.stack] += 1
+        counts[0] += self.fold is not None
+        ink = LANDED_INK * self.stage.name_scale
+        for pitch in (LANDED_PITCH, LANDED_TIGHT):
+            for k, (side, end, room) in enumerate(LANDED_STACKS):
+                if counts[k] < _holds(room, pitch, ink):
+                    return k
+        return min(range(len(counts)), key=lambda k: counts[k] - _holds(LANDED_STACKS[k][2], LANDED_TIGHT, ink))
+
+    def _fold(self, now):
+        """Folds the oldest lines, whichever stack holds them, while more than LANDED_SHOWN entries would show (the
+        fold counts as one), or while the foot stack could not also hold the fold. A folded line stays folded while it
+        lives, so nothing flickers at the boundary. The fold ("6 earlier") comes with the first folded line, counts
+        every folded line that lives, and fades once none is left."""
+        live = sorted((o for o in self.landed.values() if o.gone is None and o.folded is None), key=lambda o: o.at)
+        folded = sum(1 for o in self.landed.values() if o.gone is None and o.folded is not None)
+        foot = _holds(LANDED_STACKS[0][2], LANDED_TIGHT, LANDED_INK * self.stage.name_scale)
+        while live:
+            if len(live) + (folded > 0) > LANDED_SHOWN:
+                k = 0
+            elif folded and sum(1 for o in live if o.stack == 0) + 1 > foot:
+                k = next(i for i, o in enumerate(live) if o.stack == 0)
+            else:
+                break
+            live.pop(k).folded = now
+            folded += 1
+        if folded:
+            if self.fold is None or self.fold.gone is not None:
+                self.fold = Landed("", now)
+                self.fold.stack = 0
+            self.fold.name = f"{folded} earlier"
+        elif self.fold is not None and self.fold.gone is None:
+            self.fold.gone = now
+
+    def _landed_layout(self, now):
+        """[(line, x, side, alpha, reveal seconds)] for each landed line and the fold as they draw now, each line's y
+        eased toward its place: in short stacks in the stage's free corners (LANDED_STACKS), flush on the side
+        margin, each newest at the bottom, the fold at the top of the foot stack. A stack's lines are LANDED_PITCH
+        apart, closing to LANDED_TIGHT only when it would pass its room. A new line waits LANDED_SETTLE (about as its
+        planet thins) while its stack glides, then fades in; a line that leaves or folds fades, and then its stack
+        closes up with one glide."""
         st = self.stage
         dt = 0.0 if self.landed_t is None else max(0.0, min(0.1, now - self.landed_t))
         self.landed_t = now
         for fid, line in list(self.landed.items()):
             if line.gone is not None and now > line.gone + 0.5:
                 del self.landed[fid]
-        if st.box is None or not st.names:
+        if self.fold is not None and self.fold.gone is not None and now > self.fold.gone + 0.5:
+            self.fold = None
+        if st.box is None or not st.names or st.rings:  # The main overlay draws no landed lines.
             return []
+        self._fold(now)
         hw, top, bottom = st.box
-        # The orbit has made room for the columns as they are now: solved for them, and arrived.
-        ready = self._give_key is not None and self._give_key[0] == self.landed_boxes() and list(
-            self.sides) == list(self._give_want)
+        ink = LANDED_INK * st.name_scale
+        e = 1.0 - math.exp(-dt / LANDED_GLIDE)
         out = []
-        for col, lines in enumerate(self._columns()):
-            pitch = self._pitch(len(lines))
-            for k, line in enumerate(reversed(lines)):  # Newest at the bottom.
-                want = bottom - 32.0 - pitch * k
-                line.y = want if line.y is None else line.y + (want - line.y) * (1.0 - math.exp(-dt / 0.15))
-                if line.shown is None and ready:
-                    line.shown = now
-                if line.shown is None or now < line.at:
+        for k, (side, end, room) in enumerate(LANDED_STACKS):
+            lines = sorted((o for o in self.landed.values() if o.stack == k and (o.folded is None or
+                                                                               now < o.folded + 0.5)),
+                           key=lambda o: o.at)  # Oldest first; a line that folds fades in its place.
+            if k == 0 and self.fold is not None:
+                lines.insert(0, self.fold)
+            pitch = LANDED_PITCH if len(lines) <= _holds(room, LANDED_PITCH, ink) else LANDED_TIGHT
+            x = -hw + LANDED_INSET if side == "l" else hw - LANDED_INSET
+            for j, line in enumerate(lines):
+                if end == "foot":  # Newest at the bottom, on the foot's margin.
+                    y = bottom - LANDED_END - ink / 2.0 - pitch * (len(lines) - 1 - j)
+                else:  # Hung from the top's margin, oldest first, so the newest is at the bottom here too.
+                    y = top + LANDED_END + ink / 2.0 + pitch * j
+                if line.y is None:  # New: it waits at its place while its stack glides, then fades in.
+                    line.y, line.shown = y, now + LANDED_SETTLE
+                line.y += (y - line.y) * e
+                if now < line.at:
                     continue
                 # 0.7 of a name's brightness at mid depth, so a landed line never competes with a live body's name.
                 a = 0.7 * NAME_MID * smooth((now - max(line.at, line.shown)) / 0.5)
-                if line.gone is not None:
-                    a *= 1.0 - smooth((now - line.gone) / 0.5)
+                for t in (line.gone, line.folded):
+                    if t is not None:
+                        a *= 1.0 - smooth((now - t) / 0.5)
                 if a > 0.01:
-                    out.append((f"{line.name} \u00b7 {_ago(now - line.at)}", -hw + 24.0 if col == 0 else hw - 24.0,
-                                line.y, a, now - max(line.at, line.shown), "l" if col == 0 else "r"))
+                    out.append((line, x, side, a, now - max(line.at, line.shown)))
         return out
 
-    def _columns(self):
-        """The landed lines in each column, oldest first."""
-        cols = ([], [])
-        for line in sorted(self.landed.values(), key=lambda o: o.at):
-            cols[line.col].append(line)
-        return cols
+    def landed_parts(self, now):
+        """API: (text, x, centre y, alpha, reveal seconds, anchor, cut) per part of the companion stage's landed lines
+        (see _landed_layout), in the stage's small caps at LANDED_SCALE, quiet. Each line gives two parts: its name,
+        its ink starting at x ("l"), and then its age ("\u00b7 4 min ago"), its ink starting at x ("l", in a left stack)
+        or ending at x ("r", in a right one), LANDED_SEP after the name. cut: the px of a name's ink that show, the
+        last NAME_FADE of them fading out as a cut name's do, or None. An age has its own alpha and is never cut. The
+        fold is one part, flush with its stack, never cut."""
+        out = []
+        for line, x, side, a, reveal in self._landed_layout(now):
+            if line is self.fold:
+                out.append((line.name, x, line.y, a, reveal, side, None))
+                continue
+            if line.w is None:
+                self._fit(line)
+            age = f"\u00b7 {_ago(now - line.at)}"
+            name_w = line.nw if line.cut is None else line.cut
+            if side == "l":
+                out += [(line.name, x, line.y, a, reveal, "l", line.cut),
+                        (age, x + name_w + LANDED_SEP, line.y, a, reveal, "l", None)]
+            else:
+                start = x - LANDED_SCALE * self.measure_label(age) - LANDED_SEP - name_w
+                out += [(line.name, start, line.y, a, reveal, "l", line.cut), (age, x, line.y, a, reveal, "r", None)]
+        return out
 
-    def _pitch(self, n):
-        """A column's line pitch: LANDED_PITCH, closer only when its n lines would pass the stage's top margin."""
-        hw, top, bottom = self.stage.box
-        return LANDED_PITCH if n < 2 else min(LANDED_PITCH, (bottom - 32.0 - top - 24.0 - 7.0) / (n - 1))
+    def landed_lines(self, now):
+        """API, deprecated: kept until the overlay draws landed_parts. (text, x, centre y, alpha, reveal seconds,
+        anchor) per landed line, whole (a long name passes LANDED_WIDE: landed_parts cuts it), and the fold."""
+        out = []
+        for line, x, side, a, reveal in self._landed_layout(now):
+            if line is not self.fold and line.w is None:
+                self._fit(line)
+            text = line.name if line is self.fold else f"{line.name} \u00b7 {_ago(now - line.at)}"
+            out.append((text, x, line.y, a, reveal, side))
+        return out
+
+    def _fit(self, line):
+        """A landed line's measures: its name's width (nw) and its cut, so the name and an hour's age ("88 min ago")
+        fit LANDED_WIDE (the age stays whole); and its whole line's width (w), which a new lettering clears."""
+        age = LANDED_SCALE * self.measure_label("\u00b7 88 min ago")
+        line.nw = LANDED_SCALE * self.measure_label(line.name)
+        room = LANDED_WIDE - age - LANDED_SEP
+        line.cut = room if line.nw > room else None
+        line.w = line.nw + LANDED_SEP + age
 
     def landed_boxes(self):
-        """Each column's box (x0, y0, x1, y1) as it is now and is going, or None: its widest line (as wide as an hour's
-        "88 min ago"), from its highest line to its lowest, 7 px over and under each line's middle."""
+        """Each stack's room, (x0, y0, x1, y1), held from the start whether or not a line shows, so no seat, name or
+        detail line ever depends on how many have landed. Empty on a stage that shows none."""
         st = self.stage
-        if st.box is None or not st.names or st.rings:  # The main overlay draws no landed lines.
-            return (None, None)
+        if st.box is None or not st.names or st.rings:
+            return ()
         hw, top, bottom = st.box
         boxes = []
-        for col, lines in enumerate(self._columns()):
-            if not lines:
-                boxes.append(None)
-                continue
-            for line in lines:
-                if line.w is None:
-                    line.w = LANDED_SCALE * self.measure_label(f"{line.name} \u00b7 88 min ago")
-            w = max(line.w for line in lines)
-            y0 = min(bottom - 32.0 - self._pitch(len(lines)) * (len(lines) - 1),
-                     min(line.y for line in lines if line.y is not None) if any(l.y is not None for l in lines) else 1e9)
-            x0 = -hw + 24.0 if col == 0 else hw - 24.0 - w
-            boxes.append((round(x0), round(y0 - 7.0), round(x0 + w), round(bottom - 32.0 + 7.0)))
+        for side, end, room in LANDED_STACKS:
+            x0 = -hw + LANDED_INSET if side == "l" else hw - LANDED_INSET - LANDED_WIDE
+            y0 = bottom - LANDED_END - room if end == "foot" else top + LANDED_END
+            boxes.append((x0, y0, x0 + LANDED_WIDE, y0 + room))
         return tuple(boxes)
-
-    def _give(self, shrink, spread):
-        """How far the orbit's left and right halves narrow, 1 (not at all) down to GIVE_MOST, so no body, young or
-        name on them comes within LANDED_GAP of a landed column. Solved only when the columns, the count
-        or a body's reach changes."""
-        boxes = self.landed_boxes()
-        live = [b for b in self.bodies.values() if b.finish_at is None]
-        key = (boxes, round(shrink, 3), round(spread, 3), tuple(
-            (min(b.full, self.stage.name_room / 2.0), len(b.young), b.asking_at is not None and b.answered_at is None)
-            for b in live))
-        if key != self._give_key:
-            self._give_key = key
-            self._give_want = tuple(self._give_side(side, box, shrink, spread, live) for side, box in enumerate(boxes))
-        return self._give_want
-
-    def _give_side(self, side, box, shrink, spread, live):
-        if box is None or not live:
-            return 1.0
-        st, ns = self.stage, self.stage.name_scale
-        x0, y0, x1, y1 = box[0] - LANDED_GAP, box[1] - LANDED_GAP, box[2] + LANDED_GAP, box[3] + LANDED_GAP
-        big = st.size * shrink * 1.16  # A body's size in front, its largest: each reach is taken at that size.
-        reach_ = []
-        for b in live:
-            out, up = trail_reach(b.plan, len(b.young), big)  # Its trail reaches further out than its asking row.
-            inner = max(min(b.full, st.name_room / 2.0), reach(b.plan) * big)
-            reach_.append((inner, max(inner, out), max(reach(b.plan) * big, -up), b.low + NAME_GAP + 14.0 * ns))
-
-        def clear(f):
-            sides = (f, 1.0) if side == 0 else (1.0, f)
-            for i in range(48):
-                x, y, z = st.at(TAU * i / 48, spread, sides)
-                if (x < 0.0) != (side == 0):
-                    continue
-                for inner, outer, up, low in reach_:
-                    bx0, bx1 = (x - outer, x + inner) if x < 0.0 else (x - inner, x + outer)
-                    if bx0 < x1 and x0 < bx1 and y - up < y1 and y0 < y + low:
-                        return False
-            return True
-
-        if clear(1.0):
-            return 1.0
-        if not clear(GIVE_MOST):
-            return GIVE_MOST
-        lo, hi = GIVE_MOST, 1.0
-        for _ in range(7):
-            mid = (lo + hi) / 2.0
-            lo, hi = (mid, hi) if clear(mid) else (lo, mid)
-        return lo
 
     def hover(self, tid):
         """The body under the pointer (its tid), or None."""
@@ -2126,7 +2126,7 @@ class Familiars:
         how long it has run, how many subagents, and what it is doing). It grows away from the loop: for a body left of
         the loop it ends under its name's right end, for one right of it it starts under its name's left end, and under
         the loop it is centred. It wraps between words at DETAIL_WIDE onto a second line, keeps 24 px inside the stage,
-        keeps 16 px off the loop's box, the "LAST ANSWER" hint and the landed columns, and slides toward the loop only
+        keeps 16 px off the loop's box, the "LAST ANSWER" hint and the landed stacks, and slides toward the loop only
         when the stage's edge leaves it no room. It drops words from its end rather than meet any of those or a
         neighbour's name or body, and shows nothing if even its first word would. x is a line's right end ("r"), left end ("l") or middle ("c"); y is
         a centred line's top, or a left or right anchored line's middle."""
@@ -2150,7 +2150,7 @@ class Familiars:
             hx, hy0, hy1 = st.hint
             others.append((-hx - 16.0, self.loop_y + hy0 - 16.0, hx + 16.0, self.loop_y + hy1 + 16.0))
         others += [(c[0] - LANDED_GAP, c[1] - LANDED_GAP, c[2] + LANDED_GAP, c[3] + LANDED_GAP)
-                   for c in self.landed_boxes() if c]  # The landed columns, and 16 px.
+                   for c in self.landed_boxes() if c]  # The landed stacks, and 16 px.
         g = 8.0 * ns  # Every body, young, hair and name: 8 px at name scale 1.
         for o in self.bodies.values():
             if o.last is None:
@@ -2159,8 +2159,8 @@ class Familiars:
                                                                                 if yg.slot is not None) if y0]
             if o is not b:
                 ox, oy = o.last[0], o.last[1]
-                r = reach(o.plan) * o.last[3] + g
-                others.append((ox - r, oy - r, ox + r, oy + r))  # Its body.
+                r = reach(o.plan) * o.last[3] + DETAIL_BODY
+                others.append((ox - r, oy - r, ox + r, oy + r))  # Its body: its reach all round, and DETAIL_BODY.
                 if o.name_a > 0.01:
                     ot = oy + o.low + NAME_GAP
                     ox0, ox1 = o.name_span(ox)
@@ -2283,9 +2283,9 @@ class Familiars:
         if cut:  # A cut name's detail comes in once its name has gone: one at a time on the same line.
             alpha *= max(0.0, 2.0 * b.swap - 1.0)
         y_top, y_bot = -1e9, 1e9
-        if st.box is not None:  # Inside the window, EDGE_CLEAR from its top and its foot.
+        if st.box is not None:  # Inside the window, EDGE_CLEAR from its top and its foot (DETAIL_FOOT on the stage).
             y_top = st.box[1] + EDGE_CLEAR
-            y_bot = (st.box[1] + self.needed_height() if st.rings else st.box[2]) - EDGE_CLEAR
+            y_bot = st.box[1] + self.needed_height() - EDGE_CLEAR if st.rings else st.box[2] - DETAIL_FOOT
         clear = lx + 16.0 + 4.0  # A block slid off the loop's side: the loop's 16 px, and a line's own 4.
         above = y - reach(b.plan) * b.last[3] - g - 2.0 - 13.0 * ns  # The last line's top, above its own body.
         # What it shows, most first: the whole name, the model line and what it does; without what it does; the whole
@@ -2339,6 +2339,8 @@ class Familiars:
 
 
 DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
+DETAIL_BODY = 6.0  # A detail line's least gap to another body's reach, at any scale.
+DETAIL_FOOT = 12.0  # A detail line's least gap to the stage's foot: under the lowest name a cut word's two lines fit.
 
 
 def _balanced(text, room, measure, most=2, got=None):
@@ -2428,28 +2430,60 @@ def _ago(seconds, short=False):
     return text if short else text + " ago"
 
 
+def _holds(room, pitch, ink):
+    """How many landed lines a stack room px high holds at pitch, each ink px high."""
+    return 1 + int((room - ink) // pitch)
+
+
 class Landed:
-    """A landed flight's line: its name, when it landed, its column (0 left, 1 right), its middle's y as it eases, when
-    it first showed, when it began to leave, and its column's width for it."""
-    __slots__ = ("name", "at", "col", "y", "shown", "gone", "w")
+    """A landed flight's line: its name, when it landed, its stack (an index in LANDED_STACKS), its middle's y as it
+    eases, when it first showed, when it began to leave, when it folded, and its measures (see _fit)."""
+    __slots__ = ("name", "at", "stack", "y", "shown", "gone", "folded", "w", "nw", "cut")
 
-    def __init__(self, name, at, col):
-        self.name, self.at, self.col, self.y, self.shown, self.gone, self.w = name, at, col, None, None, None, None
-
-
-LANDED_GAP = 16.0  # The least gap from a landed column to any body, young, name or detail line.
-# API: landed lines are lettered at LANDED_SCALE of a label's size on the stage, LANDED_PITCH px apart, so twenty and
-# more fit beside six bodies.
-LANDED_SCALE, LANDED_PITCH = 0.75, 12.0
-GIVE_MOST = 0.37  # The narrowest an orbit's half gets for landed lines: its end still clears the loop by 20 px.
+    def __init__(self, name, at):
+        self.name, self.at = name, at
+        self.stack = self.y = self.shown = self.gone = self.folded = self.w = self.nw = self.cut = None
 
 
-UNWIND, FLIGHT, SETTLE = 1.0, 0.85, 0.4
-LIGHT = 0.9  # A lit grain's brightness at full key light: about 0.85 of the loop's brightest.
+LANDED_GAP = 16.0  # The least gap from a landed stack's room to any body, young, name or detail line.
+# API: landed lines are lettered at LANDED_SCALE of a label's size on the stage, in short stacks in the stage's free
+# corners. The tilted orbit leaves two free: the lower left and the upper right (names reach the lower right, and
+# bodies the upper left). Each stack's room is held from the start: LANDED_WIDE wide, LANDED_INSET in from the side
+# and LANDED_END from the foot or the top, and as high as the ink beside it allows with LANDED_GAP to spare, measured
+# over 1 to 15 threads with 0, 2 or 4 moons a world and long names. Each holds 4 lines at LANDED_PITCH and 5 at
+# LANDED_TIGHT: so 8 lines show at full pitch, 9 and 10 at the closed one. Past LANDED_SHOWN the oldest fold into one
+# line ("6 earlier") at the top of the foot stack. (A line lives 30 minutes in the feed; a busy half hour gives 15.)
+LANDED_SCALE, LANDED_PITCH, LANDED_TIGHT, LANDED_INK = 0.75, 12.0, 8.0, 8.25  # LANDED_INK: its height at name scale 1.
+LANDED_WIDE, LANDED_INSET, LANDED_END = 115.0, 24.0, 12.0
+LANDED_STACKS = (("l", "foot", 44.0), ("r", "top", 46.0))  # (side, end, room px high); the foot stacks fill first.
+LANDED_SHOWN, LANDED_SEP = 10, 3.0  # The most entries that show, the fold one of them; the px from a name to its age.
+LANDED_GLIDE = 0.35  # The glide's time constant in s as a stack moves.
+LANDED_SETTLE = 1.0  # Seconds a new line waits while its stack glides, before it fades in.
+
+
+UNWIND, FLIGHT, SETTLE = 0.0, THIN, 0.2  # API: a landed planet thins over FLIGHT s from finish_at; nothing pours.
+LOOP_REST = 1.0  # The loop's rest grain's brightness in dust rows: a limb's lit arc matches it.
+QUIET = 0.8  # The other planets' light while one asks.
+ASK_BREATH, ASK_RISE, ASK_LOW, ASK_HIGH = 2.0, 0.6, 0.55, 1.35  # An asking planet's breath: period, first rise, range.
+SEAT_WAIT = 1.5  # Seconds a newborn waits for a clear place at most: then it condenses at its seat regardless, as a
+# thread must always show.
+SEAT_CLEAR = 0.7  # A seat angle per unit of body size over orbit width (count_scale): two bodies this far apart on
+# the stage's orbit keep 2 px between their discs and rings all the way round. Measured over the widest worlds: 0.552
+# rad at 6 threads, 0.472 at 9, 0.399 at 12 to 15 (0.65 to 0.66 of size over width). An even share always holds it.
+GLIDE = 1.8  # Seconds a body takes to glide to a new seat, on an ease in and out with no overshoot.
+NAME_OUT = 0.25  # Seconds a name takes to fade out before its body glides, and back in once it rests.
+FLARE = 0.2  # Seconds the limb rises to 1.3 times on a pulse's side as it leaves.
+BEAM_GAP = 0.4  # The least time between two pulses from one planet; extras queue.
+BEAM_TIME = 0.5  # Seconds a pulse's head takes from the limb to the loop, at an even speed.
+BEAM_LEN, BEAM_HEAD = 40.0, 1.6  # A pulse's streak: its length in px (at most 40% of its way) and its head's light.
+SHIMMER_TIME, SHIMMER_SIGMA = 1.2, 0.06  # The loop's shimmer: how long it runs, and its bump's sigma (path share).
+SHIMMER_PEAK, SHIMMER_MOST = 0.55, 0.7  # One hit's bump, and the most that overlapping hits add up to.
+SHIMMER_FORM_SIGMA, SHIMMER_FORM_RUN = 0.12, 1.0  # On another form: the bump's sigma (a share of its longer side), and
+# the seconds its front takes to cross the form.
+MOON_CONDENSE, MOON_THIN = 0.8, 0.8  # Seconds a moonlet takes to condense, and to thin.
+DEBRIS_SIZE = 0.18  # A small moon's radius against its parent's, past the fourth.
 SPARK_EVEN = 0.5  # A sparkle slot's brightness against its neighbours': 2.25 times this, so it still twinkles.
-XFADE = 0.7  # Seconds a body takes to crossfade to a new grain count.  # Seconds: grains leave over UNWIND, fly FLIGHT each, then ride the loop.
-BREATH = 2.4  # One asking breath: a band of light runs down the body's rails, then down the filament to the loop.
-BREATH_LEAD = 0.6  # Seconds from the ask to the first breath, once the body has turned and the filament reached.
+XFADE = 0.7  # Seconds a planet takes to crossfade to a new grain count.
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2468,30 +2502,25 @@ def family_of(agent, model):
 
 
 def drop_now(flock, tid):
-    """Take a body, its young and its filament off at once, with no unwinding: for a flight that ends unseen."""
+    """Take a planet and its moonlets off at once, with no thinning: for a flight that ends unseen."""
     b = flock.bodies.get(tid)
     if b is not None:
         flock._drop(b)
 
 
 def answered_now(flock, tid, at):
-    """An answer that comes unseen: the asking pose and the filament end at once, not on the next view."""
+    """An answer that comes unseen: the asking stillness ends at once, not on the next view."""
     flock.answered(tid, at)
-    b = flock.bodies[tid]
-    b.ask_p = b.gather_p = b.fil_p = 0.0
-    if b.fil is not None:
-        flock.pool.free(b.fil[0])
-        b.fil = None
+    flock.bodies[tid].ask_p = 0.0
 
 
 def young_home_now(flock, tid, cid, going=False):
-    """Take a young off at once, with no return: for a subagent that ends unseen. going takes only one already on its
-    way home, so a live young that took the same id again stays."""
+    """Take a moonlet off at once, with no thinning: for a subagent that ends unseen. going takes only one already
+    thinning, so a live moonlet that took the same id again stays."""
     b = flock.bodies.get(tid)
     for y in list(b.young) if b is not None else ():
         if y.cid == cid and (not going or y.gone is not None):
             flock.pool.free(y.slot)
-            flock.pool.free(y.hair)
             b.young.remove(y)
 
 
@@ -2501,72 +2530,82 @@ def loop_point(flock, x, y):
     return 60.0 * sin(a), flock.loop_y + 52.0 * sin(a) * cos(a)
 
 
+def _rows_at(rows, slot, n):
+    """The row indices (times 11) of a grain set of n in slot, as far as rows reach."""
+    return [i * 11 for i in slot_range(slot, n) if i * 11 + 11 <= len(rows)]
+
+
 def fold(flock, rows, now, k):
-    """The view opening (k rises to 1) and closing (k falls to 0). Each body streams out of the loop's point nearest
-    it, grain by grain in its birth order (the bell's rim first, its arms last), each on a short curl that spirals
-    out, and fades up only as it travels; its young follow it, then their hairs and its filament. Closing runs the
-    same way back. rows is flock.rows' output, changed in place."""
+    """The view opening (k rises to 1) and closing (k falls to 0): each planet condenses at its seat as it does when
+    it is born (its limb first, then its bands, then its rings, then its moonlets), and the closing runs the same way
+    back. Nothing travels from the loop. rows is flock.rows' output, changed in place."""
     if k >= 1.0 or not rows:
         return rows
+    t = k * CONDENSE
     for b in flock.bodies.values():
-        x, y = b.place(now)[:2]
-        ax, ay = loop_point(flock, x, y)
-        spans = [(b.slot, _birth_order(b.plan, b.grains))]
+        if b.last is None:
+            continue
+        x, y, _, size, _ = b.last
+        sets = [(b.slot, b.grains, x, y, size, [g[7] for g in b.grains], CONDENSE, t)]
         if b.old is not None:
-            spans.append((b.old[0], _birth_order(b.plan, b.old[1])))
+            sets.append((b.old[0], b.old[1], x, y, size, [g[7] for g in b.old[1]], CONDENSE, t))
         for yg in b.young:
-            if yg.slot is not None:
-                spans.append((yg.slot, [0.55 + 0.35 * o for o in _birth_order(b.plan, yg.grains)]))
-                spans.append((yg.hair, [0.5 + 0.04 * i for i in range(yg.nh)]))
-        if b.fil is not None:
-            spans.append((b.fil[0], [0.4 + 0.5 * i / b.fil[1] for i in range(b.fil[1])]))
-        for slot, orders in spans:
+            if yg.slot is not None and yg.at is not None:
+                xv, yv, _, s = yg.at
+                n = yg.grains
+                sets.append((yg.slot, range(n), x + xv * size, y + yv * size, max(s, 2.0),
+                             [i / max(1, n - 1) for i in range(n)], MOON_CONDENSE, t - 0.8 * CONDENSE))
+        for slot, grains, cx, cy, r, orders, length, tt in sets:
             if slot is None:  # It waits for room: nothing of it is drawn.
                 continue
-            for i, o in zip(slot_range(slot, len(orders)), orders):
-                n = i * 11
-                if n + 11 > len(rows):
-                    break
-                p = (k * 1.7 - 0.7 * o) / 1.0
-                if p >= 1.0:
-                    continue
-                if p <= 0.0:
+            at = _rows_at(rows, slot, len(grains))
+            seg = [v for n in at for v in rows[n:n + 11]]
+            seg = _condense(seg, orders[:len(at)], cx, cy, r, max(0.0, tt), length) if tt > 0.0 else seg
+            for j, n in enumerate(at):
+                rows[n:n + 11] = seg[j * 11:j * 11 + 11]
+                if tt <= 0.0:
                     rows[n + 2] = 0.0
-                    continue
-                e = smoother(p)
-                sx, sy = rows[n], rows[n + 1]
-                cxp, cyp = (sx + ax) / 2 - (ay - sy) * 0.35, (sy + ay) / 2 + (ax - sx) * 0.35
-                u = 1.0 - e
-                rows[n] = u * u * ax + 2 * u * e * cxp + e * e * sx
-                rows[n + 1] = u * u * ay + 2 * u * e * cyp + e * e * sy
-                rows[n + 2] *= smooth(p / 0.6)
-                rows[n + 3] *= e
     return rows
 
 
-def pulse_rows(flock, pulses, now, seconds, start=POOL):
-    """A strand of light between a body and the loop for each (tid, way, at) in pulses: "out" runs a band from the
-    loop to the body, "in" from the body to the loop, over seconds, along the asking filament's own hanging curve. Its
-    rows go after flock.rows' rows, which end at slot start; the sparkle slots among them are evened out too."""
+def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
+    """The pulses in flight as dust rows: each one crisp straight streak of light from a planet's limb to the loop's
+    nearest point, BEAM_LEN px long (at most 40% of the way), its head at BEAM_HEAD and its tail fading evenly to
+    nothing along its length. It grows out of the limb, runs at an even speed, and the loop takes it in where it lands:
+    nothing passes the hit point and nothing is left behind. pulses: the overlay's (tid, way, at) list; one not yet seen is taken in as Familiars.beam (a
+    send, way "out", draws nothing new). seconds is not used. The rows go after flock.rows' rows, which end at slot
+    start; the sparkle slots among them are evened out too."""
+    for p in pulses:
+        if p not in flock._pulses:
+            flock._pulses.add(p)
+            flock.beam(p[0], p[1], p[2])
+    if len(flock._pulses) > 256:
+        flock._pulses = set(pulses)
     out = []
-    for tid, way, at in pulses:
+    for tid, at, a, flight in flock.beams:
         b = flock.bodies.get(tid)
-        t = (now - at) / seconds
-        if b is None or b.last is None or not 0.0 <= t < 1.0:
+        t = (now - at) / flight
+        if b is None or b.last is None or t < 0.0:
             continue
         x, y, _, size, _ = b.last
-        p0, p1, p2 = flock.tether(b, x, y, size)
-        head = -0.2 + 1.4 * smoother(t)
-        head = 1.0 - head if way == "out" else head  # u is 0 at the body and 1 at the loop.
-        env = smooth(t / 0.15) * (1.0 - smooth((t - 0.8) / 0.2))
-        for i in range(FIL):
-            u = (i + 0.5) / FIL
-            v = 1.0 - u
-            ends = smooth(u / 0.08) * smooth((1.0 - u) / 0.12)
-            a_f = env * (0.1 + 0.65 * exp(-((u - head) / 0.12) ** 2)) * ends * flock.stage.dim
-            out.extend((v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0],
-                        v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1], a_f, 0.2, 0.0, 0.0,
-                        0.85 * flock.stage.grain_rad, 0.6, 1.0, float(i % 3), 1.0))
+        lx, ly = 60.0 * sin(a), flock.loop_y + 52.0 * sin(a) * cos(a)
+        d = math.hypot(lx - x, ly - y) or 1.0
+        ux, uy = (lx - x) / d, (ly - y) / d
+        x0, y0 = x + ux * size, y + uy * size  # It leaves the limb.
+        run = max(1.0, d - size)
+        span = min(BEAM_LEN, 0.4 * run)
+        head = t * run
+        if head - span >= run:
+            continue
+        n = max(2, int(span / 1.5))
+        for i in range(n):
+            back = i * span / n
+            if head - back < 0.0:
+                break
+            if head - back > run:  # Taken in at the hit point.
+                continue
+            out.extend((x0 + ux * (head - back), y0 + uy * (head - back), BEAM_HEAD * LOOP_REST * (1.0 - i / n),
+                        0.3, 0.0, 0.0, flock.stage.grain_rad, 0.6, 1.0, 2.0, 1.0))
     for i in range(2, len(out), 11):
         gid = flock.gid0 + start + i // 11
         if ((gid * 2654435761) & 0xFFFFFFFF) % 100 < 12:
