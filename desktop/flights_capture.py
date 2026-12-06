@@ -638,7 +638,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -1120,6 +1120,13 @@ def check_give_way_hover():
     run(1.0)
     assert fl.visible() and fl.flock.hovered is None, "the give-way ends the hover"
     assert shown() and not fl.flock.details(clock.t), "lit again"
+
+
+def check_small_words():
+    """A shortened name drops a small word it would end on: its, through and the like."""
+    flock = fm.Familiars(fm.OVERLAY, measure=lambda text: 10.0 * len(text))
+    assert flock._shown("Feed reader keeps its place on reload", 370.0, 215.0)[0] == "Feed reader keeps"
+    assert flock._shown("Pi agent answers through the relay", 340.0, 245.0)[0] == "Pi agent answers"
 
 
 def check_faults():

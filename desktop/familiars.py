@@ -616,7 +616,8 @@ NAME_FLOOR = 120.0  # The least room a name has, in px, wherever it sits.
 NAME_FADE = 32.0  # A lone word wider than its room is cut there and fades out over its last this many px.
 NAME_SIZE = 0.85  # API: names letter at this share of the stage's name_scale, so the bodies lead (labels as before).
 NAME_LIGHT = 0.75  # Names show at this share of their brightness, except the hovered body's.
-SMALL_WORDS = {"of", "the", "a", "an", "and", "for", "to", "on", "in", "from", "with"}  # Never the last word shown.
+SMALL_WORDS = {"of", "the", "a", "an", "and", "for", "to", "on", "in", "from", "with", "its", "their", "this", "that",
+               "at", "by", "or", "is", "as", "into", "through"}  # Never the last word shown.
 NAME_SPACE = 24.0  # The least gap between two names on one row, in px at name scale 1: more than a word space.
 DRIFT = 2.0  # A seated body's slow drift about its seat, in px.
 ORBIT = 0.052  # Radians a second round the loop. Every body keeps the same pace, so seats never close up.
@@ -2168,10 +2169,19 @@ class Familiars:
         most = 2
 
         def heading(wide):
-            """The whole name in at most `most` lines at wide, dropping words from its end until it fits."""
+            """The whole name in at most `most` lines, balanced, no wider than wide (or its widest word), dropping words
+            from its end until it fits, but never fewer than its shown text has (else nothing, and the name stays)."""
             ws = list(head)
-            while ws:
+            wide = min(2.0 * edge, max([wide] + [measure(w) for w in ws]))  # No word of it cut by letters (fit checks).
+            while len(ws) >= len(b.shown.split(" ")):
                 got = _wrap([" ".join(ws)], wide, measure, most)
+                if got and len(got) > 1:  # Balanced: the narrowest width that keeps its line count, so no word is alone.
+                    lo, hi = min(wide, max(measure(w) for w in ws)), wide
+                    for _ in range(8):
+                        mid = (lo + hi) / 2.0
+                        lo, hi = (lo, mid) if len(_wrap([" ".join(ws)], mid, measure, most) or ()) == len(got) else (
+                            mid, hi)
+                    got = _wrap([" ".join(ws)], hi, measure, most)
                 if got:
                     return got
                 ws.pop()
@@ -2216,7 +2226,8 @@ class Familiars:
                     if lines is None:
                         fails = max(fails, wide)
                         continue
-                    placed = fit(anchor, at, heading(min(wide, 2.0 * edge)) + lines)
+                    named = heading(min(wide, 2.0 * edge))
+                    placed = fit(anchor, at, named + lines) if named or not cut else None  # Its place: its name first.
                     if placed:
                         b.told = True
                         return [(line, ax, ty, alpha, 9.0, anchor) for line, ax, ty in placed]
