@@ -16837,6 +16837,15 @@ def check_desktop():
                         assert await c_lk.screen_locked() is answer, f"platform lock {answer} must reach Rook"
                     del _desk.PLATFORM.screen_locked
                     assert len(hypr.requests) == reqs_before and not lock_log.exists()
+                    # A key press anywhere on the Mac counts as the owner's at each lock read; an unread one changes nothing.
+                    c_lk.last_key = 0.0
+                    await c_lk.screen_locked()
+                    assert c_lk.last_key == 0.0, "an unread key time must leave last_key alone"
+                    _desk.PLATFORM.seconds_since_key = lambda: 5.0
+                    await c_lk.screen_locked()
+                    assert abs(time.monotonic() - 5.0 - c_lk.last_key) < 1, "a Mac key press must move last_key"
+                    del _desk.PLATFORM.seconds_since_key
+                    c_lk.last_key = 0.0
                     # Active window: hyprctl() returns None immediately, touching neither socket nor CLI.
                     hypr.replies["activewindow"] = normal_win
                     cli_before = len(_read_lines(hypr_cli_log))

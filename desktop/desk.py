@@ -1035,6 +1035,17 @@ class _Mac(_Linux):
         except (OSError, AttributeError):
             return None
 
+    def seconds_since_key(self):
+        """Seconds since any key press on this Mac, read from the HID system state, or None when it cannot be read."""
+        try:
+            import ctypes
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+            cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+            return cg.CGEventSourceSecondsSinceLastEventType(1, 10)  # kCGEventSourceStateHIDSystemState, kCGEventKeyDown
+        except (OSError, AttributeError):
+            return None
+
     def desktop_capabilities(self, timeout=1.0):
         return {"hyprland": False, "overlay": False, "capture": False, "grim": False}
 
@@ -2167,7 +2178,7 @@ def _check():
             assert mac.stage_command() is None
             assert not mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() == []
             # The Mac lock read: None off a Mac (no frameworks) and with no session; True when locked or switched away.
-            assert IS_MAC or mac.screen_locked() is None
+            assert IS_MAC or (mac.screen_locked() is None and mac.seconds_since_key() is None)
             assert _session_locked(None) is None and _session_locked({}) is False
             assert _session_locked({_SESSION_LOCKED: True, _SESSION_ON_CONSOLE: True}) is True
             assert _session_locked({_SESSION_LOCKED: False, _SESSION_ON_CONSOLE: True}) is False

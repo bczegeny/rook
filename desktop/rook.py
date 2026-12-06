@@ -7023,9 +7023,15 @@ class Companion:
         with its own shell over the compositor's session lock. Rook reads that lock from Hyprland's monitor list as
         Omarchy's script does, over the socket, so no process starts: an active lock blocks every monitor from going
         solitary with LOCK, and a monitor with no workspace yet reports no reason. The script runs only when the
-        socket gives no monitor list. With no Hyprland, the platform reads the lock itself: a Mac reads its session."""
+        socket gives no monitor list. With no Hyprland, the platform reads the lock itself: a Mac reads its session.
+        A Mac's helper hears only the talk key, so each read there also counts any key press on the Mac as the owner's."""
         if not _desk.PLATFORM.supports_hyprland:
-            return await asyncio.to_thread(_desk.PLATFORM.screen_locked)
+            idle, locked = await asyncio.to_thread(
+                lambda: (_desk.PLATFORM.seconds_since_key(), _desk.PLATFORM.screen_locked()))
+            if idle is not None and idle >= 0 and time.monotonic() - idle > self.last_key:
+                self.last_key = time.monotonic() - idle
+                self.save_presence()
+            return locked
         monitors = await self.hyprctl("monitors")
         if isinstance(monitors, list):
             blockers = [monitor.get("solitaryBlockedBy") or [] for monitor in monitors if isinstance(monitor, dict)]
