@@ -449,14 +449,16 @@ class Stage:
     orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
     every body and name stays 24 px inside; grains is the most grains a body takes."""
     def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
-                 grains=176, dim=1.0, names=True, stands=False, rings=None, hint=None):
+                 grains=176, dim=1.0, names=True, stands=False, rings=None, hint=None, name_room=150.0):
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
         self.trace, self.tilt, self.warp, self.box, self.grains = trace, tilt, warp, box, grains
         self.dim, self.names, self.stands = dim, names, stands  # stands: bodies take STANDS' heights, not size.
         self.rings, self._seats = rings, []  # rings: seats about the loop instead of an orbit (see seat()).
         self.hint = hint  # The "LAST ANSWER" hint's box under the loop, on the main overlay: (half width, top, bottom).
+        self.name_room = name_room  # The widest a name draws, in px: a wider one is cut there (see Familiars._cut).
         self._boxes, self._rows = [], []  # The seats' boxes so far: bodies and names, and asking rows.
         self._bottoms, self._under = [], None  # Each seat's lowest point (its name's foot), and the rows' top.
+        self._next_rank = 0  # The first row under the window that may still have room.
 
     def seat(self, k):
         """The k-th seat (x, y) about the loop's centre on a ring stage. Rings fill inside out: (radius, seats) each,
@@ -488,7 +490,7 @@ class Stage:
         def fits(x, y, below=False):
             """The seat's boxes at (x, y) and its mirror's, if they clear everything: (core and name boxes, rows)."""
             mine = [(x + group[0], y + group[1], x + group[2], y + group[3]),
-                    (x - NAME_ROOM, y + group[3], x + NAME_ROOM, y + low)]
+                    (x - self.name_room / 2.0, y + group[3], x + self.name_room / 2.0, y + low)]
             mine += [(-x1, y0, -x0, y1) for x0, y0, x1, y1 in mine]  # And its mirror on the left.
             # Its asking row runs out on the side away from the loop. Two rows may share room (two bodies seldom ask
             # at once), but a row clears the loop, the hint, the edges and every body and name.
@@ -500,9 +502,10 @@ class Stage:
             return None
 
         best = None
-        # Out from the ring's radius, 4 px at a time, near its own angle; then at any angle.
+        # Out from the ring's radius, 4 px at a time, near its own angle; then at any angle. Once rows have started
+        # under the window, the rings are full: no ring search.
         for turns in ((0, 3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18, 21, -21),
-                      [t * s for t in range(0, 93, 3) for s in (1, -1)]):
+                      [t * s for t in range(0, 93, 3) for s in (1, -1)]) if self._under is None else ():
             for step in range(100):
                 r = radius + 4.0 * step
                 for turn in turns:
@@ -522,19 +525,22 @@ class Stage:
         if best is None:
             # Past what the window holds, rows under everything, each offset by half a column from the one above,
             # filled from the middle out: the overlay grows its window down to hold them (see needed_height).
-            x0, x1 = min(group[0], -NAME_ROOM), max(group[2], row[2], NAME_ROOM)
+            x0, x1 = min(group[0], -self.name_room / 2.0), max(group[2], row[2], self.name_room / 2.0)
             col, pitch = x1 - x0 + 8.0, low - group[1] + 8.0
             if self._under is None:  # The rows start under the lowest seat the window holds.
                 self._under = max(b[3] for b in self._boxes) + 8.0
             first = self._under - group[1]
-            for n in range(400):
-                rank, j = divmod(n, 8)
-                x = 4.0 - x0 + (j + 0.5 * (rank % 2)) * col
-                y = first + rank * pitch
-                got = fits(x, y, below=True) if x + x1 <= hw - EDGE_CLEAR else None
-                if got:
-                    best = (x, y) + got
-                    break
+            rank = self._next_rank  # Rows before it are full. A row's first column always fits the window's width.
+            while best is None:
+                j = 0
+                while best is None and (x := 4.0 - x0 + (j + 0.5 * (rank % 2)) * col) + x1 <= hw - EDGE_CLEAR:
+                    got = fits(x, first + rank * pitch, below=True)
+                    if got:
+                        best = (x, first + rank * pitch) + got
+                    j += 1
+                if best is None:
+                    rank += 1
+            self._next_rank = rank
         self._boxes = self._boxes + best[2]
         self._rows += best[3]
         self._bottoms += [best[1] + low] * 2
@@ -583,15 +589,17 @@ OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad
 # 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
 # or below the loop, where the title block and the send fan live.
 COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain_rad=1.22, trace=120, tilt=0.21,
-                  box=(385.0, -172.0, 188.0))
+                  box=(385.0, -172.0, 188.0), name_room=300.0)
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
                grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
                hint=HINT_BOX)
 LOOP_BOX = (70.0, 32.0)  # The loop's half extent, grains and all, about its centre.
 HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
-NAME_ROOM = 60.0  # Half the widest name a seat keeps room for.
+NAME_FLOOR = 120.0  # The least room a name has, in px, wherever it sits.
+NAME_FADE = 24.0  # A cut name fades out over its last this many px, with no ellipsis.
 DRIFT = 2.0  # A seated body's slow drift about its seat, in px.
+ORBIT = 0.052  # Radians a second round the loop. Every body keeps the same pace, so seats never close up.
 LOOP_TOP = -26.0  # The loop's top, about its centre: nothing on a ring stage rises above it.
 LOOP_OUTLINE = [(60.0 * sin(TAU * i / 64), 52.0 * sin(TAU * i / 64) * cos(TAU * i / 64)) for i in range(64)]
 
@@ -757,7 +765,14 @@ class Body:
         self.low = reach(self.plan) * (stage.size if stage else 1.0)  # How far below its centre its body ends.
         self.name_a = 1.0  # Its name's alpha: it fades over 0.3 s while the name would sit on the loop.
         self.name_at = None  # When its name first showed: a body born from a strand holds it back until it is clear.
-        self.name_half = 0.0  # Half its name's width, so the stage can keep the name inside its edge.
+        # Its way in from its strand or the loop, chosen once at birth (see Familiars._route): "loop" round the loop,
+        # a curve's control point (x, y) round seated bodies, or None to travel gathered, small and dim, until it is
+        # within a body-width of its seat. "" until it is chosen.
+        self.route = ""
+        self.gathered = 0.0  # How far it is still held gathered (1 small and dim, 0 unfurled).
+        self.name_half = 0.0  # Half its name's whole width, as measured.
+        self.half = 0.0  # Half the width its name draws: the whole name, or its room when that is narrower.
+        self.span = (-1e9, 1e9)  # The stretch its name draws in (see Familiars._cut).
         self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
         self.ask_p = self.gather_p = self.fil_p = 0.0  # The asking ramps, moved by step().
         self.behind = 0.0  # How far it is dimmed for passing behind the loop.
@@ -783,46 +798,93 @@ class Body:
         self.gather_p = go(self.gather_p, 2.2, 1.2, 0.2)
         self.fil_p = go(self.fil_p, 0.9, 1.2, 0.5)
 
+    def home(self, now, ahead=0.0):
+        """Its seat's place (x, y, z) at now, or ahead seconds later if nothing changes meanwhile."""
+        st = self.stage
+        if st.rings:  # Its ring seat, eased from the last one, with a slow drift of its own.
+            k = smoother((now + ahead - self.seat_at) / 2.6)
+            (fx, fy), (sx, sy) = self.xy_from or self.xy, self.xy
+            ph = self.phase
+            return (fx + (sx - fx) * k + DRIFT * sin(0.13 * ph), fy + (sy - fy) * k + DRIFT * sin(0.17 * ph + 1.0),
+                    1.0)
+        theta = self.theta
+        if ahead:  # The orbit's pace and the seat's own ease, as step() moves them.
+            k = smoother((now + ahead - self.seat_at) / 2.6)
+            theta = self.seat_from + ORBIT * ahead + (self.seat - self.seat_from) * k
+        return st.at(theta, self.spread, self.sides)
+
+    def way(self, now, ahead=0.0):
+        """Where it is (x, y, z), its size against its full size, and how far it is held gathered (1 small and dim, 0
+        unfurled) at now or ahead seconds later: at its seat, or on its way in from where it was born."""
+        ox, oy, oz = self.home(now, ahead)
+        t = now + ahead - self.born
+        if self.origin is None or t >= 2.7:
+            return ox, oy, oz, 1.0, 0.0
+        # Born where its strand landed (or at the loop), it glides to its seat, round the loop (never across it) when
+        # its way would pass within LOOP_CLEAR of the loop's box, or on a curve round seated bodies.
+        st = self.stage
+        glide = smoother((t - 0.95) / 1.75)
+        unfurl = 0.62 + 0.38 * smoother(t / 1.2)
+        r = reach(self.plan) * (stands_px(1) / extent(self.plan)[5] if st.stands else st.size)
+        if isinstance(self.route, tuple):  # A curve round seated bodies, through its control point's pull.
+            (px, py), (cx, cy) = self.origin, self.route
+            u, g = 1.0 - glide, glide
+            x, y = u * u * px + 2.0 * u * g * cx + g * g * ox, u * u * py + 2.0 * u * g * cy + g * g * oy
+        else:
+            x, y = _around_loop(self.origin, (ox, oy), glide, LOOP_CLEAR + r)
+        held = 0.0
+        if self.route is None:
+            # No clear way: it travels gathered, small and dim, and unfurls only within a body-width of its seat.
+            held = 1.0 - smoother(1.0 - math.hypot(ox - x, oy - y) / (2.0 * r))
+            unfurl *= 1.0 - 0.45 * held
+        return x, y, oz * glide, unfurl, held
+
     def place(self, now):
         """Screen centre (x, y) about the presence, depth z, and size in px per unit of its radius."""
         st = self.stage
-        if st.rings:  # Its ring seat, eased from the last one, with a slow drift of its own.
-            k = smoother((now - self.seat_at) / 2.6)
-            (fx, fy), (sx, sy) = self.xy_from or self.xy, self.xy
-            ph = self.phase
-            ox = fx + (sx - fx) * k + DRIFT * sin(0.13 * ph)
-            oy = fy + (sy - fy) * k + DRIFT * sin(0.17 * ph + 1.0)
-            oz = 1.0
-        else:
-            ox, oy, oz = st.at(self.theta, self.spread, self.sides)
-        t = now - self.born
-        if self.origin is not None:
-            # Born where its strand landed, it glides to its seat, round the loop (never across it) when its way
-            # would pass within LOOP_CLEAR of the loop's box.
-            glide = smoother((t - 0.95) / 1.75)
-            unfurl = 0.62 + 0.38 * smoother(t / 1.2)
-            r = reach(self.plan) * (stands_px(1) / extent(self.plan)[5] if st.stands else st.size)
-            x, y = _around_loop(self.origin, (ox, oy), glide, LOOP_CLEAR + r)
-            z = oz * glide
-        else:
-            x, y, z, unfurl = ox, oy, oz, 1.0
-        if st.stands:  # Its height is the loop's share for the count, whatever its family.
-            size = stands_px(1) / extent(self.plan)[5] * self.shrink * unfurl
-        else:
-            size = st.size * self.shrink * (1.0 + 0.16 * z) * unfurl
+        x, y, z, unfurl, self.gathered = self.way(now)
+        size = self.size(z, unfurl)
         if st.box is not None:
-            # The orbit gives way at the stage's edge, never the name: the body, its trail of young and its name stay
-            # 24 px inside.
+            # The orbit gives way at the stage's edge: the body and its trail of young stay 24 px inside. Its name never
+            # pulls it: the name slides inward under it instead (see name_span).
             hw, top, bottom = st.box
             r = reach(self.plan) * size
             n = sum(1 for y in self.young if y.gone is None)
-            side = max(0.0, hw - 24.0 - max(r, self.name_half, trail_reach(self.plan, n, size)[0] if n else 0.0))
+            side = max(0.0, hw - 24.0 - max(r, trail_reach(self.plan, n, size)[0] if n else 0.0))
             x = _soft_limit(x, -side, side)
             foot = bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale
             if self.xy is not None and self.xy[1] + DRIFT > foot:  # A seat in the rows under the window, which grows.
                 foot = self.xy[1] + DRIFT
             y = _soft_limit(y, top + 24.0 + r, foot)
         return x, y, z, size
+
+    def name_span(self, x):
+        """Where its name draws (left, right) under its body at x: centred, or slid to stay inside its room's stretch
+        (24 px inside the stage's edge, and clear of the loop and its neighbours on an orbit)."""
+        lo, hi = self.span
+        x0 = max(lo, min(hi - 2.0 * self.half, x - self.half))
+        return x0, x0 + 2.0 * self.half
+
+    def size(self, z, unfurl=1.0):
+        """Its size in px per unit of its radius at depth z."""
+        if self.stage.stands:  # Its height is the loop's share for the count, whatever its family.
+            return stands_px(1) / extent(self.plan)[5] * self.shrink * unfurl
+        return self.stage.size * self.shrink * (1.0 + 0.16 * z) * unfurl
+
+    def room(self, x, y, size, pad=0.0):
+        """The boxes it takes at (x, y) at size, each pad wider all round: its body, its trail of young (on the side
+        away from the loop) and its name."""
+        r = reach(self.plan) * size + pad
+        boxes = [(x - r, y - r, x + r, y + r)]
+        n = sum(1 for yg in self.young if yg.gone is None)
+        if n:
+            out, up = trail_reach(self.plan, n, size)
+            boxes.append((x - pad, y + up - pad, x + out + pad, y + pad) if x >= 0.0 else
+                         (x - out - pad, y + up - pad, x + pad, y + pad))
+        top = y + extent(self.plan)[2] * size + NAME_GAP
+        x0, x1 = self.name_span(x)
+        boxes.append((x0 - pad, top - pad, x1 + pad, top + 14.0 * self.stage.name_scale + pad))
+        return boxes
 
     def attention(self, now):
         a = 0.0
@@ -986,6 +1048,7 @@ class Familiars:
         # The stage's orbit trace holds its slots from the start (shown or not), so the budget always counts it.
         self.trace_slot = self.pool.alloc(stage.trace) if stage.trace else None
         self.trace_from, self.trace_live = (0.0, 0.0), False
+        self.name_cuts = []  # Per name from the last names(): the width it is cut at, or None (see names).
 
     # Events. --------------------------------------------------------------------------------------------------------
     def add(self, tid, name, family, at, origin=None, seat=None, later=False):
@@ -1176,6 +1239,7 @@ class Familiars:
         # new line can wait until they have (see landed_lines).
         self.sides = [w if abs(w - s) <= dt * (0.8 if w < s else 0.3) else s + math.copysign(
             dt * (0.8 if w < s else 0.3), w - s) for s, w in zip(self.sides, self._give(shrink, spread))]
+        self._cut()
         for b in self.bodies.values():
             # Eased toward the count's size and width: about a second and a half to settle, never a jump.
             b.sides = tuple(self.sides)
@@ -1189,7 +1253,7 @@ class Familiars:
             fin = 0.0 if b.finish_at is None else smooth((now - b.finish_at) / 1.2)
             b.rate = (1.0 - ask) * (1.0 - 0.6 * fin)  # Asking, it goes still: stillness is the signal.
             b.phase += dt * b.rhythm * b.rate
-            orbit = 0.052  # Radians a second round the loop. Every body keeps the same pace, so seats never close up.
+            orbit = ORBIT
             k = smoother((now - b.seat_at) / 2.6)
             b.seat += orbit * dt
             b.seat_from += orbit * dt
@@ -1197,13 +1261,19 @@ class Familiars:
             live = [y for y in b.young if y.gone is None]
             for k, y in enumerate(live):
                 y.place = k if y.place is None else y.place + (k - y.place) * (1.0 - math.exp(-dt / 0.8))
+            if b.origin is not None and b.route == "":
+                self._route(b, now)
             at = b.place(now)  # Once per body and frame.
-            want = 0.0 if self._on_loop(b, now, at) else 1.0
+            # Only on its way in does its name hold back: a seated body always shows its name.
+            coming = b.origin is not None and now < b.born + 2.7
+            want = 0.0 if coming and self._on_loop(b, now, at) else 1.0
             if b.name_at is None:
                 if b.origin is None or want:  # A body born from a strand shows its name only once it is clear.
                     b.name_at = b.born if b.origin is None else now
                 else:
                     b.name_a = 0.0
+            if not want:
+                b.name_a = 0.0  # On its way in, its name holds at nothing while it is not clear, then fades in.
             b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
             want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
@@ -1221,27 +1291,102 @@ class Familiars:
                     self.pool.free(y.hair)
                     b.young.remove(y)
 
+    def _cut(self):
+        """Each body's name room: the stretch (b.span) its name draws in, and the half width it draws at (b.half), its
+        whole name or the room when that is narrower, never under NAME_FLOOR. On the main overlay it is the stage's
+        name_room, which every seat is solved to hold. On an orbit the stretch also ends 8 px short of the loop when
+        the name's row crosses it, and of a neighbour's body that crosses the row; and a neighbour whose name shares
+        the row splits the gap: each keeps half, or all a shorter name does not need."""
+        st = self.stage
+        ns = st.name_scale
+        edge = st.box[0] - 24.0 if st.box is not None else 1e9
+        room = lambda o: min(o.name_half, st.name_room / 2.0)
+        for b in self.bodies.values():
+            lo, hi = -edge, edge
+            if not st.rings and b.last is not None:
+                x, y = b.last[0], b.last[1]
+                top = y + b.low + NAME_GAP
+                lx, ly = LOOP_BOX
+                if top - 8.0 < self.loop_y + ly and self.loop_y - ly < top + 14.0 * ns + 8.0:  # Its row crosses the loop.
+                    lo, hi = (max(lo, lx + 8.0), hi) if x >= 0.0 else (lo, min(hi, -lx - 8.0))
+                for o in self.bodies.values():
+                    if o is b or o.last is None:
+                        continue
+                    ox, oy, osize = o.last[0], o.last[1], o.last[3]
+                    dx, right = abs(ox - x), ox >= x
+                    if abs(oy + o.low + NAME_GAP - top) < 14.0 * ns + 8.0:  # Its name shares the row.
+                        cut = min(max(dx / 2.0, dx - 4.0 - room(o)), room(b) + 4.0) - 4.0
+                        lo, hi = (lo, min(hi, x + cut)) if right else (max(lo, x - cut), hi)
+                    r = reach(o.plan) * osize
+                    if oy - r < top + 14.0 * ns + 8.0 and top - 8.0 < oy + r:  # Its body crosses the row.
+                        lo, hi = (lo, min(hi, ox - r - 8.0)) if right else (max(lo, ox + r + 8.0), hi)
+            b.span = (lo, hi)
+            b.half = min(room(b), max(NAME_FLOOR, hi - lo) / 2.0)
+
     def _on_loop(self, b, now, at=None):
         """Whether its name or its body would meet the loop or the "LAST ANSWER" hint, or its body is behind the loop:
-        then the name fades out. While it glides in from its strand, another body or name counts too. at is its
-        place now, when the caller has it."""
+        then the name fades out. On its way in from its strand or the loop, its name keeps NAME_GAP from those, and
+        from every other body, trail of young and name. at is its place now, when the caller has it."""
         x, y, z, size = at = at or b.place(now)
         lx, ly = LOOP_BOX
-        top = y + b.low + NAME_GAP
+        top = y + extent(b.plan)[2] * size + NAME_GAP  # Where names() sets it at this size.
         r = reach(b.plan) * size
-        boxes = [(x - b.name_half, top, x + b.name_half, top + 14.0 * self.stage.name_scale), (x - r, y - r, x + r, y + r)]
+        x0, x1 = b.name_span(x)
+        boxes = [(x0, top, x1, top + 14.0 * self.stage.name_scale), (x - r, y - r, x + r, y + r)]
         keep = [(-lx, self.loop_y - ly, lx, self.loop_y + ly)]
         if self.stage.hint:
             hx, hy0, hy1 = self.stage.hint
             keep.append((-hx, self.loop_y + hy0, hx, self.loop_y + hy1))
-        if b.origin is not None and now < b.born + 2.7:  # The glide ends 2.7 s after birth (see Body.place).
+        if b.origin is not None and now < b.born + 2.7:  # The way in ends 2.7 s after birth (see Body.way).
             for o in self.bodies.values():
                 if o is not b and o.last is not None:
-                    ox, oy, _, osize, _ = o.last
-                    orr, ot = reach(o.plan) * osize, oy + o.low + NAME_GAP
-                    keep += [(ox - orr, oy - orr, ox + orr, oy + orr),
-                             (ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * self.stage.name_scale)]
+                    keep += o.room(o.last[0], o.last[1], o.last[3])
+            return any(_gap(boxes[0], k) < NAME_GAP for k in keep) or any(
+                _gap(boxes[1], k) < 0.0 for k in keep) or self._behind(b, now, at)
         return any(_gap(a, k) < 0.0 for a in boxes for k in keep) or self._behind(b, now, at)
+
+    def _route(self, b, now):
+        """b's way in, chosen once at its birth: round the loop as before when that is clear, else the shortest curve
+        that is, through a control point beside or under the seated bodies. Clear means its body keeps 8 px (the room
+        between seats) from every other body, trail of young and name, as they will be on the way, stays inside the
+        stage, and never heads in across the loop. With none, it travels gathered, small and dim, and unfurls by its
+        seat."""
+        st = self.stage
+        lx, ly = LOOP_BOX
+        pad = LOOP_CLEAR + reach(b.plan) * (stands_px(1) / extent(b.plan)[5] if st.stands else st.size)
+        others = [o for o in self.bodies.values() if o is not b]
+        ahead = [b.born - now + a for a in [0.0, 0.5] + [0.95 + 0.1 * k for k in range(18)]]  # From its birth.
+        seen = {a: [box for o in others for x, y, z, u, _ in [o.way(now, a)] for box in o.room(x, y, o.size(z, u))]
+                for a in ahead}
+        (px, py), (qx, qy) = b.origin, b.home(now, 2.7)[:2]
+        mx, my = (px + qx) / 2.0, (py + qy) / 2.0
+        curves = sorted(((mx + dx, my + dy) for dx in range(-240, 241, 40) for dy in range(-40, 241, 40)),
+                        key=lambda c: math.dist((px, py), c) + math.dist(c, (qx, qy)))
+        for route in ["loop"] + curves:
+            b.route = route
+            ok, out = True, 0.0
+            for a in ahead:
+                x, y, z, u, _ = b.way(now, a)
+                r = reach(b.plan) * b.size(z, u)
+                if route != "loop":  # A curve never heads in across the loop: inside its box and pad, only out.
+                    f = max(abs(x) / (lx + pad), abs(y - self.loop_y) / (ly + pad))
+                    if f < 1.0 and f < out - 1e-6:
+                        ok = False
+                        break
+                    out = max(out, f)
+                if st.box is not None:
+                    hw, top, bottom = st.box
+                    if abs(x) + r > hw - 24.0 or y - r < top + 24.0 or (not st.rings and y + r > bottom - 24.0):
+                        ok = False
+                        break
+                # Its grains trail behind it when it moves fast: where it was a little before must be clear too.
+                trail = [(x, y)] + [b.way(now, a - lag)[:2] for lag in (0.05, 0.1)]
+                if any(_gap((tx - r, ty - r, tx + r, ty + r), o) < 8.0 for tx, ty in trail for o in seen[a]):
+                    ok = False
+                    break
+            if ok:
+                return
+        b.route = None
 
     def _behind(self, b, now, at=None):
         """Whether its body is behind the loop and meets it on screen."""
@@ -1349,6 +1494,7 @@ class Familiars:
         ask = b.asking(now)
         t = now - b.born
         light = LIGHT * self.stage.dim * (0.8 + 0.2 * (0.5 + 0.5 * z)) * (1.0 - 0.45 * smooth(b.behind))
+        light *= 1.0 - 0.5 * b.gathered  # Gathered on a way with no clear room, it travels dim.
         rad = self.stage.grain_rad * (1.15 + 0.12 * z)
         chunks = []
         fade = 1.0
@@ -1633,8 +1779,15 @@ class Familiars:
 
     # Names. ---------------------------------------------------------------------------------------------------------
     def names(self, now):
-        """(name, x, top y, alpha, reveal seconds, anchor) per body. One rule: centred below its own body, NAME_GAP under it. The name fades out over 0.3 s while it would sit on the loop or its body passes
-        behind the loop, and dissolves as its body unwinds. The always-on view shows no names."""
+        """(name, x, top y, alpha, reveal seconds, anchor) per body: centred below its own body, NAME_GAP under it,
+        or slid inward to stay 24 px inside the stage. A seated body always shows its name; one on its way in holds it
+        while it is not clear, then fades it in over 0.3 s. It dissolves as its body unwinds. The always-on view shows
+        no names.
+
+        API: a name wider than its room is cut. After names(), name_cuts[i] is the i-th name's cut width in px, or None
+        for a whole name. x is the whole name's middle, so its ink starts at x minus half its whole width; draw it only
+        to that start plus the cut width, fading out over the last NAME_FADE px, with no ellipsis."""
+        self.name_cuts = []
         out = []
         if not self.stage.names:
             return out
@@ -1651,7 +1804,9 @@ class Familiars:
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
             if a > 0.01:
-                out.append((b.name, x, y + b.low + NAME_GAP, a, reveal, "c"))
+                x0, _ = b.name_span(x)
+                out.append((b.name, x0 + b.name_half, y + b.low + NAME_GAP, a, reveal, "c"))
+                self.name_cuts.append(2.0 * b.half if b.name_half > b.half + 0.5 else None)
         return out
 
 
@@ -1727,7 +1882,7 @@ class Familiars:
         """Each column's box (x0, y0, x1, y1) as it is now and is going, or None: its widest line (as wide as an hour's
         "88 min ago"), from its highest line to its lowest, 7 px over and under each line's middle."""
         st = self.stage
-        if st.box is None or not st.names:
+        if st.box is None or not st.names or st.rings:  # The main overlay draws no landed lines.
             return (None, None)
         hw, top, bottom = st.box
         boxes = []
@@ -1752,7 +1907,8 @@ class Familiars:
         boxes = self.landed_boxes()
         live = [b for b in self.bodies.values() if b.finish_at is None]
         key = (boxes, round(shrink, 3), round(spread, 3), tuple(
-            (b.name_half, len(b.young), b.asking_at is not None and b.answered_at is None) for b in live))
+            (min(b.name_half, self.stage.name_room / 2.0), len(b.young), b.asking_at is not None and b.answered_at is None)
+            for b in live))
         if key != self._give_key:
             self._give_key = key
             self._give_want = tuple(self._give_side(side, box, shrink, spread, live) for side, box in enumerate(boxes))
@@ -1767,7 +1923,7 @@ class Familiars:
         reach_ = []
         for b in live:
             out, up = trail_reach(b.plan, len(b.young), big)  # Its trail reaches further out than its asking row.
-            inner = max(b.name_half, reach(b.plan) * big)
+            inner = max(min(b.name_half, st.name_room / 2.0), reach(b.plan) * big)
             reach_.append((inner, max(inner, out), max(reach(b.plan) * big, -up), b.low + NAME_GAP + 14.0 * ns))
 
         def clear(f):
@@ -1837,15 +1993,32 @@ class Familiars:
                 others.append((ox - r, oy - r, ox + r, oy + r))  # Its body.
                 if o.name_a > 0.01:
                     ot = oy + o.low + NAME_GAP
-                    others.append((ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * ns))
+                    ox0, ox1 = o.name_span(ox)
+                    others.append((ox0, ot, ox1, ot + 14.0 * ns))
         edge = st.box[0] - 24.0 if st.box else 1e9  # 24 px inside the stage's edge.
         anchor = "c" if abs(x) < lx else "r" if x < 0.0 else "l"
-        at = x + b.name_half if anchor == "r" else x - b.name_half if anchor == "l" else x
+        x0, x1 = b.name_span(x)
+        at = x1 if anchor == "r" else x0 if anchor == "l" else x
         at = max(-edge, min(edge, at))
         room = min(DETAIL_WIDE, at + edge if anchor == "r" else edge - at if anchor == "l" else 2.0 * (edge - abs(at)))
         measure = self.measure_label
         joined = lambda ws: measure(" \u00b7 ".join(ws))
-        while words:
+        head = b.name.split(" ") if b.name_half > b.half + 0.5 else []  # A cut name shows whole, first.
+
+        most = 2
+
+        def heading(wide):
+            """The whole name in at most `most` lines at wide, dropping words from its end until it fits."""
+            ws = list(head)
+            while ws:
+                got = _wrap([" ".join(ws)], wide, measure, most)
+                if got:
+                    return got
+                ws.pop()
+            return []
+
+        coming = b.origin is not None and now < b.born + 2.7
+        while True:
             # Its room on the far side first, then each break into two lines, then the full width slid inward: each
             # width once, and none narrower than one that already ran past two lines.
             fails = 0.0
@@ -1853,9 +2026,12 @@ class Familiars:
                                                           for i in range(1, len(words))] + [DETAIL_WIDE]):
                 if wide <= fails:
                     continue
-                lines = _wrap(words, min(wide, 2.0 * edge), measure)
+                lines = _wrap(words, min(wide, 2.0 * edge), measure) if words else []
                 if lines is None:
                     fails = max(fails, wide)
+                    continue
+                lines = heading(min(wide, 2.0 * edge)) + lines
+                if not lines:
                     continue
                 placed, boxes = [], []
                 for k, line in enumerate(lines):
@@ -1877,10 +2053,14 @@ class Familiars:
                 else:
                     if not any(bx[0] < o[2] and o[0] < bx[2] and bx[1] < o[3] and o[1] < bx[3] for bx in boxes
                                for o in others):
-                        a = 0.8 * self.hover_a * b.name_a
+                        a = 0.8 * self.hover_a * (b.name_a if coming else 1.0)
                         return [(line, ax, ty, a, 9.0, anchor) for line, ax, ty in placed]
-            words.pop()  # It drops words from its end rather than meet any of them, or run past two lines.
-        return []
+            if words:
+                words.pop()  # It drops words from its end rather than meet any of them, or run past two lines.
+            elif head and most > 1:
+                most = 1  # Last, a cut name alone on one line, so the pointer still finds out whose body it is.
+            else:
+                return []
 
 
 DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
@@ -1898,6 +2078,8 @@ def _wrap(words, room, measure, most=2):
                 while lo < hi:  # The longest start of the word that fits.
                     mid = (lo + hi + 1) // 2
                     lo, hi = (mid, hi) if measure(w[:mid]) <= room else (lo, mid - 1)
+                if not lo:  # Narrower than one letter: no lines here, so a wider room is tried.
+                    return None
                 w = w[:lo]
             t = cur + (" " if i else " \u00b7 ") + w if cur else w
             if measure(t) <= room:
