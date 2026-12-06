@@ -41,6 +41,7 @@ Built-in skills live in `skills/`. Claude Code lists them as `rook:<name>`, and 
 - **Timers and dark mode.** `relay.py timer` and `relay.py dark` reach the running `Companion` in `desktop/rook.py`, which keeps both.
 - **Phone app.** `desktop/server.py` serves it, and `desktop/session.py` is its session.
 - **Memory.** In Rook's own memory, `relay.py remember` saves a fact at once, and `desktop/memory.py` folds the facts into notes each night. With shared agent memory, `relay.py remember` refuses and names the command to use instead.
+- **Memory search.** `desktop/recall.py search` searches the journal's requests and answers and the memory notes. Its index is `search.db` in `~/.local/state/rook/`, and each search adds a line to `search.jsonl` there for the nightly reflection.
 
 ## Changing things
 

@@ -3604,6 +3604,16 @@ class Companion:
                      f"you answer from memory, read the notes that relate. When {OWNER} states a goal or a "
                      f"standing preference, or asks you to remind {pn('him')} of something, save it with "
                      f"{memory.agents_dir() / 'bin/remember'} \"<fact and why>\". Keep notes short.\n\n")) + render(
+                  f"You can search your past conversations with {OWNER} and your memory notes in one step: run "
+                  f"{_desk.python_exe()} {ROOT}/desktop/recall.py search followed by a few words. It prints the "
+                  "matching note passages and the matching turns, each with its date, who said it, and the words "
+                  f"around the match. Search before you answer when {OWNER} refers to an earlier conversation, a "
+                  "decision, a person, a place or a fact that is not in your memory index or in the recent "
+                  "conversation you were given. Search also before you say that you do not know or do not remember "
+                  f"something {pn('he')} may have told you before. Use two to four distinctive words, such as names "
+                  "and key terms, not a whole sentence. When nothing matches, try other words once, then say what you "
+                  "could not find. Do not search when your index or the recent conversation already answers it, or "
+                  "for general knowledge.\n\n") + render(
                   "While the nightly_reflection setting is on, as it is by default, a reflection pass reviews your "
                   "own work each night. Its brief and its ledger of what it raised "
                   f"are brief.md and ledger.md in {_desk.state_dir() / 'rook/reflection'}. When {OWNER} asks what the "
