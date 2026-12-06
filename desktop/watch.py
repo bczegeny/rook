@@ -2216,15 +2216,21 @@ async def refresh_roster(roster, log, projects=None, local=True):
         roster.replace("t3", machine, done, fresh.values(), since)
 
     async def herdr_agents(label):
+        def forget_herdr():  # Herdr there does not answer: its rows, even ones Rook just watched, are not fresh.
+            gone = label or local_machine()
+            roster.herdr_seen.pop(gone, None)
+            for key in [key for key in roster.touched if key[:2] == ("herdr", gone)]:
+                roster.touched.pop(key)
+
         try:
             agents = (await asyncio.to_thread(herdr.call, label, "agent", "list", timeout=SHOW_SECONDS))["agents"]
         except herdr.Failed as failed:
             if failed.code != "server_not_running":
-                roster.herdr_seen.pop(label or local_machine(), None)
+                forget_herdr()
                 return
             agents = []  # No Herdr server runs there, so none of its agents does.
         except (KeyError, TypeError):
-            roster.herdr_seen.pop(label or local_machine(), None)
+            forget_herdr()
             return
         machine = label or local_machine()
         roster.herdr_seen[machine] = time.monotonic()

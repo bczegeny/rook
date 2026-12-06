@@ -8315,7 +8315,9 @@ class Companion:
                         return
                     # A playing video pauses before Rook speaks. Music only ducks, after the speech is sent.
                     state = await self.media_attention()
-                    videos = [p for p in state["videos"] if p.get("can_pause", True)]
+                    # A Mac browser or video player cannot duck. The owner chose: its music pauses, as a video does.
+                    keyed = [p for p in state["music"] if p["bus"].startswith(_desk.MAC_KEY_BUS)]
+                    videos = [p for p in state["videos"] + keyed if p.get("can_pause", True)]
                     if videos and (paused := await self.pause_players(videos)):
                         self.hush_paused += paused
                         self.log("media_paused", reason="speech", players=[p["name"] for p in paused])
@@ -8924,7 +8926,7 @@ class Companion:
         """Queue the watcher's news for Rook, and pulse its flight in as it is queued, not when it is spoken."""
         self.inbox.put_nowait(("watch", text, time.time(), delivered, source))
         try:
-            if isinstance(source, dict) and isinstance(source.get("thread"), str):
+            if isinstance(source, dict) and isinstance(source.get("thread"), str) and source["thread"]:
                 self.flight_pulse(flight_id(source.get("machine") or watch.local_machine(), source["thread"]), "in")
         except Exception:  # A pulse never stops the watcher's other news.
             pass

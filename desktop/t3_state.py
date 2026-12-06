@@ -134,9 +134,13 @@ def read(path=None):
         return None
     finally:
         if conn is not None:
-            if conn.in_transaction:
-                conn.rollback()
-            conn.close()
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
     problem = None
     return list(flights.values())
 
