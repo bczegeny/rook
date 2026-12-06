@@ -34,24 +34,29 @@
   let captions = [];
   let frameAt = null;
 
+  function wordSpan(w) {
+    // One word, kept whole: a line breaks only between words, never at a hyphen or a slash.
+    const span = document.createElement("span");
+    span.className = "word";
+    span.textContent = w;
+    return span;
+  }
+
   function pagesOf(words, box) {
     // Pages of at most two lines, each page a list of its lines. A page ends at the last clause break in the second
     // half of what fits, and a short last page moves the break back, so no page holds a word or two alone. The box
     // keeps the plate's room at both sides, so a line with its plate fits the caption's width.
     const lines = parseFloat(getComputedStyle(box).lineHeight);
-    const fits = (part) => { box.textContent = part.join(" "); return box.offsetHeight <= 2 * lines + 1; };
+    const fill = (part) => box.replaceChildren(...part.flatMap((w, k) => [...(k ? [" "] : []), wordSpan(w)]));
+    const fits = (part) => { fill(part); return box.offsetHeight <= 2 * lines + 1; };
     const clause = (w) => /[,;:]$|^[-–—]$/.test(w);
     const len = (part) => part.join(" ").length;
     const linesOf = (part) => {
-      box.replaceChildren(...part.flatMap((w, k) => {
-        const span = document.createElement("span");
-        span.textContent = w;
-        return k ? [" ", span] : [span];
-      }));
+      fill(part);
       const out = [];
-      let top = null;
+      let top = -Infinity;
       for (const span of box.children) {
-        if (span.offsetTop !== top) {
+        if (span.offsetTop > top + lines / 2) {  // A glyph from a fallback font may shift a word a little.
           top = span.offsetTop;
           out.push([]);
         }
@@ -87,6 +92,9 @@
     const root = document.getElementById("caption");
     const box = root.appendChild(document.createElement("div"));
     box.style.visibility = "hidden";
+    // Measure 16 px narrower than the lines are drawn, as the Linux overlay does (_caption_pages in
+    // desktop/overlay.py), so rounding never wraps a drawn line.
+    box.style.paddingInline = "calc(11px + 8px)";
     const words = text.split(/\s+/).filter(Boolean);
     const sentences = [[]];
     for (const w of words) {
@@ -106,8 +114,7 @@
         const unsaid = row.appendChild(document.createElement("span"));
         said.className = "plate";
         return line.map((w, k) => {
-          const span = document.createElement("span");
-          span.textContent = w;
+          const span = wordSpan(w);
           unsaid.append(...(k ? [" "] : []), span);
           const word = { span, said, at: (seconds * at) / total, done: false };
           at += weight(w);

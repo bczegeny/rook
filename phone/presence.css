@@ -36,8 +36,10 @@ html, body {
   padding-inline: 11px;
 }
 
-#caption span span {
+#caption .word {
   position: relative;
+  display: inline-block;
+  max-width: 100%;
 }
 
 #caption .plate {

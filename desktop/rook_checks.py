@@ -5486,9 +5486,11 @@ def check_speech():
             _desk.IS_MAC = True
             Companion.show(c, None, caption="Here it is.", seconds=1.2)
             Companion.show(c, None, level=0.3)
+            Companion.show(c, None, seconds=2.0, seconds_left=1.0)
             Companion.show(c, None, caption="")
             assert [json.loads(line) for line in piped] == [{"event": "caption", "caption": "Here it is.", "seconds": 1.2},
                                                             {"event": "level", "level": 0.3},
+                                                            {"event": "caption", "seconds": 2.0, "seconds_left": 1.0},
                                                             {"event": "caption", "caption": ""}], piped
             buffered[0] = 65
             Companion.show(c, None, caption="Too full.", seconds=1.0)
@@ -5499,7 +5501,7 @@ def check_speech():
             Companion.show(c, None, level=0.2)
             c.mac_helper.stdin = stdin
             stdin.is_closing = lambda: False
-            assert len(piped) == 3, piped
+            assert len(piped) == 4, piped
 
             def broken(_):
                 raise BrokenPipeError
