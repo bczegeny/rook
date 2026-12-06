@@ -231,7 +231,7 @@ def read_pronunciations(path=None):
         return {}
     if not isinstance(data, dict):
         return {}
-    groups = {group: {w.strip(): s.strip() for w, s in entries.items()
+    groups = {group: {w.strip(): s.strip().replace("’", "'") for w, s in entries.items()
                       if isinstance(w, str) and isinstance(s, str) and w.strip() and s.strip()}
               for group, entries in data.items() if group in ("words", "small", "medium") and isinstance(entries, dict)}
     senses = data.get("senses") if isinstance(data.get("senses"), dict) else {}
@@ -1138,7 +1138,8 @@ def check_words():
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"Rook": "ruk"}}))
     assert respell("Rook and rook.", "medium") == "Ruk and rook."
     # A word joined to another by an apostrophe is not whole, so no part of "lie've" or "I've" is respelled.
-    PRONUNCIATIONS.write_text(json.dumps({"words": {"lie": "lye", "ve": "vee"}}))
+    PRONUNCIATIONS.write_text(json.dumps({"words": {"lie": "lye", "ve": "vee"}, "medium": {"Tear": "teer’d"}}))
+    assert read_pronunciations()["medium"]["Tear"] == "teer'd"
     assert respell("It is lie've now. Don't lie. Lie's fine. I've got ve.", "medium") == \
         "It is lie've now. Don't lye. Lye's fine. I've got vee."
     # A shorter sense spelling of the other engine leaves "lie've" whole, and a typographic apostrophe becomes straight.

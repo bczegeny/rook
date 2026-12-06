@@ -2555,26 +2555,28 @@ def pronounce_command(argv):
         told = "The medium voice now skips Rook's built-in pronunciation fixes. Your own pronunciations still apply."
     elif argv[0] == "add" and sense:
         # Each sense spelling maps back to one word on screen, so it may be no other entry's spelling or word.
-        spelling = argv[2].strip().lower().replace("\u2019", "'")  # The voice gets a straight apostrophe.
-        if spelling == word.lower():
+        fold = lambda text: text.lower().replace("\u2019", "'")  # Either apostrophe is the same word to the voice.
+        spelling = fold(argv[2].strip())  # The voice gets a straight apostrophe.
+        if spelling == fold(word):
             sys.exit(f'"{argv[2].strip()}" is the word itself, so nothing changed. Give another spelling.')
         for table in (speech.SENSES, speech.read_pronunciations(path).get("senses", {})):
             for w, (s, _) in ((w, e) for entries in table.values() for w, e in entries.items()):
-                if w.lower() != word.lower() and spelling in (s.lower(), w.lower()):
+                if fold(w) != fold(word) and spelling in (fold(s), fold(w)):
                     sys.exit(f'"{argv[2].strip()}" is already '
-                             + (f'the spelling of "{w}"' if spelling == s.lower() else "a word with its own spelling")
+                             + (f'the spelling of "{w}"' if spelling == fold(s) else "a word with its own spelling")
                              + ", so nothing changed. Give another spelling.")
-                if word.lower() == s.lower():
+                if fold(word) == fold(s):
                     sys.exit(f'"{word}" is already the spelling of "{w}", so nothing changed. Give another word.')
         entries = data.setdefault("senses", {}).setdefault(group, {})
-        for w in [w for w in entries if w.lower() == word.lower()]:  # One entry per word, whatever its case.
+        for w in [w for w in entries if fold(w) == fold(word)]:  # One entry per word, whatever its case.
             del entries[w]
         entries[word] = {"spelling": spelling, "sense": argv[3].strip()}  # A spelling is a sound: it has no case.
         told = (f'In what Rook says{on}, it now writes "{spelling}" for "{word}", only as {argv[3].strip()}. '
                 f'Captions show "{word}". Use it from the next answer. The prompt carries it from Rook\'s next start.')
     elif argv[0] == "add":
-        data.setdefault(group, {})[word] = argv[2].strip()
-        told = f'Rook now says "{word}" like "{argv[2].strip()}"{on}. Captions keep "{word}".'
+        spelling = argv[2].strip().replace("’", "'")  # The voice gets a straight apostrophe.
+        data.setdefault(group, {})[word] = spelling
+        told = f'Rook now says "{word}" like "{spelling}"{on}. Captions keep "{word}".'
     else:
         groups = [group] if group != "words" else ["small", "medium"] if sense else ["words", "small", "medium"]
         gone = [(g, w) for g in groups for w in list(table.get(g, {})) if w.lower() == word.lower()]

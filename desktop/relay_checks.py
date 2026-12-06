@@ -353,6 +353,8 @@ def check_settings():
             assert refused.returncode and why in refused.stderr, (spelling, refused.stdout, refused.stderr)
         refused = run_cli("pronounce", "sense", "add", "LYVE", "lahyve", "the adjective")
         assert refused.returncode and '"LYVE" is already the spelling of "live"' in refused.stderr, refused.stderr
+        refused = run_cli("pronounce", "sense", "add", "Lie’ve", "lahyve", "the adjective")
+        assert refused.returncode and 'is already the spelling of "live"' in refused.stderr, refused.stderr
         assert (cfg_home / "rook/pronunciations.json").read_text() == before_senses
         # An add replaces the word in every case form, and stores its spelling in lowercase.
         (cfg_home / "rook/pronunciations.json").write_text(json.dumps({"senses": {"small": {
