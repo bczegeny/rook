@@ -544,7 +544,8 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
             b *= breath
             if part == 2:
                 if flare is not None:
-                    b *= 1.0 + 0.3 * flare[1] * smooth((cos(math.atan2(gy, gx) - flare[0]) - 0.5) / 0.5)
+                    b *= (1.0 + 0.3 * flare[1] * smooth((cos(math.atan2(gy, gx) - flare[0]) - 0.5) / 0.5)) ** (
+                        1.0 / SCREEN_GAMMA)  # 1.3 times on screen.
         else:
             if part == 3:  # A band: its grains flow along its near side and fade in and out at the ends of their run.
                 span, caps = held  # The run in radians, so every band turns at the spin's rate; the caps along it.
@@ -580,16 +581,15 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
 _MOONS = {}
 
 
-def _moon_grains(ms, s, n):
+def _moon_grains(ms, s, n, limb):
     """A moon's grains at s px its radius, in n slots: (x, y, light before SCREEN_GAMMA) about its centre (radius 1).
-    Its limb is closed at MOON_STEP; the rest of up to five slots make a crescent just inside its lit limb, at
+    Its limb is closed by limb grains (MOON_STEP apart at the size it first showed); the rest of up to five slots make a crescent just inside its lit limb, at
     MOON_CRESCENT of its radius, so its middle stays empty (no mark there reads as a face). The key light shades it like
     a planet (its own night side), at ms.peak of a planet's light, capped like a planet's grains (see _caps)."""
-    key = (id(ms), round(s, 1), n)
+    key = (id(ms), round(s, 1), n, limb)
     if key not in _MOONS:
         if len(_MOONS) > 512:
             _MOONS.clear()
-        limb = max(8, min(n - 3, round(TAU * s / MOON_STEP)))
         pts = [(cos(TAU * (k + 0.5) / limb), sin(TAU * (k + 0.5) / limb), 0.0) for k in range(limb)]
         r = MOON_CRESCENT
         for a in (0.0, -0.45, 0.45, -0.9, 0.9)[:n - limb]:  # Its lit crescent, about the key light.
@@ -605,10 +605,10 @@ def _moon_grains(ms, s, n):
     return _MOONS[key][1]
 
 
-def _moon_shape(ms, cx, cy, s, light, rad, n):
+def _moon_shape(ms, cx, cy, s, light, rad, n, limb):
     """A moon at (cx, cy), s px its radius, in n slots (see _moon_grains). The slots past its grains are unlit."""
     out = []
-    pts = _moon_grains(ms, s, n)
+    pts = _moon_grains(ms, s, n, limb)
     for i in range(n):
         if i >= len(pts):
             out.extend((cx, cy, 0.0, 0.0, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
@@ -1006,7 +1006,8 @@ def budget(bodies, young, cap=176, fixed=0):
 
 class Young:
     """A moonlet: an irregular clump of dust on its own orbit about its parent (see Familiars._young_rows)."""
-    __slots__ = ("cid", "born", "gone", "place", "slot", "grains", "hair", "nh", "box", "spec", "k", "at", "sparks")
+    __slots__ = ("cid", "born", "gone", "place", "slot", "grains", "hair", "nh", "box", "spec", "k", "at", "sparks",
+                 "limb")
 
     def __init__(self, cid, born, k):
         self.cid, self.born, self.gone = cid, born, None
@@ -1017,6 +1018,7 @@ class Young:
         self.spec = moon_spec(cid)
         self.k = k
         self.at = None  # (x, y, z, radius px) on the last frame drawn.
+        self.limb = None  # Its limb's grain count, set on its first frame and kept, so no grain jumps as it scales.
         self.box = None  # The box it took on the last frame drawn, so a detail line keeps off it.
         self.sparks = None  # Its sparkle slots' rows while its slot holds (see Familiars._young_rows).
 
@@ -1860,7 +1862,9 @@ class Familiars:
         light *= 0.86 + 0.14 * zv / MOON_ORBIT[-1]
         cx, cy, s = bx + xv * bsize, by + yv * bsize, mr * bsize
         n = yg.grains
-        pts = _moon_shape(yg.spec, cx, cy, s, light, rad, n)
+        if yg.limb is None:
+            yg.limb = max(8, min(n - 3, round(TAU * s / MOON_STEP)))
+        pts = _moon_shape(yg.spec, cx, cy, s, light, rad, n, yg.limb)
         key = (yg.slot, n)  # Its grains are close: a sparkle slot among them loses its boost (see _sparks).
         if yg.sparks is None or yg.sparks[0] != key:
             yg.sparks = (key, [(11 * i + 2, _unboost(yg.spec.tone, 0.5)) for i, gid in enumerate(self._gids(yg.slot, n))
