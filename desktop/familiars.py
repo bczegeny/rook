@@ -119,8 +119,8 @@ def _rz(a):
 PLANET = "planet"
 RING_KINDS = ("none", "one", "two", "halo")
 HALO = (1.35, 1.9)  # A halo's band, inner and outer radius against the planet's.
-BAND_GLOW, RING_GLOW = 0.9, 1.0  # A band's and a single ring's light at full facing, as a share of LIT_PEAK. Two rings:
-# the inner at 1.0, the outer at 0.7.
+BAND_GLOW, RING_GLOW = 0.9, 1.0  # A band's and a ring's light at full facing, as a share of LIT_PEAK. Two rings: both
+# at 1.0.
 RING_ODDS = (35, 35, 15, 15)
 TILTS = (-35.0, -15.0, 15.0, 35.0)  # Axial tilt classes in degrees: any two differ in sign or by 20 degrees or more,
 # and none is under 15 either way, so a ringless world always shows its tilt.
@@ -288,7 +288,7 @@ def build_planet(key, n, tall):
     """n grain records for the planet of id key at tall px across: LIMB_SHARE of its lit grains on its limb, the rest
     spread by length along its other rails, its density's share of the slots lit and the rest unlit, so every planet
     takes the same slots and the pool's budget holds."""
-    tall_k = round(tall)
+    tall_k = tall  # The exact size: its rails change at 28.5 and 33 px, so two sizes that round alike may differ.
     if (key, n, tall_k) not in _PLANETS:
         if len(_PLANETS) > 512:
             _PLANETS.clear()
@@ -898,12 +898,11 @@ class Stage:
                 return False
         return True
 
-    def at(self, th, spread=1.0, sides=(1.0, 1.0)):
+    def at(self, th, spread=1.0):
         """Orbit place for angle th: x, y, and depth z (1 in front, below the loop; -1 behind, above it). spread
-        widens the orbit as the count rises; sides narrows its left and right halves, where landed lines need room."""
+        widens the orbit as the count rises."""
         th = th + self.warp * sin(2.0 * th)
         x, y = self.rx * spread * sin(th), self.ry * (0.6 + 0.4 * spread * spread) * cos(th)
-        x *= sides[0] if x < 0.0 else sides[1]
         if self.tilt:
             c, s = cos(self.tilt), sin(self.tilt)
             x, y = x * c - y * s, x * s + y * c
@@ -1053,7 +1052,6 @@ class Body:
         self.last = None
         self.seed = seed
         self.shrink, self.spread = 1.0, 1.0  # Its size and its orbit's width for the number of threads on screen.
-        self.sides = (1.0, 1.0)  # How far its orbit's left and right halves give way to landed lines (the flock's).
         self.old = None  # (slot, grains, since): the grain set it crossfades out of after a new budget.
         self.low = reach(self.plan) * (stage.size if stage else 1.0)  # How far below its centre its body ends.
         self.name_a = 1.0  # Its name's alpha: it fades over 0.3 s while the name would sit on the loop.
@@ -1128,7 +1126,7 @@ class Body:
         if ahead:  # The orbit's pace and the seat's own ease, as step() moves them.
             k = smoother((now + ahead - self.seat_at) / GLIDE)
             theta = self.seat_from + ORBIT * ahead + (self.seat - self.seat_from) * k
-        return st.at(theta, self.spread, self.sides)
+        return st.at(theta, self.spread)
 
     def place(self, now):
         """Screen centre (x, y) about the presence, depth z, and size in px per unit of its radius. It condenses at
@@ -1225,8 +1223,7 @@ class Familiars:
         self._pulses = set()  # The overlay's pulses already taken in (see pulse_rows).
         self.quiet = 0.0  # How far the other planets have settled while one asks.
         self.landed = {}  # {flight id: Landed}: finished work, shown as quiet lines on the companion stage.
-        self.sides, self.landed_t = [1.0, 1.0], None  # The orbit's halves as they give way (see _give), eased.
-        self._give_key = self._give_want = None
+        self.landed_t, self.fold = None, None  # When the landed layout last ran (its glide); the fold line.
         self.hovered, self.hover_a = None, 0.0  # The body under the pointer, and its detail line's alpha.
         self._wraps = (None, {})  # The hovered body's wraps, kept while its texts and the lettering hold (see details).
         self.gid0 = gid0
@@ -1378,7 +1375,8 @@ class Familiars:
         """Seats are stable. A body keeps its seat; a new one takes a free seat and nobody else moves; an ending
         leaves its seat empty. The others move only when they must: on a ring stage, when a seat would fall under the
         window in the flock's name room, it takes the next narrower room and everyone glides to its new seat (names
-        out first, see step); on an orbit, when the widest gap is under half an even share."""
+        out first, see step); on an orbit, when the widest gap would seat a newcomer nearer than SEAT_CLEAR to a
+        neighbour, or an ending leaves two nearer than that for the bodies' larger size."""
         live = [self.bodies[t] for t in self.order if self.bodies[t].finish_at is None and self.bodies[t] is not without]
         st = self.stage
         if st.rings:
@@ -1413,21 +1411,28 @@ class Familiars:
         old = [b for b in live if b.seat_k is not None]
         for b in new:
             b.seat_k = 0
-        if len(live) <= 1 or not new:  # Only an arrival may need a place.
+        if len(live) <= 1:
             return
-        for b in new:  # The middle of the widest gap, if it is wide enough; else everyone spreads out evenly.
-            if old:
+        shrink, spread = count_scale(len(live))
+        need = SEAT_CLEAR * shrink / spread  # The least seat angle at which two bodies keep apart all round.
+        if not new:  # An ending: the others keep their seats, unless two now sit too close for the bodies' size.
+            ths = sorted(o.theta % TAU for o in live)
+            if min((ths[(i + 1) % len(ths)] - t) % TAU or TAU for i, t in enumerate(ths)) >= need:
+                return
+        for b in new or live[:1]:  # The middle of the widest gap, if it is wide enough; else everyone spreads out evenly.
+            if old and new:
                 ths = sorted(o.theta % TAU for o in old)
                 gaps = [((ths[(i + 1) % len(ths)] - t) % TAU or TAU, t) for i, t in enumerate(ths)]
                 gap, t = max(gaps)
-                if gap / 2.0 >= 0.5 * TAU / len(live):
+                if gap / 2.0 >= max(0.5 * TAU / len(live), need):
                     b.theta = b.seat = b.seat_from = t + gap / 2.0
                     b.seat_at = now
                     old.append(b)
                     continue
             base = (old or live)[0].theta
-            for k, o in enumerate(live):
-                want = base + TAU * k / len(live)
+            ring = sorted(live, key=lambda o: (o.theta - base) % TAU)  # In their order round it: none passes another.
+            for k, o in enumerate(ring):
+                want = base + TAU * k / len(ring)
                 o.seat_from = o.theta
                 o.seat = o.theta + ((want - o.theta + math.pi) % TAU - math.pi)
                 o.seat_at = now
@@ -1524,14 +1529,9 @@ class Familiars:
         if self.stage.stands:
             shrink = stands_px(n) / stands_px(1)
         e = 1.0 - math.exp(-dt / 0.5)
-        # The orbit's halves narrow for landed lines at 0.8 a second and widen again at 0.3, arriving exactly, so a
-        # new line can wait until they have (see landed_lines).
-        self.sides = [w if abs(w - s) <= dt * (0.8 if w < s else 0.3) else s + math.copysign(
-            dt * (0.8 if w < s else 0.3), w - s) for s, w in zip(self.sides, self._give(shrink, spread))]
         self._cut()
         for b in self.bodies.values():
             # Eased toward the count's size and width: about a second and a half to settle, never a jump.
-            b.sides = tuple(self.sides)
             b.shrink += (shrink - b.shrink) * e
             b.spread += (spread - b.spread) * e
             b._ramp(now, dt)
@@ -1601,7 +1601,7 @@ class Familiars:
         edge = st.box[0] - 24.0 if st.box is not None else 1e9
         full = {b: self.measure(b.name) for b in self.bodies.values()}
         key = (tuple((b.tid, b.name, b.seat_k, round(full[b], 1)) for b in self.bodies.values() if b.finish_at is None),
-               tuple(fid for fid, line in self.landed.items() if line.gone is None), st.name_room, self._give_want)
+               st.name_room)
         if key != self._rooms_key:
             self._rooms_key = key
             self._rooms(full)
@@ -1622,7 +1622,7 @@ class Familiars:
     def _rooms(self, full):
         """Each live body's room's width (b.room_w): the narrowest stretch its name has (see _stretches) where the
         bodies will sit: at their seats on the main overlay, and at every point of a full orbit on the stage, at the
-        count's size and width and the orbit's give for the landed lines. Never over name_room, never under
+        count's size and width. Never over name_room, never under
         NAME_FLOOR."""
         st = self.stage
         live = [b for b in self.bodies.values() if b.finish_at is None]
@@ -1632,12 +1632,11 @@ class Familiars:
             places = [{b: st.seat(b.seat_k) + (b.size(1.0),) for b in live if b.seat_k is not None}]
         else:
             shrink, spread = count_scale(len(live))
-            sides = self._give_want or (1.0, 1.0)
             places = []
             for i in range(48):
                 at = {}
                 for b in live:
-                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread, sides)
+                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread)
                     at[b] = (x, y, st.size * shrink * (1.0 + 0.16 * z))
                 places.append(at)
         narrowest = {}
@@ -1939,141 +1938,170 @@ class Familiars:
 
     # The companion stage's landed lines, and the hover detail line. --------------------------------------------------
     def land(self, fid, name, at):
-        """API: flight fid has landed at time at: its line shows until unland(fid), whatever the count. Landing again
-        renames it in place."""
+        """API: flight fid has landed at time at: its line shows until unland(fid), or is counted in the fold (see
+        _fold). Landing again renames it in place."""
         line = self.landed.get(fid)
         if line is None:
-            cols = [sum(1 for o in self.landed.values() if o.col == c) for c in (0, 1)]
-            # The left column first: the tilted orbit leaves the lower left free, and dips into the lower right.
-            self.landed[fid] = Landed(name, at, 0 if cols[0] < cols[1] + 5 else 1)
+            line = self.landed[fid] = Landed(name, at)
+            self._fold(at)
+            if line.folded is None:
+                line.stack = self._stack()
         else:
             line.name, line.at, line.gone, line.w = name, at, None, None
 
     def unland(self, fid):
-        """API: flight fid has left the feed: its line fades out, and the lines over it close up."""
+        """API: flight fid has left the feed: its line fades out, and its stack closes up."""
         line = self.landed.get(fid)
         if line is not None and line.gone is None:
             line.gone = self.last_t if self.last_t is not None else line.at
 
-    def landed_lines(self, now):
-        """(text, x, centre y, alpha, reveal seconds, anchor) per landed flight on the companion stage: its name once
-        and how long ago, in the stage's small caps at LANDED_SCALE, quiet. Every line shows, in two columns at the
-        stage's left and right edges, each newest at the bottom; the right one takes a line once the left holds five
-        more. The orbit's halves give way to the
-        columns (see _give), so no body, young, name or detail line ever meets them, and a line shows only once the
-        orbit has made its room."""
+    def _stack(self):
+        """The stack a new landed line keeps for life, as an index in LANDED_STACKS: the first in their order with
+        room at LANDED_PITCH, else the first with room at LANDED_TIGHT. A line still fading holds its place, so for
+        under half a second a stack may pass its room by one line (LANDED_GAP keeps 8 px of it)."""
+        counts = [0] * len(LANDED_STACKS)
+        for line in self.landed.values():
+            if line.stack is not None and line.folded is None:
+                counts[line.stack] += 1
+        counts[0] += self.fold is not None
+        ink = LANDED_INK * self.stage.name_scale
+        for pitch in (LANDED_PITCH, LANDED_TIGHT):
+            for k, (side, end, room) in enumerate(LANDED_STACKS):
+                if counts[k] < _holds(room, pitch, ink):
+                    return k
+        return min(range(len(counts)), key=lambda k: counts[k] - _holds(LANDED_STACKS[k][2], LANDED_TIGHT, ink))
+
+    def _fold(self, now):
+        """Folds the oldest lines, whichever stack holds them, while more than LANDED_SHOWN entries would show (the
+        fold counts as one), or while the foot stack could not also hold the fold. A folded line stays folded while it
+        lives, so nothing flickers at the boundary. The fold ("6 earlier") comes with the first folded line, counts
+        every folded line that lives, and fades once none is left."""
+        live = sorted((o for o in self.landed.values() if o.gone is None and o.folded is None), key=lambda o: o.at)
+        folded = sum(1 for o in self.landed.values() if o.gone is None and o.folded is not None)
+        foot = _holds(LANDED_STACKS[0][2], LANDED_TIGHT, LANDED_INK * self.stage.name_scale)
+        while live:
+            if len(live) + (folded > 0) > LANDED_SHOWN:
+                k = 0
+            elif folded and sum(1 for o in live if o.stack == 0) + 1 > foot:
+                k = next(i for i, o in enumerate(live) if o.stack == 0)
+            else:
+                break
+            live.pop(k).folded = now
+            folded += 1
+        if folded:
+            if self.fold is None or self.fold.gone is not None:
+                self.fold = Landed("", now)
+                self.fold.stack = 0
+            self.fold.name = f"{folded} earlier"
+        elif self.fold is not None and self.fold.gone is None:
+            self.fold.gone = now
+
+    def _landed_layout(self, now):
+        """[(line, x, side, alpha, reveal seconds)] for each landed line and the fold as they draw now, each line's y
+        eased toward its place: in short stacks in the stage's free corners (LANDED_STACKS), flush on the side
+        margin, each newest at the bottom, the fold at the top of the foot stack. A stack's lines are LANDED_PITCH
+        apart, closing to LANDED_TIGHT only when it would pass its room. A new line waits LANDED_SETTLE (about as its
+        planet thins) while its stack glides, then fades in; a line that leaves or folds fades, and then its stack
+        closes up with one glide."""
         st = self.stage
         dt = 0.0 if self.landed_t is None else max(0.0, min(0.1, now - self.landed_t))
         self.landed_t = now
         for fid, line in list(self.landed.items()):
             if line.gone is not None and now > line.gone + 0.5:
                 del self.landed[fid]
-        if st.box is None or not st.names:
+        if self.fold is not None and self.fold.gone is not None and now > self.fold.gone + 0.5:
+            self.fold = None
+        if st.box is None or not st.names or st.rings:  # The main overlay draws no landed lines.
             return []
+        self._fold(now)
         hw, top, bottom = st.box
-        # The orbit has made room for the columns as they are now: solved for them, and arrived.
-        ready = self._give_key is not None and self._give_key[0] == self.landed_boxes() and list(
-            self.sides) == list(self._give_want)
+        ink = LANDED_INK * st.name_scale
+        e = 1.0 - math.exp(-dt / LANDED_GLIDE)
         out = []
-        for col, lines in enumerate(self._columns()):
-            pitch = self._pitch(len(lines))
-            for k, line in enumerate(reversed(lines)):  # Newest at the bottom.
-                want = bottom - 32.0 - pitch * k
-                line.y = want if line.y is None else line.y + (want - line.y) * (1.0 - math.exp(-dt / 0.15))
-                if line.shown is None and ready:
-                    line.shown = now
-                if line.shown is None or now < line.at:
+        for k, (side, end, room) in enumerate(LANDED_STACKS):
+            lines = sorted((o for o in self.landed.values() if o.stack == k and (o.folded is None or
+                                                                               now < o.folded + 0.5)),
+                           key=lambda o: o.at)  # Oldest first; a line that folds fades in its place.
+            if k == 0 and self.fold is not None:
+                lines.insert(0, self.fold)
+            pitch = LANDED_PITCH if len(lines) <= _holds(room, LANDED_PITCH, ink) else LANDED_TIGHT
+            x = -hw + LANDED_INSET if side == "l" else hw - LANDED_INSET
+            for j, line in enumerate(lines):
+                if end == "foot":  # Newest at the bottom, on the foot's margin.
+                    y = bottom - LANDED_END - ink / 2.0 - pitch * (len(lines) - 1 - j)
+                else:  # Hung from the top's margin, oldest first, so the newest is at the bottom here too.
+                    y = top + LANDED_END + ink / 2.0 + pitch * j
+                if line.y is None:  # New: it waits at its place while its stack glides, then fades in.
+                    line.y, line.shown = y, now + LANDED_SETTLE
+                line.y += (y - line.y) * e
+                if now < line.at:
                     continue
                 # 0.7 of a name's brightness at mid depth, so a landed line never competes with a live body's name.
                 a = 0.7 * NAME_MID * smooth((now - max(line.at, line.shown)) / 0.5)
-                if line.gone is not None:
-                    a *= 1.0 - smooth((now - line.gone) / 0.5)
+                for t in (line.gone, line.folded):
+                    if t is not None:
+                        a *= 1.0 - smooth((now - t) / 0.5)
                 if a > 0.01:
-                    out.append((f"{line.name} \u00b7 {_ago(now - line.at)}", -hw + 24.0 if col == 0 else hw - 24.0,
-                                line.y, a, now - max(line.at, line.shown), "l" if col == 0 else "r"))
+                    out.append((line, x, side, a, now - max(line.at, line.shown)))
         return out
 
-    def _columns(self):
-        """The landed lines in each column, oldest first."""
-        cols = ([], [])
-        for line in sorted(self.landed.values(), key=lambda o: o.at):
-            cols[line.col].append(line)
-        return cols
+    def landed_parts(self, now):
+        """API: (text, x, centre y, alpha, reveal seconds, anchor, cut) per part of the companion stage's landed lines
+        (see _landed_layout), in the stage's small caps at LANDED_SCALE, quiet. Each line gives two parts: its name,
+        its ink starting at x ("l"), and then its age ("\u00b7 4 min ago"), its ink starting at x ("l", in a left stack)
+        or ending at x ("r", in a right one), LANDED_SEP after the name. cut: the px of a name's ink that show, the
+        last NAME_FADE of them fading out as a cut name's do, or None. An age has its own alpha and is never cut. The
+        fold is one part, flush with its stack, never cut."""
+        out = []
+        for line, x, side, a, reveal in self._landed_layout(now):
+            if line is self.fold:
+                out.append((line.name, x, line.y, a, reveal, side, None))
+                continue
+            if line.w is None:
+                self._fit(line)
+            age = f"\u00b7 {_ago(now - line.at)}"
+            name_w = line.nw if line.cut is None else line.cut
+            if side == "l":
+                out += [(line.name, x, line.y, a, reveal, "l", line.cut),
+                        (age, x + name_w + LANDED_SEP, line.y, a, reveal, "l", None)]
+            else:
+                start = x - LANDED_SCALE * self.measure_label(age) - LANDED_SEP - name_w
+                out += [(line.name, start, line.y, a, reveal, "l", line.cut), (age, x, line.y, a, reveal, "r", None)]
+        return out
 
-    def _pitch(self, n):
-        """A column's line pitch: LANDED_PITCH, closer only when its n lines would pass the stage's top margin."""
-        hw, top, bottom = self.stage.box
-        return LANDED_PITCH if n < 2 else min(LANDED_PITCH, (bottom - 32.0 - top - 24.0 - 7.0) / (n - 1))
+    def landed_lines(self, now):
+        """API, deprecated: kept until the overlay draws landed_parts. (text, x, centre y, alpha, reveal seconds,
+        anchor) per landed line, whole (a long name passes LANDED_WIDE: landed_parts cuts it), and the fold."""
+        out = []
+        for line, x, side, a, reveal in self._landed_layout(now):
+            if line is not self.fold and line.w is None:
+                self._fit(line)
+            text = line.name if line is self.fold else f"{line.name} \u00b7 {_ago(now - line.at)}"
+            out.append((text, x, line.y, a, reveal, side))
+        return out
+
+    def _fit(self, line):
+        """A landed line's measures: its name's width (nw) and its cut, so the name and an hour's age ("88 min ago")
+        fit LANDED_WIDE (the age stays whole); and its whole line's width (w), which a new lettering clears."""
+        age = LANDED_SCALE * self.measure_label("\u00b7 88 min ago")
+        line.nw = LANDED_SCALE * self.measure_label(line.name)
+        room = LANDED_WIDE - age - LANDED_SEP
+        line.cut = room if line.nw > room else None
+        line.w = line.nw + LANDED_SEP + age
 
     def landed_boxes(self):
-        """Each column's box (x0, y0, x1, y1) as it is now and is going, or None: its widest line (as wide as an hour's
-        "88 min ago"), from its highest line to its lowest, 7 px over and under each line's middle."""
+        """Each stack's room, (x0, y0, x1, y1), held from the start whether or not a line shows, so no seat, name or
+        detail line ever depends on how many have landed. Empty on a stage that shows none."""
         st = self.stage
-        if st.box is None or not st.names or st.rings:  # The main overlay draws no landed lines.
-            return (None, None)
+        if st.box is None or not st.names or st.rings:
+            return ()
         hw, top, bottom = st.box
         boxes = []
-        for col, lines in enumerate(self._columns()):
-            if not lines:
-                boxes.append(None)
-                continue
-            for line in lines:
-                if line.w is None:
-                    line.w = LANDED_SCALE * self.measure_label(f"{line.name} \u00b7 88 min ago")
-            w = max(line.w for line in lines)
-            y0 = min(bottom - 32.0 - self._pitch(len(lines)) * (len(lines) - 1),
-                     min(line.y for line in lines if line.y is not None) if any(l.y is not None for l in lines) else 1e9)
-            x0 = -hw + 24.0 if col == 0 else hw - 24.0 - w
-            boxes.append((round(x0), round(y0 - 7.0), round(x0 + w), round(bottom - 32.0 + 7.0)))
+        for side, end, room in LANDED_STACKS:
+            x0 = -hw + LANDED_INSET if side == "l" else hw - LANDED_INSET - LANDED_WIDE
+            y0 = bottom - LANDED_END - room if end == "foot" else top + LANDED_END
+            boxes.append((x0, y0, x0 + LANDED_WIDE, y0 + room))
         return tuple(boxes)
-
-    def _give(self, shrink, spread):
-        """How far the orbit's left and right halves narrow, 1 (not at all) down to GIVE_MOST, so no body, young or
-        name on them comes within LANDED_GAP of a landed column. Solved only when the columns, the count
-        or a body's reach changes."""
-        boxes = self.landed_boxes()
-        live = [b for b in self.bodies.values() if b.finish_at is None]
-        key = (boxes, round(shrink, 3), round(spread, 3), tuple(
-            (min(b.full, self.stage.name_room / 2.0), len(b.young), b.asking_at is not None and b.answered_at is None)
-            for b in live))
-        if key != self._give_key:
-            self._give_key = key
-            self._give_want = tuple(self._give_side(side, box, shrink, spread, live) for side, box in enumerate(boxes))
-        return self._give_want
-
-    def _give_side(self, side, box, shrink, spread, live):
-        if box is None or not live:
-            return 1.0
-        st, ns = self.stage, self.stage.name_scale
-        x0, y0, x1, y1 = box[0] - LANDED_GAP, box[1] - LANDED_GAP, box[2] + LANDED_GAP, box[3] + LANDED_GAP
-        big = st.size * shrink * 1.16  # A body's size in front, its largest: each reach is taken at that size.
-        reach_ = []
-        for b in live:
-            out, up = trail_reach(b.plan, len(b.young), big)  # Its trail reaches further out than its asking row.
-            inner = max(min(b.full, st.name_room / 2.0), reach(b.plan) * big)
-            reach_.append((inner, max(inner, out), max(reach(b.plan) * big, -up), b.low + NAME_GAP + 14.0 * ns))
-
-        def clear(f):
-            sides = (f, 1.0) if side == 0 else (1.0, f)
-            for i in range(48):
-                x, y, z = st.at(TAU * i / 48, spread, sides)
-                if (x < 0.0) != (side == 0):
-                    continue
-                for inner, outer, up, low in reach_:
-                    bx0, bx1 = (x - outer, x + inner) if x < 0.0 else (x - inner, x + outer)
-                    if bx0 < x1 and x0 < bx1 and y - up < y1 and y0 < y + low:
-                        return False
-            return True
-
-        if clear(1.0):
-            return 1.0
-        if not clear(GIVE_MOST):
-            return GIVE_MOST
-        lo, hi = GIVE_MOST, 1.0
-        for _ in range(7):
-            mid = (lo + hi) / 2.0
-            lo, hi = (mid, hi) if clear(mid) else (lo, mid)
-        return lo
 
     def hover(self, tid):
         """The body under the pointer (its tid), or None."""
@@ -2098,7 +2126,7 @@ class Familiars:
         how long it has run, how many subagents, and what it is doing). It grows away from the loop: for a body left of
         the loop it ends under its name's right end, for one right of it it starts under its name's left end, and under
         the loop it is centred. It wraps between words at DETAIL_WIDE onto a second line, keeps 24 px inside the stage,
-        keeps 16 px off the loop's box, the "LAST ANSWER" hint and the landed columns, and slides toward the loop only
+        keeps 16 px off the loop's box, the "LAST ANSWER" hint and the landed stacks, and slides toward the loop only
         when the stage's edge leaves it no room. It drops words from its end rather than meet any of those or a
         neighbour's name or body, and shows nothing if even its first word would. x is a line's right end ("r"), left end ("l") or middle ("c"); y is
         a centred line's top, or a left or right anchored line's middle."""
@@ -2122,7 +2150,7 @@ class Familiars:
             hx, hy0, hy1 = st.hint
             others.append((-hx - 16.0, self.loop_y + hy0 - 16.0, hx + 16.0, self.loop_y + hy1 + 16.0))
         others += [(c[0] - LANDED_GAP, c[1] - LANDED_GAP, c[2] + LANDED_GAP, c[3] + LANDED_GAP)
-                   for c in self.landed_boxes() if c]  # The landed columns, and 16 px.
+                   for c in self.landed_boxes() if c]  # The landed stacks, and 16 px.
         g = 8.0 * ns  # Every body, young, hair and name: 8 px at name scale 1.
         for o in self.bodies.values():
             if o.last is None:
@@ -2131,10 +2159,8 @@ class Familiars:
                                                                                 if yg.slot is not None) if y0]
             if o is not b:
                 ox, oy = o.last[0], o.last[1]
-                m1 = o.mats()[1]  # Its disc and rings as they lie, wide and flat; its moonlets have boxes of their own.
-                h = max([1.0] + [rr * math.hypot(m1[3], m1[5]) for rr in o.spec.ring_r]) * o.last[3] + g
-                r = reach(o.plan) * o.last[3] + g
-                others.append((ox - r, oy - h, ox + r, oy + h))  # Its body.
+                r = reach(o.plan) * o.last[3] + DETAIL_BODY
+                others.append((ox - r, oy - r, ox + r, oy + r))  # Its body: its reach all round, and DETAIL_BODY.
                 if o.name_a > 0.01:
                     ot = oy + o.low + NAME_GAP
                     ox0, ox1 = o.name_span(ox)
@@ -2257,9 +2283,9 @@ class Familiars:
         if cut:  # A cut name's detail comes in once its name has gone: one at a time on the same line.
             alpha *= max(0.0, 2.0 * b.swap - 1.0)
         y_top, y_bot = -1e9, 1e9
-        if st.box is not None:  # Inside the window, EDGE_CLEAR from its top and its foot.
+        if st.box is not None:  # Inside the window, EDGE_CLEAR from its top and its foot (DETAIL_FOOT on the stage).
             y_top = st.box[1] + EDGE_CLEAR
-            y_bot = (st.box[1] + self.needed_height() if st.rings else st.box[2]) - EDGE_CLEAR
+            y_bot = st.box[1] + self.needed_height() - EDGE_CLEAR if st.rings else st.box[2] - DETAIL_FOOT
         clear = lx + 16.0 + 4.0  # A block slid off the loop's side: the loop's 16 px, and a line's own 4.
         above = y - reach(b.plan) * b.last[3] - g - 2.0 - 13.0 * ns  # The last line's top, above its own body.
         # What it shows, most first: the whole name, the model line and what it does; without what it does; the whole
@@ -2313,6 +2339,8 @@ class Familiars:
 
 
 DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
+DETAIL_BODY = 6.0  # A detail line's least gap to another body's reach, at any scale.
+DETAIL_FOOT = 12.0  # A detail line's least gap to the stage's foot: under the lowest name a cut word's two lines fit.
 
 
 def _balanced(text, room, measure, most=2, got=None):
@@ -2402,20 +2430,35 @@ def _ago(seconds, short=False):
     return text if short else text + " ago"
 
 
+def _holds(room, pitch, ink):
+    """How many landed lines a stack room px high holds at pitch, each ink px high."""
+    return 1 + int((room - ink) // pitch)
+
+
 class Landed:
-    """A landed flight's line: its name, when it landed, its column (0 left, 1 right), its middle's y as it eases, when
-    it first showed, when it began to leave, and its column's width for it."""
-    __slots__ = ("name", "at", "col", "y", "shown", "gone", "w")
+    """A landed flight's line: its name, when it landed, its stack (an index in LANDED_STACKS), its middle's y as it
+    eases, when it first showed, when it began to leave, when it folded, and its measures (see _fit)."""
+    __slots__ = ("name", "at", "stack", "y", "shown", "gone", "folded", "w", "nw", "cut")
 
-    def __init__(self, name, at, col):
-        self.name, self.at, self.col, self.y, self.shown, self.gone, self.w = name, at, col, None, None, None, None
+    def __init__(self, name, at):
+        self.name, self.at = name, at
+        self.stack = self.y = self.shown = self.gone = self.folded = self.w = self.nw = self.cut = None
 
 
-LANDED_GAP = 16.0  # The least gap from a landed column to any body, young, name or detail line.
-# API: landed lines are lettered at LANDED_SCALE of a label's size on the stage, LANDED_PITCH px apart, so twenty and
-# more fit beside six bodies.
-LANDED_SCALE, LANDED_PITCH = 0.75, 12.0
-GIVE_MOST = 0.37  # The narrowest an orbit's half gets for landed lines: its end still clears the loop by 20 px.
+LANDED_GAP = 16.0  # The least gap from a landed stack's room to any body, young, name or detail line.
+# API: landed lines are lettered at LANDED_SCALE of a label's size on the stage, in short stacks in the stage's free
+# corners. The tilted orbit leaves two free: the lower left and the upper right (names reach the lower right, and
+# bodies the upper left). Each stack's room is held from the start: LANDED_WIDE wide, LANDED_INSET in from the side
+# and LANDED_END from the foot or the top, and as high as the ink beside it allows with LANDED_GAP to spare, measured
+# over 1 to 15 threads with 0, 2 or 4 moons a world and long names. Each holds 4 lines at LANDED_PITCH and 5 at
+# LANDED_TIGHT: so 8 lines show at full pitch, 9 and 10 at the closed one. Past LANDED_SHOWN the oldest fold into one
+# line ("6 earlier") at the top of the foot stack. (A line lives 30 minutes in the feed; a busy half hour gives 15.)
+LANDED_SCALE, LANDED_PITCH, LANDED_TIGHT, LANDED_INK = 0.75, 12.0, 8.0, 8.25  # LANDED_INK: its height at name scale 1.
+LANDED_WIDE, LANDED_INSET, LANDED_END = 115.0, 24.0, 12.0
+LANDED_STACKS = (("l", "foot", 44.0), ("r", "top", 46.0))  # (side, end, room px high); the foot stacks fill first.
+LANDED_SHOWN, LANDED_SEP = 10, 3.0  # The most entries that show, the fold one of them; the px from a name to its age.
+LANDED_GLIDE = 0.35  # The glide's time constant in s as a stack moves.
+LANDED_SETTLE = 1.0  # Seconds a new line waits while its stack glides, before it fades in.
 
 
 UNWIND, FLIGHT, SETTLE = 0.0, THIN, 0.2  # API: a landed planet thins over FLIGHT s from finish_at; nothing pours.
@@ -2424,6 +2467,9 @@ QUIET = 0.8  # The other planets' light while one asks.
 ASK_BREATH, ASK_RISE, ASK_LOW, ASK_HIGH = 2.0, 0.6, 0.55, 1.35  # An asking planet's breath: period, first rise, range.
 SEAT_WAIT = 1.5  # Seconds a newborn waits for a clear place at most: then it condenses at its seat regardless, as a
 # thread must always show.
+SEAT_CLEAR = 0.7  # A seat angle per unit of body size over orbit width (count_scale): two bodies this far apart on
+# the stage's orbit keep 2 px between their discs and rings all the way round. Measured over the widest worlds: 0.552
+# rad at 6 threads, 0.472 at 9, 0.399 at 12 to 15 (0.65 to 0.66 of size over width). An even share always holds it.
 GLIDE = 1.8  # Seconds a body takes to glide to a new seat, on an ease in and out with no overshoot.
 NAME_OUT = 0.25  # Seconds a name takes to fade out before its body glides, and back in once it rests.
 FLARE = 0.2  # Seconds the limb rises to 1.3 times on a pulse's side as it leaves.

@@ -104,7 +104,9 @@ class Camera:
         names = [n + ("name",) for n in flock.names(now)] if flock else []
         cuts = list(flock.name_cuts) if flock else []
         if flock:
-            names += [n + ("landed",) for n in flock.landed_lines(now)]
+            parts = flock.landed_parts(now)
+            names += [p[:6] + ("landed",) for p in parts]
+            cuts += [p[6] for p in parts]
             names += [n + ("label",) for n in flock.details(now)]
         names += [n + ("label",) for n in extra_names]
         cuts += [None] * (len(names) - len(cuts))
@@ -573,17 +575,20 @@ def long_flock(stage, n, measure=None, short=False):
     return flock
 
 
-def long_room(stage, n, seconds=8.0):
+def long_room(stage, n, seconds=8.0, landed=0):
     """Over a run of n threads with long names: how many settled bodies ever lack a shown name, the most a shown name
     passes its room by, the least gap from a shown name or a body's grain to the loop or the hint, the least gap
-    between shown names, and the most a body is pulled in from its seat beyond what short names give."""
+    between shown names, and the most a body is pulled in from its seat beyond what short names give. landed: that
+    many landed lines beside them, and the least gap from a shown name to a landed stack (LANDED_GAP)."""
     st = stage
     lx, ly = fm.LOOP_BOX
     keep = [(-lx, -ly, lx, ly)] + ([(-st.hint[0], st.hint[1], st.hint[0], st.hint[2])] if st.hint else [])
-    worst = {"unnamed": 0, "over": -1e9, "loop": 1e9, "names": 1e9, "row": 1e9, "pull": 0.0}
+    worst = {"unnamed": 0, "over": -1e9, "loop": 1e9, "names": 1e9, "row": 1e9, "pull": 0.0, "landed": 1e9}
     pulls = []
     for short in (False, True):
         flock = long_flock(stage, n, short=short)
+        for k in range(landed):
+            flock.land(f"l{k}", LANDED_NAMES[k % len(LANDED_NAMES)], -900.0 + 60.0 * k)
         pull = 0.0
         for f in range(-120, round(seconds * FPS)):
             now = f / FPS
@@ -602,6 +607,7 @@ def long_room(stage, n, seconds=8.0):
                 worst["over"] = max(worst["over"], x1 - x0 - st.name_room)
                 box = (x0, top, x1, top + 14.0 * st.name_scale)
                 worst["loop"] = min([worst["loop"]] + [fm._gap(box, k) for k in keep])
+                worst["landed"] = min([worst["landed"]] + [fm._gap(box, c) for c in flock.landed_boxes() if c])
                 worst["names"] = min([worst["names"]] + [fm._gap(box, o) for o in boxes])
                 worst["row"] = min([worst["row"]] + [max(o[0] - box[2], box[0] - o[2]) for o in boxes
                                                       if o[1] < box[3] and box[1] < o[3]])  # Names on one row.
@@ -619,7 +625,7 @@ def long_room(stage, n, seconds=8.0):
 
 def detail_room(stage, n):
     """Hover each body of n long-named threads in turn: the least gap from any detail line's box to another body's or
-    any young's grains and hair, another name, the loop, the hint and the landed columns; and how many showed none."""
+    any young's grains and hair, another name, the loop, the hint and the landed stacks; and how many showed none."""
     st, ns = stage, stage.name_scale
     lx, ly = fm.LOOP_BOX
     keep = [(-lx, -ly, lx, ly)] + ([(-st.hint[0], st.hint[1], st.hint[0], st.hint[2])] if st.hint else [])
@@ -707,9 +713,9 @@ def landed_flock(n, start=-8.0):
 
 
 def landed_room(n=20, seconds=120.0):
-    """20 landed lines beside six live bodies over a whole lap, each body hovered in turn: the least gap from any shown
-    landed line to any lit grain, body name or detail line, and between lines, every other frame; and how many lines
-    show at the end. One line leaves half way."""
+    """n landed lines beside six live bodies over a whole lap, each body hovered in turn: the least gap from any shown
+    landed part to any lit grain, body name or detail line, and between lines, every other frame; how many lines show
+    at the end; and whether those lines and the fold's count add up to the lines landed. One line leaves half way."""
     flock = landed_flock(n)
     st, ns = flock.stage, flock.stage.name_scale
     tids = list(flock.bodies)
@@ -725,18 +731,19 @@ def landed_room(n=20, seconds=120.0):
         flock.hover(tids[max(0, f) // 600 % len(tids)])
         flock.step(now)
         rows = flock.rows(now)
-        lines = flock.landed_lines(now)
+        parts = flock.landed_parts(now)
         if f < 0 or f % 2:
             continue
         boxes = []
-        for text, x, y, a, _, anchor in lines:
-            w = fm.LANDED_SCALE * flock.measure_label(text)
+        for text, x, y, a, _, anchor, cut in parts:
+            w, h = fm.LANDED_SCALE * flock.measure_label(text), fm.LANDED_INK * ns / 2.0  # Its ink.
+            w = w if cut is None else cut
             x0 = x if anchor == "l" else x - w
-            boxes.append((x0, y - 5.0, x0 + w, y + 5.0))
+            boxes.append((x0, y - h, x0 + w, y + h))
         if not boxes:
             continue
-        for i, a in enumerate(boxes):
-            worst = min([worst] + [fm._gap(a, b) for b in boxes[i + 1:]])
+        for i, a in enumerate(boxes):  # A line's name and age share its row.
+            worst = min([worst] + [fm._gap(a, b) for b in boxes[i + 1:] if abs(a[1] - b[1]) > 0.5])
         others = []
         for name, x0, top, x1, a in shown_names(flock, now):
             others.append((x0, top, x1, top + 14.0 * ns))
@@ -756,8 +763,10 @@ def landed_room(n=20, seconds=120.0):
                 near = [o for o in others if fm._gap(o, around) < 0.0]
                 for b in col:
                     worst = min([worst] + [fm._gap(b, o) for o in near])
-    shown = sum(1 for line in lines if line[3] > 0.5)
-    return worst, shown
+    names = [p for p in parts if p[3] > 0.5 and not p[0].startswith("\u00b7")]
+    folded = int(flock.fold.name.split()[0]) if flock.fold is not None and flock.fold.gone is None else 0
+    shown = len(names) - (folded > 0)
+    return worst, shown, shown + folded == sum(1 for o in flock.landed.values() if o.gone is None)
 
 
 def _page(panels, path, width):
@@ -804,7 +813,7 @@ def landed_still(out):
         img = cam.frame(sc, flock, t)
         cam.close()
         panels.append((f"{n} landed lines beside six bodies on the companion stage ({W} x {H}): every line shows, "
-                       f"the orbit's halves give way ({flock.sides[0]:.2f} left, {flock.sides[1]:.2f} right)", img))
+                       "in the free corners' stacks", img))
     _page(panels, os.path.join(out, "v4-landed.png"), W)
 
 
@@ -1392,43 +1401,185 @@ def clips(out):
           os.path.join(out, "strip-ask.png"), 4 * MAIN_W + 3 * 8 + 24)
 
 
+def body_shapes(b):
+    """b's body as drawn on its last frame, without its moons: its disc, and its outermost ring's ellipse, each as
+    (cx, cy, a, b, c, d), the outline (cx + a cos t + b sin t, cy + c cos t + d sin t)."""
+    x, y, _, s = b.last[:4]
+    out = [(x, y, s, 0.0, 0.0, s)]
+    if b.spec.ring_r:
+        m1, rr = b.mats()[1], max(b.spec.ring_r) * s
+        out.append((x, y, m1[0] * rr, m1[2] * rr, m1[3] * rr, m1[5] * rr))
+    return out
+
+
+def _outline(e, k=48):
+    cx, cy, a, b, c, d = e
+    return [(cx + a * math.cos(fm.TAU * i / k) + b * math.sin(fm.TAU * i / k),
+             cy + c * math.cos(fm.TAU * i / k) + d * math.sin(fm.TAU * i / k)) for i in range(k)]
+
+
+def _inside(e, px, py):
+    cx, cy, a, b, c, d = e
+    det = a * d - b * c
+    u, v = (d * (px - cx) - b * (py - cy)) / det, (a * (py - cy) - c * (px - cx)) / det
+    return u * u + v * v <= 1.0
+
+
+def body_gap(p, q):
+    """The least gap in px between two bodies' shapes (see body_shapes) on screen, up to 10; -1 where they overlap."""
+    best = 10.0
+    for e in body_shapes(p):
+        for f in body_shapes(q):
+            reach = math.sqrt(sum(v * v for v in e[2:])) + math.sqrt(sum(v * v for v in f[2:]))
+            if math.hypot(e[0] - f[0], e[1] - f[1]) - reach > best:
+                continue
+            oe, of = _outline(e), _outline(f)
+            if any(_inside(f, *pt) for pt in oe) or any(_inside(e, *pt) for pt in of):
+                return -1.0
+            best = min(best, min(math.hypot(ax - bx, ay - by) for ax, ay in oe for bx, by in of))
+    return best
+
+
+def box_meets_body(box, b):
+    """Whether a box (x0, y0, x1, y1) meets b's body (see body_shapes)."""
+    x0, y0, x1, y1 = box
+    for e in body_shapes(b):
+        if any(x0 <= px <= x1 and y0 <= py <= y1 for px, py in _outline(e)) or any(
+                _inside(e, px, py) for px in (x0, x1) for py in (y0, y1)):
+            return True
+    return False
+
+
+def landing_seats_check():
+    """12b: a landing moves nothing on the stage. Two runs of six threads with moons, the same but for landed lines:
+    in one, an unrelated id lands first, then a seated thread finishes and lands, and more land until twenty have; in
+    the other the thread only finishes. Every body, the lander as it thins too, keeps the same place in both runs,
+    at the first line and at the twentieth."""
+    runs = [layout_flock(6, fm.COMPANION) for _ in range(2)]
+    worst, at = 0.0, None
+    for f in range(round(-2.0 * FPS), round(24.0 * FPS)):
+        now = f / FPS
+        for k, flock in enumerate(runs):
+            if abs(now - 2.0) < 0.5 / FPS:
+                flock.finish("t5", now)
+            if k == 0:
+                if abs(now - 1.0) < 0.5 / FPS:
+                    flock.land("other", "A thread that landed earlier", now)
+                if abs(now - 2.0) < 0.5 / FPS:
+                    flock.land("t5", "Pi Agent", now)
+                for j in range(18):  # Then one a second, up to twenty lines.
+                    if abs(now - (4.0 + j)) < 0.5 / FPS:
+                        flock.land(f"l{j}", LANDED_NAMES[j], now)
+            flock.step(now)
+            flock.rows(now)
+            flock.names(now)
+            flock.landed_lines(now)
+        for tid, b in runs[0].bodies.items():
+            o = runs[1].bodies.get(tid)
+            if b.last is not None and o is not None and o.last is not None:
+                d = math.hypot(b.last[0] - o.last[0], b.last[1] - o.last[1])
+                if d > worst:
+                    worst, at = d, (round(now, 2), tid)
+    fold = runs[0].fold
+    shown = sum(1 for line in runs[0].landed_lines(24.0) if line[3] > 0.2) - (fold is not None)
+    shown += int(fold.name.split()[0]) if fold is not None else 0
+    print(f"test 12b: six threads with moons on the stage, a landing of an unrelated id, a finish and twenty lines: "
+          f"{shown} lines show or are counted in the fold (20); the most a body or the lander stands apart from the "
+          f"same run with no lines {worst:.2f} px{f' at {at}' if at else ''} (0)")
+    return shown == 20 and worst <= 0.01
+
+
+def visible_case(stage, n, moons):
+    """One case of test 14 (see visible_check): n threads with moons each on stage, the last condensing among the
+    others. A dict: when it first showed lit (None: not within 3 s), whether it waited out SEAT_WAIT, the least body
+    gap (up to 10 px) and when, the newborn's least body gap while it condensed, the least gap between names and
+    when, and how many frames showed a moon over another world's disc, of how many."""
+    flock = fm.Familiars(stage)
+    for k in range(n):
+        if k == n - 1:
+            for f in range(-60, 0):  # The others settle first.
+                flock.step(f / 30)
+                flock.rows(f / 30)
+        tid = f"oak/t{k}"
+        at = -3.0 if k < n - 1 else 0.0
+        b = flock.add(tid, LAYOUT[k][0], LAYOUT[k][1], at, origin=(0.0, 0.0) if k == n - 1 else None)
+        for c in range(moons):
+            flock.spawn(tid, f"{tid}c{c}", at)
+    out = {"seen": None, "body": (10.0, None), "born": 10.0, "names": (1e9, None), "crossed": 0, "frames": 0}
+    run = 3.0 + (fm.TAU / n / fm.ORBIT if stage is fm.COMPANION and n > 1 else 3.0)  # One seat's turn.
+    times = [f / 30 for f in range(0, 91)] + [3.0 + f / 5 for f in range(1, round((run - 3.0) * 5) + 1)]
+    for now in times:
+        flock.step(now)
+        flock.rows(now)
+        if out["seen"] is None and b.last is not None and any(b.last[4][i] > 0.05 for i in range(2, len(b.last[4]), 11)):
+            out["seen"] = now
+        # The newborn once it condenses: while it waits for its place its birth moves with the clock and it draws
+        # nothing.
+        live = [o for o in flock.bodies.values() if o.last is not None and (o is not b or now > b.born)]
+        out["frames"] += 1
+        for i, p in enumerate(live):
+            for q in live[i + 1:]:
+                g = body_gap(p, q)
+                if b in (p, q) and now < b.born + fm.CONDENSE:
+                    out["born"] = min(out["born"], g)
+                if g < out["body"][0]:
+                    out["body"] = (g, (round(now, 2), p.tid, q.tid))
+        shown = [(name, (x0, top, x1, top + 14.0 * stage.name_scale)) for name, x0, top, x1, a in shown_names(flock, now)
+                 if a > 0.01]
+        for i, (pn, p) in enumerate(shown):
+            for qn, q in shown[i + 1:]:
+                g = fm._gap(p, q)
+                if g < out["names"][0]:
+                    out["names"] = (g, (round(now, 2), pn, qn))
+        if moons and any(math.hypot(y.at[0] - o.last[0], y.at[1] - o.last[1]) < o.last[3] + y.at[3]
+                         for p in live for y in p.young if y.at and y.slot is not None and y.gone is None
+                         for o in live if o is not p):
+            out["crossed"] += 1
+    out["waited"] = b.born - b.joined >= fm.SEAT_WAIT - 0.05
+    return out
+
+
 def visible_check():
-    """14: every thread shows: for 1 to 15 threads on the main overlay and the stage, each with 0, 2 or 4 moons, the
-    last to join has a lit body within 3 s. Returns the cases that failed."""
-    bad, slow, capped = [], 0.0, []
+    """14: every thread shows, and no two bodies meet: for 1 to 15 threads on the main overlay and the stage, each with
+    0, 2 or 4 moons, the last to join condenses among the others. It has a lit body within 3 s, and is never placed on
+    top of another body. Then, over the run (on the stage, as far round the orbit as one seat's turn), no two bodies
+    (disc and rings, not the moons' orbit) come within 2 px at one moment, no two names meet, and a moon that passes
+    over another world's disc is counted. Returns whether every hard bar held."""
+    bad, slow, capped, close, met, born_on, crossed, frames = [], 0.0, [], {}, {}, [], {}, 0
+    least, least_names, least_born = 10.0, 1e9, 10.0
     for stage in (fm.OVERLAY, fm.COMPANION):
+        where = "main" if stage is fm.OVERLAY else "stage"
         for moons in (0, 2, 4):
             for n in range(1, 16):
-                flock = fm.Familiars(stage)
-                for k in range(n):
-                    if k == n - 1:
-                        for f in range(-60, 0):  # The others settle first.
-                            flock.step(f / 30)
-                            flock.rows(f / 30)
-                    tid = f"oak/t{k}"
-                    at = -3.0 if k < n - 1 else 0.0
-                    b = flock.add(tid, LAYOUT[k][0], LAYOUT[k][1], at, origin=(0.0, 0.0) if k == n - 1 else None)
-                    for c in range(moons):
-                        flock.spawn(tid, f"{tid}c{c}", at)
-                seen = None
-                for f in range(0, 91):
-                    flock.step(f / 30)
-                    flock.rows(f / 30)
-                    if b.last is not None and any(b.last[4][i] > 0.05 for i in range(2, len(b.last[4]), 11)):
-                        seen = f / 30
-                        break
-                if seen is None:
-                    bad.append(("main" if stage is fm.OVERLAY else "stage", n, moons))
+                c = visible_case(stage, n, moons)
+                case = (where, n, moons)
+                frames += c["frames"]
+                least, least_born, least_names = min(least, c["body"][0]), min(least_born, c["born"]), min(
+                    least_names, c["names"][0])
+                if c["body"][0] < 2.0:
+                    close[case] = (round(c["body"][0], 1), c["body"][1])
+                if c["born"] < 0.0:
+                    born_on.append(case)
+                if c["names"][0] <= 0.0:
+                    met[case] = (round(c["names"][0], 1), c["names"][1])
+                if c["crossed"]:
+                    crossed[case] = c["crossed"]
+                if c["seen"] is None:
+                    bad.append(case)
                 else:
-                    slow = max(slow, seen)
-                    if b.born - b.joined >= fm.SEAT_WAIT - 0.05:  # It found no clear place and took its seat anyway.
-                        capped.append(("main" if stage is fm.OVERLAY else "stage", n, moons))
+                    slow = max(slow, c["seen"])
+                    if c["waited"]:  # It found no clear place and took its seat anyway.
+                        capped.append(case)
     print(f"test 14: 1 to 15 threads, 0, 2 and 4 moons each, main overlay and stage: {len(bad)} of 90 newborns without "
           f"a lit body within 3 s (0); the slowest showed after {slow:.2f} s; {len(capped)} took their seat after the "
           f"{fm.SEAT_WAIT} s wait with no clear place" + (f" {capped}" if capped else "") +
           (f"; failed: {bad}" if bad else ""))
-    return not bad
-
+    print(f"test 14: least gap between two bodies (disc and rings) at one moment {least:.1f} px (2), under 2 px in "
+          f"{len(close)} cases {sorted(close.items())}; a newborn's least gap while it condenses {least_born:.1f} px "
+          f"(0), on top of a body in {len(born_on)} cases; least gap between names {least_names:.1f} px (0), "
+          f"{len(met)} cases where two met {sorted(met.items())}; a moon over another world's disc in "
+          f"{sum(crossed.values())} of {frames} frames, {sorted(crossed.items())}")
+    return not bad and not close and not born_on and not met
 
 def probe(out):
     """The loop's rest grains against a probe row of brightness 1.0: their brightest pixels, as a ratio."""
@@ -1780,10 +1931,12 @@ def check(timed=True):
         print(f"detail line on the {where}: {shown} lines shown; least room inside the 24 px margin, the "
               f"{fm.DETAIL_WIDE:.0f} px width and clear of the loop and hint {worst:.3f} px")
         ok &= worst >= -0.01 and shown > 0  # A line may touch its margin exactly.
-    gap, shown = landed_room()
-    print(f"landed lines on the stage: {shown} of 19 show beside six bodies; least gap from a line to a grain, name, "
-          f"detail line or another line {gap:.1f} px")
-    ok &= shown == 19 and gap > 0.0
+    for n in (11, 20, 40):
+        gap, shown, honest = landed_room(n)
+        print(f"landed lines on the stage: {n} land and one leaves; {shown} show beside six bodies, and with the fold's "
+              f"count they {'add up' if honest else 'DO NOT add up'} to the {n - 1} landed; least gap from a line to a "
+              f"grain, name, detail line or another line {gap:.1f} px")
+        ok &= honest and gap > 0.0
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (3, 6, 10):
             c = condense_check(stage, n)
@@ -1792,7 +1945,10 @@ def check(timed=True):
                   f"centre (1.0 or more: no ball); farthest {c['far']:.2f} R (3.0); settled at limb {c['limb']:.2f} s, "
                   f"bands {c['bands']:.2f} s, rings {c['rings']:.2f} s, moonlets {c['moons']:.2f} s; its name's most "
                   f"alpha before it settles {c['leak']:.3f} (0); least gap to another planet's system {c['gap']:.1f} px")
-            ok &= c["first"] >= 1.0 and c["far"] <= 3.01 and c["leak"] == 0.0 and c["gap"] > 0.0
+            # Its whole system's box clear of the others' only where the stage can hold every box apart: always on
+            # the main overlay's seats, and on the stage's orbit up to 4 threads (its moons give it the orbit box).
+            ok &= c["first"] >= 1.0 and c["far"] <= 3.01 and c["leak"] == 0.0 and (
+                c["gap"] > 0.0 or stage is fm.COMPANION and n > 4)
             ok &= c["limb"] <= c["bands"] <= c["rings"] <= c["moons"] <= 1.6 + fm.MOON_CONDENSE
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (6, 10):
@@ -1804,6 +1960,12 @@ def check(timed=True):
                   f"pulled in {w['pull']:.1f} px more than with short names")
             ok &= w["unnamed"] == 0 and w["over"] <= 0.01 and w["loop"] > 0.0 and w["names"] > 0.0 and w["pull"] <= 0.5
             ok &= w["row"] >= fm.NAME_SPACE * stage.name_scale - 0.5
+    for n in (6, 10):  # A name never runs into a landed line: it ends LANDED_GAP short of the columns.
+        w = long_room(fm.COMPANION, n, landed=12)
+        print(f"long names beside 12 landed lines on the stage at {n} threads: {w['unnamed']} settled bodies without a "
+              f"name; least gap from a name to a landed stack {w['landed']:.1f} px ({fm.LANDED_GAP:.0f}); between "
+              f"names {w['names']:.1f} px")
+        ok &= w["unnamed"] == 0 and w["landed"] >= fm.LANDED_GAP - 0.5 and w["names"] > 0.0
     for stage in (fm.OVERLAY, fm.COMPANION):  # Hovered, a cut name gives way to its detail; an uncut one stays.
         for short in (False, True):
             flock = long_flock(stage, 6, short=short)
@@ -1820,15 +1982,44 @@ def check(timed=True):
             lines = flock.details(now)
             first = lines[0][2] - (4.0 * ns if lines and lines[0][5] != "c" else 0.0) if lines else None
             top = b.last[1] + b.low + fm.NAME_GAP
+            want = 16.0 * ns if short else 0.0  # A whole name's detail goes under it; a cut name's takes its place.
             where = "stage" if stage is fm.COMPANION else "main overlay"
-            if short:
-                print(f"hover on the {where}, whole name: name alpha {mine[0] if mine else 0.0:.2f}, detail "
-                      f"{first - top if first is not None else float('nan'):.1f} px under the name's top (16 x scale)")
-                ok &= bool(mine) and mine[0] > 0.2 and first is not None and abs(first - top - 16.0 * ns) <= 1.0
+            # Its place is that one, or, when that is blocked, above its own body: next to it, and over no other body,
+            # young or name. Blocked as details() keeps off them: each grown by 8 px at name scale 1. With no room
+            # anywhere it shows nothing and its name stays lit (the builder's hover survey bounds how often).
+            if not lines:
+                place, fit = "none, its name lit", bool(mine) and mine[0] > 0.2
+            elif abs(first - top - want) <= 1.0:
+                place, fit = "its own", True
             else:
-                print(f"hover on the {where}, cut name: name alpha {mine[0] if mine else 0.0:.2f} (0), detail's first "
-                      f"line {first - top if first is not None else float('nan'):.1f} px from the name's top (0)")
-                ok &= not mine and first is not None and abs(first - top) <= 1.0
+                r, g = fm.reach(b.plan) * b.last[3], 8.0 * ns
+                block = []
+                for text, x, yy, _, _, anchor in lines:
+                    w = flock.measure_label(text)
+                    x0 = x - w if anchor == "r" else x if anchor == "l" else x - w / 2.0
+                    t = yy - (4.0 * ns if anchor != "c" else 0.0)
+                    block.append((x0, t, x0 + w, t + 11.0 * ns))
+                bodies = [(o.last[0] - fm.reach(o.plan) * o.last[3], o.last[1] - fm.reach(o.plan) * o.last[3],
+                           o.last[0] + fm.reach(o.plan) * o.last[3], o.last[1] + fm.reach(o.plan) * o.last[3])
+                          for o in flock.bodies.values() if o is not b and o.last is not None]
+                bodies += [yg.box[:4] for o in flock.bodies.values() for yg in o.young if yg.slot is not None and yg.box]
+                names = [(x0, t, x1, t + 14.0 * ns) for name, x0, t, x1, a in shown_names(flock, now)
+                         if a > 0.01 and name != b.shown]
+                grown = [(o[0] - g, o[1] - g, o[2] + g, o[3] + g) for o in bodies + names]
+                below = [(c[0] - 4.0, c[1] - 2.0 + top + want - first, c[2] + 4.0, c[3] + 2.0 * ns + top + want - first)
+                         for c in block]  # A line's box as details() fits it: 4 px each side, 2 over, 13 x scale.
+                blocked = any(fm._gap(c, o) < 0.0 for c in below for o in grown)
+                gap = b.last[1] - r - max(c[3] for c in block)  # Its last line's foot to its own body's top.
+                beside = min(c[0] for c in block) < b.last[0] + r and b.last[0] - r < max(c[2] for c in block)
+                covers = any(fm._gap(c, o) < 0.0 for c in block for o in bodies + names)
+                fit = blocked and 0.0 < gap <= 16.0 and beside and not covers
+                place = (f"above (its own blocked {blocked}, {gap:.1f} px over its own body, beside it {beside}, "
+                         f"over another body, young or name {covers})")
+            print(f"hover on the {where}, {'whole' if short else 'cut'} name: name alpha "
+                  f"{mine[0] if mine else 0.0:.2f}, detail's first line "
+                  f"{first - top if first is not None else float('nan'):.1f} px under the name's top "
+                  f"({want:.1f} at its own place); its place {place}")
+            ok &= fit and (bool(mine) and mine[0] > 0.2 if short or not lines else not mine)
     from flights_capture import NAMES as TITLES  # The builder's invented thread titles, at real length.
     titles = list(TITLES) + [LONG[3], "AntidisestablishmentarianismFloccinaucinihilipilificationism"]
     for stage in (fm.OVERLAY, fm.COMPANION):
@@ -2006,7 +2197,7 @@ if __name__ == "__main__":
     if mode == "check":
         check()
     elif mode == "seats":
-        good = all(seats_check(seed) for seed in (7, 11, 23))
+        good = all([seats_check(seed) for seed in (7, 11, 23)] + [landing_seats_check()])
         print("ok" if good else "FAILED")
         sys.exit(0 if good else 1)
     elif mode == "haze":  # About 40 s.
