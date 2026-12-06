@@ -2099,7 +2099,7 @@ class Familiars:
     def landed_parts(self, now):
         """API: (text, x, centre y, alpha, reveal seconds, anchor, cut) per part of the companion stage's landed lines
         (see _landed_layout), in the stage's small caps at LANDED_SCALE, quiet. Each line gives two parts: its name,
-        its ink starting at x ("l"), and then its age ("\u00b7 4 min ago"), its ink starting at x ("l", in a left stack)
+        its ink starting at x ("l"), and then its age ("\u00b7 4 min"), its ink starting at x ("l", in a left stack)
         or ending at x ("r", in a right one), LANDED_SEP after the name. cut: the px of a name's ink that show, the
         last NAME_FADE of them fading out as a cut name's do, or None. An age has its own alpha and is never cut. The
         fold is one part, flush with its stack, never cut."""
@@ -2110,7 +2110,7 @@ class Familiars:
                 continue
             if line.w is None:
                 self._fit(line)
-            age = f"\u00b7 {_ago(now - line.at)}"
+            age = _landed_age(now - line.at)
             name_w = line.nw if line.cut is None else line.cut
             if side == "l":
                 out += [(line.name, x, line.y, a, reveal, "l", line.cut),
@@ -2127,14 +2127,15 @@ class Familiars:
         for line, x, side, a, reveal in self._landed_layout(now):
             if line is not self.fold and line.w is None:
                 self._fit(line)
-            text = line.name if line is self.fold else f"{line.name} \u00b7 {_ago(now - line.at)}"
+            text = line.name if line is self.fold else f"{line.name} {_landed_age(now - line.at)}"
             out.append((text, x, line.y, a, reveal, side))
         return out
 
     def _fit(self, line):
-        """A landed line's measures: its name's width (nw) and its cut, so the name and an hour's age ("88 min ago")
-        fit LANDED_WIDE (the age stays whole); and its whole line's width (w), which a new lettering clears."""
-        age = LANDED_SCALE * self.measure_label("\u00b7 88 min ago")
+        """A landed line's measures: its name's width (nw) and its cut, so the name and the widest age a line lives
+        to ("30 min") fit LANDED_WIDE (the age stays whole); and its whole line's width (w), which a new lettering
+        clears."""
+        age = LANDED_SCALE * max(self.measure_label(_landed_age(60.0 * m)) for m in (20, 28, 30))
         line.nw = LANDED_SCALE * self.measure_label(line.name)
         room = LANDED_WIDE - age - LANDED_SEP
         line.cut = room if line.nw > room else None
@@ -2495,6 +2496,11 @@ def model_label(model):
     return " ".join(out) or model
 
 
+def _landed_age(seconds):
+    """A landed line's age: "\u00b7 now" under a minute, else "\u00b7 28 min" (a line lives 30 minutes)."""
+    return "\u00b7 " + (_ago(seconds, short=True) if seconds >= 60 else "now")
+
+
 def _ago(seconds, short=False):
     """How long ago (or how long), in words: "just now", "4 min ago", "2 h ago"; short drops "ago"."""
     m = int(seconds // 60)
@@ -2530,7 +2536,7 @@ LANDED_GAP = 16.0  # The least gap from a landed stack's room to any body, young
 LANDED_SCALE, LANDED_PITCH, LANDED_TIGHT, LANDED_INK = 0.75, 12.0, 8.0, 8.25  # LANDED_INK: its height at name scale 1.
 LANDED_WIDE, LANDED_INSET, LANDED_END = 115.0, 24.0, 12.0
 LANDED_STACKS = (("l", "foot", 44.0), ("r", "top", 46.0))  # (side, end, room px high); the foot stacks fill first.
-LANDED_SHOWN, LANDED_SEP = 10, 3.0  # The most entries that show, the fold one of them; the px from a name to its age.
+LANDED_SHOWN, LANDED_SEP = 10, 6.0  # The most entries that show, the fold one of them; the px from a name to its age.
 LANDED_GLIDE = 0.35  # The glide's time constant in s as a stack moves.
 LANDED_SETTLE = 1.0  # Seconds a new line waits while its stack glides, before it fades in.
 
