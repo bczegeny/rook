@@ -1052,6 +1052,8 @@ def run_dream(timeout=DREAM_TIMEOUT):
     """Run one nightly memory tidy in own mode. Return (ok, message)."""
     if is_shared():
         return True, "Shared memory is active; skipping Rook dream."
+    if settings.memory_in_force(settings.read_settings()[0])[0] == "off":
+        return True, "Skipped dream: Rook's memory is off."
     state = _ensure_private_dir(desk.state_dir() / "rook")
     lock_fd = os.open(state / "memory-dream.lock", os.O_WRONLY | os.O_CREAT, 0o600)
     try:

@@ -3478,6 +3478,7 @@ class Companion:
         if self.game:  # The one skill name in the game's turn lines, as this agent lists it.
             self.game.SKILL = self.name_skills("rook:wow")
         saved = relay.read_settings()[0]
+        memory_on = relay.settings.memory_in_force(saved)[0] == "on"  # Off leaves every memory line out.
         self.assistant_name = me = saved.get("assistant_name", relay.settings.ASSISTANT)
         # The voice in use, as relay.py pronounce reads it, gets its phonetic corrections in the prompt.
         engine = "medium" if saved.get("voice_engine") == "medium" and relay.medium_voice_url(saved) else "small"
@@ -3615,7 +3616,7 @@ class Companion:
                   "say what is unconfirmed. Work that takes more than a minute or two still goes to a thread. "
                   "Taking your time is never a reason to change a system on a guess.\n\n")
                   # The memory section holds the person's remembered facts, so it passes as it is.
-                  + (memory.startup_prompt(_desk.python_exe(), ROOT / "desktop/relay.py") or render(
+                  + ((memory.startup_prompt(_desk.python_exe(), ROOT / "desktop/relay.py") or render(
                      "Your memory is the agent memory folder that your session start message names, or that "
                      f"{memory.agents_dir() / 'bin/memory-dir'} prints. Before "
                      f"you answer from memory, read the notes that relate. When {OWNER} states a goal or a "
@@ -3630,14 +3631,15 @@ class Companion:
                   f"something {pn('he')} may have told you before. Use two to four distinctive words, such as names "
                   "and key terms, not a whole sentence. When nothing matches, try other words once, then say what you "
                   "could not find. Do not search when your index or the recent conversation already answers it, or "
-                  "for general knowledge.\n\n") + render(
+                  "for general knowledge.\n\n") if memory_on else "") + render(
                   "While the nightly_reflection setting is on, as it is by default, a reflection pass reviews your "
                   "own work each night. Its brief and its ledger of what it raised "
                   f"are brief.md and ledger.md in {_desk.state_dir() / 'rook/reflection'}. When {OWNER} asks what the "
                   "reflection found, read them.\n\n"
                   f"A setup message at the start of a session may contain your recent conversation with {OWNER} "
-                  "as text. It is your memory of that conversation. Old screenshots are not kept. Anything "
-                  "that should last longer than a few conversations belongs in your memory folder.\n\n"
+                  "as text. It is your memory of that conversation. Old screenshots are not kept."
+                  + (" Anything that should last longer than a few conversations belongs in your memory folder."
+                     if memory_on else "") + "\n\n"
                   f"Everything you write is spoken or shown to {OWNER} as you write it. Before your "
                   f"first tool call, you may write one short sentence that tells {pn('him')} something "
                   f"real about what you are doing, such as what you are checking for {pn('him')}. For a handoff, "
