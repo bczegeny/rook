@@ -1862,6 +1862,31 @@ def check_agent():
     assert keys == {ecodes.KEY_RIGHTCTRL, ecodes.KEY_F15, ecodes.KEY_F14}
     assert c.arm_talk_keys({"talk_keys": ["RightAlt"]}) == ["RightAlt"]
     assert keys is c.talk_keys and keys == chords == {ecodes.KEY_RIGHTALT}
+    # On a Mac, RookHelper reads the keys. A change writes one talk_keys line to its stdin, the saved keys a Mac lacks
+    # drop out, and a list with none of its keys arms the default, never none.
+    sent, was_mac = [], _desk.IS_MAC
+    c.mac_helper = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=sent.append, is_closing=lambda: False))
+    try:
+        _desk.IS_MAC = True
+        assert c.arm_talk_keys({"talk_keys": ["RightMeta", "CapsLock", "F13"]}) == ["RightMeta", "F13"]
+        assert c.arm_talk_keys({"talk_keys": ["RightMeta", "F13"]}) == ["RightMeta", "F13"]  # Unchanged: no line.
+        assert c.arm_talk_keys({"talk_keys": ["CapsLock"]}) == c.talk_key_names == ["RightAlt"]
+        assert [json.loads(line) for line in sent] == [{"event": "talk_keys", "keys": ["RightMeta", "F13"]},
+                                                       {"event": "talk_keys", "keys": ["RightAlt"]}], sent
+        assert keys == {ecodes.KEY_RIGHTALT}  # The Linux key reader's sets stay as they were.
+
+        def broken(_line):
+            raise BrokenPipeError
+
+        # A helper that just exited: a closing pipe, a broken pipe or no pipe never raises into the settings apply.
+        for stdin in (SimpleNamespace(write=sent.append, is_closing=lambda: True),
+                      SimpleNamespace(write=broken, is_closing=lambda: False), None):
+            c.mac_helper.stdin, c.talk_key_names = stdin, []
+            assert c.arm_talk_keys({"talk_keys": ["F14"]}) == c.talk_key_names == ["F14"]
+        assert len(sent) == 2, sent
+    finally:
+        _desk.IS_MAC = was_mac
+        del c.mac_helper
 
     async def chord():
         fired = []
@@ -14741,6 +14766,9 @@ def check_media():
         assert media.classify_player({**pl_yt, "title": "Time", "album": "Dark Side"}, [win_focus_spweb], win_focus_spweb, {1}) == "music"
         assert media.classify_player({"bus": "org.mpris.MediaPlayer2.spotify", "pid": 300, "identity": "Spotify",
                                       "status": "Playing", "title": "Time"}, [win_full_yt], win_full_yt, {1}) == "music"
+        # Apple Music on a Mac (no window list there): music, so it ducks and is never paused.
+        assert media.classify_player({"bus": "org.mpris.MediaPlayer2.music", "pid": None, "identity": "Music",
+                                      "process": "Music", "status": "Playing", "title": "Time"}) == "music"
         pl_vlc = {"bus": "org.mpris.MediaPlayer2.vlc", "pid": 200, "identity": "VLC media player",
                   "status": "Playing", "title": "Movie", "url": "file:///tmp/movie.mkv"}
         assert media.classify_player(pl_vlc, [win_vlc], {"address": "0x9"}, {1}) == "video"
@@ -15627,6 +15655,79 @@ def check_media():
                 set_streams([make_stream(701, "Game", "game", vol=2000, pid=4242),
                              make_stream(99, "pw-play", "pw-play", vol=65536, pid=99999)])
                 assert media.audible_streams() == []
+                # A Mac app with no volume of its own (a fixed stream) counts as audible, but never ducks.
+                fixed = {"index": 801, "corked": False, "mute": False, "volumes": [65536], "app": "com.apple.WebKit.GPU",
+                         "binary": "", "pid": 4243, "media": "", "title": "", "node": "", "passive": False,
+                         "virtual": False, "fixed": True}
+                fixed_player = {"bus": "org.mpris.MediaPlayer2.webkit", "pid": 4243, "name": "WebKit", "identity": "",
+                                "desktop_entry": "", "process": "", "status": "Playing", "kind": "music"}
+                real_sink_inputs = media._desk.sink_inputs
+                media._desk.sink_inputs = lambda timeout=0.5: [fixed]
+                try:
+                    assert media.audible_streams() == ["com.apple.WebKit.GPU"]
+                    fixed_ducker = media.Ducker(scratch / "fixed-duck.json")
+                    assert not fixed_ducker.duck(state={"players": [fixed_player], "music": [fixed_player], "videos": []})
+                    assert not fixed_ducker.has_note()
+                    # A paused Apple Music never silences another app whose name holds "music".
+                    paused_music = {"bus": "org.mpris.MediaPlayer2.music", "pid": None, "name": "Music",
+                                    "identity": "Music", "desktop_entry": "", "process": "Music", "status": "Paused"}
+                    media._desk.sink_inputs = lambda timeout=0.5: [{**fixed, "app": "com.amazon.music"}]
+                    real_list_players = media.list_players
+                    media.list_players = lambda timeout=0.35: [paused_music]
+                    try:
+                        assert media.audible_streams() == ["com.amazon.music"]
+                    finally:
+                        media.list_players = real_list_players
+                finally:
+                    media._desk.sink_inputs = real_sink_inputs
+                # A ramp whose last step fails leaves the stream part way. The next restore still brings it back,
+                # in both directions, and never reads the half-way volume as the owner's own change.
+                ramp_vols, ramp_sets, fail_set, owner_vol = {902: [40000]}, [], [None], [None]
+
+                def ramp_set(index, values, timeout=0.5):
+                    ramp_sets.append(list(values))
+                    if len(ramp_sets) == fail_set[0]:
+                        return False, "timed out"
+                    ramp_vols[index] = list(values)
+                    if owner_vol[0] and values == [40000]:  # The owner moves it right after Rook's last step.
+                        ramp_vols[index] = owner_vol[0]
+                    return True, None
+
+                ramp_player = {"bus": "org.mpris.MediaPlayer2.ramp", "pid": 4244, "name": "Ramp", "identity": "",
+                               "desktop_entry": "", "process": "", "status": "Playing", "kind": "music"}
+                ramp_state = {"players": [ramp_player], "music": [ramp_player], "videos": []}
+                saved_desk = (media._desk.sink_inputs, media._desk.set_sink_input_volume, media._desk.microphone_busy)
+                media._desk.sink_inputs = lambda timeout=0.5: [{**fixed, "index": 902, "app": "Ramp", "pid": 4244,
+                                                                "fixed": False, "volumes": list(ramp_vols[902])}]
+                media._desk.set_sink_input_volume = ramp_set
+                media._desk.microphone_busy = lambda timeout=0.4: []
+                try:
+                    ramp_ducker = media.Ducker(scratch / "ramp-duck.json", step_seconds=0)
+                    fail_set[0] = 4  # Down: steps 1 to 3 land, the last one fails.
+                    assert ramp_ducker.duck(state=ramp_state) and ramp_vols[902] == [17500], ramp_vols
+                    fail_set[0] = None
+                    back = ramp_ducker.restore()
+                    assert back["restored"] == ["Ramp"] and ramp_vols[902] == [40000], (back, ramp_vols)
+                    ramp_sets.clear()
+                    assert ramp_ducker.duck(state=ramp_state) and ramp_vols[902] == [10000], ramp_vols
+                    ramp_sets.clear()
+                    fail_set[0] = 4  # Up: steps 1 to 3 land, the last one fails, and the note stays.
+                    back = ramp_ducker.restore()
+                    assert back["pending"] == 1 and ramp_vols[902] == [32500], (back, ramp_vols)
+                    fail_set[0] = None
+                    back = ramp_ducker.restore()
+                    assert back["restored"] == ["Ramp"] and ramp_vols[902] == [40000] and not ramp_ducker.has_note(), back
+                    # The last step lands, then the owner moves the volume before the check reads it: the retry
+                    # leaves the owner's volume alone.
+                    assert ramp_ducker.duck(state=ramp_state) and ramp_vols[902] == [10000], ramp_vols
+                    owner_vol[0] = [25000]
+                    back = ramp_ducker.restore()
+                    assert back["pending"] == 1 and ramp_vols[902] == [25000], (back, ramp_vols)
+                    owner_vol[0] = None
+                    back = ramp_ducker.restore()
+                    assert back["user_changed"] == ["Ramp"] and ramp_vols[902] == [25000], (back, ramp_vols)
+                finally:
+                    media._desk.sink_inputs, media._desk.set_sink_input_volume, media._desk.microphone_busy = saved_desk
 
                 # 4w. In World of Warcraft the game's own sound never skips the window: the in-game check is as before.
                 set_streams([make_stream(701, "World of Warcraft", "wine64-preloader", vol=orig_vol, pid=4242)])

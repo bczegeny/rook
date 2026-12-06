@@ -46,6 +46,7 @@ SAMPLES = ("Good morning! The build passed overnight, and it seemed rather proud
 # card was measured at about 8 s to first sound, and a cold model loads in 8 to 11 s.
 AUDITION_WAIT = 15
 TALK_KEYS = ("RightAlt", "RightCtrl", "CapsLock", "RightMeta", "F13", "F14", "F15")  # The first is the onboarding default.
+MAC_TALK_KEYS = ("RightAlt", "RightMeta", "RightCtrl", *(f"F{n}" for n in range(13, 21)))  # The same, on a Mac.
 PERMISSION_MODES = ("inherit", "careful", "automatic", "full")  # inherit keeps the agent's own settings.
 ONBOARDING = desk.LazyPath(lambda: CONFIG.with_name("onboarding.json"))  # A record of the last onboarding's choices.
 ROOK_ROOT = SCRIPT.parent.parent  # Rook's repository, where its build thread works.
@@ -836,11 +837,16 @@ def onboard_scan(as_tool=None):
     agent = saved.get("agent", "claude")
     print(f"System: {platform.system()}. Rook's agent: {AGENT_NAMES.get(agent, agent)}.")
     keys = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0]
-    if desk.IS_MAC and keys != ["RightAlt"]:  # RookHelper hears Right Option only.
-        print(f"Talk keys saved: {', '.join(keys) or 'none'}, which do not work on a Mac. Say once: \"The talk key you "
-              "saved doesn't work on a Mac, so I listen for Right Option.\" The apply sets RightAlt.")
-        keys = ["RightAlt"]
+    mac_keys = [k for k in keys if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
+    if desk.IS_MAC and mac_keys != keys:  # RookHelper hears only the keys a Mac has, and never none.
+        print(f"Talk keys saved: {', '.join(keys) or 'none'}, which do not all work on a Mac. Say once: \"The talk "
+              f"key you saved doesn't work on a Mac, so I listen for {' and '.join(map(settings.key_words, mac_keys))}"
+              f".\" The apply sets {','.join(mac_keys)}.")
+        keys = mac_keys
     print(f"Talk keys now: {', '.join(keys) or 'none'}.")
+    if desk.IS_MAC:
+        print("Talk keys to offer on a Mac, by name and value: " + ", ".join(
+            f"{settings.key_words(k)} ({k})" for k in MAC_TALK_KEYS) + ".")
     name, shown = None, False
     if keys:  # The overlay shows the key until Rook listens. No overlay: nothing.
         name = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", keys[0]).replace("Ctrl", "Control")
@@ -1022,15 +1028,14 @@ def onboard_command(argv):
         sys.exit(f"{pronouns} are not pronouns Rook knows. Choose {', '.join(settings.OWNER_PRONOUNS)}.")
     # Left out, the talk keys and the permission mode keep what is saved (rook included), else the defaults.
     keys = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0] if choices["key"] is None else None  # "Keep it".
-    if desk.IS_MAC and keys is not None:
-        keys = ["RightAlt"]  # On a Mac, "keep it" keeps the only key RookHelper hears.
-    wanted = [TALK_KEYS[0]] if choices["key"] is None else [k.strip() for k in choices["key"].split(",") if k.strip()]
-    key = [next((k for k in TALK_KEYS if fold(k) == fold(name)), None) for name in wanted]  # Several keys: a comma list.
+    if desk.IS_MAC and keys is not None:  # On a Mac, "keep it" keeps the saved keys RookHelper hears.
+        keys = [k for k in keys if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
+    offered = MAC_TALK_KEYS if desk.IS_MAC else TALK_KEYS
+    wanted = [offered[0]] if choices["key"] is None else [k.strip() for k in choices["key"].split(",") if k.strip()]
+    key = [next((k for k in offered if fold(k) == fold(name)), None) for name in wanted]  # Several keys: a comma list.
     if not key or None in key:
-        sys.exit(f"{choices['key']} is not a talk key Rook offers. Choose {', '.join(TALK_KEYS)}.")
+        sys.exit(f"{choices['key']} is not a talk key Rook offers. Choose {', '.join(offered)}.")
     key = list(dict.fromkeys(key))
-    if desk.IS_MAC and choices["key"] is not None and key != ["RightAlt"]:  # RookHelper hears Right Option only.
-        sys.exit("On a Mac, Rook hears only Right Option for now, so give --key RightAlt or leave --key out.")
     mode = (saved.get("permission_mode", settings.PERMISSION_MODE) if choices["permissions"] is None
             else choices["permissions"].lower())
     if mode not in PERMISSION_MODES and not (choices["permissions"] is None and mode in settings.PERMISSION_MODES):
@@ -1644,7 +1649,7 @@ def row_keys_mac(ctx):
     if access is None:  # A timed-out probe, or a Rook from before this check.
         return None, *NO_ANSWER
     if not access:
-        return False, "Input Monitoring is not on for this Rook, so it cannot hear Right Option.", (
+        return False, "Input Monitoring is not on for this Rook, so it cannot hear its talk key.", (
             f"Run relay.py mac-access open input, then open -R {mac_app()}, and tell the person: \"Turn on Rook in "
             "Input Monitoring. If Rook is not in the list, drag it in from the Finder window I opened, or click + "
             "and pick it.\" And: \"If Rook already shows on there, remove that entry with -, then add this one.\" "
@@ -1656,7 +1661,9 @@ def row_keys_mac(ctx):
             return False, "Input Monitoring is on, but Rook's key listener started before it.", f"Restart Rook: {MAC_KICK}"
         return False, f"Rook's key listener could not start: {str(probe.get('reason') or 'no reason given').rstrip('.')}.", \
             f"Restart Rook: {MAC_KICK}"
-    return True, "Input Monitoring is on for this Rook, and it listens for Right Option.", None
+    keys = probe.get("keys")
+    heard = " and ".join(map(settings.key_words, keys)) if isinstance(keys, list) and keys else "its talk key"
+    return True, f"Input Monitoring is on for this Rook, and it listens for {heard}.", None
 
 
 NO_ANSWER = ("Rook did not answer this check.",  # A probe that timed out, or a Rook too old to know it.
@@ -1718,6 +1725,8 @@ def early_turns(rows):
 def row_talk(ctx):
     """One real first turn: the person holds the talk key and speaks; Rook's own log shows each link of the chain."""
     key = settings.talk_keys_in_force(ctx["saved"], settings.HOLD_KEYS)[0]
+    if desk.IS_MAC:  # The keys RookHelper really armed.
+        key = [k for k in key if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
     name = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", key[0]).replace("Ctrl", "Control") if key else "the talk key"
     if desk.IS_MAC:
         name = name.replace("Alt", "Option").replace("Meta", "Command")
@@ -1949,6 +1958,14 @@ def check_verify():
             assert all(row["ok"] is True for row in got.values()), got
             assert {"probe agent", "probe keys", "probe mic", "probe desktop", "probe python"} <= set(asked), asked
             assert (base / "alt/used-python").exists() and (base / "alt/used-voice").exists(), "verify did not use Rook's own"
+            # On a Mac, the keys row names the keys RookHelper armed, by their Mac names.
+            answers["probe keys"] = {"ok": True, "access": True, "ready": True, "keys": ["RightAlt", "RightMeta"]}
+            was_mac, desk.IS_MAC = desk.IS_MAC, True
+            try:
+                ok, detail, _ = row_keys_mac({"running": True})
+            finally:
+                desk.IS_MAC = was_mac
+            assert ok is True and detail.endswith("listens for Right Option and Right Command."), detail
             answers["probe agent"] = {**answers["probe agent"], "state": "out",
                                       "sentence": "Claude Code's sign-in has ended. Run /x/claude auth login in a "
                                                   "terminal on this computer, then ask again."}
