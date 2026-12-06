@@ -5104,6 +5104,7 @@ class FlightsState:
         self.pulses = []  # (id, way, at) strands of light running now.
         self.laps = []  # When the loop takes a lap of light for news that came in.
         self.hover_on, self.hover_until = False, -math.inf
+        self.give_on = False  # The view had room on the last step (see step's give).
         self.out_p = self.give_p = 0.0  # Linear progress of the open and of give-way.
         self.out = self.give = 0.0  # The same, eased.
         self.spots = []  # This frame's names and lines: (text, x, top, alpha, reveal s, anchor, grow, kind), loop-relative.
@@ -5304,6 +5305,7 @@ class FlightsState:
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
         if not give or scene.flights_hidden:
             self.hover_on, self.hover_until = False, -math.inf  # Giving way, or hidden: no leave may follow.
+        self.give_on = give
 
         def ease(p, on, up, down):
             return min(1.0, p + dt / up) if on else max(0.0, p - dt / down)
@@ -11681,6 +11683,7 @@ class Overlay(Gtk.Application):
         loop_motion.connect("motion", lambda _c, x, y: self._loop_pointer(x, y))
         loop_motion.connect("leave", lambda *_: self._loop_pointer(-1, -1))
         self.area.add_controller(loop_motion)
+        self._loop_motion, self._pointer_at = loop_motion, (-1, -1)
         column.append(self.area)
 
         # The card and the answer panel (in its default place) cover the caption area; the captions dim under them.
@@ -13977,6 +13980,7 @@ class Overlay(Gtk.Application):
         scene.vignette = (vx + dx, vy + dy, rx, ry)
 
     def _loop_pointer(self, x, y):
+        self._pointer_at = (x, y)
         self.scene.rest_hint = bool(self.answer) and self._on_loop(x, y)
         if self.scene.flights is not None:  # The flights' full view opens while the pointer rests on the loop.
             try:
@@ -14231,12 +14235,16 @@ class Overlay(Gtk.Application):
         self.scene.flights_staged = self.companion_stage is not None
         self.scene.flights_hidden = not show
         self.scene.flights_panel = self.answer_open or self.answer_mix > 0 or self._stage_panel
+        gave = self.scene.flights is not None and self.scene.flights.give_on
         try:
             self.scene.step(now, self._held())
         except Exception as error:
             if self.scene.render is None:
                 raise
             self._drop_bad_scene("step", error, now)
+        fl = self.scene.flights
+        if fl is not None and fl.give_on and not gave and self._loop_motion.get_property("contains-pointer"):
+            self._loop_pointer(*self._pointer_at)  # Room again under a pointer that never moved: no motion will come.
             self.scene.step(now, self._held())
         self._size_canvas(now)
         self._trace_send(now)
