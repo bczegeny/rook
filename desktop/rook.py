@@ -797,19 +797,20 @@ def flight_id(machine, thread):
     return thread if thread.startswith(watch.HERDR) else f"{machine}/{thread}"
 
 
-def flight_list(before, t3, herdr_rows, names, now):
+def flight_list(before, t3, herdr_rows, herdr_known, names, here, now):
     """The flights the overlay draws, as {id: flight}. t3 is {machine: what t3_state.read gave there, or None for
-    unknown}. herdr_rows are the roster's Herdr rows. names is {(machine, thread): its open work entry's name}. before
-    is the last result. A flight that left a source that still answers has landed: it stays KEEP_SECONDS with its
-    finish time. A flight of a source that does not answer now is dropped, as its state is unknown. State comes only
-    from T3 and Herdr: working, asking (a pending question or approval; Herdr's blocked) or landed."""
+    unknown}. herdr_rows are the roster's fresh Herdr rows, and herdr_known the machines whose Herdr answered lately.
+    names is {(machine, thread): its open work entry's name}. here is this machine's name. before is the last
+    result. A flight that left a source that still answers has landed: it stays KEEP_SECONDS with its finish time.
+    A flight of a source that does not answer now is dropped, as its state is unknown. State comes only from T3 and
+    Herdr: working, asking (a pending question or approval; Herdr's blocked) or landed."""
     def seconds(text):
         try:
             return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
         except (TypeError, ValueError, AttributeError):
             return None
 
-    flights, here = {}, watch.local_machine()
+    flights = {}
     for machine, found in t3.items():
         for row in found or ():
             fid, name = flight_id(machine, row["thread"]), row["title"] or "A thread"
@@ -831,7 +832,7 @@ def flight_list(before, t3, herdr_rows, names, now):
                             "since": old["since"] if old and old["state"] != "landed" else int(now), "finished": None,
                             "doing": name, "children": []}
     for fid, old in before.items():
-        known = fid.startswith(watch.HERDR) or t3.get(old["machine"]) is not None
+        known = old["machine"] in herdr_known if fid.startswith(watch.HERDR) else t3.get(old["machine"]) is not None
         if fid not in flights and known and now - (old["finished"] or now) < watch.KEEP_SECONDS:
             flights[fid] = {**old, "state": "landed", "finished": old["finished"] or int(now), "children": []}
     return dict(sorted(flights.items(), key=lambda item: (item[1]["since"] or 0, item[0])))
@@ -4668,7 +4669,7 @@ class Companion:
                         if block.get("name") in SEND_TOOLS:
                             self.journal_send(block.get("id"), block.get("name"), block.get("input"))
                             if not twin:  # A declined call's twin is the same send: it pulsed once.
-                                self.pulse_send(block.get("input"))
+                                self.pulse_send(block.get("name"), block.get("input"))
                             # Attribute quotes only while a single request is active; overlapping steered/queued
                             # requests cannot safely disambiguate which turn emitted a given tool call.
                             if (main_call and len(self.pending_turns) == 1
@@ -4722,8 +4723,6 @@ class Companion:
                             if seen := watch.pending(call[1], block.get("content"), block.get("is_error")):
                                 self.loop.create_task(self.note_pending(seen))
                         elif found := watch.delegation(*call, block.get("content"), block.get("is_error")):
-                            if call[0] == "mcp__t3__t3_thread_launch":  # Its thread is known only now.
-                                self.flight_pulse(flight_id(found[1], found[0]), "out")
                             if found[0] not in relay.active_build_threads().values():
                                 # sent_work or cli_work below marks this send's own entry by its number. A mark
                                 # with no number could take a new request as the answer to an older wait.
@@ -4736,6 +4735,8 @@ class Companion:
                                 self.work_job(self.cli_work, send_key(block.get("tool_use_id") or os.urandom(6).hex(),
                                                                       "Bash", {"threadId": found[0]}, self.session),
                                               found, str((call[1] or {}).get("command") or ""))
+                            if call[0] == "mcp__t3__t3_thread_launch":  # Its thread is known only now.
+                                self.flight_pulse(flight_id(found[1], found[0]), "out")
                         elif (not found and call[0].startswith("mcp__") and not block.get("is_error")
                               and not watch.text_of(block.get("content")).strip()):
                             # A send with an empty result: under Antigravity, its session record could not be read.
@@ -6206,8 +6207,8 @@ class Companion:
                 text += f"\n{note}" if note else ""
                 await self.inbox.put_kept(("inbox", text, source))
                 if thread:
-                    self.flight_pulse(flight_id(source["machine"], thread), "in")
                     self.loop.create_task(self.watcher.note_tell(thread, asks))
+                    self.flight_pulse(flight_id(source["machine"], thread), "in")
             return {"ok": True}
         if verb == "watch":
             try:
@@ -6222,10 +6223,10 @@ class Companion:
             place = data.get("place") if isinstance(data.get("place"), dict) else None  # A Herdr send's row.
             self.watcher.add(thread, machine, data.get("title"), mark_work=False, place=place)  # It answers nothing.
             if thread.startswith(watch.HERDR):  # relay.py herdr sent to or started this agent.
-                self.flight_pulse(thread, "out")
                 where, agent = watch.herdr_target(thread)
                 self.roster.put({"orchestrator": "herdr", "machine": where or machine, "id": agent, "title": agent,
                                  "status": "working", "scope": "herdr"})
+                self.flight_pulse(thread, "out")
             return {"ok": True, "watching": self.watcher.listing()}
         if verb == "watching":
             return {"ok": True, "watching": self.watcher.listing()}
@@ -8922,28 +8923,38 @@ class Companion:
     def watch_news(self, text, delivered, source):
         """Queue the watcher's news for Rook, and pulse its flight in as it is queued, not when it is spoken."""
         self.inbox.put_nowait(("watch", text, time.time(), delivered, source))
-        if isinstance(source, dict) and isinstance(source.get("thread"), str):
-            self.flight_pulse(flight_id(source.get("machine") or watch.local_machine(), source["thread"]), "in")
+        try:
+            if isinstance(source, dict) and isinstance(source.get("thread"), str):
+                self.flight_pulse(flight_id(source.get("machine") or watch.local_machine(), source["thread"]), "in")
+        except Exception:  # A pulse never stops the watcher's other news.
+            pass
 
     def flight_pulse(self, flight, way):
         """Tell the overlay, at the moment it happens, that a message went out to a flight (way "out") or that its news
         was queued for Rook (way "in"). The overlay decides what to draw."""
         overlay = getattr(self, "overlay", None)  # Stand-ins in the checks may have none.
         if flight and self.flights_view != "off" and overlay and overlay.returncode is None:
-            send(overlay, {"flight_pulse": {"id": flight, "way": way}})
+            try:
+                send(overlay, {"flight_pulse": {"id": flight, "way": way}})
+            except Exception:  # A pulse is only a picture, such as to an overlay that just closed: it never stops news.
+                pass
 
-    def pulse_send(self, args):
+    def pulse_send(self, name, args):
         """The out pulse of a send to a T3 thread as its tool call starts. Every harness reports a T3 call as the same
-        tool_use block, so this works on every agent. A launch names no thread yet, so its result pulses."""
-        if isinstance(args, dict) and isinstance(args.get("threadId"), str) and (
-                machine := watch.machine_for(args.get("environmentId"))):
-            self.flight_pulse(flight_id(machine, args["threadId"]), "out")
+        tool_use block, so this works on every agent. A launch names no thread yet, so its result pulses. A call that
+        sends nothing, as send_key tells, such as a list of a thread's questions, pulses nothing."""
+        try:
+            if (isinstance(args, dict) and isinstance(args.get("threadId"), str) and args["threadId"]
+                    and send_key(None, name, args) and (machine := watch.machine_for(args.get("environmentId")))):
+                self.flight_pulse(flight_id(machine, args["threadId"]), "out")
+        except Exception:  # A pulse is only a picture: it never stops a send.
+            pass
 
     def read_flights(self, names):
-        """On a worker thread: this machine's T3 flights (None for unknown), why they are unknown, and names as (the
-        work list's mtime, {(machine, thread): its open entry's name}). The work list is read again only when it
-        changed."""
-        found, problem = t3_state.read(), t3_state.problem
+        """On a worker thread: this machine's T3 flights (None for unknown), why they are unknown, names as (the
+        work list's mtime, {(machine, thread): its open entry's name}), and this machine's name. The work list is read
+        again only when it changed."""
+        found, problem, here = t3_state.read(), t3_state.problem, watch.local_machine()
         try:
             stamp = (STATE / "work.json").stat().st_mtime_ns
         except OSError:
@@ -8955,7 +8966,7 @@ class Companion:
                 entries = []
             names = (stamp, {(e.get("machine"), e.get("thread")): e.get("name") or e.get("wish") for e in entries
                              if e.get("thread") and e.get("state") in work.OPEN and work.is_open(e)})
-        return found, problem, names
+        return found, problem, names, here
 
     async def keep_flights(self):
         """Keep the overlay's flights list: each FLIGHT_SECONDS one read on a worker thread, never on the event loop,
@@ -8966,17 +8977,22 @@ class Companion:
         while True:
             overlay = getattr(self, "overlay", None)
             if self.flights_view == "off" or not overlay or overlay.returncode is not None:
+                flights = {}  # What ends while nothing shows never lands late as fresh news.
                 await self.flights_wake.wait()
             else:
-                found, why, names = await asyncio.to_thread(self.read_flights, names)
+                found, why, names, here = await asyncio.to_thread(self.read_flights, names)
                 if why != problem and why:
-                    self.log("flights_unknown", machine=watch.local_machine(), why=why)
-                problem, fresh = why, watch.ROSTER_SECONDS + watch.LIST_SECONDS
+                    self.log("flights_unknown", machine=here, why=why)
+                problem, fresh, now = why, watch.ROSTER_SECONDS + watch.LIST_SECONDS, time.time()
                 t3 = {machine: data if time.monotonic() - at < fresh else None
                       for machine, (at, data) in self.roster.flights.items()}
-                t3[watch.local_machine()] = found
-                flights = flight_list(flights, t3, [row for key, row in self.roster.rows.items() if key[0] == "herdr"],
-                                      names[1], time.time())
+                t3[here] = found
+                # Herdr rows only from a machine whose Herdr answered lately, or that Rook's own send just touched:
+                # rows saved before this start, or kept while Herdr does not answer, may be long out of date.
+                known = {machine for machine, at in self.roster.herdr_seen.items() if time.monotonic() - at < fresh}
+                rows = [row for key, row in self.roster.rows.items() if key[0] == "herdr" and (
+                    key[1] in known or now - self.roster.touched.get(key, 0) < fresh)]
+                flights = flight_list(flights, t3, rows, known, names[1], here, now)
                 shown = list(flights.values())
                 if shown != self.flights_sent and self.flights_view != "off" and overlay.returncode is None:
                     send(overlay, {"flights": shown})

@@ -3266,6 +3266,41 @@ def check_agent():
                 c.watcher.add, c.watcher.listing = lambda *a, **k: None, lambda: []
                 assert (await c.request("watch", json.dumps({"thread": "herdr:pi-1", "title": "pi-1"})))["ok"]
                 assert pulses() == [{"id": "herdr:pi-1", "way": "out"}]
+                # Only a real send pulses: listing or reading a thread's questions sends nothing, an answer does, and a
+                # send to an empty thread id names no flight.
+                await through({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": f"q{n}", "name": "mcp__t3__t3_pending_request",
+                     "input": {"action": action, "threadId": "t2", "requestId": "r1", "answer": "Yes."}}
+                    for n, action in enumerate(("list", "read", "respond"))] + [
+                    {"type": "tool_use", "id": "e1", "name": "mcp__t3__t3_thread_send",
+                     "input": {"threadId": "", "message": "Brief."}}]}})
+                assert pulses() == [{"id": f"{local_m}/t2", "way": "out"}]
+                # A pulse never breaks a send: with an overlay whose pipe broke, every send, tell, watch and news step
+                # still completes.
+                def broken(line):
+                    raise BrokenPipeError("the overlay closed")
+                c.overlay = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=broken))
+                added, told = [], []
+                c.watcher.add = lambda *found, **_: added.append(found[0])
+                c.watcher.note_tell = lambda thread, asks: asyncio.sleep(0, told.append(thread))
+                await through(*by_agent["claude"],
+                              {"type": "assistant", "message": {"content": [
+                                  {"type": "tool_use", "id": "l3", "name": "mcp__t3__t3_thread_launch",
+                                   "input": {"projectId": "rook", "title": "New", "message": "Go."}}]}},
+                              {"type": "user", "message": {"content": [
+                                  {"type": "tool_result", "tool_use_id": "l3", "is_error": False,
+                                   "content": json.dumps({"threadId": "t8", "runId": "run:t8:ordinal:1"})}]}})
+                assert "t8" in added and "l3" not in c.delegating, (added, c.delegating)
+                assert await c.request("tell t5", "Done too.") == {"ok": True}
+                await asyncio.sleep(0)
+                assert told == ["t5"], told
+                assert (await c.request("watch", json.dumps({"thread": "herdr:pi-2", "title": "pi-2"})))["ok"]
+                assert ("herdr", local_m, "pi-2") in c.roster.rows
+                queued.clear()
+                c.watch_news("Finished.", None, {"machine": "host-b", "thread": "t5"})
+                assert len(queued) == 1
+                c.overlay = SimpleNamespace(returncode=None, stdin=SimpleNamespace(
+                    write=lambda line: heard.append(json.loads(line))))
                 # flights_view off: no pulse at all.
                 c.flights_view = "off"
                 c.watch_news("Finished.", None, {"machine": "host-b", "thread": "t5"})
@@ -3289,7 +3324,8 @@ def check_agent():
                               {"orchestrator": "herdr", "machine": "host-b", "id": "cc", "title": "cc", "status": "working"},
                               {"orchestrator": "herdr", "machine": local_m, "id": "old", "title": "old", "status": "idle"}]
                 names = {(local_m, "t1"): "Wire the flights\x07 feed " + "w" * 900}
-                first = flight_list({}, {local_m: [live, asking], "host-b": []}, herdr_rows, names, 1000.0)
+                both = {local_m, "host-b"}  # The machines whose Herdr answered lately.
+                first = flight_list({}, {local_m: [live, asking], "host-b": []}, herdr_rows, both, names, local_m, 1000.0)
                 # Oldest first: Herdr's agents were first seen at "now", 1000, and T3's threads started in 2026.
                 assert list(first) == ["herdr:host-b/cc", "herdr:pi-1", f"{local_m}/t3", f"{local_m}/t1"], list(first)
                 one = first[f"{local_m}/t1"]
@@ -3310,19 +3346,23 @@ def check_agent():
                 # t1's run ends and the Herdr agent works on: t1 lands with its finish time, without its children, and
                 # the agent keeps its first-seen time. host-b's T3 stops answering: nothing of it is shown.
                 herdr_rows[0]["status"] = "working"
-                second = flight_list(first, {local_m: [asking], "host-b": None}, herdr_rows, names, 1060.0)
+                second = flight_list(first, {local_m: [asking], "host-b": None}, herdr_rows, both, names, local_m, 1060.0)
                 landed = second[f"{local_m}/t1"]
                 assert (landed["state"], landed["finished"], landed["children"]) == ("landed", 1060, [])
                 assert second["herdr:pi-1"]["state"] == "working" and second["herdr:pi-1"]["since"] == 1000
-                assert flight_list(second, {local_m: [asking]}, herdr_rows, names, 1060.0 + watch.KEEP_SECONDS - 1)[
-                    f"{local_m}/t1"]["finished"] == 1060
-                assert f"{local_m}/t1" not in flight_list(second, {local_m: [asking]}, herdr_rows, names,
+                assert flight_list(second, {local_m: [asking]}, herdr_rows, both, names, local_m,
+                                   1060.0 + watch.KEEP_SECONDS - 1)[f"{local_m}/t1"]["finished"] == 1060
+                assert f"{local_m}/t1" not in flight_list(second, {local_m: [asking]}, herdr_rows, both, names, local_m,
                                                           1060.0 + watch.KEEP_SECONDS)
                 # The local read is unknown: its threads are dropped, not landed. Herdr's rows still show.
-                gone = flight_list(second, {local_m: None}, herdr_rows, names, 1070.0)
+                gone = flight_list(second, {local_m: None}, herdr_rows, both, names, local_m, 1070.0)
                 assert set(gone) == {"herdr:pi-1", "herdr:host-b/cc"}, set(gone)
+                # host-b's Herdr stops answering, so the daemon passes none of its rows: its agent is dropped, not
+                # shown and not landed.
+                unheard = flight_list(second, {local_m: [asking]}, herdr_rows[:1], {local_m}, names, local_m, 1070.0)
+                assert "herdr:host-b/cc" not in unheard and unheard["herdr:pi-1"]["state"] == "working", unheard
                 # A landed thread that starts a new run flies again.
-                again = flight_list(second, {local_m: [live, asking]}, herdr_rows, names, 1080.0)
+                again = flight_list(second, {local_m: [live, asking]}, herdr_rows, both, names, local_m, 1080.0)
                 assert again[f"{local_m}/t1"]["state"] == "working" and again[f"{local_m}/t1"]["finished"] is None
 
                 # The daemon's loop: reads on a worker thread, sends the list only when it changed and once after an
@@ -3334,9 +3374,12 @@ def check_agent():
                     threads.add(threading.current_thread() is threading.main_thread())
                     reads.append(1)
                     found = feed["now"]
-                    return found, None if found is not None else "T3's state file could not be read", names
+                    return found, None if found is not None else "T3's state file could not be read", names, local_m
                 c.read_flights, c.log = read_flights, lambda event, **fields: rows_logged.append((event, fields))
-                c.flights_view, c.flights_sent, c.roster, heard[:] = "hover", None, watch.Roster(), []
+                # A Herdr agent saved as working before this start: no refresh has heard Herdr yet, so it never shows.
+                c.flights_view, c.flights_sent, heard[:] = "hover", None, []
+                c.roster = watch.Roster([{"orchestrator": "herdr", "machine": local_m, "id": "saved", "title": "saved",
+                                          "status": "working", "scope": "herdr"}])
                 old_flight_seconds, globals()["FLIGHT_SECONDS"] = FLIGHT_SECONDS, 0.02
                 task = asyncio.ensure_future(c.keep_flights())
                 try:
@@ -3353,6 +3396,13 @@ def check_agent():
                     assert [e for e, _ in rows_logged].count("flights_unknown") == 1, rows_logged
                     sent_lists = [m["flights"] for m in heard if "flights" in m]
                     assert len(sent_lists) == 3 and sent_lists[2] == [], sent_lists  # Unknown shows nothing.
+                    # A refresh hears Herdr: the saved agent is live now.
+                    feed["now"] = [live]
+                    c.roster.herdr_seen[local_m] = time.monotonic()
+                    await asyncio.sleep(0.06)
+                    assert [f["id"] for f in [m["flights"] for m in heard if "flights" in m][-1]] == [
+                        f"{local_m}/t1", "herdr:saved"], heard[-1]
+                    c.roster.herdr_seen.clear()
                     # The setting, on send_font's path: the overlay hears it, and off stops the reads.
                     settings_file = relay.settings.CONFIG
                     settings_file.parent.mkdir(parents=True, exist_ok=True)
@@ -3369,14 +3419,14 @@ def check_agent():
                         count = len(reads)
                         await asyncio.sleep(0.1)
                         assert len(reads) == count, "flights_view off still reads"
-                        # On again, as after an overlay start: the list goes again at once, though unchanged.
-                        feed["now"] = [live]
+                        # t1 ended while nothing showed. On again, as after an overlay start: the list goes again at
+                        # once, and t1 is not shown as freshly landed.
+                        feed["now"] = []
                         settings_file.write_text(json.dumps({"flights_view": "hover"}))
                         heard.clear()
                         Companion.send_font(c)
                         await asyncio.sleep(0.05)
-                        assert [[f["id"] for f in m["flights"]] for m in heard if "flights" in m][:1] == [
-                            [f"{local_m}/t1"]], heard
+                        assert [m["flights"] for m in heard if "flights" in m][:1] == [[]], heard
                     finally:
                         if kept is None:
                             settings_file.unlink()

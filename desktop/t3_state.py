@@ -72,9 +72,11 @@ def read(path=None):
         return None
     conn = None
     try:
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_SECONDS)
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_SECONDS,
+                               isolation_level=None)
         conn.text_factory = lambda raw: raw.decode("utf-8", "replace")  # A bad byte never fails the whole read.
         conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN DEFERRED")  # One read transaction: every query below sees the same moment of T3's state.
         for table, columns in NEEDS.items():
             if missing := columns - {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
                 problem = f"T3's {table} lacks {', '.join(sorted(missing))}"
@@ -109,7 +111,9 @@ def read(path=None):
                 "JOIN orchestration_v2_projection_runs r ON r.run_id = s.run_id "
                 "JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id "
                 f"WHERE s.status IN ({kids}) AND {shown} AND (r.status IN ({runs}) OR EXISTS (SELECT 1 FROM "
-                f"orchestration_v2_projection_runs c WHERE c.thread_id = s.child_thread_id AND c.status IN ({runs}))) "
+                "orchestration_v2_projection_runs c JOIN orchestration_v2_projection_threads ct USING (thread_id) "
+                f"WHERE c.thread_id = s.child_thread_id AND c.status IN ({runs}) AND ct.archived_at IS NULL "
+                "AND ct.deleted_at IS NULL)) "
                 "ORDER BY s.started_at, s.subagent_id", [*LIVE_CHILDREN, *LIVE_RUNS, *LIVE_RUNS]):
             if parent := flight(*row[:6]):
                 child, child_thread, origin, provider, started, raw = row[6:]
@@ -130,6 +134,8 @@ def read(path=None):
         return None
     finally:
         if conn is not None:
+            if conn.in_transaction:
+                conn.rollback()
             conn.close()
     problem = None
     return list(flights.values())
@@ -210,6 +216,10 @@ def check():
         thread("child:c7", "delegate thread", lineage={"relationshipToParent": "subagent"})
         run("child:c7", 1, "running")
         child("c8", "t-wait", ended, "running", "provider_native", title="Stale native")
+        child("c9", "t-wait", ended, "running", title="Archived delegate")
+        thread("child:c9", "archived delegate thread", lineage={"relationshipToParent": "subagent"})
+        run("child:c9", 1, "running")
+        conn.execute("UPDATE orchestration_v2_projection_threads SET archived_at = 'x' WHERE thread_id = 'child:c9'")
         # Hostile text: a lone surrogate (as raw bytes in the column, escaped in the JSON), control characters and a
         # huge title.
         thread("t-hostile", b"x\xed\xa0\x80y\x00z\x1b[31m" + b"w" * 5000)

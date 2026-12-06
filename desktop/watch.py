@@ -1470,8 +1470,7 @@ ROSTER_FIRST_SECONDS = 30  # The first refresh waits this long, so a start does 
 ROSTER_BUSY_SECONDS = 60  # A refresh put off while the owner uses Rook or plays tries again after this long.
 LIST_SECONDS = 90  # One machine's thread lists, all its projects in one command, may take this long.
 SETTLED_KEEP_SECONDS = 24 * 3600  # A settled thread stays in the roster this long after its last change.
-# t3_state's own source, which a refresh on another machine runs there with python3 -c. Read once, off every loop.
-T3_STATE_SOURCE = Path(t3_state.__file__).read_text()
+T3_STATE_SOURCE = None  # t3_state's own source, which a refresh on another machine runs there with python3 -c.
 ROSTER_ROW = {"orchestrator": "t3", "machine": "", "project": "", "id": "", "title": "", "status": "", "settled": False,
               "snoozed": False, "updated_at": 0.0, "scope": ""}  # scope: what one list reads, a project or "herdr".
 
@@ -1490,6 +1489,7 @@ class Roster:
         self.touched = {}  # key: when Rook's own tool call last changed it. A refresh begun before keeps it.
         # machine: (monotonic time, what t3_state.read gave there, or None) for each other machine, from its refresh.
         self.flights = {}
+        self.herdr_seen = {}  # machine: monotonic time its Herdr last answered a refresh. Gone while it does not.
 
     def _saved(self, puts, drops):
         if self.save and (puts or drops):
@@ -2181,6 +2181,9 @@ async def refresh_roster(roster, log, projects=None, local=True):
                            "printf '\\n##%s\\n' $?" for scope in scopes)
         remote = machine != local_machine()
         if remote:  # The same command reads what is in flight there, for the overlay: no SSH call of its own.
+            global T3_STATE_SOURCE
+            if T3_STATE_SOURCE is None:  # Read once, the first time, off the event loop.
+                T3_STATE_SOURCE = await asyncio.to_thread(Path(t3_state.__file__).read_text)
             script += (f"; python3 -c {shlex.quote(T3_STATE_SOURCE)} 2>/dev/null; "
                        "printf '\\n##%s\\n' $?")
         output, error = await output_of(on_quietly(machine, "sh", "-c", script), LIST_SECONDS)
@@ -2189,7 +2192,8 @@ async def refresh_roster(roster, log, projects=None, local=True):
         sections = split_sections(output or "")  # A timeout keeps the projects listed before it.
         if remote:
             try:
-                flights = json.loads(sections[len(scopes)][1].strip().splitlines()[-1])
+                ok, text = sections[len(scopes)]
+                flights = json.loads(text.strip().splitlines()[-1]) if ok else None
             except (IndexError, ValueError):
                 flights = None
             flights = flights if isinstance(flights, list) else None
@@ -2216,11 +2220,14 @@ async def refresh_roster(roster, log, projects=None, local=True):
             agents = (await asyncio.to_thread(herdr.call, label, "agent", "list", timeout=SHOW_SECONDS))["agents"]
         except herdr.Failed as failed:
             if failed.code != "server_not_running":
+                roster.herdr_seen.pop(label or local_machine(), None)
                 return
             agents = []  # No Herdr server runs there, so none of its agents does.
         except (KeyError, TypeError):
+            roster.herdr_seen.pop(label or local_machine(), None)
             return
         machine = label or local_machine()
+        roster.herdr_seen[machine] = time.monotonic()
         roster.replace("herdr", machine, {"herdr"}, [
             {"orchestrator": "herdr", "machine": machine, "id": herdr.target(agent), "title": herdr.target(agent),
              "project": Path(agent.get("foreground_cwd") or agent.get("cwd") or "").name, "status":
@@ -3463,6 +3470,45 @@ def _check():
             lists.write_text(json.dumps({"/c/notes": [thread("t1", "Omarchy Agent", settled=True, updatedAt="2026-01-01T00:00:00Z")]}))
             asyncio.run(refresh_roster(roster, lambda event, **fields: logs.append(event), {"host-a": [("notes", "/c/notes")]}))
             assert ("t3", "host-a", "t1") not in roster.rows
+
+            # Herdr freshness: a refresh that hears Herdr marks the machine, and one that cannot read it clears it,
+            # so the flights view never shows that machine's old rows as live.
+            assert "host-a" in roster.herdr_seen
+            agents.write_text("not json")
+            asyncio.run(refresh_roster(roster, lambda event, **fields: logs.append(event), projects))
+            assert "host-a" not in roster.herdr_seen, roster.herdr_seen
+            agents.write_text("[]")
+            # Another machine: the same one command also runs t3_state's source there, and its answer lands in
+            # roster.flights. A machine whose prefix is a plain sh stands in for SSH.
+            machines_text = (cfg / "rook/machines.json").read_text()
+            (cfg / "rook/machines.json").write_text(json.dumps({
+                "host-a": {"environmentId": "env-a", "run": [], "t3": "t3", "code": "/c"},
+                "host-r": {"environmentId": "env-r", "run": ["sh", "-c"], "t3": "t3", "code": "/c"}}))
+            t3_home, saved_home = base / "t3-home", os.environ.get("T3CODE_HOME")
+            os.environ["T3CODE_HOME"] = str(t3_home)
+            remote_projects, logs[:] = {"host-r": [("rp", "/c/notes")]}, []
+            try:
+                asyncio.run(refresh_roster(roster, lambda event, **fields: logs.append(event), remote_projects))
+                assert roster.flights["host-r"][1] is None and logs == ["flights_unknown"], (roster.flights, logs)
+                (t3_home / "userdata").mkdir(parents=True)
+                db = sqlite3.connect(t3_home / "userdata/statev2.sqlite")
+                for table, columns in t3_state.NEEDS.items():
+                    db.execute(f"CREATE TABLE {table} ({', '.join(sorted(columns))})")
+                db.execute("INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json) "
+                           "VALUES ('tr', 'Remote work', '{}')")
+                db.execute("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, "
+                           "requested_at, payload_json) VALUES ('r1', 'tr', 1, 'codex', 'running', 'x', '{}')")
+                db.commit()
+                db.close()
+                asyncio.run(refresh_roster(roster, lambda event, **fields: logs.append(event), remote_projects))
+                assert [(f["thread"], f["title"]) for f in roster.flights["host-r"][1]] == [("tr", "Remote work")]
+                assert logs == ["flights_unknown"], logs  # Logged once, when it went unknown.
+            finally:
+                (cfg / "rook/machines.json").write_text(machines_text)
+                if saved_home is None:
+                    os.environ.pop("T3CODE_HOME", None)
+                else:
+                    os.environ["T3CODE_HOME"] = saved_home
 
             # A list that hangs is killed whole at its time limit, with every t3 it started, and its rows stay.
             saved_limit, LIST_SECONDS = LIST_SECONDS, 2
