@@ -110,7 +110,7 @@ Demo a voice only when ⟦owner⟧ asks to hear or compare voices. Then add `--s
 
 When ⟦owner⟧ asks for a new font without naming one, run `relay.py fonts`, then name three or four that look clearly different, with a few words each from their descriptions. Do not read the whole list. The build thread made a picture with every font side by side. When ⟦verb:he wants|they want⟧ to see them all, say the build thread can show it to ⟦him⟧.
 
-Every font change is a try-on, like a voice:
+Every font change is a try-on:
 
 1. Run `relay.py set font "<name>" --say "<line>"`. Make the line short and name the font, such as "This is the mono font. Keep it?".
 2. When the command succeeds, the caption of that line and of your answer shows the new font. Ask whether ⟦verb:he wants|they want⟧ to keep it, try another, or go back.
