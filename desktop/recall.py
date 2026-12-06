@@ -44,6 +44,7 @@ ANSWER_TOKENS = 48
 NOTE_WHOLE = 600  # Characters. A longer note paragraph shows a snippet around its match.
 WHO = {"spoken": "the owner spoke", "typed": "the owner typed"}
 NO_WORDS = "Give one or more words to search for."
+MEMORY_OFF = "Rook's memory is off, so there is nothing to search."
 
 
 class Stale(sqlite3.DatabaseError):
@@ -87,6 +88,16 @@ def notes_dir():
     if done.returncode == 3:
         return None
     return Path(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else False
+
+
+def memory_off():
+    """True when the memory setting is off. It mirrors settings.memory_in_force(), because importing settings costs a
+    search 20 ms or more."""
+    try:
+        value = json.loads((desk.config_dir() / "rook/settings.json").read_text(encoding="utf-8")).get("memory")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(value, str) and value.strip().lower() == "off"
 
 
 def _version():
@@ -412,6 +423,10 @@ def rebuild():
 
 
 def main(argv):
+    if argv[:1] == ["search"] or argv == ["rebuild"]:
+        if memory_off():  # Nothing is built or logged.
+            print(MEMORY_OFF)
+            return 0
     if argv[:1] == ["search"]:
         return search(" ".join(argv[1:]))
     if argv == ["rebuild"]:
@@ -695,6 +710,19 @@ def check():
         out = found("observatory")
         assert ("«observatory»" in out) == (code != 3), (code, out)
     shutil.rmtree(agents)
+
+    # With the memory setting off, a search or a rebuild prints one line, and nothing is built or logged.
+    config = desk.config_dir() / "rook/settings.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"memory": "Off"}))
+    _delete_index()
+    log_path().unlink(missing_ok=True)
+    for argv in (("search", "heron"), ("rebuild",)):
+        assert run(*argv) == (0, MEMORY_OFF + "\n", ""), argv
+    assert not index_path().exists() and not log_path().exists()
+    config.write_text(json.dumps({"memory": "on"}))
+    assert "«heron»" in found("heron")
+    config.unlink()
 
     # The command line: no words is exit 2.
     import subprocess

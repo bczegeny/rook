@@ -550,6 +550,7 @@ def settings_command(argv):
         values["thread_milestones"] = dict(zip(("value", "source"), settings.thread_milestones_in_force(saved_file)))
         values["debug_replay"] = dict(zip(("value", "source"), settings.debug_replay_in_force(saved_file)))
         values["nightly_reflection"] = dict(zip(("value", "source"), settings.nightly_reflection_in_force(saved_file)))
+        values["memory"] = dict(zip(("value", "source"), settings.memory_in_force(saved_file)))
         # The daily check reads the file at each look. A developer checkout never checks.
         check, source = update_check.mode(saved_file)
         why = update_check.developer()
@@ -755,6 +756,29 @@ def settings_command(argv):
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
         utter(f"Saved nightly_reflection = {value}. " + ("The daily restart runs a reflection pass each night."
                                                          if value == "on" else "The daily restart runs no reflection pass."))
+        return
+    if key == "memory":  # The prompt reads it at Rook's next start; remember, search and the dream read the file at once.
+        value = value.strip().lower()
+        old = settings.memory_in_force(saved)[0]
+        if value == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if value not in settings.MEMORY_MODES:
+            leave(f"memory must be on or off. {value} is not one of them.")
+        save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
+        if value == "on":
+            utter("Saved memory = on. Rook's memory comes back at its next start.")
+        elif not memory.is_shared():
+            utter("Saved memory = off. From Rook's next start, Rook loads no memory index, has no memory lines in its "
+                  "prompt, and saves and searches nothing. The nightly dream skips Rook. Your notes and the journal "
+                  "stay as they are.")
+        else:
+            utter("Saved memory = off. From Rook's next start, Rook loads no memory index, has no memory lines in its "
+                  "prompt, and saves and searches nothing. Your notes and the journal stay as they are. The shared "
+                  "nightly dream still reads Rook's conversations into Rook's notes. Claude Code still loads the "
+                  "shared memory index through your own session start hook. relay.py memory remove-shared removes "
+                  "the shared memory system for every agent.")
         return
     if key in ("owner_name", "owner_pronouns", "assistant_name"):  # Rook's prompt names both, so these take effect at its next start.
         value = value.strip() if key != "owner_pronouns" else value.strip().lower()
@@ -2650,6 +2674,7 @@ def restore_stop_signals(previous):
         signal.signal(sig, handler)
 DAILY_NOTE = ("The daily restart after the nightly dream. Your code did not change. Your memory notes may be new, "
               "so read the ones that relate before you answer from memory.")
+DAILY_NOTE_NO_MEMORY = "The daily restart. Your code did not change."  # The memory setting is off.
 REFLECTION_NOTE = (f"Below is last night's reflection on your own work, from one agent pass over your turns. If one "
                    f"or two items are worth {OWNER}'s time, offer them in a sentence each within your report. When "
                    "none are, say nothing of it. You change no skill or prompt by yourself: an item "
@@ -2659,18 +2684,21 @@ REFLECTION_NOTE = (f"Below is last night's reflection on your own work, from one
 
 def daily_note():
     """The daily restart note: DAILY_NOTE, and last night's reflection when its pass wrote a brief. Any failure of the
-    pass prints one line and leaves the note as DAILY_NOTE, so the restart goes on. nightly_reflection off runs no pass."""
-    if settings.nightly_reflection_in_force(read_settings()[0])[0] == "off":
-        return DAILY_NOTE
+    pass prints one line and leaves the note as DAILY_NOTE, so the restart goes on. nightly_reflection off runs no pass.
+    memory off gives DAILY_NOTE_NO_MEMORY in place of DAILY_NOTE."""
+    saved = read_settings()[0]
+    plain = DAILY_NOTE if settings.memory_in_force(saved)[0] == "on" else DAILY_NOTE_NO_MEMORY
+    if settings.nightly_reflection_in_force(saved)[0] == "off":
+        return plain
     try:
         import reflect  # Loads only for the daily restart and its own command.
         ok, message, brief = reflect.run()
         utter(message, file=sys.stdout if ok else sys.stderr, flush=True)
         if ok and brief:
-            return f"{DAILY_NOTE}\n\n{settings.render(REFLECTION_NOTE.format(reflect.folder()))}\n\n{brief}"
+            return f"{plain}\n\n{settings.render(REFLECTION_NOTE.format(reflect.folder()))}\n\n{brief}"
     except Exception as error:
         utter(" ".join(f"Reflection failed: {type(error).__name__}: {error}".split()), file=sys.stderr, flush=True)
-    return DAILY_NOTE
+    return plain
 
 
 def unit_state(unit):
@@ -3526,6 +3554,8 @@ def handoff_command(argv):
 
 def remember_command(argv):
     """Append one fact and why to Rook's own memory/incoming.jsonl with no model call."""
+    if settings.memory_in_force(read_settings()[0])[0] == "off":
+        sys.exit("Rook's memory is off. Nothing was saved.")
     if memory.is_shared():
         sys.exit('Shared memory is active; use ~/.agents/bin/remember "<fact and why>" instead.')
     if not argv:

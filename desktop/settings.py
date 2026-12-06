@@ -95,6 +95,10 @@ THREAD_MILESTONES = "off"
 # that agent usage. relay.py reflect still runs a pass by hand.
 NIGHTLY_REFLECTION_MODES = ("on", "off")
 NIGHTLY_REFLECTION = "on"
+# Whether Rook has memory: its memory lines and index in the prompt, remember, search and its own dream. On by default.
+# Off keeps the notes and the journal as they are. The prompt reads it at Rook's next start.
+MEMORY_MODES = ("on", "off")
+MEMORY = "on"
 # How much of an agent's words Rook reads back, from a T3 thread, a Herdr pane or a Pi session: one limit for all,
 # about 1,000 words, so a fix to one is a fix to all.
 READBACK_LIMIT = 6000
@@ -137,7 +141,7 @@ MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
-            "thread_milestones", "debug_replay", "update_check", "nightly_reflection", "speak_thoughts",
+            "thread_milestones", "debug_replay", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "recording_minutes", *RANGES, *AGENT_SETTINGS,
             "owner_name", "owner_pronouns", "talk_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model")
@@ -194,6 +198,8 @@ def valid(data):
         elif key == "update_check" and isinstance(value, str) and value.strip().lower() in ("on", "off"):
             found[key] = value.strip().lower()
         elif key == "nightly_reflection" and isinstance(value, str) and value.strip().lower() in NIGHTLY_REFLECTION_MODES:
+            found[key] = value.strip().lower()
+        elif key == "memory" and isinstance(value, str) and value.strip().lower() in MEMORY_MODES:
             found[key] = value.strip().lower()
         elif key == "speak_thoughts" and isinstance(value, str) and value.strip().lower() in SPEAK_THOUGHTS_MODES:
             found[key] = value.strip().lower()
@@ -621,6 +627,13 @@ def nightly_reflection_in_force(saved):
     if saved.get("nightly_reflection") in NIGHTLY_REFLECTION_MODES:
         return saved["nightly_reflection"], "settings file"
     return NIGHTLY_REFLECTION, "default"
+
+
+def memory_in_force(saved):
+    """Return (memory mode, source): the saved mode while valid, else the default (on)."""
+    if saved.get("memory") in MEMORY_MODES:
+        return saved["memory"], "settings file"
+    return MEMORY, "default"
 
 
 def speak_thoughts_in_force(saved):

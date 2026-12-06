@@ -2340,6 +2340,29 @@ def check_agent():
                     await c.submit("Sixth turn.", source="spoken")
                     sixth = turn_text(kind, written)
                     assert "\n- Omarchy Agent | notes | m1 | t1 | snoozed\n" in sixth and "out of date" not in sixth, sixth
+                # The memory setting: on is the same as no key. Off leaves every memory line out, and each harness
+                # still adapts the prompt, since its table skips the memory row. Its own settings file, in scratch.
+                old_cfg = relay.CONFIG
+                relay.settings.CONFIG = relay.CONFIG = Path(folder) / "rook/settings.json"
+                try:
+                    for kind in ("claude", "antigravity", "codex", "pi"):
+                        c, default, _ = await start_session(kind)
+                        default_setup = json.dumps(c.check_setup)
+                        relay.write_settings({"memory": "on"}, {})
+                        c, on, _ = await start_session(kind)
+                        assert on == default, kind  # The setup turn holds a new id and folder each start.
+                        relay.write_settings({"memory": "off"}, {})
+                        c, off, _ = await start_session(kind)
+                        off_setup = json.dumps(c.check_setup)
+                        relay.CONFIG.unlink()
+                        lines = ["recall.py search", "Your memory folder is", "session start",
+                                 "belongs in your memory folder."]
+                        lines += ["machine: oak"] if kind != "claude" else []  # Claude Code runs its own hook.
+                        for line in lines:
+                            assert line in on + default_setup and line not in off + off_setup, (kind, line)
+                        assert "It is your memory of that conversation. Old screenshots are not kept.\n\n" in off, kind
+                finally:
+                    relay.settings.CONFIG = relay.CONFIG = old_cfg
                 # The setup turn carries the delegate skill as each agent reads its own rendered copy, and the person's
                 # workspace skill, both with no frontmatter. No tool call loads them.
                 def strings(value):
