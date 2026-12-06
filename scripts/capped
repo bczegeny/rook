@@ -14,7 +14,8 @@ cores=$(nproc --all)
 cpu_quota=$((cores * 50))
 mem_kb=$(awk '/^MemTotal:/ { printf "%d", $2 / 4; exit }' /proc/meminfo)
 
-exec systemd-run --user --scope --quiet \
+# systemd 262 names a scope after the caller's pid, and this wrapper execs, so a nested call needs its own name.
+exec systemd-run --user --scope --quiet --unit "rook-capped-$$-$(date +%s%N)" \
 	-p "CPUQuota=${cpu_quota}%" \
 	-p "MemoryMax=${mem_kb}K" \
 	-p MemorySwapMax=0 \
