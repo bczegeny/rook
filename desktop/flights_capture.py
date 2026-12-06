@@ -760,6 +760,10 @@ def check_early_landing():
     assert sc.flights.flock.bodies["oak/t5"].last is None
     run(4.0)
     assert sc.flights is not None and "oak/t5" not in sc.flights.flock.bodies
+    point(sc, clock.t, on_loop=True)
+    run(3.0)  # The always view folds and opens again with names.
+    assert sc.flights.flock.landed and sc.flights.spots and all(
+        "\u00b7" not in text for text, *_ in sc.flights.spots), "the main overlay draws no landed line"
 
 
 def check_give_way():
@@ -797,6 +801,8 @@ def check_faults():
     sc, clock, run = live()
     ov.Overlay._append_flight_names(types.SimpleNamespace(scene=sc, _flight_names=boom), None, 0.0, 0.0, 1.0)
     assert sc.flights is None and run(0.1) == [], "the names: contained"
+    feed(sc, {"flights": roster([0, 1])}, clock.t)
+    assert sc.flights is None, "flights stay off after a fault until the overlay restarts"
 
 
 def opened(sc, clock, run):

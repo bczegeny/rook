@@ -5082,6 +5082,11 @@ def _parse_flights(items):
     return out
 
 
+def _flight_font():
+    """What the flights' names are set in, for their cache keys: the pack's lettering, or the label font."""
+    return id(LETTERING) if LETTERING else (LABEL_FONT.to_string(), LABEL_SPACING)
+
+
 class FlightsState:
     """The live threads around the resting loop (the flights_view setting): each thread in flight is a body of the
     Familiars model (familiars.py), each running subagent a young on a hair of dust. The daemon sends the whole list
@@ -5216,9 +5221,10 @@ class FlightsState:
             path = ds.row_path(row)
             (ex, ey), (bx, by) = ds._at3(path, 1.0), ds._at3(path, 0.9)
             d = math.hypot(ex - bx, ey - by) or 1.0
-            row["familiar"] = True
             y = ey + scene.dispatch_y_offset() - scene.rest_y_offset()
-            return self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y), ((bx - ex) / d, (by - ey) / d))
+            b = self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y), ((bx - ex) / d, (by - ey) / d))
+            row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
+            return b
         b = self._add(f, now)
         x, y = self.flock.stage.at(b.seat)[:2]
         lx, ly = familiars.loop_point(self.flock, x, y)
@@ -5379,7 +5385,7 @@ class FlightsState:
     # ---- names ----
     def geometry(self, text, grow, kind="name"):
         """Where _flight_sprite's letters sit in it (see _type_geometry)."""
-        key = (text, grow, kind, id(LETTERING), id(PALETTE))
+        key = (text, grow, kind, _flight_font(), id(PALETTE))
         if key not in self._geometry:
             while len(self._geometry) > max(256, 2 * len(self.spots)):  # The oldest goes; what is on screen stays.
                 del self._geometry[next(iter(self._geometry))]
@@ -5407,7 +5413,7 @@ class FlightsState:
         flock, grow = self.flock, self.flock.stage.name_scale
         self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
         lines = [(n, "name") for n in flock.names(now)] + [(n, "label") for n in flock.details(now)] + [
-            (n, "label") for n in flock.landed_lines(now)]
+            (n, "label") for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay seats none.
         for (text, x, top, a, t_r, anchor), kind in lines:
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
@@ -5534,6 +5540,7 @@ class Scene:
         self.waiting = ""
         self.flights_view = "hover"  # The flights_view setting, as Rook last sent it.
         self.flights = None  # The live threads around the loop (FlightsState), once a list comes and the view is on.
+        self.flights_faulted = False  # A fault turned flights off for this run of the overlay (see flights_fault).
         self.flights_staged = False  # On the companion stage: set by the window.
         self.flights_hidden = False  # The overlay is hiding (dark, or a game without the game mode): set by the window.
         self.flights_panel = False  # The answer panel is open or opening, which flights give way to: set by the window.
@@ -6207,7 +6214,8 @@ class Scene:
                 self.flights = None
             elif self.flights is not None:
                 self.flights.view = self.flights_view
-        if isinstance(msg.get("flights"), list) and self.flights_view != "off" and (msg["flights"] or self.flights):
+        if (isinstance(msg.get("flights"), list) and self.flights_view != "off" and not self.flights_faulted
+                and (msg["flights"] or self.flights)):
             if self.flights is None:  # Made only once a thread is in flight: until then flights cost nothing.
                 self.flights = FlightsState(self.flights_view, self.flights_staged)
             try:  # A fault turns flights off; the rest of this message still applies.
@@ -6273,6 +6281,8 @@ class Scene:
         self.retheme()
         for c in self.captions:
             c.relayout()
+        if self.flights is not None:
+            self.flights.measured = False  # Its names are measured again in the new font as the view shows.
 
     def resting(self, now):
         return bool(self.captions) or now - max(self.state_at, self.caption_gone_at) < REST_SECONDS
@@ -6348,9 +6358,9 @@ class Scene:
         return turns[int((now - self.activity_at) / TURN_SECONDS) % len(turns)] if turns else self.activity
 
     def flights_fault(self, where, error):
-        print(f"the flights are off after a fault in {where}: {type(error).__name__}: {error}", file=sys.stderr,
-              flush=True)
-        self.flights = None
+        print(f"the flights are off until the overlay restarts, after a fault in {where}: {type(error).__name__}: "
+              f"{error}", file=sys.stderr, flush=True)
+        self.flights, self.flights_faulted = None, True
 
     def _step_flights(self, now):
         """The flights' frame."""
@@ -12650,7 +12660,7 @@ class Overlay(Gtk.Application):
         lettering's dust as the fan's names are, then faded with its body and the view."""
         flights = self.scene.flights
         for text, x, top, alpha, t_r, anchor, grow, kind in flights.spots if flights is not None else ():
-            key = ("flight", text, scale, grow, kind, id(LETTERING), id(PALETTE))
+            key = ("flight", text, scale, grow, kind, _flight_font(), id(PALETTE))
             if key not in self._name_textures:
                 while len(self._name_textures) > max(64, 2 * len(flights.spots)):  # The oldest goes; on screen stays.
                     del self._name_textures[next(iter(self._name_textures))]
