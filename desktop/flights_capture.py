@@ -311,7 +311,7 @@ def grown(n):
 
 def still(n, staged, landed=0, body=None):
     """One still in the real window: n threads settled with the view open (on the main overlay the pointer comes to
-    the loop once home has settled; the stage needs none), then on a body's box when body is given."""
+    the loop once home has settled; the stage needs none), then on a body's box when body is given ("cut": the first with a cut name)."""
     st, sc = settled(n, staged, landed)
     cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H + grown(n), 1.0)
     sc.spring_back = lambda: cam.gl.read_springs(sc)
@@ -319,6 +319,8 @@ def still(n, staged, landed=0, body=None):
         if step == FPS and not staged:
             point(sc, step / FPS, on_loop=True)
         if step == round(3.0 * FPS) and body is not None:
+            if body == "cut":  # The first body whose name is cut.
+                body = next(t for t, b in sc.flights.flock.bodies.items() if b.name_half > b.half + 0.5)
             point(sc, step / FPS, tid=body)  # Its detail line shows.
         centre, k = tick(cam, st, sc, step / FPS)
         sc.dispatch_gl_rows(step / FPS)
@@ -359,6 +361,8 @@ def sheet(out):
     board(tiles, os.path.join(out, "sheet-stage-dark.png"))
     still(6, False, body="oak/t2").write_to_png(os.path.join(out, "still-main-detail-dark.png"))
     still(6, True, landed=4, body="oak/t2").write_to_png(os.path.join(out, "still-stage-detail-dark.png"))
+    still(6, False, body="cut").write_to_png(os.path.join(out, "still-main-cut-hover-dark.png"))
+    still(6, True, landed=4, body="cut").write_to_png(os.path.join(out, "still-stage-cut-hover-dark.png"))
 
 
 def births(out):
