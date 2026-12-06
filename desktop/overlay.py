@@ -13395,6 +13395,8 @@ class Overlay(Gtk.Application):
             self._cancel_render()
         if self.scene.state != previous and self.opacity == 0 and self._should_show(time.monotonic()):
             self.scene.scatter()
+        if previous == "speaking" != self.scene.state and self.details.strip():
+            self._set_answer(self.details)  # The spoken answer is done: it joins the history.
         if self.scene.state != previous and self.scene.state == "listening":
             self.spoken = self.details = ""
         if isinstance(msg.get("spoken"), str):
@@ -13406,7 +13408,7 @@ class Overlay(Gtk.Application):
                 self.card_details = details
             else:
                 self.details = details
-                if details.strip():
+                if details.strip() and self.scene.state != "speaking":  # One being spoken joins when it ends.
                     self._set_answer(details)
         if msg.get("state") == "permission":
             self._open_card(msg)
@@ -13845,14 +13847,23 @@ class Overlay(Gtk.Application):
         self._place_answer()
 
     def _set_answer(self, text):
-        """A new written answer becomes the newest in the history, and the panel shows it. An open panel shows it in
-        place: from the top for a new answer, at the same scroll for more of the answer already shown."""
+        """A new written answer becomes the newest in the history. A closed panel moves to it. An open panel keeps
+        the answer the owner reads, and its count grows; more of the answer it shows updates in place, at the same
+        scroll."""
         newest = self.answers[-1] if self.answers else ""
         if text == newest:
             return
         same = bool(newest) and newest.strip().split("\n\n")[0] == text.strip().split("\n\n")[0]
-        self.answers = (self.answers[:-1] if same else self.answers[1 - ANSWER_HISTORY:]) + [text]
+        kept = self.answers[:-1] if same else self.answers[1 - ANSWER_HISTORY:]
+        at = self.answer_at - (0 if same else len(self.answers) - len(kept))  # Where the shown answer is now.
+        self.answers = kept + [text]
         same = same and self.answer == newest
+        if (self.answer_open or self._stage_panel) and not same and 0 <= at < len(kept):
+            self.answer_at = at
+            self._show_history()
+            if self._stage_panel:
+                self.stage.send(self._stage_panel_message())
+            return
         self.answer, self.answer_at = text, len(self.answers) - 1
         self._show_history()
         if self._stage_panel:
@@ -13902,14 +13913,15 @@ class Overlay(Gtk.Application):
         if self.details.strip() and self.scene.captions:
             self._toggle_answer()
 
-    def _on_loop(self, x, y):
+    def _on_loop(self, x, y, busy=False):
+        """True when (x, y) is on the resting loop; with busy, on its spot during a turn too."""
         w, h = LOOP_HIT
         if getattr(self, "companion_stage", None) is not None:  # The loop at its size, where the stage has it.
             cx, cy = self.companion_stage.centre(self.scene.last)
             k = COMPANION_SCALE
-            return self.scene.home and abs(x - cx) <= w * k / 2 and abs(y - cy) <= h * k / 2
+            return (self.scene.home or busy) and abs(x - cx) <= w * k / 2 and abs(y - cy) <= h * k / 2
         cx = self._canvas_cx(self.area.get_width() or self._win_width)
-        return self.scene.home and abs(x - cx) <= w / 2 and abs(y - self.scene.rest_pad) <= h / 2
+        return (self.scene.home or busy) and abs(x - cx) <= w / 2 and abs(y - self.scene.rest_pad) <= h / 2
 
     # ---- dragging Rook aside ----
     def _away(self):
@@ -13978,7 +13990,7 @@ class Overlay(Gtk.Application):
                 # Rook reads Shift from the keyboard, as in _replay_clicked, and answers a plain click with the toggle.
                 self._emit({"event": "loop_click",
                             "shift": bool(gesture and gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)})
-            elif self._on_loop(x, y) and self.answer:
+            elif self._on_loop(x, y, busy=True) and self.answer:  # While Rook works too.
                 self._toggle_answer()
             elif self._on_stage_captions(x, y):
                 self._caption_clicked()
@@ -16608,7 +16620,7 @@ def _check_placement():
     ov = types.SimpleNamespace(wow=False, replay_on=False, emitted=[], toggled=[], dark=False, stage_on=False,
                                scene=Scene(0.0), _staged=None, opacity=1.0, face=None, spoken="", details="",
                                area=types.SimpleNamespace(queue_draw=lambda: None))
-    ov.__dict__.update(_on_loop=lambda x, y: True, _on_stage_captions=lambda x, y: False, _emit=ov.emitted.append,
+    ov.__dict__.update(_on_loop=lambda x, y, busy=False: True, _on_stage_captions=lambda x, y: False, _emit=ov.emitted.append,
                        _toggle_answer=lambda: ov.toggled.append(True), _should_show=lambda _now: True,
                        _apply_state=lambda: None, _off_screen=lambda: False, _stage_context=lambda: None)
     for answer, on in (("An answer.", False), ("", False), ("An answer.", True), ("", True)):
@@ -16621,8 +16633,66 @@ def _check_placement():
         ov.toggled[:] = []
         Overlay.handle(ov, {"toggle_answer": True})
         assert ov.toggled == ([True] if answer else []), (answer, on, ov.toggled)
+    _check_answer_while_busy()
     print("placement and focus following (monitors, fractional scale, reserved, follow, start order): ok")
     _check_companion_stage()
+
+
+def _check_answer_while_busy():
+    """The loop takes a click while Rook thinks or speaks, and the card shows the last finished answer. The answer
+    being spoken joins the history when its speech ends; an open card stays on the answer the owner reads, and its
+    position and count move."""
+    sent, marks = [], {}
+    ov = types.SimpleNamespace(wow=False, replay_on=False, dark=False, stage_on=False, scene=Scene(0.0), _staged=None,
+                               opacity=1.0, face=None, spoken="", details="", answer="", answers=[], answer_at=0,
+                               answer_open=False, _stage_panel=False, _region_key=None, companion_stage=None,
+                               _centred=True, area=types.SimpleNamespace(queue_draw=lambda: None, get_width=lambda: 400),
+                               stage=types.SimpleNamespace(send=lambda m: sent.append(m) or True, hide=lambda: None),
+                               history_label=types.SimpleNamespace(set_markup=lambda m: marks.update(label=m)),
+                               history_back=types.SimpleNamespace(set_sensitive=lambda on: marks.update(back=on)),
+                               history_next=types.SimpleNamespace(set_sensitive=lambda on: marks.update(next=on)))
+    for name in ("_on_loop", "_canvas_cx", "_set_answer", "_open_answer", "_close_answer", "_toggle_answer",
+                 "_show_history", "_stage_panel_message", "_stage_hide"):
+        setattr(ov, name, getattr(Overlay, name).__get__(ov))
+    ov.__dict__.update(_on_stage_captions=lambda x, y: False, _should_show=lambda _now: True, _apply_state=lambda: None,
+                       _off_screen=lambda: False, _stage_context=lambda: None, _staging=lambda: True)
+
+    def click():
+        ov.carry = [None, (0, 0), (200.0, ov.scene.rest_pad), False]
+        Overlay._carry_end(ov, None, 0.0, 0.0)
+
+    def shown():
+        return sent[-1]["panel"]["text"], sent[-1]["index"], sent[-1]["count"]
+
+    Overlay.handle(ov, {"answers": ["First.", "Second."]})
+    for state in ("thinking", "speaking"):
+        Overlay.handle(ov, {"state": state, **({"details": "Third, being spoken."} if state == "speaking" else {})})
+        assert not ov.scene.home and ov._on_loop(200.0, ov.scene.rest_pad, busy=True), state
+        assert not ov._on_loop(200.0, ov.scene.rest_pad), "the hover and the flights still wait for rest"
+        click()
+        assert ov._stage_panel and shown() == ("Second.", 0, 2), (state, shown())
+        click()
+        assert not ov._stage_panel, state
+    Overlay.handle(ov, {"details": "Third, being spoken. And more."})
+    assert ov.answers == ["First.", "Second."], "the answer being spoken waits for its end"
+    click()
+    Overlay.handle(ov, {"state": "result", "details": "Third, being spoken. And more."})
+    assert ov.answers[-1] == "Third, being spoken. And more." and len(ov.answers) == 3, ov.answers
+    assert ov.answer == "Second." and shown() == ("Second.", 1, 3), shown()
+    click()
+    click()
+    assert shown() == ("Third, being spoken. And more.", 0, 3), "the card opens on the newest again"
+    click()
+    # The overlay's own panel: its header counts from the oldest, and the arrows show a newer answer is ready.
+    ov.answer_open, ov.answer, ov.answer_at = True, "Third, being spoken. And more.", 2
+    Overlay.handle(ov, {"state": "speaking", "details": "Fourth."})
+    Overlay.handle(ov, {"state": "listening"})  # Cut short: what was written still joins.
+    assert ov.answers[-1] == "Fourth." and ov.answer_at == 2 and ov.answer.startswith("Third"), ov.answers
+    assert "3 / 4" in marks["label"] and marks["back"] and marks["next"], marks
+    ov.answer_open = False
+    Overlay.handle(ov, {"state": "result", "details": "Fifth."})
+    assert ov.answer == "Fifth." and ov.answer_at == 4, "a closed panel moves to the newest, as before"
+    print("the answer card while busy: ok")
 
 
 def _check_render():
