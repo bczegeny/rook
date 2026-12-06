@@ -583,7 +583,8 @@ def rects(sc, stage=None):
 
 def check_pool():
     """Past 30 bodies and young each hair holds the budget's grains, rows keep every slot in place, a fold touches
-    only its own slots, a full pool leaves a body waiting with no fault, and drops give every waiting body its slots."""
+    only its own slots, a crowd past the budget's floors grows the pool and hides no one, and at 100 threads with no
+    young, or 30 with 60 young and one asking, every body and young has slots and every body a name."""
     flock, clock = fm.Familiars(fm.OVERLAY), types.SimpleNamespace(t=0.0)
 
     def frames(n):
@@ -607,16 +608,26 @@ def check_pool():
         n for _, n in y.hair)) == y.nh for y in young) and min(y.nh for y in young) < 10, "each hair fills its slots"
     fm.fold(flock, rows, clock.t, 0.5)
     assert len(rows) <= fm.POOL * 11
-    k = 12
-    while all(b.slot is not None for b in flock.bodies.values()):
+    for k in range(12, 100):
         flock.add(f"p{k}", f"Pool {k}", "bell", clock.t)
-        k += 1
     rows = frames(3)
-    fm.fold(flock, rows, clock.t, 0.5)  # A body with no slot folds with no fault.
-    for tid in list(flock.bodies)[:k - 12]:
+    fm.fold(flock, rows, clock.t, 0.5)
+    assert flock.pool.size > fm.POOL and all(b.slot is not None for b in flock.bodies.values()), "the pool grows"
+    for tid in list(flock.bodies)[:50]:
         fm.drop_now(flock, tid)
     frames(3)
-    assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+    assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body keeps its slots"
+    for n, young, asking in ((100, {}, ()), (30, {k: 2 for k in range(30)}, (1,))):
+        sc, clock, run = live(range(n))
+        feed(sc, {"flights": roster(range(n), asking=asking, young=young)}, clock.t)
+        point(sc, clock.t, on_loop=True)
+        run(3.0)
+        flock = sc.flights.flock
+        bodies = list(flock.bodies.values())
+        named = {name for name, *_ in flock.names(clock.t)}
+        assert len(bodies) == n and all(b.slot is not None and b.last is not None for b in bodies), n
+        assert sum(1 for b in bodies for y in b.young if y.slot is not None and y.hair is not None) == 2 * len(young)
+        assert all(b.name in named for b in bodies), ("every body has a name", n)
 
 
 def check_strand_birth():

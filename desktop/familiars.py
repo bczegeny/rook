@@ -400,6 +400,8 @@ class Pool:
             yield at, self.size - at
 
     def alloc(self, n):
+        if self.room() < n:  # Past the budget's floors (many bodies and young): the pool grows, so no one is hidden.
+            self.size += n - self.room()
         for start, length in self._gaps():
             if length >= n:
                 self.used.append((start, n))
@@ -412,8 +414,6 @@ class Pool:
             need -= take
             if not need:
                 break
-        if need:
-            raise RuntimeError(f"flights pool full: {n} more grains do not fit in {self.size}")
         self.used = sorted(self.used + runs)
         return tuple(runs)
 
@@ -899,6 +899,7 @@ class Familiars:
         self.measure_label = measure_label or (lambda text: 0.82 * self.measure(text))
         # The shader makes about one grain in eight a sparkle by its instance number and draws it 2.25 times as bright.
         # On a small body that reads as a lit spot beside the rail, so the pool evens those slots out.
+        self.gid0, self.spark_n = gid0, POOL
         self.sparks = [i * 11 + 2 for i in range(POOL) if (((i + gid0) * 2654435761) & 0xFFFFFFFF) % 100 < 12]
         self.pool = Pool()
         self.bodies = {}
@@ -1054,23 +1055,20 @@ class Familiars:
                     b.grains = build(b.plan, nb)
                     b.slot = self._take(nb)
                     break
-        for b in self.bodies.values():  # A body that met a full pool takes its slots once there is room.
-            if b.slot is None and b.finish_at is None and self.pool.room() >= nb:
+        for b in self.bodies.values():  # A body with no slots yet takes them: the pool grows rather than hide it.
+            if b.slot is None and b.finish_at is None:
                 b.grains = build(b.plan, nb)
                 b.slot = self._take(nb)
         for b in self.bodies.values():
             for y in b.young:
-                if y.slot is None and y.gone is None and self.pool.room() >= ny + nh:
+                if y.slot is None and y.gone is None:
                     y.grains = build(b.plan, ny, young=True)
                     y.slot, y.hair, y.nh = self._take(ny), self._take(nh), nh
                     y.born = max(y.born, now)  # A young that waited for room buds now, not all at once.
 
     def _take(self, n):
-        """n slots, or None when even the smallest budget overflows the pool."""
-        try:
-            return self.pool.alloc(n)
-        except RuntimeError:  # Past about 30 threads with 60 subagents, a body or young waits unseen for room.
-            return None
+        """n slots: the pool grows when even the smallest budget overflows it."""
+        return self.pool.alloc(n)
 
     def _free_old(self, now, force=False):
         for b in self.bodies.values():
@@ -1217,6 +1215,10 @@ class Familiars:
                 out += ZERO * (start - at)
             out += data
             at = start + len(data) // 11
+        if len(out) // 11 > self.spark_n:  # The pool grew past POOL: its new slots take sparkles by the same rule.
+            self.sparks += [i * 11 + 2 for i in range(self.spark_n, len(out) // 11)
+                            if (((i + self.gid0) * 2654435761) & 0xFFFFFFFF) % 100 < 12]
+            self.spark_n = len(out) // 11
         if out:
             for i in self.sparks:  # The rows end at the last slot in use, not at the pool's end.
                 if i >= len(out):
@@ -1477,9 +1479,6 @@ class Familiars:
         n = FIL
         if b.fil is None:
             b.fil = (self._take(n), n)  # Counted in the budget since the ask.
-            if b.fil[0] is None:
-                b.fil = None
-                return None
         c = (now - b.asking_at - BREATH_LEAD) % BREATH
         head = -0.25 + 1.5 * smoother((c - 0.75) / 1.45)  # It takes over from the band down the body.
         rows = []
