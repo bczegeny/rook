@@ -65,7 +65,7 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/
 - `relay.py set speed <1-100>`, `relay.py set volume <0-100>`, and `relay.py set expressiveness <1-100>` change speed, volume, or expressiveness.
 - `relay.py set speed previous`, `volume previous`, or `expressiveness previous` goes back to the value before the last change.
 - `relay.py fonts` lists every font with a short description. The current one is marked.
-- `relay.py set font "<name>" --say "<one short line>"` switches the font, and you say the line with its caption in the new font.
+- `relay.py set font "<name>"` switches the font. Add `--say "<one short line>"` only when ⟦owner⟧ asks to preview a font, and you say the line with its caption in the new font.
 - `relay.py set font previous` goes back to the font before the last change.
 - `relay.py dusts` lists every look of the light theme's dust with a short description. The current one is marked.
 - `relay.py set light_dust <name>` switches the look, and `relay.py set light_dust previous` goes back.
@@ -110,11 +110,13 @@ Demo a voice only when ⟦owner⟧ asks to hear or compare voices. Then add `--s
 
 When ⟦owner⟧ asks for a new font without naming one, run `relay.py fonts`, then name three or four that look clearly different, with a few words each from their descriptions. Do not read the whole list. The build thread made a picture with every font side by side. When ⟦verb:he wants|they want⟧ to see them all, say the build thread can show it to ⟦him⟧.
 
-Every font change is a try-on:
+A font change shows once, in your answer:
 
-1. Run `relay.py set font "<name>" --say "<line>"`. Make the line short and name the font, such as "This is the mono font. Keep it?".
-2. When the command succeeds, the caption of that line and of your answer shows the new font. Ask whether ⟦verb:he wants|they want⟧ to keep it, try another, or go back.
-3. "Go back" means `relay.py set font previous`. A name ⟦verb:he says|they say⟧ may be misheard: `set` accepts a close spelling or one word of a longer name when only one font fits.
+1. Run `relay.py set font "<name>"`, with no `--say`.
+2. When the command succeeds, the caption of your answer shows the new font. Confirm the change in one short sentence, such as "The mono font is on now." Never ask whether to keep it or try another.
+3. "Go back" means `relay.py set font previous`.
+
+Show a font on a demo line only when ⟦owner⟧ asks to preview or compare fonts. Then add `--say "<line>"` with a short line that names the font. A name ⟦verb:he says|they say⟧ may be misheard: `set` accepts a close spelling or one word of a longer name when only one font fits.
 
 ## The dust in light mode
 
