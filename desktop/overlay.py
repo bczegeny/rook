@@ -164,6 +164,7 @@ import devs_pack  # Data-driven Devs theme pack manifest and 3D form registry.
 import pack_player  # Switchable theme pack loader and flipbook atlas player (FORMAT.md).
 import constellation  # A diagram the model writes as one line, drawn by the presence's own grains.
 import desk  # The companion_screen monitor match, shared with relay.py.
+import familiars  # The flights' bodies: each live thread a small body of Rook's own dust (FlightsState).
 import filament  # How a constellation looks: filament lines its grains build, light and carry home.
 import render as scenes  # The dust scene format; the overlay reads its label type and timings.
 import stage_link  # The stage host's link, for diagrams and the panel when the stage setting is on.
@@ -1904,21 +1905,27 @@ REVEAL_GRAINS = (6, 90)  # Grains per letter, and at most per word.
 _TYPE_GEOMETRY = {}
 
 
+def _type_layout(text, font, spacing):
+    """text set in font, its letters spaced by spacing px, as _word_sprite draws it."""
+    layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
+    layout.set_font_description(font)
+    if spacing:
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_letter_spacing_new(int(spacing * Pango.SCALE)))
+        layout.set_attributes(attrs)
+    layout.set_text(_safe_utf8(text), -1)
+    return layout
+
+
 def _type_geometry(text, font, spacing):
     """Where a _word_sprite's letters sit inside it, in the sprite's logical pixels: their ink box (x, y, w, h) and up
     REVEAL_GRAINS homes, on stroke pixels well inside the letters; then the sprite's own width and height.
     Cached per text and font."""
     key = (text, font.to_string(), spacing)
     if key not in _TYPE_GEOMETRY:
-        if len(_TYPE_GEOMETRY) > 64:
-            _TYPE_GEOMETRY.clear()
-        layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
-        layout.set_font_description(font)
-        if spacing:
-            attrs = Pango.AttrList()
-            attrs.insert(Pango.attr_letter_spacing_new(int(spacing * Pango.SCALE)))
-            layout.set_attributes(attrs)
-        layout.set_text(_safe_utf8(text), -1)
+        while len(_TYPE_GEOMETRY) > 64:  # The oldest goes, so what is on screen stays.
+            del _TYPE_GEOMETRY[next(iter(_TYPE_GEOMETRY))]
+        layout = _type_layout(text, font, spacing)
         ink, logical = layout.get_pixel_extents()
         ox, oy, s = 14 - logical.x, 14 - logical.y, 2  # 14 is _word_sprite's pad; sampled at twice the size.
         x0, y0 = ox + ink.x - 1, oy + ink.y - 1
@@ -4105,6 +4112,7 @@ class DispatchState:
                 "outcome": _norm_dispatch_outcome(entry.get("outcome")),
                 "settled": None,
                 "more": False,
+                "flight": _clean_dispatch_text(entry.get("flight")) or None,  # Its flight's id, when Rook knows it.
             })
         self.folded_rows = []
         shown = list(parsed)
@@ -4145,6 +4153,8 @@ class DispatchState:
                 "outcome": item["outcome"],
                 "settled": None,
                 "grains": grains,
+                "flight": item.get("flight"),
+                "familiar": False,  # A flight's body was born at its strand's end: the body is its mark.
             })
         self._apply_side_mode("both")
         self.landed_at = (lead + max(0, n - 1) * DISPATCH_STAGGER + DISPATCH_TRAVEL) if n else 0.0
@@ -4384,6 +4394,8 @@ class DispatchState:
                     continue
                 return False
             matched.append((found, _norm_dispatch_outcome(entry.get("outcome"))))
+            if flight := _clean_dispatch_text(entry.get("flight")):
+                found["flight"] = flight
         if not matched:
             return outcome_only
         t = max(0.0, now - self.t0)
@@ -4478,7 +4490,7 @@ class DispatchState:
                     rows_out.extend((gx, gy, a * fade_out * 1.15, 0.35, vx * vs, vy * vs, rad, b_val, 1.0,
                                      float(tone_i), 1.0))
             u_h = head * (1.0 - out)
-            if head < 1.0 and u_h > 0.0:
+            if head < 1.0 and u_h > 0.0 and not row.get("familiar"):  # A send that becomes a flight has no lit head.
                 # The head fades as it slows into the strand's end, so it hands over to the name's reveal: no pop. A
                 # teardown in flight draws it back with the strand.
                 land = 1.0 - _smooth((t - begin - DISPATCH_TRAVEL + DISPATCH_LAND) / DISPATCH_LAND)
@@ -4528,7 +4540,7 @@ class DispatchState:
         rows: list[float] = []
         for row in self.rows:
             t_r = self._reveal_at(row, t)
-            if 0.0 <= t_r < REVEAL_SECONDS:
+            if 0.0 <= t_r < REVEAL_SECONDS and not row.get("familiar"):
                 geometry = self._row_geometry(row, self._rooms[0 if row["side"] < 0 else 1])
                 sx, sy = _name_spot(row, geometry, row["ex"], row["y_off"] + y_off)
                 rows += _reveal_rows(geometry, t_r, "left" if row["side"] > 0 else "right", sx, sy)
@@ -4592,7 +4604,7 @@ class DispatchState:
         for row in self.rows:
             head, arrive, since = self._row_timing(row, t)
             show = arrive * (1.0 - out)
-            if show <= 0.005:
+            if show <= 0.005 or row.get("familiar"):  # A flight's body takes over its name and its mark.
                 continue
             lost = row["outcome"] == "not-landed"
             dim = 0.55 if lost else (0.80 if row["outcome"] == "unknown" else 1.0)
@@ -4607,7 +4619,8 @@ class DispatchState:
             # A row whose strand had not landed when the teardown began shows no mark or subtitle.
             landed_ok = self.hold == 0.0 or t <= self.end_at or self.end_at >= row["begin"] + DISPATCH_TRAVEL
             # 1) Outcome mark at strand end (rows still pending at 8 s close quietly with no mark).
-            if landed_ok and head >= 1.0 and not row["more"] and not (row["outcome"] is None and out > 0.001):
+            if (landed_ok and head >= 1.0 and not row["more"]
+                    and not (row["outcome"] is None and out > 0.001)):
                 m_show = show * _smooth((t - row["begin"] - DISPATCH_TRAVEL) / 0.12)  # It fades in as the strand lands.
                 cr.save()
                 if is_nova:
@@ -4960,7 +4973,7 @@ class DispatchState:
         for row, rtex in zip(self.rows, row_texs):
             head, arrive, since = self._row_timing(row, t)
             show = arrive * (1.0 - out)
-            if show <= 0.005:
+            if show <= 0.005 or row.get("familiar"):  # A flight's body takes over its name and its mark.
                 continue
             lost = row["outcome"] == "not-landed"
             dim = 0.55 if lost else (0.80 if row["outcome"] == "unknown" else 1.0)
@@ -4972,7 +4985,8 @@ class DispatchState:
             # A row whose strand had not landed when the teardown began shows no mark or subtitle.
             landed_ok = self.hold == 0.0 or t <= self.end_at or self.end_at >= row["begin"] + DISPATCH_TRAVEL
             # 1) Outcome mark (rows still pending at 8 s close quietly with no mark)
-            if landed_ok and head >= 1.0 and not row["more"] and not (row["outcome"] is None and out > 0.001):
+            if (landed_ok and head >= 1.0 and not row["more"]
+                    and not (row["outcome"] is None and out > 0.001)):
                 m_show = show * _smooth((t - row["begin"] - DISPATCH_TRAVEL) / 0.12)  # It fades in as the strand lands.
                 if row["outcome"] is None:
                     br = (0.45 + 0.35 * (0.5 + 0.5 * math.sin(t * 4.0))) if is_nova else (0.45 + 0.35 * math.sin(t * 8.0))
@@ -5025,6 +5039,449 @@ class DispatchState:
                 if w_alpha > 0.005:
                     stex, slw, slh, spx, spy = rtex["sub"]
                     _blit(stex, tx - spx, ry + rtex["th"] / 2.0 + 2.0 - spy, slw, slh, w_alpha)
+
+
+FLIGHT_STATES = ("working", "asking", "landed")
+FLIGHT_VIEWS = ("hover", "always", "off")
+FLIGHT_NAME_ORIGIN = {"c": "centre", "l": "left", "r": "right"}  # Where a name's reveal spreads from, by its anchor.
+FLIGHT_MARGIN = 24.0  # How far inside a stage's edge the Familiars model keeps every body and name.
+
+
+def _flight_seconds(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(
+        value) else None
+
+
+def _flight_sprite(cr, text, scale, grow, kind="name"):
+    """A flight's name ("name") or one of its small lines ("label"): the pack's lettering for that kind, or, where it
+    does not apply (the light theme, a chosen font), the label style of the theme, ink with its hairline in the light
+    theme."""
+    if LETTERING:
+        return _lettering_sprite(cr, text, scale, kind, None, grow)[0]
+    return _word_sprite(cr, text, scale, _grown(LABEL_FONT, grow), PALETTE["label"], LABEL_SPACING * grow,
+                        PALETTE["label_halos"], PALETTE["label_halo"], PALETTE["label_outline"])[0]
+
+
+def _parse_flights(items):
+    """The daemon's flights list, cleaned: each string as the fan cleans a title, unknown states dropped, and each id
+    once (its first entry)."""
+    out, seen = [], set()
+    for f in items if isinstance(items, list) else ():
+        if not isinstance(f, dict) or f.get("state") not in FLIGHT_STATES:
+            continue
+        fid = _clean_dispatch_text(f.get("id"))
+        if not fid or fid in seen:
+            continue
+        seen.add(fid)
+        kids, kid_ids = [], set()
+        for c in f.get("children") if isinstance(f.get("children"), list) else ():
+            if isinstance(c, dict) and (cid := _clean_dispatch_text(c.get("id"))) and cid not in kid_ids:
+                kid_ids.add(cid)
+                kids.append({"id": cid, "name": _clean_dispatch_text(c.get("name")),
+                             "model": _clean_dispatch_text(c.get("model"), 60), "since": _flight_seconds(c.get("since")),
+                             "doing": _clean_dispatch_text(c.get("doing"))})
+        out.append({"id": fid, "name": _clean_dispatch_text(f.get("name")) or "A thread",
+                    "agent": _clean_dispatch_text(f.get("agent"), 60), "model": _clean_dispatch_text(f.get("model"), 60),
+                    "machine": _clean_dispatch_text(f.get("machine"), 60), "state": f["state"],
+                    "since": _flight_seconds(f.get("since")), "finished": _flight_seconds(f.get("finished")),
+                    "doing": _clean_dispatch_text(f.get("doing")), "children": kids})
+    return out
+
+
+def _flight_font():
+    """What the flights' names are set in, for their cache keys: the pack's lettering, or the label font."""
+    return id(LETTERING) if LETTERING else (LABEL_FONT.to_string(), LABEL_SPACING)
+
+
+class FlightsState:
+    """The live threads around the resting loop (the flights_view setting): each thread in flight is a body of the
+    Familiars model (familiars.py), each running subagent a young on a hair of dust. The daemon sends the whole list
+    ({"flights": [...]}) when it changes; each list is turned into events by comparing it with the last one, by id: a
+    new id is born, asking starts and ends the asking pose, a child buds or goes home, and a landed or vanished id
+    pours into the loop as the loop takes a lap of light. Pulses ({"flight_pulse": ...}) run a strand of light.
+
+    Views: hover opens the full view (the OVERLAY stage, with names) while the pointer is on the resting loop and
+    closes it VIEW_HOVER_GRACE s after it leaves; always keeps the model's relaxed ALWAYS stage out, and a hover folds
+    it into the loop and opens the full view from there; the companion stage shows its COMPANION stage always, with the
+    landed lines. Flights show only while the loop rests (or a send fan gives one its birth), and ease out and in
+    around everything else. Hidden, they cost nothing per frame: events still apply, at once and unseen. No GTK: the
+    overlay, the captures and the checks drive it the same way."""
+
+    def __init__(self, view="hover", staged=False):
+        self.view = view
+        self.flock = None  # The Familiars of the stage in use: made on first use, and again when the stage changes.
+        self.staged = staged  # On the companion stage.
+        self.known = {}  # The last list, by id.
+        self.pulses = []  # (id, way, at) strands of light running now.
+        self.laps = []  # When the loop takes a lap of light for news that came in.
+        self.hover_on, self.hover_until = False, -math.inf
+        self.out_p = self.give_p = 0.0  # Linear progress of the open and of give-way.
+        self.out = self.give = 0.0  # The same, eased.
+        # This frame's names and lines: (text, x, top, alpha, reveal s, anchor, grow, kind, cut), loop-relative; cut is
+        # the width a name wider than its room is drawn to (familiars.Familiars.names), or None.
+        self.spots = []
+        self.boxes = []  # (id, x, y, w, h) of each body the pointer may rest on, loop-relative, while names show.
+        self.edge = None  # Half the room names have about the loop: the stage's half width less its margin.
+        self.settled = False  # Hidden with nothing left to settle: a hidden step then costs nothing.
+        self.measured = False  # Every name measured: unseen, names are measured only once the view first shows.
+        self.last = None
+        self._geometry = {}
+        self._widths = {}  # Ink widths for the model's measures (see width).
+
+    # ---- the model ----
+    def _stage(self, hovered):
+        if self.staged:
+            return familiars.COMPANION
+        return familiars.ALWAYS if self.view == "always" and not hovered else familiars.OVERLAY
+
+    def _flock(self, stage=None):
+        if self.flock is None:
+            stage = stage or self._stage(False)
+            grow = stage.name_scale
+            self.flock = familiars.Familiars(
+                stage, measure=lambda name: self.width(_cased(name, "name"), grow * familiars.NAME_SIZE, "name")
+                if self.measured else 0.0, measure_label=lambda text: self.width(_cased(text, "label"), grow, "label"))
+        return self.flock
+
+    def _rebuild(self, now, stage):
+        """The stage changed: the same flights, seated afresh on the new stage's orbit, with no births."""
+        landed = self.flock.landed if self.flock is not None else {}
+        for line in landed.values():
+            line.w = None  # Measured again at the new stage's scale.
+        self.flock = None
+        self._flock(stage).landed = landed
+        for f in self.known.values():
+            if f["state"] != "landed":
+                self._add(f, now, later=True)
+        self.flock.placed(now)
+
+    def _add(self, f, now, origin=None, back=None, later=False):
+        flock = self.flock
+        b = flock.add(f["id"], f["name"], familiars.family_of(f["agent"], f["model"]), now, later=later)
+        if origin is not None:
+            b.origin, b.back = origin, back
+        self._detail(f, now)
+        for c in f["children"]:
+            flock.spawn(f["id"], c["id"], now)
+        if f["state"] == "asking":
+            flock.ask(f["id"], now)
+        return b
+
+    def _detail(self, f, now):
+        """What the body's detail line says: its model, when it started (on the clock the model runs on), what it does."""
+        since = now - max(0.0, time.time() - f["since"]) if f["since"] else None
+        self.flock.detail(f["id"], model=f["model"] or f["agent"],
+                          doing=f["doing"] if f["doing"] != f["name"] else None, since=since)
+
+    def visible(self):
+        return self.give * self.out > 0.001
+
+    def apply(self, items, now, scene):
+        """A new list from the daemon: turn its differences from the last one into events."""
+        flights = _parse_flights(items)
+        flock, shown = self._flock(), self.visible()
+        self.settled = False
+        for f in flights:
+            fid, b = f["id"], flock.bodies.get(f["id"])
+            if f["state"] == "landed":
+                if b is not None and b.finish_at is None:
+                    self._finish(fid, now, scene)
+                elif fid not in flock.landed:  # Landed unseen, or again while its body still pours in: its line.
+                    flock.land(fid, f["name"], b.finish_at + familiars.UNWIND + familiars.FLIGHT if b is not None else
+                               now - max(0.0, time.time() - f["finished"]) if f["finished"] else now)
+                elif fid in flock.landed and (flock.landed[fid].name != f["name"] or flock.landed[fid].gone is not None):
+                    # Renamed, or back while its line fades: its one line follows, shown.
+                    flock.land(fid, f["name"], flock.landed[fid].at)
+                continue
+            if b is not None and b.finish_at is not None:
+                continue  # Still pouring into the loop: it is born again once it has gone (see step).
+            if b is None:
+                self._born(f, now, scene)
+                continue
+            b.name = f["name"]  # Renamed: the model measures its shown text again (see Familiars._cut).
+            self._detail(f, now)
+            if f["state"] == "asking" and (b.asking_at is None or b.answered_at is not None):
+                flock.ask(fid, now)
+            elif f["state"] == "working" and b.asking_at is not None and b.answered_at is None and shown:
+                flock.answered(fid, now)
+            elif f["state"] == "working" and b.asking_at is not None and b.answered_at is None:
+                familiars.answered_now(flock, fid, now)  # Unseen, the pose ends at once.
+            kids = dict.fromkeys(c["id"] for c in f["children"])  # In order, each once.
+            live = dict.fromkeys(y.cid for y in b.young if y.gone is None)
+            for cid in kids:
+                if cid not in live:
+                    flock.spawn(fid, cid, now)
+            for cid in live:
+                if cid not in kids:
+                    if shown:
+                        flock.retire(fid, cid, now)
+                    else:
+                        familiars.young_home_now(flock, fid, cid)
+        ids = {f["id"] for f in flights}
+        for fid, b in list(flock.bodies.items()):
+            if fid not in ids and b.finish_at is None:
+                self._finish(fid, now, scene)
+        landed_ids = {f["id"] for f in flights if f["state"] == "landed"}
+        for fid in list(flock.landed):
+            if fid not in landed_ids:  # Gone from the feed, or working again: its line goes. Nothing else removes one.
+                if self.staged and shown:
+                    flock.unland(fid)  # It fades out on the stage.
+                else:
+                    del flock.landed[fid]  # Unseen (or the main overlay, which draws none): it goes at once.
+        self.known = {f["id"]: f for f in flights}
+
+    def _born(self, f, now, scene):
+        """A new flight. Shown, it is born from the far end of its send's strand when the fan shows that send, and
+        that row's mark gives way to it; else from the loop's nearest point. Hidden, it simply takes its seat."""
+        if not self.visible():
+            return self._add(f, now)
+        ds = scene.dispatch if self._fan_at_loop(scene, now) else None
+        row = next((r for r in ds.rows if r.get("flight") == f["id"] and not r["more"]), None) if ds else None
+        if row is not None:
+            path = ds.row_path(row)
+            (ex, ey), (bx, by) = ds._at3(path, 1.0), ds._at3(path, 0.9)
+            d = math.hypot(ex - bx, ey - by) or 1.0
+            y = ey + scene.dispatch_y_offset() - scene.rest_y_offset()
+            b = self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y), ((bx - ex) / d, (by - ey) / d))
+            row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
+            return b
+        b = self._add(f, now)
+        x, y = b.xy if self.flock.stage.rings else self.flock.stage.at(b.seat)[:2]
+        lx, ly = familiars.loop_point(self.flock, x, y)
+        d = math.hypot(lx, ly) or 1.0
+        b.origin, b.back = (lx, ly), (-lx / d, -ly / d)  # It streams out of the loop, its trail toward the crossing.
+        return b
+
+    @staticmethod
+    def _fan_at_loop(scene, now):
+        """A send fan shows at the resting loop's height (as on the companion stage), so a flight may be born from
+        its strand. Where a turn takes the presence down (the main overlay), flights give way to the fan instead."""
+        return (scene.flights_staged and scene.dispatch_active(now)
+                and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0)
+
+    def _finish(self, fid, now, scene):
+        if self.visible():
+            self.flock.finish(fid, now)
+        else:
+            self.flock.land(fid, self.flock.bodies[fid].name, now)
+            familiars.drop_now(self.flock, fid)
+            scene.replay_pulse_at = now  # Unseen, only the loop's lap shows.
+
+    def pulse(self, fid, way, now, scene):
+        """A message went out to that thread (out) or its news was queued for Rook (in)."""
+        fid = _clean_dispatch_text(fid)
+        if way not in ("out", "in") or self.flock is None:
+            return
+        b = self.flock.bodies.get(fid)
+        if b is None or b.finish_at is not None or not self.visible():
+            if way == "in":
+                scene.replay_pulse_at = now
+            return
+        if way == "out":
+            self.flock.attend(fid, now)
+        else:
+            self.laps.append(now + REPLAY_PULSE_SECONDS)  # The loop's lap as the band reaches it.
+        self.pulses.append((fid, way, now))
+
+    def pointer(self, on_loop, now, at=None):
+        """The pointer moved: on the resting loop or not, and where, loop-relative (None once it has left). Resting on
+        a body's box while names show keeps the view open and shows that body's detail line. Off every box, the view
+        closes VIEW_HOVER_GRACE s later. A click does nothing."""
+        hit = None
+        if at is not None:
+            hit = next((tid for tid, x, y, w, h in self.boxes if x <= at[0] <= x + w and y <= at[1] <= y + h), None)
+        on = on_loop or hit is not None
+        if self.hover_on and not on:
+            self.hover_until = now + VIEW_HOVER_GRACE
+        self.hover_on = on
+        if self.flock is not None:
+            self.flock.hover(hit)
+
+    def extra_height(self):
+        """How far the main overlay's drawing area grows downward while the view shows, so no seat is cut off (the
+        model seats rows under the window past twelve threads). 0 on the stage, which has room, and once it closes."""
+        box = self.flock.stage.box if self.flock is not None else None
+        if self.staged or box is None or not self.visible():
+            return 0
+        return max(0, math.ceil(self.flock.needed_height() - (box[2] - box[1])))
+
+    def clear_hover(self):
+        """The window was rebuilt or moved: no leave may follow, so the hover and its body boxes end here."""
+        self.hover_on, self.hover_until, self.boxes = False, -math.inf, []
+        if self.flock is not None:
+            self.flock.hover(None)
+
+    def body_boxes(self):
+        """Each body's small box, loop-relative, while the view with names is open: the pointer may rest there."""
+        if not self.visible() or self.out < 0.5 or not self.flock.stage.names:
+            return []
+        out = []
+        for b in self.flock.bodies.values():
+            if b.last is not None and b.finish_at is None:
+                x, y, _, size, _ = b.last
+                r = familiars.reach(b.plan) * size
+                out.append((b.tid, x - r, y - r, 2 * r, 2 * r))
+        return out
+
+    # ---- the frame ----
+    def step(self, scene, now, staged):
+        dt = 0.0 if self.last is None else max(0.0, min(0.1, now - self.last))
+        self.last = now
+        if staged != self.staged:
+            self.staged = staged
+            self.hover_on, self.hover_until = False, -math.inf
+            self._rebuild(now, self._stage(False))
+        self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
+        hovered = self.hover_on or now < self.hover_until
+        want = self._stage(hovered)
+        # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
+        out = (staged or hovered or (self.view == "always" and scene.game_origin is None)) and want is self.flock.stage
+        # Only the GL dust frame draws flights: while Cairo draws the swarm (no GL, a flipbook pack, the reading surface,
+        # a flight home after a drag) they ease out and then cost nothing.
+        give = not scene.dark and scene.view is None and scene.spring_gl and not scene.flights_panel and (
+            (scene.home and scene.form == "loop" and not scene.dispatch_active(now)) or self._fan_at_loop(scene, now))
+        if not self.flock.bodies and not (self.staged and self.flock.landed):
+            out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
+        if not give or scene.flights_hidden:
+            self.hover_on, self.hover_until = False, -math.inf  # Giving way, or hidden: no leave may follow.
+            self.flock.hover(None)  # Nor may its body stay hovered once the give-way ends.
+
+        def ease(p, on, up, down):
+            return min(1.0, p + dt / up) if on else max(0.0, p - dt / down)
+
+        self.out_p = ease(self.out_p, out, DISPATCH_TRAVEL, DISPATCH_OUT)
+        self.give_p = ease(self.give_p, give, REST_IN, REST_OUT)
+        self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
+        if want is not self.flock.stage and not self.visible():
+            self._rebuild(now, want)
+        for lap in [lap for lap in self.laps if lap <= now] + [lap for lap in self.flock.lap_at if lap <= now]:
+            scene.replay_pulse_at = lap
+        self.laps = [lap for lap in self.laps if lap > now]
+        self.flock.lap_at = [lap for lap in self.flock.lap_at if lap > now]
+        self.pulses = [p for p in self.pulses if now - p[2] < REPLAY_PULSE_SECONDS]
+        if not self.visible():
+            if self.settled:
+                return
+            self.settled, self.measured = True, False
+            self.spots, self.boxes = [], []
+            self.flock.hover(None)
+            # What was on its way home when the view hid arrives at once.
+            gone = [b.tid for b in self.flock.bodies.values() if b.finish_at is not None]
+            for tid in gone:
+                familiars.drop_now(self.flock, tid)
+            for b in self.flock.bodies.values():
+                for y in [y for y in b.young if y.gone is not None]:
+                    familiars.young_home_now(self.flock, b.tid, y.cid, going=True)
+            for f in self.known.values() if gone else ():  # One that came back while it poured home stays.
+                if f["state"] != "landed" and f["id"] not in self.flock.bodies:
+                    self._add(f, now, later=True)
+            if gone:
+                self.flock.placed(now)
+            return
+        self.settled = False
+        self.measured = True  # The view shows: names added unseen are measured now (see Familiars._cut).
+        before = len(self.flock.bodies)
+        self.flock.step(now)
+        if len(self.flock.bodies) < before:  # A flight that came back while it poured home is born again.
+            for f in [f for fid, f in self.known.items() if f["state"] != "landed" and fid not in self.flock.bodies]:
+                self._born(f, now, scene)
+        self.name_spots(now)
+        # Closing (a cleared hover, the grace's end, a give-way) or hiding: no box, at once, while the view eases out.
+        self.boxes = self.body_boxes() if out and give and not scene.flights_hidden else []
+
+    def gl_rows(self, now, y_off):
+        """Every flights grain this frame as the dust engine's rows, about the working centre; [] while hidden."""
+        if not self.visible() or not self.flock.bodies:
+            return []
+        rows = self.flock.rows(now)
+        if self.out < 1.0:
+            familiars.fold(self.flock, rows, now, self.out)
+        rows += familiars.pulse_rows(self.flock, self.pulses, now, REPLAY_PULSE_SECONDS, len(rows) // 11)
+        if self.give < 1.0:
+            rows[2::11] = [a * self.give for a in rows[2::11]]
+        for text, x, top, a, t_r, anchor, grow, kind, cut in self.spots:
+            if 0.0 <= t_r < REVEAL_SECONDS:  # A name's reveal grains, as the fan's names have.
+                geo = self.geometry(text, grow, kind)
+                sx, sy = self.corner(geo, x, top, anchor)
+                reveal = _reveal_rows(geo, t_r, FLIGHT_NAME_ORIGIN[anchor], sx, sy)
+                if cut is not None:  # No grain letters the part past a cut name's end.
+                    end = sx + geo[0][0] + cut
+                    reveal = [v for i in range(0, len(reveal), 11) if reveal[i] <= end for v in reveal[i:i + 11]]
+                reveal[2::11] = [v * a for v in reveal[2::11]]
+                rows += reveal
+        if y_off:
+            rows[1::11] = [y + y_off for y in rows[1::11]]
+        return rows
+
+    # ---- names ----
+    def geometry(self, text, grow, kind="name"):
+        """Where _flight_sprite's letters sit in it (see _type_geometry)."""
+        key = (text, grow, kind, _flight_font(), id(PALETTE))
+        if key not in self._geometry:
+            while len(self._geometry) > max(256, 2 * len(self.spots)):  # The oldest goes; what is on screen stays.
+                del self._geometry[next(iter(self._geometry))]
+            font, spacing = (LETTERING[kind]["font"], LETTERING[kind]["spacing"]) if LETTERING else (
+                LABEL_FONT, LABEL_SPACING)
+            self._geometry[key] = _type_geometry(text, _grown(font, grow), spacing * grow)
+        return self._geometry[key]
+
+    def width(self, text, grow, kind="name"):
+        """A line's ink width, as geometry's, from its Pango layout alone: the model measures many pieces, and only
+        the lines it shows need geometry's letter scan."""
+        key = (text, grow, kind, _flight_font())
+        if key not in self._widths:
+            while len(self._widths) > 2048:  # The oldest goes: a width is measured again if it is asked for again.
+                del self._widths[next(iter(self._widths))]
+            font, spacing = (LETTERING[kind]["font"], LETTERING[kind]["spacing"]) if LETTERING else (
+                LABEL_FONT, LABEL_SPACING)
+            self._widths[key] = _type_layout(text, _grown(font, grow), spacing * grow).get_pixel_extents()[0].width
+        return self._widths[key]
+
+    @staticmethod
+    def corner(geometry, x, top, anchor):
+        """Where a line's sprite goes for its spot: its top-left corner, loop-relative. Centred, top is its ink's top;
+        else its ink starts (l) or ends (r) at x, centred on top."""
+        ix, iy, iw, ih = geometry[0]
+        if anchor == "c":
+            return x - ix - iw / 2, top - iy
+        return (x - ix if anchor == "l" else x - ix - iw), top - iy - ih / 2
+
+    def name_spots(self, now):
+        """This frame's names, the pointed body's detail line and the stage's landed lines, as the model places them,
+        faded in once the view has nearly opened."""
+        self.spots = []
+        fade = self.give * _smooth((self.out - 0.7) / 0.3)
+        if fade <= 0.004:
+            return self.spots
+        flock, grow = self.flock, self.flock.stage.name_scale
+        self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
+        small = grow * familiars.LANDED_SCALE  # Landed lines are lettered smaller, so many fit (the model seats them).
+        names = flock.names(now)
+        lines = [(n, "name", grow * familiars.NAME_SIZE, cut) for n, cut in zip(names, flock.name_cuts)] + [
+            (n, "label", grow, None) for n in flock.details(now)] + [
+            (n, "label", small, None) for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay: none.
+        for (text, x, top, a, t_r, anchor), kind, grow, cut in lines:
+            if a * fade > 0.004:
+                text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
+                if self.edge is not None:
+                    geo = self.geometry(text, grow, kind)
+                    left = self.corner(geo, x, top, anchor)[0] + geo[0][0]
+                    if left < -self.edge:  # Wider than the stage: it starts at the margin, and its tail fades (tail).
+                        x, t_r = x - self.edge - left, -1.0
+                self.spots.append((text, x, top, a * fade, t_r, anchor, grow, kind, cut))
+        return self.spots
+
+    def tail(self, geometry, sx, cut=None):
+        """Where a line fades out, (from x, to x) about the loop, or None, with no ellipsis: a cut name over the last
+        NAME_FADE px of its cut width from its ink's start; a line too wide for the stage over the margin before the
+        stage's edge. The nearer end wins; past it nothing draws."""
+        ends = []
+        if cut is not None:
+            end = sx + geometry[0][0] + cut
+            ends.append((end - familiars.NAME_FADE, end))
+        if self.edge is not None and sx + geometry[0][0] + geometry[0][2] > self.edge + 0.5:
+            ends.append((self.edge - FLIGHT_MARGIN, self.edge))
+        return min(ends, key=lambda e: e[1]) if ends else None
 
 
 class Scene:
@@ -5132,6 +5589,12 @@ class Scene:
         self.caption_box = None  # The caption text block in caption-area coordinates, as last drawn.
         self.rest_hint = False
         self.waiting = ""
+        self.flights_view = "hover"  # The flights_view setting, as Rook last sent it.
+        self.flights = None  # The live threads around the loop (FlightsState), once a list comes and the view is on.
+        self.flights_faulted = False  # A fault turned flights off for this run of the overlay (see flights_fault).
+        self.flights_staged = False  # On the companion stage: set by the window.
+        self.flights_hidden = False  # The overlay is hiding (dark, or a game without the game mode): set by the window.
+        self.flights_panel = False  # The answer panel is open or opening, which flights give way to: set by the window.
         # The media viewer's act, while it shows (see Portal), and how far its look has taken over the swarm's.
         self.view = None
         self.view_mix = 0.0
@@ -5240,9 +5703,15 @@ class Scene:
                 and not pack_player.has_dispatch_bake(self.pack))
 
     def dispatch_gl_rows(self, now=None):
-        """The dust engine's extra grains: the dispatch fan's strands, and the lettering's reveal grains."""
+        """The dust engine's extra grains: the flights, the dispatch fan's strands, and the lettering's reveal grains."""
         t = self.last if now is None else now
         reveal = self.reveal_gl_rows(t)
+        if self.flights is not None:
+            try:
+                if flights := self.flights.gl_rows(t, self.rest_y_offset()):
+                    reveal = flights + reveal
+            except Exception as error:  # A picture only: a fault turns the flights off, never the overlay.
+                self.flights_fault("draw", error)
         if not self.dispatch_active(now):
             return reveal
         y_off = self.dispatch_y_offset()
@@ -5790,6 +6259,25 @@ class Scene:
                         lead = max(DISPATCH_FORM, start + devs_pack.SEND_FIRE - now)
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
+        if msg.get("flights_view") in FLIGHT_VIEWS:
+            self.flights_view = msg["flights_view"]
+            if self.flights_view == "off":
+                self.flights = None
+            elif self.flights is not None:
+                self.flights.view = self.flights_view
+        if (isinstance(msg.get("flights"), list) and self.flights_view != "off" and not self.flights_faulted
+                and (msg["flights"] or self.flights)):
+            if self.flights is None:  # Made only once a thread is in flight: until then flights cost nothing.
+                self.flights = FlightsState(self.flights_view, self.flights_staged)
+            try:  # A fault turns flights off; the rest of this message still applies.
+                self.flights.apply(msg["flights"], now, self)
+            except Exception as error:
+                self.flights_fault("a list", error)
+        if isinstance(msg.get("flight_pulse"), dict) and self.flights is not None:
+            try:
+                self.flights.pulse(msg["flight_pulse"].get("id"), msg["flight_pulse"].get("way"), now, self)
+            except Exception as error:
+                self.flights_fault("a pulse", error)
         if isinstance(msg.get("activity"), str) and msg["activity"] != self.activity:
             self.activity, self.activity_at, self.activity_detail = msg["activity"], now, ""
         if isinstance(msg.get("activity_detail"), str) and self.activity:
@@ -5844,6 +6332,12 @@ class Scene:
         self.retheme()
         for c in self.captions:
             c.relayout()
+        if self.flights is not None:
+            self.flights.measured = False  # Its names are measured again in the new font as the view shows.
+            for line in self.flights.flock.landed.values() if self.flights.flock is not None else ():
+                line.w = None  # And its landed lines.
+            if self.flights.flock is not None:
+                self.flights.flock.clear_wraps()  # And the hovered body's wraps.
 
     def resting(self, now):
         return bool(self.captions) or now - max(self.state_at, self.caption_gone_at) < REST_SECONDS
@@ -5918,10 +6412,24 @@ class Scene:
         turns = ACTIVITY_TURNS.get(self.activity)
         return turns[int((now - self.activity_at) / TURN_SECONDS) % len(turns)] if turns else self.activity
 
+    def flights_fault(self, where, error):
+        print(f"the flights are off until the overlay restarts, after a fault in {where}: {type(error).__name__}: "
+              f"{error}", file=sys.stderr, flush=True)
+        self.flights, self.flights_faulted = None, True
+
+    def _step_flights(self, now):
+        """The flights' frame."""
+        try:
+            self.flights.step(self, now, self.flights_staged)
+        except Exception as error:
+            self.flights_fault("step", error)
+
     def step(self, now, held=False):
         dt = min(0.1, max(0.0, now - self.last))
         self.last = now
         self.home = self.is_home(now, held)
+        if self.flights is not None:
+            self._step_flights(now)
         # Speaking levels are 0..1; only listening feeds the mic auto-range.
         if self.pending > 0 and self.state == "speaking":
             target = min(1.0, self.pending) ** 0.55
@@ -11370,6 +11878,9 @@ class Overlay(Gtk.Application):
         new = monitor.get_connector() if monitor is not None else None
         if new != old:
             print(f"moved from {old} to {new}: {why}", file=sys.stderr, flush=True)
+        if self.scene.flights is not None and (new != old or (left, top) != (self.left, self.top)
+                                               or in_game != self.in_game):
+            self.scene.flights.clear_hover()
         self.monitor, self.left, self.top = monitor, left, top
         self.home_xy = (left, top)
         if self.bounds is not None:
@@ -11422,6 +11933,8 @@ class Overlay(Gtk.Application):
         """Give the window a new layer surface on the monitor _place picks, and log why."""
         shown = self.win.get_visible()
         self.win.set_visible(False)
+        if self.scene.flights is not None:
+            self.scene.flights.clear_hover()
         self._place(f"placed again: {why}")
         if shown:
             self.win.set_visible(True)
@@ -12190,6 +12703,52 @@ class Overlay(Gtk.Application):
             self._drop_bad_scene("labels", error, time.monotonic())
         return True
 
+    def _append_flight_names(self, snap, cx, cy, scale):
+        """The flights' names, or, on any fault, flights off: the rest of the frame still draws."""
+        try:
+            self._flight_names(snap, cx, cy, scale)
+        except Exception as error:
+            self.scene.flights_fault("names", error)
+
+    def _flight_names(self, snap, cx, cy, scale):
+        """The flights' names about the loop's centre (cx, cy), from cached textures: each revealed in the Filament
+        lettering's dust as the fan's names are, then faded with its body and the view."""
+        flights = self.scene.flights
+        for text, x, top, alpha, t_r, anchor, grow, kind, cut in flights.spots if flights is not None else ():
+            key = ("flight", text, scale, grow, kind, _flight_font(), id(PALETTE))  # Whole: the mask makes the cut.
+            if key not in self._name_textures:
+                while len(self._name_textures) > max(64, 2 * len(flights.spots)):  # The oldest goes; on screen stays.
+                    del self._name_textures[next(iter(self._name_textures))]
+                sprite = _flight_sprite(self._probe_cr, text, scale, grow, kind)
+                self._name_textures[key] = (DispatchState._surface_to_texture(sprite),
+                                            sprite.get_width() / scale, sprite.get_height() / scale)
+            texture, tw, th = self._name_textures[key]
+            geo = flights.geometry(text, grow, kind)
+            sx, sy = flights.corner(geo, x, top, anchor)
+            x0, y0 = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale  # On whole device pixels.
+            ix, _, iw, _ = geo[0]
+            tail = flights.tail(geo, sx, cut)
+            masks = []  # (from x, to x, [(offset, alpha)]): the tail of a cut name or a too wide line, and the reveal.
+            if tail is not None:
+                masks.append((cx + tail[0], cx + tail[1], [(0.0, 1.0), (1.0, 0.0)]))
+            if 0.0 <= t_r < REVEAL_SECONDS:
+                masks.append((x0 + ix, x0 + ix + iw, _reveal_stops(t_r, FLIGHT_NAME_ORIGIN[anchor])))
+            for mask in masks:
+                stops = []
+                for p, a in mask[2]:
+                    stop = Gsk.ColorStop()
+                    stop.offset, stop.color = p, Gdk.RGBA(red=1.0, green=1.0, blue=1.0, alpha=a)
+                    stops.append(stop)
+                snap.push_mask(Gsk.MaskMode.ALPHA)
+                snap.append_linear_gradient(Graphene.Rect().init(x0, y0, tw, th), Graphene.Point().init(mask[0], y0),
+                                            Graphene.Point().init(mask[1], y0), stops)
+                snap.pop()
+            snap.push_opacity(min(1.0, alpha))
+            snap.append_texture(texture, Graphene.Rect().init(x0, y0, tw, th))
+            snap.pop()
+            for _ in masks:
+                snap.pop()
+
     def _append_labels(self, snap, w, h, scale):
         """The labels over the chip's grains, as draw_swarm paints them, from a texture painted again only when
         they change. Active dispatch rows composite cached per-row textures via GSK transform + opacity (zero alloc)."""
@@ -12246,6 +12805,7 @@ class Overlay(Gtk.Application):
         if dispatch is not None:
             dispatch.append_gl_overlay(snap, cx, cy + scene.dispatch_y_offset(), w, scene.last,
                                        scene.monitor_width, scale, PALETTE, is_nova=(scene.pack_kind == "flipbook"))
+        self._append_flight_names(snap, cx, cy + scene.rest_y_offset(), scale)
 
     def _caption_dim(self):
         return max(self.card_mix, _ease_out(self.answer_mix) if self.panel_pos is None else 0.0)
@@ -12580,7 +13140,8 @@ class Overlay(Gtk.Application):
                 snap.pop()
             snap.pop()
         fan = stage.fan(scene, now)
-        (bx, by, bw, bh), centre = stage.box(now, scale, wide=fan)
+        flights = scene.flights is not None and scene.flights.visible()
+        (bx, by, bw, bh), centre = stage.box(now, scale, wide=fan or flights)
         k = stage.zoom
         self._springs_to(gl)
         texture = gl.draw_main(scene, bw / k, bh / k, centre, scale * k, scene.main_scrim(scale * k, *centre))
@@ -12591,6 +13152,12 @@ class Overlay(Gtk.Application):
             snap.scale(k, k)
             scene.dispatch.append_gl_overlay(snap, centre[0], centre[1] + scene.dispatch_y_offset(), bw / k, now,
                                              stage.w / k, scale * k, PALETTE, is_nova=(scene.pack_kind == "flipbook"))
+            snap.restore()
+        if scene.flights is not None:  # The flights' names and landed lines, at the presence's size, set at that size.
+            snap.save()
+            snap.translate(Graphene.Point().init(bx, by))
+            snap.scale(k, k)
+            self._append_flight_names(snap, centre[0], centre[1] + scene.rest_y_offset(), scale * k)
             snap.restore()
         hud = self._hud
 
@@ -13354,12 +13921,20 @@ class Overlay(Gtk.Application):
         return (base_left, self.top) != self.home_xy
 
     def _carry_begin(self, _gesture, x, y):
+        fl = self.scene.flights
+        at = self._flights_at(x, y) if fl is not None and fl.boxes else None
+        if (fl is not None and at is not None and not self._on_loop(x, y)
+                and any(bx <= at[0] <= bx + bw and by <= at[1] <= by + bh for _, bx, by, bw, bh in fl.boxes)):
+            self.carry = None  # A press on a flight's body moves nothing: only the loop carries Rook.
+            return
         self.carry = [_hypr_socket("j/cursorpos"), (self.left, self.top), (x, y), False]
 
     def _carry_update(self, _gesture, dx, dy):
         """Move Rook with the pointer once it has moved DRAG_START pixels. A new drag cancels the wait or the flight
         home. In the game too, so the owner can move Rook off a button under it. Without Hyprland's placement Rook
         stays put, and the press is only a click."""
+        if self.carry is None:
+            return
         start, (x0, y0), _, moving = self.carry
         if not moving:
             if math.hypot(dx, dy) < DRAG_START:
@@ -13394,6 +13969,8 @@ class Overlay(Gtk.Application):
                         "shift": bool(gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)})
 
     def _carry_end(self, gesture, _dx, _dy):
+        if self.carry is None:
+            return
         _, _, (x, y), moving = self.carry
         self.carry = None
         if not moving:
@@ -13477,8 +14054,22 @@ class Overlay(Gtk.Application):
 
     def _loop_pointer(self, x, y):
         self.scene.rest_hint = bool(self.answer) and self._on_loop(x, y)
+        if self.scene.flights is not None:  # The flights' full view opens while the pointer rests on the loop.
+            try:
+                self.scene.flights.pointer(self._on_loop(x, y), time.monotonic(), self._flights_at(x, y))
+            except Exception as error:
+                self.scene.flights_fault("the pointer", error)
         if getattr(self, "companion_stage", None) is not None:  # READ MORE over the panel's captions.
             self.scene.caption_hint = self._on_stage_captions(x, y)
+
+    def _flights_at(self, x, y):
+        """The pointer about the resting loop's centre, in the flights' units, or None once it has left the area."""
+        if x < 0 and y < 0:
+            return None
+        if (stage := getattr(self, "companion_stage", None)) is not None:
+            cx, cy = stage.centre(self.scene.last)
+            return (x - cx) / stage.zoom, (y - cy) / stage.zoom
+        return x - self._canvas_cx(self.area.get_width() or self._win_width), y - self.scene.rest_pad
 
     def _on_stage_captions(self, x, y):
         """True when (x, y) on the companion stage is on its captions, while they can open the answer."""
@@ -13713,6 +14304,9 @@ class Overlay(Gtk.Application):
             vs.step(now)
         if self.companion_stage is not None:
             self._step_stage(now)
+        self.scene.flights_staged = self.companion_stage is not None
+        self.scene.flights_hidden = not show
+        self.scene.flights_panel = self.answer_open or self.answer_mix > 0 or self._stage_panel
         try:
             self.scene.step(now, self._held())
         except Exception as error:
@@ -13771,7 +14365,8 @@ class Overlay(Gtk.Application):
             # Only the text is GTK's now: draw the window again when the text it shows changes.
             scene = self.scene
             key = (scene.label, round(scene.label_alpha, 3), scene.rest_hint, scene.guide_key(),
-                   now if (scene.render is not None and scene.form == "render") or scene.dispatch_active(now) else None)
+                   now if (scene.render is not None and scene.form == "render") or scene.dispatch_active(now) or (
+                       scene.flights is not None and scene.flights.spots) else None)
             if key != self._text_key:
                 self._text_key = key
                 self.area.queue_draw()
@@ -13814,6 +14409,17 @@ class Overlay(Gtk.Application):
                 return False
         return self._again(self._pace(now, show))
 
+    def _flights_grow(self):
+        """How far the drawing area grows down for the flights' rows of seats: never past the monitor's bottom (1440 px
+        tall when the monitor is not known), and nothing on a fault, which turns flights off."""
+        try:
+            grow = self.scene.flights.extra_height()
+        except Exception as error:
+            self.scene.flights_fault("size", error)
+            return 0
+        room = int(self.bounds[1] + self.bounds[3] - self.top) if self.bounds is not None and self.top is not None else 1440
+        return max(0, min(grow, room - self.scene.lift - ORB_H))
+
     def _size_canvas(self, now):
         """A scene or active dispatch fan gets the width it needs without ever shifting the presence on screen."""
         if getattr(self, "companion_stage", None) is not None:
@@ -13831,7 +14437,11 @@ class Overlay(Gtk.Application):
         else:
             guide = self.scene.guide_shown and self.scene.guide_shown[2]  # At home it may be wider than the loop.
             width = min(WIDTH, max(ORB_W, 2 * math.ceil(self.scene.guide_w / 2 + GUIDE_MARGIN))) if guide else ORB_W
-            size = (width, self.scene.lift + ORB_H)
+            grow = 0
+            if self.scene.flights is not None and self.scene.flights.visible():
+                width = WIDTH  # The flights' orbit, inside the window the loop already has.
+                grow = self._flights_grow()  # Rows of seats under it, past twelve threads.
+            size = (width, self.scene.lift + ORB_H + grow)
             win_w = WIDTH
         if self._centred:
             # The compositor centres the window, so it grows and shrinks about the presence in the same commit as the
@@ -13966,6 +14576,9 @@ class Overlay(Gtk.Application):
             elif loop:
                 rects.append((area[0] + cx - LOOP_HIT[0] * k / 2, area[1] + cy - LOOP_HIT[1] * k / 2,
                               LOOP_HIT[0] * k, LOOP_HIT[1] * k))
+                for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
+                    z = stage.zoom  # Each body the pointer may rest on while the flights' view is open.
+                    rects.append((area[0] + cx + bx_ * z, area[1] + cy + by_ * z, bw_ * z, bh_ * z))
             if self.details.strip() and not self.answer_open and (caption := stage.caption_rect(scene)):
                 rects.append((area[0] + caption[0], area[1] + caption[1], caption[2], caption[3]))
         elif (working or loop) and (area := origin(self.area)):
@@ -13975,6 +14588,9 @@ class Overlay(Gtk.Application):
                 rects.append((x + cx_a - ORB / 2, y + scene.lift, ORB, ORB_H))
             else:
                 rects.append((x + cx_a - LOOP_HIT[0] / 2, y + scene.rest_pad - LOOP_HIT[1] / 2, *LOOP_HIT))
+                for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
+                    # Each body the pointer may rest on, only while the flights' view is open.
+                    rects.append((x + cx_a + bx_, y + scene.rest_pad + by_, bw_, bh_))
         if self.card.get_visible() and (card := origin(self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
@@ -15389,6 +16005,26 @@ def _check_placement():
                 fd_watches.append((fd, fn))
                 return 999
 
+            def hovering(scene):
+                """The flights' view open under the pointer, with a body's box in the input region."""
+                scene.handle({"state": "ready"}, 0.0)
+                scene.handle({"flights": [{"id": "oak/t0", "name": "Tech", "agent": "codex", "model": None,
+                                           "state": "working", "since": 0, "children": []}]}, 0.0)
+                for k in range(150):
+                    if k == 60:
+                        scene.flights.pointer(True, k / 60, (0.0, 0.0))
+                    scene.spring_gl = True
+                    scene.step(k / 60)
+                    scene.dispatch_gl_rows(k / 60)  # The draw's side: each body's last place, which its box needs.
+                assert scene.flights.boxes and scene.flights.hover_on, "the view is open"
+                return scene.flights
+
+            def closed(fl, scene):
+                """One tick after the clear: no body's box is left in the input region."""
+                scene.spring_gl = True
+                scene.step(150 / 60)
+                return not fl.hover_on and fl.boxes == []
+
             def make_stub_overlay(display_names):
                 ov = Overlay.__new__(Overlay)
                 disp = _FakeDisplay(display_names)
@@ -15662,14 +16298,18 @@ def _check_placement():
                     # Unplugged: the monitor-change path places Rook on the focused monitor, and focus moves it again.
                     hypr_state["monitors"] = [m_d1]
                     write_state()
+                    fl = hovering(ov.scene)
                     ov._replace("the monitors changed")
                     assert ov.monitor.get_connector() == "DP-1"
+                    assert closed(fl, ov.scene), "a rebuild ends the flights' hover"
                     # Plugged back in: the once-a-second check brings Rook back to it.
                     hypr_state["monitors"] = [m_d1, m_d2]
                     write_state()
                     timers.clear()
                     assert ov._check_focus() is True and ov._focus_name == "DP-2", ov._focus_name
+                    fl = hovering(ov.scene)
                     assert ov._follow_focus() is False and ov.monitor.get_connector() == "DP-2"
+                    assert closed(fl, ov.scene), "a move ends the flights' hover: no leave may follow"
                     # Off: Rook follows the focused monitor again at once.
                     ov._set_companion_screen(None)
                     assert ov.companion_screen is None and ov.monitor.get_connector() == "DP-1"
@@ -15716,8 +16356,10 @@ def _check_placement():
                     assert ov._game_leave is None and not ov.in_game
                     # The game takes focus back: Rook enters its window at once, with no wait.
                     timers.clear()
+                    fl = hovering(ov.scene)
                     ov._set_focus(True)
                     assert ov.in_game and ov.monitor.get_connector() == "DP-1" and not timers, timers
+                    assert closed(fl, ov.scene), "entering the game ends the flights' hover"
                     # The game takes focus back inside the wait, once or in a quick double toggle: each wait is
                     # cancelled, and Rook never moves.
                     into_game(False)
