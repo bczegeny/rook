@@ -575,8 +575,11 @@ def control(action, target=None, timeout=1.0):
     return True, "\n".join(lines)
 
 
-def _stream_is_duckable(stream, own_pid):
-    """Whether a PipeWire sink input is a real user playback stream that may be ducked."""
+def _stream_is_duckable(stream, own_pid, fixed_ok=False):
+    """Whether a PipeWire sink input is a real user playback stream that may be ducked. A fixed stream (a Mac app with
+    no volume of its own) never is; fixed_ok lets audible_streams count one."""
+    if stream.get("fixed") and not fixed_ok:
+        return False
     if stream.get("corked") or stream.get("mute"):
         return False
     if stream.get("passive") or stream.get("virtual"):
@@ -639,7 +642,7 @@ def audible_streams(timeout=0.4):
     """
     raw = _desk.sink_inputs(timeout=timeout) or []
     own_pid = os.getpid()
-    loud = [s for s in raw if _stream_is_duckable(s, own_pid) and max(s["volumes"]) > AUDIBLE_FLOOR]
+    loud = [s for s in raw if _stream_is_duckable(s, own_pid, fixed_ok=True) and max(s["volumes"]) > AUDIBLE_FLOOR]
     if not loud:
         return []
     players = list_players(timeout=timeout)

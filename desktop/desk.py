@@ -896,6 +896,80 @@ def _mac_camera_active():
         return None
 
 
+def _mac_output_apps():
+    """Other processes that play sound now, from CoreAudio's process list (macOS 14.2 and later), as (object id, pid,
+    bundle id) rows, without Rook's own process. [] below 14.2, which has no such list, and None when the query fails."""
+    import ctypes
+    from ctypes import c_int32, c_uint32, c_void_p, byref
+
+    class _Addr(ctypes.Structure):
+        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+
+    try:
+        ca, _ = _mac_load_libs()
+        procs = _mac_audio_u32_list(ca, 1, _Addr(_mac_fourcc("prs#"), _mac_fourcc("glob"), 0))
+        if procs == "unsupported":
+            return []
+        if procs is None:
+            return None
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFStringGetCString.argtypes = [c_void_p, ctypes.c_char_p, ctypes.c_long, c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [c_void_p]
+        running_addr = _Addr(_mac_fourcc("piro"), _mac_fourcc("glob"), 0)
+        pid_addr = _Addr(_mac_fourcc("ppid"), _mac_fourcc("glob"), 0)
+        bundle_addr = _Addr(_mac_fourcc("pbid"), _mac_fourcc("glob"), 0)
+        own_pid = os.getpid()
+        rows = []
+        for po in procs:
+            out, size = c_uint32(0), c_uint32(4)
+            if ca.AudioObjectGetPropertyData(po, byref(running_addr), 0, None, byref(size), byref(out)) != 0 or not out.value:
+                continue
+            pid, size = c_int32(0), c_uint32(4)
+            if ca.AudioObjectGetPropertyData(po, byref(pid_addr), 0, None, byref(size), byref(pid)) != 0 or pid.value == own_pid:
+                continue  # A process with no pid could be Rook's own: a failed read counts as silence.
+            ref, size, bundle = c_void_p(), c_uint32(ctypes.sizeof(c_void_p)), ""
+            if ca.AudioObjectGetPropertyData(po, byref(bundle_addr), 0, None, byref(size), byref(ref)) == 0 and ref.value:
+                buf = ctypes.create_string_buffer(512)
+                if cf.CFStringGetCString(ref, buf, 512, 0x08000100):  # kCFStringEncodingUTF8
+                    bundle = buf.value.decode("utf-8", "replace")
+                cf.CFRelease(ref)
+            rows.append((int(po), pid.value, bundle))
+        return rows
+    except (OSError, AttributeError):
+        return None
+
+
+# Scripts for the scriptable players, in JavaScript for Automation. Each is a fixed text: bundle ids and commands come
+# in as arguments, and what a player answers comes back as data. A player that is not running is never addressed, so
+# it never starts. The read answers JSON with every character past ASCII escaped, so any track title parses.
+_MAC_READ_PLAYERS = """function run(argv) {
+  var out = {};
+  argv.forEach(function (id) {
+    try {
+      var app = Application(id);
+      if (!app.running()) return;
+      var row = {state: app.playerState(), volume: app.soundVolume()};
+      try { var t = app.currentTrack; row.title = t.name(); row.artist = t.artist(); row.album = t.album(); } catch (e) {}
+      out[id] = row;
+    } catch (e) {}
+  });
+  return JSON.stringify(out).replace(/[\\u007f-\\uffff]/g, function (c) {
+    return "\\\\u" + ("000" + c.charCodeAt(0).toString(16)).slice(-4);
+  });
+}"""
+_MAC_PLAYER_COMMAND = """function run(argv) {
+  var app = Application(argv[0]);
+  if (!app.running()) return "absent";
+  if (argv[1] === "volume") app.soundVolume = Number(argv[2]);
+  else if (argv[1] === "Pause") app.pause();
+  else if (argv[1] === "Play") app.play();
+  else if (argv[1] === "PlayPause") app.playpause();
+  else return "unknown";
+  return "ok";
+}"""
+
+
 class _Mac(_Linux):
     supports_overlay = False
     supports_capture = False
@@ -972,25 +1046,112 @@ class _Mac(_Linux):
         return False
 
     def has_media(self):
-        return False
+        return True
 
     def stage_command(self):
         return None
 
+    # The players Rook scripts through their own dictionaries (macOS asks the Mac user once per app, for Automation):
+    # (bus, name, bundle id, stream index). The bus is the MPRIS name media.py's rules read as spotify and music. The
+    # index is negative, so it never meets a CoreAudio object id.
+    _players = (("org.mpris.MediaPlayer2.spotify", "Spotify", "com.spotify.client", -1),
+                ("org.mpris.MediaPlayer2.music", "Music", "com.apple.Music", -2))
+    _player_pass = {}  # The last mpris_list read, by bundle id. mpris_properties uses each row once.
+
+    def _mac_players(self, timeout):
+        """Read every running scriptable player in one osascript call: {bundle id: {status, volume, title, artist,
+        album}}. None when the call fails or runs past timeout, so the players count as absent for that pass."""
+        import json
+        import subprocess
+        if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
+            return None
+        try:
+            done = subprocess.run(["osascript", "-l", "JavaScript", "-e", _MAC_READ_PLAYERS, *(p[2] for p in self._players)],
+                                  stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                                  timeout=timeout)
+            rows = json.loads(done.stdout) if done.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
+        if not isinstance(rows, dict):
+            return None
+        players = {}
+        for _, _, bundle, _ in self._players:
+            row = rows.get(bundle)
+            volume = row.get("volume") if isinstance(row, dict) else None
+            if isinstance(volume, bool) or not isinstance(volume, (int, float)):
+                continue
+            players[bundle] = {
+                "status": {"playing": "Playing", "paused": "Paused"}.get(row.get("state"), "Stopped"),
+                "volume": max(0, min(100, round(volume))),
+                **{key: row[key] if isinstance(row.get(key), str) else "" for key in ("title", "artist", "album")},
+            }
+        return players
+
+    def _mac_player_command(self, player, args, timeout):
+        import subprocess
+        if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
+            return False, "Media control is off."
+        try:
+            done = subprocess.run(["osascript", "-l", "JavaScript", "-e", _MAC_PLAYER_COMMAND, player[2], *args],
+                                  stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                                  timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return False, f"Could not run osascript: {error}"
+        if done.returncode != 0:
+            msg = (done.stderr or done.stdout or "").strip()
+            return False, msg or f"osascript exited with code {done.returncode}."
+        if done.stdout.strip() != "ok":
+            return False, f"{player[1]} is not running."
+        return True, None
+
     def mpris_list(self, timeout=0.5):
-        return []
+        rows = self._mac_players(timeout) or {}
+        self._player_pass = rows
+        return [{"bus": bus, "pid": None, "process": name} for bus, name, bundle, _ in self._players if bundle in rows]
 
     def mpris_properties(self, bus_name, interface, timeout=0.5):
-        return {}
+        player = next((p for p in self._players if p[0] == bus_name), None)
+        if player is None:
+            return {}
+        if interface == "org.mpris.MediaPlayer2":
+            return {"Identity": player[1]}
+        row = self._player_pass.pop(player[2], None)
+        if row is None:  # Not read in this pass, such as resume_if_still_paused's check: read it now.
+            row = (self._mac_players(timeout) or {}).get(player[2])
+        if row is None:
+            return {}
+        return {"PlaybackStatus": row["status"], "Metadata": {
+            "xesam:title": row["title"], "xesam:artist": [row["artist"]], "xesam:album": row["album"]}}
 
     def mpris_call(self, bus_name, method, timeout=1.0):
-        return False, NOT_YET
+        if method not in ("Pause", "Play", "PlayPause"):
+            return False, f"Unsupported media method {method!r}."
+        player = next((p for p in self._players if p[0] == bus_name), None)
+        if player is None:
+            return False, NOT_YET
+        return self._mac_player_command(player, (method,), timeout)
 
     def hyprland_json(self, command, timeout=0.5):
         return None
 
     def sink_inputs(self, timeout=0.5):
-        return []
+        """Spotify and Music with their own volume, then every other app that plays sound now, from CoreAudio. macOS
+        has no volume per app, so another app is marked fixed: media.py counts it as audible but never ducks it. None
+        when the player read fails, so a restore keeps its note and tries again."""
+        rows = self._mac_players(timeout)
+        if rows is None:
+            return None
+        streams = [{"index": index, "corked": row["status"] != "Playing", "mute": False,
+                    "volumes": [round(row["volume"] * 65536 / 100)], "app": name, "binary": "", "pid": None, "media": "",
+                    "title": row["title"], "node": "", "passive": False, "virtual": False}
+                   for _, name, bundle, index in self._players if (row := rows.get(bundle))]
+        scriptable = {p[2] for p in self._players}
+        for obj, pid, bundle in _mac_output_apps() or ():  # None or below 14.2: other sound is unknown, as before.
+            if bundle not in scriptable:
+                streams.append({"index": obj, "corked": False, "mute": False, "volumes": [65536],
+                                "app": bundle or f"pid {pid}", "binary": "", "pid": pid, "media": "", "title": "",
+                                "node": "", "passive": False, "virtual": False, "fixed": True})
+        return streams
 
     def microphone_busy(self, timeout=0.4):
         """Return active macOS call blockers as Linux-compatible caller dicts ({name, pid, binary}), [] when idle,
@@ -1062,7 +1223,14 @@ class _Mac(_Linux):
         return {"name": device.get("_name"), "kind": kind}
 
     def set_sink_input_volume(self, index, values, timeout=0.5):
-        return False, NOT_YET
+        """Set Spotify's or Music's own volume (0 to 100) from a stream volume (0 to 65536)."""
+        if not values:
+            return False, "No channel volumes given."
+        player = next((p for p in self._players if p[3] == index), None)
+        if player is None:
+            return False, NOT_YET
+        return self._mac_player_command(player, ("volume", str(max(0, min(100, round(max(values) * 100 / 65536))))),
+                                        timeout)
 
     def desktop_theme(self):
         import subprocess
@@ -1910,10 +2078,11 @@ def _check():
         rt_dir = base / "rt"
         rt_dir.mkdir(mode=0o700)
         saved_env = {k: os.environ.get(k) for k in (
-            "PATH", "XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY", "ROOK_AUDIO_OUT")}
+            "PATH", "XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY", "ROOK_AUDIO_OUT",
+            "ROOK_DISABLE_MEDIA")}
         os.environ["PATH"] = f"{fake_bin}:{saved_env['PATH'] or ''}"
         os.environ["XDG_RUNTIME_DIR"] = str(rt_dir)
-        for k in ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY"):
+        for k in ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY", "ROOK_DISABLE_MEDIA"):
             os.environ.pop(k, None)
         try:
             # Real desktop probes: without a live Hyprland socket or Wayland display they return False.
@@ -2092,7 +2261,95 @@ def _check():
                 "hyprland": False, "overlay": False, "capture": False, "grim": False,
             }
             assert mac.stage_command() is None
-            assert not mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() == []
+            assert mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() is None  # No osascript: a failed read.
+            # Mac media: Spotify and Music through a stand-in osascript, other apps through a stand-in CoreAudio list.
+            osa_state, osa_log = base / "osa.json", base / "osa.log"
+            fake_osa = fake_bin / "osascript"
+            fake_osa.write_text(
+                f"#!{sys.executable}\nimport json, pathlib, sys, time\n"
+                f"state_file, log = pathlib.Path({str(osa_state)!r}), pathlib.Path({str(osa_log)!r})\n"
+                "st = json.loads(state_file.read_text())\n"
+                "assert sys.argv[1:4] == ['-l', 'JavaScript', '-e'], sys.argv\n"
+                "script, args = sys.argv[4], sys.argv[5:]\n"
+                "with log.open('a') as f: f.write(json.dumps([script, *args]) + '\\n')\n"
+                "if st.get('answer') is not None: print(st['answer']); sys.exit(0)\n"
+                "time.sleep(st.get('sleep', 0))\n"
+                "running = st['running']\n"
+                "if 'playerState' in script: print(json.dumps({b: running[b] for b in args if b in running})); sys.exit(0)\n"
+                "row = running.get(args[0])\n"
+                "if row is None: print('absent'); sys.exit(0)\n"
+                "if args[1] == 'volume': row['volume'] = int(args[2])\n"
+                "else: row['state'] = {'Pause': 'paused', 'Play': 'playing'}.get(args[1], 'paused' if row['state'] == 'playing' else 'playing')\n"
+                "state_file.write_text(json.dumps(st)); print('ok')\n"
+            )
+            fake_osa.chmod(0o755)
+
+            def osa(**state):
+                osa_state.write_text(json.dumps(state))
+                osa_log.unlink(missing_ok=True)
+
+            def osa_calls():
+                calls = [json.loads(line) for line in osa_log.read_text().splitlines()] if osa_log.exists() else []
+                assert all(c[0] in (_MAC_READ_PLAYERS, _MAC_PLAYER_COMMAND) for c in calls), "a script was not fixed text"
+                return [c[1:] for c in calls]
+
+            # Every Apple Event waits on running(), so a player that is not running never starts.
+            assert _MAC_READ_PLAYERS.index("running()") < _MAC_READ_PLAYERS.index("playerState")
+            assert _MAC_PLAYER_COMMAND.index("running()") < _MAC_PLAYER_COMMAND.index("soundVolume")
+            spotify, music = "org.mpris.MediaPlayer2.spotify", "org.mpris.MediaPlayer2.music"
+            ids = ["com.spotify.client", "com.apple.Music"]
+            title = 'Say "hi",\n|} ok\\ \u00e9\U0001f3b5'  # A title holds any character: it stays data.
+            orig_out = _mac_output_apps
+            try:
+                globals()["_mac_output_apps"] = lambda: [(77, 501, "com.apple.WebKit.GPU"), (78, 502, ""),
+                                                          (79, 503, "com.spotify.client")]
+                osa(running={})
+                assert mac.mpris_list() == [] and osa_calls() == [ids]
+                osa(running={"com.spotify.client": {"state": "playing", "volume": 80, "title": title, "artist": "A",
+                                                    "album": "B"}})
+                assert mac.mpris_list() == [{"bus": spotify, "pid": None, "process": "Spotify"}]
+                assert mac.mpris_properties(spotify, "org.mpris.MediaPlayer2") == {"Identity": "Spotify"}
+                assert mac.mpris_properties(spotify, "org.mpris.MediaPlayer2.Player") == {
+                    "PlaybackStatus": "Playing", "Metadata": {"xesam:title": title, "xesam:artist": ["A"],
+                                                              "xesam:album": "B"}}
+                assert len(osa_calls()) == 1, "a media pass must read the players once"
+                assert mac.mpris_properties(spotify, "org.mpris.MediaPlayer2.Player")["PlaybackStatus"] == "Playing"
+                assert len(osa_calls()) == 2, "a read outside a pass must be fresh"
+                assert mac.mpris_properties(music, "org.mpris.MediaPlayer2.Player") == {}
+                streams = mac.sink_inputs()
+                assert streams[0] == {"index": -1, "corked": False, "mute": False, "volumes": [52429], "app": "Spotify",
+                                      "binary": "", "pid": None, "media": "", "title": title, "node": "",
+                                      "passive": False, "virtual": False}, streams[0]
+                assert [(s["index"], s["app"], s["pid"], s.get("fixed")) for s in streams[1:]] == [
+                    (77, "com.apple.WebKit.GPU", 501, True), (78, "pid 502", 502, True)], streams
+                osa_log.unlink()
+                assert mac.set_sink_input_volume(-1, [13107]) == (True, None)  # 25 percent of 80 is 20.
+                assert osa_calls() == [["com.spotify.client", "volume", "20"]]
+                assert mac.sink_inputs()[0]["volumes"] == [13107]
+                assert mac.mpris_call(spotify, "Pause") == (True, None) and mac.sink_inputs()[0]["corked"] is True
+                osa_log.unlink()
+                ok, said = mac.mpris_call(music, "Play")  # Music is not running: the command says so and starts nothing.
+                assert not ok and said == "Music is not running." and osa_calls() == [["com.apple.Music", "Play"]]
+                assert mac.set_sink_input_volume(-2, [65536])[0] is False
+                assert mac.mpris_call(spotify, "Stop") == (False, "Unsupported media method 'Stop'.")
+                # A failed, slow or odd answer counts as no player and a failed stream list, never a wrong action.
+                for broken in ({"answer": "not json"}, {"answer": '{"com.spotify.client": {"state": "playing"}}'},
+                               {"running": {}, "sleep": 1}):
+                    osa(**broken)
+                    listed, raw = mac.mpris_list(timeout=0.3), mac.sink_inputs(timeout=0.3)
+                    assert listed == [] and (raw is None if "sleep" in broken or broken["answer"] == "not json"
+                                             else [s["index"] for s in raw] == [77, 78]), (broken, raw)
+                os.environ["ROOK_DISABLE_MEDIA"] = "1"
+                osa(running={"com.spotify.client": {"state": "playing", "volume": 80}})
+                assert mac.mpris_list() == [] and mac.sink_inputs() is None and mac.mpris_call(spotify, "Pause")[0] is False
+                assert osa_calls() == [], "media control off must not run osascript"
+                os.environ.pop("ROOK_DISABLE_MEDIA")
+                globals()["_mac_output_apps"] = lambda: []  # Below macOS 14.2: Spotify and Music only.
+                assert [s["index"] for s in mac.sink_inputs()] == [-1]
+            finally:
+                globals()["_mac_output_apps"] = orig_out
+                os.environ.pop("ROOK_DISABLE_MEDIA", None)
+                fake_osa.unlink()
             # Verify macOS microphone_busy matches Linux caller-dict / None-on-error contract and ROOK_MIC_IGNORE.
             orig_mic, orig_cam = _mac_mic_apps, _mac_camera_active
             try:

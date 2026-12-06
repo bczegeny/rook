@@ -15556,6 +15556,21 @@ def check_media():
                 set_streams([make_stream(701, "Game", "game", vol=2000, pid=4242),
                              make_stream(99, "pw-play", "pw-play", vol=65536, pid=99999)])
                 assert media.audible_streams() == []
+                # A Mac app with no volume of its own (a fixed stream) counts as audible, but never ducks.
+                fixed = {"index": 801, "corked": False, "mute": False, "volumes": [65536], "app": "com.apple.WebKit.GPU",
+                         "binary": "", "pid": 4243, "media": "", "title": "", "node": "", "passive": False,
+                         "virtual": False, "fixed": True}
+                fixed_player = {"bus": "org.mpris.MediaPlayer2.webkit", "pid": 4243, "name": "WebKit", "identity": "",
+                                "desktop_entry": "", "process": "", "status": "Playing", "kind": "music"}
+                real_sink_inputs = media._desk.sink_inputs
+                media._desk.sink_inputs = lambda timeout=0.5: [fixed]
+                try:
+                    assert media.audible_streams() == ["com.apple.WebKit.GPU"]
+                    fixed_ducker = media.Ducker(scratch / "fixed-duck.json")
+                    assert not fixed_ducker.duck(state={"players": [fixed_player], "music": [fixed_player], "videos": []})
+                    assert not fixed_ducker.has_note()
+                finally:
+                    media._desk.sink_inputs = real_sink_inputs
 
                 # 4w. In World of Warcraft the game's own sound never skips the window: the in-game check is as before.
                 set_streams([make_stream(701, "World of Warcraft", "wine64-preloader", vol=orig_vol, pid=4242)])
