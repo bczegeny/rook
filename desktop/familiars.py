@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 
 TAU = 2.0 * math.pi
 sin, cos, exp, sqrt = math.sin, math.cos, math.exp, math.sqrt
@@ -38,6 +39,25 @@ ZERO = (0.0,) * 11
 LOOP_PERIOD = 10.5  # overlay.LOOP_PERIOD: the resting loop's grains go round the eight once in this time.
 
 FAMILY_PLAN = {"opus": "bell", "neon": "whorl", "sol": "star", "herdr": "pod", "pi": "pod"}
+
+# Real threads by family: the words of a model or agent name that pick its body. Anything else is the Pod.
+FAMILIES = (
+    ("bell", ("claude", "opus", "sonnet", "haiku", "fable")),
+    ("whorl", ("gemini", "antigravity", "neon")),
+    ("star", ("codex", "gpt", "sol")),
+    ("pod", ("herdr", "pi")),
+)
+
+
+def plan_for(model):
+    """The body plan for a thread's model or agent name, as FAMILIES maps it: "claude-opus-5-5" is the Bell, a
+    Gemini or Antigravity model the Whorl, a Codex or GPT model the Star, and Herdr, Pi or anything unknown the Pod."""
+    words = set(re.split(r"[^a-z0-9]+", (model or "").lower()))
+    for plan, names in FAMILIES:
+        if words.intersection(names):
+            return plan
+    return "pod"
+
 
 
 def smooth(p):
@@ -105,6 +125,9 @@ class Path:
             weight, closed
 
 
+FRONT_RIB = 2  # The bell's rib that faces the key light while it sways: its brightest line.
+
+
 def _bell_paths():
     rim_a = 1.2
     def r(a):
@@ -118,20 +141,23 @@ def _bell_paths():
             a = 0.36 + u * (rim_a - 0.36)
             n = _norm(sin(a) * cos(psi), -cos(a), sin(a) * sin(psi))
             return (r(a) * cos(psi), y(a), r(a) * sin(psi)) + n + (u,)
-        paths.append(Path(rib, lambda u: 0.5 + 0.5 * smooth(u / 0.3), PULSE, core=k % 2 == 0))
+        front = k == FRONT_RIB
+        paths.append(Path(rib, (lambda u: 0.55 + 0.45 * smooth(u / 0.3)) if front else
+                          (lambda u: 0.45 + 0.4 * smooth(u / 0.3)), PULSE, core=k % 2 == 0, weight=1.5 if front else 1.0))
     def rim(u, inner=1.0, dy=0.0):
         psi = TAU * u
         n = _norm(0.8 * cos(psi), 0.35, 0.8 * sin(psi))
         return (inner * r(rim_a) * cos(psi), y(rim_a) + dy, inner * r(rim_a) * sin(psi)) + n + (1.0,)
     paths.append(Path(rim, lambda u: 1.0, PULSE, weight=1.3, closed=True))
-    paths.append(Path(lambda u: rim(u, 0.78, 0.1), lambda u: 0.55, PULSE, core=False, weight=0.8, closed=True))
+    paths.append(Path(lambda u: rim(u, 0.78, 0.1), lambda u: 0.5, PULSE, core=False, weight=0.8, closed=True))
     for k in range(4):
         psi = TAU * (k + 0.5) / 4 + 0.2
         def arm(u, psi=psi):
             rr = 0.66 * r(rim_a) * (1.0 - 0.55 * u) + 0.1 * sin(math.pi * u)
             a = psi + 0.9 * u  # A slow twist down the arm, so the arms read in depth.
-            return (rr * cos(a), y(rim_a) + 0.08 + 1.25 * u, rr * sin(a), 0.0, 0.0, 0.0, u)
-        paths.append(Path(arm, lambda u: 0.66 * (1.0 - 0.82 * u), SWAY, core=k % 2 == 0, weight=0.7))
+            # Its normal points out from the bell's axis, so the near arms catch the light and the far ones fall dim.
+            return (rr * cos(a), y(rim_a) + 0.08 + 1.25 * u, rr * sin(a), cos(a), 0.0, sin(a), u)
+        paths.append(Path(arm, lambda u: 0.8 * (1.0 - 0.55 * u), SWAY, core=k % 2 == 0, weight=0.7))
     return paths
 
 
@@ -149,13 +175,14 @@ def _whorl_paths():
         th, rc, tr = centre(t)
         n = _norm(0.75 * cos(th), 0.75 * sin(th), 0.66)
         return ((rc + tr) * cos(th), (rc + tr) * sin(th), 0.0) + n + (t,)
-    paths.append(Path(keel, lambda t: 0.4 + 0.6 * smooth(t / 0.35), weight=1.15))
+    # The outer lip of the first turn is the brightest line; the inner turns step down to half.
+    paths.append(Path(keel, lambda t: 0.5 + 0.5 * smooth((t - 0.45) / 0.5), weight=1.3))
     for side in (-1.0, 1.0):
         def flank(t, side=side):
             th, rc, tr = centre(t)
             n = _norm(0.3 * cos(th), 0.3 * sin(th), side)
             return (rc * cos(th), rc * sin(th), side * 0.92 * tr) + n + (t,)
-        paths.append(Path(flank, lambda t: 0.3 + 0.5 * smooth(t / 0.4), core=False, weight=0.8))
+        paths.append(Path(flank, lambda t: 0.35 + 0.35 * smooth(t / 0.6), core=False, weight=0.8))
     ribs = [0.97 - 0.073 * k for k in range(10)]
     for k, t0 in enumerate(ribs):
         def rib(u, t0=t0):
@@ -163,14 +190,14 @@ def _whorl_paths():
             ph = -math.pi / 2 + math.pi * u
             n = _norm(cos(ph) * cos(th), cos(ph) * sin(th), sin(ph))
             return ((rc + tr * cos(ph)) * cos(th), (rc + tr * cos(ph)) * sin(th), tr * sin(ph)) + n + (t0,)
-        paths.append(Path(rib, lambda u, t0=t0: 0.35 + 0.5 * smooth((t0 - 0.2) / 0.5), core=k % 3 == 0, weight=0.9))
+        paths.append(Path(rib, lambda u, t0=t0: 0.42 + 0.38 * smooth((t0 - 0.3) / 0.6), core=k % 3 == 0, weight=0.9))
     def mouth(u):
         th, rc, tr = centre(1.0)
         ph = TAU * u
         n = _norm(cos(ph) * cos(th), cos(ph) * sin(th), sin(ph))
         return ((rc + 1.08 * tr * cos(ph)) * cos(th), (rc + 1.08 * tr * cos(ph)) * sin(th), 1.08 * tr * sin(ph)) + n \
             + (1.0,)
-    paths.append(Path(mouth, lambda u: 1.0, weight=1.3, closed=True))
+    paths.append(Path(mouth, lambda u: 0.85, weight=1.2, closed=True))
     return paths
 
 
@@ -179,13 +206,14 @@ ARM = 3  # Kinds ARM .. ARM + 4: one per arm of the star, so a wave can run roun
 
 def _star_paths():
     """A domed centre disc and five arms. Each arm is a tapered tube of three rails, a ridge along its back and a
-    rail down each flank, so it stays a solid as the star tips and turns and its arms foreshorten."""
+    rail down each flank, so it stays a solid as the star tips and turns and its arms foreshorten. The light picks
+    its brightest line: the outer rail of whichever arm faces the upper left."""
     paths = []
     def disc(u, r=0.3, lift=0.0, up=0.55):
         psi = TAU * u
         return (r * cos(psi), lift, r * sin(psi)) + _norm((1.0 - up) * cos(psi), -up, (1.0 - up) * sin(psi)) + (0.0,)
-    paths.append(Path(disc, lambda u: 0.95, weight=1.15, closed=True))
-    paths.append(Path(lambda u: disc(u, 0.14, -0.09, 0.85), lambda u: 0.8, core=False, weight=0.8, closed=True))
+    paths.append(Path(disc, lambda u: 0.85, weight=1.15, closed=True))
+    paths.append(Path(lambda u: disc(u, 0.14, -0.09, 0.85), lambda u: 0.6, core=False, weight=0.8, closed=True))
     for k in range(5):
         psi = TAU * k / 5 + 0.3
         for side, up in ((0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)):
@@ -196,50 +224,50 @@ def _star_paths():
                 h = 0.15 * (1.0 - u) ** 0.9 + 0.012
                 ca, sa = cos(a), sin(a)
                 x, z = r * ca - side * w * sa, r * sa + side * w * ca
-                n = _norm(-side * sa * 0.85, -0.5 - 0.5 * up, side * ca * 0.85)
+                n = _norm(-side * sa * 0.9, -0.45 - 0.55 * up, side * ca * 0.9)
                 return (x, 0.1 * u * u - h * up, z) + n + (u,)  # The arms droop a little: a domed back.
             ridge = side == 0.0
-            lead = ridge and k == 0  # The leading arm's ridge: the body's brightest line.
-            paths.append(Path(rail, (lambda u, g=(1.25 if lead else 1.0): g * (0.72 + 0.28 * (1.0 - u))) if ridge
-                              else (lambda u: 0.5 + 0.25 * (1.0 - u)), ARM + k, core=ridge,
-                              weight=1.0 if ridge else 0.85))
+            paths.append(Path(rail, (lambda u: 0.8 + 0.2 * (1.0 - u)) if ridge else (lambda u: 0.75 + 0.25 * (1.0 - u)),
+                              ARM + k, core=ridge, weight=0.9 if ridge else 1.0))
     return paths
 
 
+POD_SEAM = math.pi  # Its seam's angle about the long axis: on top, where the key light falls.
+
+
 def _pod_paths():
-    """A closed seed pod: five meridian rails from nose to tail, twisting a little, a hoop at its waist, and three
-    short fronds that curl from its tail."""
-    half, R = 0.86, 0.54
+    """A closed seed pod with pointed tips: five meridian rails from tip to tip, the seam on top doubled, a hoop at its
+    waist, and three short fronds that curl from its tail."""
+    half, R = 0.86, 0.6
     def rho(x):
         v = 1.0 - (x / half) ** 2
-        return R * (v if v > 0.0 else 0.0) ** 0.62
+        return R * (v if v > 0.0 else 0.0) ** 0.92
     paths = []
-    for k in range(5):
-        psi = TAU * k / 5
+    rails = [(POD_SEAM - 0.07, True), (POD_SEAM + 0.07, True)] + [(POD_SEAM + TAU * k / 5, False) for k in (1, 2, 3, 4)]
+    for k, (psi, seam) in enumerate(rails):
         def meridian(u, psi=psi):
             x = half - 2.0 * half * u
-            a = psi + 0.9 * u  # A slow twist, so its roll reads as a screw.
+            a = psi + 0.5 * (u - 0.5)  # A slight twist, so its roll reads as a screw.
             y, z = rho(x) * cos(a), rho(x) * sin(a)
             return (x, y, z) + _norm(x / half ** 2, y / R ** 2, z / R ** 2) + (u,)
-        seam = k == 0  # Its seam: the body's brightest line.
-        paths.append(Path(meridian, lambda u, g=(1.25 if seam else 1.0): g * (0.45 + 0.55 * smooth(min(u, 1.0 - u) / 0.22)),
-                          core=k % 2 == 0, weight=1.05 if seam else 1.0))
+        paths.append(Path(meridian, (lambda u: 0.55 + 0.45 * smooth(min(u, 1.0 - u) / 0.22)) if seam else
+                          (lambda u: 0.45 + 0.35 * smooth(min(u, 1.0 - u) / 0.22)), core=seam or k in (3, 5)))
     def hoop(u):
         psi = TAU * u
         y, z = rho(0.12) * cos(psi), rho(0.12) * sin(psi)
         return (0.12, y, z) + _norm(0.1, cos(psi), sin(psi)) + (0.5,)
-    paths.append(Path(hoop, lambda u: 0.78, weight=0.9, closed=True))
+    paths.append(Path(hoop, lambda u: 0.6, core=False, weight=0.8, closed=True))
     for k in range(3):
-        psi = TAU * k / 3 + 0.5
+        psi = POD_SEAM + TAU * k / 3 + 0.6
         def frond(u, psi=psi):
             # Integrate a heading that turns faster and faster: a short frond that curls back on itself.
-            s, X, Y, steps = 0.6 * u, 0.0, 0.0, 16
+            s, X, Y, steps = 0.62 * u, 0.0, 0.0, 16
             for i in range(steps):
-                v = (i + 0.5) / steps * s / 0.6
-                h = 0.35 + 3.3 * v ** 1.6
+                v = (i + 0.5) / steps * s / 0.62
+                h = 0.3 + 3.6 * v ** 1.5
                 X, Y = X + cos(h) * s / steps, Y + sin(h) * s / steps
             return (-half - 0.02 - X, Y * cos(psi), Y * sin(psi), 0.0, 0.0, 0.0, u)
-        paths.append(Path(frond, lambda u: 0.66 * (1.0 - 0.6 * u), SWAY, core=k == 0, weight=0.8))
+        paths.append(Path(frond, lambda u: 0.85 * (1.0 - 0.4 * u), SWAY, core=k == 0, weight=1.0))
     return paths
 
 
@@ -300,39 +328,106 @@ def build(plan, n, young=False, seed=0):
     return grains
 
 
+_REACH = {}
+
+
+def reach(plan, young=False):
+    """A plan's radius in body units: its farthest grain from its centre, so a body never passes it however it turns."""
+    if (plan, young) not in _REACH:
+        _REACH[(plan, young)] = max(sqrt(g[0] ** 2 + g[1] ** 2 + g[2] ** 2) for g in build(plan, 120, young))
+    return _REACH[(plan, young)]
+
+
+_BIRTH = {}
+
+
+def _birth_order(plan, grains):
+    """When each grain arrives as a body is born, 0 to 1: the bell's rim first, then its ribs close toward the crown;
+    the others from the centre out; every family's arms, fronds and trailing limbs last. A spiral within each."""
+    key = id(grains)
+    if key not in _BIRTH:
+        out = []
+        for g in grains:
+            kind, lvl = g[7] // LEVELS, (g[7] % LEVELS + 0.5) / LEVELS
+            ang = math.atan2(g[2], g[0]) / TAU + 0.5
+            if kind == SWAY:
+                o = 0.72 + 0.22 * lvl + 0.06 * ang
+            elif plan == "bell":
+                o = 0.6 * (1.0 - lvl) + 0.1 * ang
+            else:
+                o = 0.6 * lvl + 0.1 * ang
+            out.append(o)
+        lo, hi = min(out), max(out)
+        _BIRTH[key] = [(o - lo) / ((hi - lo) or 1.0) for o in out]
+    return _BIRTH[key]
+
+
+def _soft_limit(v, lo, hi, w=16.0):
+    """v kept inside lo to hi. It eases in over the last w, so a body pushed inward never kinks its path."""
+    if v > hi - w:
+        v = hi - w * exp(-(v - hi + w) / w)
+    if v < lo + w:
+        v = lo + w * exp((v - lo - w) / w)
+    return v
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The slot pool.
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Pool:
+    """Slots for every flights grain. A grain keeps its slot while it lives, so the shader's sparkle choice (by instance
+    number) never jumps. A grain set takes one run of slots when one fits, else several runs: a tuple of (start,
+    count). So the pool never refuses room it has, whatever order bodies and young arrive and leave in."""
     def __init__(self, size=POOL):
-        self.size, self.used = size, []  # (start, n) ranges, kept sorted.
+        self.size, self.used = size, []  # (start, n) runs in use, kept sorted.
 
-    def alloc(self, n):
+    def _gaps(self):
         at = 0
         for s, m in self.used:
-            if s - at >= n:
-                break
+            if s > at:
+                yield at, s - at
             at = s + m
-        if at + n > self.size:
-            raise RuntimeError(f"flights pool full: {n} more grains do not fit in {self.size}")
-        self.used.append((at, n))
-        self.used.sort()
-        return at
+        if self.size > at:
+            yield at, self.size - at
 
-    def free(self, start):
-        self.used = [(s, m) for s, m in self.used if s != start]
+    def alloc(self, n):
+        for start, length in self._gaps():
+            if length >= n:
+                self.used.append((start, n))
+                self.used.sort()
+                return start
+        runs, need = [], n
+        for start, length in list(self._gaps()):
+            take = min(length, need)
+            runs.append((start, take))
+            need -= take
+            if not need:
+                break
+        if need:
+            raise RuntimeError(f"flights pool full: {n} more grains do not fit in {self.size}")
+        self.used = sorted(self.used + runs)
+        return tuple(runs)
+
+    def free(self, slot):
+        if slot is None:
+            return
+        starts = {slot} if isinstance(slot, int) else {s for s, _ in slot}
+        self.used = [(s, m) for s, m in self.used if s not in starts]
 
     def room(self):
-        """The largest free run of slots."""
-        at, best = 0, 0
-        for s, m in self.used:
-            best = max(best, s - at)
-            at = s + m
-        return max(best, self.size - at)
+        """The free slots, in all runs."""
+        return self.size - self.total()
 
     def total(self):
         return sum(m for _, m in self.used)
+
+
+def slot_range(slot, n):
+    """The slot numbers a grain set of n holds, in its order."""
+    if isinstance(slot, int):
+        return range(slot, slot + n)
+    return [s + i for s, c in slot for i in range(c)]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -341,19 +436,44 @@ class Pool:
 
 class Stage:
     """Where the orbit sits, in the presence's logical pixels about its centre, how big a body is, how big its name
-    is against the fan's names, and whether a whisper-thin trace of the orbit shows (the companion display)."""
-    def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0):
+    is against the fan's names, and whether a whisper-thin trace of the orbit shows (the companion display). tilt
+    turns the orbit in the screen's plane; warp speeds a body through the top and bottom of the orbit, so bodies sit
+    at its sides, clear of the send fan and the title block; box (half width, top, bottom) is the stage's edge, which
+    every body and name stays 24 px inside; grains is the most grains a body takes."""
+    def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
+                 grains=176, dim=1.0, names=True):
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
-        self.trace = trace
+        self.trace, self.tilt, self.warp, self.box, self.grains = trace, tilt, warp, box, grains
+        self.dim, self.names = dim, names
 
     def at(self, th, spread=1.0):
         """Orbit place for angle th: x, y, and depth z (1 in front, below the loop; -1 behind, above it). spread
         widens the orbit as the count rises."""
-        return self.rx * spread * sin(th), self.cy + self.ry * (0.6 + 0.4 * spread * spread) * cos(th), cos(th)
+        th = th + self.warp * sin(2.0 * th)
+        x, y = self.rx * spread * sin(th), self.ry * (0.6 + 0.4 * spread * spread) * cos(th)
+        if self.tilt:
+            c, s = cos(self.tilt), sin(self.tilt)
+            x, y = x * c - y * s, x * s + y * c
+        return x, self.cy + y, cos(th)
 
 
-OVERLAY = Stage(rx=184.0, ry=64.0, cy=6.0, size=20.0, name_scale=1.0, grain_rad=1.12)
-COMPANION = Stage(rx=262.0, ry=104.0, cy=8.0, size=17.0, name_scale=0.8, grain_rad=1.22, trace=120)
+# The main overlay. Its window starts at the screen's top edge and the loop rests 62 to 72 px below it, so nothing sits
+# above the loop: a wide, flat orbit tilted 12 degrees, whose near arc swings beside and below the loop, clear under
+# the "LAST ANSWER" hint (HINT_BOX), and whose far arc passes behind the loop at the loop's own height, dimmed, its
+# name faded. A body is about a fifth of the loop's height (its dome; the bell's arms hang below) and a little under
+# the loop's brightness, so the loop stays the hero.
+OVERLAY = Stage(rx=184.0, ry=44.5, cy=44.5, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, grains=130)
+# The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
+# 12 degrees, out to about 80 px from its edges, bodies sped through its top and bottom, where the title block and the
+# send fan live.
+COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain_rad=1.22, trace=120, tilt=0.21,
+                  warp=0.22, box=(385.0, -172.0, 188.0))
+# The always-on main overlay: the same orbit, relaxed and smaller, dimmed to the resting loop, with no names, inside
+# today's resting window.
+ALWAYS = Stage(rx=150.0, ry=38.0, cy=38.0, size=7.0, name_scale=1.0, grain_rad=1.0, tilt=0.21, grains=80, dim=0.62,
+               names=False)
+HINT_BOX = (56.0, 38.0, 55.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, top and bottom.
+YOUNG = 0.45  # A young body's size against its parent's.
 
 
 def count_scale(n):
@@ -363,13 +483,19 @@ def count_scale(n):
     return 1.0 - 0.3 * k, 1.0 + 0.16 * k
 
 
-def budget(bodies, young):
-    """Grains per body, per young and per hair, for this many on screen: all of them together stay inside POOL with
-    room for the asking filaments and a crossfade. Fewer grains each as the count rises; never a cap on the count."""
-    room = POOL - 160
-    b = int(min(176, max(64, room / (bodies + 0.32 * young + 0.12 * young + 0.6))))
-    y = int(min(46, max(20, 0.28 * b)))
-    return b, y, 10
+def budget(bodies, young, cap=176, fixed=0):
+    """Grains per body, per young and per hair for this many on screen. fixed is what else the stage draws (its orbit
+    trace and the asking filaments). Everything together stays inside POOL, with room for one body arriving and one crossfading. Fewer
+    grains each as the count rises, never a cap on the count."""
+    hair = 10 if bodies + young <= 30 else 6
+    room = POOL - fixed - hair * young
+    b = min(cap, room / (bodies + 0.28 * young + 2.0))  # Two bodies' room spare: one arriving, one crossfading.
+    y = int(min(46, max(12, 0.28 * b)))
+    b = int(max(24, min(b, (room - young * y) / (bodies + 2.0))))
+    return b, y, hair
+
+
+FIL = 36  # Grains in an asking filament.
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -377,22 +503,21 @@ def budget(bodies, young):
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Young:
-    __slots__ = ("cid", "born", "gone", "angle", "speed", "radius", "slot", "grains", "hair", "seed", "tilt")
+    __slots__ = ("cid", "born", "gone", "angle", "speed", "slot", "grains", "hair", "seed")
 
     def __init__(self, cid, born, k, seed):
         self.cid, self.born, self.gone, self.seed = cid, born, None, seed
         r = random.Random(seed)
         self.angle = r.uniform(0, TAU)
         self.speed = (0.5 + 0.18 * r.random()) * (1 if k % 2 == 0 else -1)
-        self.radius = 2.35 + 0.3 * (k % 3) / 2
-        self.tilt = 0.86 + 0.14 * r.random()
         self.slot = self.hair = None
         self.grains = None
 
 
 class Body:
     def __init__(self, tid, name, family, born, origin, seat, stage, seed):
-        self.tid, self.name, self.family, self.plan = tid, name, family, FAMILY_PLAN.get(family, "pod")
+        self.tid, self.name, self.family, self.plan = tid, name, family, (family if family in PLANS else
+                                                                        FAMILY_PLAN.get(family) or plan_for(family))
         self.born, self.origin, self.stage = born, origin, stage
         r = random.Random(seed)
         self.rhythm = 0.88 + 0.24 * r.random()  # Its own pace, so a group never moves in step.
@@ -412,28 +537,35 @@ class Body:
         self.seed = seed
         self.home_a = None  # Where on the loop it lands when it unwinds.
         self.shrink, self.spread = 1.0, 1.0  # Its size and its orbit's width for the number of threads on screen.
-        self.name_side, self.name_at = (1.0 if self.stage.at(seat)[1] >= 0 else -1.0), -1e9
-        self.name_prev = self.name_side
         self.old = None  # (slot, grains, since): the grain set it crossfades out of after a new budget.
         self.fil = None
+        self.low = reach(self.plan) * stage.size  # How far below its centre its name starts: its body, then its young.
+        self.name_a = 1.0  # Its name's alpha: it fades over 0.3 s while the name would sit on the loop.
+        self.name_half = 0.0  # Half its name's width, so the stage can keep the name inside its edge.
+        self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
+        self.ask_p = self.gather_p = self.fil_p = 0.0  # The asking ramps, moved by step().
+        self.behind = 0.0  # How far it is dimmed for passing behind the loop.
 
     # Where it is, how big, and how it is turned. -------------------------------------------------------------------
     def asking(self, now):
-        if self.asking_at is None or now < self.asking_at:
-            return 0.0
-        k = smoother((now - self.asking_at) / 1.3)
-        if self.answered_at is not None and now >= self.answered_at:
-            k *= 1.0 - smoother((now - self.answered_at) / 1.0)
-        return k
+        """How far it has turned to the loop and gone still, 0 to 1 (eased over 1.3 s in, 1 s out)."""
+        return smoother(self.ask_p)
 
     def gather(self, now):
-        """How far its young have gathered into their asking ring: slower than the body's own turn, so they drift in."""
-        if self.asking_at is None or now < self.asking_at:
-            return 0.0
-        k = smoother((now - self.asking_at - 0.2) / 2.2)
-        if self.answered_at is not None and now >= self.answered_at:
-            k *= 1.0 - smoother((now - self.answered_at) / 1.2)
-        return k
+        """How far its young have gathered into their row: slower than the body's own turn, so they drift in."""
+        return smoother(self.gather_p)
+
+    def _ramp(self, now, dt):
+        """Move the asking ramps toward the state now. A ramp moves at a set pace from wherever it is, so a body can
+        ask, be answered and ask again any number of times without a jump."""
+        on = self.asking_at is not None and now >= self.asking_at and (self.answered_at is None or
+                                                                         now < self.answered_at)
+        def go(v, up, down, delay=0.0):
+            want = 1.0 if on and now >= self.asking_at + delay else 0.0
+            return min(want, v + dt / up) if want > v else max(want, v - dt / down)
+        self.ask_p = go(self.ask_p, 1.3, 1.0)
+        self.gather_p = go(self.gather_p, 2.2, 1.2, 0.2)
+        self.fil_p = go(self.fil_p, 0.9, 1.2, 0.5)
 
     def place(self, now):
         """Screen centre (x, y) about the presence, depth z, and size in px per unit of its radius."""
@@ -449,6 +581,13 @@ class Body:
         else:
             x, y, z, unfurl = ox, oy, oz, 1.0
         size = st.size * self.shrink * (1.0 + 0.16 * z) * unfurl
+        if st.box is not None:
+            # The orbit gives way at the stage's edge, never the name: the body and its name stay 24 px inside.
+            hw, top, bottom = st.box
+            r = reach(self.plan) * size
+            side = hw - 24.0 - max(r, self.name_half)
+            x = _soft_limit(x, -side, side)
+            y = _soft_limit(y, top + 24.0 + r, bottom - 24.0 - self.low - 6.0 - 14.0 * st.name_scale)
         return x, y, z, size
 
     def attention(self, now):
@@ -469,13 +608,14 @@ class Body:
         lean = 0.0
         for at, lx in self.lean:
             d = now - at
-            if 0.0 <= d < 2.4:
-                lean += (1.0 if lx > x else -1.0) * 0.2 * smoother(d / 0.8) * (1.0 - smoother((d - 1.2) / 1.2))
+            if 0.0 <= d < 2.8:  # About 4 degrees toward the gap over a second, then back.
+                lean += (1.0 if lx > x else -1.0) * 0.07 * smoother(d / 1.0) * (1.0 - smoother((d - 1.4) / 1.3))
         p = self.plan
         if p == "bell":
             roll = (1 - face) * 0.13 * sin(0.42 * ph) + face * side * 0.42
             pitch = 0.34 + 0.06 * sin(0.31 * ph) * (1 - face)
-            m0 = _mul(_rz(roll + lean), _mul(_rx(pitch), _ry(0.32 * ph)))
+            # It sways about its axis rather than spinning, so its front rib keeps facing the key light.
+            m0 = _mul(_rz(roll + lean), _mul(_rx(pitch), _ry(0.5 * sin(0.19 * ph))))
             return m0, m0
         if p == "whorl":
             # The mouth turns to the loop: roll the coil so the mouth's direction points at the presence.
@@ -493,17 +633,20 @@ class Body:
             pitch = -0.78 - 0.08 * sin(0.27 * ph) * (1 - face) + 0.18 * face
             m0 = _mul(_rz(roll + lean), _mul(_rx(pitch), _ry(0.22 * ph)))
             return m0, m0
-        # The pod swims nose first along its orbit, and turns its nose to the loop when it asks.
-        th = self.theta
-        heading = math.atan2(0.6 * sin(th), cos(th)) + face * to_loop_yaw(th, x)
-        m0 = _mul(_rz(0.1 * sin(0.33 * ph) * (1 - face) + lean), _mul(_rx(0.22), _mul(_ry(heading), _rx(0.75 * ph))))
+        # The pod lies along its orbit with both tips always in view: it yaws a little but never end on, and rolls only
+        # a little about its long axis, so its seam stays on top. Asking, it goes level and still.
+        work = 1.0 - face
+        yaw = 0.4 * sin(0.17 * ph + 1.0) * work
+        roll = 0.45 * sin(0.29 * ph) * work
+        tilt = 0.2 * sin(0.23 * ph) * work + lean
+        m0 = _mul(_rz(tilt), _mul(_rx(-0.32), _mul(_ry(yaw), _rx(roll))))
         return m0, m0
 
     def table(self, now):
         """The body's motion table for this frame: per kind and level, (radial scale, dx, dy, dz, glow)."""
         ph, p = self.phase, self.plan
         out = []
-        band = self.band_at(now)
+        bands = self.band_at(now)
         for kind in KINDS[p]:
             for lv in range(LEVELS):
                 u = (lv + 0.5) / LEVELS
@@ -517,7 +660,7 @@ class Body:
                 elif p == "pod" and kind != SWAY:
                     head = 1.3 - (ph / 4.4) % 1.6
                     g += 0.3 * exp(-((u - head) / 0.14) ** 2)
-                if band is not None:
+                for band in bands:
                     g += 0.45 * exp(-((u - band) / 0.18) ** 2)
                 if kind == PULSE:
                     beat = 0.5 + 0.5 * sin(TAU * ph / 2.9 - 2.3 * u)
@@ -539,11 +682,14 @@ class Body:
         return out
 
     def band_at(self, now):
-        for at in self.bands:
-            d = now - at
-            if 0.0 <= d < 1.1:
-                return -0.2 + 1.4 * smoother(d / 1.1)
-        return None
+        """Where each travelling light is along the body now (0 crown to 1 tip): a young coming home, and each asking
+        breath, which runs down the body's rails and then on down the filament. Two can cross; they add."""
+        out = [-0.2 + 1.4 * smoother((now - at) / 1.1) for at in self.bands if 0.0 <= now - at < 1.1]
+        if self.asking_at is not None and (self.answered_at is None or now < self.answered_at):
+            c = now - self.asking_at - BREATH_LEAD
+            if c >= 0.0 and c % BREATH < 1.0:
+                out.append(-0.2 + 1.4 * smoother(c % BREATH / 1.0))
+        return out
 
 
 def to_loop_yaw(theta, x):
@@ -556,15 +702,27 @@ def to_loop_yaw(theta, x):
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Familiars:
-    def __init__(self, stage=OVERLAY, loop_y=0.0):
+    def __init__(self, stage=OVERLAY, loop_y=0.0, measure=None, gid0=0):
+        """measure(name) is a name's width in px in the stage's lettering; gid0 is the instance number the dust shader
+        gives the pool's first slot (0 when flights rows come first among the extra rows)."""
         self.stage, self.loop_y = stage, loop_y
+        self.measure = measure or (lambda name: 10.0 * len(name) * stage.name_scale)
+        # The shader makes about one grain in eight a sparkle by its instance number and draws it 2.25 times as bright.
+        # On a small body that reads as a lit spot beside the rail, so the pool evens those slots out.
+        self.sparks = [i * 11 + 2 for i in range(POOL) if (((i + gid0) * 2654435761) & 0xFFFFFFFF) % 100 < 12]
         self.pool = Pool()
         self.bodies = {}
         self.order = []
         self.lap_at = []  # When the loop should take a lap of light (the capture hands these to the scene).
+        self.landed = []  # (name, when it landed): finished work, shown as quiet lines on the companion stage.
+        self.hovered, self.hover_a = None, 0.0  # The body under the pointer, and its detail line's alpha.
+        self.gid0 = gid0
+        self.nb, self.ny, self.nh = budget(1, 0, stage.grains, stage.trace + FIL)
         self.tick_ms = []
         self.last_t = None
-        self.trace_slot, self.trace_from = None, (0.0, 0.0)
+        # The stage's orbit trace holds its slots from the start (shown or not), so the budget always counts it.
+        self.trace_slot = self.pool.alloc(stage.trace) if stage.trace else None
+        self.trace_from, self.trace_live = (0.0, 0.0), False
 
     # Events. --------------------------------------------------------------------------------------------------------
     def add(self, tid, name, family, at, origin=None, seat=None):
@@ -572,6 +730,7 @@ class Familiars:
         if seat is None:
             seat = self._nearest_seat(origin) if origin is not None else random.Random(seed).uniform(0, TAU)
         b = Body(tid, name, family, at, origin, seat, self.stage, seed)
+        b.name_half = self.measure(name) / 2.0
         self._rebudget(at, coming=1)  # Make room first: the others shrink to the new count's share.
         self.bodies[tid] = b
         self.order.append(tid)
@@ -593,7 +752,10 @@ class Familiars:
                 b.bands.append(at + 1.05)  # The parent brightens once, a travelling light, as the young comes home.
 
     def ask(self, tid, at):
-        self.bodies[tid].asking_at = at
+        b = self.bodies[tid]
+        b.asking_at, b.answered_at = at, None  # A body can ask again after an answer.
+        if b.fil is None:
+            self._rebudget(at)  # Its filament's grains are counted before it draws them.
 
     def answered(self, tid, at):
         self.bodies[tid].answered_at = at
@@ -614,6 +776,7 @@ class Familiars:
             if o is not b and o.finish_at is None:
                 o.lean.append((b.finish_at + 0.4, x))
         self.lap_at.append(b.finish_at + 0.5 * UNWIND + 0.8 * FLIGHT)  # As about half its grains have landed.
+        self.landed.append((b.name, b.finish_at + UNWIND + FLIGHT))  # Its line arrives once it has poured in.
 
     # Layout. --------------------------------------------------------------------------------------------------------
     def _nearest_seat(self, origin):
@@ -635,31 +798,53 @@ class Familiars:
             b.seat_at = now
 
     def _rebudget(self, now, coming=0):
+        """Set the grain counts for what is on screen now (and coming more bodies), and give a new body its slots.
+        _settle then brings the others to the new count, one at a time."""
         self._free_old(now)
         live = [b for b in self.bodies.values() if b.finish_at is None]
-        nb, ny, nh = budget(len(live) + coming, sum(1 for b in live for y in b.young if y.gone is None))
-        # Shrink first (any body over its share), grow only past a margin, so counts do not churn. Then the young.
+        asking = sum(1 for b in live if b.fil is not None or b.asking_at is not None)
+        self.nb, self.ny, self.nh = budget(len(live) + coming, sum(1 for b in live for y in b.young if y.gone is None),
+                                           self.stage.grains, self.stage.trace + FIL * (asking + 1))
         for b in self.bodies.values():
             if b.slot is None:
+                b.grains = build(b.plan, self.nb)
+                b.slot = self._take(self.nb)
+        self._settle(now)
+
+    def _settle(self, now):
+        """One body at a time crossfades to the budget's count (any body over it; one under it only past a margin, so
+        counts do not churn): the old set fades out in its own slots as the new set fades in, so no grain pops and no
+        slot changes hands while lit. The budget leaves room for that. Then any young still waiting takes its slots."""
+        self._free_old(now)
+        nb, ny, nh = self.nb, self.ny, self.nh
+        for b in self.bodies.values():  # A body not yet drawn has not been seen: it takes the count at once.
+            if b.last is None and b.slot is not None and len(b.grains) != nb:
+                self.pool.free(b.slot)
                 b.grains = build(b.plan, nb)
-                b.slot = self.pool.alloc(nb)
-            elif b.finish_at is None and b.old is None and (len(b.grains) > 1.12 * nb or len(b.grains) < 0.8 * nb):
-                # A new grain count crossfades in over XFADE: the old set fades out in its own slots as the new set
-                # fades in, so no grain pops and no slot changes hands while lit.
-                if self.pool.room() >= nb + ny + nh:
-                    b.old = (b.slot, b.grains, now)
-                else:  # ponytail: a burst of arrivals with no room swaps at once; a staged shrink would fade it too.
-                    self.pool.free(b.slot)
-                b.grains = build(b.plan, nb)
-                b.slot = self.pool.alloc(nb)
+                b.slot = self._take(nb)
+        if not any(b.old is not None for b in self.bodies.values()):
+            for b in self.bodies.values():
+                if b.finish_at is None and b.slot is not None and (len(b.grains) > nb or len(b.grains) < 0.8 * nb):
+                    if self.pool.room() >= nb:
+                        b.old = (b.slot, b.grains, now)
+                    else:  # ponytail: no room even for one crossfade (past the budget's floor); it swaps at once.
+                        self.pool.free(b.slot)
+                    b.grains = build(b.plan, nb)
+                    b.slot = self._take(nb)
+                    break
         for b in self.bodies.values():
             for y in b.young:
-                if y.slot is None:
-                    if self.pool.room() < ny + nh:
-                        self._free_old(now, force=True)
+                if y.slot is None and y.gone is None and self.pool.room() >= ny + nh:
                     y.grains = build(b.plan, ny, young=True)
-                    y.slot = self.pool.alloc(ny)
-                    y.hair = self.pool.alloc(nh)
+                    y.slot, y.hair = self._take(ny), self._take(nh)
+                    y.born = max(y.born, now)  # A young that waited for room buds now, not all at once.
+
+    def _take(self, n):
+        """n slots, or None when even the smallest budget overflows the pool."""
+        try:
+            return self.pool.alloc(n)
+        except RuntimeError:  # ponytail: past about 30 threads with 60 subagents a body or young waits unseen.
+            return None
 
     def _free_old(self, now, force=False):
         for b in self.bodies.values():
@@ -679,9 +864,10 @@ class Familiars:
             e = 1.0 - math.exp(-dt / 0.5)
             b.shrink += (shrink - b.shrink) * e
             b.spread += (spread - b.spread) * e
+            b._ramp(now, dt)
             ask = b.asking(now)
             fin = 0.0 if b.finish_at is None else smooth((now - b.finish_at) / 1.2)
-            b.rate = (1.0 - 0.93 * ask) * (1.0 - 0.6 * fin)
+            b.rate = (1.0 - ask) * (1.0 - 0.6 * fin)  # Asking, it goes still: stillness is the signal.
             b.phase += dt * b.rhythm * b.rate
             orbit = 0.052  # Radians a second round the loop. Every body keeps the same pace, so seats never close up.
             k = smoother((now - b.seat_at) / 2.6)
@@ -689,9 +875,14 @@ class Familiars:
             b.seat_from += orbit * dt
             b.theta = b.seat_from + (b.seat - b.seat_from) * k
             for y in b.young:
-                y.angle += dt * y.speed * (1.0 - 0.75 * ask)
-            self._name_side(b, now)
-        self._free_old(now)
+                y.angle += dt * y.speed * (1.0 - ask)
+            want = 0.0 if self._on_loop(b, now) else 1.0
+            b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
+            want = 1.0 if self._behind(b, now) else 0.0  # Dimmed while it passes behind the loop.
+            b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
+        self._settle(now)
+        want = 1.0 if self.hovered in self.bodies else 0.0
+        self.hover_a += max(-dt / 0.25, min(dt / 0.25, want - self.hover_a))
         # A body that has unwound frees its slots.
         for tid in list(self.order):
             b = self.bodies[tid]
@@ -703,20 +894,20 @@ class Familiars:
                     self.pool.free(y.hair)
                     b.young.remove(y)
 
-    def _name_side(self, b, now):
-        """Below the body when it is in front of the loop, above it when it is behind, and beside it on the outer
-        side (0) at the orbit's ends, where bodies stack. A side changes only past a margin either way, then the
-        names crossfade in time, so a slowly drifting body never shows two names."""
-        x, y = b.place(now)[:2]
-        edge = abs(x) / (self.stage.rx * b.spread)
-        young = any(y.gone is None for y in b.young)  # Its young circle at its sides, so its name stays over or under.
-        if not young and (edge > 0.84 or (b.name_side == 0.0 and edge > 0.74)):
-            want = 0.0
-        else:
-            want = -1.0 if y < self.loop_y - 34.0 else 1.0 if y > self.loop_y - 6.0 else (
-                b.name_side or (1.0 if y > self.loop_y - 20.0 else -1.0))
-        if want != b.name_side:
-            b.name_prev, b.name_side, b.name_at = b.name_side, want, now
+    def _on_loop(self, b, now):
+        """Whether its name would sit on the loop, or its body is behind the loop: then the name fades out."""
+        x, y, z, size = b.place(now)
+        lx, ly = 70.0, 32.0  # The loop's half extent, grains and all, about (0, loop_y).
+        top = y + b.low + 6.0
+        name = abs(x) < lx + b.name_half and top < self.loop_y + ly and top + 14.0 * self.stage.name_scale > \
+            self.loop_y - ly
+        return name or self._behind(b, now)
+
+    def _behind(self, b, now):
+        """Whether its body is behind the loop and meets it on screen."""
+        x, y, z, size = b.place(now)
+        r = reach(b.plan) * size
+        return z < 0.0 and abs(x) < 70.0 + r and abs(y - self.loop_y) < 32.0 + r
 
     def _drop(self, b):
         self._respace(self.last_t or 0.0, without=b)
@@ -735,25 +926,25 @@ class Familiars:
         """The orbit's whisper-thin trace: sparse static grains on the ellipse, brighter in front, flowing slowly the
         way the bodies go. It fades in with the first body and out after the last."""
         st, n = self.stage, self.stage.trace
-        live = any(b.finish_at is None for b in self.bodies.values())
-        if not n or (self.trace_slot is None and not live):
+        if not n:
             return None
-        if self.trace_slot is None:
-            self.trace_slot, self.trace_from = self.pool.alloc(n), (now, 0.0)
-        if live != (self.trace_from[1] >= 0.5):
-            self.trace_from = (now, self._trace_show(now))
-        show = self._trace_show(now) if live else self.trace_from[1] * (1.0 - smooth((now - self.trace_from[0]) / 1.5))
-        if not live and show <= 0.0:
-            self.pool.free(self.trace_slot)
-            self.trace_slot = None
+        live = any(b.finish_at is None for b in self.bodies.values())
+        if live != self.trace_live:
+            self.trace_live = live
+            self.trace_from = (now, self._trace_hide(now) if live else self._trace_show(now))
+        show = self._trace_show(now) if live else self._trace_hide(now)
+        if show <= 0.0:
             return None
         rows, flow = [], now * 0.052
         for i in range(n):
             th = TAU * (i + 0.5) / n + flow
             x, y, z = st.at(th, self.spread())
-            a = show * (0.07 + 0.1 * (0.5 + 0.5 * z)) * (0.6 + 0.4 * ((i * 0.618) % 1.0))
+            a = show * st.dim * (0.07 + 0.1 * (0.5 + 0.5 * z)) * (0.6 + 0.4 * ((i * 0.618) % 1.0))
             rows.extend((x, y, a, 0.4 * z, 0.0, 0.0, 0.75 * st.grain_rad, 0.4, 1.0, float(i % 3), 1.0))
         return (self.trace_slot, rows)
+
+    def _trace_hide(self, now):
+        return self.trace_from[1] * (1.0 - smooth((now - self.trace_from[0]) / 1.5))
 
     def spread(self):
         return next(iter(self.bodies.values())).spread if self.bodies else 1.0
@@ -772,7 +963,16 @@ class Familiars:
             chunks.append(trace)
         for b in self.bodies.values():
             chunks += self._body_rows(b, now)
-        chunks.sort(key=lambda c: c[0])
+        pieces = []
+        for slot, data in chunks:
+            if isinstance(slot, int):
+                pieces.append((slot, data))
+            else:
+                k = 0
+                for start, count in slot:
+                    pieces.append((start, data[k * 11:(k + count) * 11]))
+                    k += count
+        chunks = sorted(pieces, key=lambda c: c[0])
         out, at = [], 0
         for start, data in chunks:
             if start > at:
@@ -781,17 +981,21 @@ class Familiars:
             at = start + len(data) // 11
         if out:
             out += ZERO * (POOL - at)
+            for i in self.sparks:
+                out[i] *= SPARK_EVEN
         self.tick_ms.append(1000.0 * (_time.perf_counter() - began))
         return out
 
     # One body. ------------------------------------------------------------------------------------------------------
     def _body_rows(self, b, now):
+        if b.slot is None:
+            return []
         x, y, z, size = b.place(now)
         m0, m1 = b.pose(now, x, y, z)
         table = b.table(now)
         ask = b.asking(now)
         t = now - b.born
-        light = 1.6 * (0.62 + 0.38 * (0.5 + 0.5 * z)) * (1.0 + 0.22 * self._breath(b, now) * ask)
+        light = LIGHT * self.stage.dim * (0.8 + 0.2 * (0.5 + 0.5 * z)) * (1.0 - 0.45 * smooth(b.behind))
         rad = self.stage.grain_rad * (1.15 + 0.12 * z)
         chunks = []
         fade = 1.0
@@ -807,8 +1011,13 @@ class Familiars:
             pts = self._unwind(b, pts, now)
         b.last = (x, y, z, size, pts)
         chunks.append((b.slot, pts))
+        # Its name starts below its body, or below its young's ring while it has young.
+        grown = max((smoother((now - yg.born) / 1.35) * (1.0 if yg.gone is None else 1.0 - smoother(
+            (now - yg.gone) / 0.85)) for yg in b.young), default=0.0)
+        b.low = reach(b.plan) * size + grown * (2.0 * reach(b.plan, True) * size * YOUNG + 7.0)
         for yg in b.young:
-            chunks += self._young_rows(b, yg, now, x, y, z, size, m0, table, light, ask)
+            if yg.slot is not None:
+                chunks += self._young_rows(b, yg, now, x, y, z, size, m0, table, light, ask)
         fil = self._filament(b, now, x, y, size, ask)
         if fil is not None:
             chunks.append(fil)
@@ -830,46 +1039,48 @@ class Familiars:
             if part:
                 xv, yv, zv = c0 * px + c1 * py + c2 * pz, c3 * px + c4 * py + c5 * pz, c6 * px + c7 * py + c8 * pz
                 L = l1
-                nzv = c6 * nx + c7 * ny + c8 * nz
             else:
                 xv, yv, zv = a0 * px + a1 * py + a2 * pz, a3 * px + a4 * py + a5 * pz, a6 * px + a7 * py + a8 * pz
                 L = l0
-                nzv = a6 * nx + a7 * ny + a8 * nz
             q = s / (1.0 - zv * PERSP)
             if nx or ny or nz:
+                # The key light from the upper left: each grain is its glow times half, plus half again as much as
+                # its rail faces the light. The far side falls to about half; the lit rail is the brightest line.
                 lit = nx * L[0] + ny * L[1] + nz * L[2]
-                vis = (nzv + 0.3) / 0.6
-                vis = 0.0 if vis <= 0.0 else 1.0 if vis >= 1.0 else vis * vis * (3.0 - 2.0 * vis)
-                # The key light: a soft fill, the lit side's wash and a narrow highlight where a rail faces the light
-                # most, so every body has a brightest line on its upper left and a darker far side.
-                lit = lit if lit > 0.0 else 0.0
-                l3 = lit * lit * lit
-                b = glow * (0.26 + 0.86 * lit + 0.5 * l3 * l3) * (0.18 + 0.82 * vis)
+                b = glow * (0.5 + 0.5 * lit) if lit > 0.0 else glow * 0.5
             else:
-                b = glow * 0.66
-            b *= gm * light * (0.72 + 0.34 * zv)
+                b = glow * 0.75
+            b *= gm * light * (0.86 + 0.14 * zv)
             zn = 0.45 * zv
             ext((bx + xv * q, by + yv * q, b, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0),
                  0.0, 0.0, rad * (0.92 + 0.16 * base), base, 1.0, float(tone), 1.0))
         return out
 
     def _birth(self, b, pts, t):
-        """The body condenses out of the send strand's tip: its grains stream in from the strand behind the tip,
-        each flying a short eased way to its place, while the body unfurls."""
+        """The strand lands and the body gathers from it: the grains run up the strand behind its tip and spiral into
+        place in the body's own order (the bell's rim first, then its ribs close, its arms drop last). Each grain
+        fades up only as it travels, so nothing gathers into a ball at the tip."""
         ox, oy = b.origin
         back = b.back if hasattr(b, "back") else (-1.0, 0.0)
+        order = _birth_order(b.plan, b.grains)
         out = list(pts)
-        for i, g in enumerate(b.grains):
-            o = g[11]
-            k = ease_out((t - 0.55 * o) / 0.7)
+        for i, o in enumerate(order):
+            k = (t - 0.1 - 1.15 * o) / 0.8
             if k >= 1.0:
                 continue
             n = i * 11
-            sx = ox + back[0] * 26.0 * o + ((i * 0.618) % 1.0 - 0.5) * 3.0 * back[1]
-            sy = oy + back[1] * 26.0 * o + ((i * 0.618) % 1.0 - 0.5) * 3.0
-            out[n] = sx + (pts[n] - sx) * k
-            out[n + 1] = sy + (pts[n + 1] - sy) * k
-            out[n + 2] = pts[n + 2] * smooth((t - 0.55 * o) / 0.22) * (0.75 + 0.25 * k)
+            if k <= 0.0:
+                out[n + 2] = 0.0
+                continue
+            e = smoother(k)
+            sx = ox + back[0] * (6.0 + 22.0 * o)  # It comes off the strand, each grain from its own place along it.
+            sy = oy + back[1] * (6.0 + 22.0 * o)
+            tx, ty = pts[n], pts[n + 1]
+            cxp, cyp = (sx + tx) / 2 - (ty - sy) * 0.35, (sy + ty) / 2 + (tx - sx) * 0.35  # A curl: they spiral in.
+            u = 1.0 - e
+            out[n] = u * u * sx + 2 * u * e * cxp + e * e * tx
+            out[n + 1] = u * u * sy + 2 * u * e * cyp + e * e * ty
+            out[n + 2] = pts[n + 2] * smooth(k / 0.6)
         return out
 
     def _unwind(self, b, pts, now):
@@ -921,52 +1132,58 @@ class Familiars:
         out = []
         bud = smoother(t / 1.35)
         home = 0.0 if yg.gone is None else smoother((now - yg.gone) / 0.85)
-        # Its orbit about the parent: a tilted ring, gathered into a close level ring while the parent asks.
-        # Asking, the young gather into an even ring. Each keeps its place in it until it is gone, so a young that
-        # leaves never makes the others jump.
         k = b.young.index(yg)
-        gather = b.gather(now)
-        even = b.young[0].angle + TAU * k / len(b.young)
-        ang = yg.angle + ((even - yg.angle + math.pi) % TAU - math.pi) * gather
-        radius = (yg.radius + (1.75 - yg.radius) * gather) * (0.35 + 0.65 * bud) * (1.0 - 0.7 * home)
-        tilt = yg.tilt + (1.42 - yg.tilt) * gather
-        ox, oz = radius * cos(ang), radius * sin(ang)
-        oy = -oz * cos(tilt) * 0.55
-        oz = oz * sin(tilt)
-        q = bsize / (1.0 - oz * PERSP * 0.5)
-        cx, cy = bx + ox * q, by + oy * q
-        s = bsize * 0.5 * (0.55 + 0.45 * bud) * (1.0 - 0.45 * home)
+        rp = reach(b.plan) * bsize
+        s_full = bsize * YOUNG
+        ry_ = reach(b.plan, True) * s_full
+        # Working, it circles its parent on a tilted ring whose nearest pass still clears the parent by 3 px.
+        clear = rp + ry_ + 3.0 + 2.0 * (k % 3)
+        ang = yg.angle
+        ox, oy, oz = 1.3 * clear * cos(ang), -clear * sin(ang), sin(ang)
+        # Asking, the young hang still in a row under the parent. They swing round it to get there, never across it.
+        g = b.gather(now)
+        if g > 0.0:
+            row_x = (k - (len(b.young) - 1) / 2.0) * (2.0 * ry_ + 4.0)
+            row_y = rp + ry_ + 3.0
+            a0, r0 = math.atan2(oy, ox), math.hypot(ox, oy)
+            a1, r1 = math.atan2(row_y, row_x), math.hypot(row_x, row_y)
+            a = a0 + ((a1 - a0 + math.pi) % TAU - math.pi) * g
+            r = r0 + (r1 - r0) * g
+            ox, oy, oz = r * cos(a), r * sin(a), oz * (1.0 - g)
+        cx, cy = bx + ox, by + oy
+        s = s_full * (0.55 + 0.45 * bud) * (1.0 - 0.45 * home)
         m = _mul(_rz(0.3 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(0.4), _ry(0.6 * b.phase + yg.seed)))
-        depth = 0.75 + 0.25 * max(-1.0, min(1.0, oz))
+        if b.plan == "pod":  # A young pod keeps its tips in view, as its parent does.
+            m = _mul(_rz(0.25 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(-0.32), _ry(0.35 * sin(0.4 * b.phase + yg.seed))))
+        depth = 0.82 + 0.18 * oz
         pts = self._shape(yg.grains, m, m, table, cx, cy, s, light * depth, self.stage.grain_rad * 0.95)
-        parent = b.last[4] if b.last else None
-        if parent and (bud < 1.0 or home > 0.0):
-            np_ = len(parent) // 11
-            pts = list(pts)
-            for i in range(len(pts) // 11):
-                n, pn = i * 11, ((i * 7) % np_) * 11
-                o = yg.grains[i][11]
-                kk = ease_out((t - 0.4 * o) / 0.8) if home == 0.0 else 1.0 - smoother((now - yg.gone - 0.35 - 0.3 * o) / 0.6)
-                pts[n] = parent[pn] + (pts[n] - parent[pn]) * kk
-                pts[n + 1] = parent[pn + 1] + (pts[n + 1] - parent[pn + 1]) * kk
-                fade = smooth(t / 0.25) if home == 0.0 else 1.0 - smooth((now - yg.gone - 0.75) / 0.3)
-                pts[n + 2] *= fade
-        out.append((yg.slot, pts))
-        # The hair of dust from the parent's limb to the young, its grains flowing outward along it.
-        nh = 10
-        hair = []
+        # The hair of dust from the parent's rim to the young.
         dx, dy = cx - bx, cy - by
         d = math.hypot(dx, dy) or 1.0
         ux, uy = dx / d, dy / d
-        p0 = (bx + ux * bsize * 0.95, by + uy * bsize * 0.95)
-        p2 = (cx - ux * s * 0.9, cy - uy * s * 0.9)
+        p0 = (bx + ux * rp * 0.85, by + uy * rp * 0.85)
+        p2 = (cx - ux * ry_ * 0.9, cy - uy * ry_ * 0.9)
+        if bud < 1.0 or home > 0.0:
+            # It buds off the parent's rim where the hair starts, and goes home the same way: never across the parent.
+            pts = list(pts)
+            for i in range(len(pts) // 11):
+                n = i * 11
+                o = yg.grains[i][11]
+                kk = ease_out((t - 0.4 * o) / 0.8) if home == 0.0 else 1.0 - smoother((now - yg.gone - 0.35 - 0.3 * o) / 0.6)
+                pts[n] = p0[0] + (pts[n] - p0[0]) * kk
+                pts[n + 1] = p0[1] + (pts[n + 1] - p0[1]) * kk
+                fade = smooth(t / 0.25) if home == 0.0 else 1.0 - smooth((now - yg.gone - 0.75) / 0.3)
+                pts[n + 2] *= fade * (0.35 + 0.65 * kk)
+        out.append((yg.slot, pts))
+        nh = 10
+        hair = []
         sway = -0.22 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - ask)
-        p1 = ((p0[0] + p2[0]) / 2 - uy * d * sway, (p0[1] + p2[1]) / 2 + ux * d * sway)
+        p1 = ((p0[0] + p2[0]) / 2 - uy * d * sway * 0.5, (p0[1] + p2[1]) / 2 + ux * d * sway * 0.5)
         show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (yg.gone or 1e9)) / 0.6))
         span = math.dist(p0, p2)
-        a_h = 0.5 * show * min(1.0, span / 8.0)
+        a_h = 0.5 * show * min(1.0, span / 8.0) * self.stage.dim
         for i in range(nh):
-            u = ((i + 0.5) / nh + now * 0.32) % 1.0
+            u = ((i + 0.5) / nh + now * 0.32 * (1.0 - ask)) % 1.0
             v = 1.0 - u
             hx = v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0]
             hy = v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1]
@@ -985,12 +1202,8 @@ class Familiars:
 
     def _filament(self, b, now, x, y, size, ask):
         """While asking: a faint filament from the body to the loop, and a slow breath of light down it."""
-        if b.asking_at is None or now < b.asking_at + 0.5:
-            return None
-        grow = smoother((now - b.asking_at - 0.5) / 0.9)
-        if b.answered_at is not None:
-            grow *= 1.0 - smoother((now - b.answered_at) / 1.2)
-        if grow <= 0.0:
+        grow = smoother(b.fil_p)
+        if grow <= 0.0 or b.asking_at is None:
             return None
         a = self._loop_angle(x, y)
         lx, ly = 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
@@ -1001,54 +1214,249 @@ class Familiars:
         p2 = (lx - ux * 6.0, ly - uy * 6.0)
         p1 = ((p0[0] + p2[0]) / 2 + 0.12 * d * abs(uy) * (1 if ux > 0 else -1) * 0.5,
               (p0[1] + p2[1]) / 2 + 0.1 * d)  # It hangs a little, as a hair does.
-        n = 36
+        n = FIL
         if b.fil is None:
-            b.fil = (self.pool.alloc(n), n)
+            b.fil = (self._take(n), n)  # Counted in the budget since the ask.
+            if b.fil[0] is None:
+                b.fil = None
+                return None
         c = (now - b.asking_at - BREATH_LEAD) % BREATH
-        head = -0.25 + 1.5 * smoother((c - 0.9) / 1.9)
+        head = -0.25 + 1.5 * smoother((c - 0.75) / 1.45)  # It takes over from the band down the body.
         rows = []
         for i in range(n):
             u = (i + 0.5) / n
             v = 1.0 - u
             fx = v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0]
             fy = v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1]
-            reach = smooth((grow * 1.5 - u) / 0.5)
+            reach_ = smooth((grow * 1.5 - u) / 0.5)
             ends = smooth(u / 0.08) * smooth((1.0 - u) / 0.12)
-            a_f = (0.22 + 0.95 * grow * exp(-((u - head) / 0.11) ** 2)) * reach * ends
+            a_f = (0.2 + 0.75 * grow * exp(-((u - head) / 0.11) ** 2)) * reach_ * ends
             rows.extend((fx, fy, a_f, 0.2, 0.0, 0.0, 0.85 * self.stage.grain_rad, 0.6, 1.0, float(i % 3), 1.0))
         return (b.fil[0], rows)
 
     # Names. ---------------------------------------------------------------------------------------------------------
     def names(self, now):
-        """(name, x, top y, alpha, reveal seconds) per body. A name sits on the side of its body away from the loop:
-        under a body in front of the loop, over one behind it, so names never cross the loop or a filament to it. It
-        is dimmer behind the loop and dissolves as its body unwinds."""
+        """(name, x, top y, alpha, reveal seconds, anchor) per body. One rule: centred below its body, 6 px under it (or
+        under its young's ring). The name fades out over 0.3 s while it would sit on the loop or its body passes
+        behind the loop, and dissolves as its body unwinds. The always-on view shows no names."""
         out = []
+        if not self.stage.names:
+            return out
         for b in self.bodies.values():
             if b.last is None:
                 continue
             x, y, z, size, _ = b.last
-            t = now - b.born
-            reveal = t - (2.55 if b.origin is not None else 0.0)
+            reveal = now - b.born - (2.55 if b.origin is not None else 0.0)
             if reveal < 0.0:
                 continue
-            a = 0.62 + 0.38 * (0.5 + 0.5 * z)
+            a = (0.7 + 0.3 * (0.5 + 0.5 * z)) * b.name_a
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
-            d = now - b.name_at  # The old name fades out, then the new one fades in: never two at once.
-            for side, w in ((b.name_side, smooth((d - 0.3) / 0.35)), (b.name_prev, 1.0 - smooth(d / 0.3))):
-                if a * w <= 0.01:
-                    continue
-                if side == 0.0:
-                    out.append((b.name, x + (1 if x > 0 else -1) * (size * 1.15 + 6.0), y, a * w, reveal,
-                                "l" if x > 0 else "r"))
-                else:
-                    top = y + size * 1.3 + 2.0 if side > 0 else y - size * 1.25 - 15.0 * self.stage.name_scale
-                    out.append((b.name, x, top, a * w, reveal, "c"))
+            if a > 0.01:
+                out.append((b.name, x, y + b.low + 6.0, a, reveal, "c"))
         return out
 
 
+    # The companion stage's landed lines, and the hover detail line. --------------------------------------------------
+    def landed_lines(self, now, keep=None):
+        """(text, x, centre y, alpha, reveal seconds, anchor) per finished thread on the companion stage: its name once
+        and how long ago, in the stage's small caps, quiet. They stack in the stage's lower left corner, clear of the
+        orbit, the title block and the send fan, newest at the bottom; a line arrives as its body has poured into the
+        loop and fades when its time is up (keep seconds)."""
+        keep = LANDED_KEEP if keep is None else keep
+        st = self.stage
+        self.landed = [(n, at) for n, at in self.landed if now < at + keep + 1.0][-LANDED_MAX - 1:]
+        if st.box is None or not st.names:
+            return []
+        hw, top, bottom = st.box
+        out = []
+        shown = [(n, at) for n, at in self.landed if now >= at]
+        for k, (name, at) in enumerate(shown):
+            # Each newer line pushes it up one line, eased as the newer one arrives.
+            lift = sum(smoother((now - later) / 0.6) for _, later in shown[k + 1:])
+            a = 0.62 * smooth((now - at) / 0.5) * (1.0 - smooth((now - at - keep) / 1.0))
+            if len(shown) - k > LANDED_MAX:
+                a *= 1.0 - smooth((now - shown[k + LANDED_MAX][1]) / 0.6)
+            if a > 0.01:
+                out.append((f"{name} \u00b7 {_ago(now - at)}", -hw + 24.0, bottom - 32.0 - 16.0 * lift, a, now - at,
+                            "l"))
+        return out
+
+    def hover(self, tid):
+        """The body under the pointer (its tid), or None."""
+        self.hovered = tid
+
+    def detail(self, tid, model=None, doing=None, since=None):
+        """What the detail line says for a thread: its model, what it is doing now, and when it started."""
+        b = self.bodies.get(tid)
+        if b is not None:
+            b.model, b.doing = model, doing
+            if since is not None:
+                b.since = since
+
+    def details(self, now):
+        """(text, x, top y, alpha, reveal seconds, anchor) for the hovered body: one small line under its name (model,
+        how long it has run, how many subagents, and what it is doing). It drops words from its end rather than meet a
+        neighbour's name or body, and shows nothing if even its first word would."""
+        b = self.bodies.get(self.hovered)
+        if b is None or b.last is None or self.hover_a <= 0.01 or not self.stage.names:
+            return []
+        x, y = b.last[0], b.last[1]
+        top = y + b.low + 6.0 + 16.0 * self.stage.name_scale
+        young = sum(1 for yg in b.young if yg.gone is None)
+        words = [w for w in (b.model, _ago(now - b.since, short=True),
+                             f"{young} subagent{'' if young == 1 else 's'}" if young else None, b.doing) if w]
+        others = []
+        for o in self.bodies.values():
+            if o is not b and o.last is not None:
+                ox, oy = o.last[0], o.last[1]
+                r = reach(o.plan) * o.last[3]
+                others.append((ox - r, oy - r, ox + r, oy + r))  # Its body.
+                if o.name_a > 0.01:
+                    ot = oy + o.low + 6.0
+                    others.append((ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * self.stage.name_scale))
+        while words:
+            text = " \u00b7 ".join(words)
+            half = 0.82 * self.measure(text) / 2.0  # The small caps run about 0.82 of the name's width.
+            box = (x - half - 4.0, top - 2.0, x + half + 4.0, top + 13.0 * self.stage.name_scale)
+            if not any(box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3] for o in others):
+                return [(text, x, top, 0.8 * self.hover_a * b.name_a, 9.0, "c")]
+            words.pop()
+        return []
+
+
+def _ago(seconds, short=False):
+    """How long ago (or how long), in words: "just now", "4 min ago", "2 h ago"; short drops "ago"."""
+    m = int(seconds // 60)
+    if m < 1:
+        return "under a min" if short else "just now"
+    text = f"{m} min" if m < 90 else f"{int(round(m / 60))} h"
+    return text if short else text + " ago"
+
+
+LANDED_KEEP = 600.0  # Seconds a landed line stays.
+LANDED_MAX = 4  # Landed lines at once; a fifth pushes the oldest out.
+
+
 UNWIND, FLIGHT, SETTLE = 1.0, 0.85, 0.4
+LIGHT = 0.9  # A lit grain's brightness at full key light: about 0.85 of the loop's brightest.
+SPARK_EVEN = 0.5  # A sparkle slot's brightness against its neighbours': 2.25 times this, so it still twinkles.
 XFADE = 0.7  # Seconds a body takes to crossfade to a new grain count.  # Seconds: grains leave over UNWIND, fly FLIGHT each, then ride the loop.
-BREATH = 3.0  # One asking breath: the body fills, then the light runs down the filament.
+BREATH = 2.4  # One asking breath: a band of light runs down the body's rails, then down the filament to the loop.
 BREATH_LEAD = 0.6  # Seconds from the ask to the first breath, once the body has turned and the filament reached.
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Live wiring. The overlay's FlightsState adds, changes and removes flights through these few entry points.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def family_of(agent, model):
+    """The body plan for a flight's agent and model, by FAMILIES: any Claude model is the Bell, Gemini or Antigravity
+    the Whorl, Codex or GPT the Star, and Herdr, Pi or anything unknown the Pod. The model counts first, as
+    Antigravity can run a Claude model."""
+    for text in (model, agent):
+        plan = plan_for(text)
+        if plan != "pod" or set(re.split(r"[^a-z0-9]+", (text or "").lower())) & {"herdr", "pi"}:
+            return plan
+    return "pod"
+
+
+def drop_now(flock, tid):
+    """Take a body, its young and its filament off at once, with no unwinding: for a flight that ends unseen."""
+    b = flock.bodies.get(tid)
+    if b is not None:
+        flock._drop(b)
+
+
+def young_home_now(flock, tid, cid):
+    """Take a young off at once, with no return: for a subagent that ends unseen."""
+    b = flock.bodies.get(tid)
+    for y in list(b.young) if b is not None else ():
+        if y.cid == cid:
+            flock.pool.free(y.slot)
+            flock.pool.free(y.hair)
+            b.young.remove(y)
+
+
+def loop_point(flock, x, y):
+    """The loop's point nearest (x, y)."""
+    a = flock._loop_angle(x, y)
+    return 60.0 * sin(a), flock.loop_y + 52.0 * sin(a) * cos(a)
+
+
+def fold(flock, rows, now, k):
+    """The view opening (k rises to 1) and closing (k falls to 0). Each body streams out of the loop's point nearest
+    it, grain by grain in its birth order (the bell's rim first, its arms last), each on a short curl that spirals
+    out, and fades up only as it travels; its young follow it, then their hairs and its filament. Closing runs the
+    same way back. rows is flock.rows' output, changed in place."""
+    if k >= 1.0 or not rows:
+        return rows
+    for b in flock.bodies.values():
+        x, y = b.place(now)[:2]
+        ax, ay = loop_point(flock, x, y)
+        spans = [(b.slot, _birth_order(b.plan, b.grains))]
+        if b.old is not None:
+            spans.append((b.old[0], _birth_order(b.plan, b.old[1])))
+        for yg in b.young:
+            if yg.slot is not None:
+                spans.append((yg.slot, [0.55 + 0.35 * o for o in _birth_order(b.plan, yg.grains)]))
+                spans.append((yg.hair, [0.5 + 0.04 * i for i in range(len(yg.grains) and 10)]))
+        if b.fil is not None:
+            spans.append((b.fil[0], [0.4 + 0.5 * i / b.fil[1] for i in range(b.fil[1])]))
+        for slot, orders in spans:
+            for i, o in zip(slot_range(slot, len(orders)), orders):
+                n = i * 11
+                if n + 11 > len(rows):
+                    break
+                p = (k * 1.7 - 0.7 * o) / 1.0
+                if p >= 1.0:
+                    continue
+                if p <= 0.0:
+                    rows[n + 2] = 0.0
+                    continue
+                e = smoother(p)
+                sx, sy = rows[n], rows[n + 1]
+                cxp, cyp = (sx + ax) / 2 - (ay - sy) * 0.35, (sy + ay) / 2 + (ax - sx) * 0.35
+                u = 1.0 - e
+                rows[n] = u * u * ax + 2 * u * e * cxp + e * e * sx
+                rows[n + 1] = u * u * ay + 2 * u * e * cyp + e * e * sy
+                rows[n + 2] *= smooth(p / 0.6)
+                rows[n + 3] *= e
+    return rows
+
+
+def pulse_rows(flock, pulses, now, seconds):
+    """A strand of light between a body and the loop for each (tid, way, at) in pulses: "out" runs a band from the
+    loop to the body, "in" from the body to the loop, over seconds, along the asking filament's own hanging curve. Its
+    rows go after flock.rows' POOL rows; the sparkle slots among them are evened out too."""
+    out = []
+    for tid, way, at in pulses:
+        b = flock.bodies.get(tid)
+        t = (now - at) / seconds
+        if b is None or b.last is None or not 0.0 <= t < 1.0:
+            continue
+        x, y, _, size, _ = b.last
+        lx, ly = loop_point(flock, x, y)
+        dx, dy = lx - x, ly - y
+        d = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / d, dy / d
+        r = reach(b.plan) * size
+        p0 = (x + ux * r * 0.9, y + uy * r * 0.9)
+        p2 = (lx - ux * 6.0, ly - uy * 6.0)
+        p1 = ((p0[0] + p2[0]) / 2 + 0.06 * d * abs(uy) * (1 if ux > 0 else -1), (p0[1] + p2[1]) / 2 + 0.1 * d)
+        head = -0.2 + 1.4 * smoother(t)
+        head = 1.0 - head if way == "out" else head  # u is 0 at the body and 1 at the loop.
+        env = smooth(t / 0.15) * (1.0 - smooth((t - 0.8) / 0.2))
+        for i in range(FIL):
+            u = (i + 0.5) / FIL
+            v = 1.0 - u
+            ends = smooth(u / 0.08) * smooth((1.0 - u) / 0.12)
+            a_f = env * (0.1 + 0.65 * exp(-((u - head) / 0.12) ** 2)) * ends * flock.stage.dim
+            out.extend((v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0],
+                        v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1], a_f, 0.2, 0.0, 0.0,
+                        0.85 * flock.stage.grain_rad, 0.6, 1.0, float(i % 3), 1.0))
+    for i in range(2, len(out), 11):
+        gid = flock.gid0 + POOL + i // 11
+        if ((gid * 2654435761) & 0xFFFFFFFF) % 100 < 12:
+            out[i] *= SPARK_EVEN
+    return out

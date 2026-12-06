@@ -47,8 +47,11 @@ def egl_context():
                                  clear_current=lambda: egl.eglMakeCurrent(dpy, None, None, None))
 
 
+THEME = os.environ.get("FAM_THEME", "dark")  # "light" draws the light theme's ink-gold rows on paper.
+
+
 def setup_engine():
-    ov._use_theme("dark")
+    ov._use_theme(THEME)
     with open(os.path.join(HERE, "..", "themes", "devs", "manifest.json")) as f:
         pack = json.load(f)
     ov._use_pack_text(pack)  # The Devs pack's Filament lettering, as the live overlay has it.
@@ -77,20 +80,36 @@ class Camera:
         self.sprites = {}
         self.hide_mark = None
         self.name_grow = 1.0
+        self.no_head = False
+        self.landed_keep = None
+
+    def measure(self, name):
+        """A name's ink width in logical px, in the stage's lettering."""
+        return self._name(name, 0.0, 0.0)[1][0][2]
 
     def frame(self, sc, flock, now, extra_names=()):
         """The frame at now as a Cairo image: the engine's dust with the Familiars' grains, then the labels, the
         fan's names and the Familiars' names in Filament lettering."""
         scale = self.SCALE
-        names = flock.names(now) if flock else []
+        names = [n + ("name",) for n in flock.names(now)] if flock else []
+        if flock:
+            names += [n + ("label",) for n in flock.landed_lines(now, self.landed_keep)]
+            names += [n + ("label",) for n in flock.details(now)]
+        names += [n + ("label",) for n in extra_names]
         reveal = []
-        for name, x, top, a, t_r, anchor in names:
-            sprite, geo, sx, sy = self._name(name, x, top, anchor)
+        for name, x, top, a, t_r, anchor, kind in names:
+            sprite, geo, sx, sy = self._name(name, x, top, anchor, kind)
             if 0.0 <= t_r < ov.REVEAL_SECONDS:
                 reveal += ov._reveal_rows(geo, t_r, ORIGIN[anchor], sx, sy)
         rows = flock.rows(now) if flock else []
         orig = type(sc).dispatch_gl_rows
-        sc.dispatch_gl_rows = lambda n=None: rows + orig(sc, n) + reveal
+
+        def engine(n=None):
+            eng = orig(sc, n)
+            if self.no_head:  # The strand that becomes a familiar draws no lit head (its 14 px row): no orb.
+                eng = [v for i in range(0, len(eng), 11) if eng[i + 6] != 14.0 for v in eng[i:i + 11]]
+            return rows + eng + reveal
+        sc.dispatch_gl_rows = engine
         self.gl.draw_main(sc, self.W / scale, self.H / scale, (self.CX, self.CY), scale,
                           sc.main_scrim(scale, self.CX, self.CY))
         del sc.dispatch_gl_rows
@@ -99,6 +118,9 @@ class Camera:
         image = cairo.ImageSurface(cairo.FORMAT_RGB24, self.W, self.H)
         image.set_device_scale(scale, scale)
         cr = cairo.Context(image)
+        if THEME == "light":
+            cr.set_source_rgb(0.95, 0.93, 0.89)  # Paper, as a light desktop shows it.
+            cr.paint()
         cr.set_source_surface(dust, 0, 0)
         cr.paint()
         sc._label(cr, self.CX, self.CY)
@@ -114,8 +136,8 @@ class Camera:
             cr.restore()
         else:
             sc.draw_dispatch_overlay(cr, self.CX, self.CY, now)
-        for name, x, top, a, t_r, anchor in names:
-            sprite, geo, sx, sy = self._name(name, x, top, anchor)
+        for name, x, top, a, t_r, anchor, kind in names:
+            sprite, geo, sx, sy = self._name(name, x, top, anchor, kind)
             px, py = self.CX + sx, self.CY + sy
             cr.set_source_surface(sprite, px, py)
             if 0.0 <= t_r < ov.REVEAL_SECONDS:
@@ -124,21 +146,21 @@ class Camera:
                 cr.paint_with_alpha(a)
         return image
 
-    def _name(self, name, x, top, anchor="c"):
-        key = name
+    def _name(self, name, x, top, anchor="c", kind="name"):
+        key = (name, kind)
         if key not in self.sprites:
             probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
-            text = ov._cased(ov._short_name(name), "name")
+            text = ov._cased(name, kind)  # The whole name: no ellipsis inside a name.
             grow = self.name_grow
-            sprite = ov._lettering_sprite(probe, text, self.SCALE, "name", None, grow)[0]
-            kind = ov.LETTERING["name"]
-            geo = ov._type_geometry(text, ov._grown(kind["font"], grow), kind["spacing"] * grow)
+            sprite = ov._lettering_sprite(probe, text, self.SCALE, kind, None, grow)[0]
+            k = ov.LETTERING[kind]
+            geo = ov._type_geometry(text, ov._grown(k["font"], grow), k["spacing"] * grow)
             self.sprites[key] = (sprite, geo)
         sprite, geo = self.sprites[key]
         ix, iy, iw, ih = geo[0]
         if anchor == "c":  # Centred on x, its ink's top at top.
             return sprite, geo, round(x - ix - iw / 2), round(top - iy)
-        # Beside the body: its ink starts (l) or ends (r) at x, centred on the height top.
+        # Its ink starts (l) or ends (r) at x, centred on the height top.
         return sprite, geo, round(x - ix if anchor == "l" else x - ix - iw), round(top - iy - ih / 2)
 
     def close(self):
@@ -209,6 +231,8 @@ def run_events(flock, sc, events, t, now):
             flock.answered(e[2], now)
         elif kind == "finish":
             flock.finish(e[2], now)
+        elif kind == "hover":
+            flock.hover(e[2])
 
 
 def play(cam, sc, flock, scene, events, length, pre, out, at, tag):
@@ -235,26 +259,26 @@ def play(cam, sc, flock, scene, events, length, pre, out, at, tag):
         if sc.springs_on_gpu:
             cam.gl.follow(sc)
         sc.step(t + pre)
-        if step < 0:
-            flock.rows(t + pre)  # Keep each body's last place current.
-            continue
-        if step not in wanted:
-            flock.rows(t + pre)
-            continue
+        # Every frame is drawn, the pre-roll too, as the live tick draws them: the chip's springs and Python's copy
+        # of the grains then stay in step, so no frame shows a state the live overlay would not reach.
         image = cam.frame(sc, flock, t + pre)
+        if step < 0 or step not in wanted:
+            continue
         name = f"{tag}{t:.2f}.png" if at else f"f{step:04d}.png"
         image.write_to_png(os.path.join(out, name))
     print(f"{tag}: {frames} frames in {time.perf_counter() - t0:.1f} s; flights tick mean "
           f"{sum(flock.tick_ms) / max(1, len(flock.tick_ms)):.2f} ms, max {max(flock.tick_ms or [0]):.2f} ms")
 
 
-def life(out, at):
+def life(out, at, plain=False):
+    """The life clip; plain plays the same send with no Familiars at all, as live Rook shows it today."""
     W, H, SCALE = 760, 340, 1.0
     cam = Camera(W, H, SCALE, W / 2, H / 2 - 10)
     sc = new_scene(W)
-    flock = fm.Familiars(fm.OVERLAY)
+    flock = fm.Familiars(fm.OVERLAY, measure=cam.measure)
+    cam.no_head = not plain
     scene, events, length = life_script()
-    play(cam, sc, flock, scene, events, length, LIFE_PRE, out, at, "life")
+    play(cam, sc, flock, scene, [] if plain else events, length, LIFE_PRE, out, at, "plain" if plain else "life")
     cam.close()
 
 
@@ -262,11 +286,12 @@ ORRERY = [("t0", "Tech", "opus"), ("t1", "Neon Review", "neon"), ("t2", "Feed", 
           ("t3", "Herdr Pane", "herdr"), ("t4", "Landing Page", "opus"), ("t5", "Pi Agent", "pi")]
 
 
-ORRERY_EVENTS = [(1.4, "spawn", "t4", "t4c0"), (3.0, "attend", "t5"), (4.5, "finish", "t2")]
+ORRERY_EVENTS = [(1.4, "spawn", "t4", "t4c0"), (3.0, "attend", "t5"), (3.4, "hover", "t0"), (4.5, "finish", "t2"),
+                 (6.6, "hover", None)]
 
 
-def orrery_flock(stage, threads, moons, asking=(), start=-8.0):
-    flock = fm.Familiars(stage)
+def orrery_flock(stage, threads, moons, asking=(), start=-8.0, measure=None):
+    flock = fm.Familiars(stage, measure=measure)
     for k, (tid, name, fam) in enumerate(threads):
         flock.add(tid, name, fam, start - 30.0, seat=0.55 + fm.TAU * k / len(threads))
     for tid, n in moons.items():
@@ -286,7 +311,9 @@ def orrery(out, at):
     cam = Camera(W, H, SCALE, W / 2 / SCALE, 344 / SCALE)
     cam.name_grow = fm.COMPANION.name_scale
     sc = new_scene(W / SCALE)
-    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",))
+    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",), measure=cam.measure)
+    flock.detail("t0", model="claude-opus-5-5", doing="Writing the landing copy", since=-260.0)
+    flock.landed = [("Docs Pass", -250.0), ("Voice Takes", -70.0)]  # Two earlier flights, landed 4 min and 1 min ago.
     pre = 8.0
     play(cam, sc, flock, [(-pre, {"state": "ready"})], list(ORRERY_EVENTS), 8.0, pre, out, at,
          "orrery")
@@ -301,8 +328,9 @@ def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
     """One family on its own, settled and working (or asking), with its young: (image, body centre in pixels)."""
     W, H = round(240 * scale), round(170 * scale)
     cam = Camera(W, H, scale, W / 2 / scale - 420.0, H / 2 / scale - 14)  # The presence sits far off the frame.
-    st = fm.Stage(rx=420.0 / math.sin(float(os.environ.get('FAM_SEAT', '0.9'))), ry=0.0, cy=0.0, size=fm.OVERLAY.size, name_scale=1.0)
-    flock = fm.Familiars(st, loop_y=0.0)
+    st = fm.Stage(rx=420.0 / math.sin(float(os.environ.get('FAM_SEAT', '0.9'))), ry=0.0, cy=0.0, size=fm.OVERLAY.size, name_scale=1.0,
+                  grains=fm.OVERLAY.grains)
+    flock = fm.Familiars(st, loop_y=0.0, measure=cam.measure)
     flock.add("x", NAMES[fam], fam, -30.0, seat=float(os.environ.get("FAM_SEAT", "0.9")))
     for c in range(moons):
         flock.spawn("x", f"c{c}", -20.0 + c)
@@ -322,23 +350,27 @@ def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
     return image, (W / 2, (H / 2 / scale - 14) * scale)
 
 
-def layout_still(n, out):
-    W, H = 760, 340
-    cam = Camera(W, H, 1.0, W / 2, H / 2 - 10)
+MAIN_W, MAIN_H, MAIN_LOOP = 740, 370, 67  # The main overlay's window and its resting loop's height in it.
+HINT = ("Last answer", 0.0, 41.0, 0.85, 9.0, "c")  # The hint the overlay letters under the loop.
+
+
+def layout_still(n, out, stage=None):
+    W, H = MAIN_W, MAIN_H
+    cam = Camera(W, H, 1.0, W / 2, MAIN_LOOP)
     bots = [("Tech", "opus"), ("Neon Review", "neon"), ("Feed", "sol"), ("Herdr Pane", "herdr"), ("Landing Page", "opus"),
             ("Pi Agent", "pi"), ("Architect", "neon"), ("Voices", "sol"), ("Site", "opus"), ("Docs", "herdr")]
     threads = [(f"t{k}",) + bots[k] for k in range(n)]
     moons = {"t0": 3, "t2": 1, "t4": 2} if n >= 6 else {"t0": 2}
     if n >= 10:
         moons.update({"t7": 2, "t8": 1})
-    flock = orrery_flock(fm.OVERLAY, threads, moons, asking=("t1",) if n >= 3 else ())
+    flock = orrery_flock(stage or fm.OVERLAY, threads, moons, asking=("t1",) if n >= 3 else (), measure=cam.measure)
     sc = new_scene(W)
     t = 4.0
     for f in range(round(-8 * FPS), round(t * FPS)):
         flock.step(f / FPS)
         sc.step(f / FPS + 8)
     flock.rows(t)
-    image = cam.frame(sc, flock, t + 8)
+    image = cam.frame(sc, flock, t + 8, extra_names=[HINT] if flock.stage.names else ())
     cam.close()
     return image, flock
 
@@ -356,9 +388,9 @@ def sheet(out):
             img, (bx, by) = family_still(fam, out, ask=ask)
             row.append((img, bx, by))
         tiles.append(row)
-    layouts = [layout_still(n, out) for n in (3, 6, 10)]
+    layouts = [layout_still(n, out) for n in (3, 6, 10)] + [layout_still(6, out, fm.ALWAYS)]
     W = 2 * 760
-    H = 40 + 2 * (24 + 170 + 4 * crop[1] + 16) + 2 * (24 + 340)
+    H = 40 + 2 * (24 + 170 + 4 * crop[1] + 16) + 2 * (24 + MAIN_H)
     sheet_img = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
     cr = cairo.Context(sheet_img)
     cr.set_source_rgb(0.02, 0.02, 0.025)
@@ -397,10 +429,12 @@ def sheet(out):
             cr.paint()
             cr.restore()
         y += 24 + 170 + 4 * crop[1] + 16
-    for k, (n, (img, flock)) in enumerate(zip((3, 6, 10), layouts)):
-        x, yy = (k % 2) * 760, y + (k // 2) * (24 + 340)
-        caption(f"{n} threads on the main overlay, 1:1: {flock.pool.total()} flights grains", x + 12, yy + 18)
-        cr.set_source_surface(img, x, yy + 24)
+    for k, (n, (img, flock)) in enumerate(zip((3, 6, 10, 6), layouts)):
+        x, yy = (k % 2) * 760, y + (k // 2) * (24 + MAIN_H)
+        view = "the always-on view" if flock.stage is fm.ALWAYS else "the main overlay"
+        caption(f"{n} threads on {view} (its real {MAIN_W} x {MAIN_H} window), 1:1: {flock.pool.total()} flights grains",
+                x + 12, yy + 18)
+        cr.set_source_surface(img, x + 10, yy + 24)
         cr.paint()
     sheet_img.write_to_png(os.path.join(out, "v2-sheet.png"))
 
@@ -418,9 +452,11 @@ def _shapes(flock, now):
             now - y.born < 1.5 or y.gone is not None for y in b.young)
         if busy:
             continue
-        out[b.tid] = (b.slot, len(b.grains))
+        if b.slot is not None:
+            out[b.tid] = (b.slot, len(b.grains))
         for y in b.young:
-            out[y.cid] = (y.slot, len(y.grains))
+            if y.slot is not None:
+                out[y.cid] = (y.slot, len(y.grains))
     return out
 
 
@@ -467,7 +503,7 @@ class Motion:
             for key, (start, count) in shapes.items():
                 if prev_shapes.get(key) != (start, count):
                     continue
-                lit = [i for i in range(start, start + count) if rows[i * 11 + 2] > 0.05]
+                lit = [i for i in fm.slot_range(start, count) if rows[i * 11 + 2] > 0.05]
                 if not lit:
                     continue
                 cx = sum(rows[i * 11] - prev_rows[i * 11] for i in lit) / len(lit) * FPS
@@ -512,11 +548,31 @@ def check():
     m = Motion("orrery")
     simulate(sc, flock, [(-8.0, {"state": "ready"})], list(ORRERY_EVENTS), 8.0, 8.0, m)
     ok &= m.report()
+    # A body asks, is answered and asks again: the second ask shows as fully as the first.
+    flock = fm.Familiars(fm.OVERLAY)
+    flock.add("a", "Again", "opus", 0.0)
+    peaks = []
+    for at, what in ((1.0, "ask"), (4.0, "answered"), (4.4, "ask"), (8.0, "answered")):
+        while (flock.last_t or 0.0) < at:
+            flock.step((flock.last_t or 0.0) + 1 / FPS)
+            flock.rows(flock.last_t)
+        peaks.append(flock.bodies["a"].asking(flock.last_t))
+        getattr(flock, what)("a", at)
+    print(f"ask again: asking {peaks[1]:.2f} before the answer, {peaks[3]:.2f} before the second answer")
+    ok &= peaks[1] > 0.99 and peaks[3] > 0.99
     fams = ["opus", "neon", "sol", "herdr", "pi"]
-    for n in (0, 3, 6, 10):
+    for stage, n in ((fm.OVERLAY, 0), (fm.OVERLAY, 3), (fm.OVERLAY, 6), (fm.OVERLAY, 10), (fm.COMPANION, 10),
+                     (fm.ALWAYS, 10)):
         threads = [(f"t{k}", f"Thread {k}", fams[k % 5]) for k in range(n)]
         moons = {f"t{k}": (3, 1, 2, 0)[k % 4] for k in range(n)}
-        flock = orrery_flock(fm.OVERLAY, threads, moons, asking=("t1",) if n > 1 else ())
+        # Young arrive between bodies, in the order the live list may bring them.
+        flock = fm.Familiars(stage)
+        for k, (tid, name, fam) in enumerate(threads):
+            flock.add(tid, name, fam, -38.0 + k, seat=0.55 + fm.TAU * k / max(1, n))
+            for c in range(moons[tid]):
+                flock.spawn(tid, f"{tid}c{c}", -37.5 + k + 0.1 * c)
+        for tid in ("t1", "t3") if n > 3 else ():
+            flock.ask(tid, -6.0)
         for f in range(-120, 0):
             flock.step(f / FPS)
             flock.rows(f / FPS)
@@ -533,7 +589,13 @@ def check():
         ticks.sort()
         lit = sum(1 for i in range(2, len(rows), 11) if rows[i] > 0.002)
         young = sum(len(b.young) for b in flock.bodies.values())
-        print(f"{n:2d} threads, {young:2d} subagents: {flock.pool.total():4d} grains in slots, {lit:4d} lit; tick mean "
+        where = {id(fm.OVERLAY): "overlay", id(fm.COMPANION): "stage", id(fm.ALWAYS): "always"}[id(stage)]
+        drawn = sum(1 for b in flock.bodies.values() if b.slot is not None) + sum(
+            1 for b in flock.bodies.values() for y in b.young if y.slot is not None)
+        if drawn != n + young:
+            print(f"  only {drawn} of {n + young} bodies and young have slots")
+            ok = False
+        print(f"{where:7s} {n:2d} threads, {young:2d} subagents: {flock.pool.total():4d} grains in slots, {lit:4d} lit; tick mean "
               f"{sum(ticks) / len(ticks):.2f} ms, p95 {ticks[int(0.95 * len(ticks))]:.2f} ms, max {ticks[-1]:.2f} ms; "
               f"array for upload {sum(uploads) / len(uploads):.2f} ms")
         ok &= flock.pool.total() <= fm.POOL and ticks[int(0.95 * len(ticks))] < 2.0
@@ -552,6 +614,8 @@ if __name__ == "__main__":
         at = [float(a) for a in rest[1:]]
         if mode == "life":
             life(out, at)
+        elif mode == "plain":
+            life(out, at, plain=True)
         elif mode == "orrery":
             orrery(out, at)
         elif mode == "family":
