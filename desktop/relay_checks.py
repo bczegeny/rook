@@ -3518,7 +3518,7 @@ def check_memory():
             assert big_ok.returncode == 0, (big_ok.returncode, big_ok.stdout, big_ok.stderr)
             tr_big = json.loads(agy_trace.read_text())
             assert len(tr_big["prompt"]["prompt"][0]["text"]) > 70_000
-            assert ["thought_level", "low"] in tr_big["config_options"], tr_big["config_options"]
+            assert ["thought_level", "medium"] in tr_big["config_options"], tr_big["config_options"]
             assert not inc_file.exists()
 
             # 5c. Codex nightly dream: missing codex skip, fake codex exec argv/CODEX_HOME/stdin/output/failures.
