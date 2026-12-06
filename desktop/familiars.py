@@ -449,16 +449,30 @@ class Stage:
     orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
     every body and name stays 24 px inside; grains is the most grains a body takes."""
     def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
-                 grains=176, dim=1.0, names=True, stands=False, rings=None, hint=None, name_room=150.0):
+                 grains=176, dim=1.0, names=True, stands=False, rings=None, hint=None, name_room=150.0, rooms=None):
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
         self.trace, self.tilt, self.warp, self.box, self.grains = trace, tilt, warp, box, grains
         self.dim, self.names, self.stands = dim, names, stands  # stands: bodies take STANDS' heights, not size.
         self.rings, self._seats = rings, []  # rings: seats about the loop instead of an orbit (see seat()).
         self.hint = hint  # The "LAST ANSWER" hint's box under the loop, on the main overlay: (half width, top, bottom).
         self.name_room = name_room  # The widest a name draws, in px: a wider one is cut there (see Familiars._cut).
+        self.rooms, self._solved = rooms, {}  # ((most threads, name room), ...) on a ring stage, and each room's seats.
         self._boxes, self._rows = [], []  # The seats' boxes so far: bodies and names, and asking rows.
         self._bottoms, self._under = [], None  # Each seat's lowest point (its name's foot), and the rows' top.
         self._next_rank = 0  # The first row under the window that may still have room.
+
+    def use(self, n):
+        """Seat n threads: on a ring stage with rooms, the name room for the count, each room with its own seats,
+        solved once and kept."""
+        if not self.rooms:
+            return
+        room = next(r for most, r in self.rooms if most is None or n <= most)
+        if room != self.name_room:
+            self._solved[self.name_room] = (self._seats, self._boxes, self._rows, self._bottoms, self._under,
+                                            self._next_rank)
+            self.name_room = room
+            self._seats, self._boxes, self._rows, self._bottoms, self._under, self._next_rank = self._solved.get(
+                room, ([], [], [], [], None, 0))
 
     def seat(self, k):
         """The k-th seat (x, y) about the loop's centre on a ring stage. Rings fill inside out: (radius, seats) each,
@@ -583,8 +597,10 @@ HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the
 # is full, flattened downward to fit the window. A body stands at STANDS' share of the loop's height and a little
 # under the loop's brightness, so the loop stays the hero.
 RINGS = ((110.0, 4), (190.0, 6), (270.0, None))  # (radius, seats); the last ring holds the rest.
+NAME_ROOMS = ((3, 240.0), (6, 200.0), (None, 150.0))  # The main overlay's name room by thread count: few, wider.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=0.9, hint=HINT_BOX)
+                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=0.9, hint=HINT_BOX,
+                rooms=NAME_ROOMS)
 # The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
 # 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
 # or below the loop, where the title block and the send fan live.
@@ -593,7 +609,7 @@ COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
                grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
-               hint=HINT_BOX)
+               hint=HINT_BOX, rooms=NAME_ROOMS)
 LOOP_BOX = (70.0, 32.0)  # The loop's half extent, grains and all, about its centre.
 HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
 NAME_FLOOR = 120.0  # The least room a name has, in px, wherever it sits.
@@ -1139,6 +1155,7 @@ class Familiars:
         """Seats evenly round the orbit, in arrival order; a new arrival takes the widest gap."""
         live = [self.bodies[t] for t in self.order if self.bodies[t].finish_at is None and self.bodies[t] is not without]
         if self.stage.rings:
+            self.stage.use(len(live))  # The name room for the count, and its seats.
             # A body keeps its seat. A new one takes the first free seat; when one frees, the outermost body glides
             # in to fill it, so the rings stay filled from the inside out.
             taken = {b.seat_k: b for b in live if b.seat_k is not None}
