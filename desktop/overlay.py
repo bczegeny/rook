@@ -5134,11 +5134,12 @@ class FlightsState:
         self._flock(stage).landed = landed
         for f in self.known.values():
             if f["state"] != "landed":
-                self._add(f, now)
+                self._add(f, now, later=True)
+        self.flock.placed(now)
 
-    def _add(self, f, now, origin=None, back=None):
+    def _add(self, f, now, origin=None, back=None, later=False):
         flock = self.flock
-        b = flock.add(f["id"], f["name"], familiars.family_of(f["agent"], f["model"]), now)
+        b = flock.add(f["id"], f["name"], familiars.family_of(f["agent"], f["model"]), now, later=later)
         if origin is not None:
             b.origin, b.back = origin, back
         self._detail(f, now)
@@ -5325,7 +5326,9 @@ class FlightsState:
                     familiars.young_home_now(self.flock, b.tid, y.cid, going=True)
             for f in self.known.values() if gone else ():  # One that came back while it poured home stays.
                 if f["state"] != "landed" and f["id"] not in self.flock.bodies:
-                    self._add(f, now)
+                    self._add(f, now, later=True)
+            if gone:
+                self.flock.placed(now)
             return
         before = len(self.flock.bodies)
         self.flock.step(now)
@@ -5342,7 +5345,7 @@ class FlightsState:
         rows = self.flock.rows(now)
         if self.out < 1.0:
             familiars.fold(self.flock, rows, now, self.out)
-        rows += familiars.pulse_rows(self.flock, self.pulses, now, REPLAY_PULSE_SECONDS)
+        rows += familiars.pulse_rows(self.flock, self.pulses, now, REPLAY_PULSE_SECONDS, len(rows) // 11)
         if self.give < 1.0:
             rows[2::11] = [a * self.give for a in rows[2::11]]
         for text, x, top, a, t_r, anchor, grow, kind in self.spots:

@@ -423,7 +423,7 @@ def check():
     assert sc.replay_pulse_at == t[0], "unseen, a report still laps the loop"
     point(sc, t[0], on_loop=True)
     rows = run_for(1.5)
-    assert fl.out == 1.0 and fl.flock.stage is fm.OVERLAY and len(rows) // 11 >= fm.POOL and fl.spots, "the hover opens the view"
+    assert fl.out == 1.0 and fl.flock.stage is fm.OVERLAY and rows and fl.spots, "the hover opens the view"
     boxes = fl.boxes
     assert len(boxes) == 2
     win = types.SimpleNamespace(get_x=lambda: 0, get_y=lambda: 0, get_width=lambda: ov.WIDTH, get_height=lambda: 370)
@@ -546,7 +546,8 @@ def check_pool():
             clock.t += 1 / FPS
             flock.step(clock.t)
             rows = flock.rows(clock.t)
-            assert len(rows) in (0, fm.POOL * 11), "rows keep every slot in place"
+            end = max((s + n for s, n in flock.pool.used), default=0)
+            assert len(rows) % 11 == 0 and len(rows) <= 11 * end, "rows keep every grain in its own slot"
         return rows
     for k in range(12):
         flock.add(f"p{k}", f"Pool {k}", "bell", clock.t)
@@ -559,7 +560,7 @@ def check_pool():
     assert len(young) == 24 and all(y.slot is not None and (held[y.hair] if isinstance(y.hair, int) else sum(
         n for _, n in y.hair)) == y.nh for y in young) and min(y.nh for y in young) < 10, "each hair fills its slots"
     fm.fold(flock, rows, clock.t, 0.5)
-    assert len(rows) == fm.POOL * 11
+    assert len(rows) <= fm.POOL * 11
     k = 12
     while all(b.slot is not None for b in flock.bodies.values()):
         flock.add(f"p{k}", f"Pool {k}", "bell", clock.t)
