@@ -5430,7 +5430,7 @@ class FlightsState:
         the lines it shows need geometry's letter scan."""
         key = (text, grow, kind, _flight_font())
         if key not in self._widths:
-            while len(self._widths) > 256:  # The oldest goes: a width is measured again if it is asked for again.
+            while len(self._widths) > 2048:  # The oldest goes: a width is measured again if it is asked for again.
                 del self._widths[next(iter(self._widths))]
             font, spacing = (LETTERING[kind]["font"], LETTERING[kind]["spacing"]) if LETTERING else (
                 LABEL_FONT, LABEL_SPACING)

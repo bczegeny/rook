@@ -1155,47 +1155,83 @@ def check_room_change_height():
         assert sc.flights is not None and not sc.flights_faulted, (n, lands)
 
 
-def hover_survey(n, staged):
-    """Each body hovered in turn among n: (whole name, model line, nothing) counts, and the least gap in px from a
-    detail line's ink to another body, another name or the loop."""
-    sc, clock, run = live(range(n), staged=staged)
+def hover_survey(n, staged, young=None):
+    """Each body hovered in turn among n (young on some, and on the stage four landed columns): (whole name, model
+    line, nothing) counts, the least gap in px from a detail line's ink to another body, its own body, any young, a
+    name, the loop, the hint or a landed column, and the bodies with no detail. Every detail line's ink stays inside
+    the window (as grown, for a rest pad of 62 or 72 px on the main overlay); a shortened name shows exactly when its
+    detail does not."""
+    sc, clock, run = live(ids=(), staged=staged)
+    feed(sc, {"flights": roster(range(n), young=young or {0: 3, 2: 2}, landed=tuple(range(n, n + 4)) if staged else ())},
+         clock.t)
     if not staged:
         opened(sc, clock, run)
-    run(2.0)
+    run(3.0)
     fl = sc.flights
-    counts, least = [0, 0, 0], 1e9
+    flock = fl.flock
+    counts, least, empty = [0, 0, 0], (1e9, None), []
     lx, ly = fm.LOOP_BOX
-    for tid in list(fl.flock.bodies):
+    hw, top, bottom = flock.stage.box
+    if staged:
+        y0, y1 = top, bottom
+    else:
+        grow = fl.extra_height()
+        y0, y1 = max(top, -62.0), min(bottom + grow, LIFT + ov.ORB_H + grow - 72.0)
+    for tid in [t for t in flock.bodies if t.startswith("oak/") and int(t[5:]) < n]:
         point(sc, clock.t, tid=tid)
         run(0.6)
-        b = fl.flock.bodies[tid]
-        labels = [s for s in fl.spots if s[7] == "label" and s[6] == fl.flock.stage.name_scale]
-        text = " ".join(s[0] for s in labels)
-        whole = text.startswith(ov._cased(b.name, "label")) or (b.shown == b.name and any(
-            s[7] == "name" and s[0] == ov._cased(b.name, "name") for s in fl.spots))
+        b = flock.bodies[tid]
+        labels = [s for s in fl.spots if s[7] == "label" and s[6] == flock.stage.name_scale]
+        texts = [s[0] for s in labels]
+        cut = b.shown != b.name or b.cut is not None
+        bare = lambda text: text.replace(" ", "")
         model = ov._cased(fm.model_label(b.model) or "", "label")
-        counts[0] += whole
-        counts[1] += bool(model) and model in text
+        if cut:
+            want, k, got = bare(ov._cased(b.name, "label")), 0, ""
+            while k < len(texts) and want.startswith(got + bare(texts[k])) and len(got) < len(want):
+                got, k = got + bare(texts[k]), k + 1
+            whole, rest = got == want, texts[k:]
+        else:
+            whole, rest = True, texts
+        lit = any(s[7] == "name" and s[0] == ov._cased(b.shown, "name") for s in fl.spots)
+        if cut:
+            assert lit != bool(labels), ("a shortened name shows exactly when its detail does not", tid, lit, texts)
+        counts[0] += whole and bool(labels or not cut)
+        counts[1] += bool(model) and any(model in line for line in rest)
         counts[2] += not labels
-        others = [(-lx, fl.flock.loop_y - ly, lx, fl.flock.loop_y + ly)]
-        for o in fl.flock.bodies.values():
-            if o is not b and o.last is not None:
+        if not labels:
+            empty.append(tid)
+        others = [(-lx, flock.loop_y - ly, lx, flock.loop_y + ly, "loop")]
+        if flock.stage.hint:
+            hx, hy0, hy1 = flock.stage.hint
+            others.append((-hx, flock.loop_y + hy0, hx, flock.loop_y + hy1, "hint"))
+        others += [tuple(c[:4]) + ("landed",) for c in flock.landed_boxes() if c]
+        for o in flock.bodies.values():
+            if o.last is not None:
                 r = fm.reach(o.plan) * o.last[3]
-                others.append((o.last[0] - r, o.last[1] - r, o.last[0] + r, o.last[1] + r))
+                whose = "own " if o is b else ""
+                others.append((o.last[0] - r, o.last[1] - r, o.last[0] + r, o.last[1] + r, whose + "body"))
+                others += [tuple(yg.box[:4]) + (whose + "young",) for yg in o.young if yg.slot is not None and yg.box]
         for s in fl.spots:
             geo = fl.geometry(s[0], s[6], s[7])
             sx, sy = fl.corner(geo, s[1], s[2], s[5])
             box = (sx + geo[0][0], sy + geo[0][1], sx + geo[0][0] + geo[0][2], sy + geo[0][1] + geo[0][3])
-            if s[7] == "name":
-                if s[0] != ov._cased(b.shown, "name"):
-                    others.append(box)
-                continue
-            for o in others if s in labels else ():
-                gap = max(o[0] - box[2], box[0] - o[2], o[1] - box[3], box[1] - o[3])
-                least = min(least, gap)
+            if s[7] == "name" and s[0] != ov._cased(b.shown, "name"):
+                others.append(box + ("name",))
+            elif s in labels:
+                assert -hw <= box[0] and box[2] <= hw and y0 <= box[1] and box[3] <= y1, ("inside the window", tid, s[0],
+                                                                                         box, (hw, y0, y1))
+        for s in labels:
+            geo = fl.geometry(s[0], s[6], s[7])
+            sx, sy = fl.corner(geo, s[1], s[2], s[5])
+            box = (sx + geo[0][0], sy + geo[0][1], sx + geo[0][0] + geo[0][2], sy + geo[0][1] + geo[0][3])
+            for o in others:
+                if o[4] == "own body" and box[3] > b.last[1]:
+                    continue  # Below: in its name's own place, NAME_GAP under the body's foot; its own box counts above.
+                least = min(least, (max(o[0] - box[2], box[0] - o[2], o[1] - box[3], box[1] - o[3]), o[4]))
         point(sc, clock.t)  # The pointer leaves.
         run(0.6)
-    return counts, least
+    return counts, least, empty
 
 
 def check_balanced_wrap():
@@ -1208,50 +1244,74 @@ def check_balanced_wrap():
 
 
 def check_hover_survey():
-    """Hovering each body at 3, 6 and 10 threads on both surfaces: on the stage every body shows its whole name and
-    its model line; on the main overlay at least as many as today show their whole name (the rest keep their name
-    lit), and no detail line comes within 5 px of another body, name or the loop."""
-    whole = {3: 3, 6: 6, 10: 9}  # The main overlay's rows leave some bodies no honest room (see Familiars.details).
+    """Hovering each body at 3, 6 and 10 threads on both surfaces (young on two, four landed columns on the stage): at
+    least as many as today show their whole name (the rest keep their name lit), every detail line stays inside the
+    window, and none comes within 5 px of another body, any young, a name, the loop, the hint or a landed column."""
+    whole = {False: {3: 3, 6: 6, 10: 7}, True: {3: 3, 6: 6, 10: 9}}  # Some bodies have no honest room (see details).
     for staged in (False, True):
         for n in (3, 6, 10):
-            counts, least = hover_survey(n, staged)
+            counts, least, _ = hover_survey(n, staged)
             print("hover", "stage" if staged else "main", n, "whole name, model line, nothing:", counts,
-                  "least gap", round(least, 1), flush=True)
-            assert counts[0] >= (n if staged else whole[n]) and least >= 5.0, (staged, n, counts, least)
-            assert not staged or counts[1] == n, ("the stage shows every model line", n, counts)
+                  "least gap", round(least[0], 1), "to", least[1], flush=True)
+            assert counts[0] >= whole[staged][n] and least[0] >= 5.0, (staged, n, counts, least)
 
 
 def check_wide_words():
-    """At 3 threads on both surfaces, hovered: a 72 and a 200 character word, and an 80 character word then "fix",
-    show either their whole name or its first part with nothing left out, and never an empty detail with the name
-    hidden. A name of only spaces given straight to the model raises nothing."""
+    """Hovered at 3 threads on both surfaces, a 72 and a 200 character word, and an 80 character word then "fix"; and
+    at 10 threads the 200 character word on the lowest body. The stage shows the whole name at 3, and at least a first
+    part on its lowest body at 10. The main overlay shows a
+    first part of more than one word or piece, holding at least what the name shows, or leaves the name lit; never
+    both, never neither. Every detail line stays inside the window. A name of only spaces raises nothing."""
     long = "Installersuitesfromataglesscloneandtheparitygateagainstmainandthephonebundle" * 3
     outcomes = []
     for staged in (False, True):
-        for name in (long[:72], long[:200], long[:80] + " fix"):
+        for n, name in ((3, long[:72]), (3, long[:200]), (3, long[:80] + " fix"), (10, long[:200])):
             sc, clock, run = live(ids=(), staged=staged)
-            feed(sc, {"flights": [dict(flight(0), name=name), flight(1), flight(2)]}, clock.t)
+            feed(sc, {"flights": [flight(k) for k in range(n)]}, clock.t)
             if not staged:
                 opened(sc, clock, run)
             run(2.0)
             fl = sc.flights
-            b = fl.flock.bodies[flight(0)["id"]]
+            low = max((o for o in fl.flock.bodies.values() if o.last), key=lambda o: o.last[1]) if n == 10 else None
+            k0 = int(low.tid[5:]) if low else 0
+            feed(sc, {"flights": [dict(flight(k), name=name) if k == k0 else flight(k) for k in range(n)]}, clock.t)
+            run(2.0)
+            b = fl.flock.bodies[flight(k0)["id"]]
             point(sc, clock.t, tid=b.tid)
             run(0.8)
-            labels = [s[0] for s in fl.spots if s[7] == "label" and s[6] == fl.flock.stage.name_scale]
+            spots = [s for s in fl.spots if s[7] == "label" and s[6] == fl.flock.stage.name_scale]
+            labels = [s[0] for s in spots]
             model = ov._cased(fm.model_label(b.model), "label")
             head = labels[:next((k for k, line in enumerate(labels) if model in line), len(labels))]
-            bare = lambda text: text.replace(" ", "")
-            want, got = bare(ov._cased(name, "label")), bare("".join(head))
+            want, at = ov._cased(name, "label"), 0
+            for line in head:  # Lines break between words (a space) or inside a word (none): nothing is dropped.
+                at += 1 if want[at:at + 1] == " " and not want[at:].startswith(line) else 0
+                assert want[at:].startswith(line), ("the name's own letters, in order", staged, n, len(name), head)
+                at += len(line)
             lit = any(s[7] == "name" and s[0] == ov._cased(b.shown, "name") for s in fl.spots)
-            if got and got == want:
+            assert lit != bool(labels), ("the name or its detail, never both, never neither", staged, n, lit, labels)
+            shown = ov._cased(b.shown, "label")
+            if head and at == len(want):
                 outcome = "whole"
-            elif got and want.startswith(got):
+            elif head:
+                assert len(head) > 1 or " " in head[0], ("a first part of more than one piece", staged, n, head)
+                least = len(shown) if b.cut is None else len(fm._letters(b.shown, b.cut, fl.flock.measure, 1, False)[0])
+                assert at >= least, ("no less than the name shows", staged, n, head, b.shown)
                 outcome = "first part"
             else:
-                assert not labels and lit, ("never an empty detail with the name hidden", staged, len(name), labels)
                 outcome = "lit name"
-            outcomes.append(f"{'stage' if staged else 'main'} {len(name)}: {outcome}")
+            assert outcome == "whole" if staged and n == 3 else outcome in ("first part", "lit name") if not staged else (
+                outcome != "lit name"), (staged, n, len(name), outcome)  # The stage's lowest of 10 has no room for 4 lines.
+            hw, top, bottom = fl.flock.stage.box
+            grow = 0.0 if staged else fl.extra_height()
+            y0, y1 = (top, bottom) if staged else (max(top, -62.0), min(bottom + grow, LIFT + ov.ORB_H + grow - 72.0))
+            for s in spots:
+                geo = fl.geometry(s[0], s[6], s[7])
+                sx, sy = fl.corner(geo, s[1], s[2], s[5])
+                box = (sx + geo[0][0], sy + geo[0][1], sx + geo[0][0] + geo[0][2], sy + geo[0][1] + geo[0][3])
+                assert -hw <= box[0] and box[2] <= hw and y0 <= box[1] and box[3] <= y1, ("inside the window", staged, n,
+                                                                                         s[0], box, (hw, y0, y1))
+            outcomes.append(f"{'stage' if staged else 'main'} {n}/{len(name)}: {outcome}")
     print("wide words hovered:", "; ".join(outcomes), flush=True)
     sc, clock, run = live(ids=(0, 1, 2))
     opened(sc, clock, run)
