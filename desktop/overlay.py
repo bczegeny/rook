@@ -4484,7 +4484,7 @@ class DispatchState:
                     rows_out.extend((gx, gy, a * fade_out * 1.15, 0.35, vx * vs, vy * vs, rad, b_val, 1.0,
                                      float(tone_i), 1.0))
             u_h = head * (1.0 - out)
-            if head < 1.0 and u_h > 0.0:
+            if head < 1.0 and u_h > 0.0 and not row.get("familiar"):  # A send that becomes a flight has no lit head.
                 # The head fades as it slows into the strand's end, so it hands over to the name's reveal: no pop. A
                 # teardown in flight draws it back with the strand.
                 land = 1.0 - _smooth((t - begin - DISPATCH_TRAVEL + DISPATCH_LAND) / DISPATCH_LAND)
@@ -5275,6 +5275,7 @@ class FlightsState:
         if staged != self.staged:
             self.staged = staged
             self._rebuild(now, self._stage(False))
+        self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
         hovered = self.hover_on or now < self.hover_until
         want = self._stage(hovered)
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
