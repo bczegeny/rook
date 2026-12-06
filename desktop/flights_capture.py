@@ -319,8 +319,8 @@ def still(n, staged, landed=0, body=None):
         if step == FPS and not staged:
             point(sc, step / FPS, on_loop=True)
         if step == round(3.0 * FPS) and body is not None:
-            if body == "cut":  # The first body whose name is cut.
-                body = next(t for t, b in sc.flights.flock.bodies.items() if b.name_half > b.half + 0.5)
+            if body == "cut":  # The first body whose name shows only some of its words.
+                body = next(t for t, b in sc.flights.flock.bodies.items() if b.shown != b.name)
             point(sc, step / FPS, tid=body)  # Its detail line shows.
         centre, k = tick(cam, st, sc, step / FPS)
         sc.dispatch_gl_rows(step / FPS)
@@ -720,7 +720,7 @@ def check_pool():
         named = {name for name, *_ in flock.names(clock.t)}
         assert len(bodies) == n and all(b.slot is not None and b.last is not None for b in bodies), n
         assert sum(1 for b in bodies for y in b.young if y.slot is not None and y.hair is not None) == 2 * len(young)
-        assert all(b.name in named for b in bodies), ("every body has a name", n)
+        assert all(b.shown in named for b in bodies), ("every body has a name", n)
 
 
 def check_strand_birth():
@@ -744,8 +744,10 @@ def check_list_edges():
     assert len(flock.bodies) == 2 and len(flock.bodies["oak/t0"].young) == 2 and flock.bodies["oak/t0"].name == NAMES[0]
     opened(sc, clock, run)
     half = flock.bodies["oak/t0"].name_half
-    feed(sc, {"flights": [dict(flight(0), name=NAMES[0] + " and its installer"), flight(1)]}, clock.t)
-    assert flock.bodies["oak/t0"].name_half > half, "a rename re-measures"
+    feed(sc, {"flights": [dict(flight(0), name="Docs"), flight(1)]}, clock.t)
+    run(1 / FPS)
+    b = flock.bodies["oak/t0"]
+    assert b.shown == "Docs" and 0.0 < b.name_half < half, "a rename re-measures its shown text"
     _, bx, by, bw, bh = sc.flights.boxes[0]
     stub = types.SimpleNamespace(scene=sc, carry="before", _flights_at=lambda x, y: (x, y), _on_loop=lambda x, y: False)
     ov.Overlay._carry_begin(stub, None, bx + bw / 2, by + bh / 2)
@@ -774,23 +776,31 @@ def check_answers():
 
 
 def check_long_name():
-    """A 200 character name keeps its body inside the stage, and on both surfaces shows cut to its room: its ink
-    starts inside the stage and it fades out before the stage's edge, with no ellipsis."""
+    """A 200 character name keeps its body inside the stage, and on both surfaces shows the whole words that fit its
+    room, inside the stage, with no cut and no ellipsis; one 60 character word is cut there and fades out before the
+    stage's edge."""
+    word = "Installersuitesfromataglesscloneandtheparitygateagainstmains"  # One word, 60 characters.
     for staged in (False, True):
-        sc, clock, run = live(ids=(), staged=staged)
-        long = dict(flight(0), name=" ".join(["Long"] * 40))
-        feed(sc, {"flights": [long, flight(1)]}, clock.t)
-        opened(sc, clock, run)
-        fl = sc.flights
-        hw = fl.flock.stage.box[0]
-        b = fl.flock.bodies["oak/t0"]
-        assert abs(b.last[0]) <= hw - ov.FLIGHT_MARGIN, "its body stays inside"
-        assert all(abs(box[1]) <= hw and abs(box[1] + box[3]) <= hw for box in fl.boxes), "and so does its box"
-        name = next(s for s in fl.spots if s[0].startswith("LONG LONG") or s[0].startswith("Long Long"))
-        geo = fl.geometry(name[0], name[6], name[7])
-        sx = fl.corner(geo, name[1], name[2], name[5])[0]
-        tail = fl.tail(geo, sx, name[8])
-        assert name[8] is not None and sx + geo[0][0] >= -fl.edge - 1.0 and tail is not None and tail[1] <= fl.edge + 0.5
+        for text in (" ".join(["Long"] * 40), word):
+            sc, clock, run = live(ids=(), staged=staged)
+            feed(sc, {"flights": [dict(flight(0), name=text), flight(1)]}, clock.t)
+            opened(sc, clock, run)
+            fl = sc.flights
+            hw = fl.flock.stage.box[0]
+            b = fl.flock.bodies["oak/t0"]
+            assert abs(b.last[0]) <= hw - ov.FLIGHT_MARGIN, "its body stays inside"
+            assert all(abs(box[1]) <= hw and abs(box[1] + box[3]) <= hw for box in fl.boxes), "and so does its box"
+            name = next(s for s in fl.spots if s[7] == "name" and s[0].upper().startswith(text[:4].upper()))
+            geo = fl.geometry(name[0], name[6], name[7])
+            sx = fl.corner(geo, name[1], name[2], name[5])[0]
+            left, tail = sx + geo[0][0], fl.tail(geo, sx, name[8])
+            assert left >= -fl.edge - 1.0, "its ink starts inside the stage"
+            if text == word:
+                assert name[8] is not None and tail is not None and tail[1] <= fl.edge + 0.5, "the word is cut, fading"
+            else:
+                shown = ov._cased(b.shown, "name")
+                assert name[8] is None and name[0] == shown and (text + " ").startswith(b.shown + " "), "whole words"
+                assert b.shown != text and left + geo[0][2] <= fl.edge + 0.5, "inside the stage"
 
 
 def check_name_cache():
@@ -934,13 +944,15 @@ def check_grow_bounded():
 
 
 def check_name_cut():
-    """A 40 character name draws only to its room's end and fades over the last NAME_FADE px, with no ink past it; a
-    12 character name draws whole; the Cairo and the GSK paths draw them alike; and 500 threads solve with no fault."""
+    """A 60 character word draws only to its room's end and fades over the last NAME_FADE px, with no ink past it; a
+    12 character name draws whole; the Cairo and the GSK paths draw them alike. A renamed body's shown text cross-fades.
+    A name showing some of its words gives way, hovered, to its detail, which starts with the whole name. And 500
+    threads solve with no fault."""
     gi = __import__("gi")
     gi.require_version("Gsk", "4.0")
     from gi.repository import Gdk, Graphene, Gsk
     sc, clock, run = live(())
-    long, short = "Installer suites from a tagless clone now", "Docs refresh"
+    long, short = "Installersuitesfromataglesscloneandtheparitygateagainstmains", "Docs refresh"
     feed(sc, {"flights": [dict(flight(0), name=long), dict(flight(1), name=short)]}, clock.t)
     opened(sc, clock, run)
     run(2.0)
@@ -1013,13 +1025,24 @@ def check_name_cut():
     got = Gdk.TextureDownloader.new(texture).download_bytes()[0].get_data()
     worst = max(abs(got[y * got_stride + i] - data[y * stride + i]) for y in range(h) for i in range(4 * w) if i % 4 != 3)
     assert worst <= 24 and max(data) > 0, f"a revealing cut name: Cairo and GSK differ by {worst}"
-    # Hovered, the cut name goes out and its detail, which starts with the whole name, takes its place: drawn once.
+    # Renamed, its shown text cross-fades over 0.4 s: the old out, the new in, then the new alone.
+    words = "Installer suites from a tagless clone now"
+    feed(sc, {"flights": [dict(flight(0), name=words), dict(flight(1), name=short)]}, clock.t)
+    b = fl.flock.bodies[flight(0)["id"]]
+    run(0.2)
+    names = {s[0]: s[3] for s in fl.spots if s[7] == "name"}
+    assert b.shown != words and cut_spot[0] in names and ov._cased(b.shown, "name") in names, ("both, mid-fade", names)
+    run(0.4)
+    names = [s[0] for s in fl.spots if s[7] == "name"]
+    assert cut_spot[0] not in names and ov._cased(b.shown, "name") in names, ("the new text alone", names)
+    word_spot = next(s for s in fl.spots if s[0] == ov._cased(b.shown, "name"))
+    # Hovered, that name goes out and its detail, which starts with the whole name, takes its place: drawn once.
     point(sc, clock.t, tid=flight(0)["id"])
     run(0.6)
     labels = [s for s in fl.spots if s[7] == "label"]
-    assert not [s for s in fl.spots if s[7] == "name" and s[0] == cut_spot[0]], "the cut name is not drawn"
-    assert " ".join(s[0] for s in labels).startswith(ov._cased(long, "label")), "the detail starts with the whole name"
-    top = [fl.corner(fl.geometry(s[0], s[6], s[7]), s[1], s[2], s[5])[1] for s in (labels[0], cut_spot)]
+    assert not [s for s in fl.spots if s[7] == "name" and s[0] == word_spot[0]], "the shortened name is not drawn"
+    assert " ".join(s[0] for s in labels).startswith(ov._cased(words, "label")), "the detail starts with the whole name"
+    top = [fl.corner(fl.geometry(s[0], s[6], s[7]), s[1], s[2], s[5])[1] for s in (labels[0], word_spot)]
     assert abs(top[0] - top[1]) < 2.0 and ov._cased(short, "name") in [s[0] for s in fl.spots], "in its place"
     sc, clock, run = live(range(500))
     opened(sc, clock, run)
@@ -1079,20 +1102,24 @@ def check_land_again():
 
 
 def check_give_way_hover():
-    """On the stage a give-way shorter than the fade still ends the hover: the cut name is lit again, no detail."""
+    """On the stage a give-way shorter than the fade still ends the hover: the shortened name is lit again, no
+    detail."""
     sc, clock, run = live(ids=(), staged=True)
-    feed(sc, {"flights": [dict(flight(0), name=NAMES[0] + " and its installer suites"), flight(1)]}, clock.t)
+    feed(sc, {"flights": [dict(flight(0), name=" ".join(NAMES[:4])), flight(1)]}, clock.t)
     run(2.0)
     fl = sc.flights
+    b = fl.flock.bodies[flight(0)["id"]]
+    shown = lambda: [s for s in fl.spots if s[7] == "name" and s[0] == ov._cased(b.shown, "name")]
+    assert b.shown != b.name and shown(), "its name shows some of its words"
     point(sc, clock.t, tid=flight(0)["id"])
     run(0.6)
-    assert fl.flock.hovered == flight(0)["id"] and not [s for s in fl.spots if s[7] == "name" and s[8] is not None]
+    assert fl.flock.hovered == flight(0)["id"] and not shown(), "hovered, it gives way to its detail"
     sc.flights_panel = True
     run(0.1)
     sc.flights_panel = False
     run(1.0)
     assert fl.visible() and fl.flock.hovered is None, "the give-way ends the hover"
-    assert [s for s in fl.spots if s[7] == "name" and s[8] is not None] and not fl.flock.details(clock.t), "lit again"
+    assert shown() and not fl.flock.details(clock.t), "lit again"
 
 
 def check_faults():

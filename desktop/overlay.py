@@ -5139,8 +5139,8 @@ class FlightsState:
             stage = stage or self._stage(False)
             grow = stage.name_scale
             self.flock = familiars.Familiars(
-                stage, measure=lambda name: self.width(_cased(name, "name"), grow, "name") if self.measured else 0.0,
-                measure_label=lambda text: self.width(_cased(text, "label"), grow, "label"))
+                stage, measure=lambda name: self.width(_cased(name, "name"), grow * familiars.NAME_SIZE, "name")
+                if self.measured else 0.0, measure_label=lambda text: self.width(_cased(text, "label"), grow, "label"))
         return self.flock
 
     def _rebuild(self, now, stage):
@@ -5198,8 +5198,7 @@ class FlightsState:
             if b is None:
                 self._born(f, now, scene)
                 continue
-            if b.name != f["name"]:
-                b.name, b.name_half = f["name"], flock.measure(f["name"]) / 2.0
+            b.name = f["name"]  # Renamed: the model measures its shown text again (see Familiars._cut).
             self._detail(f, now)
             if f["state"] == "asking" and (b.asking_at is None or b.answered_at is not None):
                 flock.ask(fid, now)
@@ -5380,10 +5379,7 @@ class FlightsState:
                 self.flock.placed(now)
             return
         self.settled = False
-        if not self.measured:  # The view shows: names added unseen are measured now, once.
-            self.measured = True
-            for b in self.flock.bodies.values():
-                b.name_half = self.flock.measure(b.name) / 2.0
+        self.measured = True  # The view shows: names added unseen are measured now (see Familiars._cut).
         before = len(self.flock.bodies)
         self.flock.step(now)
         if len(self.flock.bodies) < before:  # A flight that came back while it poured home is born again.
@@ -5461,7 +5457,7 @@ class FlightsState:
         self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
         small = grow * familiars.LANDED_SCALE  # Landed lines are lettered smaller, so many fit (the model seats them).
         names = flock.names(now)
-        lines = [(n, "name", grow, cut) for n, cut in zip(names, flock.name_cuts)] + [
+        lines = [(n, "name", grow * familiars.NAME_SIZE, cut) for n, cut in zip(names, flock.name_cuts)] + [
             (n, "label", grow, None) for n in flock.details(now)] + [
             (n, "label", small, None) for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay: none.
         for (text, x, top, a, t_r, anchor), kind, grow, cut in lines:
