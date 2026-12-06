@@ -1147,9 +1147,9 @@ def check_settings():
             try:
                 desk.IS_MAC = True
                 before = settings_path.read_text()
-                for value, why in (("CapsLock", "Caps Lock cannot"), ("ScrollLock", "no such key"),
-                                   ("F21", "no such key"), ("none", "at least one talk key"),
-                                   ("-RightCtrl,F15", "at least one talk key")):
+
+                def refused(value, why):
+                    held = settings_path.read_text()
                     try:
                         with contextlib.redirect_stdout(io.StringIO()):
                             settings_command(["set", "talk_keys", value])
@@ -1157,7 +1157,24 @@ def check_settings():
                         assert why in str(stop.code), (value, stop.code)
                     else:
                         raise AssertionError(f"A Mac saved talk_keys {value}.")
-                    assert settings_path.read_text() == before, value
+                    assert settings_path.read_text() == held, value
+
+                for value, why in (("CapsLock", "Caps Lock cannot"), ("ScrollLock", "no such key"),
+                                   ("F21", "no such key"), ("none", "at least one talk key"),
+                                   ("-RightCtrl,F15", "at least one talk key")):
+                    refused(value, why)
+                # A change starts from the keys Rook armed, and the list saved is the list Rook arms.
+                on_file = json.loads(before)
+                settings_path.write_text(json.dumps({**on_file, "talk_keys": ["RightCtrl", "CapsLock"]}))
+                refused("-RightCtrl", "at least one talk key")  # Rook armed only Right Control.
+                settings_path.write_text(json.dumps({**on_file, "talk_keys": ["CapsLock"]}))  # Rook armed Right Option.
+                with contextlib.redirect_stdout(io.StringIO()):
+                    settings_command(["set", "talk_keys", "+F13"])
+                assert json.loads(settings_path.read_text())["talk_keys"] == ["RightAlt", "F13"]
+                for old, why in (([], "at least one talk key"), (["CapsLock"], "Caps Lock cannot")):
+                    settings_path.write_text(json.dumps({**on_file, "previous": {"talk_keys": old}}))
+                    refused("previous", why)
+                settings_path.write_text(before)
                 with contextlib.redirect_stdout(io.StringIO()):
                     settings_command(["set", "talk_keys", "-CapsLock"])
                 assert json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"]
