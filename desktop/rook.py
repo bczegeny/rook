@@ -4737,6 +4737,7 @@ class Companion:
                                               found, str((call[1] or {}).get("command") or ""))
                             if call[0] == "mcp__t3__t3_thread_launch":  # Its thread is known only now.
                                 self.flight_pulse(flight_id(found[1], found[0]), "out")
+                                self.fan_flight(sent_key, flight_id(found[1], found[0]))
                         elif (not found and call[0].startswith("mcp__") and not block.get("is_error")
                               and not watch.text_of(block.get("content")).strip()):
                             # A send with an empty result: under Antigravity, its session record could not be read.
@@ -8912,6 +8913,8 @@ class Companion:
                "machine": watch.machine_for(args.get("environmentId"))}
         if isinstance(args.get("projectId"), str):
             row["project"] = args["projectId"][:60]
+        if isinstance(thread, str) and thread and row["machine"]:
+            row["flight"] = flight_id(row["machine"], thread)  # Its body, if one is born, comes out of this strand.
         self.fan["rows"].append(row)
         self.fan["new"] = True
 
@@ -9002,6 +9005,15 @@ class Companion:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.flights_wake.wait(), FLIGHT_SECONDS)
             self.flights_wake.clear()
+
+    def fan_flight(self, key, flight):
+        """A launch's flight id, once its result names the thread: its strand on the live fan can then give that
+        flight's body its birth."""
+        row = next((row for row in (self.fan or {}).get("rows", ()) if row["id"] == key), None)
+        if row and not row.get("flight"):
+            row["flight"] = flight
+            if self.overlay and self.overlay.returncode is None:
+                self.show(None, send=[{"id": key, "outcome": row["outcome"], "flight": flight}])
 
     def settle_fan(self, key, outcome):
         """Mark a send's outcome on the fan: landed, failed or unknown. A send not on the live fan, such as one the
