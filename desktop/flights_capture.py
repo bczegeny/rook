@@ -638,7 +638,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_hover_survey, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -1196,6 +1196,15 @@ def hover_survey(n, staged):
         point(sc, clock.t)  # The pointer leaves.
         run(0.6)
     return counts, least
+
+
+def check_balanced_wrap():
+    """A doing text that wraps to two lines leaves no word alone on its last line when a balanced wrap exists."""
+    measure = lambda text: 10.0 * len(text)
+    text = "Installer suites from a tagless clone pass"
+    assert fm._wrap([text], 370.0, measure)[-1] == "pass", "unbalanced, one word is left alone"
+    lines = fm._balanced(text, 370.0, measure)
+    assert len(lines) == 2 and len(lines[-1].split()) > 1 and max(map(measure, lines)) <= 370.0, lines
 
 
 def check_hover_survey():

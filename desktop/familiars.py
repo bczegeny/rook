@@ -2174,7 +2174,7 @@ class Familiars:
         measure = self.measure_label
         joined = lambda ws: measure(" \u00b7 ".join(ws))
         head = b.name.split() if cut else []  # A cut name shows whole, first.
-        headings = {}
+        headings, doings = {}, {}  # The wraps of its whole name and of what it does, per width, once a call.
 
         def heading(wide, partial):
             """The whole name in at most two lines, balanced, no wider than wide (or its widest word), or nothing.
@@ -2188,14 +2188,7 @@ class Familiars:
                     ws = []
                 wide2 = min(2.0 * edge, max([wide] + [measure(w) for w in ws]))  # No word cut by letters.
                 while ws and not got:
-                    got = _wrap([" ".join(ws)], wide2, measure) or []
-                    if len(got) > 1:  # Balanced: the narrowest width that keeps its line count, so no word is alone.
-                        lo, hi = min(wide2, max(measure(w) for w in ws)), wide2
-                        for _ in range(8):
-                            mid = (lo + hi) / 2.0
-                            lo, hi = (lo, mid) if len(_wrap([" ".join(ws)], mid, measure) or ()) == len(got) else (
-                                mid, hi)
-                        got = _wrap([" ".join(ws)], hi, measure) or got
+                    got = _balanced(" ".join(ws), wide2, measure) or []
                     if not partial or len(ws) <= len(b.shown.split()):
                         break
                     ws.pop()
@@ -2253,7 +2246,10 @@ class Familiars:
                         if show_doing:
                             if not b.doing:
                                 break
-                            more = _wrap([b.doing], wide, measure)
+                            key = round(wide, 1)
+                            if key not in doings:
+                                doings[key] = _balanced(b.doing, wide, measure)
+                            more = doings[key]
                             if not more:
                                 continue
                             lines = lines + more
@@ -2272,6 +2268,19 @@ class Familiars:
 
 
 DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
+
+
+def _balanced(text, room, measure):
+    """text in at most two lines no wider than room (see _wrap), balanced: the narrowest width that keeps the same
+    number of lines, so no word is left alone on the last; None if it needs more."""
+    got = _wrap([text], room, measure)
+    if got and len(got) > 1:
+        lo, hi = min(room, max((measure(w) for w in text.split()), default=room)), room
+        for _ in range(8):
+            mid = (lo + hi) / 2.0
+            lo, hi = (lo, mid) if len(_wrap([text], mid, measure) or ()) == len(got) else (mid, hi)
+        got = _wrap([text], hi, measure) or got
+    return got
 
 
 def _letters(word, room, measure, most):
