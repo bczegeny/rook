@@ -6336,6 +6336,8 @@ class Scene:
             self.flights.measured = False  # Its names are measured again in the new font as the view shows.
             for line in self.flights.flock.landed.values() if self.flights.flock is not None else ():
                 line.w = None  # And its landed lines.
+            if self.flights.flock is not None:
+                self.flights.flock.clear_wraps()  # And the hovered body's wraps.
 
     def resting(self, now):
         return bool(self.captions) or now - max(self.state_at, self.caption_gone_at) < REST_SECONDS

@@ -2105,7 +2105,13 @@ class Familiars:
 
     def hover(self, tid):
         """The body under the pointer (its tid), or None."""
+        if tid != self.hovered and (old := self.bodies.get(self.hovered)) is not None:
+            old.told = False  # Hovered again, it finds its place afresh.
         self.hovered = tid
+
+    def clear_wraps(self):
+        """The lettering changed: the hovered body's kept wraps are worked out again."""
+        self._wraps = (None, {})
 
     def detail(self, tid, model=None, doing=None, since=None):
         """What the detail line says for a thread: its model, what it is doing now, and when it started."""
@@ -2183,9 +2189,10 @@ class Familiars:
                                      for i in range(1, len(meta))]))  # Each break of the model line into two.
         metas = {}  # The model line's wrap per width, once a call.
         head = b.name.split() if cut else []  # A cut name shows whole, first.
-        sig = (b.tid, b.name, b.shown, b.cut, b.doing, edge, ns, self.measure_label(b.name))
-        if self._wraps[0] != sig:  # Its wraps hold while its texts, the stage and the lettering do.
-            self._wraps = (sig, {})
+        sig = (b.tid, b.name, b.shown, b.cut, b.doing, edge, ns, self.measure(b.name), self.measure_label(b.name),
+               self.measure_label(b.doing) if b.doing else None)
+        if self._wraps[0] != sig or self._wraps[1].get("intervals", 0) > 512:  # Its wraps hold while its texts, the
+            self._wraps = (sig, {})  # stage and the lettering do (see clear_wraps); past 512 they are worked out again.
         kept = self._wraps[1]
 
         def wrapped(text, wide, most, first=False):
@@ -2206,6 +2213,7 @@ class Familiars:
                 return w
             got = _letters(text, wide, seen, most, whole=False) if first else _wrap([text], wide, seen, most)
             kept[(text, first)].append((span[0], span[1], most, got))
+            kept["intervals"] = kept.get("intervals", 0) + 1
             return got, span[0]
 
         def balanced(text, wide, most):
@@ -2223,6 +2231,8 @@ class Familiars:
         if head and b.cut is not None and "letters" not in kept:  # The letters its cut name shows.
             kept["letters"] = len((_letters(head[0], b.cut, self.measure, 1, whole=False) or [""])[0])
 
+        headings = {}
+
         def heading(wide, partial, most):
             """The whole name, balanced, in at most `most` lines no wider than wide. A word no detail line could hold
             breaks by letters; any other widens the lines to it (fit decides). partial: else its first words in at most
@@ -2230,6 +2240,11 @@ class Familiars:
             lines (never one), never fewer letters than it shows. [] when none of these fits."""
             if not head or most < 1:
                 return []
+            if (round(wide, 1), partial, most) not in headings:  # Once a call.
+                headings[(round(wide, 1), partial, most)] = shaped(wide, partial, most)
+            return headings[(round(wide, 1), partial, most)]
+
+        def shaped(wide, partial, most):
             widen = lambda k: min(2.0 * edge, max(wide, kept["widths"][k]))
             if not partial:
                 return balanced(" ".join(head), widen(len(head)), min(most, len(b.name))) or []
@@ -2360,6 +2375,8 @@ def _wrap(words, room, measure, most=2):
     """The detail line's words in at most `most` lines no wider than room, broken between its parts, or between the
     words of a part too wide alone; None as soon as another line would start. A word wider than room alone (a long path)
     breaks by letters across lines, with no ellipsis: nothing runs past the margin, and no letter is dropped."""
+    if most < 1:
+        return None
     lines, cur = [], ""
     for part in words:
         for i, w in enumerate([part] if measure(part) <= room else part.split()):

@@ -638,7 +638,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -1247,13 +1247,49 @@ def check_hover_survey():
     """Hovering each body at 3, 6 and 10 threads on both surfaces (young on two, four landed columns on the stage): at
     least as many as today show their whole name (the rest keep their name lit), every detail line stays inside the
     window, and none comes within 5 px of another body, any young, a name, the loop, the hint or a landed column."""
-    whole = {False: {3: 3, 6: 6, 10: 7}, True: {3: 3, 6: 6, 10: 9}}  # Some bodies have no honest room (see details).
+    whole = {False: {3: 3, 6: 6, 10: 7, 15: 10}, True: {3: 3, 6: 6, 10: 9}}  # Some have no honest room (see details).
     for staged in (False, True):
-        for n in (3, 6, 10):
+        for n in (3, 6, 10) + (() if staged else (15,)):  # At 15 the main window has grown.
             counts, least, _ = hover_survey(n, staged)
             print("hover", "stage" if staged else "main", n, "whole name, model line, nothing:", counts,
                   "least gap", round(least[0], 1), "to", least[1], flush=True)
             assert counts[0] >= whole[staged][n] and least[0] >= 5.0, (staged, n, counts, least)
+
+
+def check_theme_wraps():
+    """A body named "PR 42 API" with a mixed-case doing text, hovered in the dark theme (which letters labels in
+    capitals), then turned light through Overlay._set_theme: on both surfaces its detail is a fresh wrap in the new
+    lettering, never the old one's kept wraps."""
+    area = types.SimpleNamespace(queue_draw=lambda: None)
+    stub = types.SimpleNamespace(_caption_key=None, area=area, caption_area=area, _theme_shown="dark",
+                                 _stage_context=lambda: None)
+    words = "Installer suites from a tagless clone and the parity gate against main pass".split()
+    for staged in (False, True):
+        sc, clock, run = live(ids=(), staged=staged)
+        assert ov._cased("a", "label") == "A", "the dark theme letters labels in capitals"
+        stub.scene, differ = sc, 0
+        for k in range(4, len(words) + 1):  # Some of these take two lines in capitals and one as written.
+            fs = [dict(flight(0), name="PR 42 API", doing=" ".join(words[:k])), flight(1), flight(2)]
+            feed(sc, {"flights": fs}, clock.t)
+            if k == 4:
+                run(2.0)  # Born and seated.
+            if not staged and not sc.flights.hover_on:
+                opened(sc, clock, run)
+            point(sc, clock.t, tid=flight(0)["id"])
+            run(0.8)
+            flock = sc.flights.flock
+            dark = [d[:3] for d in flock.details(clock.t)]
+            try:
+                ov.Overlay._set_theme(stub, "light")
+                run(0.2)
+                got = [d[:3] for d in flock.details(clock.t)]
+                flock._wraps = (None, {})
+                assert got and got == [d[:3] for d in flock.details(clock.t)], ("a fresh wrap in the new lettering",
+                                                                                 staged, k, got)
+                differ += [d[0] for d in got] != [d[0] for d in dark]
+            finally:
+                ov.Overlay._set_theme(stub, "dark")
+        assert differ, ("some doing text wraps otherwise in the new lettering", staged)
 
 
 def check_wide_words():
