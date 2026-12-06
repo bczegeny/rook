@@ -284,6 +284,15 @@ _ARCLEN = {}
 _PLANETS = {}
 
 
+def _tone(drawn, shift, g):
+    """A grain's DUST_TONES index: its draw (0, 1, 1 or 2) moved by its world's tone and kept in range. On a warmer
+    world (-1) a grain that drew the middle tone keeps it, but for one in ten (g, its index on its rail): about 30% of
+    its grains are on the deepest tone, so it stays the warmest kind of world and none reads orange against the loop."""
+    if shift < 0 and drawn == 1 and g % 10:
+        return 1
+    return min(2, max(0, drawn + shift))
+
+
 def build_planet(key, n, tall):
     """n grain records for the planet of id key at tall px across: LIMB_SHARE of its lit grains on its limb, the rest
     spread by length along its other rails, its density's share of the slots lit and the rest unlit, so every planet
@@ -323,10 +332,10 @@ def build_planet(key, n, tall):
                     k, edge = rr / HALO[1], min(rr - HALO[0], HALO[1] - rr) / (HALO[1] - HALO[0])
                     x, y, z = x * k, rng.uniform(-0.04, 0.04), z * k
                     grains.append((x, y, z, rng.uniform(0.35, 0.5) * smooth(edge / 0.25) / 0.5 * glow, part,
-                                   min(2, max(0, rng.choice((0, 1, 1, 2)) + sp.tone)), rng.uniform(0.35, 0.95),
+                                   _tone(rng.choice((0, 1, 1, 2)), sp.tone, g), rng.uniform(0.35, 0.95),
                                    o0 + (o1 - o0) * rng.random()))
                     continue
-                tone = min(2, max(0, rng.choice((0, 1, 1, 2)) + sp.tone))
+                tone = _tone(rng.choice((0, 1, 1, 2)), sp.tone, g)
                 if glow is None:  # The limb: lit by the key light like every surface grain (see _lit).
                     glow = _lit(x, y, 0.0)
                     grains.append((x, y, z, glow, part, tone, rng.uniform(0.35, 0.95), o0 + (o1 - o0) * rng.random()))
