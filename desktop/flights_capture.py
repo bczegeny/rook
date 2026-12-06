@@ -293,9 +293,8 @@ def sheet(out):
             st, sc = settled(n, staged)
             cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
             sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
-            point(sc, 0.0, on_loop=True)
             for step in range(round(6.0 * FPS)):
-                if step == FPS:
+                if step == FPS and not staged:  # The stage needs no pointer to show its view.
                     point(sc, step / FPS, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
                 centre, k = tick(cam, st, sc, step / FPS)
                 sc.dispatch_gl_rows(step / FPS)
@@ -363,7 +362,7 @@ def gsk(out):
         cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
         sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
         for step in range(round(6.0 * FPS)):
-            if step == FPS:
+            if step == FPS and not staged:  # The stage needs no pointer to show its view.
                 point(sc, step / FPS, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
             centre, k = tick(cam, st, sc, step / FPS)
             sc.dispatch_gl_rows(step / FPS)
@@ -411,7 +410,6 @@ def perf():
             feed(sc, {"state": "ready"}, 0.0)
             if n:
                 feed(sc, {"flights": roster(range(n), asking=(1,), young={0: 3, 2: 2, 3: 1})}, 0.0)
-            point(sc, 0.0, on_loop=True)
             ticks = []
             for step in range(round(14 * FPS)):
                 now = step / FPS
