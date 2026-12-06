@@ -520,10 +520,10 @@ LISTEN_FORMS = set(LISTEN_STYLES.values())
 HELIX_DROP = 16
 # With several styles given, each turn uses the next one.
 LISTEN_CYCLE = []
-# Each send takes the next send form: the turbine, then the array. A send steps the cycle as its form starts, so the
-# first send is the turbine. A send form shows only while its fan does; the send tools' entries in ACTIVITY_FORMS name
+# Each send takes the next send form in SEND_CYCLE. A send steps the cycle as its form starts. A send form shows only
+# while its fan does; the send tools' entries in ACTIVITY_FORMS name
 # the cycle for the labels and the contact sheet, and their turn shows the thinking forms until the fan.
-SEND_CYCLE = ["send_array", "send_turbine"]
+SEND_CYCLE = ["send_array"]  # The satellite only: the owner dropped the turbine with the planets (2026-12-06).
 # Where ripples start on the listening orb: facing the viewer, a little up and to the right.
 EAR_POLE = (0.26, -0.22, 0.94)
 # While Rook speaks, each syllable sends one wave over the globe, from EAR_POLE to the far side.
@@ -4469,6 +4469,9 @@ class DispatchState:
             drain = _dispatch_ease(since / 0.7) if lost and since >= 0.0 else 0.0
             dim = 1.0 - _dispatch_ease(since / 0.9) if lost and since >= 0.0 else 1.0
             edge = head + 0.08 * settle
+            # A send whose planet pours out of the port (FlightsState._born): its strand draws back into the port from
+            # its far end as the planet's own stream takes over.
+            reach = 1.0 if row.get("poured") is None else 1.0 - _smooth((t - row["poured"]) / 0.7)
             for lag, p0, jph, dx_o, dy_o, big, bright3, tone_i in row["grains"]:
                 flow = (p0 + (t - begin) / 2.4) % 1.0
                 fly, rest = (0.62, 0.62) if bright3 else (0.45, 0.24)
@@ -4478,7 +4481,7 @@ class DispatchState:
                     parts.append((head - 0.16 * k, 0.9 * (1.0 - 0.7 * k) * (1.0 - settle), 65.0))
                 for u, a, speed in parts:
                     u *= (1.0 - drain) * (1.0 - out)
-                    a *= dim
+                    a *= dim * _smooth((reach - u) / 0.08)
                     if u <= 0.0 or u > 1.0 or a <= 0.01:
                         continue
                     gx, gy = at3(path, u)
@@ -5246,6 +5249,11 @@ class FlightsState:
             b = self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y))
             b.back = ((bx - ex) / d, (by - ey) / d)
             row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
+            # The new planet's own grains pour out of the send form's port nearest its seat (familiars._pour): this
+            # strand's port and its twin on the other side. This send's strand draws back as they go.
+            shift = scene.dispatch_y_offset() - scene.rest_y_offset()
+            self.flock.pour(f["id"], {1: (abs(path[0]), path[1] + shift), -1: (-abs(path[0]), path[1] + shift)}, now)
+            row["poured"] = now - ds.t0
             return b
         b = self._add(f, now)
         b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
@@ -5334,8 +5342,11 @@ class FlightsState:
         out = (staged or hovered or (self.view == "always" and scene.game_origin is None)) and want is self.flock.stage
         # Only the GL dust frame draws flights: while Cairo draws the swarm (no GL, a flipbook pack, the reading surface,
         # a flight home after a drag) they ease out and then cost nothing.
+        resting = scene.home and scene.form == "loop" and not scene.dispatch_active(now)
+        # On the companion stage the orbit stays through Rook's turn as it is: only the centre changes, so the planets
+        # never blink with a state. Elsewhere flights give way to every form but the resting loop and a send fan.
         give = not scene.dark and scene.view is None and scene.spring_gl and not scene.flights_panel and (
-            (scene.home and scene.form == "loop" and not scene.dispatch_active(now)) or self._fan_at_loop(scene, now))
+            self.staged or resting or self._fan_at_loop(scene, now))
         if not self.flock.bodies and not (self.staged and self.flock.landed):
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
         if not give or scene.flights_hidden:
@@ -5348,6 +5359,7 @@ class FlightsState:
         self.out_p = ease(self.out_p, out, DISPATCH_TRAVEL, DISPATCH_OUT)
         self.give_p = ease(self.give_p, give, REST_IN, REST_OUT)
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
+        self.flock.open_k = self.out
         if want is not self.flock.stage and not self.visible():
             self._rebuild(now, want)
         if not self.visible():
@@ -6578,9 +6590,11 @@ class Scene:
                 fast = "frame" in (form, self.form)
                 self.pace, self.delay_scale = ((2.4 if form == "frame" else 2.0), 0.35) if fast else (1.0, 1.0)
                 self.prev, self.form, self.form_at = self.form, form, now
-                # A constellation pours out along its own paths: a scattering burst would blur its glyphs.
-                self.loosen = RENDER_LOOSEN if form == "render" and self.render_form.get("kind") == "constellation" \
-                    else 1.0
+                # A constellation pours out along its own paths: a scattering burst would blur its glyphs. A send form
+                # has already flowed each grain back to its place on the loop (devs_pack.eval_send_tech): a burst would
+                # only scatter a loop that is home.
+                self.loosen = RENDER_LOOSEN if (form == "render" and self.render_form.get("kind") == "constellation") \
+                    or (form == "loop" and self.prev in devs_pack.SEND_FORMS) else 1.0
                 self.loose_until = [-math.inf] * len(self.x)
                 self.spring_unloose = True  # The chip's grains let go of their loose springs too (see _DustGL.step_springs).
             if self.dispatch is not None:  # The strands leave the send form's ports as the form turns.
