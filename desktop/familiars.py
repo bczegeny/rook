@@ -336,6 +336,8 @@ def build_planet(key, n, tall):
         grains = grains[:n]
         grains += [(0.0, 0.0, 0.0, 0.0, 2, 1, 0.5, 1.0)] * (n - len(grains))
         caps, dense = _caps(grains, sp, tall)
+        while len(_CAPS) >= 512:  # As _PLANETS, so a long run of new shapes does not grow it without end.
+            del _CAPS[next(iter(_CAPS))]
         _CAPS[id(grains)] = (grains, caps, dense)
         _PLANETS[(key, n, tall_k)] = grains
     return _PLANETS[(key, n, tall_k)]
@@ -550,8 +552,8 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
         else:
             if part == 3:  # A band: its grains flow along its near side and fade in and out at the ends of their run.
                 span, caps = held  # The run in radians, so every band turns at the spin's rate; the caps along it.
-                f = (gy + flow / span) % 1.0
-                glow *= caps[int(f * CAP_STEPS)] if caps.__class__ is tuple else caps
+                f = (gy + flow / span) % 1.0  # Can be 1.0 (-1e-17 % 1.0 is 1.0), so the cap's index is clamped.
+                glow *= caps[min(CAP_STEPS - 1, int(f * CAP_STEPS))] if caps.__class__ is tuple else caps
                 if f < 0.1 or f > 0.9:
                     glow *= smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
                 psi = 1.5707963 + span * (f - 0.5)  # As _band, with its latitude's cos (gx) and sin (gz) kept.
@@ -1294,7 +1296,9 @@ class Familiars:
 
     def attend(self, tid, at):
         """A send to the thread: Rook's own send fan shows it, so the planet draws nothing new."""
-        self.bodies[tid].attend.append(at)
+        b = self.bodies[tid]
+        b.attend = [t for t in b.attend if at - t < 2.6]  # Spent ones go here too: step prunes only while it shows.
+        b.attend.append(at)
 
     def beam(self, tid, way, at):
         """API: the thread reported (way "in": an update, a completion, a new question): one short straight packet of
@@ -1303,6 +1307,9 @@ class Familiars:
         b = self.bodies.get(tid)
         if way != "in" or b is None:
             return
+        # Spent pulses and hits go here too, before the queue's clamp: step prunes them only while the view shows.
+        self.beams = [bm for bm in self.beams if at < bm[1] + 1.5 * bm[3] + 0.1]
+        self.hits = [h for h in self.hits if at < h[1] + SHIMMER_TIME]
         at = max(at, b.beam_next)
         b.beam_next = at + BEAM_GAP
         x, y = (b.last[0], b.last[1]) if b.last else b.place(at)[:2]

@@ -5353,6 +5353,8 @@ class FlightsState:
         if not self.visible():
             if self.flock.hits:  # The model's step drops spent hits only while it shows: no shimmer is left to cost.
                 self.flock.hits = [h for h in self.flock.hits if now < h[1] + familiars.SHIMMER_TIME]
+            if self.flock.beams:  # And its spent pulses, as Familiars.step does.
+                self.flock.beams = [bm for bm in self.flock.beams if now < bm[1] + 1.5 * bm[3] + 0.1]
             if self.settled:
                 return
             self.settled, self.measured = True, False
@@ -6654,16 +6656,11 @@ class Scene:
         if name in FORM_FIT:
             k, dx, dy = FORM_FIT[name]
             tx, ty = [x * k + dx for x in tx], [y * k + dy for y in ty]
-        flock = self.flights.flock if self.flights is not None else None
-        if flock is not None and flock.hits and name == self.form != "loop":
+        if self.flights is not None and name == self.form != "loop":
             # A pulse landed while another form shows: its shimmer runs out through this form's own grains from the
             # hit point, about the form's centre, brightness only (Familiars.shimmer_at). The loop takes its own (see
             # _form_targets).
-            xs, ys = [tx[i] for i in self.idx], [ty[i] for i in self.idx]
-            left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
-            cx, cy, longer = (left + right) / 2, (top + bottom) / 2, max(right - left, bottom - top)
-            at, tb = flock.shimmer_at, list(tb)
-            self._shimmer(tb, lambda i: at(tx[i] - cx, ty[i] - cy, now, longer))
+            tb = self._shimmer(tb, lambda flock: self._form_light(flock, tx, ty, now))
         if self.companion_home is not None and name != "render":
             # The companion stage's panel scene: every form but its diagram is the presence's own, at its size and place, so
             # the grains come out of the presence and go back into it (see CompanionStage.open_panel).
@@ -6671,14 +6668,27 @@ class Scene:
             tx, ty = [hx + x * k for x in tx], [hy + y * k for y in ty]
         return tx, ty, tb
 
-    def _shimmer(self, tb, light):
-        """Each grain's brightness tb[i] times 1 + light(i), for a pulse's shimmer. A fault turns flights off; Rook's
-        own dust keeps its light."""
+    def _shimmer(self, tb, setup):
+        """Each grain's brightness tb[i] times 1 + light(i), for a pulse's shimmer, with light = setup(flock), and tb
+        as a new list. No hits: tb itself. A fault, setup's too, turns flights off; Rook's own dust keeps its light."""
         try:
+            flock = self.flights.flock if self.flights is not None else None
+            if flock is None or not flock.hits:
+                return tb
+            light, lit = setup(flock), list(tb)
             for i in self.idx:
-                tb[i] *= 1 + light(i)
+                lit[i] *= 1 + light(i)
+            return lit
         except Exception as error:
             self.flights_fault("the shimmer", error)
+            return tb
+
+    def _form_light(self, flock, tx, ty, now):
+        """The shimmer's light for each grain of a form other than the loop, about the middle of the form's box."""
+        xs, ys = [tx[i] for i in self.idx], [ty[i] for i in self.idx]
+        left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
+        cx, cy, longer = (left + right) / 2, (top + bottom) / 2, max(right - left, bottom - top)
+        return lambda i: flock.shimmer_at(tx[i] - cx, ty[i] - cy, now, longer)
 
     def _rest_look(self, look, points, flow, tb, now):
         """REST_LOOK on the loop's brightness tb: the dim rest with its flecks, and the quiet turn's glare."""
@@ -6746,11 +6756,10 @@ class Scene:
                     tb[i] *= 1 + glow * (QUIET_LIFT + QUIET_PEAK * pulse)
             if lit is not None:
                 self.replay_pulse(tb, lit, now, points, flow)
-            flock = self.flights.flock if self.flights is not None else None
-            if flock is not None and flock.hits and self.form == "loop":
+            if self.flights is not None and self.form == "loop":
                 # A thread's pulse landed: its shimmer runs both ways round the loop, brightness only (Familiars.shimmer).
-                shimmer, tau = flock.shimmer, 2 * math.pi
-                self._shimmer(tb, lambda i: shimmer((points[i][0] + flow) / tau % 1.0, now))
+                tau = 2 * math.pi
+                tb = self._shimmer(tb, lambda flock: lambda i: flock.shimmer((points[i][0] + flow) / tau % 1.0, now))
             return tx, ty, tb
         if name in SHAPE_MOTION:
             return self._shape_motion(name, points, now - self.form_at)
