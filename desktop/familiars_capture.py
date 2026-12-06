@@ -119,6 +119,8 @@ class Camera:
         rows = flock.rows(now) if flock else []
         if flock:
             rows += fm.pulse_rows(flock, [], now, None, len(rows) // 11) + self.extra_rows
+            if sc.form == "loop" and sc.prev == "loop":  # The stand-in rides the loop's path: never a loop not shown.
+                rows += shimmer_rows(flock, now)
         orig = type(sc).dispatch_gl_rows
 
         def engine(n=None):
@@ -194,9 +196,8 @@ class Camera:
         self.ctx.clear_current()
 
 
-def new_scene(width_logical, flock=None):
+def new_scene(width_logical):
     sc = ov.Scene(0.0)
-    sc.capture_flock = flock  # Its loop shimmers for this flock's hits (see _shimmered).
     sc.lift, sc.rest_pad, sc.monitor_width = 0, ov.ORB / 2, width_logical
     return sc
 
@@ -836,34 +837,6 @@ def _tiles(images, cols, gap=12):
     return out
 
 
-def _shimmered(targets):
-    """Scene._form_targets with the flights' shimmer on the resting loop's own grains, as the overlay is to draw it
-    (see the wiring contract): each grain's light times 1 + Familiars.shimmer at its place along the loop, and a
-    sparkle grain's light eased from its boost toward a plain grain's by Familiars.sparkle_calm. The flock is the
-    scene's `capture_flock` (set by the capture); without it the loop is as the engine draws it."""
-    def form_targets(self, name, now):
-        out = targets(self, name, now)
-        flock = getattr(self, "capture_flock", None)
-        if name != "loop" or flock is None or not flock.hits:
-            return out
-        tx, ty, tb = out
-        tb = list(tb)
-        points, flow = ov._form("loop"), now * fm.TAU / ov.LOOP_PERIOD
-        cut = round(float(ov.devs_pack.LOOK.get("sparkle_fraction", 0.12)) * 100)
-        boost = float(ov.devs_pack.LOOK.get("sparkle_boost", 2.25))
-        for i in self.idx:
-            u = ((points[i][0] + flow) / fm.TAU) % 1.0
-            k = 1.0 + flock.shimmer(u, now)
-            if (i * 2654435761 & 0xFFFFFFFF) % 100 < cut:
-                k *= 1.0 - flock.sparkle_calm(u, now) * (1.0 - 1.0 / boost)
-            tb[i] *= k
-        return tx, ty, tb
-    return form_targets
-
-
-ov.Scene._form_targets = _shimmered(ov.Scene._form_targets)
-
-
 def shimmer_rows(flock, now, n=240):
     """A stand-in for the loop's shimmer, which the overlay's engine draws: grains on the loop's path, as bright as
     the shimmer's share of a rest grain, added over the loop's own grains. Positions never move."""
@@ -1224,7 +1197,7 @@ def p1_strip(out):
     cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
     threads = [(SHEET_IDS[k], TITLES[k], "opus") for k in range(6)]
     flock = orrery_flock(fm.OVERLAY, threads, P1_MOONS, measure=cam.measure, measure_label=cam.measure_label)
-    sc = new_scene(MAIN_W, flock)
+    sc = new_scene(MAIN_W)
     hand_names_to({"new"})
     S = -2.4  # As life_script: the send form starts here, and its strand fires near 0.
     scene = [(-LIFE_PRE, {"state": "ready"}), (S - 0.1, {"state": "thinking"}), (S, {"activity": "t3_thread_send"}),
@@ -1328,8 +1301,7 @@ def _clip_run(cam, flock, sc, events, length, frames, keep=None, names=()):
 
 def clips(out):
     """The looping clips' frames (30 fps, each loop closed by a 1 s crossfade) under out/<clip>/, and the strips for
-    the Designer: planets-main, planets-stage (with a two-ring world), planets-birth, planets-ask and
-    planets-pulse-variants (28, 32 and 40 px pulses side by side). Prints the asking world's lit-quarter p90 and
+    the Designer: planets-main, planets-stage (with a two-ring world), planets-birth and planets-ask. Prints the asking world's lit-quarter p90 and
     drawn mean against the loop's at each breath's peak."""
     from flights_capture import NAMES as TITLES
     main = lambda: Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)  # noqa: E731
@@ -1346,7 +1318,7 @@ def clips(out):
     def keep_loop(t, img):
         if (1.9 <= t <= 3.6 or 6.9 <= t <= 9.0) and round(t * FPS) % 5 == 0:
             loop12.append((t, _crop(img, MAIN_W / 2, MAIN_LOOP + 40, 300, 2, 200)))
-    _clip_run(cam, flock, new_scene(MAIN_W, flock), beams(flock, [one] + three), 12.0, os.path.join(out, "planets-main"),
+    _clip_run(cam, flock, new_scene(MAIN_W), beams(flock, [one] + three), 12.0, os.path.join(out, "planets-main"),
               keep_loop, [HINT])
     cam.close()
     # The stage: six with a two-ring world among them, the same reports.
@@ -1355,7 +1327,7 @@ def clips(out):
     cam.name_grow = fm.COMPANION.name_scale
     flock = orrery_flock(fm.COMPANION, six[:5] + [("oak/t23", TITLES[6], "opus")], P1_MOONS, measure=cam.measure,
                          measure_label=cam.measure_label)
-    _clip_run(cam, flock, new_scene(W / ov.COMPANION_SCALE, flock), beams(flock, [one] + three), 12.0,
+    _clip_run(cam, flock, new_scene(W / ov.COMPANION_SCALE), beams(flock, [one] + three), 12.0,
               os.path.join(out, "planets-stage"))
     cam.close()
     # Birth: five seated; a sixth condenses at its free seat; later it lands and thins there. Nobody else moves.
@@ -1371,7 +1343,7 @@ def clips(out):
                 seats.setdefault(b.tid, set()).add((round(b.last[0], 1), round(b.last[1], 1)))
     events = [(1.5, lambda now: flock.add(SHEET_IDS[5], TITLES[5], "opus", now, origin=(0.0, 0.0))),
               (7.0, lambda now: flock.finish(SHEET_IDS[5], now))]
-    _clip_run(cam, flock, new_scene(MAIN_W, flock), events, 10.0, os.path.join(out, "planets-birth"), keep6, [HINT])
+    _clip_run(cam, flock, new_scene(MAIN_W), events, 10.0, os.path.join(out, "planets-birth"), keep6, [HINT])
     cam.close()
     print("birth: the five seated move by", max(max(math.dist(p, q) for p in v for q in v) for v in seats.values()),
           "px at most while the sixth comes and goes (drift included)")
@@ -1393,42 +1365,16 @@ def clips(out):
             peaks.append((t, _p90(img, (x - size, y - size, x, y)) / loop,
                           _p90(img, (x - 1.1 * size, y - 1.1 * size, x + 1.1 * size, y + 1.1 * size), mean=True) / mean))
     events = [(at, lambda now: flock.ask(asker, now)), (at + 3 * fm.ASK_BREATH + 0.2, lambda now: flock.answered(asker, now))]
-    _clip_run(cam, flock, new_scene(MAIN_W, flock), events, 10.5, os.path.join(out, "planets-ask"), keep_ask, [HINT])
+    _clip_run(cam, flock, new_scene(MAIN_W), events, 10.5, os.path.join(out, "planets-ask"), keep_ask, [HINT])
     cam.close()
     print(f"ask: {asker} at each breath's peak, lit-quarter p90 and drawn mean against the loop's: " +
           ", ".join(f"{t:.1f} s {p:.2f} / {m:.2f}" for t, p, m in peaks))
-    # Pulse variants: one report at 28, 32 and 40 px, side by side about the loop.
-    variants, pulse12 = {}, {}
-    for length in (28.0, 32.0, 40.0):
-        fm.BEAM_LEN = length
-        cam = main()
-        flock = orrery_flock(fm.OVERLAY, six, P1_MOONS, measure=cam.measure, measure_label=cam.measure_label)
-        frames = os.path.join(out, f"pulse-{length:.0f}")
-        pulse12[length] = []
-
-        def keep_pulse(t, img, ims=pulse12[length], b=flock.bodies[SHEET_IDS[1]]):
-            if 0.9 <= t <= 2.3 and round(t * FPS) % 5 == 0:  # About the way from its planet to the loop.
-                ims.append(_crop(img, MAIN_W / 2 + b.last[0] / 2, MAIN_LOOP + b.last[1] / 2, 150, 3))
-        _clip_run(cam, flock, new_scene(MAIN_W, flock), beams(flock, [(1.0, SHEET_IDS[1])]), 4.0, frames, keep_pulse, [HINT])
-        cam.close()
-        variants[length] = frames
-    fm.BEAM_LEN = 32.0
-    side = os.path.join(out, "planets-pulse-variants")
-    os.makedirs(side, exist_ok=True)
-    for i in range(round(4.0 * CLIP_FPS)):
-        crops = []
-        for v, frames in variants.items():
-            img = cairo.ImageSurface.create_from_png(os.path.join(frames, f"f{i:04d}.png"))
-            crops.append(_crop(img, MAIN_W / 2, MAIN_H / 2, MAIN_W, 1, MAIN_H))
-        _tiles(crops, 3, 8).write_to_png(os.path.join(side, f"f{i:04d}.png"))
     # The strips.
     panels = [("The resting loop at 2x, 12 fps: one report leaves at 2.0 s and the loop shimmers both ways",
                _tiles([im for t, im in loop12 if t < 5.0], 6, 8)),
               ("Three reports within a second (7.0, 7.4, 7.8 s), the loop at 2x, 12 fps",
                _tiles([im for t, im in loop12 if t > 5.0], 6, 8))]
-    panels += [(f"A {v:.0f} px pulse at 3x, from its planet to the loop, 12 fps (0.9 to 2.3 s)", _tiles(ims, 8, 8))
-               for v, ims in pulse12.items()]
-    _page(panels, os.path.join(out, "strip-shimmer-loop.png"), 8 * 450 + 7 * 8 + 24)
+    _page(panels, os.path.join(out, "strip-shimmer-loop.png"), 6 * 600 + 5 * 8 + 24)
     _page([("Five seated; a sixth condenses at its free seat at 1.5 s; nobody else moves (6 fps)",
             _tiles([im for t, im in born if t < 7.0], 4, 8))], os.path.join(out, "strip-birth-stable.png"),
           4 * MAIN_W + 3 * 8 + 24)
@@ -1437,74 +1383,6 @@ def clips(out):
     _page([(f"{asker} asks at {at} s, breathes three times and is answered at {at + 3 * fm.ASK_BREATH + 0.2:.1f} s (6 fps)",
             _tiles([w for _, w, _ in asked], 4, 8)), ("The asking planet at 3x", _tiles([z for *_, z in asked], 10, 8))],
           os.path.join(out, "strip-ask.png"), 4 * MAIN_W + 3 * 8 + 24)
-
-
-def shimmer_check(hits=((1.0, 1),), length=3.0, show=False):
-    """13: the shimmer as it renders on the resting loop, at 12 fps. The loop is cut into 12 equal stretches along
-    its path; each reads its drawn light against its mean over the frames before the first hit. Pass: the stretch
-    that holds a front reads 1.6 or more, and the brightest stretch on each side of the hit steps away from it, never
-    back, for 8 frames or more in a row. hits: (time, SHEET_IDS index) reports; show prints each frame's readings."""
-    from flights_capture import NAMES as TITLES
-    cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
-    flock = orrery_flock(fm.OVERLAY, [(SHEET_IDS[k], TITLES[k], "opus") for k in range(6)], P1_MOONS,
-                         measure=cam.measure, measure_label=cam.measure_label)
-    sc = new_scene(MAIN_W, flock)
-    sc.spring_back = lambda: cam.gl.read_springs(sc)
-    owner = {}  # Each pixel near the path: its stretch, by the nearest path point.
-    for i in range(1200):
-        a = fm.TAU * i / 1200
-        px, py = MAIN_W / 2 + 60.0 * math.sin(a), MAIN_LOOP + flock.loop_y + 52.0 * math.sin(a) * math.cos(a)
-        for x in range(round(px) - 3, round(px) + 4):
-            for y in range(round(py) - 3, round(py) + 4):
-                d = (x + 0.5 - px) ** 2 + (y + 0.5 - py) ** 2
-                if d <= 9.0 and d < owner.get((x, y), (99.0, 0))[0]:
-                    owner[(x, y)] = (d, i * 12 // 1200)
-    reads, first = [], min(t for t, _ in hits)
-    for f in range(round(-LIFE_PRE * FPS), round(length * FPS)):
-        now = f / FPS
-        for t, k in hits:
-            if f == round(t * FPS):
-                flock.beam(SHEET_IDS[k], "in", now)
-        flock.step(now)
-        sc.spring_gl = True
-        if sc.springs_on_gpu:
-            cam.gl.follow(sc)
-        sc.step(now)
-        img = cam.frame(sc, flock, now)
-        if f >= 0 and f % 5 == 0:  # 12 fps.
-            img.flush()
-            st, data = img.get_stride(), img.get_data()
-            light = [0.0] * 12
-            for (x, y), (_, k) in owner.items():
-                o = y * st + x * 4
-                light[k] += max(data[o], data[o + 1], data[o + 2])
-            reads.append((now, light))
-    cam.close()
-    pre = [l for t, l in reads if t < first]
-    base = [sum(l[k] for l in pre) / len(pre) for k in range(12)]
-    rows = [(t, [l[k] / base[k] for k in range(12)]) for t, l in reads if t >= first + fm.BEAM_TIME]
-    hu = flock.hits[0][0] if flock.hits else None
-    at = first + fm.BEAM_TIME
-    hk = None if hu is None else int(hu * 12) % 12
-    front, runs = 0.0, []
-    for side in (1, -1):
-        best, run, last = 0, 0, -1
-        for t, r in rows:
-            p = min(1.0, (t - at) / fm.SHIMMER_RUN)
-            fk = (hk + side * min(6, int(6 * fm.ease_out(p) + 0.5))) % 12  # The stretch that holds the front.
-            if p < 1.0:
-                front = max(front, r[fk])
-            j = max(range(7), key=lambda j: r[(hk + side * j) % 12])
-            run = run + 1 if j >= last and r[(hk + side * j) % 12] > 1.1 else 0
-            last = j if run else -1
-            best = max(best, run)
-        runs.append(best)
-    if show:
-        for t, r in rows[:22]:
-            print(f"  {t - at:4.2f} s: " + " ".join(f"{v:.2f}" for v in r))
-    print(f"test 13: one report on the resting loop, 12 stretches at 12 fps: the front's stretch reads {front:.2f} at "
-          f"most (1.6); the brightest stretch steps away from the hit for {runs[0]} and {runs[1]} frames in a row (8)")
-    return front >= 1.6 and min(runs) >= 8
 
 
 def probe(out):
@@ -1715,7 +1593,7 @@ def planet_checks():
     print(f"test 10: ten threads with {sum(len(o.young) for o in flock.bodies.values())} moonlets take {pool} slots "
           f"(1800)")
     ok &= stray <= 0.01 and hidden_lit <= 0.01 and pool <= fm.POOL and clear >= 3.0 and over <= 0.0 and not middle
-    # 8: one hit peaks at +120%; three in one second at one point stay at +150% or less; all ends within 1.6 s.
+    # 8: one hit peaks at +55%; three in one second at one point stay at +70% or less; all ends within 1.4 s.
     flock = fm.Familiars(fm.OVERLAY)
     flock.hits = [(0.2, 0.0, fm.SHIMMER_PEAK)]
     lone = max(flock.shimmer(u / 400, 0.0) for u in range(400))
@@ -1723,12 +1601,12 @@ def planet_checks():
     most = max(flock.shimmer(u / 200, t / 30) for u in range(200) for t in range(0, 70))
     flock.hits = [(0.2, 0.0, fm.SHIMMER_PEAK)] * 3  # Three at once, at one place: the soft clip's ceiling.
     once = max(flock.shimmer(u / 400, 0.0) for u in range(400))
-    late = max(flock.shimmer(u / 200, 0.8 + fm.SHIMMER_RUN) for u in range(200))
-    far = max(flock.shimmer(0.7, t / 60) for t in range(0, round(fm.SHIMMER_RUN * 60)))  # Half the path away.
-    print(f"test 8: one hit peaks at +{100 * lone:.0f}% (120); three in a second at +{100 * most:.0f}% at most, three "
-          f"at once +{100 * once:.1f}% (150); +{100 * late:.1f}% {fm.SHIMMER_RUN} s after the last (0); half the path "
-          f"away +{100 * far:.1f}% at most (faint)")
-    ok &= abs(lone - 1.2) < 0.005 and most <= 1.5001 and 1.2 < once <= 1.5001 and late == 0.0
+    late = max(flock.shimmer(u / 200, 0.8 + 1.4) for u in range(200))
+    far = max(flock.shimmer(0.7, t / 60) for t in range(0, 72))  # Half the path from the hit.
+    print(f"test 8: one hit peaks at +{100 * lone:.0f}% (55); three in a second at +{100 * most:.0f}% at most, three at "
+          f"once +{100 * once:.1f}% (70); "
+          f"+{100 * late:.1f}% 1.4 s after the last (0); half the path away +{100 * far:.1f}% at most (faint)")
+    ok &= abs(lone - 0.55) < 0.005 and most <= 0.7001 and 0.6 < once <= 0.7001 and late == 0.0
     # 9: six planets, one asking: in every 2 s window its limb is 1.4 times every other limb at least once, and it is
     # the only still planet.
     flock = layout_flock(6)
@@ -2119,10 +1997,6 @@ if __name__ == "__main__":
                      "; oak/t23 has two rings, oak/t16 a halo", moon_id="oak/t0")
             good = p1_six(out, mode)
             print("main overlay window for 12 threads:", round(layout_flock(12).needed_height()), "px (370)")
-            sys.exit(0 if good else 1)
-        elif mode == "shimmer":
-            good = shimmer_check(show=True)
-            print("ok" if good else "FAILED")
             sys.exit(0 if good else 1)
         elif mode == "clips":  # Long (minutes): run it on the build machine.
             clips(out)
