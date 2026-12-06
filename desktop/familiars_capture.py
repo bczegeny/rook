@@ -99,10 +99,13 @@ class Camera:
         fan's names and the Familiars' names in Filament lettering."""
         scale = self.SCALE
         names = [n + ("name",) for n in flock.names(now)] if flock else []
+        cuts = list(flock.name_cuts) if flock else []
         if flock:
             names += [n + ("landed",) for n in flock.landed_lines(now)]
             names += [n + ("label",) for n in flock.details(now)]
         names += [n + ("label",) for n in extra_names]
+        cuts += [None] * (len(names) - len(cuts))
+        names = [n[:4] + ((-1.0,) if cut is not None else n[4:5]) + n[5:] for n, cut in zip(names, cuts)]  # No reveal.
         reveal = []
         for name, x, top, a, t_r, anchor, kind in names:
             sprite, geo, sx, sy = self._name(name, x, top, anchor, kind)
@@ -145,11 +148,18 @@ class Camera:
             cr.restore()
         else:
             sc.draw_dispatch_overlay(cr, self.CX, self.CY, now)
-        for name, x, top, a, t_r, anchor, kind in names:
+        for (name, x, top, a, t_r, anchor, kind), cut in zip(names, cuts):
             sprite, geo, sx, sy = self._name(name, x, top, anchor, kind)
             px, py = self.CX + sx, self.CY + sy
             cr.set_source_surface(sprite, px, py)
-            if 0.0 <= t_r < ov.REVEAL_SECONDS:
+            if cut is not None:  # Cut at its room: it fades out over its last NAME_FADE px, with no ellipsis.
+                end = px + geo[0][0] + cut
+                fade = cairo.LinearGradient(end - fm.NAME_FADE, 0, end, 0)
+                fade.add_color_stop_rgba(0, 0, 0, 0, a)
+                fade.add_color_stop_rgba(1, 0, 0, 0, 0)
+                fade.set_extend(cairo.EXTEND_PAD)
+                cr.mask(fade)
+            elif 0.0 <= t_r < ov.REVEAL_SECONDS:
                 cr.mask(ov._reveal_mask(geo[0], t_r, ORIGIN[anchor], px, py, a))
             else:
                 cr.paint_with_alpha(a)
@@ -617,12 +627,11 @@ def room(n, seconds=8.0):
             gaps["hint"] = min(gaps["hint"], fm._gap((x, y, x, y), hint))
             gaps["above"] = min(gaps["above"], y - fm.LOOP_TOP)
         boxes = []
-        for name, x, top, a, _, _ in flock.names(now):
-            w = 5.0 * len(name)
-            box = (x - w, top, x + w, top + 8.0)
+        for name, x0, top, x1, a in shown_names(flock, now):
+            box = (x0, top, x1, top + 8.0)
             gaps["hint"] = min(gaps["hint"], fm._gap(box, hint))
             gaps["names"] = min([gaps["names"]] + [fm._gap(box, o) for o in boxes])
-            gaps["edge"] = min(gaps["edge"], 370.0 - abs(x) - w, foot - top - 8.0)
+            gaps["edge"] = min(gaps["edge"], 370.0 - max(-x0, x1), foot - top - 8.0)
             boxes.append(box)
     return gaps
 
@@ -658,10 +667,79 @@ def birth_room(seconds=4.0):
         x, y, _, size, _ = b.last
         top = y + b.low + fm.NAME_GAP
         r = fm.reach(b.plan) * size
-        if any(fm._gap(box, k) < 0.0 for box in ((x - b.name_half, top, x + b.name_half, top + 14.0),
+        x0, x1 = b.name_span(x)
+        if any(fm._gap(box, k) < 0.0 for box in ((x0, top, x1, top + 14.0),
                                                  (x - r, y - r, x + r, y + r)) for k in keep):
             leak = max([leak] + [a for name, _, _, a, _, _ in flock.names(now) if name == "Neon Review"])
     return gap, leak
+
+
+LONG = ("Landing Copy", "Voice takes for the install", "Live hover, companion mode, landing page",
+        ("Audit the seat solver against real thread titles, then the name rooms, the detail line and the landed "
+         "columns, at six, ten and twenty threads, on the main overlay and the stage, and report each finding with "
+         "its frame")[:200])
+
+
+def long_flock(stage, n, measure=None, short=False):
+    """n threads of LAYOUT on stage, named in turn with names of 12, 27, 40 and 200 characters (or LAYOUT's own short
+    names), each prefixed with its number so no two are the same."""
+    flock = layout_flock(n, stage, measure=measure)
+    for k, b in enumerate(flock.bodies.values()):
+        if not short:
+            b.name = f"{k} {LONG[k % 4]}"[:len(LONG[k % 4])]
+            b.name_half = flock.measure(b.name) / 2.0
+    return flock
+
+
+def long_room(stage, n, seconds=8.0):
+    """Over a run of n threads with long names: how many settled bodies ever lack a shown name, the most a shown name
+    passes its room by, the least gap from a shown name or a body's grain to the loop or the hint, the least gap
+    between shown names, and the most a body is pulled in from its seat beyond what short names give."""
+    st = stage
+    lx, ly = fm.LOOP_BOX
+    keep = [(-lx, -ly, lx, ly)] + ([(-st.hint[0], st.hint[1], st.hint[0], st.hint[2])] if st.hint else [])
+    worst = {"unnamed": 0, "over": -1e9, "loop": 1e9, "names": 1e9, "pull": 0.0}
+    pulls = []
+    for short in (False, True):
+        flock = long_flock(stage, n, short=short)
+        pull = 0.0
+        for f in range(-120, round(seconds * FPS)):
+            now = f / FPS
+            flock.step(now)
+            rows = flock.rows(now)
+            if f < 60:  # A second for the count's sizes and the names' fade to settle.
+                continue
+            for b in flock.bodies.values():
+                pull = max(pull, abs(b.way(now)[0]) - abs(b.last[0]))
+            if short:
+                continue
+            shown = shown_names(flock, now)
+            worst["unnamed"] = max(worst["unnamed"], n - sum(1 for *_, a in shown if a > 0.2))
+            boxes = []
+            for name, x0, top, x1, a in shown:
+                worst["over"] = max(worst["over"], x1 - x0 - st.name_room)
+                box = (x0, top, x1, top + 14.0 * st.name_scale)
+                worst["loop"] = min([worst["loop"]] + [fm._gap(box, k) for k in keep])
+                worst["names"] = min([worst["names"]] + [fm._gap(box, o) for o in boxes])
+                boxes.append(box)
+            for b in flock.bodies.values():  # Bodies and young: not the orbit's trace or an asking tether.
+                for slot, count in [(b.slot, len(b.grains))] + [(y.slot, len(y.grains)) for y in b.young if y.slot]:
+                    for i in fm.slot_range(slot, count):
+                        if rows[i * 11 + 2] > 0.02:
+                            worst["loop"] = min([worst["loop"]] + [fm._gap((rows[i * 11], rows[i * 11 + 1]) * 2, k)
+                                                                   for k in keep])
+        pulls.append(pull)
+    worst["pull"] = pulls[0] - pulls[1]
+    return worst
+
+
+def shown_names(flock, now):
+    """(name, left, top, right, alpha) for each name as it draws, cut at its room."""
+    out = []
+    for (name, x, top, a, _, _), cut in zip(flock.names(now), flock.name_cuts):
+        w = flock.measure(name)
+        out.append((name, x - w / 2.0, top, x - w / 2.0 + (w if cut is None else cut), a))
+    return out
 
 
 def newborn(stage, n, way, measure=None):
@@ -705,10 +783,8 @@ def newborn_room(stage, n, way, seconds=3.5):
                                                                      if y.slot is not None]:
                         if (other := box(slot, count)):
                             body = min(body, fm._gap(mine, other))
-        shown = flock.names(now)
         ns = flock.stage.name_scale
-        boxes = {name: (x - flock.measure(name) / 2, top, x + flock.measure(name) / 2, top + 14.0 * ns)
-                 for name, x, top, a, _, _ in shown if a > 0.01}
+        boxes = {name: (x0, top, x1, top + 14.0 * ns) for name, x0, top, x1, a in shown_names(flock, now) if a > 0.01}
         if "Newborn" in boxes:
             names = min([names] + [fm._gap(boxes["Newborn"], v) for k, v in boxes.items() if k != "Newborn"])
     return body, names, b.route is None
@@ -762,9 +838,8 @@ def landed_room(n=20, seconds=120.0):
         for i, a in enumerate(boxes):
             worst = min([worst] + [fm._gap(a, b) for b in boxes[i + 1:]])
         others = []
-        for name, x, top, a, _, _ in flock.names(now):
-            w = flock.measure(name) / 2.0
-            others.append((x - w, top, x + w, top + 14.0 * ns))
+        for name, x0, top, x1, a in shown_names(flock, now):
+            others.append((x0, top, x1, top + 14.0 * ns))
         for text, x, yy, _, _, anchor in flock.details(now):
             w = flock.measure_label(text)
             x0 = x - w if anchor == "r" else x if anchor == "l" else x - w / 2.0
@@ -974,6 +1049,36 @@ def v5(out):
                 _tiles(frames, 2))], os.path.join(out, f"v5-birth-{name}.png"), 2 * frames[0].get_width() + 36)
 
 
+NAMED = ("Audit the seat solver against real thread titles, then the name rooms, the detail line and the landed "
+         "columns, at six, ten and twenty threads, on the main overlay and the stage, and report each finding")[:200], \
+    "Live hover, companion mode, landing page", "Voice takes for the install", "Installer suites from a tagless clone", \
+    "Seat solver at twenty seats", "Night volume and the restart report"
+
+
+def v5_names(out):
+    """The v5 name stills: six threads with names of 27 to 40 characters and one of 200, that one hovered, on the main
+    overlay and the stage."""
+    W, H = ov.COMPANION_STAGE
+    for name, stage, size in (("main", fm.OVERLAY, MAIN_W), ("stage", fm.COMPANION, W)):
+        if stage is fm.OVERLAY:
+            cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+        else:
+            cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
+            cam.name_grow = fm.COMPANION.name_scale
+        flock = layout_flock(6, stage, measure=cam.measure)
+        flock.measure_label = cam.measure_label
+        for b, text in zip(flock.bodies.values(), NAMED):
+            b.name, b.name_half = text, cam.measure(text) / 2.0
+        flock.detail("t0", model="claude-opus-5-5", doing="Reading the seat solver", since=-260.0)
+        img = _settle(cam, flock, new_scene(size / (1.0 if stage is fm.OVERLAY else ov.COMPANION_SCALE)), 4.0,
+                      hover="t0", hover_at=2.0)
+        cam.close()
+        lengths = ", ".join(str(len(t)) for t in NAMED)
+        _page([(f"Names of {lengths} characters, cut at their rooms; the longest hovered", img)],
+              os.path.join(out, f"v5-names-{name}.png"),
+              img.get_width() + 24)
+
+
 def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
@@ -1057,6 +1162,14 @@ def check(timed=True):
     print(f"births: least gap from a newborn's unfurled body to another body or young {worst[0]:.1f} px, from its "
           f"shown name to another name {worst[1]:.1f} px")
     ok &= worst[0] > 0.0 and worst[1] > 0.0
+    for stage in (fm.OVERLAY, fm.COMPANION):
+        for n in (6, 10):
+            w = long_room(stage, n)
+            print(f"long names on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads: "
+                  f"{w['unnamed']} settled bodies without a name; a name passes its room by {w['over']:.1f} px at most; "
+                  f"least gap to the loop or the hint {w['loop']:.1f} px; between names {w['names']:.1f} px; "
+                  f"pulled in {w['pull']:.1f} px more than with short names")
+            ok &= w["unnamed"] == 0 and w["over"] <= 0.01 and w["loop"] > 0.0 and w["names"] > 0.0 and w["pull"] <= 0.5
     gap, leak = birth_room()
     print(f"birth round the loop: least gap from the new body to the loop's box {gap:.0f} px (20); its name shows "
           f"{leak:.2f} at most while it meets the loop or the hint (0)")
@@ -1147,6 +1260,8 @@ if __name__ == "__main__":
             v4(out)
         elif mode == "v5":
             v5(out)
+        elif mode == "v5-names":
+            v5_names(out)
         elif mode == "young":
             young_still(out)
         elif mode == "landed":
