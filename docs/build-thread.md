@@ -22,6 +22,23 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
 - When `work update` says two entries share the name, run it again with the number it lists for yours.
 - Name the work in plain words. Never write a work number in a note or a tell.
 
+## Checks and the 2-minute rule
+
+- All the checks that get a change live must finish in under 2 minutes (120 seconds). This cap is permanent.
+  `scripts/release-checks` fails any run over 120 seconds.
+- A new check that pushes the total past 2 minutes is not added as it is. First prune or speed up older or
+  lower-value checks.
+- For routine work on `dev`, compile the changed files and run only the one or two named checks for the touched module:
+  `scripts/release-checks <name>`. This takes seconds, not minutes.
+- Then get one final Neon Reviewer review. Fix real blockers, not nitpicks, and avoid review loops of many rounds.
+- Run Every State (TLA+) only when you change a risky state machine or concurrency.
+- Then merge into `dev` and put the change live, so the owner sees it quickly.
+- A trivial change takes the fast track and skips Neon Reviewer. Trivial means data, copy, docs, a phonetic spelling,
+  or a one-line default, with no change to control flow, behavior, timing, concurrency or security. Write
+  `Fast track` in the commit message and the report.
+- The full `scripts/release-checks` run, `scripts/parity.py` and the installer suites belong to a release (`dev` into
+  `main`) only, never to a routine merge into `dev`.
+
 ## Tidy up after a merge
 
 The owner set this as standard practice. Once your branch is reviewed, merged into `dev` and live:
