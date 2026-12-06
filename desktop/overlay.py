@@ -5038,6 +5038,7 @@ class DispatchState:
 FLIGHT_STATES = ("working", "asking", "landed")
 FLIGHT_VIEWS = ("hover", "always", "off")
 FLIGHT_NAME_ORIGIN = {"c": "centre", "l": "left", "r": "right"}  # Where a name's reveal spreads from, by its anchor.
+FLIGHT_MARGIN = 24.0  # How far inside a stage's edge the Familiars model keeps every body and name.
 
 
 def _flight_seconds(value):
@@ -5104,6 +5105,7 @@ class FlightsState:
         self.out = self.give = 0.0  # The same, eased.
         self.spots = []  # This frame's names and lines: (text, x, top, alpha, reveal s, anchor, grow, kind), loop-relative.
         self.boxes = []  # (id, x, y, w, h) of each body the pointer may rest on, loop-relative, while names show.
+        self.edge = None  # Half the room names have about the loop: the stage's half width less its margin.
         self.last = None
         self._geometry = {}
 
@@ -5376,12 +5378,26 @@ class FlightsState:
         if fade <= 0.004:
             return self.spots
         flock, grow = self.flock, self.flock.stage.name_scale
+        self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
         lines = [(n, "name") for n in flock.names(now)] + [(n, "label") for n in flock.details(now)] + [
             (n, "label") for n in flock.landed_lines(now)]
         for (text, x, top, a, t_r, anchor), kind in lines:
-            if a * fade > 0.004:  # Only the pack's lettering has a dust reveal.
-                self.spots.append((_cased(text, kind), x, top, a * fade, t_r if LETTERING else -1.0, anchor, grow, kind))
+            if a * fade > 0.004:
+                text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
+                if self.edge is not None:
+                    geo = self.geometry(text, grow, kind)
+                    left = self.corner(geo, x, top, anchor)[0] + geo[0][0]
+                    if left < -self.edge:  # Wider than the stage: it starts at the margin, and its tail fades (tail).
+                        x, t_r = x - self.edge - left, -1.0
+                self.spots.append((text, x, top, a * fade, t_r, anchor, grow, kind))
         return self.spots
+
+    def tail(self, geometry, sx):
+        """Where a line too wide for the stage fades out, (from x, to x) about the loop, or None: over the margin
+        before the stage's edge, so the line ends inside it with no ellipsis."""
+        if self.edge is None or sx + geometry[0][0] + geometry[0][2] <= self.edge + 0.5:
+            return None
+        return self.edge - FLIGHT_MARGIN, self.edge
 
 
 class Scene:
@@ -12613,21 +12629,27 @@ class Overlay(Gtk.Application):
             geo = flights.geometry(text, grow, kind)
             sx, sy = flights.corner(geo, x, top, anchor)
             x0, y0 = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale  # On whole device pixels.
-            if 0.0 <= t_r < REVEAL_SECONDS:
-                ix, _, iw, _ = geo[0]
+            ix, _, iw, _ = geo[0]
+            tail = flights.tail(geo, sx)
+            mask = None  # (from x, to x, [(offset, alpha)]): the reveal, or the tail of a line too wide for the stage.
+            if tail is not None:
+                mask = (cx + tail[0], cx + tail[1], [(0.0, 1.0), (1.0, 0.0)])
+            elif 0.0 <= t_r < REVEAL_SECONDS:
+                mask = (x0 + ix, x0 + ix + iw, _reveal_stops(t_r, FLIGHT_NAME_ORIGIN[anchor]))
+            if mask is not None:
                 stops = []
-                for p, a in _reveal_stops(t_r, FLIGHT_NAME_ORIGIN[anchor]):
+                for p, a in mask[2]:
                     stop = Gsk.ColorStop()
                     stop.offset, stop.color = p, Gdk.RGBA(red=1.0, green=1.0, blue=1.0, alpha=a)
                     stops.append(stop)
                 snap.push_mask(Gsk.MaskMode.ALPHA)
-                snap.append_linear_gradient(Graphene.Rect().init(x0, y0, tw, th), Graphene.Point().init(x0 + ix, y0),
-                                            Graphene.Point().init(x0 + ix + iw, y0), stops)
+                snap.append_linear_gradient(Graphene.Rect().init(x0, y0, tw, th), Graphene.Point().init(mask[0], y0),
+                                            Graphene.Point().init(mask[1], y0), stops)
                 snap.pop()
             snap.push_opacity(min(1.0, alpha))
             snap.append_texture(texture, Graphene.Rect().init(x0, y0, tw, th))
             snap.pop()
-            if 0.0 <= t_r < REVEAL_SECONDS:
+            if mask is not None:
                 snap.pop()
 
     def _append_labels(self, snap, w, h, scale):

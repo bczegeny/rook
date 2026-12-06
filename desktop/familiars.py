@@ -368,7 +368,10 @@ def _birth_order(plan, grains):
 
 
 def _soft_limit(v, lo, hi, w=16.0):
-    """v kept inside lo to hi. It eases in over the last w, so a body pushed inward never kinks its path."""
+    """v kept inside lo to hi. It eases in over the last w, so a body pushed inward never kinks its path. With no
+    room between them, the middle."""
+    if lo >= hi:
+        return (lo + hi) / 2.0
     if v > hi - w:
         v = hi - w * exp(-(v - hi + w) / w)
     if v < lo + w:
@@ -750,7 +753,7 @@ class Body:
             # The orbit gives way at the stage's edge, never the name: the body and its name stay 24 px inside.
             hw, top, bottom = st.box
             r = reach(self.plan) * size
-            side = hw - 24.0 - max(r, self.name_half)
+            side = max(0.0, hw - 24.0 - max(r, self.name_half))
             x = _soft_limit(x, -side, side)
             y = _soft_limit(y, top + 24.0 + r, bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale)
         return x, y, z, size

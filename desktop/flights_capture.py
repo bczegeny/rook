@@ -116,7 +116,12 @@ class Camera:
             sx, sy = fl.corner(geo, x, top, anchor)
             px, py = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale
             cr.set_source_surface(sprite, px, py)  # The sprite carries its own device scale.
-            if 0.0 <= t_r < ov.REVEAL_SECONDS:
+            if (tail := fl.tail(geo, sx)) is not None:  # A line too wide for the stage fades out at its margin.
+                fade = cairo.LinearGradient(cx + tail[0], 0, cx + tail[1], 0)
+                fade.add_color_stop_rgba(0, 0, 0, 0, alpha)
+                fade.add_color_stop_rgba(1, 0, 0, 0, 0)
+                cr.mask(fade)
+            elif 0.0 <= t_r < ov.REVEAL_SECONDS:
                 cr.mask(ov._reveal_mask(geo[0], t_r, ov.FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
             else:
                 cr.paint_with_alpha(alpha)
@@ -494,7 +499,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache, check_long_name):
         case()
     print("flights: ok")
 
@@ -565,6 +570,25 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+
+
+def check_long_name():
+    """A 200 character name keeps its body inside the stage, starts at the margin, and fades its tail before the
+    other edge."""
+    for staged in (False, True):
+        sc, clock, run = live(ids=(), staged=staged)
+        long = dict(flight(0), name=" ".join(["Long"] * 40))
+        feed(sc, {"flights": [long, flight(1)]}, clock.t)
+        opened(sc, clock, run)
+        fl = sc.flights
+        hw = fl.flock.stage.box[0]
+        b = fl.flock.bodies["oak/t0"]
+        assert abs(b.last[0]) <= hw - ov.FLIGHT_MARGIN, "its body stays inside"
+        assert all(abs(box[1]) <= hw and abs(box[1] + box[3]) <= hw for box in fl.boxes), "and so does its box"
+        name = next(s for s in fl.spots if s[0].startswith("LONG LONG") or s[0].startswith("Long Long"))
+        geo = fl.geometry(name[0], name[6], name[7])
+        sx = fl.corner(geo, name[1], name[2], name[5])[0]
+        assert abs(sx + geo[0][0] + fl.edge) < 1.0 and fl.tail(geo, sx) == (fl.edge - ov.FLIGHT_MARGIN, fl.edge)
 
 
 def check_name_cache():
