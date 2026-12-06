@@ -654,7 +654,7 @@ FIL = 36  # Grains in an asking filament.
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Young:
-    __slots__ = ("cid", "born", "gone", "angle", "speed", "slot", "grains", "hair", "seed")
+    __slots__ = ("cid", "born", "gone", "angle", "speed", "slot", "grains", "hair", "nh", "seed")
 
     def __init__(self, cid, born, k, seed):
         self.cid, self.born, self.gone, self.seed = cid, born, None, seed
@@ -662,6 +662,7 @@ class Young:
         self.angle = None  # Its place on its parent's upper arc, from straight up; step() eases it to its share.
         self.speed = (0.5 + 0.18 * r.random()) * (1 if k % 2 == 0 else -1)
         self.slot = self.hair = None
+        self.nh = 0  # Its hair's grains: the budget's count when it took its slots.
         self.grains = None
 
 
@@ -1024,13 +1025,16 @@ class Familiars:
         self._free_old(now)
         nb, ny, nh = self.nb, self.ny, self.nh
         for b in self.bodies.values():  # A body not yet drawn has not been seen: it takes the count at once.
-            if b.last is None and b.slot is not None and len(b.grains) != nb:
+            if (b.last is None and b.slot is not None and len(b.grains) != nb
+                    and self.pool.room() + len(b.grains) >= nb):
                 self.pool.free(b.slot)
                 b.grains = build(b.plan, nb)
                 b.slot = self._take(nb)
         if not any(b.old is not None for b in self.bodies.values()):
             for b in self.bodies.values():
                 if b.finish_at is None and b.slot is not None and (len(b.grains) > nb or len(b.grains) < 0.8 * nb):
+                    if self.pool.room() + len(b.grains) < nb:
+                        continue  # No room to change it yet: it keeps its slots.
                     if self.pool.room() >= nb:
                         b.old = (b.slot, b.grains, now)
                     else:  # ponytail: no room even for one crossfade (past the budget's floor); it swaps at once.
@@ -1038,11 +1042,15 @@ class Familiars:
                     b.grains = build(b.plan, nb)
                     b.slot = self._take(nb)
                     break
+        for b in self.bodies.values():  # A body that met a full pool takes its slots once there is room.
+            if b.slot is None and b.finish_at is None and self.pool.room() >= nb:
+                b.grains = build(b.plan, nb)
+                b.slot = self._take(nb)
         for b in self.bodies.values():
             for y in b.young:
                 if y.slot is None and y.gone is None and self.pool.room() >= ny + nh:
                     y.grains = build(b.plan, ny, young=True)
-                    y.slot, y.hair = self._take(ny), self._take(nh)
+                    y.slot, y.hair, y.nh = self._take(ny), self._take(nh), nh
                     y.born = max(y.born, now)  # A young that waited for room buds now, not all at once.
 
     def _take(self, n):
@@ -1131,6 +1139,7 @@ class Familiars:
             self.pool.free(b.old[0])
         del self.bodies[b.tid]
         self.order.remove(b.tid)
+        self._rebudget(self.last_t or 0.0)  # Its room goes to the others, and to any body still waiting for slots.
 
     def _trace(self, now):
         """The orbit's whisper-thin trace: sparse static grains on the ellipse, brighter in front, flowing slowly the
@@ -1403,7 +1412,7 @@ class Familiars:
                 fade = smooth(t / 0.25) if home == 0.0 else 1.0 - smooth((now - yg.gone - 0.75) / 0.3)
                 pts[n + 2] *= fade * (0.35 + 0.65 * kk)
         out.append((yg.slot, pts))
-        nh = 10
+        nh = yg.nh
         hair = []
         sway = -0.22 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - ask)
         up = -1.0 if ux > 0 else 1.0  # Its perpendicular that points up the screen.
@@ -1649,10 +1658,12 @@ def fold(flock, rows, now, k):
         for yg in b.young:
             if yg.slot is not None:
                 spans.append((yg.slot, [0.55 + 0.35 * o for o in _birth_order(b.plan, yg.grains)]))
-                spans.append((yg.hair, [0.5 + 0.04 * i for i in range(len(yg.grains) and 10)]))
+                spans.append((yg.hair, [0.5 + 0.04 * i for i in range(yg.nh)]))
         if b.fil is not None:
             spans.append((b.fil[0], [0.4 + 0.5 * i / b.fil[1] for i in range(b.fil[1])]))
         for slot, orders in spans:
+            if slot is None:  # It waits for room: nothing of it is drawn.
+                continue
             for i, o in zip(slot_range(slot, len(orders)), orders):
                 n = i * 11
                 if n + 11 > len(rows):

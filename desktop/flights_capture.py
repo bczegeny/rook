@@ -492,7 +492,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool):
         case()
     print("flights: ok")
 
@@ -526,6 +526,43 @@ def rects(sc, stage=None):
                                  in_game=False, details="", answer_open=False, caption_area=widget,
                                  _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
     return ov.Overlay._input_rects(stub)
+
+
+def check_pool():
+    """Past 30 bodies and young each hair holds the budget's grains, rows keep every slot in place, a fold touches
+    only its own slots, a full pool leaves a body waiting with no fault, and drops give every waiting body its slots."""
+    flock, clock = fm.Familiars(fm.OVERLAY), types.SimpleNamespace(t=0.0)
+
+    def frames(n):
+        rows = []
+        for _ in range(n):
+            clock.t += 1 / FPS
+            flock.step(clock.t)
+            rows = flock.rows(clock.t)
+            assert len(rows) in (0, fm.POOL * 11), "rows keep every slot in place"
+        return rows
+    for k in range(12):
+        flock.add(f"p{k}", f"Pool {k}", "bell", clock.t)
+    for k in range(12):
+        for c in range(2):
+            flock.spawn(f"p{k}", f"p{k}c{c}", clock.t)
+    rows = frames(30)
+    young = [y for b in flock.bodies.values() for y in b.young]
+    held = dict(flock.pool.used)
+    assert len(young) == 24 and all(y.slot is not None and (held[y.hair] if isinstance(y.hair, int) else sum(
+        n for _, n in y.hair)) == y.nh for y in young) and min(y.nh for y in young) < 10, "each hair fills its slots"
+    fm.fold(flock, rows, clock.t, 0.5)
+    assert len(rows) == fm.POOL * 11
+    k = 12
+    while all(b.slot is not None for b in flock.bodies.values()):
+        flock.add(f"p{k}", f"Pool {k}", "bell", clock.t)
+        k += 1
+    rows = frames(3)
+    fm.fold(flock, rows, clock.t, 0.5)  # A body with no slot folds with no fault.
+    for tid in list(flock.bodies)[:k - 12]:
+        fm.drop_now(flock, tid)
+    frames(3)
+    assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
 
 
 def check_give_way():
