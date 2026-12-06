@@ -886,18 +886,20 @@ class Body:
             y = _soft_limit(y, top + 24.0 + r, foot)
         return x, y, z, size
 
-    def name_span(self, x):
+    def name_span(self, x, half=None):
         """Where its name draws (left, right) under its body at x: centred, or slid to stay inside its room's stretch
-        (24 px inside the stage's edge, and clear of the loop and its neighbours on an orbit)."""
+        (24 px inside the stage's edge, and clear of the loop and its neighbours on an orbit). half: another text's
+        half width (a changed text's outgoing one), else its own."""
+        half = self.half if half is None else half
         lo, hi = self.span
-        if hi - lo < 2.0 * self.half:  # Its stretch is narrower than its name for now: centred, inside the stage.
-            x0 = (x if self.stage.rings else (lo + hi) / 2.0) - self.half
+        if hi - lo < 2.0 * half:  # Its stretch is narrower than its name for now: centred, inside the stage.
+            x0 = (x if self.stage.rings else (lo + hi) / 2.0) - half
         else:
-            x0 = max(lo, min(hi - 2.0 * self.half, x - self.half))
+            x0 = max(lo, min(hi - 2.0 * half, x - half))
         if self.stage.box is not None:
             edge = self.stage.box[0] - 24.0
-            x0 = max(-edge, min(edge - 2.0 * self.half, x0))
-        return x0, x0 + 2.0 * self.half
+            x0 = max(-edge, min(edge - 2.0 * half, x0))
+        return x0, x0 + 2.0 * half
 
     def size(self, z, unfurl=1.0):
         """Its size in px per unit of its radius at depth z."""
@@ -1108,7 +1110,12 @@ class Familiars:
         if st.box is None:
             return None
         hw, top, bottom = st.box
-        feet = [st._bottoms[b.seat_k] + EDGE_CLEAR for b in self.bodies.values() if b.seat_k is not None and st.rings]
+        feet = []
+        for b in self.bodies.values() if st.rings else ():
+            if b.finish_at is None and b.seat_k is not None:
+                feet.append(st._bottoms[b.seat_k] + EDGE_CLEAR)  # Seated for the count now (see _respace).
+            elif b.xy is not None:  # Unwinding: its seat may be from an earlier room, so its own place holds the window.
+                feet.append(b.xy[1] + b.low + NAME_GAP + 10.0 + EDGE_CLEAR)
         return max([bottom] + feet) - top
 
     def placed(self, now):
@@ -1318,7 +1325,7 @@ class Familiars:
             b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
             # Hovered, a cut name gives way to its detail, which starts with the whole name; while the detail finds no
             # clear place, the cut name stays.
-            want = 1.0 if self.hovered == b.tid and b.shown != b.name and b.told else 0.0
+            want = 1.0 if self.hovered == b.tid and (b.shown != b.name or b.cut is not None) and b.told else 0.0
             b.swap += max(-dt / 0.15, min(dt / 0.15, want - b.swap))
             want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
@@ -1345,7 +1352,7 @@ class Familiars:
         edge = st.box[0] - 24.0 if st.box is not None else 1e9
         full = {b: self.measure(b.name) for b in self.bodies.values()}
         key = (tuple((b.tid, b.name, b.seat_k, round(full[b], 1)) for b in self.bodies.values() if b.finish_at is None),
-               tuple(fid for fid, line in self.landed.items() if line.gone is None), st.name_room)
+               tuple(fid for fid, line in self.landed.items() if line.gone is None), st.name_room, self._give_want)
         if key != self._rooms_key:
             self._rooms_key = key
             self._rooms(full)
@@ -1433,7 +1440,9 @@ class Familiars:
         wide (it fades over its last NAME_FADE px)."""
         if full <= wide:
             return name, None
-        words = name.split(" ")
+        words = name.split()
+        if not words:
+            return name, None
         if self.measure(words[0]) > wide:
             return words[0], wide
         n = 1
@@ -1941,8 +1950,7 @@ class Familiars:
             k = 1.0 if b.was is None else smooth((now - b.was_at) / 0.4)  # A changed text cross-fades.
             if k < 1.0:
                 text, half, cut = b.was
-                lo, hi = b.span
-                x0 = max(lo, min(hi - 2.0 * half, x - half))
+                x0, _ = b.name_span(x, half)
                 if a * (1.0 - k) > 0.01:
                     out.append((text, x0 + (half if cut is None else self.measure(text) / 2.0), y + b.low + NAME_GAP,
                                 a * (1.0 - k), -1.0, "c"))
@@ -2124,7 +2132,7 @@ class Familiars:
         st = self.stage
         ns = st.name_scale
         x, y = b.last[0], b.last[1]
-        cut = b.shown != b.name
+        cut = b.shown != b.name or b.cut is not None
         top = y + b.low + NAME_GAP + (0.0 if cut else 16.0 * ns)  # A cut name's detail takes its place, whole.
         young = sum(1 for yg in b.young if yg.gone is None)
         words = [w for w in (model_label(b.model), _ago(now - b.since, short=True),
@@ -2164,16 +2172,24 @@ class Familiars:
                            2.0 * (edge - abs(at)))
         measure = self.measure_label
         joined = lambda ws: measure(" \u00b7 ".join(ws))
-        head = b.name.split(" ") if cut else []  # A cut name shows whole, first.
+        head = b.name.split() if cut else []  # A cut name shows whole, first.
+        headings = {}
 
         most = 2
 
         def heading(wide):
             """The whole name in at most `most` lines, balanced, no wider than wide (or its widest word), dropping words
             from its end until it fits, but never fewer than its shown text has (else nothing, and the name stays)."""
+            key = (round(wide, 1), most)
+            if key in headings:
+                return headings[key]
             ws = list(head)
+            if len(ws) == 1 and measure(ws[0]) > wide:  # One word wider than its room: broken by letters, the one case.
+                headings[key] = _letters(ws[0], min(wide, 2.0 * edge), measure, most)
+                return headings[key]
+            headings[key] = []
             wide = min(2.0 * edge, max([wide] + [measure(w) for w in ws]))  # No word of it cut by letters (fit checks).
-            while len(ws) >= len(b.shown.split(" ")):
+            while len(ws) >= len(b.shown.split()):
                 got = _wrap([" ".join(ws)], wide, measure, most)
                 if got and len(got) > 1:  # Balanced: the narrowest width that keeps its line count, so no word is alone.
                     lo, hi = min(wide, max(measure(w) for w in ws)), wide
@@ -2183,6 +2199,7 @@ class Familiars:
                             mid, hi)
                     got = _wrap([" ".join(ws)], hi, measure, most)
                 if got:
+                    headings[key] = got
                     return got
                 ws.pop()
             return []
@@ -2240,6 +2257,21 @@ class Familiars:
 
 
 DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
+
+
+def _letters(word, room, measure, most):
+    """One word in at most `most` lines no wider than room, broken between letters; [] if it needs more."""
+    lines, rest = [], word
+    while rest and len(lines) < most:
+        lo, hi = 0, len(rest)
+        while lo < hi:  # The longest start of the rest that fits.
+            mid = (lo + hi + 1) // 2
+            lo, hi = (mid, hi) if measure(rest[:mid]) <= room else (lo, mid - 1)
+        if not lo:
+            return []
+        lines.append(rest[:lo])
+        rest = rest[lo:]
+    return [] if rest else lines
 
 
 def _wrap(words, room, measure, most=2):
