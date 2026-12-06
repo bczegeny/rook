@@ -569,6 +569,15 @@ def check():
         getattr(flock, what)("a", at)
     print(f"ask again: asking {peaks[1]:.2f} before the answer, {peaks[3]:.2f} before the second answer")
     ok &= peaks[1] > 0.99 and peaks[3] > 0.99
+    # An agent kind with no model picks its family by its own name, camel case and all.
+    kinds = {("claudeAgent", None): "bell", ("codex", None): "star", ("codexAgent", None): "star",
+             ("antigravity", None): "whorl", ("antigravityAgent", None): "whorl", ("piAgent", None): "pod",
+             ("herdr", None): "pod", ("pi", "claude-opus-5-5"): "bell", ("antigravity", "claude-sonnet-5-5"): "bell",
+             ("claudeAgent", "gpt-6.2-sol"): "star", ("someAgent", None): "pod"}
+    wrong = {k: fm.family_of(*k) for k, want in kinds.items() if fm.family_of(*k) != want}
+    print(f"families: {len(kinds) - len(wrong)} of {len(kinds)} agent and model pairs right" +
+          (f"; wrong: {wrong}" if wrong else ""))
+    ok &= not wrong
     fams = ["opus", "neon", "sol", "herdr", "pi"]
     for stage, n in ((fm.OVERLAY, 0), (fm.OVERLAY, 3), (fm.OVERLAY, 6), (fm.OVERLAY, 10), (fm.COMPANION, 10),
                      (fm.ALWAYS, 10)):

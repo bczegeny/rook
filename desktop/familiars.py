@@ -49,10 +49,15 @@ FAMILIES = (
 )
 
 
+def _words(text):
+    """A name's lower-case words, split at camel case too: "claudeAgent" is "claude" and "agent"."""
+    return set(re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text or "").lower()))
+
+
 def plan_for(model):
     """The body plan for a thread's model or agent name, as FAMILIES maps it: "claude-opus-5-5" is the Bell, a
     Gemini or Antigravity model the Whorl, a Codex or GPT model the Star, and Herdr, Pi or anything unknown the Pod."""
-    words = set(re.split(r"[^a-z0-9]+", (model or "").lower()))
+    words = _words(model)
     for plan, names in FAMILIES:
         if words.intersection(names):
             return plan
@@ -1425,7 +1430,7 @@ def family_of(agent, model):
     Antigravity can run a Claude model."""
     for text in (model, agent):
         plan = plan_for(text)
-        if plan != "pod" or set(re.split(r"[^a-z0-9]+", (text or "").lower())) & {"herdr", "pi"}:
+        if plan != "pod" or _words(text) & {"herdr", "pi"}:
             return plan
     return "pod"
 
