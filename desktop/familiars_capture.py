@@ -865,7 +865,7 @@ def v4(out):
     cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
     flock = layout_flock(6, measure=cam.measure)
     flock.measure_label = cam.measure_label
-    flock.detail("t0", model="claude-opus-5-5", doing="Writing the landing copy for the new release page",
+    flock.detail("t0", model="claude-opus-5-5", doing="Writing the landing copy",
                  since=-260.0)
     img = _settle(cam, flock, new_scene(MAIN_W), 4.0, hover="t0", hover_at=2.0)
     cam.close()
