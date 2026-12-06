@@ -13845,7 +13845,8 @@ class Overlay(Gtk.Application):
         return (base_left, self.top) != self.home_xy
 
     def _carry_begin(self, _gesture, x, y):
-        fl, at = self.scene.flights, self._flights_at(x, y)
+        fl = self.scene.flights
+        at = self._flights_at(x, y) if fl is not None and fl.boxes else None
         if (fl is not None and at is not None and not self._on_loop(x, y)
                 and any(bx <= at[0] <= bx + bw and by <= at[1] <= by + bh for _, bx, by, bw, bh in fl.boxes)):
             self.carry = None  # A press on a flight's body moves nothing: only the loop carries Rook.
