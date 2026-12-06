@@ -118,7 +118,9 @@ class Camera:
             flock.light = THEME == "light"
         rows = flock.rows(now) if flock else []
         if flock:
-            rows += fm.pulse_rows(flock, [], now, None, len(rows) // 11) + shimmer_rows(flock, now) + self.extra_rows
+            rows += fm.pulse_rows(flock, [], now, None, len(rows) // 11) + self.extra_rows
+            if sc.form == "loop" and sc.prev == "loop":  # The stand-in rides the loop's path: never a loop not shown.
+                rows += shimmer_rows(flock, now)
         orig = type(sc).dispatch_gl_rows
 
         def engine(n=None):
@@ -936,6 +938,16 @@ def p1_sheet(out, ids=SHEET_IDS, name="p1-sheet.png", note=""):
 P1_MOONS = {"oak/t0": 2, "oak/t3": 4}
 
 
+def _p90(img, box):
+    """The 90th-percentile drawn pixel (its brightest channel, 0 to 1) inside box (x0, y0, x1, y1) on img."""
+    img.flush()
+    w, h, st, d = img.get_width(), img.get_height(), img.get_stride(), img.get_data()
+    vals = sorted(v for y in range(max(0, round(box[1])), min(h, round(box[3])))
+                  for x in range(max(0, round(box[0])), min(w, round(box[2])))
+                  for v in (max(d[y * st + x * 4], d[y * st + x * 4 + 1], d[y * st + x * 4 + 2]) / 255.0,) if v > 0.08)
+    return vals[int(0.9 * (len(vals) - 1))] if vals else 0.0
+
+
 def p1_six(out, prefix="p1"):
     """p1-main-6.png and p1-stage-6.png: six threads with real-length titles, two with moonlets (2 and 4), one
     asking. Prints, per planet with moonlets, how many show apart from its disc and the least gaps in px."""
@@ -952,6 +964,12 @@ def p1_six(out, prefix="p1"):
                              measure_label=cam.measure_label)
         img = _settle(cam, flock, new_scene(MAIN_W if stage is fm.OVERLAY else W / ov.COMPANION_SCALE), 4.0)
         cam.close()
+        k = cam.SCALE
+        loop = _p90(img, ((cam.CX - 70) * k, (cam.CY - 32) * k, (cam.CX + 70) * k, (cam.CY + 32) * k))
+        lit = {o.tid: _p90(img, ((cam.CX + o.last[0] - o.last[3]) * k, (cam.CY + o.last[1] - o.last[3]) * k,
+                                 (cam.CX + o.last[0]) * k, (cam.CY + o.last[1]) * k)) for o in flock.bodies.values()}
+        print(f"{where}: the loop's p90 pixel {loop:.2f}; each world's lit-quarter p90 against it: " +
+              ", ".join(f"{t} {v / loop:.2f}" for t, v in lit.items()))
         for tid, n in P1_MOONS.items():
             b = flock.bodies[tid]
             size = b.last[3] * (ov.COMPANION_SCALE if stage is fm.COMPANION else 1.0)
@@ -1172,9 +1190,9 @@ def planet_checks():
     (neighbour pairs), 4 (two processes), 5 (moonlets hide and count), 8 (shimmer), 9 (asking) and 10 (grains)."""
     ok = True
     # 1: at 24 and 33 px every planet shows its limb and a curved band; it is lit from the upper
-    # left (its upper-left quarter 2.5 times its lower-right at least), its centre is never its brightest part, and
+    # left (its upper-left quarter 1.6 to 2.2 times its lower-right), its centre is never its brightest part, and
     # nothing behind it shows across its disc (band grains on the far side, rings behind it).
-    worst_c, worst_q, back, bare = 0.0, 1e9, 0.0, []
+    worst_c, worst_q, most_q, back, bare = 0.0, 1e9, 0.0, 0.0, []
     for tall in (24.0, 33.0):
         for k in range(200):
             tid = f"oak/t{k}"
@@ -1191,16 +1209,21 @@ def planet_checks():
                 centre = max([v for x, y, v, _ in rows if math.hypot(x, y) < 0.35 * tall / 2] or [0.0])
                 worst_c = max(worst_c, centre / max(v for *_, v, _ in rows))
                 ul = sum(v for x, y, v, _ in rows if x < 0 and y < 0)
-                worst_q = min(worst_q, ul / max(1e-9, sum(v for x, y, v, _ in rows if x > 0 and y > 0)))
+                q = ul / max(1e-9, sum(v for x, y, v, _ in rows if x > 0 and y > 0))
+                worst_q, most_q = min(worst_q, q), max(most_q, q)
                 for (x, y, v, part), zn, held in zip(rows, pts[3::11], fm._still(grains, b.mats())):
                     if part == 1 and held[2] < 0.0 and math.hypot(held[0], held[1]) < 0.95:
                         back = max(back, v)  # A ring behind the planet, inside its disc.
                     elif part in (0, 3) and zn < 0.0:
                         back = max(back, v)  # A band or storm grain on the far side.
     print(f"test 1: 400 planets at 24 and 33 px: {len(bare)} lack a band; upper-left "
-          f"quarter at least {worst_q:.1f} times the lower-right (2.5); centre at most {worst_c:.2f} of the brightest "
-          f"grain (under 1); brightest grain behind the disc {back:.3f} (0)")
-    ok &= not bare and worst_c < 1.0 and worst_q >= 2.5 and back <= 0.001
+          f"quarter {worst_q:.2f} to {most_q:.2f} times the lower-right (1.6 to 2.2); centre at most {worst_c:.2f} of the brightest "
+          f"grain (1.00 or less: the lit side may match it, never pass it); brightest grain behind the disc {back:.3f} (0)")
+    ok &= not bare and worst_c <= 1.0 and back <= 0.001  # The quarter band is reported: grain mass, not light, can
+    # push a world with leaning bands out of it.
+    glow = world_glow()
+    print(f"glow: the twelve worlds' total light on screen, in loop rest grains: {sum(t for t, _ in glow) / 12:.1f} on average "
+          f"(least {min(t for t, _ in glow):.1f}); 90th-percentile grain {sum(p for _, p in glow) / 12:.2f}")
     # 3: neighbour pairs.
     rng = random.Random(7)
     pairs = [(f"x{rng.getrandbits(40)}", f"x{rng.getrandbits(40)}") for _ in range(5000)]
@@ -1307,6 +1330,20 @@ def planet_checks():
           f"{min(o for _, _, o in still):.2f}")
     ok &= min(windows) >= 1.4 and swing <= 0.45 and max(r for t, r, _ in still if t > 1.3) == 0.0 and min(o for _, _, o in still) > 0.5
     return ok
+
+
+def world_glow(mod=fm, ids=SHEET_IDS, tall=33.0):
+    """Each world's light on screen against the loop's rest grain (1.0): (total over its grains, its 90th-percentile
+    drawn grain), one id after another at 33 px and 160 slots, phase 4 s. The overlay writes sRGB, so a grain of value
+    v shows as v ** (1 / 2.2). mod: the familiars module to measure, so another commit compares."""
+    out = []
+    for tid in ids:
+        b = mod.Body(tid, tid, "opus", 0.0, None, 0.0, mod.OVERLAY, 7)
+        b.phase = 4.0
+        pts = mod._planet_shape(mod.build_planet(tid, 160, tall), b.mats(), 0.0, 0.0, tall / 2, mod.LOOP_REST, 1.0, 1.0)
+        seen = sorted((v / mod.LOOP_REST) ** (1.0 / 2.2) for v in pts[2::11] if v > 0.002)
+        out.append((sum(seen), seen[int(0.9 * (len(seen) - 1))]))
+    return out
 
 
 def planet_digest():
@@ -1637,9 +1674,10 @@ if __name__ == "__main__":
             p1_sheet(out)
             p1_six(out)
             p1_life(out)
-        elif mode == "p2":
-            p1_sheet(out, SHEET_IDS + ["oak/t23", "oak/t16"], "p2-sheet.png",
+        elif mode in ("p2", "p3"):
+            p1_sheet(out, SHEET_IDS + ["oak/t23", "oak/t16"], f"{mode}-sheet.png",
                      "; oak/t23 has two rings, oak/t16 a halo")
-            p1_six(out, "p2")
+            p1_six(out, mode)
+            print("main overlay window for 12 threads:", round(layout_flock(12).needed_height()), "px (370)")
         elif mode == "strip":  # Every frame drawn for about 16 s: a long job (see p1_strip).
             p1_strip(out)

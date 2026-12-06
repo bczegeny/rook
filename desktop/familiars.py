@@ -117,6 +117,9 @@ def _rz(a):
 
 PLANET = "planet"
 RING_KINDS = ("none", "one", "two", "halo")
+HALO = (1.35, 1.9)  # A halo's band, inner and outer radius against the planet's.
+BAND_GLOW, RING_GLOW = 0.9, 1.0  # A band's and a single ring's light at full facing, as a share of LIT_PEAK. Two rings:
+# the inner at 1.0, the outer at 0.7.
 RING_ODDS = (35, 35, 15, 15)
 TILTS = (-35.0, -15.0, 15.0, 35.0)  # Axial tilt classes in degrees: any two differ in sign or by 20 degrees or more,
 # and none is under 15 either way, so a ringless world always shows its tilt.
@@ -145,12 +148,11 @@ def planet_spec(key):
     sp.rings = RING_KINDS[kind]
     cls = r.randrange(3)
     sp.band_n = BAND_COUNTS[cls] - (kind > 0)  # A ringed world: one band fewer, as its ring takes their grains.
-    sp.tilt = math.radians(TILTS[(sp.band_n + kind) % 4])  # Two worlds with one band count differ in tilt.
     sp.pitch = r.uniform(0.36, 0.5)  # The axis tips toward the viewer: the bands curve, seen from a little above.
     sp.ring_roll = math.radians(r.uniform(-25.0, 25.0))
     sp.ring_pitch = math.asin(r.uniform(0.18, 0.35))  # The ring's aspect, 0.18 to 0.35.
     outer = r.uniform(1.6, 1.9)
-    sp.ring_r = {"none": (), "one": (outer,), "two": (outer - r.uniform(0.2, 0.28), outer), "halo": (outer,)}[sp.rings]
+    sp.ring_r = {"none": (), "one": (outer,), "two": (1.55, 1.85), "halo": (HALO[1],)}[sp.rings]
     sp.storm = r.random() < (0.8 if sp.rings == "none" else 0.23)  # A ringless world has a storm 80% of the time.
     lats = [r.uniform(-0.6, -0.35)]  # One band on the lit upper side, off the centre line; a storm rides it.
     for _ in range(200):  # Bounded: three bands can leave no room for a fourth 0.3 from them all.
@@ -160,6 +162,7 @@ def planet_spec(key):
         if all(abs(lat - o) > 0.3 for o in lats):
             lats.append(lat)
     sp.band_n = len(lats)
+    sp.tilt = math.radians(TILTS[(sp.band_n + kind) % 4])  # Two worlds with one band count differ in tilt.
     sp.bands = lats  # The storm's band first.
     sp.storm_at, sp.storm_span = r.uniform(0.0, TAU), math.radians(r.uniform(20.0, 40.0))
     sp.lap = r.uniform(18.0, 40.0)  # Seconds one spin takes. Every planet spins the same way.
@@ -220,22 +223,30 @@ def _planet_paths(sp, tall):
     out.append((limb, None, 2, 0.0, 0.35, None))
     for lat in sp.bands[:bands]:
         span = _band_span(lat, _rx(-sp.pitch))
-        out.append((lambda u, lat=lat, span=span: _band(lat, u, span), 0.68, 3, 0.25, 0.65, lat))
+        out.append((lambda u, lat=lat, span=span: _band(lat, u, span), BAND_GLOW, 3, 0.25, 0.65, lat))
     if storm:  # A short arc on the upper band, 20 to 40 degrees long, a little brighter; it turns with the spin.
         lat = sp.bands[0]
 
         def arc(u, lat=lat):
             psi = sp.storm_at + sp.storm_span * (u - 0.5)
             return cos(lat) * cos(psi) * 1.01, sin(lat) * 1.01, cos(lat) * sin(psi) * 1.01
-        out.append((arc, 0.68 * 1.2, 0, 0.4, 0.7, None))
+        out.append((arc, min(1.0, BAND_GLOW * 1.2), 0, 0.4, 0.7, None))
     for rr in sp.ring_r:
         gap = sp.rings == "halo"
 
         def ring(u, rr=rr):
             psi = TAU * u
             return rr * cos(psi), 0.0, rr * sin(psi)
-        out.append((ring, 0.4 if gap else 0.7, 1, 0.55, 1.0, None))
+        out.append((ring, 0.5 if gap else 1.0 if sp.rings == "two" and rr == sp.ring_r[0] else RING_GLOW, 1, 0.55, 1.0,
+                    None))
     return out
+
+
+def _hidden_ring(p, m1):
+    """Whether a ring point p (body units) sits behind the planet, inside its disc, under the ring turn m1."""
+    x, y, z = p
+    xv, yv, zv = m1[0] * x + m1[1] * y + m1[2] * z, m1[3] * x + m1[4] * y + m1[5] * z, m1[6] * x + m1[7] * y + m1[8] * z
+    return zv < 0.0 and math.hypot(xv, yv) < 1.02
 
 
 _ARCLEN = {}
@@ -261,13 +272,24 @@ def build_planet(key, n, tall):
         counts = [round(lit * LIMB_SHARE)] + [max(3, round(lit * (1.0 - LIMB_SHARE) * L / rest)) for L in lengths[1:]]
         rng = random.Random(zlib.crc32(key.encode("utf-8")) + n)
         grains = []
+        m1 = _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch))
         for (fn, glow, part, o0, o1, lat), m in zip(paths, counts):
+            seen = None
+            if part == 1:  # A ring holds still: its slots go to the part the disc does not hide.
+                seen = [k / 400.0 for k in range(400) if not _hidden_ring(fn(k / 400.0), m1)] or [0.0]
             for g in range(m):
                 u = (g + 0.5) / m
+                if seen is not None:
+                    u = seen[int(u * len(seen))]
                 x, y, z = (cos(lat), u, sin(lat)) if part == 3 else fn(u)  # A band keeps its latitude's cos and sin.
-                if part == 1 and sp.rings == "halo":  # A halo: diffuse dust, each grain off the line in and out.
-                    k = rng.uniform(0.8, 1.12)
-                    x, y, z = x * k, rng.uniform(-0.1, 0.1), z * k
+                if part == 1 and sp.rings == "halo":  # A halo: a sparse wide band of dust, with no hard edge.
+                    rr = rng.uniform(*HALO)
+                    k, edge = rr / HALO[1], min(rr - HALO[0], HALO[1] - rr) / (HALO[1] - HALO[0])
+                    x, y, z = x * k, rng.uniform(-0.04, 0.04), z * k
+                    grains.append((x, y, z, rng.uniform(0.35, 0.5) * smooth(edge / 0.25) / 0.5 * glow, part,
+                                   min(2, max(0, rng.choice((0, 1, 1, 2)) + sp.tone)), rng.uniform(0.35, 0.95),
+                                   o0 + (o1 - o0) * rng.random()))
+                    continue
                 tone = min(2, max(0, rng.choice((0, 1, 1, 2)) + sp.tone))
                 if glow is None:  # The limb: lit by the key light like every surface grain (see _lit).
                     glow = _lit(x, y, 0.0)
@@ -285,13 +307,22 @@ _KX, _KY = cos(KEY_ANGLE), sin(KEY_ANGLE)
 _LIGHT = tuple(v / math.sqrt(0.5 ** 2 + 0.6 ** 2 + 0.62 ** 2) for v in (-0.5, -0.6, 0.62))  # Upper left, toward us.
 
 
-SCREEN_GAMMA = 2.2  # The overlay writes sRGB: a grain's value v shows on screen as about v ** (1 / 2.2).
+SCREEN_GAMMA = 2.2  # The overlay writes sRGB: a planet grain meant to show at v of a loop rest grain takes v ** 2.2.
+LIT_PEAK = 1.1  # On screen, a planet grain's light where its surface faces the key light, against a loop rest grain.
+NIGHT_FLOOR = 0.30  # Its light on the night side, as a share of LIT_PEAK: faint, never empty.
+RING_FLOOR = 0.45  # A ring's night-side floor: higher than the body's, as the ring is the cue at 24 px.
+LIGHT_EDGES = (-0.2, 0.9)  # The light's curve: a smoothstep of the facing (n . L) between these, so the terminator
+# wraps past the middle of the disc.
+
+
+def _light(face, floor):
+    """The light for a facing (n . L) with a night-side floor: LIT_PEAK at full, floor of it on the night side."""
+    return LIT_PEAK * (floor + (1.0 - floor) * smooth((face - LIGHT_EDGES[0]) / (LIGHT_EDGES[1] - LIGHT_EDGES[0])))
 
 
 def _lit(x, y, z):
-    """A planet grain's light by its surface normal (x, y, z) (y down, z toward the viewer): on screen 0.18 on the
-    night side up to 1 where the surface faces the key light."""
-    return (0.18 + 0.82 * max(0.0, x * _LIGHT[0] + y * _LIGHT[1] + z * _LIGHT[2])) ** SCREEN_GAMMA
+    """A planet grain's light by its surface normal (x, y, z) (y down, z toward the viewer)."""
+    return _light(x * _LIGHT[0] + y * _LIGHT[1] + z * _LIGHT[2], NIGHT_FLOOR)
 
 
 _STILL = {}
@@ -317,9 +348,11 @@ def _still(grains, mats):
                 xv, yv, zv = m1[0] * gx + m1[1] * gy + m1[2] * gz, m1[3] * gx + m1[4] * gy + m1[5] * gz, \
                     m1[6] * gx + m1[7] * gy + m1[8] * gz
                 rr = math.hypot(xv, yv) or 1.0
-                b = glow * _lit(xv / rr, yv / rr, 0.0)  # Lit on the key light's side, like the limb.
+                b = glow * _light((xv * _LIGHT[0] + yv * _LIGHT[1]) / rr, RING_FLOOR)  # Lit on the key light's side.
                 if zv < 0.0:  # Behind the planet: dimmer, and gone where the disc covers it.
                     b *= 0.55 * smooth((math.hypot(xv, yv) - 0.97) / 0.1)
+                elif rr < 1.0 and glow >= 0.7:  # Its front arc across the disc never fades.
+                    b = max(b, 0.6 * LIT_PEAK)
                 out.append((xv, yv, zv, b))
         _STILL[key] = (grains, out)  # The grains held too, so their id is never reused while this lives.
     return _STILL[key][1]
@@ -328,11 +361,11 @@ def _still(grains, mats):
 def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
     """A planet's grains as dust rows at (bx, by), s px per unit. mats (see Body.mats): m0 turns its surface, m1
     holds its rings, mt tilts its bands, whose grains flow along them by flow (radians) as it spins. light
-    scales it all, and breath its limb and bands again (an asking planet breathes). Its surface keeps a terminator (the far
-    35% of the disc at 0.15 to 0.25) and fades out round the back at the limb; a ring dims behind the planet and
-    vanishes where the disc hides it. flare (angle, k): the limb on that side rises to 1.3 times as a pulse leaves."""
+    scales it all, and breath every grain again (an asking planet breathes). The key light shades it (see _lit); its
+    far side is hidden; a ring dims behind the planet and vanishes where the disc hides it. flare (angle, k): the limb
+    on that side rises to 1.3 times as a pulse leaves. Each grain's light is worked out as it shows on screen, then
+    raised to SCREEN_GAMMA once for the overlay's linear values."""
     m0, m1, mt, flow = mats
-    breath **= SCREEN_GAMMA  # The breath's range is on screen.
     out = []
     ext = out.extend
     for (gx, gy, gz, glow, part, tone, base, _), held in zip(grains, _still(grains, mats)):
@@ -361,16 +394,15 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
             b = glow * breath * _lit(xv, yv, zv) * (1.0 if zv >= 0.1 else smooth(zv / 0.1))
         q = s / (1.0 - zv * PERSP * 0.5)
         zn = 0.45 * zv
-        ext((bx + xv * q, by + yv * q, b * light, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0), 0.0, 0.0,
+        ext((bx + xv * q, by + yv * q, b ** SCREEN_GAMMA * light, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0), 0.0, 0.0,
              rad * (0.92 + 0.16 * base), base, 1.0, float(tone), 1.0))
     return out
 
 
-LIMB_PEAK = _lit(_LIGHT[0] / math.hypot(*_LIGHT[:2]), _LIGHT[1] / math.hypot(*_LIGHT[:2]), 0.0)  # The limb's best.
 
 
 def _moon_shape(ms, cx, cy, s, light, rad, n):
-    """A moonlet's filled clump at (cx, cy), s px its radius, in n slots: 0.6 to 0.7 of its parent's limb peak, its
+    """A moonlet's filled clump at (cx, cy), s px its radius, in n slots: 0.6 to 0.7 of LIT_PEAK, its
     key-light side the brighter. The slots past its grains are unlit."""
     out = []
     for i in range(n):
@@ -378,7 +410,7 @@ def _moon_shape(ms, cx, cy, s, light, rad, n):
             out.extend((cx, cy, 0.0, 0.0, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
             continue
         px, py = ms.pts[i]
-        b = LIMB_PEAK * (0.6 + 0.1 * smooth((px * _KX + py * _KY + 1.0) / 2.0)) ** SCREEN_GAMMA
+        b = (LIT_PEAK * (0.6 + 0.1 * smooth((px * _KX + py * _KY + 1.0) / 2.0))) ** SCREEN_GAMMA
         out.extend((cx + px * s, cy + py * s, b * light, 0.0, 0.0, 0.0, rad * 0.9, 0.5 + 0.04 * i, 1.0,
                     float(ms.tone), 1.0))
     return out
@@ -956,15 +988,14 @@ class Familiars:
         self.stage, self.loop_y = stage, loop_y
         self.measure = measure or (lambda name: 10.0 * len(name) * stage.name_scale * NAME_SIZE)
         self.measure_label = measure_label or (lambda text: 0.82 * self.measure(text))
-        # The shader makes about one grain in eight a sparkle by its instance number and draws it 2.25 times as bright.
-        # On a small body that reads as a lit spot beside the rail, so the pool evens those slots out.
-        self.gid0, self.spark_n = gid0, POOL
-        self.sparks = [i * 11 + 2 for i in range(POOL) if (((i + gid0) * 2654435761) & 0xFFFFFFFF) % 100 < 12]
+        # The shader makes about one grain in eight a sparkle by its instance number; planets keep them, as the loop
+        # does. Only a pulse evens its sparkle slots out (see pulse_rows).
+        self.gid0 = gid0
         self.pool = Pool()
         self.bodies = {}
         self.order = []
         self.lap_at = []  # API: kept for the overlay; the model asks for no lap of light now (see hits).
-        self.beams = []  # (tid, way, at, a, length): pulses of light from a planet to the loop (see beam).
+        self.beams = []  # (tid, at, a, flight): pulses of light from a planet to the loop (see beam).
         self.hits = []  # API: (u, at, strength) where and when a pulse reaches the loop (see shimmer).
         self._pulses = set()  # The overlay's pulses already taken in (see pulse_rows).
         self.quiet = 0.0  # How far the other planets have settled while one asks.
@@ -1052,11 +1083,8 @@ class Familiars:
         b.beam_next = at + BEAM_GAP
         x, y = (b.last[0], b.last[1]) if b.last else b.place(at)[:2]
         a = self._hit(x, y)
-        lx, ly = 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
-        d = max(0.0, math.hypot(lx - x, ly - y) - (b.last[3] if b.last else b.size(1.0)))
-        length = max(BEAM_MIN, min(BEAM_MAX, d / BEAM_SPEED))
-        self.beams.append((tid, at, a, length))
-        self.hits.append((a / TAU, at + length, SHIMMER_PEAK))
+        self.beams.append((tid, at, a, BEAM_TIME))
+        self.hits.append((a / TAU, at + BEAM_TIME, SHIMMER_PEAK))  # The hit flashes as the head arrives.
 
     def shimmer(self, u, now):
         """API: how much brighter the loop's grain at u (0 to 1 along the loop, see hits) is now, as a share of its
@@ -1076,6 +1104,27 @@ class Familiars:
         return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) /
                                                                          (SHIMMER_MOST - SHIMMER_PEAK))
 
+    def shimmer_at(self, x, y, now, longer):
+        """API: the shimmer on a presence form that is not the resting loop (a send, listening, thinking, speaking):
+        how much brighter its grain at (x, y) is now, as a share of its own light. From each hit point a Gaussian
+        bump of sigma SHIMMER_FORM_SIGMA times longer (the form's longer side, px) runs out through the form by
+        straight-line distance, across longer in SHIMMER_FORM_RUN s, from +55% down to nothing over SHIMMER_TIME s.
+        Bumps add and soft-clip as on the loop. Only brightness changes; nothing is drawn where the form has no
+        grain."""
+        total, sigma = 0.0, max(1.0, SHIMMER_FORM_SIGMA * longer)
+        for hu, at, strength in self.hits:
+            age = now - at
+            if not 0.0 <= age < SHIMMER_TIME:
+                continue
+            a = TAU * hu
+            d = math.hypot(x - 60.0 * sin(a), y - self.loop_y - 52.0 * sin(a) * cos(a))
+            f = longer * ease_out(min(1.0, age / SHIMMER_FORM_RUN))
+            total += strength * (1.0 - age / SHIMMER_TIME) * exp(-0.5 * ((d - f) / sigma) ** 2)
+        if total <= SHIMMER_PEAK:
+            return total
+        return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) /
+                                                                         (SHIMMER_MOST - SHIMMER_PEAK))
+
     def finish(self, tid, at):
         b = self.bodies[tid]
         if self.hovered == tid:  # A finishing body is no longer pointed at: its detail goes.
@@ -1086,7 +1135,7 @@ class Familiars:
         live = [y for y in b.young if y.gone is None]
         for k, y in enumerate(live):
             y.gone = at + 0.1 * k
-        b.finish_at = max(b.beam_next - BEAM_GAP, at) + BEAM_MAX + (0.5 if live else 0.0)
+        b.finish_at = max(b.beam_next - BEAM_GAP, at) + BEAM_TIME + (0.5 if live else 0.0)
         if b.asking_at is not None and b.answered_at is None:
             b.answered_at = at
         self.land(tid, b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has thinned.
@@ -1212,7 +1261,7 @@ class Familiars:
         self.last_t = now
         for b in self.bodies.values():  # Each event has its own window: past it, the event is dropped.
             b.attend = [at for at in b.attend if now - at < 2.6]
-        self.beams = [bm for bm in self.beams if now < bm[1] + bm[3] + 0.1]
+        self.beams = [bm for bm in self.beams if now < bm[1] + 1.5 * bm[3] + 0.1]  # Its tail is absorbed after.
         self.hits = [h for h in self.hits if now < h[1] + SHIMMER_TIME]
         asking = any(b.asking_at is not None and b.answered_at is None and b.finish_at is None
                      for b in self.bodies.values())
@@ -1432,15 +1481,7 @@ class Familiars:
                 out += ZERO * (start - at)
             out += data
             at = start + len(data) // 11
-        if len(out) // 11 > self.spark_n:  # The pool grew past POOL: its new slots take sparkles by the same rule.
-            self.sparks += [i * 11 + 2 for i in range(self.spark_n, len(out) // 11)
-                            if (((i + self.gid0) * 2654435761) & 0xFFFFFFFF) % 100 < 12]
-            self.spark_n = len(out) // 11
         if out:
-            for i in self.sparks:  # The rows end at the last slot in use, not at the pool's end.
-                if i >= len(out):
-                    break
-                out[i] *= SPARK_EVEN
             if self.light:
                 # The light theme paints each grain as gold ink; its shader reads brightness as opacity, which leaves
                 # a dim grain too faint. Ink weight carries the key light instead: every grain gets a firm floor, and
@@ -2100,10 +2141,12 @@ QUIET = 0.8  # The other planets' light while one asks.
 ASK_BREATH, ASK_RISE, ASK_LOW, ASK_HIGH = 2.0, 0.6, 0.55, 1.35  # An asking planet's breath: period, first rise, range.
 FLARE = 0.2  # Seconds the limb rises to 1.3 times on a pulse's side as it leaves.
 BEAM_GAP = 0.4  # The least time between two pulses from one planet; extras queue.
-BEAM_MIN, BEAM_MAX, BEAM_SPEED = 0.35, 0.5, 600.0  # A pulse's flight: 0.35 to 0.5 s, at 600 px a second between.
-BEAM_LEN, BEAM_HEAD = 12.0, 1.6  # A pulse's packet: its length in px and its head's brightness.
+BEAM_TIME = 0.5  # Seconds a pulse's head takes from the limb to the loop, at an even speed.
+BEAM_LEN, BEAM_HEAD = 32.0, 1.6  # A pulse's streak: its length in px (at most 40% of its way) and its head's light.
 SHIMMER_TIME, SHIMMER_SIGMA = 1.2, 0.06  # The loop's shimmer: how long it runs, and its bump's sigma (path share).
 SHIMMER_PEAK, SHIMMER_MOST = 0.55, 0.7  # One hit's bump, and the most that overlapping hits add up to.
+SHIMMER_FORM_SIGMA, SHIMMER_FORM_RUN = 0.12, 1.0  # On another form: the bump's sigma (a share of its longer side), and
+# the seconds its front takes to cross the form.
 MOON_CONDENSE, MOON_THIN = 0.8, 0.8  # Seconds a moonlet takes to condense, and to thin.
 DEBRIS_SIZE = 0.15  # A debris stretch's size against its parent's diameter, past the fourth moonlet.
 SPARK_EVEN = 0.5  # A sparkle slot's brightness against its neighbours': 2.25 times this, so it still twinkles.
@@ -2193,9 +2236,10 @@ def fold(flock, rows, now, k):
 
 
 def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
-    """The pulses in flight as dust rows: each one short straight packet of light from a planet's limb to the loop's
-    nearest point, BEAM_LEN px long, its head at BEAM_HEAD and its tail fading to nothing, eased in and out, leaving
-    nothing behind. pulses: the overlay's (tid, way, at) list; one not yet seen is taken in as Familiars.beam (a
+    """The pulses in flight as dust rows: each one crisp straight streak of light from a planet's limb to the loop's
+    nearest point, BEAM_LEN px long (at most 40% of the way), its head at BEAM_HEAD and its tail fading evenly to
+    nothing along its length. It grows out of the limb, runs at an even speed, and the loop takes it in where it lands:
+    nothing passes the hit point and nothing is left behind. pulses: the overlay's (tid, way, at) list; one not yet seen is taken in as Familiars.beam (a
     send, way "out", draws nothing new). seconds is not used. The rows go after flock.rows' rows, which end at slot
     start; the sparkle slots among them are evened out too."""
     for p in pulses:
@@ -2205,11 +2249,10 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
     if len(flock._pulses) > 256:
         flock._pulses = set(pulses)
     out = []
-    n = int(BEAM_LEN / 1.5)
-    for tid, at, a, length in flock.beams:
+    for tid, at, a, flight in flock.beams:
         b = flock.bodies.get(tid)
-        t = (now - at) / length
-        if b is None or b.last is None or not 0.0 <= t < 1.0:
+        t = (now - at) / flight
+        if b is None or b.last is None or t < 0.0:
             continue
         x, y, _, size, _ = b.last
         lx, ly = 60.0 * sin(a), flock.loop_y + 52.0 * sin(a) * cos(a)
@@ -2217,13 +2260,18 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
         ux, uy = (lx - x) / d, (ly - y) / d
         x0, y0 = x + ux * size, y + uy * size  # It leaves the limb.
         run = max(1.0, d - size)
-        head = smoother(t) * run
-        env = smooth(t / 0.05) * (1.0 - smooth((t - 0.92) / 0.08))
+        span = min(BEAM_LEN, 0.4 * run)
+        head = t * run
+        if head - span >= run:
+            continue
+        n = max(2, int(span / 1.5))
         for i in range(n):
-            back = i * BEAM_LEN / n
+            back = i * span / n
             if head - back < 0.0:
                 break
-            out.extend((x0 + ux * (head - back), y0 + uy * (head - back), BEAM_HEAD * LOOP_REST * (1.0 - i / n) * env,
+            if head - back > run:  # Taken in at the hit point.
+                continue
+            out.extend((x0 + ux * (head - back), y0 + uy * (head - back), BEAM_HEAD * LOOP_REST * (1.0 - i / n),
                         0.3, 0.0, 0.0, flock.stage.grain_rad, 0.6, 1.0, 2.0, 1.0))
     for i in range(2, len(out), 11):
         gid = flock.gid0 + start + i // 11
