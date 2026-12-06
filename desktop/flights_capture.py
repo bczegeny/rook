@@ -273,43 +273,118 @@ def stage(out, at):
     cam.close()
 
 
-def settled(n, staged, seconds=6.0):
-    """A scene with n threads, one asking and young on the first three, settled for seconds with the view open."""
+def settled(n, staged, landed=0):
+    """A scene with n threads, one asking and young on the first three, and landed flights, with the view on."""
     st, sc = stage_scene() if staged else main_scene()
     feed(sc, {"state": "ready"}, 0.0)
     feed(sc, {"flights_view": "always"}, 0.0)
-    feed(sc, {"flights": roster(range(n), asking=(1,) if n > 1 else (), young={0: 3, 2: 2, 3: 1})}, 0.0)
+    feed(sc, {"flights": roster(range(n), asking=(1,) if n > 1 else (), young={0: 3, 2: 2, 3: 1},
+                                landed=range(100, 100 + landed))}, 0.0)
     return st, sc
 
 
+def grown(n):
+    """How far the main overlay's window grows for n threads with the view open (FlightsState.extra_height), found
+    on a scene with no GL, so the still's camera has the real window's height."""
+    _, sc = settled(n, False)
+    for step in range(round(6.0 * FPS)):
+        if step == FPS:
+            point(sc, step / FPS, on_loop=True)
+        sc.spring_gl = True
+        sc.step(step / FPS)
+        sc.dispatch_gl_rows(step / FPS)
+    return sc.flights.extra_height()
+
+
+def still(n, staged, landed=0, body=None):
+    """One still in the real window: n threads settled with the view open (on the main overlay the pointer comes to
+    the loop once home has settled; the stage needs none), then on a body's box when body is given."""
+    st, sc = settled(n, staged, landed)
+    cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H + grown(n), 1.0)
+    sc.spring_back = lambda: cam.gl.read_springs(sc)
+    for step in range(round(6.0 * FPS)):
+        if step == FPS and not staged:
+            point(sc, step / FPS, on_loop=True)
+        if step == round(3.0 * FPS) and body is not None:
+            point(sc, step / FPS, tid=body)  # Its detail line shows.
+        centre, k = tick(cam, st, sc, step / FPS)
+        sc.dispatch_gl_rows(step / FPS)
+    image = cam.draw(sc, centre, k)
+    cam.close()
+    return image
+
+
+def board(tiles, path):
+    """Tiles stacked top to bottom, 2 px apart, each at its own height."""
+    w = max(t.get_width() for t in tiles)
+    out = cairo.ImageSurface(cairo.FORMAT_RGB24, w, sum(t.get_height() + 2 for t in tiles))
+    cr, y = cairo.Context(out), 0
+    for tile in tiles:
+        cr.set_source_surface(tile, 0, y)
+        cr.paint()
+        y += tile.get_height() + 2
+    out.write_to_png(path)
+
+
 def sheet(out):
-    """Stills at 3, 6, 10 and 15 threads on the main overlay (hover open) and the stage, one tile each, in one
-    theme."""
+    """The dark stills and sheets: the main overlay at 3, 6, 10, 15 and 20 threads; the stage at 6 threads with 4 and
+    with 20 landed lines; a detail line on each. With --light, one light still per surface."""
     setup()
-    theme = "light" if LIGHT else "dark"
+    if LIGHT:
+        still(6, False).write_to_png(os.path.join(out, "still-main-6-light.png"))
+        still(6, True, landed=4).write_to_png(os.path.join(out, "still-stage-6-landed4-light.png"))
+        return
+    tiles = []
+    for n in (3, 6, 10, 15, 20):
+        tiles.append(still(n, False))
+        tiles[-1].write_to_png(os.path.join(out, f"still-main-{n}-dark.png"))
+    board(tiles, os.path.join(out, "sheet-main-dark.png"))
+    tiles = []
+    for landed in (4, 20):
+        tiles.append(still(6, True, landed=landed))
+        tiles[-1].write_to_png(os.path.join(out, f"still-stage-6-landed{landed}-dark.png"))
+    board(tiles, os.path.join(out, "sheet-stage-dark.png"))
+    still(6, False, body="oak/t2").write_to_png(os.path.join(out, "still-main-detail-dark.png"))
+    still(6, True, landed=4, body="oak/t2").write_to_png(os.path.join(out, "still-stage-detail-dark.png"))
+
+
+def births(out):
+    """Six frames of a live-path birth on each surface, left to right then down: on the main overlay a new thread
+    born from the loop among five seated; on the stage the owner's send to a sixth, born from its strand."""
+    setup()
     for staged in (False, True):
-        tiles = []
-        for n in (3, 6, 10, 15):
-            st, sc = settled(n, staged)
-            cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
-            sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
-            for step in range(round(6.0 * FPS)):
-                if step == FPS and not staged:  # The stage needs no pointer to show its view.
-                    point(sc, step / FPS, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
-                centre, k = tick(cam, st, sc, step / FPS)
-                sc.dispatch_gl_rows(step / FPS)
-            image = cam.draw(sc, centre, k)
-            tag = f"{'stage' if staged else 'main'}-{n}-{theme}"
-            image.write_to_png(os.path.join(out, f"still-{tag}.png"))
-            tiles.append(image)
-            cam.close()
+        st, sc = stage_scene() if staged else main_scene()
+        cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
+        five = [0, 1, 2, 3, 4]
+        if staged:
+            script = [(0.0, {"state": "ready"}), (0.0, {"flights": roster(five, asking=(1,), young={0: 3, 3: 1})}),
+                      (1.4, {"state": "thinking"}), (1.5, {"activity": "t3_thread_send"}),
+                      (1.55, {"send": [{"id": "k5", "name": "Pi Agent", "flight": "oak/t5", "outcome": "pending"}]}),
+                      (4.3, {"flights": roster(five + [5], asking=(1,), young={0: 3, 3: 1})}),
+                      (4.6, {"send": [{"id": "k5", "outcome": "landed"}]}), (6.8, {"state": "ready"})]
+            at = [4.35, 4.7, 5.1, 5.6, 6.2, 7.0]
+        else:
+            script = [(0.0, {"state": "ready"}), (0.0, {"flights_view": "hover"}),
+                      (0.0, {"flights": roster(five, young={0: 2})}), (1.0, at_loop(True)),
+                      (3.0, {"flights": roster(five + [5], young={0: 2})})]
+            at = [3.05, 3.4, 3.8, 4.3, 4.9, 5.7]
+        tag = "stage" if staged else "main"
+        frames = os.path.join(out, f"births-{tag}")
+        os.makedirs(frames, exist_ok=True)
+        run(cam, st, sc, script, at[-1] + 0.05, frames, at, tag)
+        cam.close()
+        shots = sorted(os.listdir(frames))
+        tiles = [cairo.ImageSurface.create_from_png(os.path.join(frames, f)) for f in shots]
         w, h = tiles[0].get_width(), tiles[0].get_height()
-        board = cairo.ImageSurface(cairo.FORMAT_RGB24, w, len(tiles) * (h + 2))
-        cr = cairo.Context(board)
-        for row, tile in enumerate(tiles):
-            cr.set_source_surface(tile, 0, row * (h + 2))
+        strip = cairo.ImageSurface(cairo.FORMAT_RGB24, 3 * w + 4, 2 * h + 2)
+        cr = cairo.Context(strip)
+        for i, tile in enumerate(tiles):
+            cr.set_source_surface(tile, (i % 3) * (w + 2), (i // 3) * (h + 2))
             cr.paint()
-        board.write_to_png(os.path.join(out, f"sheet-{'stage' if staged else 'main'}-{theme}.png"))
+        strip.write_to_png(os.path.join(out, f"birth-{tag}-dark.png"))
+        for f in shots:
+            os.remove(os.path.join(frames, f))
+        os.rmdir(frames)
 
 
 def families(out):
@@ -398,13 +473,14 @@ def gsk(out):
 
 
 def perf():
-    """The Python side of a tick (the stage's step, the scene's step and the draw's rows) at 0, 3, 6 and 10
-    threads, with three, two and one young on the first three, on the main overlay (hover open) and the stage."""
+    """The Python side of a tick (the stage's step, the scene's step and the draw's rows) at 0, 3, 6, 10 and 20
+    threads, with three, two and one young on the first three, on the main overlay (hover open), the stage, and the
+    main overlay with the view never opened."""
     setup()
     cam = Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)  # The springs run on the GL context, as live.
     result = {}
-    for surface in ("main", "stage"):
-        for n in (0, 3, 6, 10):
+    for surface in ("main", "stage", "never opened"):
+        for n in (0, 3, 6, 10, 20):
             st, sc = stage_scene() if surface == "stage" else main_scene()
             sc.spring_back = lambda sc=sc: cam.gl.read_springs(sc)
             feed(sc, {"state": "ready"}, 0.0)
@@ -413,7 +489,7 @@ def perf():
             ticks = []
             for step in range(round(14 * FPS)):
                 now = step / FPS
-                if step == FPS:
+                if step == FPS and surface != "never opened":
                     point(sc, now, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
                 began = time.perf_counter()
                 tick(cam, st, sc, now)
@@ -907,4 +983,5 @@ if __name__ == "__main__":
         os.makedirs(out, exist_ok=True)
         at = [float(a) for a in args[2:]]
         {"hover": lambda: hover(out, at), "always": lambda: always(out, at), "stage": lambda: stage(out, at),
-         "sheet": lambda: sheet(out), "gsk": lambda: gsk(out), "families": lambda: families(out)}[mode]()
+         "sheet": lambda: sheet(out), "gsk": lambda: gsk(out), "families": lambda: families(out),
+         "births": lambda: births(out)}[mode]()
