@@ -148,7 +148,7 @@ def planet_spec(key):
     sp.ring_pitch = math.asin(r.uniform(0.18, 0.35))  # The ring's aspect, 0.18 to 0.35.
     outer = r.uniform(1.6, 1.9)
     sp.ring_r = {"none": (), "one": (outer,), "two": (outer - r.uniform(0.2, 0.28), outer), "halo": (outer,)}[sp.rings]
-    sp.storm = r.random() < 0.5
+    sp.storm = sp.rings == "none" or r.random() < 0.23  # Every world shows a ring or a storm; half have a storm.
     lats = []
     if sp.storm:  # The storm rides the upper band, well off the centre line: never low and centred.
         lats.append(r.uniform(-0.95, -0.5))
@@ -192,6 +192,7 @@ def rails(sp, tall):
 
 
 BAND_SPAN = 1.4 * math.pi  # A band's grains ride its near side only, this far round, so none is spent out of view.
+_BAND0 = math.pi / 2.0 - BAND_SPAN / 2.0
 
 
 def _band(lat, u):
@@ -255,7 +256,7 @@ def build_planet(key, n, tall):
         for (fn, glow, part, o0, o1, lat), m in zip(paths, counts):
             for g in range(m):
                 u = (g + 0.5) / m
-                x, y, z = (lat, u, 0.0) if part == 3 else fn(u)
+                x, y, z = (cos(lat), u, sin(lat)) if part == 3 else fn(u)  # A band keeps its latitude's cos and sin.
                 tone = min(2, max(0, rng.choice((0, 1, 1, 2)) + sp.tone))
                 if glow is None:  # The limb: lit arc at 1.0 round the key light, the night side at 0.25.
                     glow = 0.25 + 0.75 * smooth((cos(TAU * u - KEY_ANGLE) + 0.2) / 0.6)
@@ -272,6 +273,34 @@ def build_planet(key, n, tall):
 _KX, _KY = cos(KEY_ANGLE), sin(KEY_ANGLE)
 
 
+_STILL = {}
+
+
+def _still(grains, m1):
+    """Per grain of a planet, (x, y, z, brightness) for its limb and rings, which hold still, or None for a turning
+    grain: worked out once per planet and size, not every frame."""
+    key = (id(grains), m1)
+    if key not in _STILL:
+        if len(_STILL) > 256:
+            _STILL.clear()
+        out = []
+        for gx, gy, gz, glow, part, *_ in grains:
+            if not glow or part not in (1, 2):
+                out.append(None)
+            elif part == 2:
+                out.append((gx, gy, 0.0, glow))
+            else:
+                xv, yv, zv = m1[0] * gx + m1[1] * gy + m1[2] * gz, m1[3] * gx + m1[4] * gy + m1[5] * gz, \
+                    m1[6] * gx + m1[7] * gy + m1[8] * gz
+                rr = math.hypot(gx, gz) or 1.0
+                b = glow * (0.75 + 0.25 * smooth(((xv * _KX + yv * _KY) / rr + 0.5) / 1.0))
+                if zv < 0.0:
+                    b *= 0.55 * (1.0 - smooth((1.08 - math.hypot(xv, yv)) / 0.14))
+                out.append((xv, yv, zv, b))
+        _STILL[key] = (grains, out)  # The grains held too, so their id is never reused while this lives.
+    return _STILL[key][1]
+
+
 def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
     """A planet's grains as dust rows at (bx, by), s px per unit. mats (see Body.mats): m0 turns its surface, m1
     holds its rings, mt tilts its bands, whose grains flow along them by flow (a share of their run) as it spins. light
@@ -281,31 +310,30 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
     m0, m1, mt, flow = mats
     out = []
     ext = out.extend
-    for gx, gy, gz, glow, part, tone, base, _ in grains:
-        if part == 3:  # A band: its grains flow along its near side and fade in and out at the ends of their run.
-            f = (gy + flow) % 1.0
-            glow *= smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
-            gx, gy, gz = _band(gx, f)
-        if not glow:
-            ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
-            continue
-        if part == 2:
-            xv, yv, zv = gx, gy, 0.0
-            b = glow * breath
-            if flare is not None:
-                b *= 1.0 + 0.3 * flare[1] * smooth((cos(math.atan2(gy, gx) - flare[0]) - 0.5) / 0.5)
+    for (gx, gy, gz, glow, part, tone, base, _), held in zip(grains, _still(grains, m1)):
+        if held is not None:  # The limb and the rings: still.
+            xv, yv, zv, b = held
+            if part == 2:
+                b *= breath
+                if flare is not None:
+                    b *= 1.0 + 0.3 * flare[1] * smooth((cos(math.atan2(gy, gx) - flare[0]) - 0.5) / 0.5)
         else:
-            m = m0 if part == 0 else m1 if part == 1 else mt
+            if part == 3:  # A band: its grains flow along its near side and fade in and out at the ends of their run.
+                f = (gy + flow) % 1.0
+                if f < 0.1 or f > 0.9:
+                    glow *= smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
+                psi = _BAND0 + BAND_SPAN * f  # As _band, with its latitude's cos (gx) and sin (gz) kept.
+                gx, gy, gz = gx * cos(psi), gz, gx * sin(psi)
+            if not glow:
+                ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
+                continue
+            m = m0 if part == 0 else mt
             xv, yv, zv = m[0] * gx + m[1] * gy + m[2] * gz, m[3] * gx + m[4] * gy + m[5] * gz, m[6] * gx + m[7] * gy + \
                 m[8] * gz
-            if part != 1:
-                sk = xv * _KX + yv * _KY
-                b = glow * breath * (0.3 + 0.7 * smooth((sk + 0.3) / 0.6)) * smooth((zv + 0.12) / 0.3)
-            else:
-                rr = math.hypot(gx, gz) or 1.0
-                b = glow * (0.75 + 0.25 * smooth(((xv * _KX + yv * _KY) / rr + 0.5) / 1.0))
-                if zv < 0.0:
-                    b *= 0.55 * (1.0 - smooth((1.08 - math.hypot(xv, yv)) / 0.14))
+            sk = xv * _KX + yv * _KY  # The terminator and the fade round the back; flat past their ends.
+            b = glow * breath * (1.0 if sk >= 0.3 else 0.3 if sk <= -0.3 else 0.3 + 0.7 * smooth((sk + 0.3) / 0.6))
+            if zv < 0.18:
+                b *= smooth((zv + 0.12) / 0.3)
         q = s / (1.0 - zv * PERSP * 0.5)
         zn = 0.45 * zv
         ext((bx + xv * q, by + yv * q, b * light, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0), 0.0, 0.0,
@@ -996,7 +1024,7 @@ class Familiars:
         at = max(at, b.beam_next)
         b.beam_next = at + BEAM_GAP
         x, y = (b.last[0], b.last[1]) if b.last else b.place(at)[:2]
-        a = self._loop_angle(x, y)
+        a = self._hit(x, y)
         lx, ly = 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
         d = max(0.0, math.hypot(lx - x, ly - y) - (b.last[3] if b.last else b.size(1.0)))
         length = max(BEAM_MIN, min(BEAM_MAX, d / BEAM_SPEED))
@@ -1191,6 +1219,13 @@ class Familiars:
             for k, y in enumerate(live):
                 y.place = k if y.place is None else y.place + (k - y.place) * (1.0 - math.exp(-dt / 0.8))
             at = b.place(now)  # Once per body and frame.
+            if b.origin is not None and 0.0 <= now - b.born < 0.05:  # Its seat may still be opening as the others
+                r, h = SYSTEM * at[3], SYSTEM_TALL * at[3]  # move round: it condenses once they have made room.
+                if any(_gap((at[0] - r, at[1] - h, at[0] + r, at[1] + h), (
+                        o.last[0] - SYSTEM * o.last[3], o.last[1] - SYSTEM_TALL * o.last[3],
+                        o.last[0] + SYSTEM * o.last[3], o.last[1] + SYSTEM_TALL * o.last[3])) <= 0.0
+                       for o in self.bodies.values() if o is not b and o.last is not None):
+                    b.born = now
             # A seated planet always shows its name. One condensing on screen holds its name at nothing until it has
             # found its rails, then fades it in.
             want = 0.0 if b.origin is not None and (b.slot is None or now < b.born + CONDENSE) else 1.0
@@ -1284,7 +1319,7 @@ class Familiars:
         the name's row crosses it, and of a neighbour's body that crosses the row, and the name slides within it."""
         st = self.stage
         ns = st.name_scale
-        space = NAME_SPACE * ns
+        space = NAME_SPACE * ns + (2.0 * DRIFT if st.rings else 0.0)  # Seated bodies drift about their seats.
         edge = st.box[0] - 24.0 if st.box is not None else 1e9
         room = lambda o: min(o.full, st.name_room / 2.0)
         lx, ly = LOOP_BOX
@@ -1437,6 +1472,27 @@ class Familiars:
             if d < best:
                 best, ba = d, a
         return ba
+
+    def _hit(self, x, y):
+        """Where a pulse from (x, y) lands: the loop parameter of the loop's nearest point whose straight way from
+        (x, y) keeps HINT_CLEAR from the "LAST ANSWER" hint; from a seat under the hint none may, and then the point
+        whose way passes it widest."""
+        near = sorted((TAU * k / 96 for k in range(96)), key=lambda a: (60 * sin(a) - x) ** 2 + (
+            self.loop_y + 52 * sin(a) * cos(a) - y) ** 2)
+        hint = self.stage.hint
+        if not hint:
+            return near[0]
+        hx, hy0, hy1 = hint
+        zone = (-hx, self.loop_y + hy0, hx, self.loop_y + hy1)
+        best = (-1e9, near[0])
+        for a in near:
+            lx, ly = 60 * sin(a), self.loop_y + 52 * sin(a) * cos(a)
+            g = min(_gap((px, py, px, py), zone) for px, py in
+                    ((x + (lx - x) * i / 24.0, y + (ly - y) * i / 24.0) for i in range(25)))
+            if g >= HINT_CLEAR:
+                return a
+            best = max(best, (g, a))
+        return best[1]
 
     def moon_at(self, b, yg, now):
         """Where moonlet yg is about its parent b: (x, y, z) in b's radii, on its own orbit in b's ring plane (or its
@@ -1723,8 +1779,10 @@ class Familiars:
                                                                                 if yg.slot is not None) if y0]
             if o is not b:
                 ox, oy = o.last[0], o.last[1]
+                m1 = o.mats()[1]  # Its disc and rings as they lie, wide and flat; its moonlets have boxes of their own.
+                h = max([1.0] + [rr * math.hypot(m1[3], m1[5]) for rr in o.spec.ring_r]) * o.last[3] + g
                 r = reach(o.plan) * o.last[3] + g
-                others.append((ox - r, oy - r, ox + r, oy + r))  # Its body.
+                others.append((ox - r, oy - h, ox + r, oy + h))  # Its body.
                 if o.name_a > 0.01:
                     ot = oy + o.low + NAME_GAP
                     ox0, ox1 = o.name_span(ox)

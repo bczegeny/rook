@@ -13,6 +13,7 @@ import ctypes
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 import time
@@ -375,31 +376,6 @@ def orrery(out, at):
 # The sheet.
 # ---------------------------------------------------------------------------------------------------------------------
 
-def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
-    """One family on its own, settled and working (or asking), with its young: (image, body centre in pixels)."""
-    W, H = round(300 * scale), round(170 * scale)
-    cam = Camera(W, H, scale, W / 2 / scale - 420.0, H / 2 / scale - 14)  # The presence sits far off the frame.
-    st = fm.Stage(rx=420.0 / math.sin(0.9), ry=0.0, cy=0.0, size=fm.OVERLAY.size, name_scale=1.0,
-                  grains=fm.OVERLAY.grains, grain_rad=fm.OVERLAY.grain_rad, stands=True)
-    flock = fm.Familiars(st, loop_y=0.0, measure=cam.measure)
-    flock.add("x", NAMES[fam], fam, -30.0, seat=0.9)
-    for c in range(moons):
-        flock.spawn("x", f"c{c}", -20.0 + c)
-    if ask:
-        flock.ask("x", -8.0)
-    sc = new_scene(W / scale)
-    sc.handle({"state": "hidden"}, 0.0)
-    for f in range(-60, round(t * FPS)):
-        flock.step(f / FPS)
-    for b in flock.bodies.values():
-        b.theta = b.seat = b.seat_from = 0.9
-    flock.rows(t)
-    sc.step(t)
-    image = cam.frame(sc, flock, t)
-    cam.close()
-    return image, (W / 2, (H / 2 / scale - 14) * scale)
-
-
 MAIN_W, MAIN_H, MAIN_LOOP = 740, 370, 67  # The main overlay's window and its resting loop's height in it.
 HINT = ("Last answer", 0.0, 41.0, 0.85, 9.0, "c")  # The hint the overlay letters under the loop.
 
@@ -419,82 +395,16 @@ def layout_still(n, out, stage=None):
     return image, flock
 
 
-def sheet(out):
-    """v3-sheet.png: each family working and asking at the main overlay's size, at 1:1 and as 4x nearest-neighbour
-    crops; the asking row with one, two and three young (4x); then the main overlay's layouts at 1, 3, 6 and 10 threads
-    and the always-on view, each in the real 740 x 370 window at 1:1."""
-    fams = (("opus", "Claude: the Bell"), ("sol", "Codex and GPT: the Star"), ("herdr", "Herdr and Pi: the Pod"),
-            ("neon", "Gemini and Antigravity: the Whorl"))
-    cell, crop, tile = 465, (110, 92), (300, 170)
-    tiles = [[family_still(fam, out, ask=ask) for ask in (False, True)] for fam, _ in fams]
-    rows = [family_still("opus", out, ask=True, moons=m) for m in (1, 2, 3)]
-    layouts = [layout_still(n, out) for n in (1, 3, 6, 10)] + [layout_still(10, out, fm.ALWAYS)]
-    W = 4 * cell
-    H = 40 + 2 * (24 + tile[1] + 4 * crop[1] + 16) + (24 + 3 * 76 + 16) + 3 * (24 + MAIN_H + 8)
-    sheet_img = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
-    cr = cairo.Context(sheet_img)
-    cr.set_source_rgb(0.02, 0.02, 0.025)
-    cr.paint()
-
-    def caption(text, x, y, size=13):
-        cr.select_font_face("Noto Serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(size)
-        cr.set_source_rgb(0.85, 0.78, 0.62)
-        cr.move_to(x, y)
-        cr.show_text(text)
-
-    def zoom(img, cx, cy, size, x, y, k):
-        cr.save()
-        cr.rectangle(x, y, k * size[0], k * size[1])
-        cr.clip()
-        cr.translate(x, y)
-        cr.scale(k, k)
-        cr.set_source_surface(img, -(cx - size[0] / 2), -(cy - size[1] / 2))
-        cr.get_source().set_filter(cairo.FILTER_NEAREST)
-        cr.paint()
-        cr.restore()
-
-    caption("Familiars v3. Each family at the main overlay's size for one to three threads (33 px tall), working and "
-            "asking: 1:1 above, 4x nearest-neighbour below.", 12, 26, 15)
-    y = 40
-    for state, k in (("working", 0), ("asking", 1)):
-        for c, ((fam, label), row) in enumerate(zip(fams, tiles)):
-            img, (bx, by) = row[k]
-            x = c * cell
-            caption(f"{label}, {state}", x + 12, y + 18)
-            cr.set_source_surface(img, x + (cell - img.get_width()) / 2, y + 24)
-            cr.paint()
-            zoom(img, bx + (24 if k else 0), by - 4, crop, x + (cell - 4 * crop[0]) / 2, y + 24 + tile[1], 4)
-        y += 24 + tile[1] + 4 * crop[1] + 16
-    caption("Asking with one, two and three young: one still row on the side away from the loop, at mid-height, 3 px "
-            "apart (the filament runs left to the loop). 3x.", 12, y + 18)
-    for m, (img, (bx, by)) in enumerate(rows):
-        zoom(img, bx + 40, by + 2, (150, 76), 12 + m * 3 * 155 + 30 * m, y + 24, 3)
-    y += 24 + 3 * 76 + 16
-    for k, (n, (img, flock)) in enumerate(zip((1, 3, 6, 10, 10), layouts)):
-        x, yy = (k % 2) * (MAIN_W + 20) + 12, y + (k // 2) * (24 + MAIN_H + 8)
-        view = "the always-on view" if flock.stage is fm.ALWAYS else "the main overlay"
-        caption(f"{n} thread{'s' if n > 1 else ''} on {view}, its real {MAIN_W} x {MAIN_H} window at 1:1: "
-                f"{flock.pool.total()} flights grains", x, yy + 18)
-        cr.set_source_surface(img, x, yy + 24)
-        cr.paint()
-        cr.set_source_rgb(0.25, 0.25, 0.28)
-        cr.rectangle(x - 0.5, yy + 23.5, MAIN_W + 1, MAIN_H + 1)
-        cr.set_line_width(1)
-        cr.stroke()
-    sheet_img.write_to_png(os.path.join(out, "v3-sheet.png"))
-
-
 PART, MAX_DB = 4.0, 0.2  # icons_read7._motion's limits: shape parting in px, and a lit grain's glow step per frame.
 
 
 def _shapes(flock, now):
-    """Slot ranges of every settled shape now: a body that has landed and is not budding, returning, crossfading or
-    unwinding, and each young that has finished budding. Loose dust in flight (birth, buds, returns, the unwind, the
-    hairs) is free dust, as icons_read7 leaves Gather's loose dust out."""
+    """Slot ranges of every settled shape now: a planet that has condensed and is not crossfading or thinning, and each
+    moonlet that has condensed. Loose dust (condensing, thinning) is free dust, as icons_read7 leaves Gather's loose
+    dust out."""
     out = {}
     for b in flock.bodies.values():
-        busy = (b.origin is not None and now - b.born < 2.75) or b.finish_at is not None or b.old is not None or any(
+        busy = (b.origin is not None and now - b.born < fm.CONDENSE) or b.finish_at is not None or b.old is not None or any(
             now - y.born < 1.5 or y.gone is not None for y in b.young)
         if busy:
             continue
@@ -502,7 +412,7 @@ def _shapes(flock, now):
             out[b.tid] = (b.slot, len(b.grains))
         for y in b.young:
             if y.slot is not None:
-                out[y.cid] = (y.slot, len(y.grains))
+                out[y.cid] = (y.slot, y.grains)
     return out
 
 
@@ -599,12 +509,13 @@ def layout_flock(n, stage=None, measure=None):
 def room(n, seconds=8.0):
     """The least gaps over a run of n threads on the main overlay, every frame, from any body or young grain (and any
     name) to the loop's outline, to the "LAST ANSWER" hint, and above the loop's top; and any two names that meet.
-    Names are measured at 10 px a letter, a little wider than the Filament caps."""
+    Names are measured at 10 px a letter, a little wider than the Filament caps. Every planet sends one pulse: the
+    least gap from a pulse's grain to the hint."""
     flock = layout_flock(n)
-    for tid in ("t3", "t6"):  # More asking rows, on both sides.
+    for tid in ("t3", "t6"):  # More asking, on both sides: each sends a pulse.
         if tid in flock.bodies:
             flock.ask(tid, 1.0)
-    gaps = {"loop": 1e9, "hint": 1e9, "above": 1e9, "names": 1e9, "edge": 1e9, "tether": 1e9}
+    gaps = {"loop": 1e9, "hint": 1e9, "above": 1e9, "names": 1e9, "edge": 1e9, "pulse": 1e9}
     foot = flock.needed_height() - MAIN_LOOP  # The window's bottom below the loop, grown for rows under it.
     hx, hy0, hy1 = fm.HINT_BOX
     hint = (-hx, hy0, hx, hy1)
@@ -612,18 +523,20 @@ def room(n, seconds=8.0):
         now = f / FPS
         flock.step(now)
         rows = flock.rows(now)
+        if f == 0:
+            for k, tid in enumerate(flock.bodies):  # Every planet reports once, a little apart.
+                flock.beam(tid, "in", 0.1 * k)
         if f < 0:
             continue
+        pulse = fm.pulse_rows(flock, [], now)
+        for i in range(0, len(pulse), 11):
+            if pulse[i + 2] > 0.02:
+                gaps["pulse"] = min(gaps["pulse"], fm._gap((pulse[i], pulse[i + 1]) * 2, hint))
         slots = []
         for b in flock.bodies.values():
-            slots += [i for s_, n_ in ((b.slot, len(b.grains)),) + tuple((y.slot, len(y.grains)) for y in b.young
+            slots += [i for s_, n_ in ((b.slot, len(b.grains)),) + tuple((y.slot, y.grains) for y in b.young
                                                                        if y.slot is not None) for i in
                       fm.slot_range(s_, n_)]
-        for b in flock.bodies.values():
-            if b.fil is not None:
-                for i in fm.slot_range(*b.fil):
-                    if rows[i * 11 + 2] > 0.02:
-                        gaps["tether"] = min(gaps["tether"], fm._gap((rows[i * 11], rows[i * 11 + 1]) * 2, hint))
         for i in slots:
             x, y, a = rows[i * 11], rows[i * 11 + 1], rows[i * 11 + 2]
             if a < 0.02:
@@ -639,44 +552,6 @@ def room(n, seconds=8.0):
             gaps["edge"] = min(gaps["edge"], 370.0 - max(-x0, x1), foot - top - 8.0)
             boxes.append(box)
     return gaps
-
-
-def birth_flock(at=0.0):
-    """A body already seated on the main overlay's right, and a new one born at `at` from a strand that landed on
-    the right, whose seat is on the left: it has to go round the loop."""
-    flock = fm.Familiars(fm.OVERLAY)
-    flock.add("t0", "Tech", "opus", at - 30.0)
-    flock.spawn("t0", "t0c0", at - 25.0)
-    b = flock.add("t1", "Neon Review", "neon", at)
-    b.origin, b.back = (168.0, -4.0), (-1.0, 0.0)
-    return flock
-
-
-def birth_room(seconds=4.0):
-    """The least gap from the new body's grains to the loop's box over its birth (once it has gathered off the
-    strand), and the most its name shows while the name or the body meets the loop or the hint."""
-    flock = birth_flock()
-    lx, ly = fm.LOOP_BOX
-    hx, hy0, hy1 = fm.HINT_BOX
-    keep = ((-lx, -ly, lx, ly), (-hx, hy0, hx, hy1))
-    gap, leak = 1e9, 0.0
-    for f in range(-60, round(seconds * FPS)):
-        now = f / FPS
-        flock.step(now)
-        rows = flock.rows(now)
-        b = flock.bodies["t1"]
-        if now >= 1.0 and b.slot is not None:
-            for i in fm.slot_range(b.slot, len(b.grains)):
-                if rows[i * 11 + 2] > 0.02:
-                    gap = min(gap, fm._gap((rows[i * 11], rows[i * 11 + 1]) * 2, keep[0]))
-        x, y, _, size, _ = b.last
-        top = y + b.low + fm.NAME_GAP
-        r = fm.reach(b.plan) * size
-        x0, x1 = b.name_span(x)
-        if any(fm._gap(box, k) < 0.0 for box in ((x0, top, x1, top + 14.0),
-                                                 (x - r, y - r, x + r, y + r)) for k in keep):
-            leak = max([leak] + [a for name, _, _, a, _, _ in flock.names(now) if name == "Neon Review"])
-    return gap, leak
 
 
 LONG = ("Landing Copy", "Voice takes for the install", "Live hover, companion mode, landing page",
@@ -715,7 +590,7 @@ def long_room(stage, n, seconds=8.0):
             if f < 60:  # A second for the count's sizes and the names' fade to settle.
                 continue
             for b in flock.bodies.values():
-                pull = max(pull, abs(b.way(now)[0]) - abs(b.last[0]))
+                pull = max(pull, abs(b.home(now)[0]) - abs(b.last[0]))
             if short:
                 continue
             shown = shown_names(flock, now)
@@ -730,7 +605,7 @@ def long_room(stage, n, seconds=8.0):
                                                       if o[1] < box[3] and box[1] < o[3]])  # Names on one row.
                 boxes.append(box)
             for b in flock.bodies.values():  # Bodies and young: not the orbit's trace or an asking tether.
-                for slot, count in [(b.slot, len(b.grains))] + [(y.slot, len(y.grains)) for y in b.young if y.slot]:
+                for slot, count in [(b.slot, len(b.grains))] + [(y.slot, y.grains) for y in b.young if y.slot]:
                     for i in fm.slot_range(slot, count):
                         if rows[i * 11 + 2] > 0.02:
                             worst["loop"] = min([worst["loop"]] + [fm._gap((rows[i * 11], rows[i * 11 + 1]) * 2, k)
@@ -771,8 +646,7 @@ def detail_room(stage, n):
         others = list(keep) + [c for c in flock.landed_boxes() if c]
         others += [(x0, top, x1, top + 14.0 * ns) for name, x0, top, x1, a in shown_names(flock, now) if name != b.shown]
         for o in flock.bodies.values():
-            slots = [(y.slot, len(y.grains)) for y in o.young if y.slot is not None] + [
-                (y.hair, y.nh) for y in o.young if y.hair is not None]
+            slots = [(y.slot, y.grains) for y in o.young if y.slot is not None]
             if o is not b:
                 slots.append((o.slot, len(o.grains)))
             others += [(rows[i * 11], rows[i * 11 + 1]) * 2 for s_, c in slots for i in fm.slot_range(s_, c)
@@ -812,58 +686,6 @@ def shown_names(flock, now):
         w = flock.measure(name)
         out.append((name, x - w / 2.0, top, x - w / 2.0 + (w if cut is None else cut), a))
     return out
-
-
-def newborn(stage, n, way, measure=None):
-    """n - 1 threads of LAYOUT seated on stage, and a new one born at 0 from the loop (way "loop") or from a send
-    strand's far end right of the loop ("strand")."""
-    flock = layout_flock(n - 1, stage, measure=measure)
-    for f in range(-120, 0):
-        flock.step(f / FPS)
-        flock.rows(f / FPS)
-    b = flock.add("nb", "Newborn", "neon", 0.0)
-    if measure:
-        b.name_half = measure(b.name) / 2.0
-    if way == "loop":
-        lx, ly = fm.loop_point(flock, *b.home(0.0)[:2])
-        d = math.hypot(lx, ly) or 1.0
-        b.origin, b.back = (lx, ly), (-lx / d, -ly / d)
-    else:
-        b.origin, b.back = ((168.0, -4.0) if stage.rings else (230.0, 30.0)), (-1.0, 0.0)
-    return flock, b
-
-
-def newborn_room(stage, n, way, seconds=3.5):
-    """Over a birth, every frame: the least gap from the newborn's unfurled body (its lit grains' box) to any other
-    body or young (theirs), and from its shown name to any other name; and whether it went gathered."""
-    flock, b = newborn(stage, n, way)
-    body, names, leak = 1e9, 1e9, 0.0
-    for f in range(round(seconds * FPS)):
-        now = f / FPS
-        flock.step(now)
-        rows = flock.rows(now)
-
-        def box(slot, count):
-            pts = [(rows[i * 11], rows[i * 11 + 1]) for i in fm.slot_range(slot, count) if rows[i * 11 + 2] > 0.02]
-            return (min(x for x, _ in pts), min(y for _, y in pts), max(x for x, _ in pts),
-                    max(y for _, y in pts)) if pts else None
-
-        if b.slot is not None and b.gathered < 0.01 and (mine := box(b.slot, len(b.grains))):
-            for o in flock.bodies.values():
-                if o is not b and o.slot is not None:
-                    for slot, count in [(o.slot, len(o.grains))] + [(y.slot, len(y.grains)) for y in o.young
-                                                                     if y.slot is not None]:
-                        if (other := box(slot, count)):
-                            body = min(body, fm._gap(mine, other))
-        ns = flock.stage.name_scale
-        boxes = {name: (x0, top, x1, top + 14.0 * ns) for name, x0, top, x1, a in shown_names(flock, now) if a > 0.01}
-        if "Newborn" in boxes:
-            names = min([names] + [fm._gap(boxes["Newborn"], v) for k, v in boxes.items() if k != "Newborn"])
-        # Below its settled light or size (not drawn, still gathering off its strand or the loop, travelling
-        # gathered, or not yet unfurled), its name shows not at all.
-        if b.slot is None or now < b.born + 2.0 or b.gathered > 0.01 or b.last[3] < b.size(b.last[2]) - 1e-6:
-            leak = max([leak] + [a for name, *_, a in shown_names(flock, now) if name == "Newborn"])
-    return body, names, b.route is None, leak
 
 
 LANDED_NAMES = ["Docs Pass", "Voice Takes", "Installer", "Release Notes", "Parity Gate", "Herdr Pane Sync", "Pi Agent",
@@ -984,36 +806,6 @@ def landed_still(out):
     _page(panels, os.path.join(out, "v4-landed.png"), W)
 
 
-def young_still(out):
-    """v4-young.png: each family working and asking with three young, at the main overlay's size: 1:1, then 4x
-    nearest-neighbour crops. The loop is far to the left, so the young trail right."""
-    fams = (("opus", "Bell"), ("sol", "Star"), ("herdr", "Pod"), ("neon", "Whorl"))
-    crop, k = (132, 70), 4
-    panels = []
-    for fam, label in fams:
-        shots = [family_still(fam, out, moons=3, ask=ask) for ask in (False, True)]
-        row = cairo.ImageSurface(cairo.FORMAT_RGB24, 2 * 300 + 2 * k * crop[0] + 3 * 12, k * crop[1])
-        cr = cairo.Context(row)
-        x = 0
-        for img, _ in shots:
-            cr.set_source_surface(img, x, (row.get_height() - img.get_height()) / 2)
-            cr.paint()
-            x += 300 + 12
-        for img, (bx, by) in shots:
-            cr.save()
-            cr.rectangle(x, 0, k * crop[0], k * crop[1])
-            cr.clip()
-            cr.translate(x, 0)
-            cr.scale(k, k)
-            cr.set_source_surface(img, -(bx + 44 - crop[0] / 2), -(by + 2 - crop[1] / 2))
-            cr.get_source().set_filter(cairo.FILTER_NEAREST)
-            cr.paint()
-            cr.restore()
-            x += k * crop[0] + 12
-        panels.append((f"The {label} with three young: working, then asking, at 1:1; the same at 4x", row))
-    _page(panels, os.path.join(out, "v4-young.png"), panels[0][1].get_width() + 24)
-
-
 def _settle(cam, flock, sc, t, pre=8.0, hover=None, hover_at=None):
     """Step the flock and the scene from -pre to t at FPS (hovering hover from hover_at) and take the frame at t."""
     for f in range(round(-pre * FPS), round(t * FPS) + 1):
@@ -1041,144 +833,6 @@ def _tiles(images, cols, gap=12):
         cr.set_source_surface(img, (k % cols) * (w + gap), (k // cols) * (h + gap))
         cr.paint()
     return out
-
-
-def v4(out):
-    """The v4 stills: the stage's detail line, the main overlay's detail line and tether by LAST ANSWER, the birth
-    path, the young, the landed lines, and 15 and 20 threads."""
-    W, H = ov.COMPANION_STAGE
-    cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
-    cam.name_grow = fm.COMPANION.name_scale
-    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",), measure=cam.measure,
-                         measure_label=cam.measure_label)
-    for b in flock.bodies.values():  # Turned back, so Tech sits in front, left of the loop.
-        b.theta, b.seat, b.seat_from = b.theta - 1.65, b.seat - 1.65, b.seat_from - 1.65
-    flock.detail("t0", model="claude-opus-5-5", doing="Writing the landing copy",
-                 since=-260.0)
-    flock.land("d0", "Docs Pass", -250.0)
-    flock.land("d1", "Voice Takes", -70.0)
-    sc = new_scene(W / ov.COMPANION_SCALE)
-    sc.handle({"state": "ready"}, -8.0)
-    img = _settle(cam, flock, sc, 4.0, hover="t0", hover_at=2.0)
-    cam.close()
-    _page([("Tech hovered left of the loop on the companion stage: its detail line ends under its name's right end and "
-            "grows away from the loop, clear of the landed lines", img)], os.path.join(out, "v4-stage-detail.png"), W)
-
-    cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
-    flock = layout_flock(6, measure=cam.measure)
-    flock.measure_label = cam.measure_label
-    flock.detail("t0", model="claude-opus-5-5", doing="Writing the landing copy",
-                 since=-260.0)
-    img = _settle(cam, flock, new_scene(MAIN_W), 4.0, hover="t0", hover_at=2.0)
-    cam.close()
-    _page([("Six threads, Tech hovered beside LAST ANSWER; Neon Review asks, its tether clear of the hint", img)],
-          os.path.join(out, "v4-hover-detail.png"), MAIN_W + 24)
-
-    frames = []
-    for t in (0.2, 1.0, 1.5, 2.0, 2.5, 3.4):
-        cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
-        flock = birth_flock()
-        flock.measure = cam.measure
-        for b in flock.bodies.values():
-            b.name_half = cam.measure(b.name) / 2.0
-        frames.append(_settle(cam, flock, new_scene(MAIN_W), t, pre=1.0))
-        cam.close()
-    _page([("Neon Review born where its strand landed, right of the loop, glides round under the loop to its seat on "
-            "the left; its name holds hidden until it is clear (0.2, 1.0, 1.5, 2.0, 2.5, 3.4 s)", _tiles(frames, 2))],
-          os.path.join(out, "v4-birth.png"), 2 * MAIN_W + 36)
-
-    young_still(out)
-    landed_still(out)
-    shots = []
-    for n in (15, 20):
-        img, flock = layout_still(n, out)
-        shots.append((f"{n} threads, the window grown to {img.get_height()} px; rows offset by half a column", img))
-    _page(shots, os.path.join(out, "v4-15.png"), MAIN_W + 24)
-
-
-def v5(out):
-    """The v5 birth strips: a birth from the loop among five seated threads on the main overlay, and from a strand
-    beside five on the stage, six frames each."""
-    W, H = ov.COMPANION_STAGE
-    for name, stage, way, size in (("main", fm.OVERLAY, "loop", (MAIN_W, MAIN_H)), ("stage", fm.COMPANION, "strand", (W, H))):
-        frames = []
-        for t in (0.3, 1.2, 1.6, 2.0, 2.4, 3.2):
-            if stage is fm.OVERLAY:
-                cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
-            else:
-                cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
-                cam.name_grow = fm.COMPANION.name_scale
-            flock, b = newborn(stage, 6, way, measure=cam.measure)
-            flock.measure_label = cam.measure_label
-            sc = new_scene(size[0] / (1.0 if stage is fm.OVERLAY else ov.COMPANION_SCALE))
-            for f in range(-120, round(t * FPS) + 1):
-                now = f / FPS
-                if now >= 0.0:
-                    flock.step(now)
-                    flock.rows(now)
-                    flock.landed_lines(now)
-                sc.step(now)
-            frames.append(cam.frame(sc, flock, t, extra_names=[HINT] if flock.stage.hint else ()))
-            cam.close()
-        how = "gathered, small and dim, as no clear way" if b.route is None else "on a way clear of the seated bodies, as one"
-        _page([(f"Newborn born from the {way} beside five seated threads on the {'main overlay' if name == 'main' else 'stage'}"
-                f": it travels {how} exists; its name holds until clear (0.3, 1.2, 1.6, 2.0, 2.4, 3.2 s)",
-                _tiles(frames, 2))], os.path.join(out, f"v5-birth-{name}.png"), 2 * frames[0].get_width() + 36)
-
-
-NAMED = ("Audit the seat solver against real thread titles, then the name rooms, the detail line and the landed "
-         "columns, at six, ten and twenty threads, on the main overlay and the stage, and report each finding")[:200], \
-    "Live hover, companion mode, landing page", "Voice takes for the install", "Installer suites from a tagless clone", \
-    "Seat solver at twenty seats", "Night volume and the restart report"
-
-
-def v5_names(out):
-    """The v5 name stills: six threads with names of 27 to 40 characters and one of 200, that one hovered, on the main
-    overlay and the stage."""
-    W, H = ov.COMPANION_STAGE
-    for name, stage, size in (("main", fm.OVERLAY, MAIN_W), ("stage", fm.COMPANION, W)):
-        if stage is fm.OVERLAY:
-            cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
-        else:
-            cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
-            cam.name_grow = fm.COMPANION.name_scale
-        flock = layout_flock(6, stage, measure=cam.measure)
-        flock.measure_label = cam.measure_label
-        for b, text in zip(flock.bodies.values(), NAMED):
-            b.name, b.name_half = text, cam.measure(text) / 2.0
-        flock.detail("t0", model="claude-opus-5-5", doing="Reading the seat solver", since=-260.0)
-        img = _settle(cam, flock, new_scene(size / (1.0 if stage is fm.OVERLAY else ov.COMPANION_SCALE)), 4.0,
-                      hover="t0", hover_at=2.0)
-        cam.close()
-        lengths = ", ".join(str(len(t)) for t in NAMED)
-        _page([(f"Names of {lengths} characters, cut at their rooms; the longest hovered", img)],
-              os.path.join(out, f"v5-names-{name}.png"),
-              img.get_width() + 24)
-
-
-def v6(out):
-    """The v6 stills: six threads named with the invented real-length titles on the main overlay and the stage, as
-    they rest and with a cut name hovered."""
-    from flights_capture import NAMES as TITLES
-    W, H = ov.COMPANION_STAGE
-    for where, stage in (("main", fm.OVERLAY), ("stage", fm.COMPANION)):
-        for hover in (None, "t1"):
-            if stage is fm.OVERLAY:
-                cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
-            else:
-                cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
-                cam.name_grow = fm.COMPANION.name_scale
-            flock = layout_flock(6, stage, measure=cam.measure)
-            flock.measure_label = cam.measure_label
-            for b, text in zip(flock.bodies.values(), TITLES):
-                b.name = text
-            flock.detail("t1", model="claude-opus-5-5", doing="Reading the landing pass", since=-260.0)
-            img = _settle(cam, flock, new_scene(MAIN_W if stage is fm.OVERLAY else W / ov.COMPANION_SCALE), 4.0,
-                          hover=hover, hover_at=2.0)
-            cam.close()
-            name = f"v6-hover-{where}.png" if hover else f"v6-names-{where}-6.png"
-            what = "one cut name hovered" if hover else "at rest"
-            _page([(f"Six real-length titles, {what}", img)], os.path.join(out, name), img.get_width() + 24)
 
 
 def shimmer_rows(flock, now, n=240):
@@ -1352,6 +1006,201 @@ def probe(out):
     print(f"loop peak {loop[0]} (99th pct {loop[1]}); probe row at 1.0: peak {row[0]} (99th pct {row[1]})")
 
 
+def condense_check(stage, n):
+    """A planet with two moonlets condenses among n - 1 seated ones: how near the centre frame one's nearest lit grain
+    is and how far its farthest (in its radii), how long after it began to condense its limb's, bands', rings' and moonlets' grains have settled,
+    its name's alpha before then, and the least gap from its grains to another planet's system."""
+    flock = layout_flock(n - 1, stage) if n > 1 else fm.Familiars(stage)
+    for f in range(-120, 0):
+        flock.step(f / FPS)
+        flock.rows(f / FPS)
+    b = flock.add("oak/new", "Newborn", "opus", 0.0, origin=(0.0, 0.0))
+    for c in range(2):
+        flock.spawn("oak/new", f"oak/new/c{c}", 0.0)
+    out = {"first": None, "far": 0.0, "leak": 0.0, "gap": 1e9}
+    done = {}
+    parts = {}
+    for f in range(0, round(4.5 * FPS)):  # It may wait a second or so for its seat to open.
+        now = f / FPS
+        flock.step(now)
+        flock.rows(now)
+        if b.slot is None or b.last is None:
+            continue
+        x, y, _, size, pts = b.last
+        lit = [(pts[i], pts[i + 1]) for i in range(0, len(pts), 11) if pts[i + 2] > 0.02]
+        if lit and out["first"] is None:
+            out["first"] = min(math.hypot(px - x, py - y) for px, py in lit) / size
+        if now < fm.CONDENSE:
+            out["far"] = max([out["far"]] + [math.hypot(px - x, py - y) / size for px, py in lit])
+            for name, *_, a in shown_names(flock, now):
+                if name == b.shown:
+                    out["leak"] = max(out["leak"], a)
+        if not parts:
+            parts = {"limb": [i for i, g in enumerate(b.grains) if g[4] == 2 and g[3]],
+                     "bands": [i for i, g in enumerate(b.grains) if g[4] in (0, 3) and g[3]],
+                     "rings": [i for i, g in enumerate(b.grains) if g[4] == 1 and g[3]]}
+        light = fm.LOOP_REST * stage.dim * (1.0 - 0.45 * fm.smooth(b.behind))  # As _body_rows lights it.
+        if b.breath(now) == 1.0 and flock.quiet:
+            light *= 1.0 - (1.0 - fm.QUIET) * flock.quiet
+        settled = fm._planet_shape(b.grains, b.mats(), x, y, size, light, b.breath(now), 1.0)
+        for part, idx in parts.items():
+            if part not in done and idx and all(math.hypot(pts[i * 11] - settled[i * 11], pts[i * 11 + 1] - settled[
+                    i * 11 + 1]) < 0.5 and abs(pts[i * 11 + 2] - settled[i * 11 + 2]) < 0.002 for i in idx):
+                done[part] = now - b.born
+        moons = [y_ for y_ in b.young if y_.slot is not None]
+        if "moons" not in done and moons and all(now - max(y_.born, b.born + 0.8 * fm.CONDENSE) >= fm.MOON_CONDENSE
+                                                 for y_ in moons):
+            done["moons"] = now - b.born
+        for o in flock.bodies.values():
+            if o is not b and o.last is not None:
+                r = fm.SYSTEM * o.last[3]
+                box = (o.last[0] - r, o.last[1] - fm.SYSTEM_TALL * o.last[3], o.last[0] + r,
+                       o.last[1] + fm.SYSTEM_TALL * o.last[3])
+                out["gap"] = min([out["gap"]] + [fm._gap((px, py, px, py), box) for px, py in lit])
+    for part in ("limb", "bands", "rings", "moons"):
+        out[part] = done.get(part, 0.0 if part == "rings" and not parts.get("rings") else 9.9)
+    if not parts.get("rings"):
+        out["rings"] = out["bands"]
+    out["first"] = out["first"] or 0.0
+    return out
+
+
+def planet_checks():
+    """The Designer's tests the model can measure without GL: 1 (centre and peak), 2 (no grain between bodies), 3
+    (neighbour pairs), 4 (two processes), 5 (moonlets hide and count), 8 (shimmer), 9 (asking) and 10 (grains)."""
+    ok = True
+    # 1: at 24 and 33 px every planet shows its limb, a curved band, and a ring or a storm; its centre is never its
+    # brightest part, and no grain outshines its limb's peak.
+    worst_c, worst_p, bare = 0.0, 0.0, []
+    for tall in (24.0, 33.0):
+        for k in range(200):
+            tid = f"oak/t{k}"
+            sp = fm.planet_spec(tid)
+            bands, storm = fm.rails(sp, tall)
+            if bands < 1 or (sp.rings == "none" and not storm):
+                bare.append((tid, tall))
+            b = fm.Body(tid, tid, "opus", 0.0, None, 0.0, fm.OVERLAY, 7)
+            for ph in (0.0, 7.0, 19.0):
+                b.phase = ph
+                pts = fm._planet_shape(fm.build_planet(tid, 160, tall), b.mats(), 0.0, 0.0, tall / 2, 1.0, 1.0, 1.0)
+                limb = max(pts[i + 2] for i, g in zip(range(0, len(pts), 11), fm.build_planet(tid, 160, tall))
+                           if g[4] == 2)
+                centre = max([pts[i + 2] for i in range(0, len(pts), 11) if math.hypot(pts[i], pts[i + 1]) < 0.35 *
+                              tall / 2] or [0.0])
+                worst_c = max(worst_c, centre / limb)
+                worst_p = max(worst_p, max(pts[i + 2] for i in range(0, len(pts), 11)) / limb)
+    print(f"test 1: 400 planets at 24 and 33 px: {len(bare)} lack a band or both a ring and a storm; centre at most "
+          f"{worst_c:.2f} of the limb's peak (under 1); brightest grain {worst_p:.2f} of it (1.00 or less)")
+    ok &= not bare and worst_c < 1.0 and worst_p <= 1.0001
+    # 3: neighbour pairs.
+    rng = random.Random(7)
+    pairs = [(f"x{rng.getrandbits(40)}", f"x{rng.getrandbits(40)}") for _ in range(5000)]
+
+    def differ(a, b):
+        tilt = (a.tilt > 0) != (b.tilt > 0) or abs(math.degrees(a.tilt - b.tilt)) >= 20.0
+        return (a.rings != b.rings) + tilt + (a.band_n != b.band_n) >= 2
+    good = sum(differ(fm.planet_spec(a), fm.planet_spec(b)) for a, b in pairs)
+    print(f"test 3: {good} of {len(pairs)} random pairs differ in 2 of the 3 silhouette cues "
+          f"({100.0 * good / len(pairs):.1f}%; 90 wanted, the rules' ceiling about 90.3)")
+    ok &= good >= 0.89 * len(pairs)
+    # 4: the same ids give the same rows in another process.
+    code = ("import sys, hashlib; sys.path.insert(0, 'desktop'); import familiars_capture as c; "
+            "print(c.planet_digest())")
+    other = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=os.path.join(HERE, ".."))
+    same = other.stdout.strip() == planet_digest()
+    print(f"test 4: twelve ids' rows over a settled run, in two processes: {'identical' if same else 'DIFFERENT'}")
+    ok &= same
+    # 2, 5 and 10 over a run of ten threads with moonlets (6 on one planet), every report pulsing.
+    flock = layout_flock(10)
+    for c in range(6):
+        flock.spawn("t5", f"t5c{c}", -20.0)
+    stray, hidden_lit, apart, frames, pool = 0.0, 0.0, 0, 0, 0
+    for f in range(-120, round(24.0 * FPS)):
+        now = f / FPS
+        flock.step(now)
+        rows = flock.rows(now)
+        if f < 0:
+            continue
+        pool = max(pool, flock.pool.total())
+        for b in flock.bodies.values():
+            x, y, _, size, pts = b.last
+            for yg in b.young:
+                if yg.slot is None or yg.at is None:
+                    continue
+                xv, yv, zv, s = yg.at
+                seg = [rows[i * 11 + 2] for i in fm.slot_range(yg.slot, yg.grains) if i * 11 + 2 < len(rows)]
+                if zv < 0.0 and math.hypot(xv, yv) < 1.0 - s / size:  # Wholly behind the disc.
+                    hidden_lit = max([hidden_lit] + seg)
+        b = flock.bodies["t0"]  # Three moonlets: apart enough to count, each a moonlet's width from the others.
+        spots = [(b.last[0] + yg.at[0] * b.last[3], b.last[1] + yg.at[1] * b.last[3]) for yg in b.young
+                 if yg.at is not None and not (yg.at[2] < 0.0 and math.hypot(*yg.at[:2]) < 1.0)]
+        frames += 1
+        apart += all(math.dist(p, q) >= 7.0 for i, p in enumerate(spots)
+                     for q in spots[i + 1:])
+        centres = [(o.last[0], o.last[1], fm.SYSTEM * o.last[3] + 1.0) for o in flock.bodies.values()]
+        for i in range(0, len(rows), 11):
+            if rows[i + 2] > 0.02:
+                stray = max(stray, min(math.hypot(rows[i] - cx, rows[i + 1] - cy) - r for cx, cy, r in centres))
+    print(f"test 2: the farthest lit grain outside its planet's system {stray:.2f} px (0: nothing between bodies)")
+    print(f"test 5: brightest moonlet grain wholly behind its disc {hidden_lit:.3f} (0); three moonlets countable "
+          f"(7 px apart, hidden ones aside) in {100.0 * apart / frames:.0f}% of frames; six on one planet: "
+          f"{sum(1 for y_ in flock.bodies['t5'].young if y_.k >= fm.DEBRIS)} of them as debris")
+    print(f"test 10: ten threads with {sum(len(o.young) for o in flock.bodies.values())} moonlets take {pool} slots "
+          f"(1800)")
+    ok &= stray <= 0.01 and hidden_lit <= 0.01 and pool <= fm.POOL
+    # 8: one hit peaks at +55%; three in one second at one point stay at +70% or less; all ends within 1.4 s.
+    flock = fm.Familiars(fm.OVERLAY)
+    flock.hits = [(0.2, 0.0, fm.SHIMMER_PEAK)]
+    lone = max(flock.shimmer(u / 400, 0.0) for u in range(400))
+    flock.hits = [(0.2, 0.0, fm.SHIMMER_PEAK), (0.2, 0.4, fm.SHIMMER_PEAK), (0.2, 0.8, fm.SHIMMER_PEAK)]
+    most = max(flock.shimmer(u / 200, t / 30) for u in range(200) for t in range(0, 70))
+    flock.hits = [(0.2, 0.0, fm.SHIMMER_PEAK)] * 3  # Three at once, at one place: the soft clip's ceiling.
+    once = max(flock.shimmer(u / 400, 0.0) for u in range(400))
+    late = max(flock.shimmer(u / 200, 0.8 + 1.4) for u in range(200))
+    far = max(flock.shimmer(0.7, t / 60) for t in range(0, 72))  # Half the path from the hit.
+    print(f"test 8: one hit peaks at +{100 * lone:.0f}% (55); three in a second at +{100 * most:.0f}% at most, three at "
+          f"once +{100 * once:.1f}% (70); "
+          f"+{100 * late:.1f}% 1.4 s after the last (0); half the path away +{100 * far:.1f}% at most (faint)")
+    ok &= abs(lone - 0.55) < 0.005 and most <= 0.7001 and 0.6 < once <= 0.7001 and late == 0.0
+    # 9: six planets, one asking: in every 2 s window its limb is 1.4 times every other limb at least once, and it is
+    # the only still planet.
+    flock = layout_flock(6)
+    asker = flock.bodies["t1"]
+    asker.asking_at = None
+    for f in range(-120, round(12.0 * FPS)):
+        now = f / FPS
+        if f == 0:
+            flock.ask("t1", 0.0)
+        flock.step(now)
+        rows = flock.rows(now)
+        if f == 0:
+            limbs, still = [], []
+        if f < 0:
+            continue
+        peaks = {}
+        for o in flock.bodies.values():
+            idx = [i for i, g in zip(fm.slot_range(o.slot, len(o.grains)), o.grains) if g[4] == 2 and g[3]]
+            peaks[o.tid] = max(rows[i * 11 + 2] for i in idx)
+        limbs.append((now, peaks["t1"] / max(v for k, v in peaks.items() if k != "t1")))
+        still.append((now, asker.rate, min(o.rate for o in flock.bodies.values() if o is not asker)))
+    windows = [max(r for t, r in limbs if w <= t < w + 2.0) for w in [k * 0.5 for k in range(21)]]
+    print(f"test 9: the asking limb against the brightest other, best in each 2 s window: least {min(windows):.2f} "
+          f"(1.4); its spin rate after 1.3 s {max(r for t, r, _ in still if t > 1.3):.2f} (0), the others' least "
+          f"{min(o for _, _, o in still):.2f}")
+    ok &= min(windows) >= 1.4 and max(r for t, r, _ in still if t > 1.3) == 0.0 and min(o for _, _, o in still) > 0.5
+    return ok
+
+
+def planet_digest():
+    """A digest of twelve ids' rows over a settled run on the main overlay: the same in every process."""
+    import hashlib
+    flock = orrery_flock(fm.OVERLAY, [(SHEET_IDS[k], f"Thread {k}", "opus") for k in range(12)], P1_MOONS)
+    for f in range(0, 120):
+        flock.step(f / FPS)
+        rows = flock.rows(f / FPS)
+    return hashlib.sha256(repr([round(v, 9) for v in rows]).encode()).hexdigest()
+
+
 def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
@@ -1423,19 +1272,16 @@ def check(timed=True):
     print(f"landed lines on the stage: {shown} of 19 show beside six bodies; least gap from a line to a grain, name, "
           f"detail line or another line {gap:.1f} px")
     ok &= shown == 19 and gap > 0.0
-    worst = [1e9, 1e9, 0.0]
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (3, 6, 10):
-            for way in ("loop", "strand"):
-                body, names, held, leak = newborn_room(stage, n, way)
-                worst = [min(worst[0], body), min(worst[1], names), max(worst[2], leak)]
-                print(f"  birth from the {way} on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} "
-                      f"threads: body {body:.0f} px, name {names:.0f} px from the others" +
-                      (" (it went gathered)" if held else ""))
-    print(f"births: least gap from a newborn's unfurled body to another body or young {worst[0]:.1f} px, from its "
-          f"shown name to another name {worst[1]:.1f} px; its name's most alpha before its body settles "
-          f"{worst[2]:.3f} (0)")
-    ok &= worst[0] > 0.0 and worst[1] > 0.0 and worst[2] == 0.0
+            c = condense_check(stage, n)
+            where = "stage" if stage is fm.COMPANION else "main overlay"
+            print(f"birth on the {where} at {n} threads: frame one's nearest lit grain {c['first']:.2f} R from the "
+                  f"centre (1.0 or more: no ball); farthest {c['far']:.2f} R (3.0); settled at limb {c['limb']:.2f} s, "
+                  f"bands {c['bands']:.2f} s, rings {c['rings']:.2f} s, moonlets {c['moons']:.2f} s; its name's most "
+                  f"alpha before it settles {c['leak']:.3f} (0); least gap to another planet's system {c['gap']:.1f} px")
+            ok &= c["first"] >= 1.0 and c["far"] <= 3.01 and c["leak"] == 0.0 and c["gap"] > 0.0
+            ok &= c["limb"] <= c["bands"] <= c["rings"] <= c["moons"] <= 1.6 + fm.MOON_CONDENSE
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (6, 10):
             w = long_room(stage, n)
@@ -1588,16 +1434,12 @@ def check(timed=True):
     print(f"seats: 500 on the main overlay solved in {took:.2f} s, the 501st in {1000 * last:.1f} ms; rows go "
           f"{max(y for _, y in st._seats):.0f} px under the loop")
     ok &= took < 20.0 and last < 0.5
-    gap, leak = birth_room()
-    print(f"birth round the loop: least gap from the new body to the loop's box {gap:.0f} px (20); its name shows "
-          f"{leak:.2f} at most while it meets the loop or the hint (0)")
-    ok &= gap >= 20.0 and leak <= 0.01
     for n in (1, 3, 6, 10, 15, 20):
         g = room(n)
         print(f"main overlay {n:2d} threads, window {layout_flock(n).needed_height():.0f} px tall: least gap to the loop {g['loop']:.0f} px (20), to the hint {g['hint']:.0f} px "
               f"(16), below the loop's top {g['above']:.0f} px (0), between names {f"{g['names']:.0f} px" if g['names'] < 1e8 else "(one name)"}, to the window's "
-              f"edge {g['edge']:.0f} px, asking tether to the hint {g['tether']:.0f} px (16)")
-        ok &= g["loop"] >= 20.0 and g["hint"] >= 16.0 and g["above"] >= 0.0 and g["names"] > 0.0 and g["edge"] > 0.0 and g["tether"] >= 16.0
+              f"edge {g['edge']:.0f} px, a pulse to the hint {g['pulse']:.0f} px (8)")
+        ok &= g["loop"] >= 20.0 and g["hint"] >= 16.0 and g["above"] >= 0.0 and g["names"] > 0.0 and g["edge"] > 0.0 and g["pulse"] >= 8.0
     fams = ["opus", "neon", "sol", "herdr", "pi"]
     for stage, n in ((fm.OVERLAY, 0), (fm.OVERLAY, 3), (fm.OVERLAY, 6), (fm.OVERLAY, 10), (fm.COMPANION, 10),
                      (fm.ALWAYS, 10), (fm.OVERLAY, 15), (fm.OVERLAY, 20)):
@@ -1634,11 +1476,9 @@ def check(timed=True):
             bodies = sum(1 for b in flock.bodies.values() if b.slot is not None)
             print(f"  only {drawn} of {n + young} bodies and young have slots ({bodies} of {n} bodies)")
             ok = False
-        if any(b.asking_at is not None and b.answered_at is None and b.fil is None for b in flock.bodies.values()):
-            print("  an asking body has no filament")
-            ok = False
-        if flock.pool.total() > fm.POOL:  # Young keep the size they budded at; the pool grows rather than hide one.
+        if flock.pool.total() > fm.POOL:  # Past ten threads the pool grows rather than hide a planet or moonlet.
             print(f"  {flock.pool.total() - fm.POOL} grains past POOL")
+            ok &= n > 10
         print(f"{where:7s} {n:2d} threads, {young:2d} subagents: {flock.pool.total():4d} grains in slots, {lit:4d} lit; tick mean "
               f"{sum(ticks) / len(ticks):.2f} ms, p95 {ticks[int(0.95 * len(ticks))]:.2f} ms, max {ticks[-1]:.2f} ms; "
               f"array for upload {sum(uploads) / len(uploads):.2f} ms")
@@ -1653,6 +1493,10 @@ if __name__ == "__main__":
     mode, rest = sys.argv[1], sys.argv[2:]
     if mode == "check":
         check()
+    elif mode == "planets":  # The Designer's tests apart from check, so each run stays short.
+        good = planet_checks()
+        print("ok" if good else "FAILED")
+        sys.exit(0 if good else 1)
     else:
         out = os.path.abspath(rest[0])
         os.makedirs(out, exist_ok=True)
@@ -1663,31 +1507,13 @@ if __name__ == "__main__":
             life(out, at, plain=True)
         elif mode == "orrery":
             orrery(out, at)
-        elif mode == "family":
-            scale = float(os.environ.get("FAM_SCALE", "1"))
-            for fam in ("opus", "neon", "sol", "herdr"):
-                for ask in (False, True):
-                    img, _ = family_still(fam, out, scale=scale, ask=ask, moons=int(os.environ.get("FAM_MOONS", "2")))
-                    img.write_to_png(os.path.join(out, f"fam-{fam}{'-ask' if ask else ''}-{scale:g}x.png"))
         elif mode == "layout":
             for n in (1, 3, 6, 10):
                 img, flock = layout_still(n, out)
                 img.write_to_png(os.path.join(out, f"layout-{n}.png"))
                 print(n, "threads:", flock.pool.total(), "grains in use")
-        elif mode == "v4":
-            v4(out)
-        elif mode == "v5":
-            v5(out)
-        elif mode == "v5-names":
-            v5_names(out)
-        elif mode == "v6":
-            v6(out)
-        elif mode == "young":
-            young_still(out)
         elif mode == "landed":
             landed_still(out)
-        elif mode == "sheet":
-            sheet(out)
         elif mode == "p1":
             probe(out)
             p1_sheet(out)
