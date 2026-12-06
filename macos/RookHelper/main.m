@@ -2,6 +2,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
+#import <IOKit/hidsystem/ev_keymap.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <WebKit/WebKit.h>
 #include <errno.h>
@@ -964,6 +966,39 @@ static int runCaptureFocused(double maxWidth) {
     return 1;
 }
 
+// Media key mode: one press of the system play/pause key, which macOS sends to its own Now Playing app. Posting a key
+// needs Accessibility, which is read first, so a helper without it posts nothing and never opens macOS's prompt. It
+// prints one JSON line (ok, or error) and exits.
+static NSEvent *playKeyEvent(int state) {
+    return [NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint
+                         modifierFlags:(NSEventModifierFlags)(state << 8) timestamp:0 windowNumber:0 context:nil
+                               subtype:NX_SUBTYPE_AUX_CONTROL_BUTTONS data1:(NX_KEYTYPE_PLAY << 16) | (state << 8)
+                                 data2:-1];
+}
+
+static int runMediaKey(const char *key) {
+    if (!key || strcmp(key, "play") != 0) {
+        emitJSON(@{@"error": @"Usage: RookHelper --media-key play"});
+        return 2;
+    }
+    if (!AXIsProcessTrusted()) {
+        emitJSON(@{@"error": @"Accessibility is not allowed for Rook.app."});
+        return 1;
+    }
+    // Each NSEvent owns its CGEvent, so both live until the end of this function.
+    NS_VALID_UNTIL_END_OF_SCOPE NSEvent *down = playKeyEvent(NX_KEYDOWN);
+    NS_VALID_UNTIL_END_OF_SCOPE NSEvent *up = playKeyEvent(NX_KEYUP);
+    CGEventRef downEvent = down.CGEvent, upEvent = up.CGEvent;
+    if (!downEvent || !upEvent) {  // Both exist before either is posted, so a key never stays down.
+        emitJSON(@{@"error": @"The play/pause key event could not be made."});
+        return 1;
+    }
+    CGEventPost(kCGHIDEventTap, downEvent);
+    CGEventPost(kCGHIDEventTap, upEvent);
+    emitJSON(@{@"ok": @YES});
+    return 0;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc == 1 || (argc == 2 && strncmp(argv[1], "-psn_", 5) == 0)) {
@@ -980,6 +1015,9 @@ int main(int argc, const char *argv[]) {
         }
         if (strcmp(argv[1], "--capture-focused") == 0) {
             return runCaptureFocused(argc > 3 && strcmp(argv[2], "--max-width") == 0 ? atof(argv[3]) : 0.0);
+        }
+        if (strcmp(argv[1], "--media-key") == 0) {
+            return runMediaKey(argc > 2 ? argv[2] : NULL);
         }
         NSString *url = @"http://127.0.0.1:47326/presence";
         CGFloat width = 220.0;
