@@ -613,6 +613,11 @@ def hold_mark(reason, timer=False, due=None):
     return f"TIMER {overlay}" if timer else overlay, f"{what} is waiting{until}."
 
 
+def call_key(caller):
+    """One call stream's identity, for relay.py call muted: its program and, on Linux, its own PipeWire stream."""
+    return caller.get("pid"), caller.get("binary"), caller.get("stream")
+
+
 def delivery(kind, urgent=False, stale=False, dark=False, hold=False, away=False, busy=False, gap=False, plugin=False,
              plugin_age=0.0, call=False, kept=False, video=False, released=False, focus=False, related=True,
              owner=False, needs_read=False, back=False):
@@ -3151,6 +3156,7 @@ class Companion:
         self.silenced_at = None  # When they silenced it, for one line on Claude's next turn.
         self.matt_turn = False  # Whether the latest turn is the owner's own request, spoken or typed.
         self.dark_turn = None  # The owner's turn that turned dark on: once it has spoken a line, the rest is written only.
+        self.call_release = None  # The call streams relay.py call muted released, by call_key. Ends with the call.
         self.dark_call = None  # The turn whose own Bash call runs relay.py dark on. One from outside mutes nothing.
         self.holding = False  # Whether delivery holds a turn because the owner is away.
         self.held_waiting = None
@@ -3638,6 +3644,9 @@ class Companion:
                   f"{pn('himself')}. When {pn('he also asks', 'they also ask')} for something else, do that first, and put its answer in that line, "
                   "such as \"Your meeting is at three. Going dark for an hour.\" For anything else about dark, such "
                   "as coming back online, use the rook:dark skill.\n\n"
+                  f"When {OWNER} says {pn('he is', 'they are')} muted on a call, or asks for updates during it, run "
+                  f"{_desk.python_exe()} {ROOT}/desktop/relay.py call muted. When {pn('he says', 'they say')} "
+                  f"{pn('he is', 'they are')} back on the mic, run relay.py call back. Use call status to check.\n\n"
                   f"Once after each restart, you get a startup turn, and its first line says so. {OWNER_START} did "
                   f"not say it. Follow its instructions for the report you give {pn('him')}.\n\n"
                   "Each request also carries a line with the local time and day, and a line that says when your "
@@ -6235,6 +6244,8 @@ class Companion:
             return {"ok": True, "threads": self.roster.listing()}
         if verb == "timer":
             return self.timer_request(arg.strip(), body.strip())
+        if verb == "call":
+            return await self.call_request(arg.strip())
         if verb == "dark" and arg.strip() == "status":  # What dark holds comes from the held list, mailbox and all.
             return {**self.dark_request("status", ""), **await self.held_answer()}
         if verb == "dark":
@@ -7963,8 +7974,10 @@ class Companion:
             # No window while another program plays sound, or it records the speakers as the owner's words.
             # Speech queued meanwhile, such as a timer line, must never be recorded as the owner's words.
             # Speech is checked last, after every await, so nothing can queue between it and the microphone.
+            # A released call counts too: under it the owner is muted, but an open microphone hears the call.
             reason = ("cancelled" if end.is_set()
                       else "call" if (mic := await self.microphone_busy(TURN_PROBE_SECONDS)) is None or mic
+                      or getattr(self, "call_release", None)
                       else "media" if not in_game and await self.media_audible()  # In game, as before.
                       else "away" if not self.matt_here(await self.screen_locked())
                       else "speech" if self.voice_texts or self.playing else None)
@@ -8164,7 +8177,48 @@ class Companion:
         return False
 
     async def microphone_busy(self, timeout=None):
-        """Return active call streams as caller dicts ({name, pid, binary}), empty when none is in a call.
+        """The call streams that hold Rook, as microphone_streams reads them, less the call the owner released with
+        relay.py call muted. The release ends once none of its streams is left, so a new call holds again. A caller
+        it does not cover still holds, and an unknown read (None) holds as before."""
+        release = getattr(self, "call_release", None)  # Taken before the read: a muted or back meanwhile wins.
+        callers = await self.microphone_streams(timeout)
+        if not release or callers is None:
+            return callers
+        kept = release & {call_key(caller) for caller in callers}  # A released stream that ended leaves the release.
+        if self.call_release is release and kept != release:
+            self.call_release = kept or None
+            if not kept:
+                self.log("call_release_ended")
+        return [caller for caller in callers if call_key(caller) not in kept]
+
+    async def call_request(self, command):
+        """relay.py call muted, back, and status. muted releases the call hold for the call streams on now."""
+        self.call_asks = getattr(self, "call_asks", 0) + 1  # The latest request wins over one still reading.
+        ask = self.call_asks
+        if command == "muted":
+            callers = await self.microphone_streams(TURN_PROBE_SECONDS)
+            if ask != self.call_asks:
+                return {"ok": True, "released": bool(getattr(self, "call_release", None))}
+            if callers is None:
+                return {"ok": False, "error": "Rook could not read the microphone, so the call still holds updates."}
+            if not callers:
+                return {"ok": False, "error": "Rook sees no call now, so there is nothing to release."}
+            if any(caller.get("stream") is None for caller in callers):  # Without a stream, a later call looks the same.
+                return {"ok": False, "error": "Rook cannot tell this call from the next one here, so it still holds."}
+            self.call_release = frozenset(call_key(caller) for caller in callers)
+            self.log("call_release", callers=[caller.get("name") or caller.get("binary") for caller in callers])
+        elif command == "back":
+            if getattr(self, "call_release", None):
+                self.log("call_release_ended", by="owner")
+            self.call_release = None
+        elif command == "status":
+            await self.microphone_busy(TURN_PROBE_SECONDS)  # A call that ended meanwhile ends its release first.
+        else:
+            return {"ok": False, "error": f"Unknown call request {command!r}."}
+        return {"ok": True, "released": bool(getattr(self, "call_release", None))}
+
+    async def microphone_streams(self, timeout=None):
+        """Return active call streams as caller dicts ({name, pid, binary, stream}), empty when none is in a call.
         With a timeout, a read that fails or runs longer returns None, which hush paths treat as busy."""
         if _desk.IS_MAC:
             try:

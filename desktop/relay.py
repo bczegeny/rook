@@ -258,6 +258,10 @@ relay.py dark hold [--for DURATION | --until TIME]
 relay.py dark off           End dark or the hold now. Run by Rook's own turn, it prints the brief of the held
                             messages, for that turn to tell. Otherwise they follow in one turn.
 relay.py dark status        Say whether Rook is dark or holds updates, since when, and until when.
+relay.py call muted         ⟦Owner⟧ is muted on this call: updates and speech go on as if no call were on. It
+                            covers the calls on now, ends when they end, and a new call holds updates again.
+relay.py call back          ⟦Owner⟧ is back on the mic: the call holds updates again.
+relay.py call status        Say whether the call hold is released.
 relay.py show FILE [--title TITLE] [--machine NAME] [--note TEXT]
                             Show ⟦owner⟧ a picture or a video in Rook's media viewer. With --machine, Rook first
                             copies the file from that machine into its runtime folder. Rook's own Claude, and a
@@ -2272,6 +2276,18 @@ def dark_command(argv):
             utter(held_lines(answer, time.time()))
 
 
+def call_command(argv):
+    if argv not in (["muted"], ["back"], ["status"]):
+        leave("Usage: relay.py call muted, call back, or call status")
+    answer = ask_rook(f"call {argv[0]}")
+    if answer is None:
+        leave(f"Rook is not running: nothing answers at {INBOX}.")
+    if not answer.get("ok"):
+        leave(answer.get("error") or "Rook could not do that.")
+    utter("Updates go on during this call, and Rook speaks them." if answer["released"] else
+          "The call holds updates again." if argv[0] == "back" else "Calls hold updates as usual.")
+
+
 def forge_command(argv):
     """Run themes/forge/forge.py (new, bake, list) headless and muted; bakes run under flock + scripts/capped."""
     if not argv or argv[0] not in ("new", "bake", "list", "-h", "--help"):
@@ -3697,6 +3713,8 @@ def main():
         return daily_restart()
     if len(sys.argv) >= 2 and sys.argv[1] == "dark":
         return dark_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "call":
+        return call_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "timer":
         return timer_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "project":

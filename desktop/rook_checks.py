@@ -4480,9 +4480,68 @@ def check_dark():
                     if str(command) in Path(f"/proc/{pid}/cmdline").read_text():
                         os.kill(pid, signal.SIGKILL)
             shutil.rmtree(scratch)
+    async def call_release():
+        """relay.py call muted releases the call on now. A new caller, a new call, or call back holds again."""
+        c = Companion.__new__(Companion)
+        c.__dict__.update(call_release=None, log=lambda event, **fields: None)
+        discord = {"name": "Chromium", "pid": "106", "binary": "chromium", "stream": 41}
+        zoom = {"name": "Zoom", "pid": "108", "binary": "zoom", "stream": 42}
+        reads = []
+
+        async def streams(timeout=None):
+            return reads[0]
+        c.microphone_streams = streams
+        reads[:] = [[]]
+        assert not (await c.call_request("muted"))["ok"] and c.call_release is None  # No call: nothing to release.
+        reads[:] = [None]
+        assert not (await c.call_request("muted"))["ok"] and c.call_release is None
+        reads[:] = [[discord]]
+        assert await c.microphone_busy() == [discord]  # Normal protection without a release.
+        assert (await c.call_request("muted"))["released"]
+        assert await c.microphone_busy() == [] and delivery("inbox", call=[]) == ("deliver", None)
+        reads[:] = [None]
+        assert await c.microphone_busy() is None and c.call_release  # An unknown read still holds, and ends nothing.
+        reads[:] = [[discord, zoom]]
+        assert await c.microphone_busy() == [zoom]  # A second app's call is not covered.
+        reads[:] = [[{**discord, "stream": 43}]]  # The same browser in a new call: a new stream holds again.
+        assert await c.microphone_busy() == [{**discord, "stream": 43}] and c.call_release is None
+        assert not (await c.call_request("status"))["released"]
+        reads[:] = [[discord]]
+        await c.call_request("muted")
+        assert (await c.call_request("status"))["released"]
+        assert not (await c.call_request("back"))["released"] and await c.microphone_busy() == [discord]
+        reads[:] = [[discord, zoom]]
+        await c.call_request("muted")
+        reads[:] = [[zoom]]  # One released stream ends: it leaves the release, the other stays released.
+        assert await c.microphone_busy() == [] and c.call_release == {call_key(zoom)}
+        reads[:] = [[{**discord, "stream": None}]]  # A call with no stream index cannot be told from the next.
+        assert not (await c.call_request("muted"))["ok"]
+        c.call_release = None
+        gate, slow_reads = asyncio.Event(), [[discord]]
+
+        async def slow(timeout=None):
+            await gate.wait()
+            return slow_reads[0]
+        c.microphone_streams = slow
+        muting = asyncio.create_task(c.call_request("muted"))
+        await asyncio.sleep(0)
+        await c.call_request("back")  # Back while muted still reads: back is the later request, so it wins.
+        gate.set()
+        await muting
+        assert c.call_release is None
+        gate.clear()
+        c.call_release, slow_reads[:] = frozenset({call_key(discord)}), [[]]
+        stale = asyncio.create_task(c.microphone_busy())  # A read that began before a new muted never clears it.
+        await asyncio.sleep(0)
+        c.call_release = frozenset({call_key(zoom)})
+        gate.set()
+        await stale
+        assert c.call_release == {call_key(zoom)}
+
     asyncio.run(run())
     asyncio.run(held())
     asyncio.run(plugin_feed())
+    asyncio.run(call_release())
     print("Dark turn speech: all checks passed.")
 
 

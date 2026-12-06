@@ -3131,6 +3131,16 @@ def check():
         finally:
             globals()["ask_rook"] = real_ask
         assert asked == [("dark hold", json.dumps({"until": None})), ("dark off", "")], asked
+        asked.clear()
+        globals()["ask_rook"] = lambda cmd, body="", wait=300: asked.append((cmd, body)) or {"ok": True, "released": True}
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                call_command(["muted"])
+            assert buf.getvalue().startswith("Updates go on during this call"), buf.getvalue()
+        finally:
+            globals()["ask_rook"] = real_ask
+        assert asked == [("call muted", "")], asked
         # The trap stayed silent: no child and no in-process call reached a socket from the caller's runtime folder.
         time.sleep(0.1)
         assert not trap_hits, f"{len(trap_hits)} connection(s) reached the caller's rook.sock during the check."
