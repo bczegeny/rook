@@ -1020,6 +1020,7 @@ def _settle(cam, flock, sc, t, pre=8.0, hover=None, hover_at=None):
         flock.step(now)
         flock.rows(now)
         flock.landed_lines(now)
+        flock.details(now)  # As the overlay asks for it each frame.
         sc.step(now)
     return cam.frame(sc, flock, t, extra_names=[HINT] if flock.stage.hint else ())
 
@@ -1150,6 +1151,31 @@ def v5_names(out):
         _page([(f"Names of {lengths} characters, cut at their rooms; the longest hovered", img)],
               os.path.join(out, f"v5-names-{name}.png"),
               img.get_width() + 24)
+
+
+def v6(out):
+    """The v6 stills: six threads named with the invented real-length titles on the main overlay and the stage, as
+    they rest and with a cut name hovered."""
+    from flights_capture import NAMES as TITLES
+    W, H = ov.COMPANION_STAGE
+    for where, stage in (("main", fm.OVERLAY), ("stage", fm.COMPANION)):
+        for hover in (None, "t1"):
+            if stage is fm.OVERLAY:
+                cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+            else:
+                cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
+                cam.name_grow = fm.COMPANION.name_scale
+            flock = layout_flock(6, stage, measure=cam.measure)
+            flock.measure_label = cam.measure_label
+            for b, text in zip(flock.bodies.values(), TITLES):
+                b.name = text
+            flock.detail("t1", model="claude-opus-5-5", doing="Reading the landing pass", since=-260.0)
+            img = _settle(cam, flock, new_scene(MAIN_W if stage is fm.OVERLAY else W / ov.COMPANION_SCALE), 4.0,
+                          hover=hover, hover_at=2.0)
+            cam.close()
+            name = f"v6-hover-{where}.png" if hover else f"v6-names-{where}-6.png"
+            what = "one cut name hovered" if hover else "at rest"
+            _page([(f"Six real-length titles, {what}", img)], os.path.join(out, name), img.get_width() + 24)
 
 
 def check(timed=True):
@@ -1480,6 +1506,8 @@ if __name__ == "__main__":
             v5(out)
         elif mode == "v5-names":
             v5_names(out)
+        elif mode == "v6":
+            v6(out)
         elif mode == "young":
             young_still(out)
         elif mode == "landed":
