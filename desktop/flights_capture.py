@@ -1553,6 +1553,19 @@ def check_hidden_paths():
         sc.flights_hidden = False
         assert len(sc.flights.flock.hits) == 3, "the reports queued while hidden still land"
         lit_and_bodied(sc, clock, run, 6, "back from hidden with reports queued")
+        sc, clock, run = live(range(6), staged=staged)
+        sc.flights_hidden = True
+        run(1 / FPS)
+        for why in ("hidden", "dark"):  # Neither steps the scene, so the model's own step prunes nothing.
+            if why == "dark":
+                feed(sc, {"dark": True}, clock.t)
+            for k in range(200):
+                feed(sc, pulse(k % 6, "in"), clock.t)
+                feed(sc, pulse(k % 6, "out"), clock.t)
+                clock.t += 0.5
+            flock = sc.flights.flock
+            most = max(len(b.attend) for b in flock.bodies.values())
+            assert len(flock.beams) < 12 and len(flock.hits) < 12 and most < 12, f"200 pulses {why} stay bounded"
 
 
 def goals(sc):
