@@ -2137,12 +2137,11 @@ class Familiars:
         others += [(c[0] - LANDED_GAP, c[1] - LANDED_GAP, c[2] + LANDED_GAP, c[3] + LANDED_GAP)
                    for c in self.landed_boxes() if c]  # The landed columns, and 16 px.
         g = 8.0 * ns  # Every body, young, hair and name: 8 px at name scale 1.
-        gy = (5.0 if st.rings else 8.0) * ns  # Young and hairs: 5 px on the main overlay's rows, 8 on an orbit.
         for o in self.bodies.values():
             if o.last is None:
                 continue
-            others += [(y0[0] - gy, y0[1] - gy, y0[2] + gy, y0[3] + gy) for y0 in (yg.box for yg in o.young
-                                                                                    if yg.slot is not None) if y0]
+            others += [(y0[0] - g, y0[1] - g, y0[2] + g, y0[3] + g) for y0 in (yg.box for yg in o.young
+                                                                                if yg.slot is not None) if y0]
             if o is not b:
                 ox, oy = o.last[0], o.last[1]
                 r = reach(o.plan) * o.last[3] + g
@@ -2169,12 +2168,13 @@ class Familiars:
         head = b.name.split(" ") if cut else []  # A cut name shows whole, first.
         headings = {}
 
-        def heading(wide):
-            """The whole name in at most two lines, balanced, no wider than wide (or its widest word), or nothing."""
-            if wide not in headings:
+        def heading(wide, partial):
+            """The whole name in at most two lines, balanced, no wider than wide (or its widest word), or nothing.
+            partial: else its first words, dropping words from its end, never fewer than its shown text has."""
+            if (wide, partial) not in headings:
                 ws, got = list(head), []
-                if ws:
-                    wide2 = min(2.0 * edge, max([wide] + [measure(w) for w in ws]))  # No word cut by letters.
+                wide2 = min(2.0 * edge, max([wide] + [measure(w) for w in ws]))  # No word cut by letters.
+                while ws and not got:
                     got = _wrap([" ".join(ws)], wide2, measure) or []
                     if len(got) > 1:  # Balanced: the narrowest width that keeps its line count, so no word is alone.
                         lo, hi = min(wide2, max(measure(w) for w in ws)), wide2
@@ -2183,8 +2183,11 @@ class Familiars:
                             lo, hi = (lo, mid) if len(_wrap([" ".join(ws)], mid, measure) or ()) == len(got) else (
                                 mid, hi)
                         got = _wrap([" ".join(ws)], hi, measure) or got
-                headings[wide] = got
-            return headings[wide]
+                    if not partial or len(ws) <= len(b.shown.split(" ")):
+                        break
+                    ws.pop()
+                headings[wide, partial] = got
+            return headings[wide, partial]
 
         def fit(anchor, at, lines, top):
             """The lines placed at anchor and at from top down, or None if one would leave the stage or meet any of
@@ -2213,8 +2216,10 @@ class Familiars:
         above = y - reach(b.plan) * b.last[3] - g - 2.0 - 13.0 * ns  # The last line's top, above its own body.
         # What it shows, most first: the whole name, the model line and what it does; without what it does; the whole
         # name alone. Where, in order: below (its name's place), below slid off the loop's side, above its body. At
-        # each, each anchor (growing away from the loop first) and each width once. Every loop here has a fixed end.
-        for show_meta, show_doing in ((True, True), (True, False), (False, False)):
+        # each, each anchor (growing away from the loop first) and each width once. Only when no whole name fits
+        # anywhere, the same again with its first words (no fewer than it shows). Every loop here has a fixed end.
+        for partial, show_meta, show_doing in [(p, m, d) for p in ((False, True) if cut else (False,))
+                                               for m, d in ((True, True), (True, False), (False, False))]:
             for place in ("below", "slid", "above"):
                 for anchor in anchors:
                     at = spot(anchor)
@@ -2239,7 +2244,7 @@ class Familiars:
                             if not more:
                                 continue
                             lines = lines + more
-                        named = heading(wide)
+                        named = heading(wide, partial)
                         if cut and not named:
                             continue  # Never fewer words than its whole name while its name is hidden.
                         block = named + lines
