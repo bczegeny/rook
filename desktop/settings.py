@@ -109,6 +109,10 @@ READBACK_LIMIT = 6000
 # turned on only by the owner, and named in no shipped skill.
 DEBUG_REPLAY_MODES = ("off", "on")
 DEBUG_REPLAY = "off"
+# How the overlay shows the threads and subagents in flight around Rook: on hover over the loop, always, or never. The
+# first is the default. Off also stops the daemon's reads of them.
+FLIGHTS_VIEW_MODES = ("hover", "always", "off")
+FLIGHTS_VIEW = "hover"
 # Opt-in live thought and between-tool narration: off by default.
 # beats: prompt allows brief plain-English beats between later tool calls.
 # thoughts: narrates cleaned English agent_thought_chunk updates in real time.
@@ -144,7 +148,7 @@ MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
-            "thread_milestones", "debug_replay", "update_check", "nightly_reflection", "memory", "speak_thoughts",
+            "thread_milestones", "debug_replay", "flights_view", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "recording_minutes", *RANGES, *AGENT_SETTINGS,
             "owner_name", "owner_pronouns", "talk_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model")
@@ -197,6 +201,8 @@ def valid(data):
         elif key == "thread_milestones" and isinstance(value, str) and value.strip().lower() in THREAD_MILESTONES_MODES:
             found[key] = value.strip().lower()
         elif key == "debug_replay" and isinstance(value, str) and value.strip().lower() in DEBUG_REPLAY_MODES:
+            found[key] = value.strip().lower()
+        elif key == "flights_view" and isinstance(value, str) and value.strip().lower() in FLIGHTS_VIEW_MODES:
             found[key] = value.strip().lower()
         elif key == "update_check" and isinstance(value, str) and value.strip().lower() in ("on", "off"):
             found[key] = value.strip().lower()
@@ -616,6 +622,13 @@ def debug_replay_in_force(saved):
     if saved.get("debug_replay") in DEBUG_REPLAY_MODES:
         return saved["debug_replay"], "settings file"
     return DEBUG_REPLAY, "default"
+
+
+def flights_view_in_force(saved):
+    """Return (flights_view mode, source): the saved mode while valid, else the default (hover)."""
+    if saved.get("flights_view") in FLIGHTS_VIEW_MODES:
+        return saved["flights_view"], "settings file"
+    return FLIGHTS_VIEW, "default"
 
 
 def thread_milestones_in_force(saved):

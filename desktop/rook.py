@@ -91,6 +91,7 @@ import session  # The session for clients that attach over HTTP, such as the own
 import relay  # The settings Rook may change itself, and their rules, shared with relay.py set.
 from render import SCENE_SECONDS  # How long the overlay keeps a scene after its turn.
 import speech  # The prompt's phonetic corrections, and their spellings turned back into words for every reader.
+import t3_state  # What T3 has in flight on this machine, from T3's own state file, read-only.
 import update_check  # Once a day, whether a newer Rook is on GitHub.
 import watch  # Watches the threads Rook hands work to, and says when they finish.
 import work  # The work list: each of the owner's wishes, where it is, and what it waits on.
@@ -210,6 +211,9 @@ NO_NOTICES = ("", [], [], [], "")  # A report that tells no owed notices, and cl
 SEND_LOOKUP_SECONDS = 8
 SEND_LOOKUP_MESSAGES = 30
 SEND_TOOLS = ("mcp__t3__t3_thread_send", "mcp__t3__t3_thread_launch", "mcp__t3__t3_pending_request")
+# How often the daemon reads the threads in flight for the overlay, while flights_view is not off. One local read of
+# T3's state file takes a few ms. A first choice, to tune once the view is seen.
+FLIGHT_SECONDS = 2.0
 DUPLICATE_QUOTE_MIN_CHARS = 60  # Ignore short shared approvals such as "yes, go ahead" when spotting transcript bleed.
 QUOTE_GAP = re.compile(r'["”][ \t]*/[ \t]*["“]')
 OLD_TRANSCRIPT_BULLETS = (
@@ -786,6 +790,51 @@ def format_turn_timing(timing):
 
 def send(process, message):
     process.stdin.write((json.dumps(message) + "\n").encode())
+
+
+def flight_id(machine, thread):
+    """A flight's id for the overlay: a Herdr agent's watch thread id, else machine/thread."""
+    return thread if thread.startswith(watch.HERDR) else f"{machine}/{thread}"
+
+
+def flight_list(before, t3, herdr_rows, names, now):
+    """The flights the overlay draws, as {id: flight}. t3 is {machine: what t3_state.read gave there, or None for
+    unknown}. herdr_rows are the roster's Herdr rows. names is {(machine, thread): its open work entry's name}. before
+    is the last result. A flight that left a source that still answers has landed: it stays KEEP_SECONDS with its
+    finish time. A flight of a source that does not answer now is dropped, as its state is unknown. State comes only
+    from T3 and Herdr: working, asking (a pending question or approval; Herdr's blocked) or landed."""
+    def seconds(text):
+        try:
+            return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    flights, here = {}, watch.local_machine()
+    for machine, found in t3.items():
+        for row in found or ():
+            fid, name = flight_id(machine, row["thread"]), row["title"] or "A thread"
+            flights[fid] = {"id": fid, "name": name, "agent": row["provider"], "model": row["model"],
+                            "machine": machine, "state": "asking" if row["questions"] or row["approvals"] else "working",
+                            "since": seconds(row["started"]), "finished": None,
+                            "doing": t3_state.clean(names.get((machine, row["thread"]))) or name,
+                            "children": [{"id": child["id"], "name": child["title"] or "A subagent",
+                                          "model": child["model"], "state": "working", "since": seconds(child["started"]),
+                                          "doing": child["progress"] or child["title"] or "A subagent"}
+                                         for child in row["children"]]}
+    for row in herdr_rows:
+        if row.get("status") in ("working", "blocked"):
+            fid = watch.herdr_thread(None if row["machine"] == here else row["machine"], row["id"])
+            name, old = t3_state.clean(row.get("title") or row["id"]) or "An agent", before.get(fid)
+            flights[fid] = {"id": fid, "name": name, "agent": "herdr", "model": None, "machine": row["machine"],
+                            "state": "asking" if row["status"] == "blocked" else "working",
+                            # Herdr gives no start time: the first time Rook saw it working.
+                            "since": old["since"] if old and old["state"] != "landed" else int(now), "finished": None,
+                            "doing": name, "children": []}
+    for fid, old in before.items():
+        known = fid.startswith(watch.HERDR) or t3.get(old["machine"]) is not None
+        if fid not in flights and known and now - (old["finished"] or now) < watch.KEEP_SECONDS:
+            flights[fid] = {**old, "state": "landed", "finished": old["finished"] or int(now), "children": []}
+    return dict(sorted(flights.items(), key=lambda item: (item[1]["since"] or 0, item[0])))
 
 
 async def messages(stream):
@@ -2914,6 +2963,8 @@ class Companion:
     wake_task = None  # The Shift+left-click replay that plays now, also in replay_task.
     replay_items = frozenset()  # The speech ids a Shift+left-click replay queued: no turn owns them.
     debug_replay_on = False  # The debug_replay setting as the overlay last heard it.
+    flights_view = "off"  # The flights_view setting, from send_font. Until then the flights task reads nothing.
+    flights_sent = None  # The flights list the overlay last heard. None sends the next list, as after an overlay start.
     replay_rec = None  # The tape the running turn records into, until its answer comes.
     replay_armed = False
     replay_task = None  # The replay that plays now.
@@ -3068,7 +3119,7 @@ class Companion:
         # marks it delivered.
         self.watcher = watch.Watcher(
             STATE / "watching.json",
-            lambda text, delivered, source=None: self.inbox.put_nowait(("watch", text, time.time(), delivered, source)),
+            lambda text, delivered, source=None: self.watch_news(text, delivered, source),
             self.log)
         self.watcher.capture = self.capture_item
         # Every open thread and agent, kept across restarts. The agent gets its directory once per conversation, then
@@ -4616,6 +4667,8 @@ class Companion:
                         self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named)
                         if block.get("name") in SEND_TOOLS:
                             self.journal_send(block.get("id"), block.get("name"), block.get("input"))
+                            if not twin:  # A declined call's twin is the same send: it pulsed once.
+                                self.pulse_send(block.get("input"))
                             # Attribute quotes only while a single request is active; overlapping steered/queued
                             # requests cannot safely disambiguate which turn emitted a given tool call.
                             if (main_call and len(self.pending_turns) == 1
@@ -4669,6 +4722,8 @@ class Companion:
                             if seen := watch.pending(call[1], block.get("content"), block.get("is_error")):
                                 self.loop.create_task(self.note_pending(seen))
                         elif found := watch.delegation(*call, block.get("content"), block.get("is_error")):
+                            if call[0] == "mcp__t3__t3_thread_launch":  # Its thread is known only now.
+                                self.flight_pulse(flight_id(found[1], found[0]), "out")
                             if found[0] not in relay.active_build_threads().values():
                                 # sent_work or cli_work below marks this send's own entry by its number. A mark
                                 # with no number could take a new request as the answer to an older wait.
@@ -5885,11 +5940,15 @@ class Companion:
                 self.show("result", details=self.last_reply.get("details"))
         if (was or self.debug_replay_on) and self.overlay and self.overlay.returncode is None:
             send(self.overlay, {"debug_replay": self.debug_replay_on})  # Shift+left-click on the loop goes to Rook.
+        self.flights_view, self.flights_sent = relay.settings.flights_view_in_force(saved)[0], None
+        if wake := getattr(self, "flights_wake", None):  # The flights task reads now, or stops reading.
+            wake.set()
         if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.gone_dark() or self.held_waiting):
             waiting = hold_mark(self.held_waiting["reason"], self.held_waiting["kind"] == "timer")[0] if self.held_waiting else ""
             send(self.overlay, {**({"font": font} if font else {}), **({"light_dust": dust} if dust else {}),
                                 **({"pack": theme_pack} if theme_pack else {}),
                                 "stage": stage == "on", "companion_screen": None if companion_screen == "off" else companion_screen,
+                                "flights_view": self.flights_view,
                                 **({"dark": True} if self.gone_dark() else {}),
                                 **({"waiting": waiting} if waiting else {})})
         if _desk.IS_MAC and font:
@@ -5963,6 +6022,8 @@ class Companion:
                                              "stage": {"value": stage, "source": stage_source},
                                              "companion_screen": dict(zip(("value", "source"),
                                                                     relay.companion_screen_in_force(saved))),
+                                             "flights_view": dict(zip(("value", "source"),
+                                                                relay.settings.flights_view_in_force(saved))),
                                              "listen_after": {"value": listen, "source": listen_source},
                                              "smart_turn": {"value": st_mode, "source": st_source},
                                              "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
@@ -6145,6 +6206,7 @@ class Companion:
                 text += f"\n{note}" if note else ""
                 await self.inbox.put_kept(("inbox", text, source))
                 if thread:
+                    self.flight_pulse(flight_id(source["machine"], thread), "in")
                     self.loop.create_task(self.watcher.note_tell(thread, asks))
             return {"ok": True}
         if verb == "watch":
@@ -6160,6 +6222,7 @@ class Companion:
             place = data.get("place") if isinstance(data.get("place"), dict) else None  # A Herdr send's row.
             self.watcher.add(thread, machine, data.get("title"), mark_work=False, place=place)  # It answers nothing.
             if thread.startswith(watch.HERDR):  # relay.py herdr sent to or started this agent.
+                self.flight_pulse(thread, "out")
                 where, agent = watch.herdr_target(thread)
                 self.roster.put({"orchestrator": "herdr", "machine": where or machine, "id": agent, "title": agent,
                                  "status": "working", "scope": "herdr"})
@@ -8856,6 +8919,72 @@ class Companion:
             self.fan["new"] = False
             self.show(None, send=[dict(row) for row in self.fan["rows"]])
 
+    def watch_news(self, text, delivered, source):
+        """Queue the watcher's news for Rook, and pulse its flight in as it is queued, not when it is spoken."""
+        self.inbox.put_nowait(("watch", text, time.time(), delivered, source))
+        if isinstance(source, dict) and isinstance(source.get("thread"), str):
+            self.flight_pulse(flight_id(source.get("machine") or watch.local_machine(), source["thread"]), "in")
+
+    def flight_pulse(self, flight, way):
+        """Tell the overlay, at the moment it happens, that a message went out to a flight (way "out") or that its news
+        was queued for Rook (way "in"). The overlay decides what to draw."""
+        overlay = getattr(self, "overlay", None)  # Stand-ins in the checks may have none.
+        if flight and self.flights_view != "off" and overlay and overlay.returncode is None:
+            send(overlay, {"flight_pulse": {"id": flight, "way": way}})
+
+    def pulse_send(self, args):
+        """The out pulse of a send to a T3 thread as its tool call starts. Every harness reports a T3 call as the same
+        tool_use block, so this works on every agent. A launch names no thread yet, so its result pulses."""
+        if isinstance(args, dict) and isinstance(args.get("threadId"), str) and (
+                machine := watch.machine_for(args.get("environmentId"))):
+            self.flight_pulse(flight_id(machine, args["threadId"]), "out")
+
+    def read_flights(self, names):
+        """On a worker thread: this machine's T3 flights (None for unknown), why they are unknown, and names as (the
+        work list's mtime, {(machine, thread): its open entry's name}). The work list is read again only when it
+        changed."""
+        found, problem = t3_state.read(), t3_state.problem
+        try:
+            stamp = (STATE / "work.json").stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp != names[0]:
+            try:
+                entries = work.load(STATE / "work.json")["entries"]
+            except work.Unreadable:
+                entries = []
+            names = (stamp, {(e.get("machine"), e.get("thread")): e.get("name") or e.get("wish") for e in entries
+                             if e.get("thread") and e.get("state") in work.OPEN and work.is_open(e)})
+        return found, problem, names
+
+    async def keep_flights(self):
+        """Keep the overlay's flights list: each FLIGHT_SECONDS one read on a worker thread, never on the event loop,
+        while flights_view is not off and the overlay runs. The list goes to the overlay only when it changed, and once
+        after each overlay start. Another machine's flights come with the roster's refresh there."""
+        self.flights_wake = asyncio.Event()
+        flights, names, problem = {}, (None, {}), None
+        while True:
+            overlay = getattr(self, "overlay", None)
+            if self.flights_view == "off" or not overlay or overlay.returncode is not None:
+                await self.flights_wake.wait()
+            else:
+                found, why, names = await asyncio.to_thread(self.read_flights, names)
+                if why != problem and why:
+                    self.log("flights_unknown", machine=watch.local_machine(), why=why)
+                problem, fresh = why, watch.ROSTER_SECONDS + watch.LIST_SECONDS
+                t3 = {machine: data if time.monotonic() - at < fresh else None
+                      for machine, (at, data) in self.roster.flights.items()}
+                t3[watch.local_machine()] = found
+                flights = flight_list(flights, t3, [row for key, row in self.roster.rows.items() if key[0] == "herdr"],
+                                      names[1], time.time())
+                shown = list(flights.values())
+                if shown != self.flights_sent and self.flights_view != "off" and overlay.returncode is None:
+                    send(overlay, {"flights": shown})
+                    self.flights_sent = shown
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.flights_wake.wait(), FLIGHT_SECONDS)
+            self.flights_wake.clear()
+
     def settle_fan(self, key, outcome):
         """Mark a send's outcome on the fan: landed, failed or unknown. A send not on the live fan, such as one the
         start-up reconciliation settles, shows nothing."""
@@ -10428,6 +10557,7 @@ class Companion:
         self.keep("thread watcher", self.watcher.run, optional=True)  # Says when delegated threads finish.
         self.keep("thread roster", lambda: watch.keep_roster(self.roster, self.log, self.roster_busy), optional=True)
         self.keep("blocked-thread scan", lambda: self.watcher.scan_forever(self.wow_focused), optional=True)
+        self.keep("flights", self.keep_flights, optional=True)  # The threads in flight, for the overlay.
         self.keep("attention", self.nudge_loop, optional=True)  # The one nudge about what waits on the owner.
         self.keep("timers", self.run_timers, optional=True)
         self.keep("update check", self.check_updates, optional=True)

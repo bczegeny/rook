@@ -28,6 +28,7 @@ import time
 
 import desk
 import herdr
+import t3_state
 import work  # Rook's work list, which the watcher keeps in step with each thread.
 import settings  # noqa: E402
 OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
@@ -1469,6 +1470,8 @@ ROSTER_FIRST_SECONDS = 30  # The first refresh waits this long, so a start does 
 ROSTER_BUSY_SECONDS = 60  # A refresh put off while the owner uses Rook or plays tries again after this long.
 LIST_SECONDS = 90  # One machine's thread lists, all its projects in one command, may take this long.
 SETTLED_KEEP_SECONDS = 24 * 3600  # A settled thread stays in the roster this long after its last change.
+# t3_state's own source, which a refresh on another machine runs there with python3 -c. Read once, off every loop.
+T3_STATE_SOURCE = Path(t3_state.__file__).read_text()
 ROSTER_ROW = {"orchestrator": "t3", "machine": "", "project": "", "id": "", "title": "", "status": "", "settled": False,
               "snoozed": False, "updated_at": 0.0, "scope": ""}  # scope: what one list reads, a project or "herdr".
 
@@ -1485,6 +1488,8 @@ class Roster:
         self.ready = bool(self.rows)  # Saved rows or one refresh: enough for a directory.
         self.confirmed = False  # Whether a refresh ran in this start. Rows saved before it may be out of date.
         self.touched = {}  # key: when Rook's own tool call last changed it. A refresh begun before keeps it.
+        # machine: (monotonic time, what t3_state.read gave there, or None) for each other machine, from its refresh.
+        self.flights = {}
 
     def _saved(self, puts, drops):
         if self.save and (puts or drops):
@@ -2174,10 +2179,23 @@ async def refresh_roster(roster, log, projects=None, local=True):
         # One command for all of a machine's projects: one SSH connection, not one per project.
         script = "; ".join(f"{shlex.quote(entry['t3'])} thread list --project {shlex.quote(scope)} --json 2>/dev/null; "
                            "printf '\\n##%s\\n' $?" for scope in scopes)
+        remote = machine != local_machine()
+        if remote:  # The same command reads what is in flight there, for the overlay: no SSH call of its own.
+            script += (f"; python3 -c {shlex.quote(T3_STATE_SOURCE)} 2>/dev/null; "
+                       "printf '\\n##%s\\n' $?")
         output, error = await output_of(on_quietly(machine, "sh", "-c", script), LIST_SECONDS)
         if error:
             log("roster_unreachable", machine=machine, error=error)
         sections = split_sections(output or "")  # A timeout keeps the projects listed before it.
+        if remote:
+            try:
+                flights = json.loads(sections[len(scopes)][1].strip().splitlines()[-1])
+            except (IndexError, ValueError):
+                flights = None
+            flights = flights if isinstance(flights, list) else None
+            if flights is None and roster.flights.get(machine, (0, []))[1] is not None:
+                log("flights_unknown", machine=machine, why=error or "no answer from t3_state there")
+            roster.flights[machine] = (time.monotonic(), flights)
         if error and not sections:
             return
         fresh, done = {}, set()

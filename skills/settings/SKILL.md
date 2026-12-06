@@ -19,6 +19,7 @@ You may change exactly the settings in this table yourself. Everything else abou
 | `font` | The font of Rook's captions and labels on screen | One of the fonts `relay.py fonts` lists |
 | `light_dust` | The look of the dust Rook draws in the light theme. The dark theme's gold dust never changes | One of the looks `relay.py dusts` lists |
 | `companion_screen` | Companion Screen mode: the one monitor you live on, on a centred stage, whatever has focus. Media you show opens on the focused monitor. It applies at once. While that monitor is unplugged, you follow the focused monitor. `off` is overlay mode | `off` (the default), or a monitor's name or words of its description, as `relay.py screens` lists them |
+| `flights_view` | When the threads and subagents in flight show around your loop. It applies at once | `hover` (the default: while the pointer rests on your loop), `always`, or `off` |
 | `listen_after` | When you listen for 5 seconds after you talk, so ⟦owner⟧ can reply without a key | `off` (the default), `passive` (after updates ⟦he⟧ did not ask for), `questions` (after you ask ⟦him⟧ something), or `both` |
 | `smart_turn` | Smart Turn v3.2 mid-thought pause detection during `listen_after`. It can send only a request shorter than 15 seconds; a longer one sends after 4.5 seconds of quiet | `off` (the default) or `on` |
 | `smart_turn_threshold` | How sure Smart Turn must be before ending a turn; higher waits longer | `0.1` to `0.95`. Default is `0.75` |

@@ -549,6 +549,7 @@ def settings_command(argv):
         # The thread watcher reads this one from the file at each look, so the file is what is in force.
         values["thread_milestones"] = dict(zip(("value", "source"), settings.thread_milestones_in_force(saved_file)))
         values["debug_replay"] = dict(zip(("value", "source"), settings.debug_replay_in_force(saved_file)))
+        values["flights_view"] = dict(zip(("value", "source"), settings.flights_view_in_force(saved_file)))
         values["nightly_reflection"] = dict(zip(("value", "source"), settings.nightly_reflection_in_force(saved_file)))
         values["memory"] = dict(zip(("value", "source"), settings.memory_in_force(saved_file)))
         # The daily check reads the file at each look. A developer checkout never checks.
@@ -718,6 +719,28 @@ def settings_command(argv):
         else:
             utter(f"Saved debug_replay = {value}. Shift and a right-click, or Shift and a left-click, on the resting "
                   "loop use it from now on.")
+        return
+    if key == "flights_view":  # Only the overlay and the daemon's reads of the flights use it: no voice reload.
+        value = value.strip().lower()
+        old = settings.flights_view_in_force(saved)[0]
+        if value == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if value not in settings.FLIGHTS_VIEW_MODES:
+            leave(f"flights_view must be {', '.join(settings.FLIGHTS_VIEW_MODES)}. {value} is not one of them.")
+        save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
+        answer = ask_rook("overlay")
+        if answer is None:
+            utter(f"Saved flights_view = {value}. Rook is not running, so it takes effect at Rook's next start.")
+        elif not answer.get("ok"):
+            utter(f"Saved flights_view = {value}. The running Rook did not take it ({answer.get('error')}), so it "
+                  "takes effect at Rook's next start.")
+        else:
+            utter(f"Saved flights_view = {value}. " + {
+                "hover": "The threads in flight show when the pointer rests on Rook's loop.",
+                "always": "The threads in flight show around Rook's loop all the time.",
+                "off": "The threads in flight no longer show."}[value])
         return
     if key == "update_check":  # The daily check reads the file at each look, so nothing is applied now.
         value = value.strip().lower()

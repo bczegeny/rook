@@ -62,6 +62,7 @@
     ],
     "extension": [
       "desktop/watch.py",
+      "desktop/t3_state.py",
       "desktop/agent_inbox.py",
       "desktop/herdr.py",
       "desktop/medium_voice.py",
@@ -126,6 +127,12 @@
       "to": "desktop/watch.py",
       "kind": "extension",
       "reason": "Companion owns watch.Watcher directly for delegated T3/Herdr threads (rook.py:76)."
+    },
+    {
+      "from": "desktop/rook.py",
+      "to": "desktop/t3_state.py",
+      "kind": "extension",
+      "reason": "Companion reads the threads T3 has in flight, and cleans text for the overlay, with t3_state (rook.py:94)."
     },
     {
       "from": "desktop/relay.py",
