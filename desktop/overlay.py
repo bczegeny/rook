@@ -5452,7 +5452,7 @@ class FlightsState:
         names = flock.names(now)
         lines = [(n, "name", grow * familiars.NAME_SIZE, cut) for n, cut in zip(names, flock.name_cuts)] + [
             (n, "label", grow, None) for n in flock.details(now)] + [
-            (n, "label", small, None) for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay: none.
+            (p[:6], "label", small, p[6]) for p in (flock.landed_parts(now) if self.staged else ())]  # Main: none.
         for (text, x, top, a, t_r, anchor), kind, grow, cut in lines:
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
