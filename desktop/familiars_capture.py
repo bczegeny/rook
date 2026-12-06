@@ -249,6 +249,14 @@ def play(cam, sc, flock, scene, events, length, pre, out, at, tag):
     frames = round(length * FPS)
     wanted = {round(a * FPS) for a in at} if at else set(range(frames))
     sc.spring_back = lambda: cam.gl.read_springs(sc)
+    flock.tick_ms, rows = [], flock.rows
+
+    def timed(now):  # The flights' own share of each frame, timed here: the live model keeps no record.
+        began = time.perf_counter()
+        out = rows(now)
+        flock.tick_ms.append(1000.0 * (time.perf_counter() - began))
+        return out
+    flock.rows = timed
     laps = set()
     t0 = time.perf_counter()
     for step in range(round(-pre * FPS), frames):

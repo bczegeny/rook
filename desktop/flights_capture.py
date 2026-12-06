@@ -492,7 +492,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded):
         case()
     print("flights: ok")
 
@@ -563,6 +563,22 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+
+
+def check_bounded():
+    """Nothing the model keeps grows with time: events drop past their windows, landed lines past their keep time,
+    and drawing keeps no record."""
+    flock = fm.Familiars(fm.OVERLAY)
+    flock.add("a", "A", "bell", 0.0)
+    flock.add("b", "B", "star", 0.0)
+    for k in range(3000):
+        now = k * 0.5
+        flock.attend("a", now)
+        flock.land(f"Done {k}", now)
+        flock.step(now)
+        flock.rows(now)
+    a = flock.bodies["a"]
+    assert len(a.attend) <= 6 and not a.bands and len(flock.landed) <= 1300 and not hasattr(flock, "tick_ms")
 
 
 def check_early_landing():

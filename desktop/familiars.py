@@ -903,7 +903,6 @@ class Familiars:
         self.gid0 = gid0
         self.light = False  # Set for the light theme: ink-gold rows.
         self.nb, self.ny, self.nh = budget(1, 0, stage.grains, stage.trace + FIL)
-        self.tick_ms = []
         self.last_t = None
         # The stage's orbit trace holds its slots from the start (shown or not), so the budget always counts it.
         self.trace_slot = self.pool.alloc(stage.trace) if stage.trace else None
@@ -961,7 +960,7 @@ class Familiars:
             if o is not b and o.finish_at is None:
                 o.lean.append((b.finish_at + 0.4, x))
         self.lap_at.append(b.finish_at + 0.5 * UNWIND + 0.8 * FLIGHT)  # As about half its grains have landed.
-        self.landed.append((b.name, b.finish_at + UNWIND + FLIGHT))  # Its line arrives once it has poured in.
+        self.land(b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has poured in.
 
     # Layout. --------------------------------------------------------------------------------------------------------
     def _nearest_seat(self, origin):
@@ -1071,6 +1070,10 @@ class Familiars:
         """Advance each body's own clock: its motion slows to near still while it asks."""
         dt = 0.0 if self.last_t is None else max(0.0, min(0.1, now - self.last_t))
         self.last_t = now
+        for b in self.bodies.values():  # Each event's light has its own window: past it, the event is dropped.
+            b.attend = [at for at in b.attend if now - at < 2.6]
+            b.lean = [(at, x) for at, x in b.lean if now - at < 2.8]
+            b.bands = [at for at in b.bands if now - at < 1.1]
         n = sum(1 for b in self.bodies.values() if b.finish_at is None)
         shrink, spread = count_scale(n)
         if self.stage.stands:
@@ -1174,8 +1177,6 @@ class Familiars:
 
     def rows(self, now):
         """Every flights grain as the dust engine's 11-float rows, relative to the presence centre, slot by slot."""
-        import time as _time
-        began = _time.perf_counter()
         chunks = []
         trace = self._trace(now)
         if trace is not None:
@@ -1212,7 +1213,6 @@ class Familiars:
                         out[i] = 0.5 + 0.75 * d
                         z = out[i + 1] + 0.9 * (d - 0.45)
                         out[i + 1] = -1.0 if z < -1.0 else 1.0 if z > 1.0 else z
-        self.tick_ms.append(1000.0 * (_time.perf_counter() - began))
         return out
 
     # One body. ------------------------------------------------------------------------------------------------------
@@ -1519,6 +1519,11 @@ class Familiars:
                 out.append((f"{name} \u00b7 {_ago(now - at)}", -hw + 24.0, bottom - 32.0 - 16.0 * lift, a, now - at,
                             "l"))
         return out
+
+    def land(self, name, at):
+        """A landed line for name from time at, and every line past its keep time dropped."""
+        now = max(at, self.last_t or at)
+        self.landed = [(n, t) for n, t in self.landed if now < t + LANDED_KEEP + 1.0] + [(name, at)]
 
     def hover(self, tid):
         """The body under the pointer (its tid), or None."""

@@ -5161,7 +5161,7 @@ class FlightsState:
                 if b is not None and b.finish_at is None:
                     self._finish(fid, now, scene)
                 elif b is None and fid not in self.known and f["finished"]:  # Landed before this overlay saw it.
-                    flock.landed.append((f["name"], now - max(0.0, time.time() - f["finished"])))
+                    flock.land(f["name"], now - max(0.0, time.time() - f["finished"]))
                 continue
             if b is not None and b.finish_at is not None:
                 continue  # Still pouring into the loop: it is born again once it has gone (see step).
@@ -5223,7 +5223,7 @@ class FlightsState:
         if self.visible():
             self.flock.finish(fid, now)
         else:
-            self.flock.landed.append((self.flock.bodies[fid].name, now))
+            self.flock.land(self.flock.bodies[fid].name, now)
             familiars.drop_now(self.flock, fid)
             scene.replay_pulse_at = now  # Unseen, only the loop's lap shows.
 
