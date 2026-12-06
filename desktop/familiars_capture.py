@@ -136,7 +136,7 @@ class Camera:
             cr.save()
             cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
             cr.rectangle(0, 0, self.W / scale, self.H / scale)
-            cr.arc(self.CX + self.hide_mark[0], self.CY + self.hide_mark[1], 6.0, 0, 2 * math.pi)
+            cr.arc(self.CX + self.hide_mark[0], self.CY + self.hide_mark[1], 22.0, 0, 2 * math.pi)
             cr.clip()
             sc.draw_dispatch_overlay(cr, self.CX, self.CY, now)
             cr.restore()
@@ -277,13 +277,26 @@ def play(cam, sc, flock, scene, events, length, pre, out, at, tag):
           f"{sum(flock.tick_ms) / max(1, len(flock.tick_ms)):.2f} ms, max {max(flock.tick_ms or [0]):.2f} ms")
 
 
+def hand_names_to(ids):
+    """The send fan letters no name for a row that becomes a familiar: the familiar's own name takes over at the strand's
+    end and rides under its body. The build skips the fan's name for such a row; this prototype hides it here."""
+    reveal_at = ov.DispatchState._reveal_at
+
+    def hidden(self, row, t):
+        return -1.0 if row.get("id") in ids else reveal_at(self, row, t)
+    ov.DispatchState._reveal_at = hidden
+
+
 def life(out, at, plain=False):
-    """The life clip; plain plays the same send with no Familiars at all, as live Rook shows it today."""
-    W, H, SCALE = 760, 420, 1.0
-    cam = Camera(W, H, SCALE, W / 2, 110)  # Room above for the send device, and below for the orbit's near arc.
+    """The life clip in the main overlay's real window; plain plays the same send with no Familiars at all, as live
+    Rook shows it today."""
+    W, H, SCALE = MAIN_W, MAIN_H, 1.0
+    cam = Camera(W, H, SCALE, W / 2, MAIN_LOOP)
     sc = new_scene(W)
     flock = fm.Familiars(fm.OVERLAY, measure=cam.measure)
     cam.no_head = not plain
+    if not plain:
+        hand_names_to({"t0"})
     scene, events, length = life_script()
     play(cam, sc, flock, scene, [] if plain else events, length, LIFE_PRE, out, at, "plain" if plain else "life")
     cam.close()

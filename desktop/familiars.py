@@ -1475,9 +1475,9 @@ class Familiars:
             if b.last is None:
                 continue
             x, y, z, size, _ = b.last
-            reveal = now - b.born - (2.55 if b.origin is not None else 0.0)
-            if reveal < 0.0:
-                continue
+            # A body born from a send strand takes over its name there: the name reveals at the strand's end as the
+            # strand lands and rides under the body from the first frame, so it never stays behind at the strand.
+            reveal = now - b.born
             a = (0.7 + 0.3 * (0.5 + 0.5 * z)) * b.name_a
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
