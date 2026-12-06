@@ -27,8 +27,8 @@
     return [state.dark ? "dark" : "resting", null, null];
   }
 
-  // The label under the form, as the Linux overlay's label_text picks it: the running tool's label in a turn, else
-  // the state's own word. A quiet turn, a card and speaking show none.
+  // The label under the form, as the Linux overlay's label_text picks it: the running tool's label while thinking,
+  // else the state's own word. A quiet turn, a card, speaking and rest show none.
   const STATE_LABELS = { listening: "Listening", transcribing: "Transcribing", thinking: "Thinking" };
   const LABEL_OUT = 180;  // ms: Linux fades the old label out in 0.18 s before the new one comes in.
   let labelShown = "\n";
@@ -38,7 +38,7 @@
     let [text, detail] = ["", ""];
     if (state.quiet || state.card) {
       // Nothing to show.
-    } else if (state.activity && state.rook !== "speaking") {
+    } else if (state.rook === "thinking" && state.activity) {  // Only while thinking, as on Linux.
       text = (state.activity.label || STATE_LABELS.thinking).replace(/\.$/, "");
       detail = state.activity.detail || "";
     } else {

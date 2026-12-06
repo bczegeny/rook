@@ -5545,6 +5545,22 @@ def check_speech():
             relay.read_settings = lambda *args, **kwargs: (dict(saved_font), {})
             c.dark = None  # Not dark: send_font reads it for the Linux overlay stand-in too.
             try:
+                # Linux: a state change and a font change write nothing to the pipe.
+                del piped[:]
+                _desk.IS_MAC = False
+                Companion.show(c, "listening", level=0.1)
+                Companion.show(c, "speaking", caption="Hi.", seconds=0.5)
+                Companion.send_font(c)
+                _desk.IS_MAC = True
+                assert piped == [], piped
+                # The mic meter's 30 levels a second write a level line each, and one overlay line only at the change.
+                Companion.show(c, "listening", level=0.1)
+                Companion.show(c, "listening", level=0.2)
+                Companion.show(c, "listening", level=0.3)
+                assert [json.loads(line) for line in piped] == [
+                    {"event": "overlay", "overlay": {"state": "listening", "level": 0.1}},
+                    {"event": "level", "level": 0.1}, {"event": "level", "level": 0.2},
+                    {"event": "level", "level": 0.3}], piped
                 del piped[:]
                 Companion.send_font(c)
                 saved_font["font"] = "garamond"

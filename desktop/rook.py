@@ -3307,6 +3307,8 @@ class Companion:
             fields = {"quiet": not self.matt_turn, **fields}
             if getattr(self, "retrying", False) and self.latest_turn in self.pending_turns and "retrying" not in fields:
                 fields = {**fields, "retrying": True}
+        # The Mac panel's overlay line goes on a state change or with more than a level, never with each mic level.
+        mac_overlay = _desk.IS_MAC and state and (state != self.overlay_last.get("state") or set(fields) - {"level"})
         entering_speaking = False
         if state and state != self.overlay_last.get("state"):
             self.state_at = time.monotonic()
@@ -3335,7 +3337,7 @@ class Companion:
             send(self.overlay, payload)
         if _desk.IS_MAC:
             shown = {key: fields[key] for key in ("caption", "seconds", "seconds_left") if key in fields}
-            self.to_mac_panel(*([{"event": "overlay", "overlay": {"state": state, **fields}}] if state else []),
+            self.to_mac_panel(*([{"event": "overlay", "overlay": {"state": state, **fields}}] if mac_overlay else []),
                               *([{"event": "caption", **shown}] if "caption" in shown or "seconds_left" in shown else []),
                               *([{"event": "level", "level": fields["level"]}] if "level" in fields else []))
 
