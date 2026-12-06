@@ -1,4 +1,4 @@
-"""Flights, direction B: Familiars. A concept prototype, not wired into the overlay.
+"""Flights, direction B: Familiars. The overlay's FlightsState draws it live, through the entry points at the end.
 
 Every live thread is a small living body that Rook breathes out of its own gold dust, and each running subagent is a
 smaller one of the same kind that keeps close to it on a hair of dust. There are no faces. A body's character is its
@@ -368,7 +368,10 @@ def _birth_order(plan, grains):
 
 
 def _soft_limit(v, lo, hi, w=16.0):
-    """v kept inside lo to hi. It eases in over the last w, so a body pushed inward never kinks its path."""
+    """v kept inside lo to hi. It eases in over the last w, so a body pushed inward never kinks its path. With no
+    room between them, the middle."""
+    if lo >= hi:
+        return (lo + hi) / 2.0
     if v > hi - w:
         v = hi - w * exp(-(v - hi + w) / w)
     if v < lo + w:
@@ -655,7 +658,7 @@ FIL = 36  # Grains in an asking filament.
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Young:
-    __slots__ = ("cid", "born", "gone", "angle", "speed", "slot", "grains", "hair", "seed")
+    __slots__ = ("cid", "born", "gone", "angle", "speed", "slot", "grains", "hair", "nh", "seed")
 
     def __init__(self, cid, born, k, seed):
         self.cid, self.born, self.gone, self.seed = cid, born, None, seed
@@ -663,6 +666,7 @@ class Young:
         self.angle = None  # Its place on its parent's upper arc, from straight up; step() eases it to its share.
         self.speed = (0.5 + 0.18 * r.random()) * (1 if k % 2 == 0 else -1)
         self.slot = self.hair = None
+        self.nh = 0  # Its hair's grains: the budget's count when it took its slots.
         self.grains = None
 
 
@@ -749,7 +753,7 @@ class Body:
             # The orbit gives way at the stage's edge, never the name: the body and its name stay 24 px inside.
             hw, top, bottom = st.box
             r = reach(self.plan) * size
-            side = hw - 24.0 - max(r, self.name_half)
+            side = max(0.0, hw - 24.0 - max(r, self.name_half))
             x = _soft_limit(x, -side, side)
             y = _soft_limit(y, top + 24.0 + r, bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale)
         return x, y, z, size
@@ -905,25 +909,31 @@ class Familiars:
         self.gid0 = gid0
         self.light = False  # Set for the light theme: ink-gold rows.
         self.nb, self.ny, self.nh = budget(1, 0, stage.grains, stage.trace + FIL)
-        self.tick_ms = []
         self.last_t = None
         # The stage's orbit trace holds its slots from the start (shown or not), so the budget always counts it.
         self.trace_slot = self.pool.alloc(stage.trace) if stage.trace else None
         self.trace_from, self.trace_live = (0.0, 0.0), False
 
     # Events. --------------------------------------------------------------------------------------------------------
-    def add(self, tid, name, family, at, origin=None, seat=None):
+    def add(self, tid, name, family, at, origin=None, seat=None, later=False):
+        """A new body. later leaves its budget and seating to placed(), so many arrivals at once cost one pass."""
         seed = sum(map(ord, tid)) * 7919 % 100003
         if seat is None:
             seat = self._nearest_seat(origin) if origin is not None else random.Random(seed).uniform(0, TAU)
         b = Body(tid, name, family, at, origin, seat, self.stage, seed)
         b.name_half = self.measure(name) / 2.0
-        self._rebudget(at, coming=1)  # Make room first: the others shrink to the new count's share.
+        if not later:
+            self._rebudget(at, coming=1)  # Make room first: the others shrink to the new count's share.
         self.bodies[tid] = b
         self.order.append(tid)
-        self._rebudget(at)
-        self._respace(at)
+        if not later:
+            self.placed(at)
         return b
+
+    def placed(self, now):
+        """The budget and the seats for every body now here."""
+        self._rebudget(now)
+        self._respace(now)
 
     def spawn(self, tid, cid, at):
         b = self.bodies[tid]
@@ -963,7 +973,7 @@ class Familiars:
             if o is not b and o.finish_at is None:
                 o.lean.append((b.finish_at + 0.4, x))
         self.lap_at.append(b.finish_at + 0.5 * UNWIND + 0.8 * FLIGHT)  # As about half its grains have landed.
-        self.landed.append((b.name, b.finish_at + UNWIND + FLIGHT))  # Its line arrives once it has poured in.
+        self.land(b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has poured in.
 
     # Layout. --------------------------------------------------------------------------------------------------------
     def _nearest_seat(self, origin):
@@ -1011,7 +1021,7 @@ class Familiars:
         _settle then brings the others to the new count, one at a time."""
         self._free_old(now)
         live = [b for b in self.bodies.values() if b.finish_at is None]
-        asking = sum(1 for b in live if b.fil is not None or b.asking_at is not None)
+        asking = sum(1 for b in live if b.fil is not None or (b.asking_at is not None and b.answered_at is None))
         self.nb, self.ny, self.nh = budget(len(live) + coming, sum(1 for b in live for y in b.young if y.gone is None),
                                            self.stage.grains, self.stage.trace + FIL * (asking + 1))
         for b in self.bodies.values():
@@ -1027,32 +1037,39 @@ class Familiars:
         self._free_old(now)
         nb, ny, nh = self.nb, self.ny, self.nh
         for b in self.bodies.values():  # A body not yet drawn has not been seen: it takes the count at once.
-            if b.last is None and b.slot is not None and len(b.grains) != nb:
+            if (b.last is None and b.slot is not None and len(b.grains) != nb
+                    and self.pool.room() + len(b.grains) >= nb):
                 self.pool.free(b.slot)
                 b.grains = build(b.plan, nb)
                 b.slot = self._take(nb)
         if not any(b.old is not None for b in self.bodies.values()):
             for b in self.bodies.values():
                 if b.finish_at is None and b.slot is not None and (len(b.grains) > nb or len(b.grains) < 0.8 * nb):
+                    if self.pool.room() + len(b.grains) < nb:
+                        continue  # No room to change it yet: it keeps its slots.
                     if self.pool.room() >= nb:
                         b.old = (b.slot, b.grains, now)
-                    else:  # ponytail: no room even for one crossfade (past the budget's floor); it swaps at once.
+                    else:  # No room even for one crossfade (past the budget's floor): it swaps at once.
                         self.pool.free(b.slot)
                     b.grains = build(b.plan, nb)
                     b.slot = self._take(nb)
                     break
+        for b in self.bodies.values():  # A body that met a full pool takes its slots once there is room.
+            if b.slot is None and b.finish_at is None and self.pool.room() >= nb:
+                b.grains = build(b.plan, nb)
+                b.slot = self._take(nb)
         for b in self.bodies.values():
             for y in b.young:
                 if y.slot is None and y.gone is None and self.pool.room() >= ny + nh:
                     y.grains = build(b.plan, ny, young=True)
-                    y.slot, y.hair = self._take(ny), self._take(nh)
+                    y.slot, y.hair, y.nh = self._take(ny), self._take(nh), nh
                     y.born = max(y.born, now)  # A young that waited for room buds now, not all at once.
 
     def _take(self, n):
         """n slots, or None when even the smallest budget overflows the pool."""
         try:
             return self.pool.alloc(n)
-        except RuntimeError:  # ponytail: past about 30 threads with 60 subagents a body or young waits unseen.
+        except RuntimeError:  # Past about 30 threads with 60 subagents, a body or young waits unseen for room.
             return None
 
     def _free_old(self, now, force=False):
@@ -1066,6 +1083,10 @@ class Familiars:
         """Advance each body's own clock: its motion slows to near still while it asks."""
         dt = 0.0 if self.last_t is None else max(0.0, min(0.1, now - self.last_t))
         self.last_t = now
+        for b in self.bodies.values():  # Each event's light has its own window: past it, the event is dropped.
+            b.attend = [at for at in b.attend if now - at < 2.6]
+            b.lean = [(at, x) for at, x in b.lean if now - at < 2.8]
+            b.bands = [at for at in b.bands if now - at < 1.1]
         n = sum(1 for b in self.bodies.values() if b.finish_at is None)
         shrink, spread = count_scale(n)
         if self.stage.stands:
@@ -1076,6 +1097,9 @@ class Familiars:
             b.shrink += (shrink - b.shrink) * e
             b.spread += (spread - b.spread) * e
             b._ramp(now, dt)
+            if b.fil is not None and b.fil_p <= 0.0 and b.answered_at is not None:  # Answered: its filament has gone.
+                self.pool.free(b.fil[0])
+                b.fil = None
             ask = b.asking(now)
             fin = 0.0 if b.finish_at is None else smooth((now - b.finish_at) / 1.2)
             b.rate = (1.0 - ask) * (1.0 - 0.6 * fin)  # Asking, it goes still: stillness is the signal.
@@ -1089,9 +1113,10 @@ class Familiars:
             for k, y in enumerate(live):
                 want = young_angle(b, k, len(live), ask)
                 y.angle = want if y.angle is None else y.angle + (want - y.angle) * (1.0 - math.exp(-dt / 0.8))
-            want = 0.0 if self._on_loop(b, now) else 1.0
+            at = b.place(now)  # Once per body and frame.
+            want = 0.0 if self._on_loop(b, now, at) else 1.0
             b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
-            want = 1.0 if self._behind(b, now) else 0.0  # Dimmed while it passes behind the loop.
+            want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
         self._settle(now)
         want = 1.0 if self.hovered in self.bodies else 0.0
@@ -1107,18 +1132,19 @@ class Familiars:
                     self.pool.free(y.hair)
                     b.young.remove(y)
 
-    def _on_loop(self, b, now):
-        """Whether its name would sit on the loop, or its body is behind the loop: then the name fades out."""
-        x, y, z, size = b.place(now)
+    def _on_loop(self, b, now, at=None):
+        """Whether its name would sit on the loop, or its body is behind the loop: then the name fades out. at is its
+        place now, when the caller has it."""
+        x, y, z, size = at = at or b.place(now)
         lx, ly = 70.0, 32.0  # The loop's half extent, grains and all, about (0, loop_y).
         top = y + b.low + NAME_GAP
         name = abs(x) < lx + b.name_half and top < self.loop_y + ly and top + 14.0 * self.stage.name_scale > \
             self.loop_y - ly
-        return name or self._behind(b, now)
+        return name or self._behind(b, now, at)
 
-    def _behind(self, b, now):
+    def _behind(self, b, now, at=None):
         """Whether its body is behind the loop and meets it on screen."""
-        x, y, z, size = b.place(now)
+        x, y, z, size = at or b.place(now)
         r = reach(b.plan) * size
         return z < 0.0 and abs(x) < 70.0 + r and abs(y - self.loop_y) < 32.0 + r
 
@@ -1134,6 +1160,7 @@ class Familiars:
             self.pool.free(b.old[0])
         del self.bodies[b.tid]
         self.order.remove(b.tid)
+        self._rebudget(self.last_t or 0.0)  # Its room goes to the others, and to any body still waiting for slots.
 
     def _trace(self, now):
         """The orbit's whisper-thin trace: sparse static grains on the ellipse, brighter in front, flowing slowly the
@@ -1168,8 +1195,6 @@ class Familiars:
 
     def rows(self, now):
         """Every flights grain as the dust engine's 11-float rows, relative to the presence centre, slot by slot."""
-        import time as _time
-        began = _time.perf_counter()
         chunks = []
         trace = self._trace(now)
         if trace is not None:
@@ -1193,8 +1218,9 @@ class Familiars:
             out += data
             at = start + len(data) // 11
         if out:
-            out += ZERO * (POOL - at)
-            for i in self.sparks:
+            for i in self.sparks:  # The rows end at the last slot in use, not at the pool's end.
+                if i >= len(out):
+                    break
                 out[i] *= SPARK_EVEN
             if self.light:
                 # The light theme paints each grain as gold ink; its shader reads brightness as opacity, which leaves
@@ -1206,7 +1232,6 @@ class Familiars:
                         out[i] = 0.5 + 0.75 * d
                         z = out[i + 1] + 0.9 * (d - 0.45)
                         out[i + 1] = -1.0 if z < -1.0 else 1.0 if z > 1.0 else z
-        self.tick_ms.append(1000.0 * (_time.perf_counter() - began))
         return out
 
     # One body. ------------------------------------------------------------------------------------------------------
@@ -1231,13 +1256,16 @@ class Familiars:
         if b.origin is not None and t < 2.0:
             pts = self._birth(b, pts, t)
         if b.finish_at is not None:
-            pts = self._unwind(b, pts, now)
+            pts = self._unwind(b, pts, now, x, y)
         b.last = (x, y, z, size, pts)
         chunks.append((b.slot, pts))
         b.low = extent(b.plan)[2] * size  # Its name starts under its own body: the young sit above, never below.
+        live = [y for y in b.young if y.gone is None]
+        order = {id(y): k for k, y in enumerate(live)}
         for yg in b.young:
             if yg.slot is not None:
-                chunks += self._young_rows(b, yg, now, x, y, z, size, m0, table, light, ask)
+                chunks += self._young_rows(b, yg, now, x, y, z, size, m0, table, light, ask, live,
+                                           order.get(id(yg), len(live)))
         fil = self._filament(b, now, x, y, size, ask)
         if fil is not None:
             chunks.append(fil)
@@ -1303,7 +1331,7 @@ class Familiars:
             out[n + 2] = pts[n + 2] * smooth(k / 0.6)
         return out
 
-    def _unwind(self, b, pts, now):
+    def _unwind(self, b, pts, now, x, y):
         """Grain by grain along its own paths, the body leaves for the loop: each grain flies a curved eased way to
         a place on the loop, rides the loop's own flow there and fades into it."""
         T = now - b.finish_at
@@ -1311,7 +1339,7 @@ class Familiars:
             return pts
         out = list(pts)
         if b.home_a is None:  # Where on the loop it lands: fixed once, at the loop's point nearest the body.
-            b.home_a = self._loop_angle(b.last[0], b.last[1])
+            b.home_a = self._loop_angle(x, y)
         for i, g in enumerate(b.grains):
             o = g[11]
             k = (T - UNWIND * o) / FLIGHT
@@ -1347,13 +1375,12 @@ class Familiars:
                 best, ba = d, a
         return ba
 
-    def _young_rows(self, b, yg, now, bx, by, bz, bsize, m0, table, light, ask):
+    def _young_rows(self, b, yg, now, bx, by, bz, bsize, m0, table, light, ask, live, k):
+        """live is the parent's young still with it, and k this young's place among them (len(live) once it leaves)."""
         t = now - yg.born
         out = []
         bud = smoother(t / 1.35)
         home = 0.0 if yg.gone is None else smoother((now - yg.gone) / 0.85)
-        live = [y for y in b.young if y.gone is None]
-        k = live.index(yg) if yg in live else len(live)
         hw, top, bottom, _, dr, _ = extent(b.plan)
         dcy, R, _ = young_arc(b.plan)
         s_full = bsize * YOUNG
@@ -1406,13 +1433,13 @@ class Familiars:
                 fade = smooth(t / 0.25) if home == 0.0 else 1.0 - smooth((now - yg.gone - 0.75) / 0.3)
                 pts[n + 2] *= fade * (0.35 + 0.65 * kk)
         out.append((yg.slot, pts))
-        nh = 10
+        nh = yg.nh
         hair = []
         sway = -0.22 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - ask)
         up = -1.0 if ux > 0 else 1.0  # Its perpendicular that points up the screen.
         bow = sway + 0.5 * up * g  # Asking, each hair bows up a little: a short curve, never a straight leg.
         p1 = ((p0[0] + p2[0]) / 2 - uy * d * bow * 0.5, (p0[1] + p2[1]) / 2 + ux * d * bow * 0.5)
-        show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (yg.gone or 1e9)) / 0.6))
+        show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (1e9 if yg.gone is None else yg.gone)) / 0.6))
         span = math.dist(p0, p2)
         a_h = 0.5 * show * min(1.0, span / 8.0) * self.stage.dim
         for i in range(nh):
@@ -1514,6 +1541,11 @@ class Familiars:
                 out.append((f"{name} \u00b7 {_ago(now - at)}", -hw + 24.0, bottom - 32.0 - 16.0 * lift, a, now - at,
                             "l"))
         return out
+
+    def land(self, name, at):
+        """A landed line for name from time at, and every line past its keep time dropped."""
+        now = max(at, self.last_t or at)
+        self.landed = [(n, t) for n, t in self.landed if now < t + LANDED_KEEP + 1.0] + [(name, at)]
 
     def hover(self, tid):
         """The body under the pointer (its tid), or None."""
@@ -1660,11 +1692,22 @@ def drop_now(flock, tid):
         flock._drop(b)
 
 
-def young_home_now(flock, tid, cid):
-    """Take a young off at once, with no return: for a subagent that ends unseen."""
+def answered_now(flock, tid, at):
+    """An answer that comes unseen: the asking pose and the filament end at once, not on the next view."""
+    flock.answered(tid, at)
+    b = flock.bodies[tid]
+    b.ask_p = b.gather_p = b.fil_p = 0.0
+    if b.fil is not None:
+        flock.pool.free(b.fil[0])
+        b.fil = None
+
+
+def young_home_now(flock, tid, cid, going=False):
+    """Take a young off at once, with no return: for a subagent that ends unseen. going takes only one already on its
+    way home, so a live young that took the same id again stays."""
     b = flock.bodies.get(tid)
     for y in list(b.young) if b is not None else ():
-        if y.cid == cid:
+        if y.cid == cid and (not going or y.gone is not None):
             flock.pool.free(y.slot)
             flock.pool.free(y.hair)
             b.young.remove(y)
@@ -1692,10 +1735,12 @@ def fold(flock, rows, now, k):
         for yg in b.young:
             if yg.slot is not None:
                 spans.append((yg.slot, [0.55 + 0.35 * o for o in _birth_order(b.plan, yg.grains)]))
-                spans.append((yg.hair, [0.5 + 0.04 * i for i in range(len(yg.grains) and 10)]))
+                spans.append((yg.hair, [0.5 + 0.04 * i for i in range(yg.nh)]))
         if b.fil is not None:
             spans.append((b.fil[0], [0.4 + 0.5 * i / b.fil[1] for i in range(b.fil[1])]))
         for slot, orders in spans:
+            if slot is None:  # It waits for room: nothing of it is drawn.
+                continue
             for i, o in zip(slot_range(slot, len(orders)), orders):
                 n = i * 11
                 if n + 11 > len(rows):
@@ -1717,10 +1762,10 @@ def fold(flock, rows, now, k):
     return rows
 
 
-def pulse_rows(flock, pulses, now, seconds):
+def pulse_rows(flock, pulses, now, seconds, start=POOL):
     """A strand of light between a body and the loop for each (tid, way, at) in pulses: "out" runs a band from the
     loop to the body, "in" from the body to the loop, over seconds, along the asking filament's own hanging curve. Its
-    rows go after flock.rows' POOL rows; the sparkle slots among them are evened out too."""
+    rows go after flock.rows' rows, which end at slot start; the sparkle slots among them are evened out too."""
     out = []
     for tid, way, at in pulses:
         b = flock.bodies.get(tid)
@@ -1748,7 +1793,7 @@ def pulse_rows(flock, pulses, now, seconds):
                         v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1], a_f, 0.2, 0.0, 0.0,
                         0.85 * flock.stage.grain_rad, 0.6, 1.0, float(i % 3), 1.0))
     for i in range(2, len(out), 11):
-        gid = flock.gid0 + POOL + i // 11
+        gid = flock.gid0 + start + i // 11
         if ((gid * 2654435761) & 0xFFFFFFFF) % 100 < 12:
             out[i] *= SPARK_EVEN
     return out

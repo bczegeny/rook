@@ -128,6 +128,7 @@ run relay-verify "$PY" desktop/relay.py --check-verify
 run models "$SYS_PY" desktop/models.py --check
 run work "$SYS_PY" desktop/work.py
 run watch "$SYS_PY" desktop/watch.py
+run t3-state "$SYS_PY" desktop/t3_state.py --check
 run mailbox "$SYS_PY" desktop/mailbox.py
 run journal "$SYS_PY" desktop/journal.py
 run reflect "$SYS_PY" desktop/reflect.py
@@ -149,6 +150,7 @@ run state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
 run check-guard "$SYS_PY" scripts/check_state_paths.py --guard "$PY" "$SYS_PY"
 run overlay-placement "$SYS_PY" desktop/overlay.py --check-placement
 run overlay-render "$SYS_PY" desktop/overlay.py --check-render
+run flights "$SYS_PY" desktop/flights_capture.py check
 run overlay-viewer "$SYS_PY" desktop/overlay.py --check-viewer
 run read-icons "$SYS_PY" desktop/icons_read.py
 run read-icons7 "$SYS_PY" desktop/icons_read7.py
