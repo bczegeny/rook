@@ -353,7 +353,7 @@ def orrery(out, at):
 
 def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
     """One family on its own, settled and working (or asking), with its young: (image, body centre in pixels)."""
-    W, H = round(240 * scale), round(170 * scale)
+    W, H = round(300 * scale), round(170 * scale)
     cam = Camera(W, H, scale, W / 2 / scale - 420.0, H / 2 / scale - 14)  # The presence sits far off the frame.
     st = fm.Stage(rx=420.0 / math.sin(float(os.environ.get('FAM_SEAT', '0.9'))), ry=0.0, cy=0.0, size=fm.OVERLAY.size, name_scale=1.0,
                   grains=fm.OVERLAY.grains, grain_rad=fm.OVERLAY.grain_rad, stands=True)
@@ -397,21 +397,17 @@ def layout_still(n, out, stage=None):
 
 
 def sheet(out):
-    """v2-sheet.png: each family working and asking, at 1:1 and as 4x nearest-neighbour crops; then the main overlay's
-    layouts at 3, 6 and 10 threads, at 1:1."""
-    fams = (("opus", "Opus: the Bell"), ("sol", "Sol: the Star"), ("herdr", "Herdr and Pi: the Pod"),
-            ("neon", "Neon: the Whorl"))
-    cell, crop = 380, (84, 64)
-    tiles = []
-    for fam, _ in fams:
-        row = []
-        for ask in (False, True):
-            img, (bx, by) = family_still(fam, out, ask=ask)
-            row.append((img, bx, by))
-        tiles.append(row)
-    layouts = [layout_still(n, out) for n in (3, 6, 10)] + [layout_still(6, out, fm.ALWAYS)]
-    W = 2 * 760
-    H = 40 + 2 * (24 + 170 + 4 * crop[1] + 16) + 2 * (24 + MAIN_H)
+    """v3-sheet.png: each family working and asking at the main overlay's size, at 1:1 and as 4x nearest-neighbour
+    crops; the asking row with one, two and three young (4x); then the main overlay's layouts at 1, 3, 6 and 10 threads
+    and the always-on view, each in the real 740 x 370 window at 1:1."""
+    fams = (("opus", "Claude: the Bell"), ("sol", "Codex and GPT: the Star"), ("herdr", "Herdr and Pi: the Pod"),
+            ("neon", "Gemini and Antigravity: the Whorl"))
+    cell, crop, tile = 465, (110, 92), (300, 170)
+    tiles = [[family_still(fam, out, ask=ask) for ask in (False, True)] for fam, _ in fams]
+    rows = [family_still("opus", out, ask=True, moons=m) for m in (1, 2, 3)]
+    layouts = [layout_still(n, out) for n in (1, 3, 6, 10)] + [layout_still(10, out, fm.ALWAYS)]
+    W = 4 * cell
+    H = 40 + 2 * (24 + tile[1] + 4 * crop[1] + 16) + (24 + 3 * 76 + 16) + 3 * (24 + MAIN_H + 8)
     sheet_img = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
     cr = cairo.Context(sheet_img)
     cr.set_source_rgb(0.02, 0.02, 0.025)
@@ -424,40 +420,46 @@ def sheet(out):
         cr.move_to(x, y)
         cr.show_text(text)
 
-    caption("Familiars v2. Each family working and asking: 1:1 above, 4x nearest-neighbour below.",
-            12, 26, 15)
+    def zoom(img, cx, cy, size, x, y, k):
+        cr.save()
+        cr.rectangle(x, y, k * size[0], k * size[1])
+        cr.clip()
+        cr.translate(x, y)
+        cr.scale(k, k)
+        cr.set_source_surface(img, -(cx - size[0] / 2), -(cy - size[1] / 2))
+        cr.get_source().set_filter(cairo.FILTER_NEAREST)
+        cr.paint()
+        cr.restore()
+
+    caption("Familiars v3. Each family at the main overlay's size for one to three threads (33 px tall), working and "
+            "asking: 1:1 above, 4x nearest-neighbour below.", 12, 26, 15)
     y = 40
     for state, k in (("working", 0), ("asking", 1)):
         for c, ((fam, label), row) in enumerate(zip(fams, tiles)):
-            img, bx, by = row[k]
+            img, (bx, by) = row[k]
             x = c * cell
             caption(f"{label}, {state}", x + 12, y + 18)
-            cr.save()
-            cr.rectangle(x, y + 24, cell, 170)
-            cr.clip()
             cr.set_source_surface(img, x + (cell - img.get_width()) / 2, y + 24)
             cr.paint()
-            cr.restore()
-            zx, zy = (cell - 4 * crop[0]) / 2 + x, y + 24 + 170
-            cr.save()
-            cr.rectangle(zx, zy, 4 * crop[0], 4 * crop[1])
-            cr.clip()
-            cr.translate(zx, zy)
-            cr.scale(4, 4)
-            src = (cell - img.get_width()) / 2
-            cr.set_source_surface(img, -(bx - crop[0] / 2), -(by - crop[1] / 2))
-            cr.get_source().set_filter(cairo.FILTER_NEAREST)
-            cr.paint()
-            cr.restore()
-        y += 24 + 170 + 4 * crop[1] + 16
-    for k, (n, (img, flock)) in enumerate(zip((3, 6, 10, 6), layouts)):
-        x, yy = (k % 2) * 760, y + (k // 2) * (24 + MAIN_H)
+            zoom(img, bx + (24 if k else 0), by - 4, crop, x + (cell - 4 * crop[0]) / 2, y + 24 + tile[1], 4)
+        y += 24 + tile[1] + 4 * crop[1] + 16
+    caption("Asking with one, two and three young: one still row on the side away from the loop, at mid-height, 3 px "
+            "apart (the filament runs left to the loop). 3x.", 12, y + 18)
+    for m, (img, (bx, by)) in enumerate(rows):
+        zoom(img, bx + 40, by + 2, (150, 76), 12 + m * 3 * 155 + 30 * m, y + 24, 3)
+    y += 24 + 3 * 76 + 16
+    for k, (n, (img, flock)) in enumerate(zip((1, 3, 6, 10, 10), layouts)):
+        x, yy = (k % 2) * (MAIN_W + 20) + 12, y + (k // 2) * (24 + MAIN_H + 8)
         view = "the always-on view" if flock.stage is fm.ALWAYS else "the main overlay"
-        caption(f"{n} threads on {view} (its real {MAIN_W} x {MAIN_H} window), 1:1: {flock.pool.total()} flights grains",
-                x + 12, yy + 18)
-        cr.set_source_surface(img, x + 10, yy + 24)
+        caption(f"{n} thread{'s' if n > 1 else ''} on {view}, its real {MAIN_W} x {MAIN_H} window at 1:1: "
+                f"{flock.pool.total()} flights grains", x, yy + 18)
+        cr.set_source_surface(img, x, yy + 24)
         cr.paint()
-    sheet_img.write_to_png(os.path.join(out, "v2-sheet.png"))
+        cr.set_source_rgb(0.25, 0.25, 0.28)
+        cr.rectangle(x - 0.5, yy + 23.5, MAIN_W + 1, MAIN_H + 1)
+        cr.set_line_width(1)
+        cr.stroke()
+    sheet_img.write_to_png(os.path.join(out, "v3-sheet.png"))
 
 
 PART, MAX_DB = 4.0, 0.2  # icons_read7._motion's limits: shape parting in px, and a lit grain's glow step per frame.
