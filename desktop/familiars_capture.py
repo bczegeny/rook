@@ -86,6 +86,7 @@ class Camera:
         self.hide_mark = None
         self.name_grow = 1.0
         self.no_head = False
+        self.extra_rows = []  # Rows drawn with the flights' (a probe).
 
     def measure(self, name):
         """A name's ink width in logical px, in the stage's lettering."""
@@ -115,6 +116,8 @@ class Camera:
         if flock:
             flock.light = THEME == "light"
         rows = flock.rows(now) if flock else []
+        if flock:
+            rows += fm.pulse_rows(flock, [], now, None, len(rows) // 11) + shimmer_rows(flock, now) + self.extra_rows
         orig = type(sc).dispatch_gl_rows
 
         def engine(n=None):
@@ -1178,6 +1181,177 @@ def v6(out):
             _page([(f"Six real-length titles, {what}", img)], os.path.join(out, name), img.get_width() + 24)
 
 
+def shimmer_rows(flock, now, n=240):
+    """A stand-in for the loop's shimmer, which the overlay's engine draws: grains on the loop's path, as bright as
+    the shimmer's share of a rest grain, added over the loop's own grains. Positions never move."""
+    out = []
+    if not flock.hits:
+        return out
+    for i in range(n):
+        u = i / n
+        g = flock.shimmer(u, now)
+        if g > 0.01:
+            a = fm.TAU * u
+            out.extend((60.0 * math.sin(a), flock.loop_y + 52.0 * math.sin(a) * math.cos(a), g * fm.LOOP_REST, 0.3,
+                        0.0, 0.0, 1.1, 0.5, 1.0, 1.0, 1.0))
+    return out
+
+
+SHEET_IDS = [f"oak/t{k}" for k in range(12)]  # The ids the stills and the flights capture use, in order.
+
+
+def lone_flock(ids, tall, xs, y=0.0):
+    """A flock of planets for ids, each placed by hand at (x, y) about the presence, tall px across, no names."""
+    st = fm.Stage(rx=290.0, ry=70.0, cy=0.0, size=11.0, name_scale=1.0, grain_rad=fm.OVERLAY.grain_rad,
+                  grains=fm.OVERLAY.grains, stands=True, rings=fm.RINGS, names=False)
+    flock = fm.Familiars(st)
+    for tid, x in zip(ids, xs):
+        b = flock.add(tid, tid, "opus", -30.0, later=True)
+        b.xy = b.xy_from = (x, y)
+        b.seat_at = -100.0
+        b.phase = 0.0
+    flock._rebudget(-30.0)
+    for b in flock.bodies.values():
+        b.grains, b.rails = fm.build_planet(b.tid, len(b.grains), tall), fm.rails(b.spec, tall)
+        b.shrink = tall / fm.stands_px(1)  # Every planet tall px across, then its seed's 8% either way.
+    return flock
+
+
+def _crop(img, cx, cy, size, k):
+    """A size x size crop of img about (cx, cy), at k times nearest-neighbour."""
+    out = cairo.ImageSurface(cairo.FORMAT_RGB24, size * k, size * k)
+    cr = cairo.Context(out)
+    cr.scale(k, k)
+    cr.set_source_surface(img, -(cx - size / 2), -(cy - size / 2))
+    cr.get_source().set_filter(cairo.FILTER_NEAREST)
+    cr.paint()
+    return out
+
+
+def _planets_row(ids, tall, pitch, t=4.0):
+    """ids side by side at tall px, settled: (1:1 image, [centre x in px])."""
+    W, H = pitch * len(ids), 110
+    cam = Camera(W, H, 1.0, -600.0, H / 2)  # The presence sits far off the frame.
+    xs = [600.0 + pitch / 2 + pitch * i for i in range(len(ids))]
+    flock = lone_flock(ids, tall, xs)
+    sc = new_scene(W)
+    sc.handle({"state": "hidden"}, 0.0)
+    for b in flock.bodies.values():  # Each on its own clock t s in; nothing else steps, so each keeps its size.
+        b.phase = t
+    sc.step(t)
+    img = cam.frame(sc, flock, t)
+    cam.close()
+    img.set_device_scale(1.0, 1.0)
+    return img, [x - 600.0 for x in xs], flock
+
+
+def p1_sheet(out):
+    """p1-sheet.png: twelve planets from twelve ids at 1:1 (33 px), then each at 4x nearest-neighbour at 33 px and at
+    24 px, the main overlay's largest and smallest."""
+    panels = []
+    big, xs33, flock = _planets_row(SHEET_IDS, 33.0, 92)
+    panels.append(("Twelve ids at 1:1, 33 px across: " + ", ".join(SHEET_IDS), big))
+    small, xs24, _ = _planets_row(SHEET_IDS, 24.0, 92)
+    for label, img, xs in (("33 px", big, xs33), ("24 px", small, xs24)):
+        crops = [_crop(img, x, 55, 92, 4) for x in xs]
+        panels.append((f"The same twelve at {label}, 4x nearest-neighbour (each crop 92 px square)",
+                       _tiles(crops[:6], 6, 8)))
+        panels.append(("", _tiles(crops[6:], 6, 8)))
+    _page(panels, os.path.join(out, "p1-sheet.png"), max(img.get_width() for _, img in panels) + 24)
+    return flock
+
+
+P1_MOONS = {"oak/t0": 2, "oak/t3": 4}
+
+
+def p1_six(out):
+    """p1-main-6.png and p1-stage-6.png: six threads with real-length titles, two with moonlets (2 and 4), one
+    asking."""
+    from flights_capture import NAMES as TITLES
+    W, H = ov.COMPANION_STAGE
+    threads = [(SHEET_IDS[k], TITLES[k], "opus") for k in range(6)]
+    for where, stage in (("main", fm.OVERLAY), ("stage", fm.COMPANION)):
+        if stage is fm.OVERLAY:
+            cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+        else:
+            cam = Camera(W, H, ov.COMPANION_SCALE, W / 2 / ov.COMPANION_SCALE, 344 / ov.COMPANION_SCALE)
+            cam.name_grow = fm.COMPANION.name_scale
+        flock = orrery_flock(stage, threads, P1_MOONS, asking=("oak/t1",), measure=cam.measure,
+                             measure_label=cam.measure_label)
+        img = _settle(cam, flock, new_scene(MAIN_W if stage is fm.OVERLAY else W / ov.COMPANION_SCALE), 4.0)
+        cam.close()
+        _page([(f"Six threads with real-length titles; {SHEET_IDS[0]} has 2 moonlets, {SHEET_IDS[3]} has 4, "
+                f"{SHEET_IDS[1]} asks (still, breathing)", img)], os.path.join(out, f"p1-{where}-6.png"),
+              img.get_width() + 24)
+
+
+def p1_life(out):
+    """p1-life.png: on the main overlay beside three seated threads, a fourth condenses at its seat (4 frames), one
+    pulses to the loop and the loop shimmers (4 frames), and one lands and thins (3 frames)."""
+    cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+    from flights_capture import NAMES as TITLES
+    threads = [(SHEET_IDS[k], TITLES[k], "opus") for k in range(3)]
+    flock = orrery_flock(fm.OVERLAY, threads, {SHEET_IDS[0]: 2}, measure=cam.measure, measure_label=cam.measure_label)
+    sc = new_scene(MAIN_W)
+    shots = {0.15: "condense 0.15 s", 0.5: "0.5 s", 0.9: "0.9 s", 1.6: "1.6 s, settled; name in",
+             3.15: "pulse 0.15 s", 3.35: "0.35 s, it lands", 3.7: "shimmer 0.35 s", 4.2: "0.85 s",
+             5.3: "landing: pulse", 5.9: "thinning", 6.6: "gone"}
+    frames = []
+    for f in range(round(-8 * FPS), round(6.6 * FPS) + 1):
+        now = f / FPS
+        if f == 0:
+            b = flock.add(SHEET_IDS[3], TITLES[3], "opus", now, origin=(0.0, 0.0))
+        if f == round(3.0 * FPS):
+            flock.beam(SHEET_IDS[1], "in", now)
+        if f == round(5.0 * FPS):
+            flock.finish(SHEET_IDS[2], now)
+        flock.step(now)
+        flock.rows(now)
+        flock.landed_lines(now)
+        flock.details(now)
+        sc.step(now)
+        for t, label in shots.items():
+            if f == round(t * FPS):
+                frames.append(cam.frame(sc, flock, now, extra_names=[HINT]))
+    cam.close()
+    groups = [("A new thread condenses at its seat out of sparse dust (0.15, 0.5, 0.9, 1.6 s)", frames[:4]),
+              ("A report: one straight packet to the loop's nearest point, then the shimmer runs both ways "
+               "(0.15, 0.35, 0.7, 1.2 s after it leaves)", frames[4:8]),
+              ("A landing: one pulse, then the planet thins into dust at its seat (0.3, 0.9, 1.6 s)", frames[8:])]
+    crops = []
+    for text, imgs in groups:
+        for img in imgs:
+            img.set_device_scale(1.0, 1.0)
+        crops.append((text, _tiles([_crop(img, MAIN_W / 2, 150, 440, 1) for img in imgs], 4, 8)))
+        if imgs is groups[1][1]:  # The loop at 3x, so the shimmer's brightness shows.
+            crops.append(("The same four, the loop at 3x", _tiles([_crop(img, MAIN_W / 2, MAIN_LOOP, 146, 3)
+                                                                   for img in imgs], 4, 8)))
+    _page(crops, os.path.join(out, "p1-life.png"), 4 * 440 + 3 * 8 + 24)
+    return b
+
+
+def probe(out):
+    """The loop's rest grains against a probe row of brightness 1.0: their brightest pixels, as a ratio."""
+    cam = Camera(MAIN_W, MAIN_H, 1.0, MAIN_W / 2, MAIN_LOOP)
+    flock = fm.Familiars(fm.OVERLAY)
+    sc = new_scene(MAIN_W)
+    for f in range(round(-8 * FPS), 1):
+        sc.step(f / FPS)
+    cam.extra_rows = [v for k in range(30) for v in (200.0 + 4.0 * k, 0.0, 1.0, 0.3, 0.0, 0.0, fm.OVERLAY.grain_rad
+                                                    * 1.15, 0.6, 1.0, 1.0, 1.0)]
+    img = cam.frame(sc, flock, 0.0)
+    cam.close()
+    img.set_device_scale(1.0, 1.0)
+    data, stride = img.get_data(), img.get_stride()
+
+    def peak(x0, x1, y0, y1):
+        vals = sorted(max(data[y * stride + x * 4:y * stride + x * 4 + 3]) for y in range(y0, y1) for x in range(x0, x1))
+        return vals[-1], vals[int(len(vals) * 0.99)]
+    loop = peak(MAIN_W // 2 - 70, MAIN_W // 2 + 70, MAIN_LOOP - 34, MAIN_LOOP + 34)
+    row = peak(MAIN_W // 2 + 195, MAIN_W // 2 + 320, MAIN_LOOP - 4, MAIN_LOOP + 4)
+    print(f"loop peak {loop[0]} (99th pct {loop[1]}); probe row at 1.0: peak {row[0]} (99th pct {row[1]})")
+
+
 def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
@@ -1514,3 +1688,8 @@ if __name__ == "__main__":
             landed_still(out)
         elif mode == "sheet":
             sheet(out)
+        elif mode == "p1":
+            probe(out)
+            p1_sheet(out)
+            p1_six(out)
+            p1_life(out)
