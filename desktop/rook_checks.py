@@ -16831,6 +16831,12 @@ def check_desktop():
                     assert len(hypr.requests) == reqs_before and not lock_log.exists(), (
                         "supports_hyprland=False: screen_locked must not touch Hyprland socket or LOCK_CHECK"
                     )
+                    # A platform that reads its own lock (a Mac's session) gives Rook that answer, and still not Hyprland's.
+                    for answer in (True, False):
+                        _desk.PLATFORM.screen_locked = lambda answer=answer: answer
+                        assert await c_lk.screen_locked() is answer, f"platform lock {answer} must reach Rook"
+                    del _desk.PLATFORM.screen_locked
+                    assert len(hypr.requests) == reqs_before and not lock_log.exists()
                     # Active window: hyprctl() returns None immediately, touching neither socket nor CLI.
                     hypr.replies["activewindow"] = normal_win
                     cli_before = len(_read_lines(hypr_cli_log))
