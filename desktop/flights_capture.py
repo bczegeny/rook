@@ -500,7 +500,7 @@ def check():
     assert any(len(r) for r in [fm.pulse_rows(fl.flock, fl.pulses, t[0], ov.REPLAY_PULSE_SECONDS)])
     # Landing: it pours home, the loop laps, and the stage's lines would list it.
     feed(sc, {"flights": roster([1, 2], asking=(1,), landed=(0,))}, t[0])
-    assert b0.finish_at is not None and fl.flock.landed[-1][0] == "Tech"
+    assert b0.finish_at is not None and fl.flock.landed["oak/t0"].name == "Tech"
     run_for(4.0)
     assert "oak/t0" not in fl.flock.bodies and sc.replay_pulse_at > t[0] - 4.0, "it poured home and the loop lapped"
     # A hostile string: cleaned, capped, and laid out with no error.
@@ -545,7 +545,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -681,8 +681,8 @@ def check_answers():
 
 
 def check_long_name():
-    """A 200 character name keeps its body inside the stage, starts at the margin, and fades its tail before the
-    other edge."""
+    """A 200 character name keeps its body inside the stage. On the companion stage it starts at the margin and fades
+    its tail before the other edge; on the main overlay it would cross the loop anywhere, so the model holds it."""
     for staged in (False, True):
         sc, clock, run = live(ids=(), staged=staged)
         long = dict(flight(0), name=" ".join(["Long"] * 40))
@@ -693,7 +693,10 @@ def check_long_name():
         b = fl.flock.bodies["oak/t0"]
         assert abs(b.last[0]) <= hw - ov.FLIGHT_MARGIN, "its body stays inside"
         assert all(abs(box[1]) <= hw and abs(box[1] + box[3]) <= hw for box in fl.boxes), "and so does its box"
-        name = next(s for s in fl.spots if s[0].startswith("LONG LONG") or s[0].startswith("Long Long"))
+        name = next((s for s in fl.spots if s[0].startswith("LONG LONG") or s[0].startswith("Long Long")), None)
+        if not staged:
+            assert name is None, "the main overlay holds a name that would cross the loop"
+            continue
         geo = fl.geometry(name[0], name[6], name[7])
         sx = fl.corner(geo, name[1], name[2], name[5])[0]
         assert abs(sx + geo[0][0] + fl.edge) < 1.0 and fl.tail(geo, sx) == (fl.edge - ov.FLIGHT_MARGIN, fl.edge)
@@ -736,7 +739,7 @@ def check_reused_ids():
 
 
 def check_bounded():
-    """Nothing the model keeps grows with time: events drop past their windows, landed lines past their keep time,
+    """Nothing the model keeps grows with time: events drop past their windows, a landed line goes with its flight,
     and drawing keeps no record."""
     flock = fm.Familiars(fm.OVERLAY)
     flock.add("a", "A", "bell", 0.0)
@@ -744,11 +747,36 @@ def check_bounded():
     for k in range(3000):
         now = k * 0.5
         flock.attend("a", now)
-        flock.land(f"Done {k}", now)
+        flock.land(f"d{k}", f"Done {k}", now)
+        flock.unland(f"d{k - 2}")
         flock.step(now)
         flock.rows(now)
+        flock.landed_lines(now)
     a = flock.bodies["a"]
-    assert len(a.attend) <= 6 and not a.bands and len(flock.landed) <= 1300 and not hasattr(flock, "tick_ms")
+    assert len(a.attend) <= 6 and not a.bands and len(flock.landed) <= 4 and not hasattr(flock, "tick_ms")
+
+
+def check_landed_lines():
+    """On the stage six landed flights give six lines; one leaving the feed takes exactly its line; a renamed one
+    keeps one line, with its new name."""
+    six = tuple(range(10, 16))
+    sc, clock, run = live((0, 1), staged=True)
+    feed(sc, {"flights": roster([0, 1], landed=six)}, clock.t)
+    run(3.0)
+    flock = sc.flights.flock
+
+    def lines():
+        return [text for text, *_ in flock.landed_lines(clock.t)]
+    assert len(lines()) == 6 and set(flock.landed) == {f"oak/t{k}" for k in six}, lines()
+    feed(sc, {"flights": roster([0, 1], landed=six[1:])}, clock.t)
+    run(1.0)
+    assert len(lines()) == 5 and set(flock.landed) == {f"oak/t{k}" for k in six[1:]}, "exactly its line goes"
+    renamed = roster([0, 1], landed=six[1:])
+    renamed[2]["name"] = "Renamed Pass"
+    feed(sc, {"flights": renamed}, clock.t)
+    run(1.0)
+    assert len(lines()) == 5 and flock.landed[renamed[2]["id"]].name == "Renamed Pass", lines()
+    assert sum("Renamed Pass" in text for text in lines()) == 1, "a renamed flight keeps one line"
 
 
 def check_early_landing():

@@ -5137,7 +5137,7 @@ class FlightsState:
 
     def _rebuild(self, now, stage):
         """The stage changed: the same flights, seated afresh on the new stage's orbit, with no births."""
-        landed = self.flock.landed if self.flock is not None else []
+        landed = self.flock.landed if self.flock is not None else {}
         self.flock = None
         self._flock(stage).landed = landed
         for f in self.known.values():
@@ -5177,7 +5177,9 @@ class FlightsState:
                 if b is not None and b.finish_at is None:
                     self._finish(fid, now, scene)
                 elif b is None and fid not in self.known and f["finished"]:  # Landed before this overlay saw it.
-                    flock.land(f["name"], now - max(0.0, time.time() - f["finished"]))
+                    flock.land(fid, f["name"], now - max(0.0, time.time() - f["finished"]))
+                elif fid in flock.landed and flock.landed[fid].name != f["name"]:  # Renamed: its one line follows.
+                    flock.land(fid, f["name"], flock.landed[fid].at)
                 continue
             if b is not None and b.finish_at is not None:
                 continue  # Still pouring into the loop: it is born again once it has gone (see step).
@@ -5208,6 +5210,12 @@ class FlightsState:
         for fid, b in list(flock.bodies.items()):
             if fid not in ids and b.finish_at is None:
                 self._finish(fid, now, scene)
+        for fid in list(flock.landed):
+            if fid not in ids:  # Gone from the feed: its line goes. Nothing else removes one.
+                if self.staged and shown:
+                    flock.unland(fid)  # It fades out on the stage.
+                else:
+                    del flock.landed[fid]  # Unseen (or the main overlay, which draws none): it goes at once.
         self.known = {f["id"]: f for f in flights}
 
     def _born(self, f, now, scene):
@@ -5243,7 +5251,7 @@ class FlightsState:
         if self.visible():
             self.flock.finish(fid, now)
         else:
-            self.flock.land(self.flock.bodies[fid].name, now)
+            self.flock.land(fid, self.flock.bodies[fid].name, now)
             familiars.drop_now(self.flock, fid)
             scene.replay_pulse_at = now  # Unseen, only the loop's lap shows.
 
@@ -5412,9 +5420,10 @@ class FlightsState:
             return self.spots
         flock, grow = self.flock, self.flock.stage.name_scale
         self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
-        lines = [(n, "name") for n in flock.names(now)] + [(n, "label") for n in flock.details(now)] + [
-            (n, "label") for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay seats none.
-        for (text, x, top, a, t_r, anchor), kind in lines:
+        small = grow * familiars.LANDED_SCALE  # Landed lines are lettered smaller, so many fit (the model seats them).
+        lines = [(n, "name", grow) for n in flock.names(now)] + [(n, "label", grow) for n in flock.details(now)] + [
+            (n, "label", small) for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay seats none.
+        for (text, x, top, a, t_r, anchor), kind, grow in lines:
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
                 if self.edge is not None:
