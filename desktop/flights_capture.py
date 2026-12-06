@@ -853,6 +853,16 @@ def check_landed_lines():
     run(1.0)
     assert len(lines()) == 5 and flock.landed[renamed[2]["id"]].name == "Renamed Pass", lines()
     assert sum("Renamed Pass" in text for text in lines()) == 1, "a renamed flight keeps one line"
+    back = roster([0, 1, 12], landed=(11, 13, 14, 15))  # oak/t12 works again.
+    feed(sc, {"flights": back}, clock.t)
+    run(1.0)
+    assert "oak/t12" in flock.bodies and "oak/t12" not in flock.landed and len(lines()) == 4, "resumed: no line"
+    feed(sc, {"flights": roster([0, 1, 12], landed=(11, 14, 15))}, clock.t)
+    run(0.1)
+    assert flock.landed["oak/t13"].gone is not None, "it fades"
+    feed(sc, {"flights": back}, clock.t)  # Landed again inside the fade, with the same name.
+    run(1.0)
+    assert flock.landed["oak/t13"].gone is None and len(lines()) == 4, "back inside its fade: its line stays"
 
 
 def check_window_height():

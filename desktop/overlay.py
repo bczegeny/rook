@@ -5178,7 +5178,8 @@ class FlightsState:
                     self._finish(fid, now, scene)
                 elif b is None and fid not in self.known and f["finished"]:  # Landed before this overlay saw it.
                     flock.land(fid, f["name"], now - max(0.0, time.time() - f["finished"]))
-                elif fid in flock.landed and flock.landed[fid].name != f["name"]:  # Renamed: its one line follows.
+                elif fid in flock.landed and (flock.landed[fid].name != f["name"] or flock.landed[fid].gone is not None):
+                    # Renamed, or back while its line fades: its one line follows, shown.
                     flock.land(fid, f["name"], flock.landed[fid].at)
                 continue
             if b is not None and b.finish_at is not None:
@@ -5210,8 +5211,9 @@ class FlightsState:
         for fid, b in list(flock.bodies.items()):
             if fid not in ids and b.finish_at is None:
                 self._finish(fid, now, scene)
+        landed_ids = {f["id"] for f in flights if f["state"] == "landed"}
         for fid in list(flock.landed):
-            if fid not in ids:  # Gone from the feed: its line goes. Nothing else removes one.
+            if fid not in landed_ids:  # Gone from the feed, or working again: its line goes. Nothing else removes one.
                 if self.staged and shown:
                     flock.unland(fid)  # It fades out on the stage.
                 else:
