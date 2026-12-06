@@ -817,12 +817,20 @@ def settings_command(argv):
             names = [] if value.lower() == "none" else [name.strip() for name in value.split(",") if name.strip()]
             fit = [next((k for k in settings.TALK_KEY_NAMES if fold(k) == fold(name)), None) for name in names]
             if None in fit:
-                leave(f"{names[fit.index(None)]} is not a talk key Rook knows. Choose from "
-                         f"{', '.join(settings.TALK_KEY_NAMES)}, or none.")
+                leave(f"{names[fit.index(None)]} is not a talk key Rook knows. Choose from " + (
+                    f"{', '.join(settings.MAC_TALK_KEY_NAMES)}." if desk.IS_MAC else
+                    f"{', '.join(settings.TALK_KEY_NAMES)}, or none."))
             if change:
                 held = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0]
+                if desk.IS_MAC:  # A change starts from the keys Rook really armed.
+                    held = [k for k in held if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
                 fit = held + fit if change == "+" else [k for k in held if k not in fit]
             value = list(dict.fromkeys(fit))
+        if desk.IS_MAC:  # The list saved, previous included, is the list RookHelper arms.
+            if not value:
+                leave("A Mac keeps at least one talk key.")
+            if why := next(filter(None, map(settings.mac_key_refusal, value)), None):
+                leave(why)
     elif key == "voice_engine":
         value = value.lower()
         if value not in VOICE_ENGINES:
@@ -991,6 +999,7 @@ def settings_command(argv):
         return
     if key == "talk_keys":
         keys = applied.get("talk_keys") or []
+        keys = list(map(settings.key_words, keys)) if desk.IS_MAC else keys
         utter(f"Rook now listens while {' or '.join(keys)} is held." if keys else "Rook now has no talk key.")
         return
     if key == "recording_minutes":
