@@ -8,7 +8,8 @@ Run from the repo root, under scripts/capped with scratch XDG folders and no dis
   /usr/bin/python desktop/flights_capture.py hover OUT [T ...]    a full life on the main overlay, hover view
   /usr/bin/python desktop/flights_capture.py always OUT [T ...]   the always view, then a hover over it
   /usr/bin/python desktop/flights_capture.py stage OUT [T ...]    six threads on the companion stage
-  /usr/bin/python desktop/flights_capture.py sheet OUT            stills at 3, 6 and 10 threads, both surfaces
+  /usr/bin/python desktop/flights_capture.py sheet OUT            stills at 3, 6, 10 and 15 threads, both surfaces
+  /usr/bin/python desktop/flights_capture.py families OUT         sheet-4x.png: each family, working and asking, 4x
   /usr/bin/python desktop/flights_capture.py gsk OUT              the names through GSK, as live, against Cairo
   /usr/bin/python desktop/flights_capture.py perf                 Python tick times at 0, 3, 6 and 10 threads
 With T, only stills at those seconds; without, every frame at 60 fps as fNNNN.png. --light draws the light theme.
@@ -282,12 +283,13 @@ def settled(n, staged, seconds=6.0):
 
 
 def sheet(out):
-    """Stills at 3, 6 and 10 threads on the main overlay (hover open) and the stage, one tile each, in one theme."""
+    """Stills at 3, 6, 10 and 15 threads on the main overlay (hover open) and the stage, one tile each, in one
+    theme."""
     setup()
     theme = "light" if LIGHT else "dark"
     for staged in (False, True):
         tiles = []
-        for n in (3, 6, 10):
+        for n in (3, 6, 10, 15):
             st, sc = settled(n, staged)
             cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
             sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
@@ -301,12 +303,50 @@ def sheet(out):
             tiles.append(image)
             cam.close()
         w, h = tiles[0].get_width(), tiles[0].get_height()
-        board = cairo.ImageSurface(cairo.FORMAT_RGB24, w, 3 * h + 4)
+        board = cairo.ImageSurface(cairo.FORMAT_RGB24, w, len(tiles) * (h + 2))
         cr = cairo.Context(board)
         for row, tile in enumerate(tiles):
             cr.set_source_surface(tile, 0, row * (h + 2))
             cr.paint()
         board.write_to_png(os.path.join(out, f"sheet-{'stage' if staged else 'main'}-{theme}.png"))
+
+
+def families(out):
+    """sheet-4x.png: each family alone on the main overlay at its largest size, working and then asking, cropped
+    about its body and enlarged 4x with no smoothing, as the real overlay draws it."""
+    setup()
+    crop_w, crop_h, zoom = 160, 110, 4
+    picks = [(0, "bell"), (1, "whorl"), (2, "star"), (5, "pod")]
+    board = cairo.ImageSurface(cairo.FORMAT_RGB24, 2 * crop_w * zoom + 8, len(picks) * (crop_h * zoom + 8))
+    bcr = cairo.Context(board)
+    for row, (k, plan) in enumerate(picks):
+        st, sc = main_scene()
+        cam = Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
+        sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
+        feed(sc, {"state": "ready"}, 0.0)
+        feed(sc, {"flights_view": "always"}, 0.0)
+        feed(sc, {"flights": [flight(k, young=2)]}, 0.0)
+        for col, state in enumerate(("working", "asking")):
+            if state == "asking":
+                feed(sc, {"flights": [flight(k, "asking", young=2)]}, step / FPS)
+            for step in range(round(6.0 * FPS) * col, round(6.0 * FPS) * (col + 1)):
+                centre, kz = tick(cam, st, sc, step / FPS)
+                sc.dispatch_gl_rows(step / FPS)
+            b = sc.flights.flock.bodies[f"oak/t{k}"]
+            assert fm.family_of(*FAMILIES[k]) == plan and b.plan == plan
+            image = cam.draw(sc, centre, kz)
+            bx, by = centre[0] + b.last[0], centre[1] + sc.rest_y_offset() + b.last[1]
+            bcr.save()
+            bcr.translate(col * (crop_w * zoom + 8), row * (crop_h * zoom + 8))
+            bcr.rectangle(0, 0, crop_w * zoom, crop_h * zoom)
+            bcr.clip()
+            bcr.scale(zoom, zoom)
+            bcr.set_source_surface(image, -(bx - crop_w / 2), -(by - crop_h / 2 + 10))
+            bcr.get_source().set_filter(cairo.FILTER_NEAREST)
+            bcr.paint()
+            bcr.restore()
+        cam.close()
+    board.write_to_png(os.path.join(out, "sheet-4x.png"))
 
 
 def gsk(out):
@@ -792,4 +832,4 @@ if __name__ == "__main__":
         os.makedirs(out, exist_ok=True)
         at = [float(a) for a in args[2:]]
         {"hover": lambda: hover(out, at), "always": lambda: always(out, at), "stage": lambda: stage(out, at),
-         "sheet": lambda: sheet(out), "gsk": lambda: gsk(out)}[mode]()
+         "sheet": lambda: sheet(out), "gsk": lambda: gsk(out), "families": lambda: families(out)}[mode]()
