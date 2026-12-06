@@ -1374,13 +1374,8 @@ def check_hover_survey():
     """Hovering each body at 3, 6 and 10 threads on both surfaces (young on two, four landed columns on the stage): at
     least as many as today show their whole name (the rest keep their name lit), every detail line stays inside the
     window, and none comes within 5 px of another body, any young, a name, the loop, the hint or a landed column."""
-    # Some have no honest room (see details). Main at 15: the planets' rows under the window sit about 95 px apart, so
-    # 8 of 15 show their whole name, and the two on the lowest row keep only their cut name. Follow-up: the hover's
-    # place rules on those rows (FlightsState and Familiars.details), so every hovered body can show its whole name.
-    # Stage at 6 and at 10, known limits for this ship: one hovered body (at 6, oak/t0, a cut name with three moons)
-    # gets no detail line from Familiars.details, a model fault from the corner stacks and square neighbour box work.
-    # The look designer's follow-up commit restores these bars to 6 and 9.
-    whole = {False: {3: 3, 6: 6, 10: 7, 15: 8}, True: {3: 3, 6: 5, 10: 8}}
+    # Some have no honest room (see details).
+    whole = {False: {3: 3, 6: 6, 10: 7, 15: 10}, True: {3: 3, 6: 6, 10: 9}}
     for staged in (False, True):
         for n in (3, 6, 10) + (() if staged else (15,)):  # At 15 the main window has grown.
             counts, least, _ = hover_survey(n, staged)
