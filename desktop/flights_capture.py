@@ -44,7 +44,7 @@ T0 = round(time.time())
 def flight(k, state="working", young=0):
     agent, model = FAMILIES[k % len(FAMILIES)]
     return {"id": f"oak/t{k}", "name": NAMES[k % len(NAMES)], "agent": agent, "model": model, "machine": "oak",
-            "state": state, "since": T0 - 420 * (k + 1), "finished": T0 - 300 * k if state == "landed" else None,
+            "state": state, "since": T0 - 420 * (k + 1), "finished": T0 - 90 * max(0, k - 6) if state == "landed" else None,
             "doing": f"{NAMES[k % len(NAMES)]} pass", "children": [
                 {"id": f"oak/t{k}c{c}", "name": f"Helper {c}", "model": model, "state": "working", "since": T0,
                  "doing": "A subagent"} for c in range(young)]}
@@ -108,11 +108,11 @@ class Camera:
     def names(self, cr, sc, cx, cy, scale):
         """The flights' names as the overlay's _append_flight_names lays them, in Cairo."""
         fl = sc.flights
-        for text, x, top, alpha, t_r, anchor, grow in fl.spots if fl is not None else ():
-            key = (text, scale, grow)
+        for text, x, top, alpha, t_r, anchor, grow, kind in fl.spots if fl is not None else ():
+            key = (text, scale, grow, kind)
             if key not in self.sprites:
-                self.sprites[key] = ov._flight_sprite(self.probe, text, scale, grow)
-            sprite, geo = self.sprites[key], fl.geometry(text, grow)
+                self.sprites[key] = ov._flight_sprite(self.probe, text, scale, grow, kind)
+            sprite, geo = self.sprites[key], fl.geometry(text, grow, kind)
             sx, sy = fl.corner(geo, x, top, anchor)
             px, py = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale
             cr.set_source_surface(sprite, px, py)  # The sprite carries its own device scale.
@@ -168,11 +168,7 @@ def tick(cam, st, sc, now):
     sc.step(now)
     if st is None:
         return (cam.w / 2, sc.lift + ov.ORB / 2), 1.0
-    k = st.zoom
-    centre = st.box(now, cam.scale, wide=True)[1]
-    if sc.flights is not None:
-        sc.flights.stage_rect = (-centre[0], -centre[1], st.w / k, st.h / k)
-    return centre, k
+    return st.box(now, cam.scale, wide=True)[1], st.zoom
 
 
 def run(cam, st, sc, script, length, out, at, tag):
@@ -393,9 +389,9 @@ def check():
         fc.check()
     except SystemExit as done:
         assert not done.code, "the Familiars model's self-check failed"
-    assert fm.family_of("claudeAgent", "claude-opus-5-5") == "opus" and fm.family_of("antigravity", None) == "neon"
-    assert fm.family_of("antigravity", "claude-opus-5-5") == "opus" and fm.family_of("codex", "gpt-6.2-sol") == "sol"
-    assert fm.family_of("herdr", None) == fm.family_of(None, None) == fm.family_of("pi", "x") == "pi"
+    assert fm.family_of("claudeAgent", "claude-opus-5-5") == "bell" and fm.family_of("antigravity", None) == "whorl"
+    assert fm.family_of("antigravity", "claude-opus-5-5") == "bell" and fm.family_of("codex", "gpt-6.2-sol") == "star"
+    assert fm.family_of("herdr", None) == fm.family_of(None, None) == fm.family_of("pi", "x") == "pod"
     _, sc = main_scene()
     t = [0.0]
 
@@ -420,7 +416,7 @@ def check():
     assert sc.replay_pulse_at == t[0], "unseen, a report still laps the loop"
     point(sc, t[0], on_loop=True)
     rows = run_for(1.5)
-    assert fl.out == 1.0 and fl.full == 1.0 and len(rows) // 11 >= fm.POOL and fl.spots, "the hover opens the view"
+    assert fl.out == 1.0 and fl.flock.stage is fm.OVERLAY and len(rows) // 11 >= fm.POOL and fl.spots, "the hover opens the view"
     boxes = fl.boxes
     assert len(boxes) == 2
     win = types.SimpleNamespace(get_x=lambda: 0, get_y=lambda: 0, get_width=lambda: ov.WIDTH, get_height=lambda: 370)
@@ -432,7 +428,7 @@ def check():
     assert len(ov.Overlay._input_rects(stub)) == 3, "the region grows by each body's box while the view is open"
     point(sc, t[0], tid="oak/t1")
     run_for(0.6)
-    assert fl.pointed == "oak/t1" and fl.hover_on and any("·" in s[0] for s in fl.spots), "a body's detail line"
+    assert fl.flock.hovered == "oak/t1" and fl.hover_on and any(s[7] == "label" for s in fl.spots), "a body's detail line"
     # Births, young, asking and pulses while the view is open.
     feed(sc, {"flights": roster([0, 1, 2], asking=(1,), young={0: 2})}, t[0])
     b0, b1 = fl.flock.bodies["oak/t0"], fl.flock.bodies["oak/t1"]
@@ -451,7 +447,7 @@ def check():
     assert any(len(r) for r in [fm.pulse_rows(fl.flock, fl.pulses, t[0], ov.REPLAY_PULSE_SECONDS)])
     # Landing: it pours home, the loop laps, and the stage's lines would list it.
     feed(sc, {"flights": roster([1, 2], asking=(1,), landed=(0,))}, t[0])
-    assert b0.finish_at is not None and [f["id"] for f in fl.landed] == ["oak/t0"]
+    assert b0.finish_at is not None and fl.flock.landed[-1][0] == "Tech"
     run_for(4.0)
     assert "oak/t0" not in fl.flock.bodies and sc.replay_pulse_at > t[0] - 4.0, "it poured home and the loop lapped"
     # A hostile string: cleaned, capped, and laid out with no error.
@@ -473,7 +469,13 @@ def check():
     # The views: always keeps them out with no names; off drops everything; an unknown view changes nothing.
     feed(sc, {"flights_view": "always"}, t[0])
     run_for(1.0)
-    assert fl.visible() and fl.full == 0.0 and not fl.spots, "always: out, dimmed, no names"
+    assert fl.visible() and fl.flock.stage is fm.ALWAYS and not fl.spots, "always: the relaxed stage, no names"
+    point(sc, t[0], on_loop=True)
+    run_for(ov.DISPATCH_OUT + ov.DISPATCH_TRAVEL + 0.4)
+    assert fl.flock.stage is fm.OVERLAY and fl.out == 1.0 and fl.spots, "a hover opens the full view from the loop"
+    point(sc, t[0])
+    run_for(ov.VIEW_HOVER_GRACE + ov.DISPATCH_OUT + ov.DISPATCH_TRAVEL + 0.4)
+    assert fl.flock.stage is fm.ALWAYS and fl.visible() and not fl.spots, "and folds back to the relaxed stage"
     feed(sc, {"flights_view": "sideways"}, t[0])
     assert sc.flights_view == "always"
     feed(sc, {"state": "listening"}, t[0])
