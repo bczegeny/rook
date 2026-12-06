@@ -325,10 +325,9 @@ def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
 def layout_still(n, out):
     W, H = 760, 340
     cam = Camera(W, H, 1.0, W / 2, H / 2 - 10)
-    fams = ["opus", "neon", "sol", "herdr", "pi"]
-    bots = ["Tech", "Neon Review", "Feed", "Herdr Pane", "Landing Page", "Pi Agent", "Architect", "Voices", "Site",
-            "Docs"]
-    threads = [(f"t{k}", bots[k], fams[k % 5]) for k in range(n)]
+    bots = [("Tech", "opus"), ("Neon Review", "neon"), ("Feed", "sol"), ("Herdr Pane", "herdr"), ("Landing Page", "opus"),
+            ("Pi Agent", "pi"), ("Architect", "neon"), ("Voices", "sol"), ("Site", "opus"), ("Docs", "herdr")]
+    threads = [(f"t{k}",) + bots[k] for k in range(n)]
     moons = {"t0": 3, "t2": 1, "t4": 2} if n >= 6 else {"t0": 2}
     if n >= 10:
         moons.update({"t7": 2, "t8": 1})
@@ -345,10 +344,10 @@ def layout_still(n, out):
 
 
 def sheet(out):
-    """sheet.png: each family working and asking, at 1:1 and as 4x nearest-neighbour crops; then the main overlay's
+    """v2-sheet.png: each family working and asking, at 1:1 and as 4x nearest-neighbour crops; then the main overlay's
     layouts at 3, 6 and 10 threads, at 1:1."""
-    fams = (("opus", "Opus: the Bell"), ("neon", "Neon: the Whorl"), ("sol", "Sol: the Star"),
-            ("herdr", "Herdr and Pi: the Pod"))
+    fams = (("opus", "Opus: the Bell"), ("sol", "Sol: the Star"), ("herdr", "Herdr and Pi: the Pod"),
+            ("neon", "Neon: the Whorl"))
     cell, crop = 380, (84, 64)
     tiles = []
     for fam, _ in fams:
@@ -372,7 +371,7 @@ def sheet(out):
         cr.move_to(x, y)
         cr.show_text(text)
 
-    caption("Flights, concept B: Familiars. Each family working and asking: 1:1 above, 4x nearest-neighbour below.",
+    caption("Familiars v2. Each family working and asking: 1:1 above, 4x nearest-neighbour below.",
             12, 26, 15)
     y = 40
     for state, k in (("working", 0), ("asking", 1)):
@@ -403,7 +402,7 @@ def sheet(out):
         caption(f"{n} threads on the main overlay, 1:1: {flock.pool.total()} flights grains", x + 12, yy + 18)
         cr.set_source_surface(img, x, yy + 24)
         cr.paint()
-    sheet_img.write_to_png(os.path.join(out, "sheet.png"))
+    sheet_img.write_to_png(os.path.join(out, "v2-sheet.png"))
 
 
 PART, MAX_DB = 4.0, 0.2  # icons_read7._motion's limits: shape parting in px, and a lit grain's glow step per frame.

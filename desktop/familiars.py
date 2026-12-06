@@ -178,49 +178,68 @@ ARM = 3  # Kinds ARM .. ARM + 4: one per arm of the star, so a wave can run roun
 
 
 def _star_paths():
+    """A domed centre disc and five arms. Each arm is a tapered tube of three rails, a ridge along its back and a
+    rail down each flank, so it stays a solid as the star tips and turns and its arms foreshorten."""
     paths = []
-    def ring(u):
+    def disc(u, r=0.3, lift=0.0, up=0.55):
         psi = TAU * u
-        return (0.3 * cos(psi), 0.0, 0.3 * sin(psi)) + _norm(0.3 * cos(psi), -0.9, 0.3 * sin(psi)) + (0.0,)
-    paths.append(Path(ring, lambda u: 0.9, weight=1.2, closed=True))
+        return (r * cos(psi), lift, r * sin(psi)) + _norm((1.0 - up) * cos(psi), -up, (1.0 - up) * sin(psi)) + (0.0,)
+    paths.append(Path(disc, lambda u: 0.95, weight=1.15, closed=True))
+    paths.append(Path(lambda u: disc(u, 0.14, -0.09, 0.85), lambda u: 0.8, core=False, weight=0.8, closed=True))
     for k in range(5):
         psi = TAU * k / 5 + 0.3
-        for side in (-1.0, 1.0):
-            def rail(u, psi=psi, side=side):
-                r = 0.3 + 0.78 * u
-                a = psi + 0.32 * u * u  # Each arm sweeps a little, all the same way, as a star turns.
-                w = 0.12 * (1.0 - u) ** 0.8 * side
-                x, z = r * cos(a) - w * sin(a), r * sin(a) + w * cos(a)
-                n = _norm(0.25 * cos(a), -0.95, 0.25 * sin(a))
-                return (x, -0.22 * u ** 3, z) + n + (u,)
-            paths.append(Path(rail, lambda u: 0.62 + 0.38 * (1.0 - u), ARM + k, core=side > 0, weight=0.95))
+        for side, up in ((0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)):
+            def rail(u, psi=psi, side=side, up=up):
+                r = 0.27 + 0.8 * u
+                a = psi + 0.18 * u * u  # Each arm sweeps a little, all the same way, as a star turns.
+                w = 0.155 * (1.0 - u) ** 0.9 + 0.015  # The tube's half width and half height taper to the tip.
+                h = 0.15 * (1.0 - u) ** 0.9 + 0.012
+                ca, sa = cos(a), sin(a)
+                x, z = r * ca - side * w * sa, r * sa + side * w * ca
+                n = _norm(-side * sa * 0.85, -0.5 - 0.5 * up, side * ca * 0.85)
+                return (x, 0.1 * u * u - h * up, z) + n + (u,)  # The arms droop a little: a domed back.
+            ridge = side == 0.0
+            lead = ridge and k == 0  # The leading arm's ridge: the body's brightest line.
+            paths.append(Path(rail, (lambda u, g=(1.25 if lead else 1.0): g * (0.72 + 0.28 * (1.0 - u))) if ridge
+                              else (lambda u: 0.5 + 0.25 * (1.0 - u)), ARM + k, core=ridge,
+                              weight=1.0 if ridge else 0.85))
     return paths
 
 
 def _pod_paths():
-    half = 0.95
+    """A closed seed pod: five meridian rails from nose to tail, twisting a little, a hoop at its waist, and three
+    short fronds that curl from its tail."""
+    half, R = 0.86, 0.54
     def rho(x):
         v = 1.0 - (x / half) ** 2
-        return 0.36 * (v if v > 0.0 else 0.0) ** 0.75
+        return R * (v if v > 0.0 else 0.0) ** 0.62
     paths = []
     for k in range(5):
         psi = TAU * k / 5
-        def rib(u, psi=psi):
-            x = -0.8 + 1.6 * u
-            a = psi + 1.5 * u  # Ribs twist round the spindle, so its roll reads as a slow screw.
-            n = _norm(1.2 * x * 0.36 / half, cos(a), sin(a))
-            return (x + 0.45, rho(x) * cos(a), rho(x) * sin(a)) + n + (u,)
-        paths.append(Path(rib, lambda u: 0.35 + 0.65 * smooth(min(u, 1.0 - u) / 0.25), core=k % 2 == 0))
-    def hoop(u, x0=0.25):
+        def meridian(u, psi=psi):
+            x = half - 2.0 * half * u
+            a = psi + 0.9 * u  # A slow twist, so its roll reads as a screw.
+            y, z = rho(x) * cos(a), rho(x) * sin(a)
+            return (x, y, z) + _norm(x / half ** 2, y / R ** 2, z / R ** 2) + (u,)
+        seam = k == 0  # Its seam: the body's brightest line.
+        paths.append(Path(meridian, lambda u, g=(1.25 if seam else 1.0): g * (0.45 + 0.55 * smooth(min(u, 1.0 - u) / 0.22)),
+                          core=k % 2 == 0, weight=1.05 if seam else 1.0))
+    def hoop(u):
         psi = TAU * u
-        return (x0 + 0.45, rho(x0) * cos(psi), rho(x0) * sin(psi)) + _norm(0.1, cos(psi), sin(psi)) + (0.66,)
-    paths.append(Path(hoop, lambda u: 0.85, weight=1.0, closed=True))
-    for k in range(4):
-        psi = TAU * k / 4 + 0.4
-        def thread(u, psi=psi):
-            rr = 0.06 + 0.3 * u
-            return (-0.33 - 1.15 * u, rr * cos(psi), rr * sin(psi), 0.0, 0.0, 0.0, u)
-        paths.append(Path(thread, lambda u: 0.62 * (1.0 - 0.8 * u), SWAY, core=k % 2 == 0, weight=0.7))
+        y, z = rho(0.12) * cos(psi), rho(0.12) * sin(psi)
+        return (0.12, y, z) + _norm(0.1, cos(psi), sin(psi)) + (0.5,)
+    paths.append(Path(hoop, lambda u: 0.78, weight=0.9, closed=True))
+    for k in range(3):
+        psi = TAU * k / 3 + 0.5
+        def frond(u, psi=psi):
+            # Integrate a heading that turns faster and faster: a short frond that curls back on itself.
+            s, X, Y, steps = 0.6 * u, 0.0, 0.0, 16
+            for i in range(steps):
+                v = (i + 0.5) / steps * s / 0.6
+                h = 0.35 + 3.3 * v ** 1.6
+                X, Y = X + cos(h) * s / steps, Y + sin(h) * s / steps
+            return (-half - 0.02 - X, Y * cos(psi), Y * sin(psi), 0.0, 0.0, 0.0, u)
+        paths.append(Path(frond, lambda u: 0.66 * (1.0 - 0.6 * u), SWAY, core=k == 0, weight=0.8))
     return paths
 
 
@@ -468,9 +487,10 @@ class Body:
             m0 = _mul(_rz(roll + lean), _mul(_rx(0.18), _ry(yaw)))
             return m0, m0
         if p == "star":
-            # It turns slowly in its own plane and tilts like a listening head; asking, it tips its face to the loop.
-            roll = (1 - face) * 0.26 * sin(TAU * ph / 7.4) + face * side * 0.5
-            pitch = 0.62 + 0.1 * sin(0.27 * ph) * (1 - face) + 0.25 * face
+            # Its back tips toward us, so the disc reads as an ellipse and the far arms foreshorten. It turns slowly
+            # about its own axis and tilts like a listening head; asking, it tips its face to the loop.
+            roll = (1 - face) * 0.22 * sin(TAU * ph / 7.4) + face * side * 0.45
+            pitch = -0.78 - 0.08 * sin(0.27 * ph) * (1 - face) + 0.18 * face
             m0 = _mul(_rz(roll + lean), _mul(_rx(pitch), _ry(0.22 * ph)))
             return m0, m0
         # The pod swims nose first along its orbit, and turns its nose to the loop when it asks.
@@ -771,7 +791,7 @@ class Familiars:
         table = b.table(now)
         ask = b.asking(now)
         t = now - b.born
-        light = 1.75 * (0.62 + 0.38 * (0.5 + 0.5 * z)) * (1.0 + 0.22 * self._breath(b, now) * ask)
+        light = 1.6 * (0.62 + 0.38 * (0.5 + 0.5 * z)) * (1.0 + 0.22 * self._breath(b, now) * ask)
         rad = self.stage.grain_rad * (1.15 + 0.12 * z)
         chunks = []
         fade = 1.0
@@ -820,10 +840,14 @@ class Familiars:
                 lit = nx * L[0] + ny * L[1] + nz * L[2]
                 vis = (nzv + 0.3) / 0.6
                 vis = 0.0 if vis <= 0.0 else 1.0 if vis >= 1.0 else vis * vis * (3.0 - 2.0 * vis)
-                b = glow * (0.36 + 0.9 * (lit if lit > 0.0 else 0.0)) * (0.22 + 0.78 * vis)
+                # The key light: a soft fill, the lit side's wash and a narrow highlight where a rail faces the light
+                # most, so every body has a brightest line on its upper left and a darker far side.
+                lit = lit if lit > 0.0 else 0.0
+                l3 = lit * lit * lit
+                b = glow * (0.26 + 0.86 * lit + 0.5 * l3 * l3) * (0.18 + 0.82 * vis)
             else:
-                b = glow * 0.72
-            b *= gm * light * (0.78 + 0.26 * zv)
+                b = glow * 0.66
+            b *= gm * light * (0.72 + 0.34 * zv)
             zn = 0.45 * zv
             ext((bx + xv * q, by + yv * q, b, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0),
                  0.0, 0.0, rad * (0.92 + 0.16 * base), base, 1.0, float(tone), 1.0))
