@@ -413,16 +413,18 @@ def check():
 
     feed(sc, {"state": "ready"}, 0.0)
     feed(sc, {"flights": []}, 0.0)
+    run_for(1.0)
+    assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "an empty list makes nothing"
+    feed(sc, {"flights": roster([0, 1])}, t[0])
     fl = sc.flights
     run_for(1.0)
-    assert fl.out == 0.0 and not fl.visible() and sc.dispatch_gl_rows(t[0]) == [], "an empty list draws nothing"
-    feed(sc, {"flights": roster([0, 1])}, t[0])
-    run_for(1.0)
     assert set(fl.flock.bodies) == {"oak/t0", "oak/t1"} and not fl.visible(), "hidden at rest in the hover view"
+    assert fl.settled and all(b.name_half == 0.0 for b in fl.flock.bodies.values()), "unseen, nothing is measured"
     feed(sc, {"flight_pulse": {"id": "oak/t0", "way": "in"}}, t[0])
     assert sc.replay_pulse_at == t[0], "unseen, a report still laps the loop"
     point(sc, t[0], on_loop=True)
     rows = run_for(1.5)
+    assert all(b.name_half > 0.0 for b in fl.flock.bodies.values()), "names measured once the view shows"
     assert fl.out == 1.0 and fl.flock.stage is fm.OVERLAY and rows and fl.spots, "the hover opens the view"
     boxes = fl.boxes
     assert len(boxes) == 2
@@ -581,10 +583,10 @@ def check_list_edges():
     feed(sc, {"flights": [twice, dict(flight(0), name="Other"), flight(1)]}, clock.t)
     flock = sc.flights.flock
     assert len(flock.bodies) == 2 and len(flock.bodies["oak/t0"].young) == 2 and flock.bodies["oak/t0"].name == "Tech"
+    opened(sc, clock, run)
     half = flock.bodies["oak/t0"].name_half
     feed(sc, {"flights": [dict(flight(0), name="A much longer name"), flight(1)]}, clock.t)
     assert flock.bodies["oak/t0"].name_half > half, "a rename re-measures"
-    opened(sc, clock, run)
     _, bx, by, bw, bh = sc.flights.boxes[0]
     stub = types.SimpleNamespace(scene=sc, carry="before", _flights_at=lambda x, y: (x, y), _on_loop=lambda x, y: False)
     ov.Overlay._carry_begin(stub, None, bx + bw / 2, by + bh / 2)

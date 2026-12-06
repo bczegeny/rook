@@ -5109,6 +5109,8 @@ class FlightsState:
         self.spots = []  # This frame's names and lines: (text, x, top, alpha, reveal s, anchor, grow, kind), loop-relative.
         self.boxes = []  # (id, x, y, w, h) of each body the pointer may rest on, loop-relative, while names show.
         self.edge = None  # Half the room names have about the loop: the stage's half width less its margin.
+        self.settled = False  # Hidden with nothing left to settle: a hidden step then costs nothing.
+        self.measured = False  # Every name measured: unseen, names are measured only once the view first shows.
         self.last = None
         self._geometry = {}
 
@@ -5123,7 +5125,8 @@ class FlightsState:
             stage = stage or self._stage(False)
             grow = stage.name_scale
             self.flock = familiars.Familiars(
-                stage, measure=lambda name: self.geometry(_cased(name, "name"), grow, "name")[0][2],
+                stage, measure=lambda name: self.geometry(_cased(name, "name"), grow, "name")[0][2] if self.measured
+                else 0.0,
                 measure_label=lambda text: self.geometry(_cased(text, "label"), grow, "label")[0][2])
         return self.flock
 
@@ -5162,6 +5165,7 @@ class FlightsState:
         """A new list from the daemon: turn its differences from the last one into events."""
         flights = _parse_flights(items)
         flock, shown = self._flock(), self.visible()
+        self.settled = False
         for f in flights:
             fid, b = f["id"], flock.bodies.get(f["id"])
             if f["state"] == "landed":
@@ -5315,6 +5319,9 @@ class FlightsState:
         self.flock.lap_at = [lap for lap in self.flock.lap_at if lap > now]
         self.pulses = [p for p in self.pulses if now - p[2] < REPLAY_PULSE_SECONDS]
         if not self.visible():
+            if self.settled:
+                return
+            self.settled, self.measured = True, False
             self.spots, self.boxes = [], []
             self.flock.hover(None)
             # What was on its way home when the view hid arrives at once.
@@ -5330,6 +5337,11 @@ class FlightsState:
             if gone:
                 self.flock.placed(now)
             return
+        self.settled = False
+        if not self.measured:  # The view shows: names added unseen are measured now, once.
+            self.measured = True
+            for b in self.flock.bodies.values():
+                b.name_half = self.flock.measure(b.name) / 2.0
         before = len(self.flock.bodies)
         self.flock.step(now)
         if len(self.flock.bodies) < before:  # A flight that came back while it poured home is born again.
@@ -6189,8 +6201,8 @@ class Scene:
                 self.flights = None
             elif self.flights is not None:
                 self.flights.view = self.flights_view
-        if isinstance(msg.get("flights"), list) and self.flights_view != "off":
-            if self.flights is None:
+        if isinstance(msg.get("flights"), list) and self.flights_view != "off" and (msg["flights"] or self.flights):
+            if self.flights is None:  # Made only once a thread is in flight: until then flights cost nothing.
                 self.flights = FlightsState(self.flights_view, self.flights_staged)
             try:  # A fault turns flights off; the rest of this message still applies.
                 self.flights.apply(msg["flights"], now, self)
