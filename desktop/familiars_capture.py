@@ -617,9 +617,9 @@ def room(n, seconds=8.0):
     return gaps
 
 
-def check():
+def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
-    Exits non-zero if a limit is broken or the tick goes over budget."""
+    Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
     from array import array
     ok = True
     sc = new_scene(760)
@@ -715,7 +715,7 @@ def check():
         print(f"{where:7s} {n:2d} threads, {young:2d} subagents: {flock.pool.total():4d} grains in slots, {lit:4d} lit; tick mean "
               f"{sum(ticks) / len(ticks):.2f} ms, p95 {ticks[int(0.95 * len(ticks))]:.2f} ms, max {ticks[-1]:.2f} ms; "
               f"array for upload {sum(uploads) / len(uploads):.2f} ms")
-        ok &= flock.pool.total() <= fm.POOL and ticks[int(0.95 * len(ticks))] < 2.0
+        ok &= flock.pool.total() <= fm.POOL and (not timed or ticks[int(0.95 * len(ticks))] < 2.0)
     print("ok" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 

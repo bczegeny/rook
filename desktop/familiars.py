@@ -1,4 +1,4 @@
-"""Flights, direction B: Familiars. A concept prototype, not wired into the overlay.
+"""Flights, direction B: Familiars. The overlay's FlightsState draws it live, through the entry points at the end.
 
 Every live thread is a small living body that Rook breathes out of its own gold dust, and each running subagent is a
 smaller one of the same kind that keeps close to it on a hair of dust. There are no faces. A body's character is its
@@ -1049,7 +1049,7 @@ class Familiars:
                         continue  # No room to change it yet: it keeps its slots.
                     if self.pool.room() >= nb:
                         b.old = (b.slot, b.grains, now)
-                    else:  # ponytail: no room even for one crossfade (past the budget's floor); it swaps at once.
+                    else:  # No room even for one crossfade (past the budget's floor): it swaps at once.
                         self.pool.free(b.slot)
                     b.grains = build(b.plan, nb)
                     b.slot = self._take(nb)
@@ -1069,7 +1069,7 @@ class Familiars:
         """n slots, or None when even the smallest budget overflows the pool."""
         try:
             return self.pool.alloc(n)
-        except RuntimeError:  # ponytail: past about 30 threads with 60 subagents a body or young waits unseen.
+        except RuntimeError:  # Past about 30 threads with 60 subagents, a body or young waits unseen for room.
             return None
 
     def _free_old(self, now, force=False):
@@ -1439,7 +1439,7 @@ class Familiars:
         up = -1.0 if ux > 0 else 1.0  # Its perpendicular that points up the screen.
         bow = sway + 0.5 * up * g  # Asking, each hair bows up a little: a short curve, never a straight leg.
         p1 = ((p0[0] + p2[0]) / 2 - uy * d * bow * 0.5, (p0[1] + p2[1]) / 2 + ux * d * bow * 0.5)
-        show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (yg.gone or 1e9)) / 0.6))
+        show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (1e9 if yg.gone is None else yg.gone)) / 0.6))
         span = math.dist(p0, p2)
         a_h = 0.5 * show * min(1.0, span / 8.0) * self.stage.dim
         for i in range(nh):

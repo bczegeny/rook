@@ -391,7 +391,7 @@ def check():
     an empty list."""
     fc.setup_engine()
     try:
-        fc.check()
+        fc.check(timed=False)  # The named check asserts no wall-clock time; perf mode measures it.
     except SystemExit as done:
         assert not done.code, "the Familiars model's self-check failed"
     assert fm.family_of("claudeAgent", "claude-opus-5-5") == "bell" and fm.family_of("antigravity", None) == "whorl"
