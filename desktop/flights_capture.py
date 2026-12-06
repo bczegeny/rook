@@ -12,6 +12,7 @@ Run from the repo root, under scripts/capped with scratch XDG folders and no dis
   /usr/bin/python desktop/flights_capture.py families OUT         sheet-4x.png: each family, working and asking, 4x
   /usr/bin/python desktop/flights_capture.py gsk OUT              the names through GSK, as live, against Cairo
   /usr/bin/python desktop/flights_capture.py planets OUT [T ...]  six threads on each surface: a report's pulse and shimmer
+  /usr/bin/python desktop/flights_capture.py clip OUT [--2x]     a life on each surface, 30 fps frames for a clip
   /usr/bin/python desktop/flights_capture.py perf [N ...]         Python tick times at 0, 3, 6, 10 and 20 threads, or N
 With T, only stills at those seconds; without, every frame at 60 fps as fNNNN.png. --light draws the light theme.
 """
@@ -35,6 +36,7 @@ FPS = 60
 REST_PAD, LIFT = 72, 172  # The resting loop and the working canvas on a 1440 px tall monitor, as _placement gives.
 PAPER = (0.91, 0.895, 0.86)  # A light desktop behind the light theme's stills.
 LIGHT = "--light" in sys.argv
+SCALE = 2.0 if "--2x" in sys.argv else 1.0  # The camera's scale, for the clip mode's 2x frames.
 FAMILIES = [("claudeAgent", "claude-opus-5-5"), ("antigravity", "gemini-3-pro"), ("codex", "gpt-6.2-sol"),
             ("herdr", None), ("claudeAgent", "claude-fable-5-2"), ("pi", None), ("codex", "gpt-6.1-terra"),
             ("antigravity", "claude-opus-5-5"), ("claudeAgent", "claude-haiku-5-5"), ("herdr", None)]
@@ -299,7 +301,42 @@ def planets(out, at):
         script = [(0.0, {"state": "ready"}), (0.0, {"flights": roster(six, asking=(4,), young={0: 2, 3: 2})}),
                   (1.0, at_loop(not staged)), (3.0, pulse(2, "in")),
                   (5.5, {"flights": roster(range(5), asking=(4,), young={0: 2, 3: 2}, landed=(5,))})]
-        run(cam, st, sc, script, 8.0, out, at, "stage" if staged else "main")
+        tag = "stage" if staged else "main"
+        frames = out if at else os.path.join(out, tag)  # Every frame: one folder per surface.
+        os.makedirs(frames, exist_ok=True)
+        run(cam, st, sc, script, 8.0, frames, at, tag)
+        cam.close()
+
+
+def clip(out):
+    """A life on each surface, frames at 30 fps into out/main and out/stage: five threads, two with moons; the owner's
+    send to a sixth, born from its strand on the stage (on the main overlay at its own seat, as the turn ends); a
+    report and the loop's shimmer; a report while Rook speaks, which shimmers the speaking form; an ask; a landing.
+    With --2x, at twice the size."""
+    setup()
+    five = [0, 1, 2, 3, 4]
+    for staged in (False, True):
+        st, sc = stage_scene() if staged else main_scene()
+        cam = (Camera(st.w, st.h, SCALE) if staged else
+               Camera(ov.WIDTH, LIFT + ov.ORB_H + grown(6), SCALE))
+        moons = {0: 2, 3: 2}
+        script = [
+            (0.0, {"state": "ready"}), (0.0, {"flights": roster(five, young=moons)}),
+            (1.5, {"state": "thinking"}), (1.6, {"activity": "t3_thread_send"}),
+            (1.65, {"send": [{"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}]}),
+            (4.2, {"flights": roster(five + [5], young=moons)}),
+            (4.6, {"send": [{"id": "k5", "outcome": "landed"}]}), (5.4, {"state": "ready"}),
+            (8.0, pulse(2, "in")),
+            (9.6, {"state": "speaking"}), (10.4, pulse(3, "in")), (12.0, {"state": "ready"}),
+            (13.4, {"flights": roster(five + [5], asking=(4,), young=moons)}),
+            (16.0, {"flights": roster([0, 2, 3, 4, 5], asking=(4,), young=moons, landed=(1,))}),
+        ]
+        if not staged:  # The main overlay's view opens on a hover of the loop, and every turn closes it.
+            script += [(0.8, at_loop(True)), (6.6, at_loop(True)), (12.8, at_loop(True))]
+        tag = "stage" if staged else "main"
+        frames = os.path.join(out, tag)
+        os.makedirs(frames, exist_ok=True)
+        run(cam, st, sc, script, 18.0, frames, [k / 30 for k in range(18 * 30)], tag)
         cam.close()
 
 
@@ -1622,7 +1659,7 @@ def check_hover_ends():
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if a != "--light"]
+    args = [a for a in sys.argv[1:] if a not in ("--light", "--2x")]
     mode = args[0]
     if mode == "check":
         check()
@@ -1634,4 +1671,5 @@ if __name__ == "__main__":
         at = [float(a) for a in args[2:]]
         {"hover": lambda: hover(out, at), "always": lambda: always(out, at), "stage": lambda: stage(out, at),
          "sheet": lambda: sheet(out), "gsk": lambda: gsk(out), "families": lambda: families(out),
-         "births": lambda: births(out), "planets": lambda: planets(out, at)}[mode]()
+         "births": lambda: births(out), "planets": lambda: planets(out, at),
+         "clip": lambda: clip(out)}[mode]()
