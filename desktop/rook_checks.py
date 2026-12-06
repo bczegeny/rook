@@ -15692,6 +15692,20 @@ def check_media():
                     owner_vol[0] = None
                     back = ramp_ducker.restore()
                     assert back["user_changed"] == ["Ramp"] and ramp_vols[902] == [25000], (back, ramp_vols)
+                    # The same after a restore whose last step failed: the retry that lands clears the ramp mark,
+                    # so the next retry still leaves the owner's volume alone.
+                    ramp_vols[902] = [40000]
+                    ramp_sets.clear()
+                    assert ramp_ducker.duck(state=ramp_state) and ramp_vols[902] == [10000], ramp_vols
+                    ramp_sets.clear()
+                    fail_set[0] = 4
+                    assert ramp_ducker.restore()["pending"] == 1 and ramp_vols[902] == [32500], ramp_vols
+                    fail_set[0], owner_vol[0] = None, [25000]
+                    back = ramp_ducker.restore()
+                    assert back["pending"] == 1 and ramp_vols[902] == [25000], (back, ramp_vols)
+                    owner_vol[0] = None
+                    back = ramp_ducker.restore()
+                    assert back["user_changed"] == ["Ramp"] and ramp_vols[902] == [25000], (back, ramp_vols)
                 finally:
                     media._desk.sink_inputs, media._desk.set_sink_input_volume, media._desk.microphone_busy = saved_desk
 

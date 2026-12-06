@@ -753,6 +753,7 @@ def _mac_pid_commands(pids, timeout=0.4):
 def _mac_pid_parents(pids, timeout=0.4):
     """The parent of each live pid in one bounded ps call: {pid: parent pid}. {} when ps fails."""
     import subprocess
+    pids = [p for p in pids if int(p) > 0]  # ps -p refuses a whole list that holds one.
     if not pids:
         return {}
     try:
@@ -2411,7 +2412,9 @@ def _check():
                 "hyprland": False, "overlay": False, "capture": False, "grim": False,
             }
             assert mac.stage_command() is None
-            assert mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() is None  # No osascript: a failed read.
+            os.environ["PATH"] = str(empty_bin)  # No osascript, not even a real one: a failed read.
+            assert mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() is None
+            os.environ["PATH"] = f"{fake_bin}:{saved_env['PATH'] or ''}"
             # Mac media: Spotify and Music through a stand-in osascript, other apps through a stand-in CoreAudio list.
             osa_state, osa_log = base / "osa.json", base / "osa.log"
             fake_osa = fake_bin / "osascript"
