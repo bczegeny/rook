@@ -3,7 +3,7 @@
 Chosen once at import. On Linux, every function matches Rook's existing behaviour. On macOS,
 milestone 1 provides paths, a sleep-counting monotonic clock, audio output (afplay on a
 temporary WAV file), theme reading, clipboard, Tailscale CLI lookup, and launchd control;
-features not built on macOS yet (overlay, global keys, window capture, screen lock,
+features not built on macOS yet (overlay, global keys, window capture,
 microphone-in-use) report cleanly as absent so Rook keeps running.
 """
 
@@ -988,6 +988,72 @@ _MAC_PLAYER_COMMAND = """function run(argv) {
 }"""
 
 
+_SESSION_LOCKED = "CGSSessionScreenIsLocked"  # Long used, but Apple does not document it.
+_SESSION_ON_CONSOLE = "kCGSSessionOnConsoleKey"  # The string behind Apple's kCGSessionOnConsoleKey.
+
+
+def _session_locked(session):
+    """Whether the owner is away from the Mac's screen, from the session values _mac_session reads. True when the
+    screen is locked, or when another user's session is in front by fast user switching. None with no session.
+    A missing key counts as unlocked and on the console."""
+    if session is None:
+        return None
+    return session.get(_SESSION_LOCKED) is True or session.get(_SESSION_ON_CONSOLE) is False
+
+
+def _mac_session(keys):
+    """The current window server session's values for keys, as booleans, or None with no session. Over ssh, with the
+    owner logged in at the screen, it still reads the console session.
+    A key that is missing, or holds something other than a boolean or a number, is left out."""
+    import ctypes
+    from ctypes import byref, c_char_p, c_int64, c_long, c_uint8, c_uint32, c_ulong, c_void_p
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cg.CGSessionCopyCurrentDictionary.argtypes = []
+    cg.CGSessionCopyCurrentDictionary.restype = c_void_p
+    cf.CFStringCreateWithCString.argtypes = [c_void_p, c_char_p, c_uint32]
+    cf.CFStringCreateWithCString.restype = c_void_p
+    cf.CFDictionaryGetValue.argtypes = [c_void_p, c_void_p]
+    cf.CFDictionaryGetValue.restype = c_void_p
+    cf.CFGetTypeID.argtypes = [c_void_p]
+    cf.CFGetTypeID.restype = c_ulong
+    cf.CFBooleanGetTypeID.argtypes = []
+    cf.CFBooleanGetTypeID.restype = c_ulong
+    cf.CFBooleanGetValue.argtypes = [c_void_p]
+    cf.CFBooleanGetValue.restype = c_uint8  # Apple's Boolean is an unsigned char.
+    cf.CFNumberGetTypeID.argtypes = []
+    cf.CFNumberGetTypeID.restype = c_ulong
+    cf.CFNumberGetValue.argtypes = [c_void_p, c_long, c_void_p]
+    cf.CFNumberGetValue.restype = c_uint8  # Apple's Boolean is an unsigned char.
+    cf.CFRelease.argtypes = [c_void_p]
+    cf.CFRelease.restype = None
+    info = cg.CGSessionCopyCurrentDictionary()  # The Copy rule: released below.
+    if not info:
+        return None
+    values = {}
+    try:
+        for key in keys:
+            name = cf.CFStringCreateWithCString(None, key.encode(), 0x08000100)  # kCFStringEncodingUTF8
+            if not name:
+                continue
+            try:
+                value = cf.CFDictionaryGetValue(info, name)  # The Get rule: the dictionary keeps it.
+            finally:
+                cf.CFRelease(name)
+            if not value:
+                continue
+            kind = cf.CFGetTypeID(value)
+            if kind == cf.CFBooleanGetTypeID():
+                values[key] = bool(cf.CFBooleanGetValue(value))
+            elif kind == cf.CFNumberGetTypeID():
+                number = c_int64(0)
+                if cf.CFNumberGetValue(value, 4, byref(number)):  # kCFNumberSInt64Type
+                    values[key] = bool(number.value)
+    finally:
+        cf.CFRelease(info)
+    return values
+
+
 class _Mac(_Linux):
     supports_overlay = False
     supports_capture = False
@@ -1053,6 +1119,26 @@ class _Mac(_Linux):
             except (OSError, subprocess.TimeoutExpired, ValueError):
                 pass
         return fallback or os.getcwd()
+
+    def screen_locked(self):
+        """True when the screen is locked or another user's session is in front, False when not, and None when the
+        session cannot be read."""
+        try:
+            return _session_locked(_mac_session((_SESSION_LOCKED, _SESSION_ON_CONSOLE)))
+        except (OSError, AttributeError):
+            return None
+
+    def seconds_since_key(self):
+        """Seconds since any key press on this Mac, read from the HID system state, or None when it cannot be read.
+        Only hardware keys count, not keys sent by remote control. With none since boot, it is about the uptime."""
+        try:
+            import ctypes
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+            cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+            return cg.CGEventSourceSecondsSinceLastEventType(1, 10)  # kCGEventSourceStateHIDSystemState, kCGEventKeyDown
+        except (OSError, AttributeError):
+            return None
 
     def desktop_capabilities(self, timeout=1.0):
         return {"hyprland": False, "overlay": False, "capture": False, "grim": False}
@@ -1227,6 +1313,42 @@ class _Mac(_Linux):
         """Whether Rook.app may record."""
         state = self.helper_access()
         return None if state is None else state.get("microphone") == "allowed"
+
+    async def capture_focused(self, max_width, timeout):
+        """(name, jpeg) for the front window of the front app, at most max_width pixels wide, or None. Rook.app's helper
+        captures that window only, never a screen region, and needs Screen Recording. A helper still running after
+        timeout seconds, or whose caller stops waiting, is killed and reaped."""
+        import asyncio
+        import base64
+        import contextlib
+        import json
+        helper = os.environ.get("ROOK_MAC_HELPER")
+        if not helper:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                helper, "--capture-focused", "--max-width", str(int(max_width)), stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        except OSError:
+            return None
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except BaseException as exc:  # A hung helper, or a caller that stopped waiting, never leaves it running.
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+            if isinstance(exc, TimeoutError):
+                return None
+            raise
+        try:
+            item = json.loads(out.decode().strip().splitlines()[-1])
+            jpeg = base64.b64decode(item["jpeg"], validate=True)
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            return None
+        app, title = item.get("app"), item.get("title")
+        named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
+        return (named, jpeg) if proc.returncode == 0 and jpeg else None
 
     def audio_device(self, direction="input", timeout=10.0):
         """The default input (or output) device, from system_profiler: virtual for a CoreAudio virtual device such as
@@ -2395,6 +2517,26 @@ def _check():
                 globals()["_mac_pid_parents"] = orig_parents
                 os.environ.pop("ROOK_DISABLE_MEDIA", None)
                 fake_osa.unlink()
+            # The Mac lock read through a stand-in session: locked, unlocked, another user in front, no session, and a
+            # failed load. Missing keys read as unlocked. Off a Mac the key time cannot be read.
+            orig_session = _mac_session
+
+            def failing(error):
+                def read(keys):
+                    raise error()
+                return read
+            try:
+                for session, want in (({_SESSION_LOCKED: True, _SESSION_ON_CONSOLE: True}, True),
+                                      ({_SESSION_LOCKED: False, _SESSION_ON_CONSOLE: True}, False),
+                                      ({_SESSION_ON_CONSOLE: False}, True), ({}, False), (None, None)):
+                    globals()["_mac_session"] = lambda keys, session=session: session
+                    assert mac.screen_locked() is want, (session, want)
+                for error in (OSError, AttributeError):
+                    globals()["_mac_session"] = failing(error)
+                    assert mac.screen_locked() is None, error
+            finally:
+                globals()["_mac_session"] = orig_session
+            assert IS_MAC or mac.seconds_since_key() is None
             # Verify macOS microphone_busy matches Linux caller-dict / None-on-error contract and ROOK_MIC_IGNORE.
             orig_mic, orig_cam = _mac_mic_apps, _mac_camera_active
             try:

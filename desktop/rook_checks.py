@@ -5472,6 +5472,43 @@ def check_speech():
         finally:
             speech.prompted = before
         assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
+        # On a Mac, RookHelper's pipe gets each caption and level as one line for its presence page. Linux: no line.
+        # A broken pipe never raises into show(). A missing, closing or full pipe gets no line and no error.
+        piped, buffered = [], [0]
+        transport = SimpleNamespace(get_write_buffer_size=lambda: buffered[0], get_write_buffer_limits=lambda: (16, 64))
+        c.mac_helper = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=piped.append, is_closing=lambda: False,
+                                                                              transport=transport))
+        was_mac = _desk.IS_MAC
+        try:
+            _desk.IS_MAC = False
+            Companion.show(c, None, caption="Here it is.", seconds=1.2)
+            assert piped == [], piped
+            _desk.IS_MAC = True
+            Companion.show(c, None, caption="Here it is.", seconds=1.2)
+            Companion.show(c, None, level=0.3)
+            Companion.show(c, None, seconds=2.0, seconds_left=1.0)
+            Companion.show(c, None, caption="")
+            assert [json.loads(line) for line in piped] == [{"event": "caption", "caption": "Here it is.", "seconds": 1.2},
+                                                            {"event": "level", "level": 0.3},
+                                                            {"event": "caption", "seconds": 2.0, "seconds_left": 1.0},
+                                                            {"event": "caption", "caption": ""}], piped
+            buffered[0] = 65
+            Companion.show(c, None, caption="Too full.", seconds=1.0)
+            buffered[0] = 0
+            c.mac_helper.stdin.is_closing = lambda: True
+            Companion.show(c, None, caption="Closing.", seconds=1.0)
+            stdin, c.mac_helper.stdin = c.mac_helper.stdin, None
+            Companion.show(c, None, level=0.2)
+            c.mac_helper.stdin = stdin
+            stdin.is_closing = lambda: False
+            assert len(piped) == 4, piped
+
+            def broken(_):
+                raise BrokenPipeError
+            c.mac_helper.stdin.write = broken
+            Companion.show(c, None, caption="Still here.", seconds=1.0)
+        finally:
+            _desk.IS_MAC = was_mac
         speech.check_words()
 
         # 18. Opt-in spoken thoughts and between-tool beats: sanitization, prompt rule, freshness backpressure, and isolation.
@@ -16416,7 +16453,7 @@ def check_desktop():
             loop=asyncio.get_running_loop(), game=game, session="s-desk",
             agent=SimpleNamespace(returncode=None, stdout=None), agent_name="claude",
             agent_deaths=[], fallback=None, agent_told=True, agent_note=None,
-            warming=False, warm_waits=0, pending_turns=set(), latest_turn=None,
+            warming=False, warm_waits=0, pending_turns=set(), latest_turn=None, lock_read=None,
             turn_spoken=[], turn_tools=[], turn_timing=None, pending_timing=None,
             scene_steps=0, held_note=None, spoke_at=None, playing=set(),
             silenced_at=None, silenced_turn=None, missed_events=0, fired=[],
@@ -16448,7 +16485,7 @@ def check_desktop():
 
     async def run_desktop_checks():
         global LOCK_CHECK, INPUT, TAP_SECONDS, HOTPLUG_SETTLE_SECONDS, HOTPLUG_RETRY_SECONDS, KEY_POLL_SECONDS
-        global list_devices, InputDevice, INBOX, MODEL_PREFERENCES, read_preferences, t3_server
+        global TURN_PROBE_SECONDS, list_devices, InputDevice, INBOX, MODEL_PREFERENCES, read_preferences, t3_server
         hypr = _HyprStandIn(rt / "hypr/desk/.socket.sock")
         wl = _WaylandStandIn(rt / "wl-check", ["win-narrow", "win-wide"])
         try:
@@ -16903,10 +16940,45 @@ def check_desktop():
                     lock_cfg.write_text(json.dumps({"rc": 0}))
                     lock_log.unlink(missing_ok=True)
                     reqs_before = len(hypr.requests)
+                    # Stand-in reads, so the check runs the same on a real Mac, where the frameworks load.
+                    _desk.PLATFORM.screen_locked = lambda: None
+                    _desk.PLATFORM.seconds_since_key = lambda: None
                     assert await c_lk.screen_locked() is None, "supports_hyprland=False: screen_locked must return None"
                     assert len(hypr.requests) == reqs_before and not lock_log.exists(), (
                         "supports_hyprland=False: screen_locked must not touch Hyprland socket or LOCK_CHECK"
                     )
+                    # A platform that reads its own lock (a Mac's session) gives Rook that answer, and still not Hyprland's.
+                    for answer in (True, False):
+                        _desk.PLATFORM.screen_locked = lambda answer=answer: answer
+                        assert await c_lk.screen_locked() is answer, f"platform lock {answer} must reach Rook"
+                    _desk.PLATFORM.screen_locked = lambda: None
+                    assert len(hypr.requests) == reqs_before and not lock_log.exists()
+                    # A key press anywhere on the Mac counts as the owner's at each lock read; an unread one changes nothing.
+                    c_lk.last_key = 0.0
+                    await c_lk.screen_locked()
+                    assert c_lk.last_key == 0.0, "an unread key time must leave last_key alone"
+                    _desk.PLATFORM.seconds_since_key = lambda: 5.0
+                    await c_lk.screen_locked()
+                    assert abs(time.monotonic() - 5.0 - c_lk.last_key) < 1, "a Mac key press must move last_key"
+                    # A key time older than last_key (no key since boot reads as the uptime), negative or NaN: no change.
+                    for idle in (6.0, 1e9, -1.0, float("nan")):
+                        kept = c_lk.last_key
+                        _desk.PLATFORM.seconds_since_key = lambda idle=idle: idle
+                        await c_lk.screen_locked()
+                        assert c_lk.last_key == kept, f"key time {idle} must leave last_key alone"
+                    # A hung read returns None after TURN_PROBE_SECONDS. A later read waits on it, not on a second thread.
+                    hung, release = [], threading.Event()
+                    _desk.PLATFORM.screen_locked = lambda: (hung.append(1), release.wait(5))[0]
+                    saved_probe, TURN_PROBE_SECONDS = TURN_PROBE_SECONDS, 0.05
+                    try:
+                        assert await c_lk.screen_locked() is None and await c_lk.screen_locked() is None
+                        assert hung == [1], f"one hung read must hold one thread, got {len(hung)}"
+                    finally:
+                        TURN_PROBE_SECONDS = saved_probe
+                        release.set()
+                    await c_lk.lock_read
+                    del _desk.PLATFORM.screen_locked, _desk.PLATFORM.seconds_since_key
+                    c_lk.last_key = 0.0
                     # Active window: hyprctl() returns None immediately, touching neither socket nor CLI.
                     hypr.replies["activewindow"] = normal_win
                     cli_before = len(_read_lines(hypr_cli_log))
@@ -16914,13 +16986,80 @@ def check_desktop():
                     assert len(hypr.requests) == reqs_before and len(_read_lines(hypr_cli_log)) == cli_before, (
                         "supports_hyprland=False: hyprctl must not touch Hyprland socket or CLI"
                     )
-                    # Capture: toplevels() returns [] and screenshot() skips grim with explicit message.
+                    # Capture: toplevels() returns [], grim never runs, and Rook.app's helper (a stand-in here)
+                    # captures the front window: label, image, arguments, bad output, off, a hang and a cancel. The
+                    # Mac path gets {} as the active window, since hyprctl() returns None there.
                     grim_before_mac = len(_read_lines(grim_log))
                     assert toplevels() == [], "supports_capture=False: toplevels must return []"
-                    assert await c_cap.screenshot(normal_win) == (
-                        "Images: none. Window capture is not on this system yet.", []
-                    ), "supports_capture=False: screenshot must report unavailable"
-                    assert len(_read_lines(grim_log)) == grim_before_mac, "supports_capture=False: must not invoke grim"
+                    saved_helper = os.environ.pop("ROOK_MAC_HELPER", None)
+                    helper_args, helper_cfg = base / "mac-capture-args.json", base / "mac-capture-cfg.json"
+                    fake_helper = bin_dir / "rook-helper-capture"
+                    fake_helper.write_text(
+                        f"#!{sys.executable}\n"
+                        "import base64, json, os, pathlib, sys, time\n"
+                        f"pathlib.Path({str(helper_args)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                        f"cfg = json.loads(pathlib.Path({str(helper_cfg)!r}).read_text())\n"
+                        "if cfg.get('hang'): pathlib.Path(cfg['hang']).write_text(str(os.getpid())); time.sleep(60)\n"
+                        "if cfg.get('error'): print(json.dumps({'error': cfg['error']})); raise SystemExit(1)\n"
+                        "if 'raw' in cfg: sys.stdout.write(cfg['raw']); raise SystemExit(cfg.get('rc', 0))\n"
+                        "print(json.dumps({'app': 'Safari', 'title': 'Docs', 'width': 1600, 'height': 900,\n"
+                        "                  'jpeg': base64.b64encode(b'\\xff\\xd8mac\\xff\\xd9').decode()}))\n"
+                    )
+                    fake_helper.chmod(0o755)
+                    settings_file = rook_settings.CONFIG
+                    settings_before = settings_file.read_bytes() if settings_file.exists() else None
+                    try:
+                        none = ("Images: none. The focused window could not be captured.", [])
+                        assert await c_cap.screenshot({}) == none, "no helper: no image"
+                        os.environ["ROOK_MAC_HELPER"] = str(fake_helper)
+                        helper_cfg.write_text("{}")
+                        assert await c_cap.screenshot({}) == (
+                            "Images: 1 is the focused window (Safari: Docs).", [b"\xff\xd8mac\xff\xd9"])
+                        assert json.loads(helper_args.read_text()) == ["--capture-focused", "--max-width", "2000"]
+                        assert c_cap.window_shot == (b"\xff\xd8mac\xff\xd9", "Safari: Docs"), c_cap.window_shot
+                        helper_cfg.write_text(json.dumps({"error": "Screen Recording is not allowed for Rook.app."}))
+                        assert await c_cap.screenshot({}) == none
+                        good = json.dumps({"app": "Safari", "title": "Docs", "jpeg": "/9htYWP/2Q=="})
+                        for raw, rc in (("", 0), ("{bad", 0), ('{"app": "Safari", "jpeg": "!!!"}', 0), (good, 1)):
+                            helper_cfg.write_text(json.dumps({"raw": raw, "rc": rc}))
+                            assert await _desk.PLATFORM.capture_focused(2000, 3) is None, (raw, rc)
+                        helper_args.unlink()
+                        rook_settings.write_settings({"screenshots": "off"}, {})
+                        assert await c_cap.screenshot({}) == ("Images: none. Screenshots are off in Rook's settings.", [])
+                        assert not helper_args.exists(), "screenshots off: the helper must not run"
+                        if settings_before is None:
+                            settings_file.unlink()
+                        else:
+                            settings_file.write_bytes(settings_before)
+                        # A hung helper is killed and reaped at SHOT_SECONDS, as a hung grim is.
+                        hang_pid = base / "mac-capture-hang.pid"
+                        helper_cfg.write_text(json.dumps({"hang": str(hang_pid)}))
+                        globals()["SHOT_SECONDS"] = 0.5
+                        hung_at = time.monotonic()
+                        assert await c_cap.screenshot({}) == none
+                        assert time.monotonic() - hung_at < 1.5, time.monotonic() - hung_at
+                        assert not os.path.exists(f"/proc/{int(hang_pid.read_text())}"), "a hung helper must be reaped"
+                        # A caller that stops waiting, as the talk key's cancel does, also leaves no helper behind.
+                        hang_pid.unlink()
+                        task = asyncio.ensure_future(c_cap.screenshot({}))
+                        for _ in range(100):
+                            if hang_pid.exists() and hang_pid.read_text():
+                                break
+                            await asyncio.sleep(0.02)
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+                        assert not os.path.exists(f"/proc/{int(hang_pid.read_text())}"), "a cancelled helper must be reaped"
+                    finally:
+                        globals()["SHOT_SECONDS"] = 3
+                        os.environ.pop("ROOK_MAC_HELPER", None)
+                        if saved_helper is not None:
+                            os.environ["ROOK_MAC_HELPER"] = saved_helper
+                        if settings_before is not None:
+                            settings_file.write_bytes(settings_before)
+                        else:
+                            settings_file.unlink(missing_ok=True)
+                    assert len(_read_lines(grim_log)) == grim_before_mac, "the Mac capture must not invoke grim"
                     # Overlay start & reload: build Companion through __init__ (default overlay=None) as the service does.
                     mac_dir = base / "mac-init"
                     saved_init = (STATE, SKILLS, MEDIA_DIR, AGY_SESSIONS, RENDER_DIR, AUDIO_DIR, AirtypePipeline, INBOX)
