@@ -1028,3 +1028,118 @@ UNWIND, FLIGHT, SETTLE = 1.0, 0.85, 0.4
 XFADE = 0.7  # Seconds a body takes to crossfade to a new grain count.  # Seconds: grains leave over UNWIND, fly FLIGHT each, then ride the loop.
 BREATH = 3.0  # One asking breath: the body fills, then the light runs down the filament.
 BREATH_LEAD = 0.6  # Seconds from the ask to the first breath, once the body has turned and the filament reached.
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Live wiring. The overlay's FlightsState adds, changes and removes flights through these few entry points, so the
+# look above stays the designer's own. The open and close fold and the pulse strand are the wiring's first take, for
+# the designer to retune.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def family_of(agent, model):
+    """The FAMILY_PLAN key for a flight's agent and model. Any Claude model is the Bell, Gemini or Antigravity the
+    Whorl, Codex or GPT the Star, and Herdr, Pi or anything unknown the Pod. The model counts first, as Antigravity
+    can run a Claude model."""
+    for text in (model, agent):
+        t = text.lower() if isinstance(text, str) else ""
+        if "claude" in t:
+            return "opus"
+        if "gemini" in t or "antigravity" in t:
+            return "neon"
+        if "gpt" in t or "codex" in t:
+            return "sol"
+    return "pi"
+
+
+def drop_now(flock, tid):
+    """Take a body, its young and its filament off at once, with no unwinding: for a flight that ends unseen."""
+    b = flock.bodies.get(tid)
+    if b is not None:
+        flock._drop(b)
+
+
+def young_home_now(flock, tid, cid):
+    """Take a young off at once, with no return: for a subagent that ends unseen."""
+    b = flock.bodies.get(tid)
+    for y in list(b.young) if b is not None else ():
+        if y.cid == cid:
+            flock.pool.free(y.slot)
+            flock.pool.free(y.hair)
+            b.young.remove(y)
+
+
+def loop_point(flock, x, y):
+    """The loop's point nearest (x, y)."""
+    a = flock._loop_angle(x, y)
+    return 60.0 * sin(a), flock.loop_y + 52.0 * sin(a) * cos(a)
+
+
+def fold(flock, rows, now, k):
+    """The view opening (k rises to 1) and closing (k falls to 0): each grain rides a short curl between the loop's
+    point nearest its body and its place, one after another in its body's own order, so a body streams out of the
+    loop and back into it. It brightens as it leaves the loop. rows is flock.rows' output, changed in place."""
+    if k >= 1.0 or not rows:
+        return rows
+    for b in flock.bodies.values():
+        x, y = b.place(now)[:2]
+        ax, ay = loop_point(flock, x, y)
+        spans = [(b.slot, [g[11] for g in b.grains])]
+        if b.old is not None:
+            spans.append((b.old[0], [g[11] for g in b.old[1]]))
+        for yg in b.young:
+            spans.append((yg.slot, [0.5 + 0.5 * g[11] for g in yg.grains]))
+            spans.append((yg.hair, [0.5 + 0.05 * i for i in range(10)]))
+        if b.fil is not None:
+            spans.append((b.fil[0], [0.4 + 0.5 * i / b.fil[1] for i in range(b.fil[1])]))
+        for start, orders in spans:
+            for i, o in enumerate(orders):
+                n = (start + i) * 11
+                if n + 11 > len(rows):
+                    break
+                p = k * 1.6 - 0.6 * o
+                if p >= 1.0:
+                    continue
+                if p <= 0.0:
+                    rows[n + 2] = 0.0
+                    continue
+                e = smoother(p)
+                sx, sy = rows[n], rows[n + 1]
+                cxp, cyp = (sx + ax) / 2 - (ay - sy) * 0.28, (sy + ay) / 2 + (ax - sx) * 0.28
+                u = 1.0 - e
+                rows[n] = u * u * ax + 2 * u * e * cxp + e * e * sx
+                rows[n + 1] = u * u * ay + 2 * u * e * cyp + e * e * sy
+                rows[n + 2] *= smooth(p / 0.5)
+                rows[n + 3] *= e
+    return rows
+
+
+def pulse_rows(flock, pulses, now, seconds):
+    """A strand of light between a body and the loop for each (tid, way, at) in pulses: "out" runs a band from the
+    loop to the body, "in" from the body to the loop, over seconds. Along the filament's own hanging curve."""
+    out = []
+    for tid, way, at in pulses:
+        b = flock.bodies.get(tid)
+        t = (now - at) / seconds
+        if b is None or b.last is None or not 0.0 <= t < 1.0:
+            continue
+        x, y, _, size, _ = b.last
+        lx, ly = loop_point(flock, x, y)
+        dx, dy = lx - x, ly - y
+        d = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / d, dy / d
+        p0 = (x + ux * size * 1.05, y + uy * size * 1.05)
+        p2 = (lx - ux * 6.0, ly - uy * 6.0)
+        p1 = ((p0[0] + p2[0]) / 2 + 0.06 * d * abs(uy) * (1 if ux > 0 else -1), (p0[1] + p2[1]) / 2 + 0.1 * d)
+        head = smoother(t)
+        head = 1.0 - head if way == "out" else head  # u is 0 at the body and 1 at the loop.
+        env = sin(math.pi * t)
+        n = 36
+        for i in range(n):
+            u = (i + 0.5) / n
+            v = 1.0 - u
+            ends = smooth(u / 0.08) * smooth((1.0 - u) / 0.12)
+            a_f = env * (0.1 + 0.9 * exp(-((u - head) / 0.11) ** 2)) * ends
+            out.extend((v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0],
+                        v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1], a_f, 0.2, 0.0, 0.0,
+                        0.85 * flock.stage.grain_rad, 0.6, 1.0, float(i % 3), 1.0))
+    return out
