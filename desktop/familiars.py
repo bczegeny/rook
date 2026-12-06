@@ -344,10 +344,8 @@ def build_planet(key, n, tall):
                 grains.append((x, y, z, glow, part, tone, rng.uniform(0.35, 0.95), o0 + (o1 - o0) * rng.random()))
         grains = grains[:n]
         grains += [(0.0, 0.0, 0.0, 0.0, 2, 1, 0.5, 1.0)] * (n - len(grains))
-        caps, dense = _caps(grains, sp, tall)
-        while len(_CAPS) >= 512:  # As _PLANETS, so a long run of new shapes does not grow it without end.
-            del _CAPS[next(iter(_CAPS))]
-        _CAPS[id(grains)] = (grains, caps, dense)
+        grains = _Grains(grains)
+        grains.caps, grains.dense = _caps(grains, sp, tall)
         _PLANETS[(key, n, tall_k)] = grains
     return _PLANETS[(key, n, tall_k)]
 
@@ -384,7 +382,12 @@ SPARK_HALO = 0.8  # A sparkle's halo's share of the bloom input against its core
 CAP_STEPS = 32  # A band's light caps: one for each 1/32 of its run.
 BLOOM_AIM = 0.75  # The caps aim this far under the knee: a band mixes grain tones and sizes, so its brightest few sit
 # above its mean.
-_CAPS = {}
+
+
+class _Grains(list):
+    """A planet's grain records with their light caps and which are dense (see _caps), so the caps live exactly as
+    long as the grains."""
+    __slots__ = ("caps", "dense")
 
 
 def _spark(gid):
@@ -403,7 +406,7 @@ def _unboost(tone, base):
 def _spark_rows(gids, grains):
     """(row offset, factor) for each grain with a close neighbour in a slot the engine draws as a sparkle (gids are
     the grains' instances, in order): the factor takes the boost off (see _caps)."""
-    dense = _CAPS.get(id(grains), (None, None, [False] * len(grains)))[2]
+    dense = getattr(grains, "dense", None) or [False] * len(grains)
     return [(11 * i + 2, _unboost(g[5], g[6])) for i, (g, gid) in enumerate(zip(grains, gids))
             if dense[i] and _spark(gid)]
 
@@ -510,7 +513,7 @@ def _still(grains, mats):
     if key not in _STILL:
         if len(_STILL) > 256:
             _STILL.clear()
-        caps = _CAPS.get(id(grains), (None, [1.0] * len(grains), None))[1]
+        caps = getattr(grains, "caps", None) or [1.0] * len(grains)
         out = [[h, c] if h.__class__ is float else (h[0], h[1], h[2], h[3] * c) if h.__class__ is tuple else
                c if c.__class__ is list else h for h, c in zip(_held(grains, m1, mt), caps)]  # A list: the storm's.
         _STILL[key] = (grains, out)  # The grains held too, so their id is never reused while this lives.
@@ -1595,7 +1598,8 @@ class Familiars:
             b.name_a += max(-dt / NAME_OUT, min(dt / NAME_OUT, want - b.name_a))
             # Hovered, a cut name gives way to its detail, which starts with the whole name; while the detail finds no
             # clear place, the cut name stays.
-            want = 1.0 if self.hovered == b.tid and (b.shown != b.name or b.cut is not None) and b.told else 0.0
+            want = 1.0 if self.hovered == b.tid and (b.shown != b.name or b.cut is not None or b.fit is not None) and \
+                b.told else 0.0
             b.swap += max(-dt / 0.15, min(dt / 0.15, want - b.swap))
             want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
@@ -1733,7 +1737,8 @@ class Familiars:
                     out[q][0] += min(right, over - dp)
         for p, q in pairs:  # Still meeting: the left one is cut short of the right one.
             out[p][1] = max(0.0, min(out[p][1], out[q][0] - space - out[p][0]))
-        return {b: (x0, x0 + w) for b, (x0, w) in out.items()}
+        edge = st.box[0] - 24.0 if st.box is not None else 1e9  # A stretch closed past the edge: kept inside it.
+        return {b: (max(-edge, min(edge - w, x0)), max(-edge, min(edge - w, x0)) + w) for b, (x0, w) in out.items()}
 
     def _shown(self, name, full, wide):
         """(shown text, cut width): the whole name if it fits wide; else the whole words that fit, less any small
@@ -2200,7 +2205,7 @@ class Familiars:
         st = self.stage
         ns = st.name_scale
         x, y = b.last[0], b.last[1]
-        cut = b.shown != b.name or b.cut is not None
+        cut = b.shown != b.name or b.cut is not None or b.fit is not None
         top = y + b.low + NAME_GAP + (0.0 if cut else 16.0 * ns)  # A cut name's detail takes its place, whole.
         young = sum(1 for yg in b.young if yg.gone is None)
         meta = [w for w in (model_label(b.model), _ago(now - b.since, short=True),  # The model line.
@@ -2232,6 +2237,8 @@ class Familiars:
         own = "c" if abs(x) < lx else "r" if x < 0.0 else "l"
         anchors = [own] + [a for a in ("l", "r", "c") if a != own]
         n0, n1 = b.name_span(x)
+        nt = y + b.low + NAME_GAP  # Its own name, while it shows (a cut name gives way to its detail).
+        mine = [] if cut or b.name_a <= 0.01 else [(n0 - g, nt - g, n1 + g, nt + 14.0 * ns + g)]
 
         def spot(anchor):
             at = n1 if anchor == "r" else n0 if anchor == "l" else (n0 + n1) / 2.0
@@ -2322,7 +2329,9 @@ class Familiars:
         def fit(anchor, at, lines, top, slide=False):
             """The lines placed at anchor and at from top down, or None if one would leave the stage or meet any of
             others. Every line shares one alignment, slid inward together as far as the widest needs. slide: first
-            slid from at (an "l" start right, an "r" end left) past whatever it meets, at most DETAIL_WIDE / 2."""
+            slid from at (an "l" start right, an "r" end left) past whatever it meets, at most DETAIL_WIDE / 2, and
+            clear of its own name where that shows."""
+            obs = others + mine if slide else others  # Beside: its own name too, while it shows.
             sizes = [measure(line) for line in lines]
             most = max(sizes, default=0.0)
             if most > 2.0 * edge:
@@ -2331,7 +2340,7 @@ class Familiars:
                 return None  # Above the window's top, or below its foot (as grown for the rows under it).
             if slide:
                 foot = top + (len(lines) - 1) * 14.0 * ns + 13.0 * ns
-                hits = [(o[0] - 4.0, o[2] + 4.0) for o in others if top - 2.0 < o[3] and o[1] < foot]
+                hits = [(o[0] - 4.0, o[2] + 4.0) for o in obs if top - 2.0 < o[3] and o[1] < foot]
                 start = at
                 for _ in range(len(hits) + 1):  # Each pass clears at least one: a fixed end.
                     x0 = at if anchor == "l" else at - most
@@ -2348,7 +2357,7 @@ class Familiars:
                 left = at - w if anchor == "r" else at if anchor == "l" else at - w / 2.0
                 t = top + k * 14.0 * ns
                 box = (left - 4.0, t - 2.0, left + w + 4.0, t + 13.0 * ns)
-                if any(box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3] for o in others):
+                if any(box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3] for o in obs):
                     return None
                 placed.append((line, at, t + (4.0 * ns if anchor != "c" else 0.0)))
             return placed
