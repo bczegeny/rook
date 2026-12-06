@@ -989,6 +989,10 @@ _MAC_PLAYER_COMMAND = """function run(argv) {
 }"""
 
 
+# The bus of a Mac browser or video player that only the system play/pause key reaches, before its bundle id.
+MAC_KEY_BUS = "mac.app."
+
+
 _SESSION_LOCKED = "CGSSessionScreenIsLocked"  # Long used, but Apple does not document it.
 _SESSION_ON_CONSOLE = "kCGSSessionOnConsoleKey"  # The string behind Apple's kCGSessionOnConsoleKey.
 
@@ -1211,13 +1215,81 @@ class _Mac(_Linux):
             return False, f"{player[1]} is not running."
         return True, None
 
+    def _mac_other_output(self, timeout):
+        """Every app that plays sound now, from CoreAudio, as (object id, pid, bundle id) rows, without Rook. Rook
+        speaks from its own child process (speech.py), so a child of Rook is Rook too. A pid that ps cannot place
+        counts as silence, as a failed read does. None when CoreAudio cannot tell, and [] below macOS 14.2."""
+        rows = _mac_output_apps()
+        if rows is None:
+            return None
+        parents = _mac_pid_parents([pid for _, pid, _ in rows], timeout=timeout)
+        return [row for row in rows if parents.get(row[1]) not in (None, os.getpid())]
+
+    @staticmethod
+    def _key_name(bundle):
+        """The browser or video player a bundle id names, such as chrome or vlc, else None. Any part of the id counts,
+        since a browser can play from a helper process with its own id, such as com.google.Chrome.helper."""
+        from media import BROWSERS, VIDEO_PLAYERS
+        return next((part for part in bundle.lower().split(".") if part in BROWSERS | VIDEO_PLAYERS), None)
+
+    def _media_key(self, bundle, method, timeout):
+        """Press the system play/pause key for one browser or video player, through Rook.app's helper. The key is a
+        toggle that macOS sends to its own Now Playing app, which may be another app, so it goes only when the result
+        is clear: Pause when this app alone plays sound, Play when no app plays. Spotify or Music playing counts as
+        another app. A refused Accessibility grant is the helper's error, for this call only."""
+        import json
+        import subprocess
+        helper = os.environ.get("ROOK_MAC_HELPER")
+        if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
+            return False, "Media control is off."
+        if not helper:
+            return False, "The play/pause key needs Rook.app's helper."
+        heard = self._mac_other_output(timeout)
+        if heard is None:
+            return False, "Could not read which apps play sound."
+        apps = {bundle_id or f"pid {pid}" for _, pid, bundle_id in heard}
+        if apps not in {"Pause": [{bundle}], "Play": [set()], "PlayPause": [{bundle}, set()]}[method]:
+            if apps - {bundle}:
+                return False, "Another app plays sound, so the play/pause key could reach the wrong app."
+            return False, f"{bundle} is {'not playing' if method == 'Pause' else 'already playing'}."
+        try:
+            done = subprocess.run([helper, "--media-key", "play"], stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, timeout=timeout)
+            answer = json.loads(done.stdout.strip().splitlines()[-1])
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
+            return False, f"Could not run RookHelper: {error}"
+        if done.returncode == 0 and isinstance(answer, dict) and answer.get("ok") is True:
+            return True, None
+        error = answer.get("error") if isinstance(answer, dict) else None
+        return False, error if isinstance(error, str) and error else f"RookHelper exited with code {done.returncode}."
+
     def mpris_list(self, timeout=0.5):
         import time
         rows = self._mac_players(timeout) or {}
         self._player_pass.rows, self._player_pass.stale_at = rows, time.monotonic() + timeout
-        return [{"bus": bus, "pid": None, "process": name} for bus, name, bundle, _ in self._players if bundle in rows]
+        listed = [{"bus": bus, "pid": None, "process": name} for bus, name, bundle, _ in self._players
+                  if bundle in rows]
+        if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
+            return listed
+        # A browser or video player that plays sound now. The play/pause key is its only control.
+        keyed = {}
+        for _, pid, bundle in self._mac_other_output(timeout) or ():
+            if bundle and self._key_name(bundle):
+                keyed.setdefault(bundle, pid)
+        return listed + [{"bus": MAC_KEY_BUS + bundle, "pid": pid, "process": bundle} for bundle, pid in keyed.items()]
 
     def mpris_properties(self, bus_name, interface, timeout=0.5):
+        if bus_name.startswith(MAC_KEY_BUS):  # Playing while it plays sound, else Paused.
+            bundle = bus_name[len(MAC_KEY_BUS):]
+            name = self._key_name(bundle)
+            if name is None:
+                return {}
+            if interface == "org.mpris.MediaPlayer2":
+                return {"Identity": name.capitalize()}
+            heard = self._mac_other_output(timeout)
+            if heard is None:
+                return {}
+            return {"PlaybackStatus": "Playing" if any(row[2] == bundle for row in heard) else "Paused"}
         player = next((p for p in self._players if p[0] == bus_name), None)
         if player is None:
             return {}
@@ -1236,6 +1308,8 @@ class _Mac(_Linux):
     def mpris_call(self, bus_name, method, timeout=1.0):
         if method not in ("Pause", "Play", "PlayPause"):
             return False, f"Unsupported media method {method!r}."
+        if bus_name.startswith(MAC_KEY_BUS) and self._key_name(bus_name[len(MAC_KEY_BUS):]):
+            return self._media_key(bus_name[len(MAC_KEY_BUS):], method, timeout)
         player = next((p for p in self._players if p[0] == bus_name), None)
         if player is None:
             return False, NOT_YET
@@ -1257,12 +1331,8 @@ class _Mac(_Linux):
                    for _, name, bundle, index in self._players if (row := rows.get(bundle))]
         # A player read above is a stream already. One that could not be read (refused Automation, a failed event)
         # stays here as a fixed stream: audible, never ducked. None or below 14.2: other sound is unknown.
-        others = [row for row in _mac_output_apps() or () if row[2] not in rows]
-        # Rook speaks from its own child process (speech.py), so a child of Rook is Rook too. A pid that ps cannot
-        # place counts as silence, as a failed read does.
-        parents = _mac_pid_parents([pid for _, pid, _ in others], timeout=timeout)
-        for obj, pid, bundle in others:
-            if parents.get(pid) not in (None, os.getpid()):
+        for obj, pid, bundle in self._mac_other_output(timeout) or ():
+            if bundle not in rows:
                 streams.append({"index": obj, "corked": False, "mute": False, "volumes": [65536],
                                 "app": bundle or f"pid {pid}", "binary": "", "pid": pid, "media": "", "title": "",
                                 "node": "", "passive": False, "virtual": False, "fixed": True})
@@ -2230,10 +2300,10 @@ def _check():
         rt_dir.mkdir(mode=0o700)
         saved_env = {k: os.environ.get(k) for k in (
             "PATH", "XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY", "ROOK_AUDIO_OUT",
-            "ROOK_DISABLE_MEDIA")}
+            "ROOK_DISABLE_MEDIA", "ROOK_MAC_HELPER")}
         os.environ["PATH"] = f"{fake_bin}:{saved_env['PATH'] or ''}"
         os.environ["XDG_RUNTIME_DIR"] = str(rt_dir)
-        for k in ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY", "ROOK_DISABLE_MEDIA"):
+        for k in ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY", "ROOK_DISABLE_MEDIA", "ROOK_MAC_HELPER"):
             os.environ.pop(k, None)
         try:
             # Real desktop probes: without a live Hyprland socket or Wayland display they return False.
@@ -2413,7 +2483,9 @@ def _check():
             }
             assert mac.stage_command() is None
             os.environ["PATH"] = str(empty_bin)  # No osascript, not even a real one: a failed read.
-            assert mac.has_media() and mac.mpris_list() == [] and mac.sink_inputs() is None
+            # A real Mac may also list a browser that plays now, from its real CoreAudio list.
+            assert mac.has_media() and not [p for p in mac.mpris_list() if not p["bus"].startswith(MAC_KEY_BUS)]
+            assert mac.sink_inputs() is None
             os.environ["PATH"] = f"{fake_bin}:{saved_env['PATH'] or ''}"
             # Mac media: Spotify and Music through a stand-in osascript, other apps through a stand-in CoreAudio list.
             osa_state, osa_log = base / "osa.json", base / "osa.log"
@@ -2515,10 +2587,70 @@ def _check():
                 os.environ.pop("ROOK_DISABLE_MEDIA")
                 globals()["_mac_output_apps"] = lambda: []  # Below macOS 14.2: Spotify and Music only.
                 assert [s["index"] for s in mac.sink_inputs()] == [-1]
+
+                # The play/pause key, through a stand-in helper that logs each run and never posts a key.
+                key_log, key_reply = base / "key.log", base / "key.json"
+                fake_helper = fake_bin / "RookHelper"
+                fake_helper.write_text(
+                    f"#!{sys.executable}\nimport json, pathlib, sys\n"
+                    f"with pathlib.Path({str(key_log)!r}).open('a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    f"code, reply = json.loads(pathlib.Path({str(key_reply)!r}).read_text())\n"
+                    "print(json.dumps(reply)); sys.exit(code)\n")
+                fake_helper.chmod(0o755)
+                key_reply.write_text(json.dumps([0, {"ok": True}]))
+
+                def keys():
+                    runs = [json.loads(line) for line in key_log.read_text().splitlines()] if key_log.exists() else []
+                    key_log.unlink(missing_ok=True)
+                    return runs
+
+                heard = []  # What CoreAudio hears now. 609 is Rook's own voice, a child of Rook.
+                globals()["_mac_output_apps"] = lambda: list(heard)
+                globals()["_mac_pid_parents"] = lambda pids, timeout=0.4: {
+                    p: os.getpid() if p == 609 else 1 for p in pids}
+                chrome, game, voice = (90, 601, "com.google.Chrome.helper"), (91, 602, ""), (92, 609, "org.python")
+                key_bus, play_key = MAC_KEY_BUS + chrome[2], [["--media-key", "play"]]
+                osa(running={})
+                os.environ["ROOK_MAC_HELPER"] = str(fake_helper)
+                # One browser plays: it is a player. One key pauses it before speech, and one plays it after.
+                heard[:] = [chrome, voice]
+                assert mac.mpris_list() == [{"bus": key_bus, "pid": 601, "process": chrome[2]}]
+                assert mac.mpris_properties(key_bus, "org.mpris.MediaPlayer2") == {"Identity": "Chrome"}
+                assert mac.mpris_properties(key_bus, "org.mpris.MediaPlayer2.Player") == {"PlaybackStatus": "Playing"}
+                assert mac.mpris_call(key_bus, "Pause") == (True, None) and keys() == play_key
+                heard[:] = [voice]
+                assert mac.mpris_properties(key_bus, "org.mpris.MediaPlayer2.Player") == {"PlaybackStatus": "Paused"}
+                assert mac.mpris_call(key_bus, "Play") == (True, None) and keys() == play_key
+                # The owner played it again during the speech, or another app started: no key after.
+                for now in ([chrome], [game]):
+                    heard[:] = now
+                    assert mac.mpris_call(key_bus, "Play")[0] is False and keys() == [], now
+                # Two apps other than Spotify and Music play: no key, since it could reach either.
+                heard[:] = [chrome, game]
+                assert [p["process"] for p in mac.mpris_list()] == [chrome[2]]
+                assert mac.mpris_call(key_bus, "Pause")[0] is False and keys() == []
+                # Spotify plays with the browser: no key for the browser, which stays at full volume. Spotify ducks.
+                osa(running={"com.spotify.client": {"state": "playing", "volume": 80}})
+                heard[:] = [chrome, (79, 503, "com.spotify.client")]
+                assert [p["bus"] for p in mac.mpris_list()] == [spotify, key_bus]
+                assert mac.mpris_call(key_bus, "Pause")[0] is False and keys() == []
+                assert [(s["index"], s.get("fixed")) for s in mac.sink_inputs()] == [(-1, None), (90, True)]
+                # Accessibility refused: the helper says so, nothing pauses, and nothing raises.
+                osa(running={})
+                heard[:] = [chrome]
+                key_reply.write_text(json.dumps([1, {"error": "Accessibility is not allowed for Rook.app."}]))
+                assert mac.mpris_call(key_bus, "Pause") == (False, "Accessibility is not allowed for Rook.app.")
+                assert keys() == play_key
+                # No helper (outside Rook.app), or media control off: no key, and no player when off.
+                os.environ.pop("ROOK_MAC_HELPER")
+                assert mac.mpris_call(key_bus, "Pause")[0] is False and keys() == []
+                os.environ["ROOK_DISABLE_MEDIA"] = "1"
+                assert mac.mpris_list() == [] and mac.mpris_call(key_bus, "Pause")[0] is False and keys() == []
             finally:
                 globals()["_mac_output_apps"] = orig_out
                 globals()["_mac_pid_parents"] = orig_parents
                 os.environ.pop("ROOK_DISABLE_MEDIA", None)
+                os.environ.pop("ROOK_MAC_HELPER", None)
                 fake_osa.unlink()
             # The Mac lock read through a stand-in session: locked, unlocked, another user in front, no session, and a
             # failed load. Missing keys read as unlocked. Off a Mac the key time cannot be read.

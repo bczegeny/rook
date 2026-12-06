@@ -8238,7 +8238,9 @@ class Companion:
                         return
                     # A playing video pauses before Rook speaks. Music only ducks, after the speech is sent.
                     state = await self.media_attention()
-                    videos = [p for p in state["videos"] if p.get("can_pause", True)]
+                    # A Mac browser or video player cannot duck. The owner chose: its music pauses, as a video does.
+                    keyed = [p for p in state["music"] if p["bus"].startswith(_desk.MAC_KEY_BUS)]
+                    videos = [p for p in state["videos"] + keyed if p.get("can_pause", True)]
                     if videos and (paused := await self.pause_players(videos)):
                         self.hush_paused += paused
                         self.log("media_paused", reason="speech", players=[p["name"] for p in paused])

@@ -15390,6 +15390,11 @@ def check_media():
 
                 # 4u. A playing video pauses before ANY desk speech, and resumes after the speech and the listen window,
                 # only when Rook paused it and the owner left it alone. Urgent items and timers too. A call pauses nothing.
+                # A stand-in Mac helper logs each run and never posts a key: no Linux pass below may run it.
+                key_log, fake_key_helper = scratch / "media-key.log", bin_dir / "RookHelper"
+                fake_key_helper.write_text(f"#!/bin/sh\necho \"$*\" >> {str(key_log)!r}\necho '{{\"ok\": true}}'\n")
+                fake_key_helper.chmod(0o755)
+                os.environ["ROOK_MAC_HELPER"] = str(fake_key_helper)
                 sp_now = json.loads(sp_cfg.read_text())
                 sp_now["status"] = "Paused"
                 sp_cfg.write_text(json.dumps(sp_now))
@@ -15551,6 +15556,48 @@ def check_media():
                 if c.duck_task:
                     await c.duck_task
                 print("PROOF 4u call: no pause, no duck")
+
+                # 4u-mac. A Mac browser that plays sound has only the play/pause key, through the stand-in helper. Its
+                # music pauses as a video does: one key before the speech, one after. The Linux passes above ran none.
+                assert not key_log.exists(), "A Linux pass ran the Mac play/pause key!"
+                chrome_row = (90, 601, "com.google.Chrome.helper")
+                mac, heard_now = media._desk._Mac(), [chrome_row]
+
+                def mac_keys():
+                    runs = key_log.read_text().splitlines() if key_log.exists() else []
+                    key_log.unlink(missing_ok=True)
+                    return runs
+
+                saved_mac = (media._desk.mpris_list, media._desk.mpris_properties, media._desk.mpris_call,
+                             media._desk.sink_inputs, media._desk._mac_output_apps, media._desk._mac_pid_parents)
+                media._desk.mpris_list, media._desk.mpris_properties, media._desk.mpris_call = (
+                    mac.mpris_list, mac.mpris_properties, mac.mpris_call)
+                media._desk.sink_inputs = mac.sink_inputs  # No osascript here: Spotify and Music are absent.
+                media._desk._mac_output_apps = lambda: list(heard_now)
+                media._desk._mac_pid_parents = lambda pids, timeout=0.4: {pid: 1 for pid in pids}
+                try:
+                    rows.clear()
+                    c.say("A browser plays under this answer.")
+                    await c.duck_task
+                    assert mac_keys() == ["--media-key play"], "No key before the speech!"
+                    assert any(ev == "media_paused" and f.get("players") == ["Chrome"] for ev, f in rows), rows
+                    heard_now.clear()  # The key paused it.
+                    await end_exchange()
+                    assert mac_keys() == ["--media-key play"], "No key after the speech!"
+                    assert any(ev == "media_resumed" and f.get("players") == ["Chrome"] for ev, f in rows), rows
+                    # The owner plays it again during the speech: Rook sends no second key.
+                    heard_now[:] = [chrome_row]
+                    c.say(f"{OWNER_START} plays the browser during this.")
+                    await c.duck_task
+                    assert mac_keys() == ["--media-key play"]
+                    heard_now[:] = [chrome_row]  # Paused by the key, then played by the owner.
+                    await end_exchange()
+                    assert mac_keys() == [], f"Rook pressed the key on a browser {OWNER} played!"
+                    print("PROOF 4u-mac browser paused by one key before speech and played by one after")
+                finally:
+                    (media._desk.mpris_list, media._desk.mpris_properties, media._desk.mpris_call,
+                     media._desk.sink_inputs, media._desk._mac_output_apps, media._desk._mac_pid_parents) = saved_mac
+                    os.environ.pop("ROOK_MAC_HELPER", None)
 
                 # 4v. The listen window: skipped while music plays (ducked to 25 percent is still audible), and open
                 # while the video Rook paused stays paused. A stand-in recorder never opens a microphone.

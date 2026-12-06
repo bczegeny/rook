@@ -911,6 +911,15 @@ def onboard_scan(as_tool=None):
         f"restarts Rook. Say: \"{monthly.strip()}\"" if desk.IS_MAC else
         "Rook cannot take screenshots on this system yet. Say: \"On this computer I can't see your screen yet, so I "
         "work from your words. I send nothing to the people who made me.\" Give --screenshots on."))
+    if desk.IS_MAC:  # The play/pause key pauses a browser or video player while Rook speaks. It needs no restart.
+        print("Play/pause key: " + (
+            "Rook can pause a browser or video player while it speaks, and play it again after."
+            if access is not None and access.get("accessibility") is True else
+            "Rook cannot read its Accessibility permission from here. Run relay.py mac-access to read it."
+            if access is None else
+            "Rook needs macOS's Accessibility permission to pause a browser or video player while it speaks, and it is "
+            "not on. Run relay.py mac-access ask accessibility, and tell the person: \"Click Open System Settings, and "
+            "turn on Rook in Accessibility.\" Then run relay.py mac-access wait accessibility."))
     tidy, claude = agent in TIDY_AGENTS, bool(shutil.which("claude"))
     print("Memory: " + ("the shared memory system is installed here." if memory.is_shared() else
                         "Rook's own memory. " + ("Its nightly tidy runs with this agent." if tidy else
