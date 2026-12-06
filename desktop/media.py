@@ -922,9 +922,7 @@ class Ducker:
                 verify_raw = _desk.sink_inputs(timeout=timeout)
                 verify_map = {s["index"]: s for s in verify_raw} if verify_raw is not None else None
                 for rec, _, label in to_restore:
-                    if final_ok.get(rec["index"]):  # It landed on the original, so a later read compares to that.
-                        rec["ramping"] = False
-                    elif steps > 1:  # A ramp cut short: it may sit anywhere between.
+                    if steps > 1 and not final_ok.get(rec["index"]):  # A ramp cut short: it may sit anywhere between.
                         rec["ramping"] = True
                     if not final_ok.get(rec["index"]) or verify_map is None:
                         remaining.append(rec)

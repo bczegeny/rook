@@ -889,13 +889,16 @@ static int runMediaKey(const char *key) {
         emitJSON(@{@"error": @"Accessibility is not allowed for Rook.app."});
         return 1;
     }
-    NSEvent *down = playKeyEvent(NX_KEYDOWN), *up = playKeyEvent(NX_KEYUP);
-    if (!down.CGEvent || !up.CGEvent) {  // Both exist before either is posted, so a key never stays down.
+    // Each NSEvent owns its CGEvent, so both live until the end of this function.
+    NS_VALID_UNTIL_END_OF_SCOPE NSEvent *down = playKeyEvent(NX_KEYDOWN);
+    NS_VALID_UNTIL_END_OF_SCOPE NSEvent *up = playKeyEvent(NX_KEYUP);
+    CGEventRef downEvent = down.CGEvent, upEvent = up.CGEvent;
+    if (!downEvent || !upEvent) {  // Both exist before either is posted, so a key never stays down.
         emitJSON(@{@"error": @"The play/pause key event could not be made."});
         return 1;
     }
-    CGEventPost(kCGHIDEventTap, down.CGEvent);
-    CGEventPost(kCGHIDEventTap, up.CGEvent);
+    CGEventPost(kCGHIDEventTap, downEvent);
+    CGEventPost(kCGHIDEventTap, upEvent);
     emitJSON(@{@"ok": @YES});
     return 0;
 }

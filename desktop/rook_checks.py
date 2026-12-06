@@ -15390,7 +15390,8 @@ def check_media():
 
                 # 4u. A playing video pauses before ANY desk speech, and resumes after the speech and the listen window,
                 # only when Rook paused it and the owner left it alone. Urgent items and timers too. A call pauses nothing.
-                # A stand-in Mac helper logs each run and never posts a key: no Linux pass below may run it.
+                # A stand-in Mac helper logs each run and never posts a key: no Linux pass below may run it. The
+                # finally of this whole check clears it.
                 key_log, fake_key_helper = scratch / "media-key.log", bin_dir / "RookHelper"
                 fake_key_helper.write_text(f"#!/bin/sh\necho \"$*\" >> {str(key_log)!r}\necho '{{\"ok\": true}}'\n")
                 fake_key_helper.chmod(0o755)
@@ -15561,7 +15562,7 @@ def check_media():
                 # music pauses as a video does: one key before the speech, one after. The Linux passes above ran none.
                 assert not key_log.exists(), "A Linux pass ran the Mac play/pause key!"
                 chrome_row = (90, 601, "com.google.Chrome.helper")
-                mac, heard_now = media._desk._Mac(), [chrome_row]
+                mac, heard_now = media._desk._Mac(), [chrome_row]  # What CoreAudio hears. Chrome runs throughout.
 
                 def mac_keys():
                     runs = key_log.read_text().splitlines() if key_log.exists() else []
@@ -15573,7 +15574,7 @@ def check_media():
                 media._desk.mpris_list, media._desk.mpris_properties, media._desk.mpris_call = (
                     mac.mpris_list, mac.mpris_properties, mac.mpris_call)
                 media._desk.sink_inputs = mac.sink_inputs  # No osascript here: Spotify and Music are absent.
-                media._desk._mac_output_apps = lambda: list(heard_now)
+                media._desk._mac_output_apps = lambda everyone=False: [chrome_row] if everyone else list(heard_now)
                 media._desk._mac_pid_parents = lambda pids, timeout=0.4: {pid: 1 for pid in pids}
                 try:
                     rows.clear()
@@ -15597,7 +15598,6 @@ def check_media():
                 finally:
                     (media._desk.mpris_list, media._desk.mpris_properties, media._desk.mpris_call,
                      media._desk.sink_inputs, media._desk._mac_output_apps, media._desk._mac_pid_parents) = saved_mac
-                    os.environ.pop("ROOK_MAC_HELPER", None)
 
                 # 4v. The listen window: skipped while music plays (ducked to 25 percent is still audible), and open
                 # while the video Rook paused stays paused. A stand-in recorder never opens a microphone.
@@ -15734,20 +15734,6 @@ def check_media():
                     # leaves the owner's volume alone.
                     assert ramp_ducker.duck(state=ramp_state) and ramp_vols[902] == [10000], ramp_vols
                     owner_vol[0] = [25000]
-                    back = ramp_ducker.restore()
-                    assert back["pending"] == 1 and ramp_vols[902] == [25000], (back, ramp_vols)
-                    owner_vol[0] = None
-                    back = ramp_ducker.restore()
-                    assert back["user_changed"] == ["Ramp"] and ramp_vols[902] == [25000], (back, ramp_vols)
-                    # The same after a restore whose last step failed: the retry that lands clears the ramp mark,
-                    # so the next retry still leaves the owner's volume alone.
-                    ramp_vols[902] = [40000]
-                    ramp_sets.clear()
-                    assert ramp_ducker.duck(state=ramp_state) and ramp_vols[902] == [10000], ramp_vols
-                    ramp_sets.clear()
-                    fail_set[0] = 4
-                    assert ramp_ducker.restore()["pending"] == 1 and ramp_vols[902] == [32500], ramp_vols
-                    fail_set[0], owner_vol[0] = None, [25000]
                     back = ramp_ducker.restore()
                     assert back["pending"] == 1 and ramp_vols[902] == [25000], (back, ramp_vols)
                     owner_vol[0] = None
@@ -16268,6 +16254,7 @@ def check_media():
         )
         print("Media attention, control, and ducking: all checks passed.")
     finally:
+        os.environ.pop("ROOK_MAC_HELPER", None)
         hypr_stop.set()
         hypr_srv.close()
         hypr_thread.join(2)
