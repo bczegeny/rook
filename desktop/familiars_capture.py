@@ -8,6 +8,7 @@ Run from the repo root, under scripts/capped with scratch XDG folders and no dis
   /usr/bin/python desktop/familiars_capture.py orrery OUT [T ...] the 8 s six-thread companion clip
   /usr/bin/python desktop/familiars_capture.py sheet OUT         the still sheet: families at 1:1 and 4x, 3, 6, 10
 """
+import copy
 import ctypes
 import json
 import math
@@ -1170,6 +1171,17 @@ def check(timed=True):
                   f"least gap to the loop or the hint {w['loop']:.1f} px; between names {w['names']:.1f} px; "
                   f"pulled in {w['pull']:.1f} px more than with short names")
             ok &= w["unnamed"] == 0 and w["over"] <= 0.01 and w["loop"] > 0.0 and w["names"] > 0.0 and w["pull"] <= 0.5
+    st = copy.deepcopy(fm.OVERLAY)  # A fresh main overlay: none of its seats solved yet.
+    st._seats, st._boxes, st._rows, st._bottoms, st._under, st._next_rank = [], [], [], [], None, 0
+    began = time.perf_counter()
+    for k in range(500):
+        st.seat(k)
+    took, began = time.perf_counter() - began, time.perf_counter()
+    st.seat(500)
+    last = time.perf_counter() - began
+    print(f"seats: 500 on the main overlay solved in {took:.2f} s, the 501st in {1000 * last:.1f} ms; rows go "
+          f"{max(y for _, y in st._seats):.0f} px under the loop")
+    ok &= took < 20.0 and last < 0.5
     gap, leak = birth_room()
     print(f"birth round the loop: least gap from the new body to the loop's box {gap:.0f} px (20); its name shows "
           f"{leak:.2f} at most while it meets the loop or the hint (0)")

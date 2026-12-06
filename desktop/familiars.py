@@ -458,6 +458,7 @@ class Stage:
         self.name_room = name_room  # The widest a name draws, in px: a wider one is cut there (see Familiars._cut).
         self._boxes, self._rows = [], []  # The seats' boxes so far: bodies and names, and asking rows.
         self._bottoms, self._under = [], None  # Each seat's lowest point (its name's foot), and the rows' top.
+        self._next_rank = 0  # The first row under the window that may still have room.
 
     def seat(self, k):
         """The k-th seat (x, y) about the loop's centre on a ring stage. Rings fill inside out: (radius, seats) each,
@@ -501,9 +502,10 @@ class Stage:
             return None
 
         best = None
-        # Out from the ring's radius, 4 px at a time, near its own angle; then at any angle.
+        # Out from the ring's radius, 4 px at a time, near its own angle; then at any angle. Once rows have started
+        # under the window, the rings are full: no ring search.
         for turns in ((0, 3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18, 21, -21),
-                      [t * s for t in range(0, 93, 3) for s in (1, -1)]):
+                      [t * s for t in range(0, 93, 3) for s in (1, -1)]) if self._under is None else ():
             for step in range(100):
                 r = radius + 4.0 * step
                 for turn in turns:
@@ -528,14 +530,17 @@ class Stage:
             if self._under is None:  # The rows start under the lowest seat the window holds.
                 self._under = max(b[3] for b in self._boxes) + 8.0
             first = self._under - group[1]
-            for n in range(400):
-                rank, j = divmod(n, 8)
-                x = 4.0 - x0 + (j + 0.5 * (rank % 2)) * col
-                y = first + rank * pitch
-                got = fits(x, y, below=True) if x + x1 <= hw - EDGE_CLEAR else None
-                if got:
-                    best = (x, y) + got
-                    break
+            rank = self._next_rank  # Rows before it are full. A row's first column always fits the window's width.
+            while best is None:
+                j = 0
+                while best is None and (x := 4.0 - x0 + (j + 0.5 * (rank % 2)) * col) + x1 <= hw - EDGE_CLEAR:
+                    got = fits(x, first + rank * pitch, below=True)
+                    if got:
+                        best = (x, first + rank * pitch) + got
+                    j += 1
+                if best is None:
+                    rank += 1
+            self._next_rank = rank
         self._boxes = self._boxes + best[2]
         self._rows += best[3]
         self._bottoms += [best[1] + low] * 2
