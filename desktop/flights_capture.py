@@ -638,7 +638,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -1055,6 +1055,44 @@ def check_give_way():
     feed(sc, {"send": [{"id": "k0", "name": NAMES[0], "flight": "oak/t0", "outcome": "pending"}]}, clock.t)
     run(1.0)
     assert sc.dispatch.rest_anchor and sc.dispatch_active(clock.t) and not sc.flights.visible(), "a send fan"
+
+
+def check_land_again():
+    """A flight that works again and lands again while its body still pours in keeps its landed line, on both
+    surfaces; one first seen landed with no finished time gets its line too."""
+    for staged in (True, False):
+        sc, clock, run = live(staged=staged)
+        if not staged:
+            opened(sc, clock, run)
+        flock, fid = sc.flights.flock, flight(0)["id"]
+        feed(sc, {"flights": [flight(0, state="landed"), flight(1)]}, clock.t)
+        run(0.2)
+        feed(sc, {"flights": [flight(0), flight(1)]}, clock.t)  # Working again: its body keeps unwinding.
+        run(0.8)
+        assert fid not in flock.landed and flock.bodies[fid].finish_at is not None, "its line went, its body pours in"
+        feed(sc, {"flights": [flight(0, state="landed"), flight(1)]}, clock.t)
+        run(4.0)
+        assert fid not in flock.bodies and fid in flock.landed, f"landed again: its line stays (staged={staged})"
+        feed(sc, {"flights": [flight(0, state="landed"), flight(1), dict(flight(2, state="landed"), finished=None)]},
+             clock.t)
+        assert flight(2)["id"] in flock.landed, "first seen landed, with no finished time"
+
+
+def check_give_way_hover():
+    """On the stage a give-way shorter than the fade still ends the hover: the cut name is lit again, no detail."""
+    sc, clock, run = live(ids=(), staged=True)
+    feed(sc, {"flights": [dict(flight(0), name=NAMES[0] + " and its installer suites"), flight(1)]}, clock.t)
+    run(2.0)
+    fl = sc.flights
+    point(sc, clock.t, tid=flight(0)["id"])
+    run(0.6)
+    assert fl.flock.hovered == flight(0)["id"] and not [s for s in fl.spots if s[7] == "name" and s[8] is not None]
+    sc.flights_panel = True
+    run(0.1)
+    sc.flights_panel = False
+    run(1.0)
+    assert fl.visible() and fl.flock.hovered is None, "the give-way ends the hover"
+    assert [s for s in fl.spots if s[7] == "name" and s[8] is not None] and not fl.flock.details(clock.t), "lit again"
 
 
 def check_faults():

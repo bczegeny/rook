@@ -1905,6 +1905,18 @@ REVEAL_GRAINS = (6, 90)  # Grains per letter, and at most per word.
 _TYPE_GEOMETRY = {}
 
 
+def _type_layout(text, font, spacing):
+    """text set in font, its letters spaced by spacing px, as _word_sprite draws it."""
+    layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
+    layout.set_font_description(font)
+    if spacing:
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_letter_spacing_new(int(spacing * Pango.SCALE)))
+        layout.set_attributes(attrs)
+    layout.set_text(_safe_utf8(text), -1)
+    return layout
+
+
 def _type_geometry(text, font, spacing):
     """Where a _word_sprite's letters sit inside it, in the sprite's logical pixels: their ink box (x, y, w, h) and up
     REVEAL_GRAINS homes, on stroke pixels well inside the letters; then the sprite's own width and height.
@@ -1913,13 +1925,7 @@ def _type_geometry(text, font, spacing):
     if key not in _TYPE_GEOMETRY:
         while len(_TYPE_GEOMETRY) > 64:  # The oldest goes, so what is on screen stays.
             del _TYPE_GEOMETRY[next(iter(_TYPE_GEOMETRY))]
-        layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
-        layout.set_font_description(font)
-        if spacing:
-            attrs = Pango.AttrList()
-            attrs.insert(Pango.attr_letter_spacing_new(int(spacing * Pango.SCALE)))
-            layout.set_attributes(attrs)
-        layout.set_text(_safe_utf8(text), -1)
+        layout = _type_layout(text, font, spacing)
         ink, logical = layout.get_pixel_extents()
         ox, oy, s = 14 - logical.x, 14 - logical.y, 2  # 14 is _word_sprite's pad; sampled at twice the size.
         x0, y0 = ox + ink.x - 1, oy + ink.y - 1
@@ -5120,6 +5126,7 @@ class FlightsState:
         self.measured = False  # Every name measured: unseen, names are measured only once the view first shows.
         self.last = None
         self._geometry = {}
+        self._widths = {}  # Ink widths for the model's measures (see width).
 
     # ---- the model ----
     def _stage(self, hovered):
@@ -5132,9 +5139,8 @@ class FlightsState:
             stage = stage or self._stage(False)
             grow = stage.name_scale
             self.flock = familiars.Familiars(
-                stage, measure=lambda name: self.geometry(_cased(name, "name"), grow, "name")[0][2] if self.measured
-                else 0.0,
-                measure_label=lambda text: self.geometry(_cased(text, "label"), grow, "label")[0][2])
+                stage, measure=lambda name: self.width(_cased(name, "name"), grow, "name") if self.measured else 0.0,
+                measure_label=lambda text: self.width(_cased(text, "label"), grow, "label"))
         return self.flock
 
     def _rebuild(self, now, stage):
@@ -5180,8 +5186,9 @@ class FlightsState:
             if f["state"] == "landed":
                 if b is not None and b.finish_at is None:
                     self._finish(fid, now, scene)
-                elif b is None and fid not in self.known and f["finished"]:  # Landed before this overlay saw it.
-                    flock.land(fid, f["name"], now - max(0.0, time.time() - f["finished"]))
+                elif fid not in flock.landed:  # Landed unseen, or again while its body still pours in: its line.
+                    flock.land(fid, f["name"], b.finish_at + familiars.UNWIND + familiars.FLIGHT if b is not None else
+                               now - max(0.0, time.time() - f["finished"]) if f["finished"] else now)
                 elif fid in flock.landed and (flock.landed[fid].name != f["name"] or flock.landed[fid].gone is not None):
                     # Renamed, or back while its line fades: its one line follows, shown.
                     flock.land(fid, f["name"], flock.landed[fid].at)
@@ -5240,7 +5247,7 @@ class FlightsState:
             row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
             return b
         b = self._add(f, now)
-        x, y = self.flock.stage.at(b.seat)[:2]
+        x, y = b.xy if self.flock.stage.rings else self.flock.stage.at(b.seat)[:2]
         lx, ly = familiars.loop_point(self.flock, x, y)
         d = math.hypot(lx, ly) or 1.0
         b.origin, b.back = (lx, ly), (-lx / d, -ly / d)  # It streams out of the loop, its trail toward the crossing.
@@ -5338,6 +5345,7 @@ class FlightsState:
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
         if not give or scene.flights_hidden:
             self.hover_on, self.hover_until = False, -math.inf  # Giving way, or hidden: no leave may follow.
+            self.flock.hover(None)  # Nor may its body stay hovered once the give-way ends.
 
         def ease(p, on, up, down):
             return min(1.0, p + dt / up) if on else max(0.0, p - dt / down)
@@ -5420,6 +5428,18 @@ class FlightsState:
                 LABEL_FONT, LABEL_SPACING)
             self._geometry[key] = _type_geometry(text, _grown(font, grow), spacing * grow)
         return self._geometry[key]
+
+    def width(self, text, grow, kind="name"):
+        """A line's ink width, as geometry's, from its Pango layout alone: the model measures many pieces, and only
+        the lines it shows need geometry's letter scan."""
+        key = (text, grow, kind, _flight_font())
+        if key not in self._widths:
+            while len(self._widths) > 256:  # The oldest goes: a width is measured again if it is asked for again.
+                del self._widths[next(iter(self._widths))]
+            font, spacing = (LETTERING[kind]["font"], LETTERING[kind]["spacing"]) if LETTERING else (
+                LABEL_FONT, LABEL_SPACING)
+            self._widths[key] = _type_layout(text, _grown(font, grow), spacing * grow).get_pixel_extents()[0].width
+        return self._widths[key]
 
     @staticmethod
     def corner(geometry, x, top, anchor):
@@ -14399,7 +14419,7 @@ class Overlay(Gtk.Application):
         except Exception as error:
             self.scene.flights_fault("size", error)
             return 0
-        room = int(self.bounds[3] - self.top) if self.bounds is not None and self.top is not None else 1440
+        room = int(self.bounds[1] + self.bounds[3] - self.top) if self.bounds is not None and self.top is not None else 1440
         return max(0, min(grow, room - self.scene.lift - ORB_H))
 
     def _size_canvas(self, now):
