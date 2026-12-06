@@ -1084,10 +1084,10 @@ def check_grow_bounded():
         return
     sc, clock, run = live((0, 1))
     feed(sc, {"flights": roster(range(500))}, clock.t)
-    point(sc, clock.t, on_loop=True)
-    run(0.5)
+    opened(sc, clock, run)
+    assert sc.flights is not None and not sc.flights_faulted and len(sc.flights.flock.bodies) == 500, "500 threads"
     stub = types.SimpleNamespace(scene=sc, bounds=(0, 0, 2560, 1440), top=8)
-    grow = ov.Overlay._flights_grow(stub) if sc.flights is not None else 0
+    grow = ov.Overlay._flights_grow(stub)
     assert sc.lift + ov.ORB_H + grow <= 1440 - 8, grow
 
 
