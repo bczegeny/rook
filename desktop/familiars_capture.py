@@ -999,12 +999,12 @@ def p1_strip(out):
     scene = [(-LIFE_PRE, {"state": "ready"}), (S - 0.1, {"state": "thinking"}), (S, {"activity": "t3_thread_send"}),
              (S + 0.05, {"send": [{"id": "new", "name": TITLES[6]}]}),
              (0.9, {"send": [{"id": "new", "outcome": "landed"}]}), (1.0, {"state": "ready"}),
-             (1.7, {"state": "thinking"}), (1.8, {"activity": "t3_thread_send"}),
-              (1.85, {"send": [{"id": "f1", "name": "Docs Pass"}, {"id": "f2", "name": "Voice Takes"}]}),
+             (2.6, {"state": "thinking"}), (2.7, {"activity": "t3_thread_send"}),
+              (2.75, {"send": [{"id": "f1", "name": "Docs Pass"}, {"id": "f2", "name": "Voice Takes"}]}),
               (5.3, {"send": [{"id": "f1", "outcome": "landed"}, {"id": "f2", "outcome": "landed"}]}),
               (5.4, {"state": "ready"})]
     scene.sort(key=lambda s: s[0])
-    events = [(0.52, "birth", "new", TITLES[6], "opus"), (4.3, "pulse", SHEET_IDS[1]), (6.6, "ask", SHEET_IDS[3]),
+    events = [(0.52, "birth", "new", TITLES[6], "opus"), (3.4, "pulse", SHEET_IDS[1]), (6.6, "ask", SHEET_IDS[3]),
               (10.4, "answered", SHEET_IDS[3]), (10.8, "finish", SHEET_IDS[2])]
     length, pre = 12.6, LIFE_PRE
     sc.spring_back = lambda: cam.gl.read_springs(sc)
@@ -1025,22 +1025,32 @@ def p1_strip(out):
         image = cam.frame(sc, flock, t + pre, extra_names=[HINT])
         if step >= 0 and step % (FPS // 6) == 0:
             image.write_to_png(os.path.join(out, f"strip-{t:05.2f}.png"))
-            shots.append((t, image))
+            asker = flock.bodies[SHEET_IDS[3]].last
+            shots.append((t, image, (MAIN_W / 2 + asker[0], MAIN_LOOP + asker[1])))
     cam.close()
     parts = [("birth", "A send becomes a planet: it condenses at its seat, its name once it has", 0.0, 2.5),
              ("pulse-fan", "A second send fans out (curved strands, lettered) while a seated planet pulses to the "
-              "loop (one straight packet)", 3.5, 5.0),
-             ("shimmer", "The pulse lands and the shimmer runs both ways round the loop (the loop at 3x below)", 4.5,
-              6.0),
+              "loop (one straight packet)", 3.0, 4.3),
+             ("shimmer", "The pulse lands and the shimmer runs both ways round the loop (the loop at 3x below)", 3.7,
+              5.2),
              ("ask", "One asks: a pulse, then its spin and moonlets stop and its limb and bands breathe; the others "
               "settle to 0.8; answered at 10.4 s", 6.5, 10.6),
              ("land", "One lands: a pulse, then it thins into dust at its seat", 10.8, 12.6)]
     for key, text, t0, t1 in parts:
-        imgs = [img for t, img in shots if t0 - 1e-6 <= t <= t1 + 1e-6]
+        imgs = [img for t, img, _ in shots if t0 - 1e-6 <= t <= t1 + 1e-6]
+        spots = [at for t, _, at in shots if t0 - 1e-6 <= t <= t1 + 1e-6]
         for img in imgs:
             img.set_device_scale(1.0, 1.0)
         panels = [(f"{text} ({t0:.1f} to {t1:.1f} s, every 1/6 s)",
                    _tiles([_crop(img, MAIN_W / 2, 150, 440, 1) for img in imgs], 5, 8))]
+        if key == "pulse-fan":
+            panels.append(("The same frames at 2x about the loop", _tiles([_crop(img, MAIN_W / 2, MAIN_LOOP + 30, 220, 2)
+                                                                            for img in imgs], 5, 8)))
+        if key == "ask":
+            panels.append(("The asking planet at 3x", _tiles([_crop(img, x, y, 90, 3) for img, (x, y) in
+                                                              zip(imgs, spots)], 5, 8)))
+            panels.append(("Its pulse lands and the loop shimmers, the loop at 3x (6.5 to 7.8 s)", _tiles(
+                [_crop(img, MAIN_W / 2, MAIN_LOOP, 146, 3) for img in imgs[:9]], 5, 8)))
         if key == "shimmer":
             panels.append(("The same frames, the loop at 3x", _tiles([_crop(img, MAIN_W / 2, MAIN_LOOP, 146, 3)
                                                                        for img in imgs], 5, 8)))
