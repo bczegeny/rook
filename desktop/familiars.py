@@ -889,7 +889,13 @@ class Body:
         """Where its name draws (left, right) under its body at x: centred, or slid to stay inside its room's stretch
         (24 px inside the stage's edge, and clear of the loop and its neighbours on an orbit)."""
         lo, hi = self.span
-        x0 = max(lo, min(hi - 2.0 * self.half, x - self.half))
+        if hi - lo < 2.0 * self.half:  # Its stretch is narrower than its name for now: centred, inside the stage.
+            x0 = (x if self.stage.rings else (lo + hi) / 2.0) - self.half
+        else:
+            x0 = max(lo, min(hi - 2.0 * self.half, x - self.half))
+        if self.stage.box is not None:
+            edge = self.stage.box[0] - 24.0
+            x0 = max(-edge, min(edge - 2.0 * self.half, x0))
         return x0, x0 + 2.0 * self.half
 
     def size(self, z, unfurl=1.0):
@@ -1136,6 +1142,8 @@ class Familiars:
 
     def finish(self, tid, at):
         b = self.bodies[tid]
+        if self.hovered == tid:  # A finishing body is no longer pointed at: its detail goes.
+            self.hovered = None
         live = [y for y in b.young if y.gone is None]
         for k, y in enumerate(live):
             y.gone = at + 0.12 * k
@@ -1340,7 +1348,8 @@ class Familiars:
         if key != self._rooms_key:
             self._rooms_key = key
             self._rooms(full)
-        spans = self._stretches({b: (b.last[0], b.last[1], b.last[3]) for b in self.bodies.values() if b.last})
+        spans = self._stretches({b: (b.last[0], b.last[1], b.last[3]) for b in self.bodies.values() if b.last},
+                                seated=True)
         for b in self.bodies.values():
             b.span = spans.get(b, (-edge, edge))
             key = (b.name, round(b.room_w), round(full[b], 1))
@@ -1381,7 +1390,7 @@ class Familiars:
         for b in live:
             b.room_w = min(st.name_room, max(NAME_FLOOR, narrowest.get(b, st.name_room)))
 
-    def _stretches(self, at):
+    def _stretches(self, at, seated=False):
         """Where each body's name may draw, (left, right), with the bodies at at ({body: (x, y, size)}): 24 px inside
         the stage's edge. A neighbour whose name shares the row splits the gap, keeping NAME_SPACE between their inks:
         each keeps half, or all a shorter name does not need. On the main overlay, whose seats are solved to hold
@@ -1403,15 +1412,18 @@ class Familiars:
                 if o is b:
                     continue
                 dx, right = abs(ox - x), ox >= x
-                if abs(oy + extent(o.plan)[2] * osize + NAME_GAP - top) < 14.0 * ns + 8.0:  # Its name shares the row.
-                    cut = min(max(dx / 2.0, dx - space / 2.0 - room(o)), room(b) + space / 2.0) - space / 2.0
+                if (not seated or o.finish_at is None and o.name_a > 0.01) and abs(
+                        oy + extent(o.plan)[2] * osize + NAME_GAP - top) < 14.0 * ns + 8.0:  # Its shown name shares the row.
+                    cut = max(0.0, min(max(dx / 2.0, dx - space / 2.0 - room(o)), room(b) + space / 2.0) - space / 2.0)
                     lo, hi = (lo, min(hi, x + cut)) if right else (max(lo, x - cut), hi)
-                r = reach(o.plan) * osize
-                if not st.rings and oy - r < top + 14.0 * ns + 8.0 and top - 8.0 < oy + r:  # Its body crosses.
-                    lo, hi = (lo, min(hi, ox - r - 8.0)) if right else (max(lo, ox + r + 8.0), hi)
+                if not st.rings:
+                    r = reach(o.plan) * osize
+                    if oy - r < top + 14.0 * ns + 8.0 and top - 8.0 < oy + r:  # Its body crosses the row.
+                        lo, hi = (lo, min(hi, ox - r - 8.0)) if right else (max(lo, ox + r + 8.0), hi)
             if st.rings:  # Centred: the room is twice the nearer end.
-                lo, hi = x - min(x - lo, hi - x), x + min(x - lo, hi - x)
-            out[b] = (lo, hi)
+                d = max(0.0, min(x - lo, hi - x))
+                lo, hi = x - d, x + d
+            out[b] = (lo, hi) if lo <= hi else ((lo + hi) / 2.0,) * 2
         return out
 
     def _shown(self, name, full, wide):
@@ -1462,9 +1474,16 @@ class Familiars:
         lx, ly = LOOP_BOX
         pad = LOOP_CLEAR + reach(b.plan) * (stands_px(1) / extent(b.plan)[5] if st.stands else st.size)
         others = [o for o in self.bodies.values() if o is not b]
+        b.route = None
+        if len(others) > 30:  # ponytail: past 30 others, no search; it travels gathered (a search costs ~150 ms).
+            return
         ahead = [b.born - now + a for a in [0.0, 0.5] + [0.95 + 0.1 * k for k in range(18)]]  # From its birth.
         seen = {a: [box for o in others for x, y, z, u, _ in [o.way(now, a)] for box in o.room(x, y, o.size(z, u))]
                 for a in ahead}
+        x, y, z, u, _ = b.way(now, ahead[-1])
+        r = reach(b.plan) * b.size(z, u)
+        if any(_gap((x - r, y - r, x + r, y + r), o) < 8.0 for o in seen[ahead[-1]]):
+            return  # Its seat itself is not clear yet: no way in is, so it travels gathered.
         (px, py), (qx, qy) = b.origin, b.home(now, 2.7)[:2]
         mx, my = (px + qx) / 2.0, (py + qy) / 2.0
         curves = sorted(((mx + dx, my + dy) for dx in range(-240, 241, 40) for dy in range(-40, 241, 40)),
@@ -1502,6 +1521,8 @@ class Familiars:
         return z < 0.0 and abs(x) < 70.0 + r and abs(y - self.loop_y) < 32.0 + r
 
     def _drop(self, b):
+        if self.hovered == b.tid:
+            self.hovered = None
         self._respace(self.last_t or 0.0, without=b)
         self.pool.free(b.slot)
         for y in b.young:
@@ -1912,7 +1933,7 @@ class Familiars:
             if b.name_at is None:
                 continue
             reveal = now - b.name_at
-            a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a * (1.0 - b.swap)
+            a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a * max(0.0, 1.0 - 2.0 * b.swap)  # Out, then the detail in.
             a *= NAME_LIGHT + (1.0 - NAME_LIGHT) * (self.hover_a if self.hovered == b.tid else 0.0)  # Hovered: full.
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
@@ -2094,7 +2115,10 @@ class Familiars:
         neighbour's name or body, and shows nothing if even its first word would. x is a line's right end ("r"), left end ("l") or middle ("c"); y is
         a centred line's top, or a left or right anchored line's middle."""
         b = self.bodies.get(self.hovered)
-        if b is None or b.last is None or self.hover_a <= 0.01 or not self.stage.names:
+        if b is None:
+            return []
+        b.told = False  # Until a place is found below.
+        if b.last is None or b.finish_at is not None or self.hover_a <= 0.01 or not self.stage.names:
             return []
         st = self.stage
         ns = st.name_scale
@@ -2176,6 +2200,8 @@ class Familiars:
             return placed
 
         alpha = 0.8 * self.hover_a * (b.name_a if b.origin is not None and now < b.born + 2.7 else 1.0)
+        if cut:  # A cut name's detail comes in once its name has gone: one at a time on the same line.
+            alpha *= max(0.0, 2.0 * b.swap - 1.0)
         while True:
             # Each place in turn; at each, its room on the far side first, then each break into two lines, then the
             # full width slid inward, then a cut name's own width: each width once, and none narrower than one that
@@ -2201,7 +2227,6 @@ class Familiars:
             elif head and most > 1:
                 most = 1  # Last, a cut name alone on one line, so the pointer still finds out whose body it is.
             else:
-                b.told = False
                 return []
 
 

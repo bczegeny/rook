@@ -1281,9 +1281,10 @@ def check(timed=True):
                   f"passes its room by {over:.1f} px at most; {unnamed} settled bodies without a name")
             ok &= not mid and over <= 0.01 and not unnamed
     for stage in (fm.OVERLAY, fm.COMPANION):  # Names stay still: over two full orbits, no shown text changes.
-        for n in (6, 10):
-            flock = long_flock(stage, n)
-            changes, seen = 0, None
+        edge = stage.box[0] - 24.0
+        for n in (6, 10, 20):
+            flock = long_flock(stage, n) if n <= 10 else layout_flock(n, stage)
+            changes, seen, bad = 0, None, 0
             for f in range(-60, round(2.0 * fm.TAU / fm.ORBIT * 30.0)):
                 flock.step(f / 30.0)
                 flock.rows(f / 30.0)
@@ -1291,9 +1292,83 @@ def check(timed=True):
                 if f >= 0 and seen is not None and now_shown != seen:
                     changes += 1
                 seen = now_shown
+                for b in flock.bodies.values():  # Every name's stretch: in order, inside the stage, its floor wide.
+                    if b.last is not None:
+                        x0, x1 = b.name_span(b.last[0])
+                        bad += b.span[0] > b.span[1] or x0 < -edge - 0.01 or x1 > edge + 0.01 or (
+                            b.room_w < fm.NAME_FLOOR)
             print(f"names over two orbits on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads:"
-                  f" {changes} changes of a shown text (0)")
-            ok &= not changes
+                  f" {changes} changes of a shown text (0); {bad} frames a name's stretch was out of order, left the "
+                  f"stage or was under its floor (0)")
+            ok &= not changes and not bad
+    # Two bodies closer than the row gap: the name stays whole, inside the stage, at least its floor wide.
+    for stage, xs in ((fm.COMPANION, (352.0, 348.0)), (fm.COMPANION, (300.0, 260.0))):
+        flock = long_flock(stage, 2)
+        for f in range(-60, 0):
+            flock.step(f / FPS)
+            flock.rows(f / FPS)
+        a, b = flock.bodies.values()
+        for o, x in zip((a, b), xs):
+            o.last = (x, 40.0) + o.last[2:]
+        flock._cut()
+        x0, x1 = a.name_span(xs[0])
+        edge = stage.box[0] - 24.0
+        good = a.span[0] <= a.span[1] and -edge - 0.01 <= x0 and x1 <= edge + 0.01 and a.room_w >= fm.NAME_FLOOR
+        print(f"bodies at x = {xs[0]:.0f} and {xs[1]:.0f} on the stage: the name draws {x0:.1f} to {x1:.1f} "
+              f"({x1 - x0:.1f} px, room {a.room_w:.0f}), inside the stage: {good}")
+        ok &= good
+    flock = long_flock(fm.OVERLAY, 3)  # A finishing body passes 10 px from a seated one: the seated name stays centred.
+    for f in range(-60, 0):
+        flock.step(f / FPS)
+        flock.rows(f / FPS)
+    a, b = list(flock.bodies.values())[:2]
+    flock.finish(b.tid, -0.5)
+    b.last = (a.last[0] + 10.0, a.last[1]) + b.last[2:]
+    flock._cut()
+    x0, x1 = a.name_span(a.last[0])
+    print(f"a finishing body 10 px from a seated one: its name's middle {((x0 + x1) / 2.0 - a.last[0]):+.1f} px from "
+          f"its body (0)")
+    ok &= abs((x0 + x1) / 2.0 - a.last[0]) < 0.5
+    # A hovered cut body lands, is dropped and resumes: its name shows. One whose detail finds no room keeps its name.
+    for spaced in (True, False):
+        flock = long_flock(fm.OVERLAY, 6)
+        if not spaced:
+            flock.measure_label = lambda text: 1e4
+        b = flock.bodies["t3"]
+        for f in range(-60, 60):
+            if f == 0:
+                flock.hover("t3")
+            flock.step(f / FPS)
+            flock.rows(f / FPS)
+            flock.details(f / FPS)
+        if spaced:
+            name, plan = b.name, b.family
+            flock.finish("t3", 1.0)
+            fm.drop_now(flock, "t3")
+            b = flock.add("t3", name, plan, 1.2)
+            for f in range(72, 360):
+                flock.step(f / FPS)
+                flock.rows(f / FPS)
+                flock.details(f / FPS)
+        now = flock.last_t
+        shown = [a for name, *_, a in shown_names(flock, now) if name == b.shown]
+        what = "landed, dropped and resumed" if spaced else "hovered with no room for its detail"
+        print(f"a cut body {what}: its name's alpha {shown[0] if shown else 0.0:.2f}; hovered "
+              f"{flock.hovered is not None}")
+        ok &= bool(shown) and shown[0] > 0.2
+    flock = fm.Familiars(fm.OVERLAY)  # One birth among 100 threads: its frame's cost.
+    for k in range(100):
+        flock.add(f"h{k}", f"Thread {k}", "opus", -30.0, later=True)
+    flock.placed(-30.0)
+    for f in range(-60, 0):
+        flock.step(f / FPS)
+        flock.rows(f / FPS)
+    nb = flock.add("nb", "Newborn", "neon", 0.0)
+    nb.origin, nb.back = (168.0, -4.0), (-1.0, 0.0)
+    began = time.perf_counter()
+    flock.step(0.0)
+    flock.rows(0.0)
+    print(f"one birth frame among 100 threads: {1000 * (time.perf_counter() - began):.1f} ms")
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (6, 10):
             least, empty = detail_room(stage, n)
