@@ -1493,7 +1493,8 @@ def visible_case(stage, n, moons):
     """One case of test 14 (see visible_check): n threads with moons each on stage, the last condensing among the
     others. A dict: when it first showed lit (None: not within 3 s), whether it waited out SEAT_WAIT, the least body
     gap (up to 10 px) and when, the newborn's least body gap while it condensed, the least gap between names and
-    when, and how many frames showed a moon over another world's disc, of how many."""
+    when, every (time, name, body) where a name crossed another world's body, and how many frames showed a moon over
+    another world's disc, of how many."""
     flock = fm.Familiars(stage)
     for k in range(n):
         if k == n - 1:
@@ -1505,7 +1506,8 @@ def visible_case(stage, n, moons):
         b = flock.add(tid, LAYOUT[k][0], LAYOUT[k][1], at, origin=(0.0, 0.0) if k == n - 1 else None)
         for c in range(moons):
             flock.spawn(tid, f"{tid}c{c}", at)
-    out = {"seen": None, "body": (10.0, None), "born": 10.0, "names": (1e9, None), "crossed": 0, "frames": 0}
+    out = {"seen": None, "body": (10.0, None), "born": 10.0, "names": (1e9, None), "over": [], "crossed": 0,
+           "frames": 0}
     run = 3.0 + (fm.TAU / n / fm.ORBIT if stage is fm.COMPANION and n > 1 else 3.0)  # One seat's turn.
     times = [f / 30 for f in range(0, 91)] + [3.0 + f / 5 for f in range(1, round((run - 3.0) * 5) + 1)]
     for now in times:
@@ -1531,6 +1533,9 @@ def visible_case(stage, n, moons):
                 g = fm._gap(p, q)
                 if g < out["names"][0]:
                     out["names"] = (g, (round(now, 2), pn, qn))
+        owner = {o.shown: o for o in live}
+        out["over"] += [(round(now, 2), pn, o.tid) for pn, p in shown for o in live
+                        if o is not owner.get(pn) and box_meets_body(p, o)]
         if moons and any(math.hypot(y.at[0] - o.last[0], y.at[1] - o.last[1]) < o.last[3] + y.at[3]
                          for p in live for y in p.young if y.at and y.slot is not None and y.gone is None
                          for o in live if o is not p):
@@ -1543,9 +1548,10 @@ def visible_check():
     """14: every thread shows, and no two bodies meet: for 1 to 15 threads on the main overlay and the stage, each with
     0, 2 or 4 moons, the last to join condenses among the others. It has a lit body within 3 s, and is never placed on
     top of another body. Then, over the run (on the stage, as far round the orbit as one seat's turn), no two bodies
-    (disc and rings, not the moons' orbit) come within 2 px at one moment, no two names meet, and a moon that passes
+    (disc and rings, not the moons' orbit) come within 2 px at one moment, no two names meet, no name crosses another
+    world's body, and a moon that passes
     over another world's disc is counted. Returns whether every hard bar held."""
-    bad, slow, capped, close, met, born_on, crossed, frames = [], 0.0, [], {}, {}, [], {}, 0
+    bad, slow, capped, close, met, born_on, crossed, frames, over = [], 0.0, [], {}, {}, [], {}, 0, {}
     least, least_names, least_born = 10.0, 1e9, 10.0
     for stage in (fm.OVERLAY, fm.COMPANION):
         where = "main" if stage is fm.OVERLAY else "stage"
@@ -1562,6 +1568,8 @@ def visible_check():
                     born_on.append(case)
                 if c["names"][0] <= 0.0:
                     met[case] = (round(c["names"][0], 1), c["names"][1])
+                if c["over"]:
+                    over[case] = (len(c["over"]), c["over"][0])
                 if c["crossed"]:
                     crossed[case] = c["crossed"]
                 if c["seen"] is None:
@@ -1577,9 +1585,10 @@ def visible_check():
     print(f"test 14: least gap between two bodies (disc and rings) at one moment {least:.1f} px (2), under 2 px in "
           f"{len(close)} cases {sorted(close.items())}; a newborn's least gap while it condenses {least_born:.1f} px "
           f"(0), on top of a body in {len(born_on)} cases; least gap between names {least_names:.1f} px (0), "
-          f"{len(met)} cases where two met {sorted(met.items())}; a moon over another world's disc in "
+          f"{len(met)} cases where two met {sorted(met.items())}; a name over another world's body in {len(over)} "
+          f"cases (0) {sorted(over.items())}; a moon over another world's disc in "
           f"{sum(crossed.values())} of {frames} frames, {sorted(crossed.items())}")
-    return not bad and not close and not born_on and not met
+    return not bad and not close and not born_on and not met and not over
 
 def probe(out):
     """The loop's rest grains against a probe row of brightness 1.0: their brightest pixels, as a ratio."""

@@ -924,11 +924,12 @@ NAME_ROOMS = ((3, 240.0), (6, 200.0), (None, 150.0))  # The main overlay's name 
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
                 grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=1.0, hint=HINT_BOX,
                 rooms=NAME_ROOMS)
-# The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
-# 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
-# or below the loop, where the title block and the send fan live.
-COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=24.0, name_scale=0.8, grain_rad=1.22, tilt=0.21,
-                  box=(385.0, -172.0, 188.0), name_room=300.0)
+# The companion stage (logical px; it draws at 2x): bodies STAGE_WORLD of 24 px a radius, on a wide, flat orbit
+# tilted 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight
+# above or below the loop, where the title block and the send fan live.
+STAGE_WORLD = 0.85  # The stage's world size: body, rings and moons together; names keep theirs (the owner, 2026-12-06).
+COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=24.0 * STAGE_WORLD, name_scale=0.8, grain_rad=1.22,
+                  tilt=0.21, box=(385.0, -172.0, 188.0), name_room=300.0)
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
                grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
@@ -1065,6 +1066,7 @@ class Body:
         self.room_w = 150.0  # Its name room's width (see Familiars._rooms).
         self.was, self.was_at = None, 0.0  # Its last shown text (text, half, cut), cross-fading out since was_at.
         self.span = (-1e9, 1e9)  # The stretch its name draws in (see Familiars._cut).
+        self.fit = None  # On an orbit, the px of its name that show where its stretch cannot hold it (see _placed).
         self.swap = 0.0  # How far a hovered cut name has given way to its detail (see details).
         self.told = False  # Whether details() placed its detail on the last call: only then does a cut name give way.
         self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
@@ -1161,8 +1163,10 @@ class Body:
         half width (a changed text's outgoing one), else its own."""
         half = self.half if half is None else half
         lo, hi = self.span
-        if hi - lo < 2.0 * half:  # Its stretch is narrower than its name for now: centred, inside the stage.
-            x0 = (x if self.stage.rings else (lo + hi) / 2.0) - half
+        if hi - lo < 2.0 * half:  # Its stretch is narrower than its name for now: centred on a ring, else cut there.
+            if not self.stage.rings:
+                return lo, hi
+            x0 = x - half
         else:
             x0 = max(lo, min(hi - 2.0 * half, x - half))
         if self.stage.box is not None:
@@ -1612,10 +1616,7 @@ class Familiars:
         if key != self._rooms_key:
             self._rooms_key = key
             self._rooms(full)
-        spans = self._stretches({b: (b.last[0], b.last[1], b.last[3]) for b in self.bodies.values() if b.last},
-                                seated=True)
         for b in self.bodies.values():
-            b.span = spans.get(b, (-edge, edge))
             key = (b.name, round(b.room_w), round(full[b], 1))
             if key != b.shown_key:  # Measured again only when the name, its room or its lettering changes.
                 was = (b.shown, b.half, b.cut) if b.shown_key is not None and b.full else None
@@ -1625,6 +1626,11 @@ class Familiars:
                 if was and was[0] != b.shown:
                     b.was, b.was_at = was, self.last_t
             b.half = b.name_half if b.cut is None else b.cut / 2.0
+        at = {b: (b.last[0], b.last[1], b.last[3]) for b in self.bodies.values() if b.last}
+        spans = self._stretches(at, seated=True) if st.rings else self._placed(at)
+        for b in self.bodies.values():
+            b.span = spans.get(b, (-edge, edge))
+            b.fit = b.span[1] - b.span[0] if not st.rings and b.span[1] - b.span[0] < 2.0 * b.half - 0.5 else None
 
     def _rooms(self, full):
         """Each live body's room's width (b.room_w): the narrowest stretch its name has (see _stretches) where the
@@ -1653,12 +1659,13 @@ class Familiars:
         for b in live:
             b.room_w = min(st.name_room, max(NAME_FLOOR, narrowest.get(b, st.name_room)))
 
-    def _stretches(self, at, seated=False):
+    def _stretches(self, at, seated=False, names=True):
         """Where each body's name may draw, (left, right), with the bodies at at ({body: (x, y, size)}): 24 px inside
         the stage's edge. A neighbour whose name shares the row splits the gap, keeping NAME_SPACE between their inks:
         each keeps half, or all a shorter name does not need. On the main overlay, whose seats are solved to hold
         name_room, a name stays centred under its body. On an orbit the stretch also ends 8 px short of the loop when
-        the name's row crosses it, and of a neighbour's body that crosses the row, and the name slides within it."""
+        the name's row crosses it, and of a neighbour's body that crosses the row, and the name slides within it.
+        names: False leaves the neighbours' names out (see _placed)."""
         st = self.stage
         ns = st.name_scale
         space = NAME_SPACE * ns + (2.0 * DRIFT if st.rings else 0.0)  # Seated bodies drift about their seats.
@@ -1675,7 +1682,7 @@ class Familiars:
                 if o is b:
                     continue
                 dx, right = abs(ox - x), ox >= x
-                if (not seated or o.finish_at is None and o.name_a > 0.01) and abs(
+                if names and (not seated or o.finish_at is None and o.name_a > 0.01) and abs(
                         oy + extent(o.plan)[2] * osize + NAME_GAP - top) < 14.0 * ns + 8.0:  # Its shown name shares the row.
                     cut = max(0.0, min(max(dx / 2.0, dx - space / 2.0 - room(o)), room(b) + space / 2.0) - space / 2.0)
                     lo, hi = (lo, min(hi, x + cut)) if right else (max(lo, x - cut), hi)
@@ -1688,6 +1695,36 @@ class Familiars:
                 lo, hi = x - d, x + d
             out[b] = (lo, hi) if lo <= hi else ((lo + hi) / 2.0,) * 2
         return out
+
+    def _placed(self, at):
+        """On an orbit, where each name draws now, {body: (left, right)}, with the bodies at at ({body: (x, y, size)}):
+        as near the middle under its body as it can be, inside its stretch without the neighbours' names (24 px inside
+        the stage, 8 px short of the loop and of any other body that crosses its row), and NAME_SPACE from each shown
+        name on its row. Names on a row are placed together: a neighbour slides aside where it has room. A name its
+        stretch cannot hold, or its neighbours leave no room for, is cut (b.fit, drawn with the name fade): a name
+        never crosses another body, and two never meet."""
+        st = self.stage
+        ns = st.name_scale
+        hard = self._stretches(at, names=False)
+        out = {}
+        for b, (lo, hi) in hard.items():
+            w = max(0.0, min(2.0 * b.half, hi - lo))
+            out[b] = [max(lo, min(hi - w, at[b][0] - b.half)), w]
+        row = {b: y + extent(b.plan)[2] * size + NAME_GAP for b, (x, y, size) in at.items()}
+        shown = sorted((b for b in at if b.finish_at is None and b.name_a > 0.01), key=lambda b: at[b][0])
+        pairs = [(p, q) for i, p in enumerate(shown) for q in shown[i + 1:] if abs(row[p] - row[q]) < 14.0 * ns + 8.0]
+        space = NAME_SPACE * ns
+        for _ in range(8):  # Each pair that overlaps splits it, as far as each has room: a fixed end.
+            for p, q in pairs:
+                over = out[p][0] + out[p][1] + space - out[q][0]
+                if over > 0.0:
+                    left, right = out[p][0] - hard[p][0], hard[q][1] - out[q][0] - out[q][1]
+                    dp = min(left, max(over / 2.0, over - right))
+                    out[p][0] -= dp
+                    out[q][0] += min(right, over - dp)
+        for p, q in pairs:  # Still meeting: the left one is cut short of the right one.
+            out[p][1] = max(0.0, min(out[p][1], out[q][0] - space - out[p][0]))
+        return {b: (x0, x0 + w) for b, (x0, w) in out.items()}
 
     def _shown(self, name, full, wide):
         """(shown text, cut width): the whole name if it fits wide; else the whole words that fit, less any small
@@ -1908,7 +1945,8 @@ class Familiars:
         under its body, with no fade and no ellipsis. Body.name_half is half that text's width. Only when its first word
         alone is wider than the room is the text that word, cut: then name_cuts[i] is the cut width in px (else None),
         x is the word's middle, so its ink starts at x minus half its width; draw it only to that start plus the cut
-        width, fading out over the last NAME_FADE px."""
+        width, fading out over the last NAME_FADE px. On an orbit a name is cut so too, at any text, where the bodies
+        and names beside it leave it no room (see _placed)."""
         self.name_cuts = []
         out = []
         if not self.stage.names:
@@ -1939,15 +1977,18 @@ class Familiars:
             if a * k > 0.01:
                 x0, _ = b.name_span(x)
                 out.append((b.shown, x0 + b.name_half, y + b.low + NAME_GAP, a * k, reveal if k >= 1.0 else -1.0, "c"))
-                self.name_cuts.append(b.cut)
+                self.name_cuts.append(b.cut if b.fit is None else b.fit)
         return out
 
 
     # The companion stage's landed lines, and the hover detail line. --------------------------------------------------
     def land(self, fid, name, at):
         """API: flight fid has landed at time at: its line shows until unland(fid), or is counted in the fold (see
-        _fold). Landing again renames it in place."""
+        _fold). Landing again renames it in place; a folded line landing again shows as the newest."""
         line = self.landed.get(fid)
+        if line is not None and line.folded is not None:
+            del self.landed[fid]
+            line = None
         if line is None:
             line = self.landed[fid] = Landed(name, at)
             self._fold(at)
@@ -2001,7 +2042,10 @@ class Familiars:
                 self.fold.stack = 0
             self.fold.name = f"{folded} earlier"
         elif self.fold is not None and self.fold.gone is None:
-            self.fold.gone = now
+            if any(o.folded is not None for o in self.landed.values()):
+                self.fold.gone = now  # It fades with its last lines.
+            else:  # Its lines were dropped outright (the overlay deletes them while the stage is hidden).
+                self.fold = None
 
     def _landed_layout(self, now):
         """[(line, x, side, alpha, reveal seconds)] for each landed line and the fold as they draw now, each line's y
@@ -2265,17 +2309,30 @@ class Familiars:
             got = wrapped(head[0], widen(1), most, first=True)[0]
             return got if len("".join(got)) >= kept["letters"] else []
 
-        def fit(anchor, at, lines, top):
+        def fit(anchor, at, lines, top, slide=False):
             """The lines placed at anchor and at from top down, or None if one would leave the stage or meet any of
-            others. Every line shares one alignment, slid inward together as far as the widest needs."""
+            others. Every line shares one alignment, slid inward together as far as the widest needs. slide: first
+            slid from at (an "l" start right, an "r" end left) past whatever it meets, at most DETAIL_WIDE / 2."""
             sizes = [measure(line) for line in lines]
             most = max(sizes, default=0.0)
             if most > 2.0 * edge:
                 return None
-            at = max(at, -edge + most) if anchor == "r" else min(at, edge - most) if anchor == "l" else max(
-                -edge + most / 2.0, min(edge - most / 2.0, at))
             if top - 2.0 < y_top or top + (len(lines) - 1) * 14.0 * ns + 13.0 * ns > y_bot:
                 return None  # Above the window's top, or below its foot (as grown for the rows under it).
+            if slide:
+                foot = top + (len(lines) - 1) * 14.0 * ns + 13.0 * ns
+                hits = [(o[0] - 4.0, o[2] + 4.0) for o in others if top - 2.0 < o[3] and o[1] < foot]
+                start = at
+                for _ in range(len(hits) + 1):  # Each pass clears at least one: a fixed end.
+                    x0 = at if anchor == "l" else at - most
+                    hit = next(((h0, h1) for h0, h1 in hits if h0 < x0 + most and x0 < h1), None)
+                    if hit is None:
+                        break
+                    at = hit[1] if anchor == "l" else hit[0]
+                if abs(at - start) > DETAIL_WIDE / 2.0 or (at + most > edge if anchor == "l" else at - most < -edge):
+                    return None
+            at = max(at, -edge + most) if anchor == "r" else min(at, edge - most) if anchor == "l" else max(
+                -edge + most / 2.0, min(edge - most / 2.0, at))
             placed = []
             for k, (line, w) in enumerate(zip(lines, sizes)):
                 left = at - w if anchor == "r" else at if anchor == "l" else at - w / 2.0
@@ -2296,20 +2353,27 @@ class Familiars:
         clear = lx + 16.0 + 4.0  # A block slid off the loop's side: the loop's 16 px, and a line's own 4.
         above = y - reach(b.plan) * b.last[3] - g - 2.0 - 13.0 * ns  # The last line's top, above its own body.
         # What it shows, most first: the whole name, the model line and what it does; without what it does; the whole
-        # name alone. Where, in order: below (its name's place), below slid off the loop's side, above its body. At
+        # name alone. Where, in order: below (its name's place), below slid off the loop's side, above its body, and
+        # beside it, toward the loop, slid past whatever it meets. At
         # each, each anchor (growing away from the loop first) and each width once. Only when no whole name fits
         # anywhere, the same again with its first words (no fewer than it shows). Every loop here has a fixed end.
         step = 14.0 * ns
         caps = {"below": 0 if top - 2.0 < y_top else int((y_bot - 13.0 * ns - top) // step) + 1,
                 "above": 0 if above + 13.0 * ns > y_bot else int((above - 2.0 - y_top) // step) + 1}
         caps["slid"] = caps["below"]  # How many lines fit inside the window's top and foot, per place.
+        caps["beside"] = int((y_bot - 13.0 * ns - y_top - 2.0) // step) + 1
+        side = reach(b.plan) * b.last[3] + DETAIL_BODY + 4.0  # Beside: clear of its own body as of another's.
         for partial, show_meta, show_doing in [(p, m, d) for p in ((False, True) if cut else (False,))
                                                for m, d in ((True, True), (True, False), (False, False))
                                                if b.doing or not d]:
-            for place in ("below", "slid", "above"):
+            for place in ("below", "slid", "above", "beside"):
                 for anchor in anchors:
                     at = spot(anchor)
-                    if place == "slid":
+                    if place == "beside":  # Level with its body, growing toward the loop.
+                        if anchor == "c" or (anchor == "l") != (x < 0.0):
+                            continue
+                        at = x + side if anchor == "l" else x - side
+                    elif place == "slid":
                         if anchor == "r" and x < 0.0 and at > -clear:
                             at = -clear
                         elif anchor == "l" and x > 0.0 and at < clear:
@@ -2337,8 +2401,11 @@ class Familiars:
                         block = named + lines
                         if not block:
                             break
-                        t0 = top if place != "above" else above - (len(block) - 1) * step
-                        placed = fit(anchor, at, block, t0)
+                        t0 = top if place in ("below", "slid") else above - (len(block) - 1) * step
+                        if place == "beside":  # Centred on its body, inside the window.
+                            t0 = max(y_top + 2.0, min(y_bot - 13.0 * ns - (len(block) - 1) * step,
+                                                      y - ((len(block) - 1) * step + 13.0 * ns) / 2.0))
+                        placed = fit(anchor, at, block, t0, place == "beside")
                         if placed:
                             b.told = True
                             return [(line, ax, ty, alpha, 9.0, anchor) for line, ax, ty in placed]
