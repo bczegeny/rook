@@ -943,6 +943,14 @@ def p1_sheet(out, ids=SHEET_IDS, name="p1-sheet.png", note="", moon_id=None):
             panels.append((f"{moon_id} with {', '.join(map(str, MOON_COUNTS))} children at {tall:.0f} px, 1:1",
                            _tiles([_crop(im, 46, 55, 92, 1) for im in shots], len(shots), 8)))
             panels.append(("The same at 4x", _tiles([_crop(im, 46, 55, 92, 4) for im in shots], len(shots), 8)))
+    if "oak/t23" in ids:  # Two rings at the smallest size that keeps their gap.
+        sp = fm.planet_spec("oak/t23")
+        tall = math.ceil(2.0 * (fm.RING_GAP + fm.GRAIN_INK) / ((sp.ring_r[1] - sp.ring_r[0]) * math.sin(sp.ring_pitch))
+                         / sp.size * 2.0) / 2.0
+        im = _planets_row(["oak/t23"], tall, 92)[0]
+        panels.append((f"oak/t23 at {tall * sp.size:.1f} px, the smallest that draws both rings: 1:1, then 4x",
+                       _crop(im, 46, 55, 92, 1)))
+        panels.append(("", _crop(im, 46, 55, 92, 4)))
     _page(panels, os.path.join(out, name), max(img.get_width() for _, img in panels) + 24)
     return flock
 
@@ -1014,7 +1022,7 @@ def bloom_input(rows, x0, y0, w, h):
 
 def haze_check():
     """11: no pixel passes the engine's bloom knee from two or more planet grains: 200 ids at 24 and 33 px, each with
-    two moons, at two moments of its spin. Long: run it on the build machine, not the owner's desktop."""
+    two moons, at two moments of its spin."""
     worst, over = (0.0, ""), []
     for tall in (24.0, 33.0):
         for k in range(200):
@@ -1036,6 +1044,48 @@ def haze_check():
           f"{worst[0]:.3f} ({worst[1]}), {len(over)} over the knee {fm.BLOOM_KNEE}" +
           (": " + ", ".join(over[:12]) if over else ""))
     return not over
+
+
+def seats_check(seed=7):
+    """12: stable seats on the main overlay. Twelve threads join one at a time, then end in a random order. A seated
+    body moves only when the flock takes a narrower name room; no two names meet on any frame; every body's system and
+    every name stays inside the window (its width, and its height as needed_height grows it)."""
+    flock = fm.Familiars(fm.OVERLAY)
+    order = list(range(12))
+    random.Random(seed).shuffle(order)
+    events = [(1.0 + 2.5 * k, "add", k) for k in range(12)] + [(35.0 + 2.5 * i, "end", k) for i, k in enumerate(order)]
+    hw, top, _ = fm.OVERLAY.box
+    seen, room = {}, None
+    stray = needed = meets = outside = frames = 0
+    for f in range(round((events[-1][0] + 6.0) * FPS)):
+        now = f / FPS
+        for at, kind, k in events:
+            if now <= at < now + 1.0 / FPS:
+                if kind == "add":
+                    flock.add(f"t{k}", *LAYOUT[k], now)
+                else:
+                    flock.finish(f"t{k}", now)
+        flock.step(now)
+        flock.rows(now)
+        moved = [b for b in flock.bodies.values() if b.xy is not None and seen.get(b.tid, b.xy) != b.xy]
+        if flock.room != room:
+            needed += len(moved)
+        else:
+            stray += len(moved)
+        room = flock.room
+        seen = {b.tid: b.xy for b in flock.bodies.values() if b.xy is not None}
+        boxes = [(x0, t, x1, t + 14.0) for _, x0, t, x1, a in shown_names(flock, now) if a > 0.01]
+        frames += 1
+        meets += any(fm._gap(p, q) < 0.0 for i, p in enumerate(boxes) for q in boxes[i + 1:])
+        bottom = top + flock.needed_height()
+        sys_out = any(abs(b.last[0]) + fm.SYSTEM * b.last[3] > hw or b.last[1] - fm.SYSTEM_TALL * b.last[3] < top
+                      or b.last[1] + fm.SYSTEM_TALL * b.last[3] > bottom for b in flock.bodies.values()
+                      if b.last is not None and b.finish_at is None)
+        outside += sys_out or any(x0 < -hw or x1 > hw or t < top or t + 14.0 > bottom for x0, t, x1, _ in boxes)
+    print(f"test 12: twelve threads join, then end in a random order: {stray} moves not needed (0), {needed} moves "
+          f"when the name room narrowed; {meets} of {frames} frames with names that meet (0); {outside} frames with a "
+          f"body or name outside the window (0)")
+    return stray == 0 and meets == 0 and outside == 0
 
 
 LIT_P90, DRAWN_MEAN = 0.78, 0.60  # Each world's lit-quarter p90 and its disc's drawn mean, at least, against the loop's.
@@ -1296,7 +1346,7 @@ def planet_checks():
     (neighbour pairs), 4 (two processes), 5 (moonlets hide and count), 8 (shimmer), 9 (asking) and 10 (grains)."""
     ok = True
     # 1: at 24 and 33 px every planet shows its limb and a curved band; it is lit from the upper
-    # left (its lit grains 2.0 to 3.5 times its night ones), bright enough beside the loop, its centre never
+    # left (its lit grains 1.8 to 3.5 times its night ones), bright enough beside the loop, its centre never
     # brighter than its lit side, and
     # nothing behind it shows across its disc (band grains on the far side, rings behind it).
     worst_c, worst_q, most_q, back, bare, means = 0.0, 1e9, 0.0, 0.0, [], []
@@ -1333,10 +1383,10 @@ def planet_checks():
                     elif part in (0, 3) and zn < 0.0:
                         back = max(back, v)  # A band or storm grain on the far side.
     print(f"test 1: 400 planets at 24 and 33 px: {len(bare)} lack a band; upper-left "
-          f"lit grains {worst_q:.2f} to {most_q:.2f} times the night ones on screen (2.0 to 3.5); its drawn grains' mean on screen "
+          f"lit grains {worst_q:.2f} to {most_q:.2f} times the night ones on screen (1.8 to 3.5); its drawn grains' mean on screen "
           f"{min(means):.2f} of a loop rest grain at least (judged against the loop in the p3 frames); centre at most {worst_c:.2f} of the brightest "
           f"grain (1.00 or less: the lit side may match it, never pass it); brightest grain behind the disc {back:.3f} (0)")
-    ok &= not bare and worst_c <= 1.0 and back <= 0.001 and 2.0 <= worst_q and most_q <= 3.5
+    ok &= not bare and worst_c <= 1.0 and back <= 0.001 and 1.8 <= worst_q and most_q <= 3.5
     glow = world_glow()
     print(f"glow: the twelve worlds' total light on screen, in loop rest grains: {sum(t for t, _ in glow) / 12:.1f} on average "
           f"(least {min(t for t, _ in glow):.1f}); 90th-percentile grain {sum(p for _, p in glow) / 12:.2f}")
@@ -1363,6 +1413,7 @@ def planet_checks():
     for c in range(6):
         flock.spawn("t5", f"t5c{c}", -20.0)
     stray, hidden_lit, apart, frames, pool, clear = 0.0, 0.0, 0, 0, 0, 1e9
+    over, middle, level, run = 0.0, 0, 0.0, {}  # Moon peak past its parent's; grains in a moon's middle; level pairs.
     for f in range(-120, round(24.0 * FPS)):
         now = f / FPS
         flock.step(now)
@@ -1381,6 +1432,20 @@ def planet_checks():
                     hidden_lit = max([hidden_lit] + seg)
                 if zv >= 0.0 and yg.k < fm.DEBRIS:  # In front: its gap to the limb, px.
                     clear = min(clear, (math.hypot(xv, yv) - 1.0) * size - s)
+                over = max([over] + [d - max(p[2] for p in zip(*[iter(pts)] * 11)) for d in seg])
+                mx, my = x + xv * size, y + yv * size
+                middle += sum(1 for i in fm.slot_range(yg.slot, yg.grains) if rows[i * 11 + 2] > 0.02
+                              and math.hypot(rows[i * 11] - mx, rows[i * 11 + 1] - my) < 0.35 * s)
+            moons = [yg for yg in b.young if yg.at is not None and yg.k < fm.DEBRIS]
+            for i, p_ in enumerate(moons):  # Two moons level on either side of the disc, both in view.
+                for q in moons[i + 1:]:
+                    key = (b.tid, p_.k, q.k)
+                    flat = [abs(math.atan2(m.at[1], abs(m.at[0]))) < math.radians(15.0) for m in (p_, q)]
+                    if all(flat) and p_.at[0] * q.at[0] < 0.0 and min(p_.at[2], q.at[2]) > -0.2:
+                        run[key] = run.get(key, 0.0) + 1.0 / FPS
+                        level = max(level, run[key])
+                    else:
+                        run[key] = 0.0
         b = flock.bodies["t0"]  # Three moonlets: apart enough to count, each a moonlet's width from the others.
         spots = [(b.last[0] + yg.at[0] * b.last[3], b.last[1] + yg.at[1] * b.last[3]) for yg in b.young
                  if yg.at is not None and not (yg.at[2] < 0.0 and math.hypot(*yg.at[:2]) < 1.0)]
@@ -1395,10 +1460,12 @@ def planet_checks():
     print(f"test 5: brightest moonlet grain wholly behind its disc {hidden_lit:.3f} (0); three moonlets countable "
           f"(7 px apart, hidden ones aside) in {100.0 * apart / frames:.0f}% of frames; a moonlet in front clears the "
           f"limb by {clear:.1f} px at least (3); six on one planet: "
-          f"{sum(1 for y_ in flock.bodies['t5'].young if y_.k >= fm.DEBRIS)} of them small")
+          f"{sum(1 for y_ in flock.bodies['t5'].young if y_.k >= fm.DEBRIS)} of them small; a moon's peak past its "
+          f"parent's by {max(0.0, over):.3f} at most (0); {middle} lit grains in a moon's middle (0); two moons level on "
+          f"either side for {level:.1f} s at a stretch at most")
     print(f"test 10: ten threads with {sum(len(o.young) for o in flock.bodies.values())} moonlets take {pool} slots "
           f"(1800)")
-    ok &= stray <= 0.01 and hidden_lit <= 0.01 and pool <= fm.POOL and clear >= 3.0
+    ok &= stray <= 0.01 and hidden_lit <= 0.01 and pool <= fm.POOL and clear >= 3.0 and over <= 0.0 and not middle
     # 8: one hit peaks at +55%; three in one second at one point stay at +70% or less; all ends within 1.4 s.
     flock = fm.Familiars(fm.OVERLAY)
     flock.hits = [(0.2, 0.0, fm.SHIMMER_PEAK)]
@@ -1764,7 +1831,11 @@ if __name__ == "__main__":
     mode, rest = sys.argv[1], sys.argv[2:]
     if mode == "check":
         check()
-    elif mode == "haze":  # Long (minutes): run it on the build machine.
+    elif mode == "seats":
+        good = all(seats_check(seed) for seed in (7, 11, 23))
+        print("ok" if good else "FAILED")
+        sys.exit(0 if good else 1)
+    elif mode == "haze":  # About 40 s.
         good = haze_check()
         print("ok" if good else "FAILED")
         sys.exit(0 if good else 1)

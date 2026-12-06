@@ -129,12 +129,15 @@ BAND_COUNTS = (2, 3, 4)
 LIMB_SHARE = 0.25  # The limb's share of a planet's lit grains.
 KEY_ANGLE = math.atan2(KEY[1], KEY[0])  # The key light's direction on screen: the upper left.
 MOON_ORBIT = (2.35,) * 4  # The moons' one orbit in parent radii: the largest moon's edge clears the smallest planet's
-# limb (24 px, its seed 8% under) by 3 px where the orbit passes nearest (MOON_ASPECT of it). Their phases spread
-# evenly, so none meet.
+# limb (24 px, its seed 8% under) by 3 px where the orbit passes nearest (MOON_ASPECT of it).
 MOON_LAP = (18.0,) * 4  # Seconds a lap takes.
+MOON_PHASES = (0.0, 0.2, 0.4, 0.6)  # Each moon's place on the orbit, in laps: no two face each other across the
+# disc, so a pair passes level on either side (it could read as ears or eyes) for 0.4 s at most.
+MOON_CREEP = 0.3  # Held still (asking or landing) with a pair level, its moons drift on at this share until clear.
 MOON_GRAINS = 28  # Slots a moon takes: its limb closed at MOON_STEP and a few grains on its lit face.
 MOON_STEP = 1.4  # A moon's limb grains sit this many px apart, so it reads as a round body.
-DEBRIS = 4  # From the fifth moonlet on, each is a short stretch of sparse debris on the outer orbit.
+MOON_CRESCENT = 0.74  # Its lit crescent's grains sit this far from its middle, in its radii: within 0.3 of its limb.
+DEBRIS = 4  # From the fifth moonlet on, each is a small moon (DEBRIS_SIZE) in the free arc of the orbit.
 RING_GAP = 2.0  # Two rings keep at least this many px between their grains' edges all the way round.
 GRAIN_INK = 1.0  # A grain's visible core across, in px (its sprite's half-light width).
 SYSTEM = 2.67  # A planet's whole system (rings and moons) about its centre, in its radii: the moons' orbit and the
@@ -385,11 +388,12 @@ def _unboost(tone, base):
     return TONE_LUM[tone] * (0.38 + 0.5 * nb) / (SPARK_LUM * 1.24 * ((0.72 + 0.28 * nb) * 2.25 + SPARK_HALO))
 
 
-def _spark_rows(gid, grains):
-    """(row offset, factor) for each grain with a close neighbour in a slot the engine draws as a sparkle (gid is the
-    first grain's instance): the factor takes the boost off (see _caps)."""
+def _spark_rows(gids, grains):
+    """(row offset, factor) for each grain with a close neighbour in a slot the engine draws as a sparkle (gids are
+    the grains' instances, in order): the factor takes the boost off (see _caps)."""
     dense = _CAPS.get(id(grains), (None, None, [False] * len(grains)))[2]
-    return [(11 * i + 2, _unboost(g[5], g[6])) for i, g in enumerate(grains) if dense[i] and _spark(gid + i)]
+    return [(11 * i + 2, _unboost(g[5], g[6])) for i, (g, gid) in enumerate(zip(grains, gids))
+            if dense[i] and _spark(gid)]
 
 
 def _ink(b, tone, base):
@@ -578,15 +582,17 @@ _MOONS = {}
 
 def _moon_grains(ms, s, n):
     """A moon's grains at s px its radius, in n slots: (x, y, light before SCREEN_GAMMA) about its centre (radius 1).
-    Its limb is closed at MOON_STEP; the rest of up to five slots sit on its lit face. The key light shades it like a
-    planet (its own night side), at ms.peak of a planet's light, capped like a planet's grains (see _caps)."""
+    Its limb is closed at MOON_STEP; the rest of up to five slots make a crescent just inside its lit limb, at
+    MOON_CRESCENT of its radius, so its middle stays empty (no mark there reads as a face). The key light shades it like
+    a planet (its own night side), at ms.peak of a planet's light, capped like a planet's grains (see _caps)."""
     key = (id(ms), round(s, 1), n)
     if key not in _MOONS:
         if len(_MOONS) > 512:
             _MOONS.clear()
         limb = max(8, min(n - 3, round(TAU * s / MOON_STEP)))
         pts = [(cos(TAU * (k + 0.5) / limb), sin(TAU * (k + 0.5) / limb), 0.0) for k in range(limb)]
-        for a, r in ((0.0, 0.25), (-0.6, 0.5), (0.6, 0.5), (-1.2, 0.55), (1.2, 0.55))[:n - limb]:  # Its lit face.
+        r = MOON_CRESCENT
+        for a in (0.0, -0.45, 0.45, -0.9, 0.9)[:n - limb]:  # Its lit crescent, about the key light.
             pts.append((r * cos(KEY_ANGLE + a), r * sin(KEY_ANGLE + a), math.sqrt(1.0 - r * r)))
         light = [ms.peak * _lit(x, y, z) for x, y, z in pts]
         ink = [_ink(b, ms.tone, 0.5) for b in light]
@@ -1024,6 +1030,7 @@ class Body:
         r = random.Random(seed)
         self.rhythm = 1.0  # Its spin and its moonlets' laps keep the generator's periods.
         self.phase = r.uniform(0, 40.0)
+        self.moon_lead = 0.0  # Its moons' lead on its clock: how far they drifted on while it held still.
         self.rate = 1.0
         self.theta = seat  # Orbit angle now; it eases toward its seat as the set changes.
         self.xy = self.xy_from = self.seat_k = None  # Its ring seat, where it left from, and the seat's number.
@@ -1383,6 +1390,8 @@ class Familiars:
                 self.room = room
                 for k, b in enumerate(live):  # Everyone takes a new seat, in arrival order.
                     b.seat_k = k
+                    if b.last is None:  # A newcomer shows its name once the others have glided (see step).
+                        b.name_a = 0.0
             for b in live:
                 seat = st.seat(b.seat_k)
                 if b.xy != seat:
@@ -1499,6 +1508,8 @@ class Familiars:
                      for b in self.bodies.values())
         self.quiet += max(-dt / 0.6, min(dt / 0.6, (1.0 if asking else 0.0) - self.quiet))
         n = sum(1 for b in self.bodies.values() if b.finish_at is None)
+        gliding = any(b.xy_from is not None and b.xy_from != b.xy and now < b.seat_at + GLIDE
+                      for b in self.bodies.values())
         shrink, spread = count_scale(n)
         if self.stage.stands:
             shrink = stands_px(n) / stands_px(1)
@@ -1518,6 +1529,8 @@ class Familiars:
             fin = 0.0 if b.finish_at is None else smooth((now - b.finish_at) / 1.2)
             b.rate = (1.0 - ask) * (1.0 - fin)  # Asking, it stops its spin and its moonlets hold: stillness.
             b.phase += dt * b.rhythm * b.rate
+            if b.rate < MOON_CREEP and self._level(b, now):
+                b.moon_lead += dt * b.rhythm * (MOON_CREEP - b.rate)
             orbit = ORBIT
             k = smoother((now - b.seat_at) / GLIDE)
             b.seat += orbit * dt
@@ -1545,7 +1558,7 @@ class Familiars:
                     b.name_a = 0.0
             if hold:
                 b.name_a = 0.0
-            if b.xy_from is not None and b.xy_from != b.xy and now < b.seat_at + GLIDE:
+            if b.xy_from is not None and b.xy_from != b.xy and now < b.seat_at + GLIDE or gliding and b.name_a < 1.0:
                 want = 0.0  # Gliding to a new seat: its name fades out first and back once it rests.
             b.name_a += max(-dt / NAME_OUT, min(dt / NAME_OUT, want - b.name_a))
             # Hovered, a cut name gives way to its detail, which starts with the whole name; while the detail finds no
@@ -1751,7 +1764,7 @@ class Familiars:
             k = smooth((now - b.old[2]) / XFADE)
             if k < 1.0:
                 old = _planet_shape(b.old[1], mats, x, y, size, light * (1.0 - k), breath, rad, flare)
-                for o, f in _spark_rows(self.gid0 + b.old[0], b.old[1]):
+                for o, f in _spark_rows(self._gids(b.old[0], len(b.old[1])), b.old[1]):
                     old[o] *= f
                 chunks.append((b.old[0], old))
                 fade = k
@@ -1775,10 +1788,14 @@ class Familiars:
         """(row offset, factor) for each of b's grains that has a close neighbour and sits in a slot the engine draws
         as a sparkle: the factor takes the sparkle's boost off, as a boosted grain among neighbours stacks into haze.
         A lone grain keeps its sparkle (see _caps)."""
-        key = (self.gid0 + b.slot, id(b.grains))
+        key = (b.slot, id(b.grains))
         if b.sparks is None or b.sparks[0] != key:
-            b.sparks = (key, _spark_rows(key[0], b.grains))
+            b.sparks = (key, _spark_rows(self._gids(b.slot, len(b.grains)), b.grains))
         return b.sparks[1]
+
+    def _gids(self, slot, n):
+        """The instance numbers the engine gives a grain set of n in slot."""
+        return [self.gid0 + i for i in slot_range(slot, n)]
 
     def _loop_angle(self, x, y):
         """The loop parameter a (x = 60 sin a, y = 52 sin a cos a) of the loop's point nearest (x, y)."""
@@ -1814,17 +1831,23 @@ class Familiars:
     def moon_at(self, b, yg, now):
         """Where moonlet yg is about its parent b: (x, y, z) in b's radii, on its own orbit in b's ring plane (or its
         equator's), in the spin's direction, on b's clock, so it holds still while b asks. The first DEBRIS take the
-        orbit, their phases spread evenly; each one past them is a small moon (DEBRIS_SIZE) on the same orbit, in the
-        arc between the third and the fourth, so the arc grows denser with the count."""
+        orbit at MOON_PHASES; each one past them is a small moon (DEBRIS_SIZE) on the same orbit, in the free arc past
+        the fourth, 0.05 of a lap apart."""
         k = yg.k
         if k < DEBRIS:
-            ro, lap, w = MOON_ORBIT[k], MOON_LAP[k], b.spec.moon_at + TAU * k / DEBRIS
-        else:  # ponytail: past eight children the arc reaches the fourth moon; spread it if that many ever happen.
-            ro, lap, w = MOON_ORBIT[2], MOON_LAP[2], b.spec.moon_at + math.pi + 0.4 + 0.3 * (k - DEBRIS)
-        w -= TAU * b.phase / lap
+            ro, lap, w = MOON_ORBIT[k], MOON_LAP[k], b.spec.moon_at + TAU * MOON_PHASES[k]
+        else:  # ponytail: past nine children the arc reaches the first moon; spread it if that many ever happen.
+            ro, lap, w = MOON_ORBIT[3], MOON_LAP[3], b.spec.moon_at + TAU * (0.7 + 0.05 * (k - DEBRIS))
+        w -= TAU * (b.phase + b.moon_lead) / lap
         m = b.moon_plane()
         px, pz = ro * cos(w), ro * sin(w)
         return m[0] * px + m[2] * pz, m[3] * px + m[5] * pz, m[6] * px + m[8] * pz
+
+    def _level(self, b, now):
+        """Whether two of b's moons sit level (within 15 degrees) on either side of its disc, both in view."""
+        at = [self.moon_at(b, yg, now) for yg in b.young if yg.k < DEBRIS and yg.gone is None]
+        flat = [(x, z) for x, y, z in at if abs(y) < 0.268 * abs(x) and z > -0.2]  # tan 15 degrees
+        return any(x < 0.0 for x, _ in flat) and any(x > 0.0 for x, _ in flat)
 
     def _young_rows(self, b, yg, now, bx, by, bsize, light, rad):
         """A moonlet's clump (or a stretch of debris) on its orbit. The disc hides it while it passes behind. It
@@ -1838,9 +1861,10 @@ class Familiars:
         cx, cy, s = bx + xv * bsize, by + yv * bsize, mr * bsize
         n = yg.grains
         pts = _moon_shape(yg.spec, cx, cy, s, light, rad, n)
-        key = (self.gid0 + yg.slot, n)  # Its grains are close: a sparkle slot among them loses its boost (see _sparks).
+        key = (yg.slot, n)  # Its grains are close: a sparkle slot among them loses its boost (see _sparks).
         if yg.sparks is None or yg.sparks[0] != key:
-            yg.sparks = (key, [(11 * i + 2, _unboost(yg.spec.tone, 0.5)) for i in range(n) if _spark(key[0] + i)])
+            yg.sparks = (key, [(11 * i + 2, _unboost(yg.spec.tone, 0.5)) for i, gid in enumerate(self._gids(yg.slot, n))
+                               if _spark(gid)])
         for o, k in yg.sparks[1]:
             pts[o] *= k
         born = yg.born if b.origin is None else max(yg.born, b.born + 0.8 * CONDENSE)
