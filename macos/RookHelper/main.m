@@ -435,6 +435,33 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 
 @end
 
+// The panel moves to the screen that holds the front window once focus has stayed there this long, as on Linux
+// (FOLLOW_SETTLE_MS and FOLLOW_REST_MS in desktop/overlay.py): kFollowSettle in a turn, kFollowRest at rest.
+static const double kFollowSettle = 0.6;
+static const double kFollowRest = 2.5;
+// A check once a second catches a move no app switch reports, as Linux's _check_focus does once a second.
+static const double kFollowCheck = 1.0;
+
+// An app's visible normal-layer windows, front to back, so the first is its front window. An invisible or tiny
+// helper window is skipped. Rook's panel floats above layer 0, so it never matches.
+static NSArray<NSDictionary *> *appWindows(pid_t pid) {
+    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSMutableArray<NSDictionary *> *windows = [NSMutableArray array];
+    for (NSDictionary *info in infos) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid
+            || [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0
+            || [info[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+        id boundsInfo = info[(__bridge NSString *)kCGWindowBounds];
+        CGRect bounds = CGRectZero;
+        if (![boundsInfo isKindOfClass:[NSDictionary class]]
+            || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsInfo, &bounds)
+            || bounds.size.width <= 1 || bounds.size.height <= 1) continue;
+        [windows addObject:info];
+    }
+    return windows;
+}
+
 @interface PresencePanel : NSPanel
 @end
 
@@ -458,6 +485,9 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 @property (nonatomic, copy) NSString *allowedScheme;
 @property (nonatomic, copy) NSString *allowedHost;
 @property (nonatomic, strong) NSNumber *allowedPort;
+@property (nonatomic, assign) BOOL atRest;
+@property (nonatomic, strong) NSTimer *followTimer;
+@property (nonatomic, strong) NSScreen *followTarget;
 @end
 
 static BOOL isLoopbackURL(NSURL *url) {
@@ -474,13 +504,7 @@ static BOOL isLoopbackURL(NSURL *url) {
     (void)notification;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
-    NSRect screenFrame = NSScreen.mainScreen ? NSScreen.mainScreen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
-    NSRect fullFrame = NSScreen.mainScreen ? NSScreen.mainScreen.frame : screenFrame;
-    // Top centre of the screen, as Rook sits on Linux: the middle of the whole screen, so a side Dock does not
-    // push it off-centre, and below the menu bar. Whole points, so the panel stays sharp on a 1x screen.
-    NSRect frame = NSMakeRect(round(NSMidX(fullFrame) - self.width / 2),
-                              round(NSMaxY(screenFrame) - self.height - 24),
-                              self.width, self.height);
+    NSRect frame = [self panelFrameOn:NSScreen.mainScreen];
 
     PresencePanel *panel = [[PresencePanel alloc]
                             initWithContentRect:frame
@@ -513,6 +537,21 @@ static BOOL isLoopbackURL(NSURL *url) {
 
     [self loadPresenceInto:webView];
 
+    // Follow the active screen: on each app switch, and once a second for a window that moves to another screen.
+    self.atRest = YES;
+    __weak typeof(self) weakFollower = self;
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                                                                object:nil
+                                                                 queue:NSOperationQueue.mainQueue
+                                                            usingBlock:^(NSNotification *note) {
+        (void)note;
+        [weakFollower followActiveScreen];
+    }];
+    [NSTimer scheduledTimerWithTimeInterval:kFollowCheck repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        [weakFollower followActiveScreen];
+    }];
+
     if (self.enableKeys) {
         EventTapHost *tap = [[EventTapHost alloc] init];
         if (self.talkKeys) {
@@ -530,6 +569,67 @@ static BOOL isLoopbackURL(NSURL *url) {
             [self emitSmokeAndExit];
         });
     }
+}
+
+// Top centre of the screen, as Rook sits on Linux: the middle of the whole screen, so a side Dock does not push it
+// off-centre, and below the menu bar. Whole points, so the panel stays sharp on a 1x screen.
+- (NSRect)panelFrameOn:(NSScreen *)screen {
+    NSRect screenFrame = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+    NSRect fullFrame = screen ? screen.frame : screenFrame;
+    return NSMakeRect(round(NSMidX(fullFrame) - self.width / 2), round(NSMaxY(screenFrame) - self.height - 24),
+                      self.width, self.height);
+}
+
+// The screen that holds most of the front app's front window, or nil when no other app has a window on screen.
+// Window bounds need no permission.
+- (NSScreen *)activeScreen {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!front || front.processIdentifier == getpid()) return nil;
+    NSDictionary *info = appWindows(front.processIdentifier).firstObject;
+    CGRect bounds = CGRectZero;
+    if (!info || !CGRectMakeWithDictionaryRepresentation(
+            (__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &bounds)) return nil;
+    // CoreGraphics measures down from the top of the menu bar's screen, AppKit up from its bottom.
+    CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+    NSRect window = NSMakeRect(bounds.origin.x, top - CGRectGetMaxY(bounds), bounds.size.width, bounds.size.height);
+    NSScreen *best = nil;
+    CGFloat most = 0;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect overlap = NSIntersectionRect(window, screen.frame);
+        if (overlap.size.width * overlap.size.height > most) {
+            most = overlap.size.width * overlap.size.height;
+            best = screen;
+        }
+    }
+    return best;
+}
+
+// Focus is on the active screen. If that is another screen, the panel moves there once focus has stayed there
+// kFollowSettle in a turn or kFollowRest at rest, so a quick pass never moves it. With one screen nothing happens.
+- (void)followActiveScreen {
+    NSScreen *target = NSScreen.screens.count > 1 ? [self activeScreen] : nil;
+    if (!target) return;
+    if (NSEqualRects(target.frame, self.panel.screen.frame)) {  // Back on the panel's screen: a pending move ends.
+        [self.followTimer invalidate];
+        self.followTimer = nil;
+        return;
+    }
+    if (self.followTimer && NSEqualRects(target.frame, self.followTarget.frame)) return;  // Already waiting for it.
+    [self.followTimer invalidate];
+    self.followTarget = target;
+    __weak typeof(self) weakSelf = self;
+    self.followTimer = [NSTimer scheduledTimerWithTimeInterval:(self.atRest ? kFollowRest : kFollowSettle)
+                                                       repeats:NO
+                                                         block:^(NSTimer *timer) {
+        (void)timer;
+        AppDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.followTimer = nil;
+        NSScreen *now = [strongSelf activeScreen];  // Focus must still be there when the wait ends.
+        if (now && NSEqualRects(now.frame, strongSelf.followTarget.frame)) {
+            [strongSelf.panel setFrame:[strongSelf panelFrameOn:now] display:YES];
+        }
+    }];
 }
 
 - (void)loadPresenceInto:(WKWebView *)webView {
@@ -623,6 +723,14 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if ([kind isEqualToString:@"talk_keys"]) {
         [self.eventTap armKeys:message[@"keys"] ts:[[NSProcessInfo processInfo] systemUptime] isDown:nil];
         return YES;
+    }
+    if ([kind isEqualToString:@"overlay"]) {  // Rook's state tells a turn from rest. The page reads the line too.
+        NSDictionary *overlay = [message[@"overlay"] isKindOfClass:[NSDictionary class]] ? message[@"overlay"] : nil;
+        NSString *state = [overlay[@"state"] isKindOfClass:[NSString class]] ? overlay[@"state"] : nil;
+        if (state) {  // At rest as Linux's is_home: no turn shows, or a quiet one that stays at rest.
+            self.atRest = [@[@"ready", @"hidden", @"result", @"error"] containsObject:state]
+                || ([state isEqualToString:@"thinking"] && [overlay[@"quiet"] isEqual:@YES]);
+        }
     }
     return NO;
 }
@@ -795,20 +903,8 @@ static int runCaptureFocused(double maxWidth) {
     }
     pid_t pid = front.processIdentifier;
     NSString *app = front.localizedName ?: @"";
-    // Front to back, so the first visible normal-layer window of the front app is its front window. An invisible
-    // or tiny helper window is skipped. Rook's panel floats above layer 0, so it never matches.
-    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     NSMutableArray<NSNumber *> *windowIDs = [NSMutableArray array];
-    for (NSDictionary *info in infos) {
-        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid
-            || [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0
-            || [info[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
-        id boundsInfo = info[(__bridge NSString *)kCGWindowBounds];
-        CGRect bounds = CGRectZero;
-        if (![boundsInfo isKindOfClass:[NSDictionary class]]
-            || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsInfo, &bounds)
-            || bounds.size.width <= 1 || bounds.size.height <= 1) continue;
+    for (NSDictionary *info in appWindows(pid)) {
         id number = info[(__bridge NSString *)kCGWindowNumber];
         if ([number isKindOfClass:[NSNumber class]]) [windowIDs addObject:number];
     }

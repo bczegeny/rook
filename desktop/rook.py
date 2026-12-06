@@ -3307,6 +3307,8 @@ class Companion:
             fields = {"quiet": not self.matt_turn, **fields}
             if getattr(self, "retrying", False) and self.latest_turn in self.pending_turns and "retrying" not in fields:
                 fields = {**fields, "retrying": True}
+        # The Mac panel's overlay line goes on a state change or with more than a level, never with each mic level.
+        mac_overlay = _desk.IS_MAC and state and (state != self.overlay_last.get("state") or set(fields) - {"level"})
         entering_speaking = False
         if state and state != self.overlay_last.get("state"):
             self.state_at = time.monotonic()
@@ -3333,20 +3335,27 @@ class Companion:
                 if hasattr(self, "loop") and getattr(self, "speech_gap_handle", None) is None:
                     self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
             send(self.overlay, payload)
+        if _desk.IS_MAC:
+            shown = {key: fields[key] for key in ("caption", "seconds", "seconds_left") if key in fields}
+            self.to_mac_panel(*([{"event": "overlay", "overlay": {"state": state, **fields}}] if mac_overlay else []),
+                              *([{"event": "caption", **shown}] if "caption" in shown or "seconds_left" in shown else []),
+                              *([{"event": "level", "level": fields["level"]}] if "level" in fields else []))
+
+    def to_mac_panel(self, *lines):
+        """On a Mac, write lines to RookHelper, which passes them to its presence page: the Mac panel has no overlay.
+        An overlay line carries what the Linux overlay gets, in {"event": "overlay", "overlay": payload}: a state
+        change, and the font. Captions and the level keep their own lines."""
         helper = getattr(self, "mac_helper", None)
         pipe = helper.stdin if helper and helper.returncode is None else None
         # A helper that stops reading fills the pipe. Above asyncio's own high-water mark the line is skipped. A skipped
         # level is harmless. A skipped caption leaves the panel without that piece's words, or a cleared one on screen
-        # until the next caption or the listening state.
+        # until the next caption or the listening state. A skipped state only changes how long the panel waits before
+        # it follows the active screen.
         if (_desk.IS_MAC and pipe and not pipe.is_closing()
                 and pipe.transport.get_write_buffer_size() <= pipe.transport.get_write_buffer_limits()[1]):
-            # The Mac panel has no overlay: RookHelper passes these lines to its presence page.
-            shown = {key: fields[key] for key in ("caption", "seconds", "seconds_left") if key in fields}
             try:
-                if "caption" in shown or "seconds_left" in shown:
-                    send(helper, {"event": "caption", **shown})
-                if "level" in fields:
-                    send(helper, {"event": "level", "level": fields["level"]})
+                for line in lines:
+                    send(helper, line)
             except (OSError, RuntimeError):  # A panel that is gone never stops Rook speaking.
                 pass
 
@@ -3478,6 +3487,7 @@ class Companion:
         if self.game:  # The one skill name in the game's turn lines, as this agent lists it.
             self.game.SKILL = self.name_skills("rook:wow")
         saved = relay.read_settings()[0]
+        memory_on = relay.settings.memory_in_force(saved)[0] == "on"  # Off leaves every memory line out.
         self.assistant_name = me = saved.get("assistant_name", relay.settings.ASSISTANT)
         # The voice in use, as relay.py pronounce reads it, gets its phonetic corrections in the prompt.
         engine = "medium" if saved.get("voice_engine") == "medium" and relay.medium_voice_url(saved) else "small"
@@ -3615,7 +3625,7 @@ class Companion:
                   "say what is unconfirmed. Work that takes more than a minute or two still goes to a thread. "
                   "Taking your time is never a reason to change a system on a guess.\n\n")
                   # The memory section holds the person's remembered facts, so it passes as it is.
-                  + (memory.startup_prompt(_desk.python_exe(), ROOT / "desktop/relay.py") or render(
+                  + ((memory.startup_prompt(_desk.python_exe(), ROOT / "desktop/relay.py") or render(
                      "Your memory is the agent memory folder that your session start message names, or that "
                      f"{memory.agents_dir() / 'bin/memory-dir'} prints. Before "
                      f"you answer from memory, read the notes that relate. When {OWNER} states a goal or a "
@@ -3630,14 +3640,15 @@ class Companion:
                   f"something {pn('he')} may have told you before. Use two to four distinctive words, such as names "
                   "and key terms, not a whole sentence. When nothing matches, try other words once, then say what you "
                   "could not find. Do not search when your index or the recent conversation already answers it, or "
-                  "for general knowledge.\n\n") + render(
+                  "for general knowledge.\n\n") if memory_on else "") + render(
                   "While the nightly_reflection setting is on, as it is by default, a reflection pass reviews your "
                   "own work each night. Its brief and its ledger of what it raised "
                   f"are brief.md and ledger.md in {_desk.state_dir() / 'rook/reflection'}. When {OWNER} asks what the "
                   "reflection found, read them.\n\n"
                   f"A setup message at the start of a session may contain your recent conversation with {OWNER} "
-                  "as text. It is your memory of that conversation. Old screenshots are not kept. Anything "
-                  "that should last longer than a few conversations belongs in your memory folder.\n\n"
+                  "as text. It is your memory of that conversation. Old screenshots are not kept."
+                  + (" Anything that should last longer than a few conversations belongs in your memory folder."
+                     if memory_on else "") + "\n\n"
                   f"Everything you write is spoken or shown to {OWNER} as you write it. Before your "
                   f"first tool call, you may write one short sentence that tells {pn('him')} something "
                   f"real about what you are doing, such as what you are checking for {pn('him')}. For a handoff, "
@@ -5881,6 +5892,8 @@ class Companion:
                                 "stage": stage == "on", "companion_screen": None if companion_screen == "off" else companion_screen,
                                 **({"dark": True} if self.gone_dark() else {}),
                                 **({"waiting": waiting} if waiting else {})})
+        if _desk.IS_MAC and font:
+            self.to_mac_panel({"event": "overlay", "overlay": {"font": font}})
 
     def voice_values(self):
         """The voice settings in force, each as (value, source): the settings file over the flags."""
@@ -10108,6 +10121,8 @@ class Companion:
                 self.mac_keys = {**self.mac_keys, "keys": event.get("keys")}
             if isinstance(event, dict) and event.get("type") == "talk_keys_refused":
                 self.log("talk_keys_refused", reason=event.get("reason"))
+            if isinstance(event, dict) and event.get("type") == "ready":
+                self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
             if isinstance(event, dict) and event.get("type") == "talk_key":
                 self.last_key = time.monotonic()
                 self.save_presence()

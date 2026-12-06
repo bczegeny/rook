@@ -52,9 +52,10 @@ SKILLS = [
 ]
 OPTIONAL_SKILLS = frozenset({"wow/SKILL.md"})
 # Rook's system prompt from rook.py. The memory lines follow it, from memory().
+MEMORY_PHRASE = "that your session start message names"  # Only in the memory lines: memory off skips its row.
 PROMPT = [
     ("a full Claude Code session", "a full Antigravity session"),
-    ("that your session start message names", "that the session start lines at the end of this prompt name"),
+    (MEMORY_PHRASE, "that the session start lines at the end of this prompt name"),
     # Neon thinks for seconds before each tool. A sentence first lets the owner hear it start at once, but only when they
     # asked: Rook speaks text before a tool at once, so in any other turn it would break the silence of a PASS.
     ("first tool call, you may write one short sentence",
@@ -691,11 +692,16 @@ def memory(workspace):
 
 
 def prompt(text, workspace, beats=False):
-    """Antigravity's system prompt append, from Rook's prompt for Claude Code."""
+    """Antigravity's system prompt append, from Rook's prompt for Claude Code. With the memory setting off, Rook's
+    prompt has no memory lines, so the memory row and the session start lines are left out."""
+    import settings  # Here, as in owned(): the tool hook runs on every tool call.
+    memory_on = settings.memory_in_force(settings.read_settings()[0])[0] == "on"
     # The prompt came rendered from rook.py, where its data passes as it is. Only the table's own words fill in here.
-    table = [(old, owned(new.replace(PROMPT_BEATS_DROP, "") if beats else new)) for old, new in PROMPT]
+    table = [(old, owned(new.replace(PROMPT_BEATS_DROP, "") if beats else new)) for old, new in PROMPT
+             if memory_on or old != MEMORY_PHRASE]
     return (edit(text, table, "Rook's system prompt")
-            + owned("\n\nSession start lines, from ⟦owner⟧'s session start hook:\n") + memory(workspace))
+            + (owned("\n\nSession start lines, from ⟦owner⟧'s session start hook:\n") + memory(workspace)
+               if memory_on else ""))
 
 
 def setup(wow):

@@ -87,9 +87,10 @@ SKILLS = [
      "They are already loaded from the `wow` MCP server."),
 ]
 OPTIONAL_SKILLS = frozenset({"wow/SKILL.md"})
+MEMORY_PHRASE = "that your session start message names"  # Only in the memory lines: memory off skips its row.
 PROMPT = [
     ("a full Claude Code session", "a full Codex session"),
-    ("that your session start message names", "that the session start lines at the end of this prompt name"),
+    (MEMORY_PHRASE, "that the session start lines at the end of this prompt name"),
 ]
 SETUP = [(" When a tool you used before is missing, search for it again.", "")]
 CLAUDE_ONLY = ("${CLAUDE_", "mcp__", "ToolSearch")
@@ -519,9 +520,12 @@ def memory(workspace, agents_dir=None):
 
 
 def adapt_prompt(text, workspace, agents_dir=None):
-    """Adapt Rook's system prompt for Codex and append shared session-start lines when present."""
-    adapted = edit(text, PROMPT, "Rook's system prompt")  # Rendered already in rook.py, where its data passes as it is.
-    if lines := memory(workspace, agents_dir=agents_dir):  # The hook's lines are data, passed as they are.
+    """Adapt Rook's system prompt for Codex and append shared session-start lines when present. With the memory
+    setting off, Rook's prompt has no memory lines, so the memory row and the session start lines are left out."""
+    memory_on = rook_settings.memory_in_force(rook_settings.read_settings()[0])[0] == "on"
+    table = [row for row in PROMPT if memory_on or row[0] != MEMORY_PHRASE]
+    adapted = edit(text, table, "Rook's system prompt")  # Rendered already in rook.py, where its data passes as it is.
+    if memory_on and (lines := memory(workspace, agents_dir=agents_dir)):  # The hook's lines are data, passed as they are.
         adapted += rook_settings.render(f"\n\nSession start lines, from {OWNER}'s session start hook:\n") + lines
     return adapted
 

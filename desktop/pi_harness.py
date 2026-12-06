@@ -219,7 +219,8 @@ class Pi(Harness):
         """Send the setup turn, with the lines of the owner's session start hook, run in Pi's own folder, as Claude
         Code's hook adds them to its session. The hook takes about 20 ms."""
         cwd = desk.process_cwd(process.pid, getattr(self, "workspace", None))
-        if lines := codex_harness.memory(cwd):  # The hook's lines are data, passed as they are.
+        memory_on = settings.memory_in_force(settings.read_settings()[0])[0] == "on"  # Off: no session start lines.
+        if memory_on and (lines := codex_harness.memory(cwd)):  # The hook's lines are data, passed as they are.
             text += settings.render(f"\n\nSession start lines, from {OWNER}'s session start hook:\n") + lines
         self.process, self.setup_uuid, self.heard = process, uuid, time.monotonic()
         self.running, self.steered, self.queue = None, [], []

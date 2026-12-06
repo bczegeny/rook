@@ -269,7 +269,7 @@ def _searches(since, until):
     file gives none."""
     found = []
     try:
-        with recall.log_path().open(errors="replace") as handle:
+        with recall.log_path().open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 try:
                     row = json.loads(line)

@@ -1130,6 +1130,33 @@ def check_settings():
             assert "nightly_reflection: on (default)" in run_cli("get", "nightly_reflection").stdout
             assert "Saved nightly_reflection = off." in run_cli("set", "nightly_reflection", "Off").stdout
             assert "must be on or off" in run_cli("set", "nightly_reflection", "maybe").stderr
+            # memory: off saves, remember refuses, and each reply says what stops at once and what at the next start.
+            assert "memory: on (default)" in run_cli("get", "memory").stdout
+            told = run_cli("set", "memory", "Off").stdout
+            assert told == ("Saved memory = off. relay.py remember, recall.py search and Rook's nightly dream stop at "
+                            "once. From Rook's next start, Rook loads no memory index and has no memory lines in its "
+                            "prompt. Your notes and the journal stay as they are.\n"), told
+            assert "memory: off (settings file)" in run_cli("get", "memory").stdout
+            refused = run_cli("remember", "A fact and why.")
+            assert (refused.returncode, refused.stderr) == (1, "Rook's memory is off. Nothing was saved.\n"), refused
+            assert "must be on or off" in run_cli("set", "memory", "maybe").stderr
+            assert run_cli("set", "memory", "previous").stdout == (
+                "Saved memory = on. relay.py remember, recall.py search and Rook's own dream work again at once. "
+                "Rook's memory lines and index come back at its next start.\n")
+            shared_home = base / "shared-home"
+            (shared_home / ".agents/hooks").mkdir(parents=True)
+            (shared_home / ".agents/hooks/memory-context.sh").write_text("")
+            told = run_cli("set", "memory", "off", HOME=str(shared_home)).stdout
+            assert told == ("Saved memory = off. recall.py search stops at once. From Rook's next start, Rook adds no "
+                            "memory lines to its prompt and runs no session start hook itself. Your notes and the "
+                            "journal stay as they are. The shared nightly dream still reads Rook's conversations into "
+                            "Rook's notes. Claude Code still runs your own session start hook, which loads the shared "
+                            "memory index and tells the agent how to save a note. relay.py memory remove-shared "
+                            "removes the shared memory system for every agent.\n"), told
+            told = run_cli("set", "memory", "on", HOME=str(shared_home)).stdout
+            assert told == ("Saved memory = on. recall.py search works again at once. Rook's memory lines come back at "
+                            "its next start, and Rook runs your session start hook again on agents other than Claude "
+                            "Code.\n"), told
             keys = run_cli("set", "talk_keys", "rightctrl, F15")
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
@@ -2860,6 +2887,13 @@ def check():
                 (rt_dir / "rook-restart-note").unlink()
                 by_hand = run_ctl(["reflect"], state=off_state, agent=f"{sys.executable} {marker}", config=off_config)
                 assert by_hand.returncode == 0 and ran.exists(), (by_hand.stdout, by_hand.stderr)
+                # memory off as well: the dream skips Rook, and the note says nothing of memory.
+                (off_config / "rook/settings.json").write_text(json.dumps({"nightly_reflection": "off", "memory": "off"}))
+                day_off = run_ctl(["daily-restart"], state=off_state, config=off_config)
+                assert day_off.returncode == 0 and "Skipped dream: Rook's memory is off." in day_off.stdout, \
+                    (day_off.stdout, day_off.stderr)
+                assert (rt_dir / "rook-restart-note").read_text() == DAILY_NOTE_NO_MEMORY
+                (rt_dir / "rook-restart-note").unlink()
 
                 # Progress lines print at most once a minute, checked with a fake clock.
                 import contextlib
