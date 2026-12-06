@@ -1014,7 +1014,7 @@ class Familiars:
         _settle then brings the others to the new count, one at a time."""
         self._free_old(now)
         live = [b for b in self.bodies.values() if b.finish_at is None]
-        asking = sum(1 for b in live if b.fil is not None or b.asking_at is not None)
+        asking = sum(1 for b in live if b.fil is not None or (b.asking_at is not None and b.answered_at is None))
         self.nb, self.ny, self.nh = budget(len(live) + coming, sum(1 for b in live for y in b.young if y.gone is None),
                                            self.stage.grains, self.stage.trace + FIL * (asking + 1))
         for b in self.bodies.values():
@@ -1090,6 +1090,9 @@ class Familiars:
             b.shrink += (shrink - b.shrink) * e
             b.spread += (spread - b.spread) * e
             b._ramp(now, dt)
+            if b.fil is not None and b.fil_p <= 0.0 and b.answered_at is not None:  # Answered: its filament has gone.
+                self.pool.free(b.fil[0])
+                b.fil = None
             ask = b.asking(now)
             fin = 0.0 if b.finish_at is None else smooth((now - b.finish_at) / 1.2)
             b.rate = (1.0 - ask) * (1.0 - 0.6 * fin)  # Asking, it goes still: stillness is the signal.
@@ -1675,6 +1678,16 @@ def drop_now(flock, tid):
     b = flock.bodies.get(tid)
     if b is not None:
         flock._drop(b)
+
+
+def answered_now(flock, tid, at):
+    """An answer that comes unseen: the asking pose and the filament end at once, not on the next view."""
+    flock.answered(tid, at)
+    b = flock.bodies[tid]
+    b.ask_p = b.gather_p = b.fil_p = 0.0
+    if b.fil is not None:
+        flock.pool.free(b.fil[0])
+        b.fil = None
 
 
 def young_home_now(flock, tid, cid, going=False):

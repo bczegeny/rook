@@ -5175,8 +5175,10 @@ class FlightsState:
             self._detail(f, now)
             if f["state"] == "asking" and (b.asking_at is None or b.answered_at is not None):
                 flock.ask(fid, now)
-            elif f["state"] == "working" and b.asking_at is not None and b.answered_at is None:
+            elif f["state"] == "working" and b.asking_at is not None and b.answered_at is None and shown:
                 flock.answered(fid, now)
+            elif f["state"] == "working" and b.asking_at is not None and b.answered_at is None:
+                familiars.answered_now(flock, fid, now)  # Unseen, the pose ends at once.
             kids = [c["id"] for c in f["children"]]
             live = [y.cid for y in b.young if y.gone is None]
             for cid in kids:

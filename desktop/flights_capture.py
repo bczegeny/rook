@@ -499,7 +499,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache, check_long_name):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers):
         case()
     print("flights: ok")
 
@@ -570,6 +570,25 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+
+
+def check_answers():
+    """An answer frees the asking filament once it has gone; one that comes unseen ends the pose at once."""
+    sc, clock, run = live()
+    opened(sc, clock, run)
+    feed(sc, {"flights": roster([0, 1], asking=(0,))}, clock.t)
+    run(2.5)
+    b = sc.flights.flock.bodies["oak/t0"]
+    assert b.fil is not None and b.ask_p == 1.0
+    feed(sc, {"flights": roster([0, 1])}, clock.t)
+    run(2.5)
+    assert b.fil is None and b.ask_p == 0.0, "the filament's slots come back"
+    feed(sc, {"flights": roster([0, 1], asking=(0,))}, clock.t)
+    run(2.5)
+    feed(sc, {"state": "thinking"}, clock.t)
+    run(0.5)
+    feed(sc, {"flights": roster([0, 1])}, clock.t)
+    assert not sc.flights.visible() and b.fil is None and b.ask_p == b.gather_p == b.fil_p == 0.0, "an unseen answer"
 
 
 def check_long_name():
