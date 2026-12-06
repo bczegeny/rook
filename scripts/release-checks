@@ -128,6 +128,7 @@ run relay-verify "$PY" desktop/relay.py --check-verify
 run models "$SYS_PY" desktop/models.py --check
 run work "$SYS_PY" desktop/work.py
 run watch "$SYS_PY" desktop/watch.py
+run t3-state "$SYS_PY" desktop/t3_state.py --check
 run mailbox "$SYS_PY" desktop/mailbox.py
 run journal "$SYS_PY" desktop/journal.py
 run reflect "$SYS_PY" desktop/reflect.py

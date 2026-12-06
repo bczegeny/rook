@@ -671,7 +671,15 @@ def check_settings():
             assert live_dr.stdout.strip() == ("Saved debug_replay = on. Shift and a right-click, or Shift and a "
                                               "left-click, on the resting loop use it from now on."), live_dr.stdout
             assert [cmd for cmd, _ in asked] == ["overlay"], asked
+            # flights_view also only tells the overlay, and the daemon's reads follow it.
+            asked[:] = []
+            live_fv = run_cli("set", "flights_view", "Always")
+            assert live_fv.stdout.strip() == ("Saved flights_view = always. The threads in flight show around Rook's "
+                                              "loop all the time."), live_fv.stdout
+            assert [cmd for cmd, _ in asked] == ["overlay"], asked
+            assert "flights_view: always (settings file)" in run_cli("get", "flights_view").stdout
             refuse.append("overlay")
+            assert "The running Rook did not take it (bad)" in run_cli("set", "flights_view", "previous").stdout
             old_dr = run_cli("set", "debug_replay", "off")
             assert "The running Rook did not take it for Shift and a left-click (bad)" in old_dr.stdout, old_dr.stdout
             refuse.remove("overlay")
@@ -1130,6 +1138,8 @@ def check_settings():
             assert "nightly_reflection: on (default)" in run_cli("get", "nightly_reflection").stdout
             assert "Saved nightly_reflection = off." in run_cli("set", "nightly_reflection", "Off").stdout
             assert "must be on or off" in run_cli("set", "nightly_reflection", "maybe").stderr
+            assert "flights_view: hover (" in run_cli("get", "flights_view").stdout  # "previous" saved it earlier.
+            assert "must be hover, always, off" in run_cli("set", "flights_view", "maybe").stderr
             # memory: off saves, remember refuses, and each reply says what stops at once and what at the next start.
             assert "memory: on (default)" in run_cli("get", "memory").stdout
             told = run_cli("set", "memory", "Off").stdout

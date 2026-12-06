@@ -3181,6 +3181,260 @@ def check_agent():
                     assert len(shown) == 7
                 finally:
                     relay.BUILD_THREAD, relay.BUILD_THREADS = old_fan_bt
+                # Flights: the out pulse fires as a send's tool call starts, on every agent, since each harness turns
+                # its own T3 call into the same tool_use block. A declined call's twin, a call with no thread and an
+                # off view pulse nothing. The in pulse fires as a thread's news is queued, and a Herdr send pulses out.
+                import codex_harness
+                import pi_harness
+                heard = []
+                c = companion()
+                c.__dict__.update(overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(
+                    write=lambda line: heard.append(json.loads(line)))), capture_finished=asyncio.Event(),
+                                  delegating={}, turn_tools=[], latest_turn="turn-1", pending_turns={"turn-1"},
+                                  show=lambda state, **fields: None, flights_view="hover",
+                                  watcher=SimpleNamespace(add=lambda *found, **_: None, keep_work=lambda change: None,
+                                                          entries={}), roster=watch.Roster())
+                c.capture_finished.set()
+
+                def pulses():
+                    found = [m["flight_pulse"] for m in heard if "flight_pulse" in m]
+                    heard.clear()
+                    return found
+
+                async def through(*messages):
+                    async def read(_):
+                        for message in messages:
+                            yield message
+                    c.harness.read, c.agent = read, SimpleNamespace(stdout=None)
+                    await c.read_stream()
+                send_args = {"threadId": "t2", "message": "Brief."}
+                cx = codex_harness.Codex()
+                cx.begin(SimpleNamespace(pid=None, stdin=SimpleNamespace(write=lambda line: None)), "s", "setup", "Setup.")
+                agy = agy_harness.Antigravity()
+                agy.names, agy.denied = ["t3"], ()
+                agy.begin(SimpleNamespace(pid=None, kill=lambda: None, stdin=SimpleNamespace(write=lambda line: None)),
+                          "s", "setup", "Setup.")
+                agy.session, agy.outbox = "sid", []
+
+                def agy_call(call_id, **update):
+                    return [m for m in agy.handle({"method": "session/update", "params": {"sessionId": "sid", "update": {
+                        "sessionUpdate": "tool_call", "toolCallId": call_id, "status": "in_progress", **update}}})
+                            if m.get("type") == "assistant"]
+                by_agent = {
+                    "claude": [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "k1",
+                                                                              "name": "mcp__t3__t3_thread_send",
+                                                                              "input": send_args}]}}],
+                    "codex": [m for m in cx.handle({"method": "item/started", "params": {"item": {
+                        "type": "mcpToolCall", "id": "x1", "server": "t3", "tool": "t3_thread_send",
+                        "arguments": send_args}}}) if m.get("type") == "assistant"],
+                    "antigravity": agy_call("a1", name="call_mcp_tool", rawInput={
+                        "ServerName": "t3", "ToolName": "t3_thread_send", "Arguments": send_args}),
+                    "antigravity, direct name": agy_call("a2", name="mcp_t3_t3_thread_send", rawInput=send_args),
+                    "pi": [pi_harness.tool_use("p1", "mcp__t3__t3_thread_send", send_args)]}
+                local_m = watch.local_machine()
+                for agent, messages in by_agent.items():
+                    assert len(messages) == 1, (agent, messages)
+                    await through(*messages)
+                    assert pulses() == [{"id": f"{local_m}/t2", "way": "out"}], agent
+                # Antigravity's twin of a declined call, born failed under the same id, is the same send.
+                await through({**by_agent["antigravity"][0], "message": {"content": [
+                    {**by_agent["antigravity"][0]["message"]["content"][0], "status": "failed"}]}})
+                assert pulses() == [], "a twin pulsed"
+                # A launch names its thread only in its result, which pulses; a send to no thread pulses nothing.
+                await through({"type": "assistant", "message": {"content": [
+                                   {"type": "tool_use", "id": "l1", "name": "mcp__t3__t3_thread_launch",
+                                    "input": {"projectId": "rook", "title": "New", "message": "Go."}},
+                                   {"type": "tool_use", "id": "l2", "name": "mcp__t3__t3_thread_send",
+                                    "input": {"message": "No thread."}}]}},
+                              {"type": "user", "message": {"content": [
+                                  {"type": "tool_result", "tool_use_id": "l1", "is_error": False,
+                                   "content": json.dumps({"threadId": "t7", "runId": "run:t7:ordinal:1"})}]}})
+                assert pulses() == [{"id": f"{local_m}/t7", "way": "out"}]
+                # The watcher's news, and a thread's own tell, pulse in as they are queued.
+                queued = []
+                c.inbox = SimpleNamespace(put_nowait=queued.append,
+                                          put_kept=lambda item: asyncio.sleep(0, queued.append(item)))
+                c.watch_news("Finished.", None, {"machine": "host-b", "thread": "t5"})
+                c.watch_news("A note with no thread.", None, None)
+                assert pulses() == [{"id": "host-b/t5", "way": "in"}] and len(queued) == 2
+                c.__dict__.update(watched_title=lambda source: None, capture_item=lambda *a: asyncio.sleep(0, []),
+                                  loop=asyncio.get_running_loop())
+                c.watcher.note_tell = lambda thread, asks: asyncio.sleep(0)
+                assert await c.request("tell t5", "All done here.") == {"ok": True}
+                assert pulses() == [{"id": f"{local_m}/t5", "way": "in"}] and queued[-1][0] == "inbox"
+                # relay.py herdr's send reaches Rook as a watch: it pulses out on the agent's flight.
+                c.watcher.add, c.watcher.listing = lambda *a, **k: None, lambda: []
+                assert (await c.request("watch", json.dumps({"thread": "herdr:pi-1", "title": "pi-1"})))["ok"]
+                assert pulses() == [{"id": "herdr:pi-1", "way": "out"}]
+                # Only a real send pulses: listing or reading a thread's questions sends nothing, an answer does, and a
+                # send to an empty thread id names no flight.
+                await through({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": f"q{n}", "name": "mcp__t3__t3_pending_request",
+                     "input": {"action": action, "threadId": "t2", "requestId": "r1", "answer": "Yes."}}
+                    for n, action in enumerate(("list", "read", "respond"))] + [
+                    {"type": "tool_use", "id": "e1", "name": "mcp__t3__t3_thread_send",
+                     "input": {"threadId": "", "message": "Brief."}}]}})
+                assert pulses() == [{"id": f"{local_m}/t2", "way": "out"}]
+                # A pulse never breaks a send: with an overlay whose pipe broke, every send, tell, watch and news step
+                # still completes.
+                def broken(line):
+                    raise BrokenPipeError("the overlay closed")
+                c.overlay = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=broken))
+                added, told = [], []
+                c.watcher.add = lambda *found, **_: added.append(found[0])
+                c.watcher.note_tell = lambda thread, asks: asyncio.sleep(0, told.append(thread))
+                await through(*by_agent["claude"],
+                              {"type": "assistant", "message": {"content": [
+                                  {"type": "tool_use", "id": "l3", "name": "mcp__t3__t3_thread_launch",
+                                   "input": {"projectId": "rook", "title": "New", "message": "Go."}}]}},
+                              {"type": "user", "message": {"content": [
+                                  {"type": "tool_result", "tool_use_id": "l3", "is_error": False,
+                                   "content": json.dumps({"threadId": "t8", "runId": "run:t8:ordinal:1"})}]}})
+                assert "t8" in added and "l3" not in c.delegating, (added, c.delegating)
+                assert await c.request("tell t5", "Done too.") == {"ok": True}
+                await asyncio.sleep(0)
+                assert told == ["t5"], told
+                assert (await c.request("watch", json.dumps({"thread": "herdr:pi-2", "title": "pi-2"})))["ok"]
+                assert ("herdr", local_m, "pi-2") in c.roster.rows
+                queued.clear()
+                c.watch_news("Finished.", None, {"machine": "host-b", "thread": "t5"})
+                assert len(queued) == 1
+                c.overlay = SimpleNamespace(returncode=None, stdin=SimpleNamespace(
+                    write=lambda line: heard.append(json.loads(line))))
+                # flights_view off: no pulse at all.
+                c.flights_view = "off"
+                c.watch_news("Finished.", None, {"machine": "host-b", "thread": "t5"})
+                await through(*by_agent["claude"])
+                assert pulses() == []
+
+                # The flights list: from T3's state and the roster's Herdr rows, state only from them. A thread whose
+                # run ended, on a machine that still answers, lands and stays KEEP_SECONDS. One on a machine that does
+                # not answer is dropped. Every string is cleaned and cut as the send fan's are.
+                live = {"thread": "t1", "title": "Build the feed", "model": "claude-opus-5-5", "provider": "claudeAgent",
+                        "started": "2026-12-05T10:00:00Z", "questions": 0, "approvals": 0, "children": [
+                            {"id": "s1", "thread": "c1", "title": "Design A", "model": "claude-haiku-5-5",
+                             "provider": "claudeAgent", "origin": "provider_native", "started": "2026-12-05T10:01:00Z",
+                             "progress": "Reading notes"},
+                            {"id": "s2", "thread": "c2", "title": "Design B", "model": None, "provider": "codex",
+                             "origin": "app_owned", "started": None, "progress": None}]}
+                asking = {**live, "thread": "t3", "title": "Asks", "questions": 1, "children": [],
+                          "started": "2026-12-05T09:00:00Z"}
+                herdr_rows = [{"orchestrator": "herdr", "machine": local_m, "id": "pi-1", "title": "pi\x00 one\ud800",
+                               "status": "blocked"},
+                              {"orchestrator": "herdr", "machine": "host-b", "id": "cc", "title": "cc", "status": "working"},
+                              {"orchestrator": "herdr", "machine": local_m, "id": "old", "title": "old", "status": "idle"}]
+                names = {(local_m, "t1"): "Wire the flights\x07 feed " + "w" * 900}
+                both = {local_m, "host-b"}  # The machines whose Herdr answered lately.
+                first = flight_list({}, {local_m: [live, asking], "host-b": []}, herdr_rows, both, names, local_m, 1000.0)
+                # Oldest first: Herdr's agents were first seen at "now", 1000, and T3's threads started in 2026.
+                assert list(first) == ["herdr:host-b/cc", "herdr:pi-1", f"{local_m}/t3", f"{local_m}/t1"], list(first)
+                one = first[f"{local_m}/t1"]
+                assert {k: one[k] for k in ("name", "agent", "model", "machine", "state", "finished")} == {
+                    "name": "Build the feed", "agent": "claudeAgent", "model": "claude-opus-5-5", "machine": local_m,
+                    "state": "working", "finished": None}
+                assert one["since"] == int(datetime(2026, 12, 5, 10, tzinfo=timezone.utc).timestamp())
+                assert one["doing"].startswith("Wire the flights feed w") and len(one["doing"]) == t3_state.TEXT_CAP
+                assert one["children"] == [
+                    {"id": "s1", "name": "Design A", "model": "claude-haiku-5-5", "state": "working",
+                     "since": one["since"] + 60, "doing": "Reading notes"},
+                    {"id": "s2", "name": "Design B", "model": None, "state": "working", "since": None,
+                     "doing": "Design B"}]
+                assert first[f"{local_m}/t3"]["state"] == "asking" and first[f"{local_m}/t3"]["doing"] == "Asks"
+                pi = first["herdr:pi-1"]
+                assert (pi["state"], pi["name"], pi["agent"], pi["since"]) == ("asking", "pi one?", "herdr", 1000), pi
+                json.dumps(list(first.values()), ensure_ascii=False).encode("utf-8")  # No lone surrogate is left.
+                # t1's run ends and the Herdr agent works on: t1 lands with its finish time, without its children, and
+                # the agent keeps its first-seen time. host-b's T3 stops answering: nothing of it is shown.
+                herdr_rows[0]["status"] = "working"
+                second = flight_list(first, {local_m: [asking], "host-b": None}, herdr_rows, both, names, local_m, 1060.0)
+                landed = second[f"{local_m}/t1"]
+                assert (landed["state"], landed["finished"], landed["children"]) == ("landed", 1060, [])
+                assert second["herdr:pi-1"]["state"] == "working" and second["herdr:pi-1"]["since"] == 1000
+                assert flight_list(second, {local_m: [asking]}, herdr_rows, both, names, local_m,
+                                   1060.0 + watch.KEEP_SECONDS - 1)[f"{local_m}/t1"]["finished"] == 1060
+                assert f"{local_m}/t1" not in flight_list(second, {local_m: [asking]}, herdr_rows, both, names, local_m,
+                                                          1060.0 + watch.KEEP_SECONDS)
+                # The local read is unknown: its threads are dropped, not landed. Herdr's rows still show.
+                gone = flight_list(second, {local_m: None}, herdr_rows, both, names, local_m, 1070.0)
+                assert set(gone) == {"herdr:pi-1", "herdr:host-b/cc"}, set(gone)
+                # host-b's Herdr stops answering, so the daemon passes none of its rows: its agent is dropped, not
+                # shown and not landed.
+                unheard = flight_list(second, {local_m: [asking]}, herdr_rows[:1], {local_m}, names, local_m, 1070.0)
+                assert "herdr:host-b/cc" not in unheard and unheard["herdr:pi-1"]["state"] == "working", unheard
+                # A landed thread that starts a new run flies again.
+                again = flight_list(second, {local_m: [live, asking]}, herdr_rows, both, names, local_m, 1080.0)
+                assert again[f"{local_m}/t1"]["state"] == "working" and again[f"{local_m}/t1"]["finished"] is None
+
+                # The daemon's loop: reads on a worker thread, sends the list only when it changed and once after an
+                # overlay start, reads nothing while flights_view is off, and logs an unknown read once.
+                reads, rows_logged, threads = [], [], set()
+                feed = {"now": [live]}
+
+                def read_flights(names):
+                    threads.add(threading.current_thread() is threading.main_thread())
+                    reads.append(1)
+                    found = feed["now"]
+                    return found, None if found is not None else "T3's state file could not be read", names, local_m
+                c.read_flights, c.log = read_flights, lambda event, **fields: rows_logged.append((event, fields))
+                # A Herdr agent saved as working before this start: no refresh has heard Herdr yet, so it never shows.
+                c.flights_view, c.flights_sent, heard[:] = "hover", None, []
+                c.roster = watch.Roster([{"orchestrator": "herdr", "machine": local_m, "id": "saved", "title": "saved",
+                                          "status": "working", "scope": "herdr"}])
+                old_flight_seconds, globals()["FLIGHT_SECONDS"] = FLIGHT_SECONDS, 0.02
+                task = asyncio.ensure_future(c.keep_flights())
+                try:
+                    await asyncio.sleep(0.1)
+                    sent_lists = [m["flights"] for m in heard if "flights" in m]
+                    assert len(sent_lists) == 1 and [f["id"] for f in sent_lists[0]] == [f"{local_m}/t1"], sent_lists
+                    assert len(reads) > 2 and threads == {False}, (len(reads), threads)  # Never on the event loop.
+                    feed["now"] = [live, asking]
+                    await asyncio.sleep(0.06)
+                    sent_lists = [m["flights"] for m in heard if "flights" in m]
+                    assert len(sent_lists) == 2 and len(sent_lists[1]) == 2, sent_lists
+                    feed["now"] = None
+                    await asyncio.sleep(0.1)
+                    assert [e for e, _ in rows_logged].count("flights_unknown") == 1, rows_logged
+                    sent_lists = [m["flights"] for m in heard if "flights" in m]
+                    assert len(sent_lists) == 3 and sent_lists[2] == [], sent_lists  # Unknown shows nothing.
+                    # A refresh hears Herdr: the saved agent is live now.
+                    feed["now"] = [live]
+                    c.roster.herdr_seen[local_m] = time.monotonic()
+                    await asyncio.sleep(0.06)
+                    assert [f["id"] for f in [m["flights"] for m in heard if "flights" in m][-1]] == [
+                        f"{local_m}/t1", "herdr:saved"], heard[-1]
+                    c.roster.herdr_seen.clear()
+                    # The setting, on send_font's path: the overlay hears it, and off stops the reads.
+                    settings_file = relay.settings.CONFIG
+                    settings_file.parent.mkdir(parents=True, exist_ok=True)
+                    kept = settings_file.read_text() if settings_file.exists() else None
+                    c.__dict__.update(debug_replay_on=False, dark=None, held_waiting=None, gone_dark=lambda: False)
+                    try:
+                        for mode in ("always", "off"):
+                            settings_file.write_text(json.dumps({"flights_view": mode}))
+                            heard.clear()
+                            Companion.send_font(c)
+                            assert c.flights_view == mode and {"flights_view": mode} in [
+                                {"flights_view": m["flights_view"]} for m in heard if "flights_view" in m], heard
+                        await asyncio.sleep(0.05)
+                        count = len(reads)
+                        await asyncio.sleep(0.1)
+                        assert len(reads) == count, "flights_view off still reads"
+                        # t1 ended while nothing showed. On again, as after an overlay start: the list goes again at
+                        # once, and t1 is not shown as freshly landed.
+                        feed["now"] = []
+                        settings_file.write_text(json.dumps({"flights_view": "hover"}))
+                        heard.clear()
+                        Companion.send_font(c)
+                        await asyncio.sleep(0.05)
+                        assert [m["flights"] for m in heard if "flights" in m][:1] == [[]], heard
+                    finally:
+                        if kept is None:
+                            settings_file.unlink()
+                        else:
+                            settings_file.write_text(kept)
+                finally:
+                    task.cancel()
+                    globals()["FLIGHT_SECONDS"] = old_flight_seconds
                 # NUL bytes are stripped and files past MODEL_PREFERENCES_LIMIT are cut with a one-line note.
                 prefs_path.write_bytes(b"Build\x00 thread: Opus\x00\n")
                 _, sp, _ = await start_session("claude")
