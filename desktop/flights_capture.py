@@ -109,7 +109,7 @@ class Camera:
     def names(self, cr, sc, cx, cy, scale):
         """The flights' names as the overlay's _append_flight_names lays them, in Cairo."""
         fl = sc.flights
-        for text, x, top, alpha, t_r, anchor, grow, kind in fl.spots if fl is not None else ():
+        for text, x, top, alpha, t_r, anchor, grow, kind, cut in fl.spots if fl is not None else ():
             key = (text, scale, grow, kind)
             if key not in self.sprites:
                 self.sprites[key] = ov._flight_sprite(self.probe, text, scale, grow, kind)
@@ -117,7 +117,7 @@ class Camera:
             sx, sy = fl.corner(geo, x, top, anchor)
             px, py = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale
             cr.set_source_surface(sprite, px, py)  # The sprite carries its own device scale.
-            if (tail := fl.tail(geo, sx)) is not None:  # A line too wide for the stage fades out at its margin.
+            if (tail := fl.tail(geo, sx, cut)) is not None:  # A cut name, or a line too wide for the stage, fades out.
                 fade = cairo.LinearGradient(cx + tail[0], 0, cx + tail[1], 0)
                 fade.add_color_stop_rgba(0, 0, 0, 0, alpha)
                 fade.add_color_stop_rgba(1, 0, 0, 0, 0)
@@ -621,7 +621,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -757,8 +757,8 @@ def check_answers():
 
 
 def check_long_name():
-    """A 200 character name keeps its body inside the stage. On the companion stage it starts at the margin and fades
-    its tail before the other edge; on the main overlay it would cross the loop anywhere, so the model holds it."""
+    """A 200 character name keeps its body inside the stage, and on both surfaces shows cut to its room: its ink
+    starts inside the stage and it fades out before the stage's edge, with no ellipsis."""
     for staged in (False, True):
         sc, clock, run = live(ids=(), staged=staged)
         long = dict(flight(0), name=" ".join(["Long"] * 40))
@@ -769,19 +769,17 @@ def check_long_name():
         b = fl.flock.bodies["oak/t0"]
         assert abs(b.last[0]) <= hw - ov.FLIGHT_MARGIN, "its body stays inside"
         assert all(abs(box[1]) <= hw and abs(box[1] + box[3]) <= hw for box in fl.boxes), "and so does its box"
-        name = next((s for s in fl.spots if s[0].startswith("LONG LONG") or s[0].startswith("Long Long")), None)
-        if not staged:
-            assert name is None, "the main overlay holds a name that would cross the loop"
-            continue
+        name = next(s for s in fl.spots if s[0].startswith("LONG LONG") or s[0].startswith("Long Long"))
         geo = fl.geometry(name[0], name[6], name[7])
         sx = fl.corner(geo, name[1], name[2], name[5])[0]
-        assert abs(sx + geo[0][0] + fl.edge) < 1.0 and fl.tail(geo, sx) == (fl.edge - ov.FLIGHT_MARGIN, fl.edge)
+        tail = fl.tail(geo, sx, name[8])
+        assert name[8] is not None and sx + geo[0][0] >= -fl.edge - 1.0 and tail is not None and tail[1] <= fl.edge + 0.5
 
 
 def check_name_cache():
     """With more than 64 names on screen, a second frame makes no sprite again."""
     fs = ov.FlightsState()
-    fs.spots = [(f"NAME {k}", 0.0, 0.0, 1.0, -1.0, "c", 1.0, "name") for k in range(80)]
+    fs.spots = [(f"NAME {k}", 0.0, 0.0, 1.0, -1.0, "c", 1.0, "name", None) for k in range(80)]
     made, sprite, to_texture = [], ov._flight_sprite, ov.DispatchState._surface_to_texture
     ov._flight_sprite = lambda *a: made.append(a) or sprite(*a)
     ov.DispatchState._surface_to_texture = staticmethod(lambda _sprite: None)
@@ -882,11 +880,12 @@ def check_window_height():
         assert -ov.WIDTH / 2 <= bx and bx + bw <= ov.WIDTH / 2 and top <= by and by + bh <= bottom, (by + bh, bottom)
     names = [s for s in fl.spots if s[7] == "name"]
     assert len(names) == 20, len(names)
-    for text, x, y, _a, _t, anchor, grow, kind in names:
+    for text, x, y, _a, _t, anchor, grow, kind, cut in names:
         geo = fl.geometry(text, grow, kind)
         sx, sy = fl.corner(geo, x, y, anchor)
         ix, iy, iw, ih = geo[0]
-        assert -ov.WIDTH / 2 <= sx + ix and sx + ix + iw <= ov.WIDTH / 2 and sy + iy + ih <= bottom, text
+        drawn = iw if cut is None else cut  # A cut name draws only to its cut.
+        assert -ov.WIDTH / 2 <= sx + ix and sx + ix + drawn <= ov.WIDTH / 2 and sy + iy + ih <= bottom, text
     point(sc, clock.t)
     run(ov.VIEW_HOVER_GRACE + 3.0)
     assert not fl.visible() and fl.extra_height() == 0 and fl.boxes == [], "closed: today's area"
@@ -915,6 +914,66 @@ def check_grow_bounded():
     stub = types.SimpleNamespace(scene=sc, bounds=(0, 0, 2560, 1440), top=8)
     grow = ov.Overlay._flights_grow(stub) if sc.flights is not None else 0
     assert sc.lift + ov.ORB_H + grow <= 1440 - 8, grow
+
+
+def check_name_cut():
+    """A 40 character name draws only to its room's end and fades over the last NAME_FADE px, with no ink past it; a
+    12 character name draws whole; the Cairo and the GSK paths draw them alike; and 500 threads solve with no fault."""
+    gi = __import__("gi")
+    gi.require_version("Gsk", "4.0")
+    from gi.repository import Gdk, Graphene, Gsk
+    sc, clock, run = live(())
+    long, short = "Installer suites from a tagless clone now", "Docs refresh"
+    feed(sc, {"flights": [dict(flight(0), name=long), dict(flight(1), name=short)]}, clock.t)
+    opened(sc, clock, run)
+    run(2.0)
+    fl, w, h = sc.flights, ov.WIDTH, LIFT + ov.ORB_H
+    spots = {s[0]: s for s in fl.spots if s[7] == "name"}
+    cut_spot, whole_spot = spots[ov._cased(long, "name")], spots[ov._cased(short, "name")]
+    assert cut_spot[8] is not None and whole_spot[8] is None, (cut_spot[8], whole_spot[8])
+    cx, cy = w / 2, sc.rest_pad
+    image = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(image)
+    cr.set_source_rgb(0, 0, 0)
+    cr.paint()
+    Camera.names(types.SimpleNamespace(sprites={}, probe=cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))),
+                 cr, sc, cx, cy, 1.0)
+    image.flush()
+    data, stride = bytes(image.get_data()), image.get_stride()
+
+    def ink(x0, x1, y0, y1):
+        """The brightest channel in that box, 0 to 255."""
+        return max((data[y * stride + 4 * x + c] for y in range(max(0, y0), min(h, y1)) for x in range(max(0, x0),
+                    min(w, x1)) for c in range(3)), default=0)
+    for spot, cut in ((cut_spot, True), (whole_spot, False)):
+        text, x, top, _a, _t, anchor, grow, kind, width = spot
+        geo = fl.geometry(text, grow, kind)
+        sx, sy = fl.corner(geo, x, top, anchor)
+        ix, iy, iw, ih = geo[0]
+        left, ys = cx + sx + ix, (int(cy + sy + iy) - 2, int(cy + sy + iy + ih) + 3)
+        if cut:
+            end = left + width
+            assert iw > width + fm.NAME_FADE and ink(math.ceil(end) + 1, w, *ys) == 0, "no ink past the room's end"
+            body = ink(int(left), int(end - fm.NAME_FADE), *ys)
+            assert body > 100 and ink(int(end - 4), math.ceil(end), *ys) < 0.35 * body, "it fades to its end"
+        else:
+            assert fl.tail(geo, sx, width) is None and ink(int(left + iw - 6), math.ceil(left + iw), *ys) > 60, "whole"
+    snap = __import__("gi.repository.Gtk", fromlist=["Gtk"]).Snapshot()
+    snap.append_color(Gdk.RGBA(red=0, green=0, blue=0, alpha=1), Graphene.Rect().init(0, 0, w, h))
+    stub = types.SimpleNamespace(scene=sc, _name_textures={}, _probe_cr=cairo.Context(
+        cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)))
+    ov.Overlay._flight_names(stub, snap, cx, cy, 1.0)
+    renderer = Gsk.CairoRenderer()
+    renderer.realize(None)
+    texture = renderer.render_texture(snap.to_node(), Graphene.Rect().init(0, 0, w, h))
+    renderer.unrealize()
+    got, got_stride = Gdk.TextureDownloader.new(texture).download_bytes()
+    got = got.get_data()
+    worst = max(abs(got[y * got_stride + i] - data[y * stride + i]) for y in range(h) for i in range(4 * w) if i % 4 != 3)
+    assert worst <= 24, f"Cairo and GSK differ by {worst}"
+    sc, clock, run = live(range(500))
+    opened(sc, clock, run)
+    assert sc.flights is not None and not sc.flights_faulted and len(sc.flights.flock.bodies) == 500, "500 threads"
 
 
 def check_early_landing():

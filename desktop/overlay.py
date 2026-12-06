@@ -5111,7 +5111,9 @@ class FlightsState:
         self.hover_on, self.hover_until = False, -math.inf
         self.out_p = self.give_p = 0.0  # Linear progress of the open and of give-way.
         self.out = self.give = 0.0  # The same, eased.
-        self.spots = []  # This frame's names and lines: (text, x, top, alpha, reveal s, anchor, grow, kind), loop-relative.
+        # This frame's names and lines: (text, x, top, alpha, reveal s, anchor, grow, kind, cut), loop-relative; cut is
+        # the width a name wider than its room is drawn to (familiars.Familiars.names), or None.
+        self.spots = []
         self.boxes = []  # (id, x, y, w, h) of each body the pointer may rest on, loop-relative, while names show.
         self.edge = None  # Half the room names have about the loop: the stage's half width less its margin.
         self.settled = False  # Hidden with nothing left to settle: a hidden step then costs nothing.
@@ -5393,7 +5395,7 @@ class FlightsState:
         rows += familiars.pulse_rows(self.flock, self.pulses, now, REPLAY_PULSE_SECONDS, len(rows) // 11)
         if self.give < 1.0:
             rows[2::11] = [a * self.give for a in rows[2::11]]
-        for text, x, top, a, t_r, anchor, grow, kind in self.spots:
+        for text, x, top, a, t_r, anchor, grow, kind, _cut in self.spots:
             if 0.0 <= t_r < REVEAL_SECONDS:  # A name's reveal grains, as the fan's names have.
                 geo = self.geometry(text, grow, kind)
                 reveal = _reveal_rows(geo, t_r, FLIGHT_NAME_ORIGIN[anchor], *self.corner(geo, x, top, anchor))
@@ -5434,25 +5436,34 @@ class FlightsState:
         flock, grow = self.flock, self.flock.stage.name_scale
         self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
         small = grow * familiars.LANDED_SCALE  # Landed lines are lettered smaller, so many fit (the model seats them).
-        lines = [(n, "name", grow) for n in flock.names(now)] + [(n, "label", grow) for n in flock.details(now)] + [
-            (n, "label", small) for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay seats none.
-        for (text, x, top, a, t_r, anchor), kind, grow in lines:
+        names = flock.names(now)
+        lines = [(n, "name", grow, cut) for n, cut in zip(names, flock.name_cuts)] + [
+            (n, "label", grow, None) for n in flock.details(now)] + [
+            (n, "label", small, None) for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay: none.
+        for (text, x, top, a, t_r, anchor), kind, grow, cut in lines:
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
+                if cut is not None:
+                    t_r = -1.0  # A cut name shows at once: reveal grains would fall past its cut.
                 if self.edge is not None:
                     geo = self.geometry(text, grow, kind)
                     left = self.corner(geo, x, top, anchor)[0] + geo[0][0]
                     if left < -self.edge:  # Wider than the stage: it starts at the margin, and its tail fades (tail).
                         x, t_r = x - self.edge - left, -1.0
-                self.spots.append((text, x, top, a * fade, t_r, anchor, grow, kind))
+                self.spots.append((text, x, top, a * fade, t_r, anchor, grow, kind, cut))
         return self.spots
 
-    def tail(self, geometry, sx):
-        """Where a line too wide for the stage fades out, (from x, to x) about the loop, or None: over the margin
-        before the stage's edge, so the line ends inside it with no ellipsis."""
-        if self.edge is None or sx + geometry[0][0] + geometry[0][2] <= self.edge + 0.5:
-            return None
-        return self.edge - FLIGHT_MARGIN, self.edge
+    def tail(self, geometry, sx, cut=None):
+        """Where a line fades out, (from x, to x) about the loop, or None, with no ellipsis: a cut name over the last
+        NAME_FADE px of its cut width from its ink's start; a line too wide for the stage over the margin before the
+        stage's edge. The nearer end wins; past it nothing draws."""
+        ends = []
+        if cut is not None:
+            end = sx + geometry[0][0] + cut
+            ends.append((end - familiars.NAME_FADE, end))
+        if self.edge is not None and sx + geometry[0][0] + geometry[0][2] > self.edge + 0.5:
+            ends.append((self.edge - FLIGHT_MARGIN, self.edge))
+        return min(ends, key=lambda e: e[1]) if ends else None
 
 
 class Scene:
@@ -12683,8 +12694,8 @@ class Overlay(Gtk.Application):
         """The flights' names about the loop's centre (cx, cy), from cached textures: each revealed in the Filament
         lettering's dust as the fan's names are, then faded with its body and the view."""
         flights = self.scene.flights
-        for text, x, top, alpha, t_r, anchor, grow, kind in flights.spots if flights is not None else ():
-            key = ("flight", text, scale, grow, kind, _flight_font(), id(PALETTE))
+        for text, x, top, alpha, t_r, anchor, grow, kind, cut in flights.spots if flights is not None else ():
+            key = ("flight", text, scale, grow, kind, _flight_font(), id(PALETTE))  # Whole: the mask makes the cut.
             if key not in self._name_textures:
                 while len(self._name_textures) > max(64, 2 * len(flights.spots)):  # The oldest goes; on screen stays.
                     del self._name_textures[next(iter(self._name_textures))]
@@ -12696,8 +12707,8 @@ class Overlay(Gtk.Application):
             sx, sy = flights.corner(geo, x, top, anchor)
             x0, y0 = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale  # On whole device pixels.
             ix, _, iw, _ = geo[0]
-            tail = flights.tail(geo, sx)
-            mask = None  # (from x, to x, [(offset, alpha)]): the reveal, or the tail of a line too wide for the stage.
+            tail = flights.tail(geo, sx, cut)
+            mask = None  # (from x, to x, [(offset, alpha)]): the reveal, or the tail of a cut name or a too wide line.
             if tail is not None:
                 mask = (cx + tail[0], cx + tail[1], [(0.0, 1.0), (1.0, 0.0)])
             elif 0.0 <= t_r < REVEAL_SECONDS:
