@@ -15586,13 +15586,15 @@ def check_media():
                     media._desk.sink_inputs = real_sink_inputs
                 # A ramp whose last step fails leaves the stream part way. The next restore still brings it back,
                 # in both directions, and never reads the half-way volume as the owner's own change.
-                ramp_vols, ramp_sets, fail_set = {902: [40000]}, [], [None]
+                ramp_vols, ramp_sets, fail_set, owner_vol = {902: [40000]}, [], [None], [None]
 
                 def ramp_set(index, values, timeout=0.5):
                     ramp_sets.append(list(values))
                     if len(ramp_sets) == fail_set[0]:
                         return False, "timed out"
                     ramp_vols[index] = list(values)
+                    if owner_vol[0] and values == [40000]:  # The owner moves it right after Rook's last step.
+                        ramp_vols[index] = owner_vol[0]
                     return True, None
 
                 ramp_player = {"bus": "org.mpris.MediaPlayer2.ramp", "pid": 4244, "name": "Ramp", "identity": "",
@@ -15619,6 +15621,15 @@ def check_media():
                     fail_set[0] = None
                     back = ramp_ducker.restore()
                     assert back["restored"] == ["Ramp"] and ramp_vols[902] == [40000] and not ramp_ducker.has_note(), back
+                    # The last step lands, then the owner moves the volume before the check reads it: the retry
+                    # leaves the owner's volume alone.
+                    assert ramp_ducker.duck(state=ramp_state) and ramp_vols[902] == [10000], ramp_vols
+                    owner_vol[0] = [25000]
+                    back = ramp_ducker.restore()
+                    assert back["pending"] == 1 and ramp_vols[902] == [25000], (back, ramp_vols)
+                    owner_vol[0] = None
+                    back = ramp_ducker.restore()
+                    assert back["user_changed"] == ["Ramp"] and ramp_vols[902] == [25000], (back, ramp_vols)
                 finally:
                     media._desk.sink_inputs, media._desk.set_sink_input_volume, media._desk.microphone_busy = saved_desk
 

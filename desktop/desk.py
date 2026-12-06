@@ -944,6 +944,8 @@ def _mac_output_apps():
             pid, size = c_int32(0), c_uint32(4)
             if ca.AudioObjectGetPropertyData(po, byref(pid_addr), 0, None, byref(size), byref(pid)) != 0 or pid.value == own_pid:
                 continue  # A process with no pid could be Rook's own: a failed read counts as silence.
+            if pid.value <= 0:  # ps -p refuses a whole list that holds one.
+                continue
             ref, size, bundle = c_void_p(), c_uint32(ctypes.sizeof(c_void_p)), ""
             if ca.AudioObjectGetPropertyData(po, byref(bundle_addr), 0, None, byref(size), byref(ref)) == 0 and ref.value:
                 buf = ctypes.create_string_buffer(512)
@@ -1166,8 +1168,9 @@ class _Mac(_Linux):
                     "volumes": [round(row["volume"] * 65536 / 100)], "app": name, "binary": "", "pid": None, "media": "",
                     "title": row["title"], "node": "", "passive": False, "virtual": False}
                    for _, name, bundle, index in self._players if (row := rows.get(bundle))]
-        scriptable = {p[2] for p in self._players}
-        others = [row for row in _mac_output_apps() or () if row[2] not in scriptable]  # None or below 14.2: unknown.
+        # A player read above is a stream already. One that could not be read (refused Automation, a failed event)
+        # stays here as a fixed stream: audible, never ducked. None or below 14.2: other sound is unknown.
+        others = [row for row in _mac_output_apps() or () if row[2] not in rows]
         # Rook speaks from its own child process (speech.py), so a child of Rook is Rook too. A pid that ps cannot
         # place counts as silence, as a failed read does.
         parents = _mac_pid_parents([pid for _, pid, _ in others], timeout=timeout)
@@ -2374,7 +2377,12 @@ def _check():
                     osa(**broken)
                     listed, raw = mac.mpris_list(timeout=0.3), mac.sink_inputs(timeout=0.3)
                     assert listed == [] and (raw is None if "sleep" in broken or broken["answer"] == "not json"
-                                             else [s["index"] for s in raw] == [77, 78]), (broken, raw)
+                                             else [s["index"] for s in raw] == [77, 78, 79]), (broken, raw)
+                # Both players refused Automation (the read answers nothing) while CoreAudio hears Spotify: Spotify
+                # counts once, as a fixed stream, so it is audible but never ducked.
+                osa(running={})
+                heard = [s for s in mac.sink_inputs() if s["app"] == "com.spotify.client" or s["index"] < 0]
+                assert [(s["index"], s.get("fixed")) for s in heard] == [(79, True)], heard
                 os.environ["ROOK_DISABLE_MEDIA"] = "1"
                 osa(running={"com.spotify.client": {"state": "playing", "volume": 80}})
                 assert mac.mpris_list() == [] and mac.sink_inputs() is None and mac.mpris_call(spotify, "Pause")[0] is False
