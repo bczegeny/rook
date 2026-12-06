@@ -5274,6 +5274,7 @@ class FlightsState:
         self.last = now
         if staged != self.staged:
             self.staged = staged
+            self.hover_on, self.hover_until = False, -math.inf
             self._rebuild(now, self._stage(False))
         self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
         hovered = self.hover_on or now < self.hover_until
@@ -5286,6 +5287,8 @@ class FlightsState:
             (scene.home and scene.form == "loop") or self._fan_at_loop(scene, now))
         if not self.flock.bodies and not (self.staged and self.flock.landed):
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
+        if not give or scene.flights_hidden:
+            self.hover_on, self.hover_until = False, -math.inf  # Giving way, or hidden: no leave may follow.
 
         def ease(p, on, up, down):
             return min(1.0, p + dt / up) if on else max(0.0, p - dt / down)
@@ -5315,7 +5318,7 @@ class FlightsState:
             for f in [f for fid, f in self.known.items() if f["state"] != "landed" and fid not in self.flock.bodies]:
                 self._born(f, now, scene)
         self.name_spots(now)
-        self.boxes = self.body_boxes()
+        self.boxes = [] if scene.flights_hidden else self.body_boxes()  # A hiding overlay takes no box, at once.
 
     def gl_rows(self, now, y_off):
         """Every flights grain this frame as the dust engine's rows, about the working centre; [] while hidden."""
@@ -5482,6 +5485,7 @@ class Scene:
         self.flights_view = "hover"  # The flights_view setting, as Rook last sent it.
         self.flights = None  # The live threads around the loop (FlightsState), once a list comes and the view is on.
         self.flights_staged = False  # On the companion stage: set by the window.
+        self.flights_hidden = False  # The overlay is hiding (dark, or a game without the game mode): set by the window.
         # The media viewer's act, while it shows (see Portal), and how far its look has taken over the swarm's.
         self.view = None
         self.view_mix = 0.0
@@ -14148,6 +14152,7 @@ class Overlay(Gtk.Application):
         if self.companion_stage is not None:
             self._step_stage(now)
         self.scene.flights_staged = self.companion_stage is not None
+        self.scene.flights_hidden = not show
         try:
             self.scene.step(now, self._held())
         except Exception as error:
@@ -14404,9 +14409,9 @@ class Overlay(Gtk.Application):
             elif loop:
                 rects.append((area[0] + cx - LOOP_HIT[0] * k / 2, area[1] + cy - LOOP_HIT[1] * k / 2,
                               LOOP_HIT[0] * k, LOOP_HIT[1] * k))
-            for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
-                k = stage.zoom  # Each body the pointer may rest on while the flights' view is open.
-                rects.append((area[0] + cx + bx_ * k, area[1] + cy + by_ * k, bw_ * k, bh_ * k))
+                for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
+                    z = stage.zoom  # Each body the pointer may rest on while the flights' view is open.
+                    rects.append((area[0] + cx + bx_ * z, area[1] + cy + by_ * z, bw_ * z, bh_ * z))
             if self.details.strip() and not self.answer_open and (caption := stage.caption_rect(scene)):
                 rects.append((area[0] + caption[0], area[1] + caption[1], caption[2], caption[3]))
         elif (working or loop) and (area := origin(self.area)):

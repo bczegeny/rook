@@ -492,7 +492,76 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
+    for case in (check_hover_ends,):
+        case()
     print("flights: ok")
+
+
+def live(ids=(0, 1), view="hover", staged=False):
+    """A scene at rest with these flights, and run(seconds) to step it as the overlay does, 60 times a second."""
+    sc = stage_scene()[1] if staged else main_scene()[1]
+    clock = types.SimpleNamespace(t=0.0)
+
+    def run(seconds):
+        rows = []
+        for _ in range(round(seconds * FPS)):
+            clock.t += 1 / FPS
+            sc.spring_gl = True
+            sc.step(clock.t)
+            rows = sc.dispatch_gl_rows(clock.t)
+        return rows
+    feed(sc, {"state": "ready"}, 0.0)
+    feed(sc, {"flights_view": view}, 0.0)
+    feed(sc, {"flights": roster(ids)}, 0.0)
+    run(1.0)
+    return sc, clock, run
+
+
+def rects(sc, stage=None):
+    """The overlay's input rects for sc, through Overlay._input_rects with stand-ins for its widgets."""
+    win = types.SimpleNamespace(get_x=lambda: 0, get_y=lambda: 0, get_width=lambda: ov.WIDTH, get_height=lambda: 370)
+    widget = types.SimpleNamespace(compute_bounds=lambda _w: (True, win), get_visible=lambda: False,
+                                   get_width=lambda: ov.WIDTH)
+    stub = types.SimpleNamespace(scene=sc, companion_stage=stage, area=widget, win=None, card=widget, answer="a",
+                                 in_game=False, details="", answer_open=False, caption_area=widget,
+                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
+    return ov.Overlay._input_rects(stub)
+
+
+def opened(sc, clock, run):
+    point(sc, clock.t, on_loop=True)
+    run(1.5)
+    assert sc.flights.visible() and sc.flights.boxes and sc.flights.hover_on
+
+
+def check_hover_ends():
+    """No leave may come on Wayland: the hover ends, and the region shrinks, when the stage toggles, when flights give
+    way, and at once when the overlay hides. On the stage, a turn takes no body's box."""
+    sc, clock, run = live()
+    opened(sc, clock, run)
+    sc.flights_staged = True
+    run(0.1)
+    assert not sc.flights.hover_on, "a stage toggle ends the hover"
+    sc, clock, run = live()
+    opened(sc, clock, run)
+    sc.flights_hidden = True
+    run(1 / FPS)
+    assert sc.flights.boxes == [] and not sc.flights.hover_on, "hiding drops the boxes on the same tick"
+    sc.flights_hidden = False
+    run(ov.VIEW_HOVER_GRACE + 1.5)
+    assert not sc.flights.visible() and sc.flights.boxes == [], "and the view does not come back on its own"
+    sc, clock, run = live()
+    opened(sc, clock, run)
+    feed(sc, {"state": "thinking"}, clock.t)
+    run(0.1)
+    assert not sc.flights.hover_on, "a turn ends the hover"
+    sc, clock, run = live(staged=True)
+    run(1.5)
+    assert sc.flights.boxes, "the stage shows its bodies' boxes"
+    stage = types.SimpleNamespace(centre=lambda _t: (770.0, 360.0), zoom=1.0, caption_rect=lambda _s: None)
+    feed(sc, {"state": "thinking"}, clock.t)
+    run(0.05)
+    assert len(rects(sc, stage)) == 1, "a turn on the stage takes no body's box"
 
 
 if __name__ == "__main__":
