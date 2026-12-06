@@ -2137,11 +2137,12 @@ class Familiars:
         others += [(c[0] - LANDED_GAP, c[1] - LANDED_GAP, c[2] + LANDED_GAP, c[3] + LANDED_GAP)
                    for c in self.landed_boxes() if c]  # The landed columns, and 16 px.
         g = 8.0 * ns  # Every body, young, hair and name: 8 px at name scale 1.
+        gy = (5.0 if st.rings else 8.0) * ns  # Young and hairs: 5 px on the main overlay's rows, 8 on an orbit.
         for o in self.bodies.values():
             if o.last is None:
                 continue
-            others += [(y0[0] - g, y0[1] - g, y0[2] + g, y0[3] + g) for y0 in (yg.box for yg in o.young
-                                                                                if yg.slot is not None) if y0]
+            others += [(y0[0] - gy, y0[1] - gy, y0[2] + gy, y0[3] + gy) for y0 in (yg.box for yg in o.young
+                                                                                    if yg.slot is not None) if y0]
             if o is not b:
                 ox, oy = o.last[0], o.last[1]
                 r = reach(o.plan) * o.last[3] + g
@@ -2159,37 +2160,35 @@ class Familiars:
 
         def spot(anchor):
             at = n1 if anchor == "r" else n0 if anchor == "l" else (n0 + n1) / 2.0
-            at = max(-edge, min(edge, at))
-            return at, min(DETAIL_WIDE, at + edge if anchor == "r" else edge - at if anchor == "l" else
-                           2.0 * (edge - abs(at)))
+            return max(-edge, min(edge, at))
+
+        def room(anchor, at):
+            return min(DETAIL_WIDE, at + edge if anchor == "r" else edge - at if anchor == "l" else 2.0 * (edge - abs(at)))
         measure = self.measure_label
         joined = lambda ws: measure(" \u00b7 ".join(ws))
         head = b.name.split(" ") if cut else []  # A cut name shows whole, first.
-
-        most = 2
+        headings = {}
 
         def heading(wide):
-            """The whole name in at most `most` lines, balanced, no wider than wide (or its widest word), dropping words
-            from its end until it fits, but never fewer than its shown text has (else nothing, and the name stays)."""
-            ws = list(head)
-            wide = min(2.0 * edge, max([wide] + [measure(w) for w in ws]))  # No word of it cut by letters (fit checks).
-            while len(ws) >= len(b.shown.split(" ")):
-                got = _wrap([" ".join(ws)], wide, measure, most)
-                if got and len(got) > 1:  # Balanced: the narrowest width that keeps its line count, so no word is alone.
-                    lo, hi = min(wide, max(measure(w) for w in ws)), wide
-                    for _ in range(8):
-                        mid = (lo + hi) / 2.0
-                        lo, hi = (lo, mid) if len(_wrap([" ".join(ws)], mid, measure, most) or ()) == len(got) else (
-                            mid, hi)
-                    got = _wrap([" ".join(ws)], hi, measure, most)
-                if got:
-                    return got
-                ws.pop()
-            return []
+            """The whole name in at most two lines, balanced, no wider than wide (or its widest word), or nothing."""
+            if wide not in headings:
+                ws, got = list(head), []
+                if ws:
+                    wide2 = min(2.0 * edge, max([wide] + [measure(w) for w in ws]))  # No word cut by letters.
+                    got = _wrap([" ".join(ws)], wide2, measure) or []
+                    if len(got) > 1:  # Balanced: the narrowest width that keeps its line count, so no word is alone.
+                        lo, hi = min(wide2, max(measure(w) for w in ws)), wide2
+                        for _ in range(8):
+                            mid = (lo + hi) / 2.0
+                            lo, hi = (lo, mid) if len(_wrap([" ".join(ws)], mid, measure) or ()) == len(got) else (
+                                mid, hi)
+                        got = _wrap([" ".join(ws)], hi, measure) or got
+                headings[wide] = got
+            return headings[wide]
 
-        def fit(anchor, at, lines):
-            """The lines placed at anchor and at, or None if one would leave the stage or meet any of others. Every
-            line shares one alignment, slid inward together as far as the widest needs."""
+        def fit(anchor, at, lines, top):
+            """The lines placed at anchor and at from top down, or None if one would leave the stage or meet any of
+            others. Every line shares one alignment, slid inward together as far as the widest needs."""
             widths = [measure(line) for line in lines]
             most = max(widths, default=0.0)
             if most > 2.0 * edge:
@@ -2199,44 +2198,59 @@ class Familiars:
             placed = []
             for k, (line, w) in enumerate(zip(lines, widths)):
                 left = at - w if anchor == "r" else at if anchor == "l" else at - w / 2.0
-                ax = at
                 t = top + k * 14.0 * ns
                 box = (left - 4.0, t - 2.0, left + w + 4.0, t + 13.0 * ns)
                 if any(box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3] for o in others):
                     return None
-                placed.append((line, ax, t + (4.0 * ns if anchor != "c" else 0.0)))
+                placed.append((line, at, t + (4.0 * ns if anchor != "c" else 0.0)))
             return placed
 
         alpha = 0.8 * self.hover_a * (b.name_a if b.origin is not None and now < b.born + 2.7 else 1.0)
         if cut:  # A cut name's detail comes in once its name has gone: one at a time on the same line.
             alpha *= max(0.0, 2.0 * b.swap - 1.0)
-        while True:
-            # Each place in turn; at each, its room on the far side first, then each break into two lines, then the
-            # full width slid inward, then a cut name's own width: each width once, and none narrower than one that
-            # already ran past two lines.
-            for anchor in anchors:
-                at, room = spot(anchor)
-                fails = 0.0
-                for wide in dict.fromkeys([max(1.0, room)] + [min(DETAIL_WIDE, max(joined(words[:i]), joined(words[i:])))
-                                                              for i in range(1, len(words))] + [DETAIL_WIDE] +
-                                          ([2.0 * b.half] if cut else [])):
-                    if wide <= fails:
-                        continue
-                    lines = _wrap(words, min(wide, 2.0 * edge), measure) if words else []
-                    if lines is None:
-                        fails = max(fails, wide)
-                        continue
-                    named = heading(min(wide, 2.0 * edge))
-                    placed = fit(anchor, at, named + lines) if named or not cut else None  # Its place: its name first.
-                    if placed:
-                        b.told = True
-                        return [(line, ax, ty, alpha, 9.0, anchor) for line, ax, ty in placed]
-            if words:
-                words.pop()  # It drops words from its end rather than meet any of them, or run past two lines.
-            elif head and most > 1:
-                most = 1  # Last, a cut name alone on one line, so the pointer still finds out whose body it is.
-            else:
-                return []
+        meta = [w for w in words if w != b.doing]  # The model line: model, how long, subagents.
+        clear = lx + 16.0 + 4.0  # A block slid off the loop's side: the loop's 16 px, and a line's own 4.
+        above = y - reach(b.plan) * b.last[3] - g - 2.0 - 13.0 * ns  # The last line's top, above its own body.
+        # What it shows, most first: the whole name, the model line and what it does; without what it does; the whole
+        # name alone. Where, in order: below (its name's place), below slid off the loop's side, above its body. At
+        # each, each anchor (growing away from the loop first) and each width once. Every loop here has a fixed end.
+        for show_meta, show_doing in ((True, True), (True, False), (False, False)):
+            for place in ("below", "slid", "above"):
+                for anchor in anchors:
+                    at = spot(anchor)
+                    if place == "slid":
+                        if anchor == "r" and x < 0.0 and at > -clear:
+                            at = -clear
+                        elif anchor == "l" and x > 0.0 and at < clear:
+                            at = clear
+                        else:
+                            continue
+                    wide0 = room(anchor, at)
+                    for wide in dict.fromkeys([max(1.0, wide0)] + [min(DETAIL_WIDE, max(joined(meta[:i]), joined(
+                            meta[i:]))) for i in range(1, len(meta))] + [DETAIL_WIDE] + ([2.0 * b.half] if cut else [])):
+                        wide = min(wide, 2.0 * edge)
+                        lines = (_wrap(meta, wide, measure) if show_meta and meta else []) or []
+                        if show_meta and meta and not lines:
+                            continue
+                        if show_doing:
+                            if not b.doing:
+                                break
+                            more = _wrap([b.doing], wide, measure)
+                            if not more:
+                                continue
+                            lines = lines + more
+                        named = heading(wide)
+                        if cut and not named:
+                            continue  # Never fewer words than its whole name while its name is hidden.
+                        block = named + lines
+                        if not block:
+                            break
+                        t0 = top if place != "above" else above - (len(block) - 1) * 14.0 * ns
+                        placed = fit(anchor, at, block, t0)
+                        if placed:
+                            b.told = True
+                            return [(line, ax, ty, alpha, 9.0, anchor) for line, ax, ty in placed]
+        return []  # No honest room: a cut name stays lit, and shows no detail.
 
 
 DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.

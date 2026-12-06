@@ -638,7 +638,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_hover_survey, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -1127,6 +1127,60 @@ def check_small_words():
     flock = fm.Familiars(fm.OVERLAY, measure=lambda text: 10.0 * len(text))
     assert flock._shown("Feed reader keeps its place on reload", 370.0, 215.0)[0] == "Feed reader keeps"
     assert flock._shown("Pi agent answers through the relay", 340.0, 245.0)[0] == "Pi agent answers"
+
+
+def hover_survey(n, staged):
+    """Each body hovered in turn among n: (whole name, model line, nothing) counts, and the least gap in px from a
+    detail line's ink to another body, another name or the loop."""
+    sc, clock, run = live(range(n), staged=staged)
+    if not staged:
+        opened(sc, clock, run)
+    run(2.0)
+    fl = sc.flights
+    counts, least = [0, 0, 0], 1e9
+    lx, ly = fm.LOOP_BOX
+    for tid in list(fl.flock.bodies):
+        point(sc, clock.t, tid=tid)
+        run(0.6)
+        b = fl.flock.bodies[tid]
+        labels = [s for s in fl.spots if s[7] == "label" and s[6] == fl.flock.stage.name_scale]
+        text = " ".join(s[0] for s in labels)
+        whole = text.startswith(ov._cased(b.name, "label")) or (b.shown == b.name and any(
+            s[7] == "name" and s[0] == ov._cased(b.name, "name") for s in fl.spots))
+        model = ov._cased(fm.model_label(b.model) or "", "label")
+        counts[0] += whole
+        counts[1] += bool(model) and model in text
+        counts[2] += not labels
+        others = [(-lx, fl.flock.loop_y - ly, lx, fl.flock.loop_y + ly)]
+        for o in fl.flock.bodies.values():
+            if o is not b and o.last is not None:
+                r = fm.reach(o.plan) * o.last[3]
+                others.append((o.last[0] - r, o.last[1] - r, o.last[0] + r, o.last[1] + r))
+        for s in fl.spots:
+            geo = fl.geometry(s[0], s[6], s[7])
+            sx, sy = fl.corner(geo, s[1], s[2], s[5])
+            box = (sx + geo[0][0], sy + geo[0][1], sx + geo[0][0] + geo[0][2], sy + geo[0][1] + geo[0][3])
+            if s[7] == "name":
+                if s[0] != ov._cased(b.shown, "name"):
+                    others.append(box)
+                continue
+            for o in others if s in labels else ():
+                gap = max(o[0] - box[2], box[0] - o[2], o[1] - box[3], box[1] - o[3])
+                least = min(least, gap)
+        point(sc, clock.t)  # The pointer leaves.
+        run(0.6)
+    return counts, least
+
+
+def check_hover_survey():
+    """Hovering each body at 3, 6 and 10 threads on both surfaces: its whole name shows, and no detail line comes
+    within 4 px of another body, name or the loop."""
+    for staged in (False, True):
+        for n in (3, 6, 10):
+            counts, least = hover_survey(n, staged)
+            print("hover", "stage" if staged else "main", n, "whole name, model line, nothing:", counts,
+                  "least gap", round(least, 1), flush=True)
+            assert counts[0] == n and least >= 4.0, (staged, n, counts, least)
 
 
 def check_faults():
