@@ -715,6 +715,9 @@ def check():
     config = desk.config_dir() / "rook/settings.json"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(json.dumps({"memory": "Off"}))
+    index, rows = index_path().read_bytes(), log_path().read_bytes()  # A rebuild leaves an existing index as it was.
+    assert run("rebuild") == (0, MEMORY_OFF + "\n", "") and index_path().read_bytes() == index
+    assert log_path().read_bytes() == rows
     _delete_index()
     log_path().unlink(missing_ok=True)
     for argv in (("search", "heron"), ("rebuild",)):
@@ -722,6 +725,15 @@ def check():
     assert not index_path().exists() and not log_path().exists()
     config.write_text(json.dumps({"memory": "on"}))
     assert "«heron»" in found("heron")
+    # memory_off() agrees with settings.memory_in_force() on every kind of file. settings costs only the check.
+    import settings
+    for text in (None, '{"memory":"off"}', '{"memory":" Off "}', '{"memory":"on"}', '{"memory":"maybe"}',
+                 '{"memory":false}', '{"previous":{"memory":"off"}}', "[]", "{"):
+        if text is None:
+            config.unlink(missing_ok=True)
+        else:
+            config.write_text(text, encoding="utf-8")
+        assert memory_off() == (settings.memory_in_force(settings.read_settings()[0])[0] == "off"), text
     config.unlink()
 
     # The command line: no words is exit 2.

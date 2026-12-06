@@ -302,7 +302,7 @@ def _read_settings_raw():
     An unreadable file, invalid JSON, or non-object raises OSError or ValueError."""
     try:
         st = CONFIG.stat()
-        text = CONFIG.read_text()
+        text = CONFIG.read_text(encoding="utf-8")  # As recall.py and plugin_loader.py read it.
     except FileNotFoundError:
         return {}, None
     data = json.loads(text)
@@ -689,7 +689,7 @@ def owner_values():
     imported. Read once per process; a change takes effect at Rook's next start."""
     if not _OWNER:
         try:
-            data = json.loads(CONFIG.read_text())
+            data = json.loads(CONFIG.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = {}
         data = data if isinstance(data, dict) else {}

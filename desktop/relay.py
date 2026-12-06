@@ -767,18 +767,25 @@ def settings_command(argv):
         if value not in settings.MEMORY_MODES:
             leave(f"memory must be on or off. {value} is not one of them.")
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
-        if value == "on":
-            utter("Saved memory = on. Rook's memory comes back at its next start.")
-        elif not memory.is_shared():
-            utter("Saved memory = off. From Rook's next start, Rook loads no memory index, has no memory lines in its "
-                  "prompt, and saves and searches nothing. The nightly dream skips Rook. Your notes and the journal "
-                  "stay as they are.")
+        # In shared mode, relay.py remember names the shared command instead, and Rook's own dream never runs.
+        shared = memory.is_shared()
+        if value == "on" and not shared:
+            utter("Saved memory = on. relay.py remember, recall.py search and Rook's own dream work again at once. "
+                  "Rook's memory lines and index come back at its next start.")
+        elif value == "on":
+            utter("Saved memory = on. recall.py search works again at once. Rook's memory lines come back at its "
+                  "next start.")
+        elif not shared:
+            utter("Saved memory = off. relay.py remember, recall.py search and Rook's nightly dream stop at once. "
+                  "From Rook's next start, Rook loads no memory index and has no memory lines in its prompt. Your "
+                  "notes and the journal stay as they are.")
         else:
-            utter("Saved memory = off. From Rook's next start, Rook loads no memory index, has no memory lines in its "
-                  "prompt, and saves and searches nothing. Your notes and the journal stay as they are. The shared "
-                  "nightly dream still reads Rook's conversations into Rook's notes. Claude Code still loads the "
-                  "shared memory index through your own session start hook. relay.py memory remove-shared removes "
-                  "the shared memory system for every agent.")
+            utter("Saved memory = off. recall.py search stops at once. From Rook's next start, Rook adds no memory "
+                  "lines to its prompt and runs no session start hook itself. Your notes and the journal stay as "
+                  "they are. The shared nightly dream still reads Rook's conversations into Rook's notes. Claude "
+                  "Code still runs your own session start hook, which loads the shared memory index and tells the "
+                  "agent how to save a note. relay.py memory remove-shared removes the shared memory system for "
+                  "every agent.")
         return
     if key in ("owner_name", "owner_pronouns", "assistant_name"):  # Rook's prompt names both, so these take effect at its next start.
         value = value.strip() if key != "owner_pronouns" else value.strip().lower()

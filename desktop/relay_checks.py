@@ -1130,22 +1130,29 @@ def check_settings():
             assert "nightly_reflection: on (default)" in run_cli("get", "nightly_reflection").stdout
             assert "Saved nightly_reflection = off." in run_cli("set", "nightly_reflection", "Off").stdout
             assert "must be on or off" in run_cli("set", "nightly_reflection", "maybe").stderr
-            # memory: off saves, remember refuses, and in shared mode the reply does not say the dream skips Rook.
+            # memory: off saves, remember refuses, and each reply says what stops at once and what at the next start.
             assert "memory: on (default)" in run_cli("get", "memory").stdout
             told = run_cli("set", "memory", "Off").stdout
-            assert "Saved memory = off." in told and "The nightly dream skips Rook." in told, told
+            assert told == ("Saved memory = off. relay.py remember, recall.py search and Rook's nightly dream stop at "
+                            "once. From Rook's next start, Rook loads no memory index and has no memory lines in its "
+                            "prompt. Your notes and the journal stay as they are.\n"), told
             assert "memory: off (settings file)" in run_cli("get", "memory").stdout
             refused = run_cli("remember", "A fact and why.")
             assert (refused.returncode, refused.stderr) == (1, "Rook's memory is off. Nothing was saved.\n"), refused
             assert "must be on or off" in run_cli("set", "memory", "maybe").stderr
-            assert run_cli("set", "memory", "previous").stdout == \
-                "Saved memory = on. Rook's memory comes back at its next start.\n"
+            assert run_cli("set", "memory", "previous").stdout == (
+                "Saved memory = on. relay.py remember, recall.py search and Rook's own dream work again at once. "
+                "Rook's memory lines and index come back at its next start.\n")
             shared_home = base / "shared-home"
             (shared_home / ".agents/hooks").mkdir(parents=True)
             (shared_home / ".agents/hooks/memory-context.sh").write_text("")
             told = run_cli("set", "memory", "off", HOME=str(shared_home)).stdout
-            assert "relay.py memory remove-shared" in told and "skips Rook" not in told, told
-            assert "Saved memory = on." in run_cli("set", "memory", "on").stdout
+            assert told.startswith("Saved memory = off. recall.py search stops at once. From Rook's next start, ") \
+                and "Claude Code still runs your own session start hook" in told and "remember and" not in told \
+                and "dream stop" not in told and "relay.py memory remove-shared" in told, told
+            told = run_cli("set", "memory", "on", HOME=str(shared_home)).stdout
+            assert told == ("Saved memory = on. recall.py search works again at once. Rook's memory lines come back "
+                            "at its next start.\n"), told
             keys = run_cli("set", "talk_keys", "rightctrl, F15")
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
