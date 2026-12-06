@@ -7974,8 +7974,10 @@ class Companion:
             # No window while another program plays sound, or it records the speakers as the owner's words.
             # Speech queued meanwhile, such as a timer line, must never be recorded as the owner's words.
             # Speech is checked last, after every await, so nothing can queue between it and the microphone.
+            # A released call counts too: under it the owner is muted, but an open microphone hears the call.
             reason = ("cancelled" if end.is_set()
                       else "call" if (mic := await self.microphone_busy(TURN_PROBE_SECONDS)) is None or mic
+                      or getattr(self, "call_release", None)
                       else "media" if not in_game and await self.media_audible()  # In game, as before.
                       else "away" if not self.matt_here(await self.screen_locked())
                       else "speech" if self.voice_texts or self.playing else None)
