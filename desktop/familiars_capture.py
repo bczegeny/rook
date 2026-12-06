@@ -1,0 +1,570 @@
+"""Clips, stills and checks for the Familiars prototype (familiars.py), captured offscreen as docs/banner/capture.py
+does: the overlay's real Scene and dust engine in a surfaceless EGL context, so no window opens. The Familiars' grains
+join the engine's own extra rows (beside the send fan's), and their names are the fan's Filament lettering.
+
+Run from the repo root, under scripts/capped with scratch XDG folders and no display (see AGENTS.md):
+  /usr/bin/python desktop/familiars_capture.py check            the motion limits and the tick cost, no GL
+  /usr/bin/python desktop/familiars_capture.py life OUT [T ...]  the 12 s life clip (frames, or stills at T seconds)
+  /usr/bin/python desktop/familiars_capture.py orrery OUT [T ...] the 8 s six-thread companion clip
+  /usr/bin/python desktop/familiars_capture.py sheet OUT         the still sheet: families at 1:1 and 4x, 3, 6, 10
+"""
+import ctypes
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import cairo  # noqa: E402
+import familiars as fm  # noqa: E402
+import overlay as ov  # noqa: E402
+
+FPS = 60
+ORIGIN = {"c": "centre", "l": "left", "r": "right"}  # Where a name's dust reveal spreads from, by its anchor.
+NAMES = {"opus": "Tech", "neon": "Neon Review", "sol": "Feed", "herdr": "Herdr Pane", "pi": "Pi Agent"}
+
+
+def egl_context():
+    """A GL 4.4 core context with no surface, as docs/banner/capture.py makes it."""
+    egl = ctypes.CDLL("libEGL.so.1")
+    egl.eglGetPlatformDisplay.restype = egl.eglCreateContext.restype = ctypes.c_void_p
+    egl.eglGetPlatformDisplay.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    egl.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    egl.eglChooseConfig.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    egl.eglCreateContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    egl.eglMakeCurrent.argtypes = [ctypes.c_void_p] * 4
+    dpy = egl.eglGetPlatformDisplay(0x31DD, None, None)
+    cfg, n = ctypes.c_void_p(), ctypes.c_int()
+    assert dpy and egl.eglInitialize(dpy, None, None) and egl.eglBindAPI(0x30A2) and egl.eglChooseConfig(
+        dpy, (ctypes.c_int * 5)(0x3040, 8, 0x3033, 0, 0x3038), ctypes.byref(cfg), 1, ctypes.byref(n)) and n.value
+    context = egl.eglCreateContext(dpy, cfg, None, (ctypes.c_int * 7)(0x3098, 4, 0x30FB, 4, 0x30FD, 1, 0x3038))
+    assert context, "no GL 4.4 core context"
+    return types.SimpleNamespace(make_current=lambda: egl.eglMakeCurrent(dpy, None, None, context),
+                                 clear_current=lambda: egl.eglMakeCurrent(dpy, None, None, None))
+
+
+def setup_engine():
+    ov._use_theme("dark")
+    with open(os.path.join(HERE, "..", "themes", "devs", "manifest.json")) as f:
+        pack = json.load(f)
+    ov._use_pack_text(pack)  # The Devs pack's Filament lettering, as the live overlay has it.
+    assert ov.LETTERING, "no Filament lettering"
+    ov.FORM_FOR_STATE["listening"] = "helix"
+    ov._paint_reveal_rows = lambda *_: None  # The GL frame draws the reveal grains.
+
+
+class Camera:
+    """One windowless frame size: W x H pixels at SCALE, the presence centred at (CX, CY) logical pixels."""
+    def __init__(self, w, h, scale, cx, cy):
+        self.W, self.H, self.SCALE, self.CX, self.CY = w, h, scale, cx, cy
+        self.ctx = egl_context()
+        self.ctx.make_current()
+        self.gl = ov._DustGL(None, self.ctx)
+        self.read = ctypes.CDLL("libOpenGL.so.0").glReadPixels
+        self.pixels = bytearray(w * h * 4)
+        gl, pixels = self.gl, self.pixels
+
+        def build(tex, sync, bw, bh):
+            assert (bw, bh) == (w, h), (bw, bh)
+            gl.gl.BindFramebuffer(0x8D40, gl.out_fbo)
+            self.read(0, 0, bw, bh, 0x80E1, 0x1401, (ctypes.c_char * len(pixels)).from_buffer(pixels))
+            gl.free.append((tex, sync, (bw, bh)))
+        gl._build = build
+        self.sprites = {}
+        self.hide_mark = None
+        self.name_grow = 1.0
+
+    def frame(self, sc, flock, now, extra_names=()):
+        """The frame at now as a Cairo image: the engine's dust with the Familiars' grains, then the labels, the
+        fan's names and the Familiars' names in Filament lettering."""
+        scale = self.SCALE
+        names = flock.names(now) if flock else []
+        reveal = []
+        for name, x, top, a, t_r, anchor in names:
+            sprite, geo, sx, sy = self._name(name, x, top, anchor)
+            if 0.0 <= t_r < ov.REVEAL_SECONDS:
+                reveal += ov._reveal_rows(geo, t_r, ORIGIN[anchor], sx, sy)
+        rows = flock.rows(now) if flock else []
+        orig = type(sc).dispatch_gl_rows
+        sc.dispatch_gl_rows = lambda n=None: rows + orig(sc, n) + reveal
+        self.gl.draw_main(sc, self.W / scale, self.H / scale, (self.CX, self.CY), scale,
+                          sc.main_scrim(scale, self.CX, self.CY))
+        del sc.dispatch_gl_rows
+        dust = cairo.ImageSurface.create_for_data(self.pixels, cairo.FORMAT_ARGB32, self.W, self.H, self.W * 4)
+        dust.set_device_scale(scale, scale)
+        image = cairo.ImageSurface(cairo.FORMAT_RGB24, self.W, self.H)
+        image.set_device_scale(scale, scale)
+        cr = cairo.Context(image)
+        cr.set_source_surface(dust, 0, 0)
+        cr.paint()
+        sc._label(cr, self.CX, self.CY)
+        if self.hide_mark is not None:
+            # A thread that becomes a familiar needs no outcome mark: its body is the mark. The build would skip the
+            # mark for such a row; this prototype only clips it out round the strand's end.
+            cr.save()
+            cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+            cr.rectangle(0, 0, self.W / scale, self.H / scale)
+            cr.arc(self.CX + self.hide_mark[0], self.CY + self.hide_mark[1], 6.0, 0, 2 * math.pi)
+            cr.clip()
+            sc.draw_dispatch_overlay(cr, self.CX, self.CY, now)
+            cr.restore()
+        else:
+            sc.draw_dispatch_overlay(cr, self.CX, self.CY, now)
+        for name, x, top, a, t_r, anchor in names:
+            sprite, geo, sx, sy = self._name(name, x, top, anchor)
+            px, py = self.CX + sx, self.CY + sy
+            cr.set_source_surface(sprite, px, py)
+            if 0.0 <= t_r < ov.REVEAL_SECONDS:
+                cr.mask(ov._reveal_mask(geo[0], t_r, ORIGIN[anchor], px, py, a))
+            else:
+                cr.paint_with_alpha(a)
+        return image
+
+    def _name(self, name, x, top, anchor="c"):
+        key = name
+        if key not in self.sprites:
+            probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+            text = ov._cased(ov._short_name(name), "name")
+            grow = self.name_grow
+            sprite = ov._lettering_sprite(probe, text, self.SCALE, "name", None, grow)[0]
+            kind = ov.LETTERING["name"]
+            geo = ov._type_geometry(text, ov._grown(kind["font"], grow), kind["spacing"] * grow)
+            self.sprites[key] = (sprite, geo)
+        sprite, geo = self.sprites[key]
+        ix, iy, iw, ih = geo[0]
+        if anchor == "c":  # Centred on x, its ink's top at top.
+            return sprite, geo, round(x - ix - iw / 2), round(top - iy)
+        # Beside the body: its ink starts (l) or ends (r) at x, centred on the height top.
+        return sprite, geo, round(x - ix if anchor == "l" else x - ix - iw), round(top - iy - ih / 2)
+
+    def close(self):
+        self.ctx.clear_current()
+
+
+def new_scene(width_logical):
+    sc = ov.Scene(0.0)
+    sc.lift, sc.rest_pad, sc.monitor_width = 0, ov.ORB / 2, width_logical
+    return sc
+
+
+def strand_end(sc, now):
+    """The send strand's far end and its direction back toward the device, about the presence centre."""
+    ds = sc.dispatch
+    row = ds.rows[0]
+    path = ds.row_path(row)
+    ex, ey = ds._at3(path, 1.0)
+    bx, by = ds._at3(path, 0.9)
+    y_off = sc.dispatch_y_offset()
+    d = math.hypot(ex - bx, ey - by) or 1.0
+    return (ex, ey + y_off), ((bx - ex) / d, (by - ey) / d)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Scripts. Each is (scene script, events, length): scene messages at clip seconds, and Familiars events as callables.
+# ---------------------------------------------------------------------------------------------------------------------
+
+LIFE_PRE = 3.2  # Seconds of scene before the clip: the loop rests, then the send form assembles.
+
+
+def life_script():
+    S = -2.4  # The send form starts here; its strand fires about 2.43 s later, near the clip's start.
+    scene = [(-LIFE_PRE, {"state": "ready"}), (S - 0.1, {"state": "thinking"}), (S, {"activity": "t3_thread_send"}),
+             (S + 0.05, {"send": [{"id": "t0", "name": "Tech"}]}),
+             (0.9, {"send": [{"id": "t0", "outcome": "landed"}]}), (1.0, {"state": "ready"})]
+    events = [
+        (0.52, "birth", "t0", "Tech", "opus"),
+        (2.9, "attend", "t0"),  # A report goes in: it tips toward the loop.
+        (3.2, "spawn", "t0", "c1"), (3.5, "spawn", "t0", "c2"), (3.8, "spawn", "t0", "c3"),
+        (5.0, "retire", "t0", "c2"),
+        (6.0, "ask", "t0"),
+        (9.2, "answered", "t0"), (9.2, "retire", "t0", "c1"), (9.32, "retire", "t0", "c3"),
+        (9.6, "finish", "t0"),
+    ]
+    return scene, events, 12.0
+
+
+def run_events(flock, sc, events, t, now):
+    """Fire the events due by clip time t, at scene time now."""
+    while events and events[0][0] <= t:
+        e = events.pop(0)
+        kind = e[1]
+        if kind == "birth":
+            origin, back = strand_end(sc, now)
+            sc.familiar_mark = origin
+            b = flock.add(e[2], e[3], e[4], now, origin=(origin[0] - 4.0, origin[1]))
+            b.back = back
+        elif kind == "spawn":
+            flock.spawn(e[2], e[3], now)
+        elif kind == "retire":
+            flock.retire(e[2], e[3], now)
+        elif kind == "ask":
+            flock.ask(e[2], now)
+        elif kind == "attend":
+            flock.attend(e[2], now)
+        elif kind == "answered":
+            flock.answered(e[2], now)
+        elif kind == "finish":
+            flock.finish(e[2], now)
+
+
+def play(cam, sc, flock, scene, events, length, pre, out, at, tag):
+    """Step the scene at 60 fps from -pre to length; write the wanted frames."""
+    scene = sorted(scene, key=lambda s: s[0])
+    events = sorted(events, key=lambda e: e[0])
+    frames = round(length * FPS)
+    wanted = {round(a * FPS) for a in at} if at else set(range(frames))
+    sc.spring_back = lambda: cam.gl.read_springs(sc)
+    laps = set()
+    t0 = time.perf_counter()
+    for step in range(round(-pre * FPS), frames):
+        t = step / FPS
+        while scene and scene[0][0] <= t:
+            sc.handle(scene.pop(0)[1], t + pre)
+        run_events(flock, sc, events, t, t + pre)
+        cam.hide_mark = getattr(sc, "familiar_mark", None)
+        flock.step(t + pre)
+        for lap in flock.lap_at:
+            if lap <= t + pre and lap not in laps:
+                laps.add(lap)
+                sc.replay_pulse_at = lap  # The loop takes one lap of light: the engine's own band, brightness only.
+        sc.spring_gl = True
+        if sc.springs_on_gpu:
+            cam.gl.follow(sc)
+        sc.step(t + pre)
+        if step < 0:
+            flock.rows(t + pre)  # Keep each body's last place current.
+            continue
+        if step not in wanted:
+            flock.rows(t + pre)
+            continue
+        image = cam.frame(sc, flock, t + pre)
+        name = f"{tag}{t:.2f}.png" if at else f"f{step:04d}.png"
+        image.write_to_png(os.path.join(out, name))
+    print(f"{tag}: {frames} frames in {time.perf_counter() - t0:.1f} s; flights tick mean "
+          f"{sum(flock.tick_ms) / max(1, len(flock.tick_ms)):.2f} ms, max {max(flock.tick_ms or [0]):.2f} ms")
+
+
+def life(out, at):
+    W, H, SCALE = 760, 340, 1.0
+    cam = Camera(W, H, SCALE, W / 2, H / 2 - 10)
+    sc = new_scene(W)
+    flock = fm.Familiars(fm.OVERLAY)
+    scene, events, length = life_script()
+    play(cam, sc, flock, scene, events, length, LIFE_PRE, out, at, "life")
+    cam.close()
+
+
+ORRERY = [("t0", "Tech", "opus"), ("t1", "Neon Review", "neon"), ("t2", "Feed", "sol"),
+          ("t3", "Herdr Pane", "herdr"), ("t4", "Landing Page", "opus"), ("t5", "Pi Agent", "pi")]
+
+
+ORRERY_EVENTS = [(1.4, "spawn", "t4", "t4c0"), (3.0, "attend", "t5"), (4.5, "finish", "t2")]
+
+
+def orrery_flock(stage, threads, moons, asking=(), start=-8.0):
+    flock = fm.Familiars(stage)
+    for k, (tid, name, fam) in enumerate(threads):
+        flock.add(tid, name, fam, start - 30.0, seat=0.55 + fm.TAU * k / len(threads))
+    for tid, n in moons.items():
+        for c in range(n):
+            flock.spawn(tid, f"{tid}c{c}", start - 20.0 + 0.4 * c)
+    for tid in asking:
+        flock.ask(tid, start - 6.0)
+    shrink, spread = fm.count_scale(len(threads))
+    for b in flock.bodies.values():
+        b.shrink, b.spread = shrink, spread
+    return flock
+
+
+def orrery(out, at):
+    W, H = ov.COMPANION_STAGE
+    SCALE = ov.COMPANION_SCALE
+    cam = Camera(W, H, SCALE, W / 2 / SCALE, 344 / SCALE)
+    cam.name_grow = fm.COMPANION.name_scale
+    sc = new_scene(W / SCALE)
+    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",))
+    pre = 8.0
+    play(cam, sc, flock, [(-pre, {"state": "ready"})], list(ORRERY_EVENTS), 8.0, pre, out, at,
+         "orrery")
+    cam.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The sheet.
+# ---------------------------------------------------------------------------------------------------------------------
+
+def family_still(fam, out, t=6.0, moons=2, scale=1.0, ask=False):
+    """One family on its own, settled and working (or asking), with its young: (image, body centre in pixels)."""
+    W, H = round(240 * scale), round(170 * scale)
+    cam = Camera(W, H, scale, W / 2 / scale - 420.0, H / 2 / scale - 14)  # The presence sits far off the frame.
+    st = fm.Stage(rx=420.0 / math.sin(float(os.environ.get('FAM_SEAT', '0.9'))), ry=0.0, cy=0.0, size=fm.OVERLAY.size, name_scale=1.0)
+    flock = fm.Familiars(st, loop_y=0.0)
+    flock.add("x", NAMES[fam], fam, -30.0, seat=float(os.environ.get("FAM_SEAT", "0.9")))
+    for c in range(moons):
+        flock.spawn("x", f"c{c}", -20.0 + c)
+    if ask:
+        flock.ask("x", -8.0)
+    sc = new_scene(W / scale)
+    sc.handle({"state": "hidden"}, 0.0)
+    for f in range(-60, round(t * FPS)):
+        flock.step(f / FPS)
+    seat = float(os.environ.get("FAM_SEAT", "0.9"))
+    for b in flock.bodies.values():
+        b.theta = b.seat = b.seat_from = seat
+    flock.rows(t)
+    sc.step(t)
+    image = cam.frame(sc, flock, t)
+    cam.close()
+    return image, (W / 2, (H / 2 / scale - 14) * scale)
+
+
+def layout_still(n, out):
+    W, H = 760, 340
+    cam = Camera(W, H, 1.0, W / 2, H / 2 - 10)
+    fams = ["opus", "neon", "sol", "herdr", "pi"]
+    bots = ["Tech", "Neon Review", "Feed", "Herdr Pane", "Landing Page", "Pi Agent", "Architect", "Voices", "Site",
+            "Docs"]
+    threads = [(f"t{k}", bots[k], fams[k % 5]) for k in range(n)]
+    moons = {"t0": 3, "t2": 1, "t4": 2} if n >= 6 else {"t0": 2}
+    if n >= 10:
+        moons.update({"t7": 2, "t8": 1})
+    flock = orrery_flock(fm.OVERLAY, threads, moons, asking=("t1",) if n >= 3 else ())
+    sc = new_scene(W)
+    t = 4.0
+    for f in range(round(-8 * FPS), round(t * FPS)):
+        flock.step(f / FPS)
+        sc.step(f / FPS + 8)
+    flock.rows(t)
+    image = cam.frame(sc, flock, t + 8)
+    cam.close()
+    return image, flock
+
+
+def sheet(out):
+    """sheet.png: each family working and asking, at 1:1 and as 4x nearest-neighbour crops; then the main overlay's
+    layouts at 3, 6 and 10 threads, at 1:1."""
+    fams = (("opus", "Opus: the Bell"), ("neon", "Neon: the Whorl"), ("sol", "Sol: the Star"),
+            ("herdr", "Herdr and Pi: the Pod"))
+    cell, crop = 380, (84, 64)
+    tiles = []
+    for fam, _ in fams:
+        row = []
+        for ask in (False, True):
+            img, (bx, by) = family_still(fam, out, ask=ask)
+            row.append((img, bx, by))
+        tiles.append(row)
+    layouts = [layout_still(n, out) for n in (3, 6, 10)]
+    W = 2 * 760
+    H = 40 + 2 * (24 + 170 + 4 * crop[1] + 16) + 2 * (24 + 340)
+    sheet_img = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
+    cr = cairo.Context(sheet_img)
+    cr.set_source_rgb(0.02, 0.02, 0.025)
+    cr.paint()
+
+    def caption(text, x, y, size=13):
+        cr.select_font_face("Noto Serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(size)
+        cr.set_source_rgb(0.85, 0.78, 0.62)
+        cr.move_to(x, y)
+        cr.show_text(text)
+
+    caption("Flights, concept B: Familiars. Each family working and asking: 1:1 above, 4x nearest-neighbour below.",
+            12, 26, 15)
+    y = 40
+    for state, k in (("working", 0), ("asking", 1)):
+        for c, ((fam, label), row) in enumerate(zip(fams, tiles)):
+            img, bx, by = row[k]
+            x = c * cell
+            caption(f"{label}, {state}", x + 12, y + 18)
+            cr.save()
+            cr.rectangle(x, y + 24, cell, 170)
+            cr.clip()
+            cr.set_source_surface(img, x + (cell - img.get_width()) / 2, y + 24)
+            cr.paint()
+            cr.restore()
+            zx, zy = (cell - 4 * crop[0]) / 2 + x, y + 24 + 170
+            cr.save()
+            cr.rectangle(zx, zy, 4 * crop[0], 4 * crop[1])
+            cr.clip()
+            cr.translate(zx, zy)
+            cr.scale(4, 4)
+            src = (cell - img.get_width()) / 2
+            cr.set_source_surface(img, -(bx - crop[0] / 2), -(by - crop[1] / 2))
+            cr.get_source().set_filter(cairo.FILTER_NEAREST)
+            cr.paint()
+            cr.restore()
+        y += 24 + 170 + 4 * crop[1] + 16
+    for k, (n, (img, flock)) in enumerate(zip((3, 6, 10), layouts)):
+        x, yy = (k % 2) * 760, y + (k // 2) * (24 + 340)
+        caption(f"{n} threads on the main overlay, 1:1: {flock.pool.total()} flights grains", x + 12, yy + 18)
+        cr.set_source_surface(img, x, yy + 24)
+        cr.paint()
+    sheet_img.write_to_png(os.path.join(out, "sheet.png"))
+
+
+PART, MAX_DB = 4.0, 0.2  # icons_read7._motion's limits: shape parting in px, and a lit grain's glow step per frame.
+
+
+def _shapes(flock, now):
+    """Slot ranges of every settled shape now: a body that has landed and is not budding, returning, crossfading or
+    unwinding, and each young that has finished budding. Loose dust in flight (birth, buds, returns, the unwind, the
+    hairs) is free dust, as icons_read7 leaves Gather's loose dust out."""
+    out = {}
+    for b in flock.bodies.values():
+        busy = (b.origin is not None and now - b.born < 2.75) or b.finish_at is not None or b.old is not None or any(
+            now - y.born < 1.5 or y.gone is not None for y in b.young)
+        if busy:
+            continue
+        out[b.tid] = (b.slot, len(b.grains))
+        for y in b.young:
+            out[y.cid] = (y.slot, len(y.grains))
+    return out
+
+
+def simulate(sc, flock, scene, events, length, pre, sink):
+    """Step the scene and the flock at 60 fps with no GL, handing each frame's rows to sink(t, rows)."""
+    scene = sorted(scene, key=lambda s: s[0])
+    events = sorted(events, key=lambda e: e[0])
+    laps = set()
+    for step in range(round(-pre * FPS), round(length * FPS)):
+        t = step / FPS
+        while scene and scene[0][0] <= t:
+            sc.handle(scene.pop(0)[1], t + pre)
+        run_events(flock, sc, events, t, t + pre)
+        flock.step(t + pre)
+        for lap in flock.lap_at:
+            if lap <= t + pre and lap not in laps:
+                laps.add(lap)
+                sc.replay_pulse_at = lap
+        sc.step(t + pre)
+        rows = flock.rows(t + pre)
+        if step >= 0:
+            sink(t, rows, _shapes(flock, t + pre))
+
+
+class Motion:
+    """The two limits of icons_read7._motion over a run: the most a settled shape's grain parts from its shape on
+    the overlay's springs (0.037 v + 0.0016 a px, with v and a measured against the shape's own centre, since the
+    whole shape moves as one group), and the largest glow step of any lit grain in 1/60 s."""
+    def __init__(self, tag):
+        self.tag, self.prev, self.prev_v, self.part, self.step, self.raw = tag, None, {}, (0.0, 0.0), (0.0, 0.0), \
+            (0.0, 0.0)
+
+    def __call__(self, t, rows, shapes):
+        if self.prev is not None:
+            prev_rows, prev_shapes = self.prev
+            n = min(len(rows), len(prev_rows)) // 11
+            for i in range(n):
+                b, b0 = rows[i * 11 + 2], prev_rows[i * 11 + 2]
+                if b > 0.05 or b0 > 0.05:
+                    d = abs(b - b0)
+                    if d > self.step[0]:
+                        self.step = (d, t)
+            vel = {}
+            for key, (start, count) in shapes.items():
+                if prev_shapes.get(key) != (start, count):
+                    continue
+                lit = [i for i in range(start, start + count) if rows[i * 11 + 2] > 0.05]
+                if not lit:
+                    continue
+                cx = sum(rows[i * 11] - prev_rows[i * 11] for i in lit) / len(lit) * FPS
+                cy = sum(rows[i * 11 + 1] - prev_rows[i * 11 + 1] for i in lit) / len(lit) * FPS
+                for i in lit:
+                    vx = (rows[i * 11] - prev_rows[i * 11]) * FPS
+                    vy = (rows[i * 11 + 1] - prev_rows[i * 11 + 1]) * FPS
+                    vel[i] = (vx - cx, vy - cy, vx, vy)
+                    if i in self.prev_v:
+                        pv = self.prev_v[i]
+                        a = math.hypot(vel[i][0] - pv[0], vel[i][1] - pv[1]) * FPS
+                        ar = math.hypot(vx - pv[2], vy - pv[3]) * FPS
+                        part = 0.037 * math.hypot(vel[i][0], vel[i][1]) + 0.0016 * a
+                        raw = 0.037 * math.hypot(vx, vy) + 0.0016 * ar
+                        if part > self.part[0]:
+                            self.part = (part, t)
+                        if raw > self.raw[0]:
+                            self.raw = (raw, t)
+            self.prev_v = vel
+        self.prev = (rows, shapes)
+
+    def report(self):
+        print(f"{self.tag}: shape parting {self.part[0]:.2f} px at {self.part[1]:.2f} s (limit {PART}); "
+              f"glow step {self.step[0]:.3f} at {self.step[1]:.2f} s (limit {MAX_DB}); "
+              f"whole-body glide on raw springs {self.raw[0]:.2f} px at {self.raw[1]:.2f} s (not a shape tear)")
+        return self.part[0] <= PART and self.step[0] <= MAX_DB
+
+
+def check():
+    """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
+    Exits non-zero if a limit is broken or the tick goes over budget."""
+    from array import array
+    ok = True
+    sc = new_scene(760)
+    flock = fm.Familiars(fm.OVERLAY)
+    scene, events, length = life_script()
+    m = Motion("life")
+    simulate(sc, flock, scene, events, length, LIFE_PRE, m)
+    ok &= m.report()
+    sc = new_scene(770)
+    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",))
+    m = Motion("orrery")
+    simulate(sc, flock, [(-8.0, {"state": "ready"})], list(ORRERY_EVENTS), 8.0, 8.0, m)
+    ok &= m.report()
+    fams = ["opus", "neon", "sol", "herdr", "pi"]
+    for n in (0, 3, 6, 10):
+        threads = [(f"t{k}", f"Thread {k}", fams[k % 5]) for k in range(n)]
+        moons = {f"t{k}": (3, 1, 2, 0)[k % 4] for k in range(n)}
+        flock = orrery_flock(fm.OVERLAY, threads, moons, asking=("t1",) if n > 1 else ())
+        for f in range(-120, 0):
+            flock.step(f / FPS)
+            flock.rows(f / FPS)
+        ticks, uploads = [], []
+        for f in range(240):
+            now = f / FPS
+            began = time.perf_counter()
+            flock.step(now)
+            rows = flock.rows(now)
+            mid = time.perf_counter()
+            array("f", rows)  # What _DustGL._upload does with them.
+            ticks.append(1000 * (mid - began))
+            uploads.append(1000 * (time.perf_counter() - mid))
+        ticks.sort()
+        lit = sum(1 for i in range(2, len(rows), 11) if rows[i] > 0.002)
+        young = sum(len(b.young) for b in flock.bodies.values())
+        print(f"{n:2d} threads, {young:2d} subagents: {flock.pool.total():4d} grains in slots, {lit:4d} lit; tick mean "
+              f"{sum(ticks) / len(ticks):.2f} ms, p95 {ticks[int(0.95 * len(ticks))]:.2f} ms, max {ticks[-1]:.2f} ms; "
+              f"array for upload {sum(uploads) / len(uploads):.2f} ms")
+        ok &= flock.pool.total() <= fm.POOL and ticks[int(0.95 * len(ticks))] < 2.0
+    print("ok" if ok else "FAILED")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    setup_engine()
+    mode, rest = sys.argv[1], sys.argv[2:]
+    if mode == "check":
+        check()
+    else:
+        out = os.path.abspath(rest[0])
+        os.makedirs(out, exist_ok=True)
+        at = [float(a) for a in rest[1:]]
+        if mode == "life":
+            life(out, at)
+        elif mode == "orrery":
+            orrery(out, at)
+        elif mode == "family":
+            scale = float(os.environ.get("FAM_SCALE", "1"))
+            for fam in ("opus", "neon", "sol", "herdr"):
+                for ask in (False, True):
+                    img, _ = family_still(fam, out, scale=scale, ask=ask, moons=int(os.environ.get("FAM_MOONS", "2")))
+                    img.write_to_png(os.path.join(out, f"fam-{fam}{'-ask' if ask else ''}-{scale:g}x.png"))
+        elif mode == "layout":
+            for n in (3, 6, 10):
+                img, flock = layout_still(n, out)
+                img.write_to_png(os.path.join(out, f"layout-{n}.png"))
+                print(n, "threads:", flock.pool.total(), "grains in use")
+        elif mode == "sheet":
+            sheet(out)
