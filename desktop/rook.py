@@ -8924,7 +8924,7 @@ class Companion:
         """Queue the watcher's news for Rook, and pulse its flight in as it is queued, not when it is spoken."""
         self.inbox.put_nowait(("watch", text, time.time(), delivered, source))
         try:
-            if isinstance(source, dict) and isinstance(source.get("thread"), str):
+            if isinstance(source, dict) and isinstance(source.get("thread"), str) and source["thread"]:
                 self.flight_pulse(flight_id(source.get("machine") or watch.local_machine(), source["thread"]), "in")
         except Exception:  # A pulse never stops the watcher's other news.
             pass
