@@ -5307,11 +5307,16 @@ class FlightsState:
         if not self.visible():
             self.spots, self.boxes = [], []
             self.flock.hover(None)
-            for b in list(self.flock.bodies.values()):  # What was on its way home when the view hid arrives at once.
-                if b.finish_at is not None:
-                    familiars.drop_now(self.flock, b.tid)
-                for y in [y for y in b.young if y.gone is not None] if b.tid in self.flock.bodies else ():
-                    familiars.young_home_now(self.flock, b.tid, y.cid)
+            # What was on its way home when the view hid arrives at once.
+            gone = [b.tid for b in self.flock.bodies.values() if b.finish_at is not None]
+            for tid in gone:
+                familiars.drop_now(self.flock, tid)
+            for b in self.flock.bodies.values():
+                for y in [y for y in b.young if y.gone is not None]:
+                    familiars.young_home_now(self.flock, b.tid, y.cid, going=True)
+            for f in self.known.values() if gone else ():  # One that came back while it poured home stays.
+                if f["state"] != "landed" and f["id"] not in self.flock.bodies:
+                    self._add(f, now)
             return
         before = len(self.flock.bodies)
         self.flock.step(now)

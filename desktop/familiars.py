@@ -1631,11 +1631,12 @@ def drop_now(flock, tid):
         flock._drop(b)
 
 
-def young_home_now(flock, tid, cid):
-    """Take a young off at once, with no return: for a subagent that ends unseen."""
+def young_home_now(flock, tid, cid, going=False):
+    """Take a young off at once, with no return: for a subagent that ends unseen. going takes only one already on its
+    way home, so a live young that took the same id again stays."""
     b = flock.bodies.get(tid)
     for y in list(b.young) if b is not None else ():
-        if y.cid == cid:
+        if y.cid == cid and (not going or y.gone is not None):
             flock.pool.free(y.slot)
             flock.pool.free(y.hair)
             b.young.remove(y)

@@ -492,7 +492,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_bounded, check_reused_ids):
         case()
     print("flights: ok")
 
@@ -563,6 +563,23 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+
+
+def check_reused_ids():
+    """An id that comes back while its body or young is still going home, and then the view hides, stays."""
+    sc, clock, run = live(ids=(0, 1))
+    feed(sc, {"flights": roster([0, 1], young={0: 1})}, clock.t)
+    opened(sc, clock, run)
+    feed(sc, {"flights": roster([1])}, clock.t)  # Oak/t0 leaves and starts to pour home...
+    feed(sc, {"flights": roster([0, 1], young={1: 1})}, clock.t)  # ...and comes back at once.
+    feed(sc, {"flights": roster([0, 1])}, clock.t)  # Oak/t1's young goes home...
+    feed(sc, {"flights": roster([0, 1], young={1: 1})}, clock.t)  # ...and the same id buds again.
+    feed(sc, {"state": "thinking"}, clock.t)  # The view hides as flights give way to a turn.
+    run(0.5)
+    flock = sc.flights.flock
+    assert not sc.flights.visible()
+    assert "oak/t0" in flock.bodies and flock.bodies["oak/t0"].finish_at is None, "the flight that came back"
+    assert [y.cid for y in flock.bodies["oak/t1"].young] == ["oak/t1c0"], "the young that came back"
 
 
 def check_bounded():
