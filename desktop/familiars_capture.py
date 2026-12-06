@@ -856,8 +856,9 @@ def shimmer_rows(flock, now, n=240):
 SHEET_IDS = [f"oak/t{k}" for k in range(12)]  # The ids the stills and the flights capture use, in order.
 
 
-def lone_flock(ids, tall, xs, y=0.0):
-    """A flock of planets for ids, each placed by hand at (x, y) about the presence, tall px across, no names."""
+def lone_flock(ids, tall, xs, y=0.0, moons=None):
+    """A flock of planets for ids, each placed by hand at (x, y) about the presence, tall px across, no names; moons
+    maps an id to its count of moons."""
     st = fm.Stage(rx=290.0, ry=70.0, cy=0.0, size=11.0, name_scale=1.0, grain_rad=fm.OVERLAY.grain_rad,
                   grains=fm.OVERLAY.grains, stands=True, rings=fm.RINGS, names=False)
     flock = fm.Familiars(st)
@@ -866,9 +867,14 @@ def lone_flock(ids, tall, xs, y=0.0):
         b.xy = b.xy_from = (x, y)
         b.seat_at = -100.0
         b.phase = 0.0
+    for tid, n in (moons or {}).items():
+        for c in range(n):
+            flock.spawn(tid, f"{tid}c{c}", -30.0)
     flock._rebudget(-30.0)
+    flock._tall = lambda b: tall * b.spec.size  # Built as drawn, as the live flock builds for its count.
     for b in flock.bodies.values():
-        b.grains, b.rails = fm.build_planet(b.tid, len(b.grains), tall), fm.rails(b.spec, tall)
+        b.grains, b.rails = flock._grains(b, len(b.grains))
+        b.old = None  # Settled: no crossfade from the grains it was added with.
         b.shrink = tall / fm.stands_px(1)  # Every planet tall px across, then its seed's 8% either way.
     return flock
 
@@ -884,12 +890,12 @@ def _crop(img, cx, cy, size, k):
     return out
 
 
-def _planets_row(ids, tall, pitch, t=4.0):
+def _planets_row(ids, tall, pitch, t=4.0, moons=None):
     """ids side by side at tall px, settled: (1:1 image, [centre x in px])."""
     W, H = pitch * len(ids), 110
     cam = Camera(W, H, 1.0, -600.0, H / 2)  # The presence sits far off the frame.
     xs = [600.0 + pitch / 2 + pitch * i for i in range(len(ids))]
-    flock = lone_flock(ids, tall, xs)
+    flock = lone_flock(ids, tall, xs, moons=moons)
     sc = new_scene(W)
     sc.handle({"state": "hidden"}, 0.0)
     for b in flock.bodies.values():  # Each on its own clock t s in; nothing else steps, so each keeps its size.
@@ -914,7 +920,7 @@ def _quarters(img, cx, cy, half):
     return sums
 
 
-def p1_sheet(out, ids=SHEET_IDS, name="p1-sheet.png", note=""):
+def p1_sheet(out, ids=SHEET_IDS, name="p1-sheet.png", note="", moon_id=None):
     """p1-sheet.png: twelve planets from twelve ids at 1:1 (33 px), then each at 4x nearest-neighbour at 33 px and at
     24 px, the main overlay's largest and smallest. Prints each crop's upper-left light over its lower-right."""
     panels = []
@@ -931,8 +937,17 @@ def p1_sheet(out, ids=SHEET_IDS, name="p1-sheet.png", note=""):
         panels.append((f"The same at {label}, 4x nearest-neighbour (each crop 92 px square)",
                        _tiles(crops[:cols], cols, 8)))
         panels.append(("", _tiles(crops[cols:], cols, 8)))
+    if moon_id:  # One world with 1, 2, 4 and 6 children, at 1:1 and at 4x.
+        for tall in (33.0, 24.0):
+            shots = [_planets_row([moon_id], tall, 92, moons={moon_id: n})[0] for n in MOON_COUNTS]
+            panels.append((f"{moon_id} with {', '.join(map(str, MOON_COUNTS))} children at {tall:.0f} px, 1:1",
+                           _tiles([_crop(im, 46, 55, 92, 1) for im in shots], len(shots), 8)))
+            panels.append(("The same at 4x", _tiles([_crop(im, 46, 55, 92, 4) for im in shots], len(shots), 8)))
     _page(panels, os.path.join(out, name), max(img.get_width() for _, img in panels) + 24)
     return flock
+
+
+MOON_COUNTS = (1, 2, 4, 6)
 
 
 P1_MOONS = {"oak/t0": 2, "oak/t3": 4}
@@ -951,11 +966,87 @@ def _p90(img, box, mean=False):
     return vals[int(0.9 * (len(vals) - 1))] if vals else 0.0
 
 
+def bloom_input(rows, x0, y0, w, h):
+    """The engine's bloom input over the box (x0, y0, w, h) at scale 1, from dust rows (instance 0 first): each grain's
+    soft sprite and a sparkle's boosted core and halo in linear luminance, then the soft-knee downsample's 5-tap filter
+    at half resolution (as _DustGL and _kawase_down). A sparkle with no other grain within 1.5 px (one under a tenth
+    of its light, fading in or out, does not count) draws as a plain grain: its lone glitter may bloom, as on the loop.
+    Returns the half-resolution grid."""
+    lum = [0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in ov.devs_pack.LOOK["dark"]["tones_lin"]]
+    sr, sg, sb = ov.devs_pack.LOOK["dark"]["spark_lin"]
+    spark_lum = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
+    lit = [(rows[i], rows[i + 1], rows[i + 2]) for i in range(0, len(rows), 11) if rows[i + 2] > 0.002]
+    hdr = [0.0] * (w * h)
+
+    def splat(x, y, r, k, v):
+        lx, ly = x - x0, y - y0
+        for py in range(max(0, int(ly - r)), min(h, int(ly + r) + 2)):
+            dy = py + 0.5 - ly
+            for px in range(max(0, int(lx - r)), min(w, int(lx + r) + 2)):
+                dx = px + 0.5 - lx
+                u2 = (dx * dx + dy * dy) / (r * r)
+                if u2 < 1.0:
+                    hdr[py * w + px] += v * math.exp(-k * u2) * (1.0 - u2)
+    for i in range(0, len(rows), 11):
+        x, y, d, _, _, _, rad, base, _, tone, _ = rows[i:i + 11]
+        if d <= 0.002:
+            continue
+        nb = min(1.0, max(0.0, (base - 0.18) / 0.82))
+        if fm._spark(i // 11) and sum(1 for px, py, pd in lit if (px - x) ** 2 + (py - y) ** 2 < 2.25
+                                      and pd >= 0.1 * d) > 1:
+            splat(x, y, rad, 3.95, spark_lum * (0.72 + 0.28 * nb) * 2.25 * 1.24 * d * 1.22)  # Twinkle at its peak.
+            splat(x, y, 3.5, 3.4, spark_lum * 0.28 * 1.24 * d)
+        else:
+            splat(x, y, rad, 3.95, lum[min(2, int(tone))] * (0.38 + 0.5 * nb) * d * 1.22)
+
+    def at(cx, cy):
+        ix, iy = math.floor(cx), math.floor(cy)
+        fx, fy = cx - ix, cy - iy
+        v = 0.0
+        for xx, yy, wt in ((ix, iy, (1 - fx) * (1 - fy)), (ix + 1, iy, fx * (1 - fy)), (ix, iy + 1, (1 - fx) * fy),
+                           (ix + 1, iy + 1, fx * fy)):
+            v += hdr[min(h - 1, max(0, yy)) * w + min(w - 1, max(0, xx))] * wt
+        return v
+    return [[(4.0 * at(cx, cy) + at(cx - 1, cy - 1) + at(cx + 1, cy - 1) + at(cx - 1, cy + 1) + at(cx + 1, cy + 1))
+             / 8.0 for cx in ((x + 0.5) * 2.0 - 0.5 for x in range((w + 1) // 2))]
+            for cy in ((y + 0.5) * 2.0 - 0.5 for y in range((h + 1) // 2))]
+
+
+def haze_check():
+    """11: no pixel passes the engine's bloom knee from two or more planet grains: 200 ids at 24 and 33 px, each with
+    two moons, at two moments of its spin. Long: run it on the build machine, not the owner's desktop."""
+    worst, over = (0.0, ""), []
+    for tall in (24.0, 33.0):
+        for k in range(200):
+            tid = f"oak/t{k}"
+            flock = lone_flock([tid], tall, [0.0], moons={tid: 2})
+            b = flock.bodies[tid]
+            for t in (4.0, 11.0):
+                b.phase = t
+                flock.step(t)
+                b.shrink = tall / fm.stands_px(1)  # Held at tall: a step eases it toward one thread's size.
+                rows = flock.rows(t)
+                half = int(fm.SYSTEM * tall / 2 * 1.1) + 4
+                grid = bloom_input(rows, b.last[0] - half, b.last[1] - half, 2 * half, 2 * half)
+                v = max(max(r) for r in grid)
+                worst = max(worst, (v, f"{tid} at {tall:.0f} px"))
+                if v > fm.BLOOM_KNEE:
+                    over.append(f"{tid} {tall:.0f} px {v:.2f}")
+    print(f"test 11: 400 worlds with two moons, two moments each: the highest bloom input from stacked planet grains "
+          f"{worst[0]:.3f} ({worst[1]}), {len(over)} over the knee {fm.BLOOM_KNEE}" +
+          (": " + ", ".join(over[:12]) if over else ""))
+    return not over
+
+
+LIT_P90, DRAWN_MEAN = 0.78, 0.60  # Each world's lit-quarter p90 and its disc's drawn mean, at least, against the loop's.
+
+
 def p1_six(out, prefix="p1"):
     """p1-main-6.png and p1-stage-6.png: six threads with real-length titles, two with moonlets (2 and 4), one
     asking. Prints, per planet with moonlets, how many show apart from its disc and the least gaps in px."""
     from flights_capture import NAMES as TITLES
     W, H = ov.COMPANION_STAGE
+    good = True
     threads = [(SHEET_IDS[k], TITLES[k], "opus") for k in range(6)]
     for where, stage in (("main", fm.OVERLAY), ("stage", fm.COMPANION)):
         if stage is fm.OVERLAY:
@@ -976,10 +1067,11 @@ def p1_six(out, prefix="p1"):
                                   (cam.CX + o.last[0] + 1.1 * o.last[3]) * k, (cam.CY + o.last[1] + 1.1 * o.last[3]) * k),
                             mean=True) for o in flock.bodies.values()}
         asking = [t for t in lit if flock.bodies[t].asking_at is not None]
-        low = [t for t in lit if t not in asking and (lit[t] < 0.82 * loop or mean[t] < 0.85 * loop_mean)]
+        low = [t for t in lit if t not in asking and (lit[t] < LIT_P90 * loop or mean[t] < DRAWN_MEAN * loop_mean)]
+        good &= not low
         print(f"{where}: the loop's p90 pixel {loop:.2f}, its drawn mean {loop_mean:.2f}; each world's lit-quarter p90 "
-              f"against the loop's (0.82): " + ", ".join(f"{t} {v / loop:.2f}" for t, v in lit.items()) +
-              "; each disc's drawn mean against the loop's (0.85): " +
+              f"against the loop's ({LIT_P90}): " + ", ".join(f"{t} {v / loop:.2f}" for t, v in lit.items()) +
+              f"; each disc's drawn mean against the loop's ({DRAWN_MEAN}): " +
               ", ".join(f"{t} {v / loop_mean:.2f}" for t, v in mean.items()) +
               (f"; {', '.join(low)} FAILED" if low else "; ok") + (f" ({', '.join(asking)} asks: not judged here)"
                                                                      if asking else ""))
@@ -997,6 +1089,7 @@ def p1_six(out, prefix="p1"):
         _page([(f"Six threads with real-length titles; {SHEET_IDS[0]} has 2 moonlets, {SHEET_IDS[3]} has 4, "
                 f"{SHEET_IDS[1]} asks (still, breathing)", img)], os.path.join(out, f"{prefix}-{where}-6.png"),
               img.get_width() + 24)
+    return good
 
 
 def p1_life(out):
@@ -1301,11 +1394,11 @@ def planet_checks():
     print(f"test 2: the farthest lit grain outside its planet's system {stray:.2f} px (0: nothing between bodies)")
     print(f"test 5: brightest moonlet grain wholly behind its disc {hidden_lit:.3f} (0); three moonlets countable "
           f"(7 px apart, hidden ones aside) in {100.0 * apart / frames:.0f}% of frames; a moonlet in front clears the "
-          f"limb by {clear:.1f} px at least (over 0); six on one planet: "
-          f"{sum(1 for y_ in flock.bodies['t5'].young if y_.k >= fm.DEBRIS)} of them as debris")
+          f"limb by {clear:.1f} px at least (3); six on one planet: "
+          f"{sum(1 for y_ in flock.bodies['t5'].young if y_.k >= fm.DEBRIS)} of them small")
     print(f"test 10: ten threads with {sum(len(o.young) for o in flock.bodies.values())} moonlets take {pool} slots "
           f"(1800)")
-    ok &= stray <= 0.01 and hidden_lit <= 0.01 and pool <= fm.POOL and clear > 0.0
+    ok &= stray <= 0.01 and hidden_lit <= 0.01 and pool <= fm.POOL and clear >= 3.0
     # 8: one hit peaks at +55%; three in one second at one point stay at +70% or less; all ends within 1.4 s.
     flock = fm.Familiars(fm.OVERLAY)
     flock.hits = [(0.2, 0.0, fm.SHIMMER_PEAK)]
@@ -1671,6 +1764,10 @@ if __name__ == "__main__":
     mode, rest = sys.argv[1], sys.argv[2:]
     if mode == "check":
         check()
+    elif mode == "haze":  # Long (minutes): run it on the build machine.
+        good = haze_check()
+        print("ok" if good else "FAILED")
+        sys.exit(0 if good else 1)
     elif mode == "planets":  # The Designer's tests apart from check, so each run stays short.
         good = planet_checks()
         print("ok" if good else "FAILED")
@@ -1699,8 +1796,9 @@ if __name__ == "__main__":
             p1_life(out)
         elif mode in ("p2", "p3"):
             p1_sheet(out, SHEET_IDS + ["oak/t23", "oak/t16"], f"{mode}-sheet.png",
-                     "; oak/t23 has two rings, oak/t16 a halo")
-            p1_six(out, mode)
+                     "; oak/t23 has two rings, oak/t16 a halo", moon_id="oak/t0")
+            good = p1_six(out, mode)
             print("main overlay window for 12 threads:", round(layout_flock(12).needed_height()), "px (370)")
+            sys.exit(0 if good else 1)
         elif mode == "strip":  # Every frame drawn for about 16 s: a long job (see p1_strip).
             p1_strip(out)

@@ -128,12 +128,18 @@ BAND_LAT = 0.7  # The most a band's latitude reaches, in radians: nearer the pol
 BAND_COUNTS = (2, 3, 4)
 LIMB_SHARE = 0.25  # The limb's share of a planet's lit grains.
 KEY_ANGLE = math.atan2(KEY[1], KEY[0])  # The key light's direction on screen: the upper left.
-MOON_ORBIT = (2.1, 2.2, 2.3, 2.38)  # Moonlet orbits in parent radii, inner first; the system stays inside 2.6.
-MOON_LAP = (14.0, 17.3, 20.6, 24.0)  # Seconds a lap takes on each orbit: the inner ones move faster.
-MOON_GRAINS = 10  # Slots a moonlet takes: a filled clump of 8 to 10 lit grains.
+MOON_ORBIT = (2.35,) * 4  # The moons' one orbit in parent radii: the largest moon's edge clears the smallest planet's
+# limb (24 px, its seed 8% under) by 3 px where the orbit passes nearest (MOON_ASPECT of it). Their phases spread
+# evenly, so none meet.
+MOON_LAP = (18.0,) * 4  # Seconds a lap takes.
+MOON_GRAINS = 28  # Slots a moon takes: its limb closed at MOON_STEP and a few grains on its lit face.
+MOON_STEP = 1.4  # A moon's limb grains sit this many px apart, so it reads as a round body.
 DEBRIS = 4  # From the fifth moonlet on, each is a short stretch of sparse debris on the outer orbit.
-SYSTEM = 2.6  # A planet's whole system (rings and moonlets) about its centre, in its radii.
-SYSTEM_TALL = 1.85  # How far above and below its centre its system reaches, in its radii (the outer moonlet's orbit).
+RING_GAP = 2.0  # Two rings keep at least this many px between their grains' edges all the way round.
+GRAIN_INK = 1.0  # A grain's visible core across, in px (its sprite's half-light width).
+SYSTEM = 2.67  # A planet's whole system (rings and moons) about its centre, in its radii: the moons' orbit and the
+# largest moon (2.35 + 0.32), a little past 2.6, as the moon's clearance of the limb comes first.
+SYSTEM_TALL = 1.92  # How far above and below its centre its system reaches, in its radii (the moons' orbit).
 MOON_ASPECT = 0.68  # The moonlets' orbit seen from the viewer: open enough that the inner one clears the disc by 0.2 R.
 
 
@@ -150,8 +156,10 @@ def planet_spec(key):
     cls = r.randrange(3)
     sp.band_n = BAND_COUNTS[cls] - (kind > 0)  # A ringed world: one band fewer, as its ring takes their grains.
     sp.pitch = r.uniform(0.36, 0.5)  # The axis tips toward the viewer: the bands curve, seen from a little above.
-    sp.ring_roll = math.radians(r.uniform(-25.0, 25.0))
-    sp.ring_pitch = math.asin(r.uniform(0.18, 0.35))  # The ring's aspect, 0.18 to 0.35.
+    roll, aspect = r.uniform(-25.0, 25.0), r.uniform(0.18, 0.35)  # The ring's roll and aspect.
+    if sp.rings == "two":  # Two rings open to 0.40 to 0.45 and roll 15 to 25 degrees either way: never a level eye.
+        roll, aspect = math.copysign(15.0 + 0.4 * abs(roll), roll), 0.40 + 0.05 * (aspect - 0.18) / 0.17
+    sp.ring_roll, sp.ring_pitch = math.radians(roll), math.asin(aspect)
     outer = r.uniform(1.6, 1.9)
     sp.ring_r = {"none": (), "one": (outer,), "two": (1.5, 1.9), "halo": (HALO[1],)}[sp.rings]
     sp.storm = r.random() < (0.8 if sp.rings == "none" else 0.23)  # A ringless world has a storm 80% of the time.
@@ -176,15 +184,10 @@ def planet_spec(key):
 
 
 def moon_spec(key):
-    """A moonlet's clump: 8 to 10 grains filling an irregular disc about its centre (radius 1), its radius 0.15 to
-    0.21 of its parent's, so 5 to 7 px across beside a 33 px planet."""
+    """A moon: a tiny sphere, its radius 0.26 to 0.32 of its parent's (8 to 10 px across beside a 33 px planet), its
+    lit peak 0.85 to 0.95 of its parent's."""
     r = random.Random(zlib.crc32(key.encode("utf-8")))
-    n = r.randint(8, 10)
-    pts = []
-    for i in range(n):
-        a, rr = 2.39996 * i + r.uniform(-0.4, 0.4), math.sqrt((i + 0.5) / n) * r.uniform(0.85, 1.0)
-        pts.append((rr * cos(a), rr * sin(a)))
-    return types.SimpleNamespace(pts=pts, size=r.uniform(0.15, 0.21), tone=r.choice((0, 1, 1, 2)))
+    return types.SimpleNamespace(size=r.uniform(0.26, 0.32), peak=r.uniform(0.85, 0.95), tone=r.choice((0, 1, 1, 2)))
 
 
 def rails(sp, tall):
@@ -222,14 +225,6 @@ def _band_span(lat, mt):
     return max(0.2, 2.0 * lo if lo else 2.0 * hi)
 
 
-def _band_speed(lat, span, mt):
-    """How fast a band's grains move on screen on average, in radii per radian of their run."""
-    pts = [(lambda x, y, z: (mt[0] * x + mt[1] * y + mt[2] * z, mt[3] * x + mt[4] * y + mt[5] * z))(
-        cos(lat) * cos(psi), sin(lat), cos(lat) * sin(psi))
-        for psi in (math.pi / 2.0 + span * (i / 20.0 - 0.5) for i in range(21))]
-    return sum(math.dist(a, b) for a, b in zip(pts, pts[1:])) / span  # The mean: the inset keeps the ends near it.
-
-
 def _band(lat, u, span):
     """A band's point at u (0 to 1) along its near side, in body units before its turn (see _planet_shape)."""
     psi = math.pi / 2.0 + span * (u - 0.5)
@@ -255,9 +250,10 @@ def _planet_paths(sp, tall):
         def arc(u, lat=lat):
             psi = sp.storm_at + sp.storm_span * (u - 0.5)
             return cos(lat) * cos(psi) * 1.01, sin(lat) * 1.01, cos(lat) * sin(psi) * 1.01
-        out.append((arc, BAND_GLOW, 0, 0.4, 0.7, None))
-    for rr in sp.ring_r[:1] if sp.rings == "two" and tall < 28.0 else sp.ring_r:  # Under 28 px two rings merge:
-        gap = sp.rings == "halo"  # the inner one draws alone.
+        out.append((arc, min(1.0, BAND_GLOW * 1.2), 0, 0.4, 0.7, None))
+    two = sp.rings == "two" and (sp.ring_r[1] - sp.ring_r[0]) * tall / 2.0 * sin(sp.ring_pitch) - GRAIN_INK >= RING_GAP
+    for rr in sp.ring_r if two or sp.rings != "two" else sp.ring_r[:1]:  # Where the gap at the front would close,
+        gap = sp.rings == "halo"  # the inner ring draws alone.
 
         def ring(u, rr=rr):
             psi = TAU * u
@@ -301,14 +297,6 @@ def build_planet(key, n, tall):
             lengths.append(sum(math.dist(a, b) for a, b in zip(pts, pts[1:])))
         rest = sum(lengths[1:]) or 1.0
         counts = [round(lit * LIMB_SHARE)] + [max(3, round(lit * (1.0 - LIMB_SHARE) * L / rest)) for L in lengths[1:]]
-        gap = TAU / max(1, counts[0])  # The limb's grain spacing: no band or storm grain sits closer to the next.
-        mt = _mul(_rz(sp.tilt), _rx(-sp.pitch))
-        for i, (fn, glow, part, o0, o1, lat) in enumerate(paths):
-            if part == 3:  # On screen a band's grains sit no closer than the limb's, or the engine's bloom stacks.
-                span = _band_span(lat, mt)
-                counts[i] = max(3, min(counts[i], int(span * _band_speed(lat, span, mt) / gap)))
-            elif part == 0:  # The storm is a short arc: the same rule.
-                counts[i] = max(2, min(counts[i], int(0.6 * lengths[i] / gap)))
         rng = random.Random(zlib.crc32(key.encode("utf-8")) + n)
         grains = []
         m1 = _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch))
@@ -343,6 +331,8 @@ def build_planet(key, n, tall):
                 grains.append((x, y, z, glow, part, tone, rng.uniform(0.35, 0.95), o0 + (o1 - o0) * rng.random()))
         grains = grains[:n]
         grains += [(0.0, 0.0, 0.0, 0.0, 2, 1, 0.5, 1.0)] * (n - len(grains))
+        caps, dense = _caps(grains, sp, tall)
+        _CAPS[id(grains)] = (grains, caps, dense)
         _PLANETS[(key, n, tall_k)] = grains
     return _PLANETS[(key, n, tall_k)]
 
@@ -369,37 +359,169 @@ def _lit(x, y, z):
     return _light(x * _LIGHT[0] + y * _LIGHT[1] + z * _LIGHT[2], NIGHT_FLOOR)
 
 
+BLOOM_KNEE = 0.46  # The dust engine's bloom threshold (the Devs pack's bloom_threshold): the linear light, at half
+# resolution, past which a cluster of grains spreads into haze.
+BLOOM_PEAK, BLOOM_SIGMA = 0.077, 1.3  # One grain's share of the bloom input d px away, per unit of its light:
+# BLOOM_PEAK r^2 exp(-d^2 / 2 sigma^2), r its sprite's radius (from the engine's soft sprite and its downsample).
+TONE_LUM = (0.574, 0.694, 0.805)  # The Devs pack's three grain tones (tones_lin) as luminance.
+SPARK_LUM = 0.912  # Its sparkle colour (spark_lin) as luminance; a sparkle's core takes 2.25 times (sparkle_boost).
+SPARK_HALO = 0.8  # A sparkle's halo's share of the bloom input against its core's, per unit of its light.
+CAP_STEPS = 32  # A band's light caps: one for each 1/32 of its run.
+BLOOM_AIM = 0.75  # The caps aim this far under the knee: a band mixes grain tones and sizes, so its brightest few sit
+# above its mean.
+_CAPS = {}
+
+
+def _spark(gid):
+    """Whether the engine draws instance gid as a sparkle (12% of them, by its hash: sparkle_fraction)."""
+    return (gid * 2654435761 & 0xFFFFFFFF) % 100 < 12
+
+
+def _unboost(tone, base):
+    """The factor on a sparkle slot's light that takes its boost off: at its twinkle's peak (1.24) its core and its
+    halo then put no more into the bloom than a plain grain does. The halo (3.5 px, 0.28 of its light) counts SPARK_HALO
+    times a core's light there."""
+    nb = min(1.0, max(0.0, (base - 0.18) / 0.82))
+    return TONE_LUM[tone] * (0.38 + 0.5 * nb) / (SPARK_LUM * 1.24 * ((0.72 + 0.28 * nb) * 2.25 + SPARK_HALO))
+
+
+def _spark_rows(gid, grains):
+    """(row offset, factor) for each grain with a close neighbour in a slot the engine draws as a sparkle (gid is the
+    first grain's instance): the factor takes the boost off (see _caps)."""
+    dense = _CAPS.get(id(grains), (None, None, [False] * len(grains)))[2]
+    return [(11 * i + 2, _unboost(g[5], g[6])) for i, g in enumerate(grains) if dense[i] and _spark(gid + i)]
+
+
+def _ink(b, tone, base):
+    """A grain's peak share of the bloom input at light b (before SCREEN_GAMMA), drawn as the engine draws a planet
+    grain on the main overlay: its soft sprite's colour, energy gain (1.22) and size."""
+    r = OVERLAY.grain_rad * 1.27 * (0.92 + 0.16 * base)  # A body at the front draws its grains largest.
+    nb = min(1.0, max(0.0, (base - 0.18) / 0.82))
+    return BLOOM_PEAK * r * r * TONE_LUM[tone] * (0.38 + 0.5 * nb) * 1.22 * LOOP_REST * b ** SCREEN_GAMMA
+
+
+def _caps(grains, sp, tall):
+    """Per grain, the factor on its light that keeps the summed light of the grains about it under BLOOM_KNEE: knee /
+    max(knee, sum) on screen, the sum taken over every planet grain's soft share, so a dense stretch eases down
+    smoothly instead of clipping flat. A band grain's is a table along its run (CAP_STEPS), as its grains flow; the
+    storm's is its own arc's, seen face on. As factors on light before SCREEN_GAMMA."""
+    R, sig2 = tall / 2.0, 2.0 * BLOOM_SIGMA * BLOOM_SIGMA  # tall: as drawn, its seed's size in it (see _tall).
+    m1 = _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch))
+    mt = _mul(_rz(sp.tilt), _rx(-sp.pitch))
+    held = _held(grains, m1, mt)
+    grid, still, lines = {}, {}, {}
+
+    def put(x, y, w, tag):
+        grid.setdefault((int(x // 4.0), int(y // 4.0)), []).append((x, y, w, tag))
+
+    def field(x, y, skip=False):  # skip: a band's own line (still grains are tagged None).
+        cx, cy, tot = int(x // 4.0), int(y // 4.0), 0.0
+        for k in ((cx + i, cy + j) for i in (-1, 0, 1) for j in (-1, 0, 1)):
+            for px, py, w, tag in grid.get(k, ()):
+                d2 = (px - x) ** 2 + (py - y) ** 2
+                if tag != skip and d2 < 16.0:
+                    tot += w * math.exp(-d2 / sig2)
+        return tot
+
+    for i, ((gx, gy, gz, glow, part, tone, base, _), h) in enumerate(zip(grains, held)):
+        if h.__class__ is tuple and h[3] > 0.0:
+            q = R / (1.0 - h[2] * PERSP * 0.5)
+            still[i] = (h[0] * q, h[1] * q)
+            put(h[0] * q, h[1] * q, _ink(h[3], tone, base), None)
+        elif part == 3 and glow:
+            lines.setdefault((gx, gz), []).append(i)
+    for key, idx in lines.items():
+        g, span, m = grains[idx[0]], held[idx[0]], len(idx)
+        ink = sum(_ink(1.0, grains[i][5], grains[i][6]) for i in idx) / m  # Its grains' mix of tones and sizes.
+
+        def at(f, key=key, g=g, span=span, ink=ink):
+            psi = 1.5707963 + span * (f - 0.5)
+            x, y, z = _mul_pt(mt, (key[0] * cos(psi), key[1], key[0] * sin(psi)))
+            q = R / (1.0 - z * PERSP * 0.5)
+            b = g[3] * _lit(x, y, z) * (1.0 if z >= 0.1 else smooth(z / 0.1)) * smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
+            return x * q, y * q, ink * b ** SCREEN_GAMMA
+        lines[key] = (idx, m, at, span)
+        for k in range(2 * m):  # Its line, as the other rails see it: its grains' light spread along their run.
+            x, y, w = at((k + 0.5) / (2 * m))
+            put(x, y, 0.5 * w, key)
+    caps, dense = [1.0] * len(grains), [g[4] in (0, 3) for g in grains]  # A band or storm grain is never alone.
+    storm = [i for i, g in enumerate(grains) if g[4] == 0 and g[3]]
+    psis = [(math.atan2(grains[i][2], grains[i][0]) - math.atan2(grains[storm[0]][2], grains[storm[0]][0]) + math.pi)
+            % TAU - math.pi for i in storm]  # Along its arc from its first grain, across the angle's wrap.
+    offs = [p - sum(psis) / len(psis) for p in psis] if storm else []
+    sglow = grains[storm[0]][3] if storm else 0.0
+    for i, (x, y) in still.items():
+        caps[i] = (BLOOM_AIM * BLOOM_KNEE / max(BLOOM_AIM * BLOOM_KNEE, field(x, y))) ** (1.0 / SCREEN_GAMMA)
+        cx, cy = int(x // 4.0), int(y // 4.0)
+        dense[i] = any(0.0 < (px - x) ** 2 + (py - y) ** 2 < 2.25 for k in (
+            (cx + a, cy + c) for a in (-1, 0, 1) for c in (-1, 0, 1)) for px, py, _, _ in grid.get(k, ()))
+    for key, (idx, m, at, span) in lines.items():
+        table = []
+        rides = storm and abs(math.atan2(key[1], key[0]) - sp.bands[0]) < 1e-9  # The storm rides this band.
+        for k in range(CAP_STEPS):
+            f = (k + 0.5) / CAP_STEPS
+            x, y, _ = at(f)
+            tot = field(x, y, key)
+            for off in offs if rides else ():  # The storm, centred here: its light and the band's share one cap.
+                psi = 1.5707963 + span * (f - 0.5) + off
+                px, py, pz = _mul_pt(mt, (key[0] * cos(psi) * 1.01, key[1] * 1.01, key[0] * sin(psi) * 1.01))
+                q = R / (1.0 - pz * PERSP * 0.5)
+                if pz > 0.0:
+                    tot += _ink(sglow * _lit(px, py, pz) * (1.0 if pz >= 0.1 else smooth(pz / 0.1)), 1, 0.65) * math.exp(
+                        -((px * q - x) ** 2 + (py * q - y) ** 2) / sig2)
+            for j in range(-16, 17):  # Its own grains: the one here and its neighbours along the run, out of reach,
+                px, py, w = at((f + j / m) % 1.0)  # past its ends too, where a band near the pole closes its loop.
+                tot += w * math.exp(-((px - x) ** 2 + (py - y) ** 2) / sig2)
+            table.append((BLOOM_AIM * BLOOM_KNEE / max(BLOOM_AIM * BLOOM_KNEE, tot)) ** (1.0 / SCREEN_GAMMA))
+        for i in idx:
+            caps[i] = tuple(table)
+        if rides:
+            for i in storm:
+                caps[i] = [span, tuple(table)]
+    return caps, dense
+
+
 _STILL = {}
 
 
 def _still(grains, mats):
-    """Per grain of a planet, (x, y, z, brightness) for its limb and rings, which hold still, its run in radians for a
-    band grain (see _band_span), or None for the storm: worked out once per planet and size, not every frame."""
+    """Per grain of a planet, (x, y, z, brightness) for its limb and rings, which hold still, [its run in radians, its
+    light cap along the run] for a band grain (see _band_span), and for a storm grain its band's: worked out once per
+    planet and size, not every frame. Each grain's light is capped so stacked grains stay under the engine's bloom
+    (see _caps)."""
     m1, mt = mats[1], mats[2]
     key = (id(grains), m1)
     if key not in _STILL:
         if len(_STILL) > 256:
             _STILL.clear()
-        out = []
-        for gx, gy, gz, glow, part, *_ in grains:
-            if part == 3:
-                out.append(_band_span(math.atan2(gz, gx), mt))
-            elif not glow or part not in (1, 2):
-                out.append(None)
-            elif part == 2:
-                out.append((gx, gy, 0.0, glow))
-            else:
-                xv, yv, zv = m1[0] * gx + m1[1] * gy + m1[2] * gz, m1[3] * gx + m1[4] * gy + m1[5] * gz, \
-                    m1[6] * gx + m1[7] * gy + m1[8] * gz
-                rr = math.hypot(xv, yv) or 1.0
-                b = glow * _light((xv * _LIGHT[0] + yv * _LIGHT[1]) / rr, RING_FLOOR)  # Lit on the key light's side.
-                if zv < 0.0:  # Behind the planet: dimmer, and gone where the disc covers it.
-                    b *= 0.55 * smooth((math.hypot(xv, yv) - 0.97) / 0.1)
-                elif rr < 1.0 and glow >= 0.7:  # Its front arc across the disc never fades.
-                    b = max(b, 0.6 * LIT_PEAK)
-                out.append((xv, yv, zv, b))
+        caps = _CAPS.get(id(grains), (None, [1.0] * len(grains), None))[1]
+        out = [[h, c] if h.__class__ is float else (h[0], h[1], h[2], h[3] * c) if h.__class__ is tuple else
+               c if c.__class__ is list else h for h, c in zip(_held(grains, m1, mt), caps)]  # A list: the storm's.
         _STILL[key] = (grains, out)  # The grains held too, so their id is never reused while this lives.
     return _STILL[key][1]
+
+
+def _held(grains, m1, mt):
+    """_still's records before the light caps: a band grain's is its run alone."""
+    out = []
+    for gx, gy, gz, glow, part, *_ in grains:
+        if part == 3:
+            out.append(_band_span(math.atan2(gz, gx), mt))
+        elif not glow or part not in (1, 2):
+            out.append(None)
+        elif part == 2:
+            out.append((gx, gy, 0.0, glow))
+        else:
+            xv, yv, zv = m1[0] * gx + m1[1] * gy + m1[2] * gz, m1[3] * gx + m1[4] * gy + m1[5] * gz, \
+                m1[6] * gx + m1[7] * gy + m1[8] * gz
+            rr = math.hypot(xv, yv) or 1.0
+            b = glow * _light((xv * _LIGHT[0] + yv * _LIGHT[1]) / rr, RING_FLOOR)  # Lit on the key light's side.
+            if zv < 0.0:  # Behind the planet: dimmer, and gone where the disc covers it.
+                b *= 0.55 * smooth((math.hypot(xv, yv) - 0.97) / 0.1)
+            elif rr < 1.0 and glow >= 0.7:  # Its front arc across the disc never fades.
+                b = max(b, 0.6 * LIT_PEAK)
+            out.append((xv, yv, zv, b))
+    return out
 
 
 def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
@@ -421,14 +543,20 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
                     b *= 1.0 + 0.3 * flare[1] * smooth((cos(math.atan2(gy, gx) - flare[0]) - 0.5) / 0.5)
         else:
             if part == 3:  # A band: its grains flow along its near side and fade in and out at the ends of their run.
-                f = (gy + flow / held) % 1.0  # held: the run in radians, so every band turns at the spin's rate.
+                span, caps = held  # The run in radians, so every band turns at the spin's rate; the caps along it.
+                f = (gy + flow / span) % 1.0
+                glow *= caps[int(f * CAP_STEPS)] if caps.__class__ is tuple else caps
                 if f < 0.1 or f > 0.9:
                     glow *= smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
-                psi = 1.5707963 + held * (f - 0.5)  # As _band, with its latitude's cos (gx) and sin (gz) kept.
+                psi = 1.5707963 + span * (f - 0.5)  # As _band, with its latitude's cos (gx) and sin (gz) kept.
                 gx, gy, gz = gx * cos(psi), gz, gx * sin(psi)
             if not glow:
                 ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
                 continue
+            if part == 0 and held:  # The storm rides its band: it takes the band's cap where it is along the run, and
+                span, caps = held  # fades at the run's ends as the band does, 0.15 R inside the limb.
+                f = ((math.atan2(gz, gx) + flow + 1.5707963) % TAU - math.pi) / span + 0.5
+                glow *= caps[min(CAP_STEPS - 1, max(0, int(f * CAP_STEPS)))] * smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
             m = m0 if part == 0 else mt
             xv, yv, zv = m[0] * gx + m[1] * gy + m[2] * gz, m[3] * gx + m[4] * gy + m[5] * gz, m[6] * gx + m[7] * gy + \
                 m[8] * gz
@@ -445,17 +573,42 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
 
 
 
+_MOONS = {}
+
+
+def _moon_grains(ms, s, n):
+    """A moon's grains at s px its radius, in n slots: (x, y, light before SCREEN_GAMMA) about its centre (radius 1).
+    Its limb is closed at MOON_STEP; the rest of up to five slots sit on its lit face. The key light shades it like a
+    planet (its own night side), at ms.peak of a planet's light, capped like a planet's grains (see _caps)."""
+    key = (id(ms), round(s, 1), n)
+    if key not in _MOONS:
+        if len(_MOONS) > 512:
+            _MOONS.clear()
+        limb = max(8, min(n - 3, round(TAU * s / MOON_STEP)))
+        pts = [(cos(TAU * (k + 0.5) / limb), sin(TAU * (k + 0.5) / limb), 0.0) for k in range(limb)]
+        for a, r in ((0.0, 0.25), (-0.6, 0.5), (0.6, 0.5), (-1.2, 0.55), (1.2, 0.55))[:n - limb]:  # Its lit face.
+            pts.append((r * cos(KEY_ANGLE + a), r * sin(KEY_ANGLE + a), math.sqrt(1.0 - r * r)))
+        light = [ms.peak * _lit(x, y, z) for x, y, z in pts]
+        ink = [_ink(b, ms.tone, 0.5) for b in light]
+        sig2 = 2.0 * BLOOM_SIGMA * BLOOM_SIGMA
+        out = []
+        for (x, y, _), b in zip(pts, light):
+            tot = sum(w * math.exp(-s * s * ((x - px) ** 2 + (y - py) ** 2) / sig2) for (px, py, _), w in zip(pts, ink))
+            out.append((x, y, b * (BLOOM_AIM * BLOOM_KNEE / max(BLOOM_AIM * BLOOM_KNEE, tot)) ** (1.0 / SCREEN_GAMMA)))
+        _MOONS[key] = (ms, out)
+    return _MOONS[key][1]
+
+
 def _moon_shape(ms, cx, cy, s, light, rad, n):
-    """A moonlet's filled clump at (cx, cy), s px its radius, in n slots: 0.6 to 0.7 of LIT_PEAK, its
-    key-light side the brighter. The slots past its grains are unlit."""
+    """A moon at (cx, cy), s px its radius, in n slots (see _moon_grains). The slots past its grains are unlit."""
     out = []
+    pts = _moon_grains(ms, s, n)
     for i in range(n):
-        if i >= len(ms.pts):
+        if i >= len(pts):
             out.extend((cx, cy, 0.0, 0.0, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
             continue
-        px, py = ms.pts[i]
-        b = (LIT_PEAK * (0.6 + 0.1 * smooth((px * _KX + py * _KY + 1.0) / 2.0))) ** SCREEN_GAMMA
-        out.extend((cx + px * s, cy + py * s, b * light, 0.0, 0.0, 0.0, rad * 0.9, 0.5 + 0.04 * i, 1.0,
+        px, py, b = pts[i]
+        out.extend((cx + px * s, cy + py * s, b ** SCREEN_GAMMA * light, 0.0, 0.0, 0.0, rad * 0.9, 0.5, 1.0,
                     float(ms.tone), 1.0))
     return out
 
@@ -847,7 +1000,7 @@ def budget(bodies, young, cap=176, fixed=0):
 
 class Young:
     """A moonlet: an irregular clump of dust on its own orbit about its parent (see Familiars._young_rows)."""
-    __slots__ = ("cid", "born", "gone", "place", "slot", "grains", "hair", "nh", "box", "spec", "k", "at")
+    __slots__ = ("cid", "born", "gone", "place", "slot", "grains", "hair", "nh", "box", "spec", "k", "at", "sparks")
 
     def __init__(self, cid, born, k):
         self.cid, self.born, self.gone = cid, born, None
@@ -859,6 +1012,7 @@ class Young:
         self.k = k
         self.at = None  # (x, y, z, radius px) on the last frame drawn.
         self.box = None  # The box it took on the last frame drawn, so a detail line keeps off it.
+        self.sparks = None  # Its sparkle slots' rows while its slot holds (see Familiars._young_rows).
 
 
 class Body:
@@ -873,6 +1027,7 @@ class Body:
         self.rate = 1.0
         self.theta = seat  # Orbit angle now; it eases toward its seat as the set changes.
         self.xy = self.xy_from = self.seat_k = None  # Its ring seat, where it left from, and the seat's number.
+        self.sparks = None  # Its sparkle slots' rows while its slot and grains hold (see Familiars._sparks).
         self.seat = seat
         self.seat_from, self.seat_at = seat, born
         self.asking_at = self.answered_at = None
@@ -1381,16 +1536,17 @@ class Familiars:
                     b.born = now
             # A seated planet always shows its name. One condensing on screen holds its name at nothing until it has
             # found its rails, then fades it in.
-            want = 0.0 if b.origin is not None and (b.slot is None or now < b.born + CONDENSE) else 1.0
-            if b.xy_from is not None and b.xy_from != b.xy and now < b.seat_at + GLIDE:
-                want = 0.0  # Gliding to a new seat: its name is out first and back once it rests.
+            hold = b.origin is not None and (b.slot is None or now < b.born + CONDENSE)
+            want = 0.0 if hold else 1.0
             if b.name_at is None:
                 if b.origin is None or want:
                     b.name_at = b.born if b.origin is None else now
                 else:
                     b.name_a = 0.0
-            if not want:
+            if hold:
                 b.name_a = 0.0
+            if b.xy_from is not None and b.xy_from != b.xy and now < b.seat_at + GLIDE:
+                want = 0.0  # Gliding to a new seat: its name fades out first and back once it rests.
             b.name_a += max(-dt / NAME_OUT, min(dt / NAME_OUT, want - b.name_a))
             # Hovered, a cut name gives way to its detail, which starts with the whole name; while the detail finds no
             # clear place, the cut name stays.
@@ -1594,14 +1750,18 @@ class Familiars:
         if b.old is not None:
             k = smooth((now - b.old[2]) / XFADE)
             if k < 1.0:
-                chunks.append((b.old[0], _planet_shape(b.old[1], mats, x, y, size, light * (1.0 - k), breath, rad,
-                                                       flare)))
+                old = _planet_shape(b.old[1], mats, x, y, size, light * (1.0 - k), breath, rad, flare)
+                for o, f in _spark_rows(self.gid0 + b.old[0], b.old[1]):
+                    old[o] *= f
+                chunks.append((b.old[0], old))
                 fade = k
         pts = _planet_shape(b.grains, mats, x, y, size, light * fade, breath, rad, flare)
         if b.origin is not None and now - b.born < CONDENSE:
             pts = _condense(pts, [g[7] for g in b.grains], x, y, size, now - b.born)
         if b.finish_at is not None:
             pts = _thin(pts, [g[7] for g in b.grains], x, y, size, now - b.finish_at)
+        for o, k in self._sparks(b):
+            pts[o] *= k
         b.last = (x, y, z, size, pts)
         chunks.append((b.slot, pts))
         b.low = extent(b.plan)[2] * size  # Its name starts under its system: its moonlets never cross it.
@@ -1610,6 +1770,15 @@ class Familiars:
                 chunks.append((yg.slot, self._young_rows(b, yg, now, x, y, size, light * breath ** SCREEN_GAMMA,
                                                          rad)))
         return chunks
+
+    def _sparks(self, b):
+        """(row offset, factor) for each of b's grains that has a close neighbour and sits in a slot the engine draws
+        as a sparkle: the factor takes the sparkle's boost off, as a boosted grain among neighbours stacks into haze.
+        A lone grain keeps its sparkle (see _caps)."""
+        key = (self.gid0 + b.slot, id(b.grains))
+        if b.sparks is None or b.sparks[0] != key:
+            b.sparks = (key, _spark_rows(key[0], b.grains))
+        return b.sparks[1]
 
     def _loop_angle(self, x, y):
         """The loop parameter a (x = 60 sin a, y = 52 sin a cos a) of the loop's point nearest (x, y)."""
@@ -1645,13 +1814,13 @@ class Familiars:
     def moon_at(self, b, yg, now):
         """Where moonlet yg is about its parent b: (x, y, z) in b's radii, on its own orbit in b's ring plane (or its
         equator's), in the spin's direction, on b's clock, so it holds still while b asks. The first DEBRIS take the
-        orbits inner first, their phases spread evenly; each one past them is a short stretch of debris on the outer
-        orbit, so the arc grows denser with the count."""
+        orbit, their phases spread evenly; each one past them is a small moon (DEBRIS_SIZE) on the same orbit, in the
+        arc between the third and the fourth, so the arc grows denser with the count."""
         k = yg.k
         if k < DEBRIS:
             ro, lap, w = MOON_ORBIT[k], MOON_LAP[k], b.spec.moon_at + TAU * k / DEBRIS
-        else:
-            ro, lap, w = MOON_ORBIT[2], MOON_LAP[2], b.spec.moon_at + math.pi + 0.45 * (k - DEBRIS)
+        else:  # ponytail: past eight children the arc reaches the fourth moon; spread it if that many ever happen.
+            ro, lap, w = MOON_ORBIT[2], MOON_LAP[2], b.spec.moon_at + math.pi + 0.4 + 0.3 * (k - DEBRIS)
         w -= TAU * b.phase / lap
         m = b.moon_plane()
         px, pz = ro * cos(w), ro * sin(w)
@@ -1668,15 +1837,12 @@ class Familiars:
         light *= 0.86 + 0.14 * zv / MOON_ORBIT[-1]
         cx, cy, s = bx + xv * bsize, by + yv * bsize, mr * bsize
         n = yg.grains
-        if debris:  # A few sparse grains along its orbit, dim and small.
-            pts = []
-            w = math.atan2(yv, xv)
-            for i in range(n):
-                lit = i < 4
-                ox, oy = cx + (i - 1.5) * 1.8 * -sin(w), cy + (i - 1.5) * 1.8 * cos(w)
-                pts.extend((ox, oy, 0.35 * light if lit else 0.0, 0.0, 0.0, 0.0, rad * 0.75, 0.5, 1.0, 1.0, 1.0))
-        else:
-            pts = _moon_shape(yg.spec, cx, cy, s, light, rad, n)
+        pts = _moon_shape(yg.spec, cx, cy, s, light, rad, n)
+        key = (self.gid0 + yg.slot, n)  # Its grains are close: a sparkle slot among them loses its boost (see _sparks).
+        if yg.sparks is None or yg.sparks[0] != key:
+            yg.sparks = (key, [(11 * i + 2, _unboost(yg.spec.tone, 0.5)) for i in range(n) if _spark(key[0] + i)])
+        for o, k in yg.sparks[1]:
+            pts[o] *= k
         born = yg.born if b.origin is None else max(yg.born, b.born + 0.8 * CONDENSE)
         orders = [i / max(1, n - 1) for i in range(n)]
         if now - born < MOON_CONDENSE:
@@ -2229,7 +2395,7 @@ SHIMMER_PEAK, SHIMMER_MOST = 0.55, 0.7  # One hit's bump, and the most that over
 SHIMMER_FORM_SIGMA, SHIMMER_FORM_RUN = 0.12, 1.0  # On another form: the bump's sigma (a share of its longer side), and
 # the seconds its front takes to cross the form.
 MOON_CONDENSE, MOON_THIN = 0.8, 0.8  # Seconds a moonlet takes to condense, and to thin.
-DEBRIS_SIZE = 0.15  # A debris stretch's size against its parent's diameter, past the fourth moonlet.
+DEBRIS_SIZE = 0.18  # A small moon's radius against its parent's, past the fourth.
 SPARK_EVEN = 0.5  # A sparkle slot's brightness against its neighbours': 2.25 times this, so it still twinkles.
 XFADE = 0.7  # Seconds a planet takes to crossfade to a new grain count.
 
