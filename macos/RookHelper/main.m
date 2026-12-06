@@ -6,6 +6,8 @@
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/wait.h>
 
 extern char **environ;
@@ -19,21 +21,23 @@ static const CGEventFlags kTalkModifierFlags = (kCGEventFlagMaskAlternate | kCGE
                                                 | kCGEventFlagMaskControl | kCGEventFlagMaskShift);
 
 // The keys a Mac can talk with, by Rook's own key names. A modifier key has its flag and one flagsChanged event per
-// press and release. A function key has no flag and uses key down and key up. settles: waits kTalkKeySettle first.
+// press and release. Its left twin sets the same flag, so the machine tracks the twin by its keycode. A function key
+// has no flag and no twin (-1), and uses key down and key up. settles: waits kTalkKeySettle first.
 typedef struct {
     const char *name;
     int64_t keyCode;
+    int64_t leftKeyCode;
     CGEventFlags flag;
     BOOL settles;
 } TalkKeySpec;
 
 static const TalkKeySpec kTalkKeys[] = {
-    {"RightAlt", 61, kCGEventFlagMaskAlternate, YES},  // Right Option
-    {"RightMeta", 54, kCGEventFlagMaskCommand, YES},   // Right Command
-    {"RightCtrl", 62, kCGEventFlagMaskControl, YES},   // Right Control
-    {"RightShift", 60, kCGEventFlagMaskShift, YES},
-    {"F13", 105, 0, NO}, {"F14", 107, 0, NO}, {"F15", 113, 0, NO}, {"F16", 106, 0, NO},
-    {"F17", 64, 0, NO}, {"F18", 79, 0, NO}, {"F19", 80, 0, NO}, {"F20", 90, 0, NO},
+    {"RightAlt", 61, 58, kCGEventFlagMaskAlternate, YES},  // Right Option
+    {"RightMeta", 54, 55, kCGEventFlagMaskCommand, YES},   // Right Command
+    {"RightCtrl", 62, 59, kCGEventFlagMaskControl, YES},   // Right Control
+    {"RightShift", 60, 56, kCGEventFlagMaskShift, YES},
+    {"F13", 105, -1, 0, NO}, {"F14", 107, -1, 0, NO}, {"F15", 113, -1, 0, NO}, {"F16", 106, -1, 0, NO},
+    {"F17", 64, -1, 0, NO}, {"F18", 79, -1, 0, NO}, {"F19", 80, -1, 0, NO}, {"F20", 90, -1, 0, NO},
 };
 
 static const TalkKeySpec *findTalkKey(NSString *name) {
@@ -66,12 +70,16 @@ static void emitJSON(NSDictionary *payload) {
                               autorepeat:(BOOL)autorepeat
                                       ts:(double)ts;
 - (NSArray<NSDictionary *> *)tick:(double)ts;
+- (NSArray<NSDictionary *> *)chord:(double)ts;
+- (NSArray<NSDictionary *> *)resync:(BOOL (^)(int64_t keyCode))isDown ts:(double)ts;
 @end
 
 @implementation TalkKeyMachine {
+    int64_t _leftKeyCode;
     CGEventFlags _flag;
     BOOL _settles;
     BOOL _held;
+    BOOL _leftHeld;
     BOOL _chorded;
     double _downAt;
 }
@@ -80,9 +88,11 @@ static void emitJSON(NSDictionary *payload) {
     if ((self = [super init])) {
         _name = @(spec->name);
         _targetKeyCode = spec->keyCode;
+        _leftKeyCode = spec->leftKeyCode;
         _flag = spec->flag;
         _settles = spec->settles;
         _held = NO;
+        _leftHeld = NO;
         _chorded = NO;
         _pending = NO;
         _downAt = 0.0;
@@ -102,6 +112,18 @@ static void emitJSON(NSDictionary *payload) {
         return @[];
     }
     return @[@{@"type": @"talk_key", @"action": @"chord_cancel", @"key": _name, @"ts": @(ts)}];
+}
+
+// After the tap was off: a key let go meanwhile ends its press. A talk already started is cancelled, a pending press
+// drops silently, and a key that is still down stays held. isDown reads a key's real state.
+- (NSArray<NSDictionary *> *)resync:(BOOL (^)(int64_t keyCode))isDown ts:(double)ts {
+    _leftHeld = _leftKeyCode >= 0 && isDown(_leftKeyCode);
+    if (!_held || isDown(_targetKeyCode)) return @[];
+    BOOL talking = !_pending && !_chorded;
+    _held = NO;
+    _chorded = NO;
+    _pending = NO;
+    return talking ? @[@{@"type": @"talk_key", @"action": @"chord_cancel", @"key": _name, @"ts": @(ts)}] : @[];
 }
 
 - (NSArray<NSDictionary *> *)press:(BOOL)otherMods ts:(double)ts {
@@ -130,13 +152,18 @@ static void emitJSON(NSDictionary *payload) {
                                    flags:(CGEventFlags)flags
                               autorepeat:(BOOL)autorepeat
                                       ts:(double)ts {
+    if (type == kCGEventFlagsChanged) {
+        if (keyCode == _leftKeyCode) _leftHeld = !_leftHeld;  // The left twin's press or release.
+        if ((flags & _flag) == 0) _leftHeld = NO;  // Neither twin is down.
+    }
     if (keyCode != _targetKeyCode) {  // Another key down or another modifier: a chord. A key up changes nothing.
         return (type == kCGEventFlagsChanged || type == kCGEventKeyDown) ? [self chord:ts] : @[];
     }
-    BOOL otherMods = (flags & kTalkModifierFlags & ~_flag) != 0;
-    if (_flag != 0) {  // A modifier key: its flag is set on the press and clear on the release.
+    BOOL otherMods = (flags & kTalkModifierFlags & ~_flag) != 0 || _leftHeld;
+    if (_flag != 0) {  // A modifier key: one flagsChanged event per press and per release.
         if (type != kCGEventFlagsChanged) return @[];
-        return (flags & _flag) != 0 ? [self press:otherMods ts:ts] : [self releaseAt:ts];
+        if (_held) return [self releaseAt:ts];  // A held twin keeps the flag set, so the flag cannot show a release.
+        return (flags & _flag) != 0 ? [self press:otherMods ts:ts] : @[];
     }
     if (type == kCGEventKeyDown) {  // A function key. A held key repeats its key down, which changes nothing.
         return autorepeat ? @[] : [self press:otherMods ts:ts];
@@ -156,13 +183,14 @@ static void emitJSON(NSDictionary *payload) {
 // One TalkKeyMachine per armed key, and the listen-only event tap that feeds them.
 @interface EventTapHost : NSObject
 @property (nonatomic, readonly, copy) NSArray<TalkKeyMachine *> *machines;
-- (void)armKeys:(id)keys;
+- (void)armKeys:(id)keys ts:(double)ts;
 - (NSArray<NSDictionary *> *)handleEvent:(CGEventType)type
                                  keyCode:(int64_t)keyCode
                                    flags:(CGEventFlags)flags
                               autorepeat:(BOOL)autorepeat
                                       ts:(double)ts;
 - (NSArray<NSDictionary *> *)tick:(double)ts;
+- (NSArray<NSDictionary *> *)resync:(BOOL (^)(int64_t keyCode))isDown ts:(double)ts;
 - (BOOL)pendingKey:(int64_t)keyCode;
 - (void)reenable;
 - (BOOL)startIfAuthorized;
@@ -180,10 +208,11 @@ static NSArray<NSString *> *talkKeyList(NSString *text) {
 
 // Stand-in event source mode: tests the talk keys from stdin JSON lines with zero CoreGraphics or AppKit calls.
 // A {"event": "talk_keys", "keys": [...]} line arms keys, as Rook's own line does. Event lines name the modifiers
-// held after the event in "down", such as ["Option", "Shift"].
+// held after the event in "down", such as ["Option", "Shift"]. A {"event": "reenabled", "keysDown": [...]} line
+// stands in for macOS turning the tap back on, with the keycodes that are really down then.
 static int runKeyTestMode(NSString *talkKeys) {
     EventTapHost *host = [[EventTapHost alloc] init];
-    if (talkKeys) [host armKeys:talkKeyList(talkKeys)];
+    if (talkKeys) [host armKeys:talkKeyList(talkKeys) ts:0.0];
     NSDictionary<NSString *, NSNumber *> *modifierFlags = @{
         @"Option": @(kCGEventFlagMaskAlternate), @"Command": @(kCGEventFlagMaskCommand),
         @"Control": @(kCGEventFlagMaskControl), @"Shift": @(kCGEventFlagMaskShift)};
@@ -191,37 +220,42 @@ static int runKeyTestMode(NSString *talkKeys) {
     size_t cap = 0;
     ssize_t got;
     while ((got = getline(&buf, &cap, stdin)) > 0) {
-        NSData *data = [NSData dataWithBytes:buf length:(NSUInteger)got];
-        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (![obj isKindOfClass:[NSDictionary class]]) continue;
-        NSDictionary *dict = (NSDictionary *)obj;
-        NSString *event = [dict[@"event"] isKindOfClass:[NSString class]] ? dict[@"event"] : @"";
-        int64_t keyCode = [dict[@"keyCode"] respondsToSelector:@selector(longLongValue)]
-            ? [dict[@"keyCode"] longLongValue] : 0;
-        double ts = [dict[@"ts"] respondsToSelector:@selector(doubleValue)]
-            ? [dict[@"ts"] doubleValue] : 0.0;
-        BOOL autorepeat = [dict[@"autorepeat"] respondsToSelector:@selector(boolValue)]
-            ? [dict[@"autorepeat"] boolValue] : NO;
-        CGEventFlags flags = 0;
-        if ([dict[@"down"] isKindOfClass:[NSArray class]]) {
-            for (id name in dict[@"down"]) {
-                if ([name isKindOfClass:[NSString class]]) flags |= modifierFlags[name].unsignedLongLongValue;
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytes:buf length:(NSUInteger)got];
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if (![obj isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *dict = (NSDictionary *)obj;
+            NSString *event = [dict[@"event"] isKindOfClass:[NSString class]] ? dict[@"event"] : @"";
+            int64_t keyCode = [dict[@"keyCode"] respondsToSelector:@selector(longLongValue)]
+                ? [dict[@"keyCode"] longLongValue] : 0;
+            double ts = [dict[@"ts"] respondsToSelector:@selector(doubleValue)]
+                ? [dict[@"ts"] doubleValue] : 0.0;
+            BOOL autorepeat = [dict[@"autorepeat"] respondsToSelector:@selector(boolValue)]
+                ? [dict[@"autorepeat"] boolValue] : NO;
+            CGEventFlags flags = 0;
+            if ([dict[@"down"] isKindOfClass:[NSArray class]]) {
+                for (id name in dict[@"down"]) {
+                    if ([name isKindOfClass:[NSString class]]) flags |= modifierFlags[name].unsignedLongLongValue;
+                }
             }
-        }
-        NSArray<NSDictionary *> *out = @[];
-        if ([event isEqualToString:@"talk_keys"]) {
-            [host armKeys:dict[@"keys"]];
-        } else if ([event isEqualToString:@"flags"]) {
-            out = [host handleEvent:kCGEventFlagsChanged keyCode:keyCode flags:flags autorepeat:NO ts:ts];
-        } else if ([event isEqualToString:@"keyDown"]) {
-            out = [host handleEvent:kCGEventKeyDown keyCode:keyCode flags:flags autorepeat:autorepeat ts:ts];
-        } else if ([event isEqualToString:@"keyUp"]) {
-            out = [host handleEvent:kCGEventKeyUp keyCode:keyCode flags:flags autorepeat:NO ts:ts];
-        } else if ([event isEqualToString:@"tick"]) {
-            out = [host tick:ts];
-        }
-        for (NSDictionary *item in out) {
-            emitJSON(item);
+            NSArray *keysDown = [dict[@"keysDown"] isKindOfClass:[NSArray class]] ? dict[@"keysDown"] : @[];
+            NSArray<NSDictionary *> *out = @[];
+            if ([event isEqualToString:@"talk_keys"]) {
+                [host armKeys:dict[@"keys"] ts:ts];
+            } else if ([event isEqualToString:@"flags"]) {
+                out = [host handleEvent:kCGEventFlagsChanged keyCode:keyCode flags:flags autorepeat:NO ts:ts];
+            } else if ([event isEqualToString:@"keyDown"]) {
+                out = [host handleEvent:kCGEventKeyDown keyCode:keyCode flags:flags autorepeat:autorepeat ts:ts];
+            } else if ([event isEqualToString:@"keyUp"]) {
+                out = [host handleEvent:kCGEventKeyUp keyCode:keyCode flags:flags autorepeat:NO ts:ts];
+            } else if ([event isEqualToString:@"tick"]) {
+                out = [host tick:ts];
+            } else if ([event isEqualToString:@"reenabled"]) {
+                out = [host resync:^BOOL(int64_t code) { return [keysDown containsObject:@(code)]; } ts:ts];
+            }
+            for (NSDictionary *item in out) {
+                emitJSON(item);
+            }
         }
     }
     free(buf);
@@ -234,6 +268,13 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     EventTapHost *host = (__bridge EventTapHost *)userInfo;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         [host reenable];  // macOS switched the tap off; without this the keys stay deaf until a restart.
+        // A release while the tap was off never arrived, so read each held key's real state.
+        NSArray<NSDictionary *> *lost = [host resync:^BOOL(int64_t code) {
+            return CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)code);
+        } ts:[[NSProcessInfo processInfo] systemUptime]];
+        for (NSDictionary *item in lost) {
+            emitJSON(item);
+        }
         return event;
     }
     int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
@@ -271,9 +312,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     return [_machines valueForKey:@"name"];
 }
 
-// Arm a list of key names, keeping the machine of a key that stays armed. A bad list keeps the old keys and says
-// why. Call it on the main queue: the tap reads the machines there.
-- (void)armKeys:(id)keys {
+// Arm a list of key names, keeping the machine of a key that stays armed. A key dropped while down ends its press
+// as a chord does. A bad list keeps the old keys and says why. Call it on the main queue: the tap reads the
+// machines there.
+- (void)armKeys:(id)keys ts:(double)ts {
     NSString *why = nil;
     NSMutableArray<TalkKeyMachine *> *next = [NSMutableArray array];
     if (![keys isKindOfClass:[NSArray class]] || [(NSArray *)keys count] == 0) {
@@ -299,6 +341,12 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
                                [[self keyNames] componentsJoinedByString:@", "]]});
         return;
     }
+    for (TalkKeyMachine *machine in _machines) {
+        if ([next containsObject:machine]) continue;
+        for (NSDictionary *item in [machine chord:ts]) {
+            emitJSON(item);
+        }
+    }
     _machines = [next copy];
     emitJSON(@{@"type": @"talk_keys_armed", @"keys": [self keyNames]});
 }
@@ -319,6 +367,14 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
     for (TalkKeyMachine *machine in _machines) {
         [out addObjectsFromArray:[machine tick:ts]];
+    }
+    return out;
+}
+
+- (NSArray<NSDictionary *> *)resync:(BOOL (^)(int64_t keyCode))isDown ts:(double)ts {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    for (TalkKeyMachine *machine in _machines) {
+        [out addObjectsFromArray:[machine resync:isDown ts:ts]];
     }
     return out;
 }
@@ -443,7 +499,7 @@ static BOOL isLoopbackURL(NSURL *url) {
 
     if (self.enableKeys) {
         EventTapHost *tap = [[EventTapHost alloc] init];
-        if (self.talkKeys) [tap armKeys:talkKeyList(self.talkKeys)];
+        if (self.talkKeys) [tap armKeys:talkKeyList(self.talkKeys) ts:[[NSProcessInfo processInfo] systemUptime]];
         [tap startIfAuthorized];
         self.eventTap = tap;
     }
@@ -547,7 +603,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 // Kinds the helper handles itself, on the main queue. Return NO to send the line to the page.
 - (BOOL)handleNativeKind:(NSString *)kind message:(NSDictionary *)message {
     if ([kind isEqualToString:@"talk_keys"]) {
-        [self.eventTap armKeys:message[@"keys"]];
+        [self.eventTap armKeys:message[@"keys"] ts:[[NSProcessInfo processInfo] systemUptime]];
         return YES;
     }
     return NO;
@@ -561,28 +617,30 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
         ssize_t got;
         BOOL quit = NO;
         while ((got = getline(&buf, &cap, stdin)) > 0) {
-            NSData *data = [NSData dataWithBytes:buf length:(NSUInteger)got];
-            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if (![obj isKindOfClass:[NSDictionary class]]) continue;
-            NSDictionary *dict = (NSDictionary *)obj;
-            if ([dict[@"quit"] respondsToSelector:@selector(boolValue)] && [dict[@"quit"] boolValue]) {
-                dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
-                quit = YES;
-                break;
+            @autoreleasepool {  // This loop lives as long as Rook, so free each line's objects as it goes.
+                NSData *data = [NSData dataWithBytes:buf length:(NSUInteger)got];
+                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (![obj isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary *dict = (NSDictionary *)obj;
+                if ([dict[@"quit"] respondsToSelector:@selector(boolValue)] && [dict[@"quit"] boolValue]) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+                    quit = YES;
+                    break;
+                }
+                NSString *kind = [dict[@"event"] isKindOfClass:[NSString class]] ? dict[@"event"] : @"state";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    AppDelegate *strongSelf = weakSelf;
+                    if (!strongSelf || [strongSelf handleNativeKind:kind message:dict]) return;
+                    NSData *kindData = [NSJSONSerialization dataWithJSONObject:@[kind] options:0 error:nil];
+                    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+                    if (!kindData || !jsonData) return;
+                    NSString *kindArr = [[NSString alloc] initWithData:kindData encoding:NSUTF8StringEncoding];
+                    NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+                    NSString *js = [NSString stringWithFormat:
+                        @"window.rookPresenceHost && window.rookPresenceHost.apply((%@)[0], %@);", kindArr, jsonStr];
+                    [strongSelf.webView evaluateJavaScript:js completionHandler:nil];
+                });
             }
-            NSString *kind = [dict[@"event"] isKindOfClass:[NSString class]] ? dict[@"event"] : @"state";
-            dispatch_async(dispatch_get_main_queue(), ^{
-                AppDelegate *strongSelf = weakSelf;
-                if (!strongSelf || [strongSelf handleNativeKind:kind message:dict]) return;
-                NSData *kindData = [NSJSONSerialization dataWithJSONObject:@[kind] options:0 error:nil];
-                NSData *jsonData = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
-                if (!kindData || !jsonData) return;
-                NSString *kindArr = [[NSString alloc] initWithData:kindData encoding:NSUTF8StringEncoding];
-                NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-                NSString *js = [NSString stringWithFormat:
-                    @"window.rookPresenceHost && window.rookPresenceHost.apply((%@)[0], %@);", kindArr, jsonStr];
-                [strongSelf.webView evaluateJavaScript:js completionHandler:nil];
-            });
         }
         free(buf);
         if (!quit && weakSelf.smokeSeconds == nil) {
