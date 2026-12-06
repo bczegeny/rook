@@ -546,7 +546,7 @@ static void finishCapture(NSDictionary *payload) {
 }
 
 static int runCaptureFocused(double maxWidth) {
-    if (maxWidth <= 0) {
+    if (!isfinite(maxWidth) || maxWidth <= 0) {
         emitJSON(@{@"error": @"Usage: RookHelper --capture-focused --max-width PIXELS"});
         return 2;
     }
@@ -562,30 +562,38 @@ static int runCaptureFocused(double maxWidth) {
     }
     pid_t pid = front.processIdentifier;
     NSString *app = front.localizedName ?: @"";
-    // Front to back, so the first normal-layer window of the front app is its front window. Rook's panel floats
-    // above layer 0, so it never matches.
+    // Front to back, so the first visible normal-layer window of the front app is its front window. An invisible
+    // or tiny helper window is skipped. Rook's panel floats above layer 0, so it never matches.
     NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    CGWindowID windowID = kCGNullWindowID;
+    NSMutableArray<NSNumber *> *windowIDs = [NSMutableArray array];
     for (NSDictionary *info in infos) {
-        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid
-            && [info[(__bridge NSString *)kCGWindowLayer] intValue] == 0) {
-            windowID = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-            break;
-        }
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid
+            || [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0
+            || [info[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+        id boundsInfo = info[(__bridge NSString *)kCGWindowBounds];
+        CGRect bounds = CGRectZero;
+        if (![boundsInfo isKindOfClass:[NSDictionary class]]
+            || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsInfo, &bounds)
+            || bounds.size.width <= 1 || bounds.size.height <= 1) continue;
+        id number = info[(__bridge NSString *)kCGWindowNumber];
+        if ([number isKindOfClass:[NSNumber class]]) [windowIDs addObject:number];
     }
-    if (windowID == kCGNullWindowID) {
+    if (windowIDs.count == 0) {
         emitJSON(@{@"error": @"The front app has no window on screen."});
         return 1;
     }
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
                                                  completionHandler:^(SCShareableContent *content, NSError *error) {
         SCWindow *window = nil;
-        for (SCWindow *candidate in content.windows) {
-            if (candidate.windowID == windowID) {
-                window = candidate;
-                break;
+        for (NSNumber *wanted in windowIDs) {  // The frontmost one that ScreenCaptureKit lists.
+            for (SCWindow *candidate in content.windows) {
+                if (candidate.windowID == wanted.unsignedIntValue) {
+                    window = candidate;
+                    break;
+                }
             }
+            if (window) break;
         }
         if (!window) {
             finishCapture(@{@"error": error.localizedDescription ?: @"ScreenCaptureKit does not list the front window."});
@@ -594,7 +602,7 @@ static int runCaptureFocused(double maxWidth) {
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
         double scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1.0;
         double width = filter.contentRect.size.width * scale, height = filter.contentRect.size.height * scale;
-        if (width < 1 || height < 1) {
+        if (!(width >= 1 && height >= 1)) {  // Also refuses a size that is not a number.
             finishCapture(@{@"error": @"The front window has no size."});
             return;
         }
@@ -604,6 +612,7 @@ static int runCaptureFocused(double maxWidth) {
         config.height = (size_t)MAX(1.0, round(height * shrink));
         config.scalesToFit = YES;
         config.showsCursor = NO;
+        config.ignoreShadowsSingleWindow = YES;  // The shadow never shrinks or clips the window in the image.
         NSString *title = window.title ?: @"";
         [SCScreenshotManager captureImageWithFilter:filter configuration:config
                                   completionHandler:^(CGImageRef image, NSError *captureError) {

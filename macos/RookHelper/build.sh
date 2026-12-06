@@ -17,7 +17,7 @@ entitlements="$here/Rook.entitlements"
 mkdir -p "$macos_dir"
 cp "$here/Info.plist" "$out/Contents/Info.plist"
 
-clang -O2 -fobjc-arc -Wall -Wextra \
+clang -O2 -fobjc-arc -Wall -Wextra -mmacosx-version-min=14.0 \
   -framework Cocoa -framework WebKit -framework CoreGraphics \
   -framework AVFoundation -framework ApplicationServices -framework ScreenCaptureKit \
   "$here/main.m" -o "$macos_dir/RookHelper"

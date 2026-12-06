@@ -1042,9 +1042,10 @@ class _Mac(_Linux):
     async def capture_focused(self, max_width, timeout):
         """(name, jpeg) for the front window of the front app, at most max_width pixels wide, or None. Rook.app's helper
         captures that window only, never a screen region, and needs Screen Recording. A helper still running after
-        timeout seconds is killed, as a hung grim is on Linux."""
+        timeout seconds, or whose caller stops waiting, is killed and reaped."""
         import asyncio
         import base64
+        import contextlib
         import json
         helper = os.environ.get("ROOK_MAC_HELPER")
         if not helper:
@@ -1059,7 +1060,9 @@ class _Mac(_Linux):
             out, _ = await asyncio.wait_for(proc.communicate(), timeout)
         except BaseException as exc:  # A hung helper, or a caller that stopped waiting, never leaves it running.
             if proc.returncode is None:
-                proc.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
             if isinstance(exc, TimeoutError):
                 return None
             raise
