@@ -1279,6 +1279,20 @@ def check(timed=True):
                   f"{k + len(group)}: {len(mid)} shown texts end inside a word{(' ' + repr(mid)) if mid else ''}; a text "
                   f"passes its room by {over:.1f} px at most; {unnamed} settled bodies without a name")
             ok &= not mid and over <= 0.01 and not unnamed
+    for stage in (fm.OVERLAY, fm.COMPANION):  # Names stay still: over two full orbits, no shown text changes.
+        for n in (6, 10):
+            flock = long_flock(stage, n)
+            changes, seen = 0, None
+            for f in range(-60, round(2.0 * fm.TAU / fm.ORBIT * 30.0)):
+                flock.step(f / 30.0)
+                flock.rows(f / 30.0)
+                now_shown = tuple(b.shown for b in flock.bodies.values())
+                if f >= 0 and seen is not None and now_shown != seen:
+                    changes += 1
+                seen = now_shown
+            print(f"names over two orbits on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads:"
+                  f" {changes} changes of a shown text (0)")
+            ok &= not changes
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (6, 10):
             least, empty = detail_room(stage, n)

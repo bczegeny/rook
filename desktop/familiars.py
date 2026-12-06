@@ -793,6 +793,8 @@ class Body:
         self.full = 0.0  # Half its whole name's width.
         self.half = 0.0  # Half the width its name draws: its shown text, or its room when one word is wider.
         self.shown, self.cut, self.shown_key = name, None, None  # Its shown text, the width a lone word is cut at.
+        self.room_w = 150.0  # Its name room's width (see Familiars._rooms).
+        self.was, self.was_at = None, 0.0  # Its last shown text (text, half, cut), cross-fading out since was_at.
         self.span = (-1e9, 1e9)  # The stretch its name draws in (see Familiars._cut).
         self.swap = 0.0  # How far a hovered cut name has given way to its detail (see details).
         self.told = False  # Whether details() placed its detail on the last call: only then does a cut name give way.
@@ -1072,6 +1074,7 @@ class Familiars:
         self.trace_slot = self.pool.alloc(stage.trace) if stage.trace else None
         self.trace_from, self.trace_live = (0.0, 0.0), False
         self.name_cuts = []  # Per name from the last names(): the width it is cut at, or None (see names).
+        self._rooms_key = None  # The thread list the name rooms were last solved for (see _cut).
 
     # Events. --------------------------------------------------------------------------------------------------------
     def add(self, tid, name, family, at, origin=None, seat=None, later=False):
@@ -1323,46 +1326,91 @@ class Familiars:
                     b.young.remove(y)
 
     def _cut(self):
-        """Each body's name room: the stretch (b.span) its name draws in, and the half width it draws at (b.half), its
-        whole name or the room when that is narrower, never under NAME_FLOOR. A neighbour whose name shares the row
-        splits the gap, keeping NAME_SPACE between their inks: each keeps half, or all a shorter name does not need.
-        On the main overlay every seat is solved to hold name_room, and a name stays centred under its body. On an
-        orbit the stretch also ends 8 px short of the loop when the name's row crosses it, and of a neighbour's body
-        that crosses the row, and the name slides within it."""
+        """Each body's name room: the stretch (b.span) its name draws in now, its room's width (b.room_w), its shown
+        text, and the half width it draws at (b.half). The room is solved only when the thread list changes (a thread
+        arrives, leaves, lands or is renamed), never from motion, so a name's shown text stays still (see _rooms). A
+        changed text cross-fades over 0.4 s (see names)."""
+        st = self.stage
+        edge = st.box[0] - 24.0 if st.box is not None else 1e9
+        full = {b: self.measure(b.name) for b in self.bodies.values()}
+        key = (tuple((b.tid, b.name, b.seat_k, round(full[b], 1)) for b in self.bodies.values() if b.finish_at is None),
+               tuple(fid for fid, line in self.landed.items() if line.gone is None), st.name_room)
+        if key != self._rooms_key:
+            self._rooms_key = key
+            self._rooms(full)
+        spans = self._stretches({b: (b.last[0], b.last[1], b.last[3]) for b in self.bodies.values() if b.last})
+        for b in self.bodies.values():
+            b.span = spans.get(b, (-edge, edge))
+            key = (b.name, round(b.room_w), round(full[b], 1))
+            if key != b.shown_key:  # Measured again only when the name, its room or its lettering changes.
+                was = (b.shown, b.half, b.cut) if b.shown_key is not None and b.full else None
+                b.shown_key, b.full = key, full[b] / 2.0
+                b.shown, b.cut = self._shown(b.name, full[b], b.room_w)
+                b.name_half = self.measure(b.shown) / 2.0 if b.shown != b.name else full[b] / 2.0
+                if was and was[0] != b.shown:
+                    b.was, b.was_at = was, self.last_t
+            b.half = b.name_half if b.cut is None else b.cut / 2.0
+
+    def _rooms(self, full):
+        """Each live body's room's width (b.room_w): the narrowest stretch its name has (see _stretches) where the
+        bodies will sit: at their seats on the main overlay, and at every point of a full orbit on the stage, at the
+        count's size and width and the orbit's give for the landed lines. Never over name_room, never under
+        NAME_FLOOR."""
+        st = self.stage
+        live = [b for b in self.bodies.values() if b.finish_at is None]
+        for b in live:
+            b.full = full[b] / 2.0
+        if st.rings:
+            places = [{b: st.seat(b.seat_k) + (b.size(1.0),) for b in live if b.seat_k is not None}]
+        else:
+            shrink, spread = count_scale(len(live))
+            sides = self._give_want or (1.0, 1.0)
+            places = []
+            for i in range(48):
+                at = {}
+                for b in live:
+                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread, sides)
+                    at[b] = (x, y, st.size * shrink * (1.0 + 0.16 * z))
+                places.append(at)
+        narrowest = {}
+        for at in places:
+            for b, (lo, hi) in self._stretches(at).items():
+                narrowest[b] = min(narrowest.get(b, 1e9), hi - lo)
+        for b in live:
+            b.room_w = min(st.name_room, max(NAME_FLOOR, narrowest.get(b, st.name_room)))
+
+    def _stretches(self, at):
+        """Where each body's name may draw, (left, right), with the bodies at at ({body: (x, y, size)}): 24 px inside
+        the stage's edge. A neighbour whose name shares the row splits the gap, keeping NAME_SPACE between their inks:
+        each keeps half, or all a shorter name does not need. On the main overlay, whose seats are solved to hold
+        name_room, a name stays centred under its body. On an orbit the stretch also ends 8 px short of the loop when
+        the name's row crosses it, and of a neighbour's body that crosses the row, and the name slides within it."""
         st = self.stage
         ns = st.name_scale
         space = NAME_SPACE * ns
         edge = st.box[0] - 24.0 if st.box is not None else 1e9
         room = lambda o: min(o.full, st.name_room / 2.0)
         lx, ly = LOOP_BOX
-        for b in self.bodies.values():
+        out = {}
+        for b, (x, y, size) in at.items():
             lo, hi = -edge, edge
-            if b.last is not None:
-                x, y = b.last[0], b.last[1]
-                top = y + b.low + NAME_GAP
-                if not st.rings and top - 8.0 < self.loop_y + ly and self.loop_y - ly < top + 14.0 * ns + 8.0:
-                    lo, hi = (max(lo, lx + 8.0), hi) if x >= 0.0 else (lo, min(hi, -lx - 8.0))  # Its row crosses the loop.
-                for o in self.bodies.values():
-                    if o is b or o.last is None:
-                        continue
-                    ox, oy, osize = o.last[0], o.last[1], o.last[3]
-                    dx, right = abs(ox - x), ox >= x
-                    if abs(oy + o.low + NAME_GAP - top) < 14.0 * ns + 8.0:  # Its name shares the row.
-                        cut = min(max(dx / 2.0, dx - space / 2.0 - room(o)), room(b) + space / 2.0) - space / 2.0
-                        lo, hi = (lo, min(hi, x + cut)) if right else (max(lo, x - cut), hi)
-                    r = reach(o.plan) * osize
-                    if not st.rings and oy - r < top + 14.0 * ns + 8.0 and top - 8.0 < oy + r:  # Its body crosses.
-                        lo, hi = (lo, min(hi, ox - r - 8.0)) if right else (max(lo, ox + r + 8.0), hi)
-                if st.rings:  # Centred: the room is twice the nearer end.
-                    lo, hi = x - min(x - lo, hi - x), x + min(x - lo, hi - x)
-            b.span = (lo, hi)
-            wide, full = min(st.name_room, max(NAME_FLOOR, hi - lo)), self.measure(b.name)
-            key = (b.name, round(wide), round(full, 1))
-            if key != b.shown_key:  # Measured again only when the name, its room or its lettering changes.
-                b.shown_key, b.full = key, full / 2.0
-                b.shown, b.cut = self._shown(b.name, full, wide)
-                b.name_half = self.measure(b.shown) / 2.0 if b.shown != b.name else full / 2.0
-            b.half = b.name_half if b.cut is None else b.cut / 2.0
+            top = y + extent(b.plan)[2] * size + NAME_GAP
+            if not st.rings and top - 8.0 < self.loop_y + ly and self.loop_y - ly < top + 14.0 * ns + 8.0:
+                lo, hi = (max(lo, lx + 8.0), hi) if x >= 0.0 else (lo, min(hi, -lx - 8.0))  # Its row crosses the loop.
+            for o, (ox, oy, osize) in at.items():
+                if o is b:
+                    continue
+                dx, right = abs(ox - x), ox >= x
+                if abs(oy + extent(o.plan)[2] * osize + NAME_GAP - top) < 14.0 * ns + 8.0:  # Its name shares the row.
+                    cut = min(max(dx / 2.0, dx - space / 2.0 - room(o)), room(b) + space / 2.0) - space / 2.0
+                    lo, hi = (lo, min(hi, x + cut)) if right else (max(lo, x - cut), hi)
+                r = reach(o.plan) * osize
+                if not st.rings and oy - r < top + 14.0 * ns + 8.0 and top - 8.0 < oy + r:  # Its body crosses.
+                    lo, hi = (lo, min(hi, ox - r - 8.0)) if right else (max(lo, ox + r + 8.0), hi)
+            if st.rings:  # Centred: the room is twice the nearer end.
+                lo, hi = x - min(x - lo, hi - x), x + min(x - lo, hi - x)
+            out[b] = (lo, hi)
+        return out
 
     def _shown(self, name, full, wide):
         """(shown text, cut width): the whole name if it fits wide; else the whole words that fit, less any small
@@ -1865,9 +1913,20 @@ class Familiars:
             a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a * (1.0 - b.swap)
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
-            if a > 0.01:
+            k = 1.0 if b.was is None else smooth((now - b.was_at) / 0.4)  # A changed text cross-fades.
+            if k < 1.0:
+                text, half, cut = b.was
+                lo, hi = b.span
+                x0 = max(lo, min(hi - 2.0 * half, x - half))
+                if a * (1.0 - k) > 0.01:
+                    out.append((text, x0 + (half if cut is None else self.measure(text) / 2.0), y + b.low + NAME_GAP,
+                                a * (1.0 - k), -1.0, "c"))
+                    self.name_cuts.append(cut)
+            else:
+                b.was = None
+            if a * k > 0.01:
                 x0, _ = b.name_span(x)
-                out.append((b.shown, x0 + b.name_half, y + b.low + NAME_GAP, a, reveal, "c"))
+                out.append((b.shown, x0 + b.name_half, y + b.low + NAME_GAP, a * k, reveal if k >= 1.0 else -1.0, "c"))
                 self.name_cuts.append(b.cut)
         return out
 
