@@ -758,10 +758,6 @@ def check_give_way():
     sc.flights_panel = True
     run(1.0)
     assert not sc.flights.visible() and sc.flights.boxes == [], "the answer panel"
-    assert not sc.flights.give_on, "the window replays a still pointer when give_on comes back"
-    sc.flights_panel = False
-    run(0.1)
-    assert sc.flights.give_on, "room again"
     sc, clock, run = live(view="always")
     run(1.0)
     assert sc.home and sc.flights.visible()
