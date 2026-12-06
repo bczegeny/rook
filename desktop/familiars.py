@@ -597,7 +597,8 @@ ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=
 LOOP_BOX = (70.0, 32.0)  # The loop's half extent, grains and all, about its centre.
 HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
 NAME_FLOOR = 120.0  # The least room a name has, in px, wherever it sits.
-NAME_FADE = 24.0  # A cut name fades out over its last this many px, with no ellipsis.
+NAME_FADE = 32.0  # A lone word wider than its room is cut there and fades out over its last this many px.
+SMALL_WORDS = {"of", "the", "a", "an", "and", "for", "to", "on", "in", "from", "with"}  # Never the last word shown.
 NAME_SPACE = 24.0  # The least gap between two names on one row, in px at name scale 1: more than a word space.
 DRIFT = 2.0  # A seated body's slow drift about its seat, in px.
 ORBIT = 0.052  # Radians a second round the loop. Every body keeps the same pace, so seats never close up.
@@ -772,8 +773,10 @@ class Body:
         # within a body-width of its seat. "" until it is chosen.
         self.route = ""
         self.gathered = 0.0  # How far it is still held gathered (1 small and dim, 0 unfurled).
-        self.name_half = 0.0  # Half its name's whole width, as measured.
-        self.half = 0.0  # Half the width its name draws: the whole name, or its room when that is narrower.
+        self.name_half = 0.0  # Half the width of its shown text (see Familiars._cut).
+        self.full = 0.0  # Half its whole name's width.
+        self.half = 0.0  # Half the width its name draws: its shown text, or its room when one word is wider.
+        self.shown, self.cut, self.shown_key = name, None, None  # Its shown text, the width a lone word is cut at.
         self.span = (-1e9, 1e9)  # The stretch its name draws in (see Familiars._cut).
         self.swap = 0.0  # How far a hovered cut name has given way to its detail (see details).
         self.told = False  # Whether details() placed its detail on the last call: only then does a cut name give way.
@@ -1284,7 +1287,7 @@ class Familiars:
             b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
             # Hovered, a cut name gives way to its detail, which starts with the whole name; while the detail finds no
             # clear place, the cut name stays.
-            want = 1.0 if self.hovered == b.tid and b.name_half > b.half + 0.5 and b.told else 0.0
+            want = 1.0 if self.hovered == b.tid and b.shown != b.name and b.told else 0.0
             b.swap += max(-dt / 0.15, min(dt / 0.15, want - b.swap))
             want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
@@ -1313,7 +1316,7 @@ class Familiars:
         ns = st.name_scale
         space = NAME_SPACE * ns
         edge = st.box[0] - 24.0 if st.box is not None else 1e9
-        room = lambda o: min(o.name_half, st.name_room / 2.0)
+        room = lambda o: min(o.full, st.name_room / 2.0)
         lx, ly = LOOP_BOX
         for b in self.bodies.values():
             lo, hi = -edge, edge
@@ -1336,7 +1339,29 @@ class Familiars:
                 if st.rings:  # Centred: the room is twice the nearer end.
                     lo, hi = x - min(x - lo, hi - x), x + min(x - lo, hi - x)
             b.span = (lo, hi)
-            b.half = min(room(b), max(NAME_FLOOR, hi - lo) / 2.0)
+            wide, full = min(st.name_room, max(NAME_FLOOR, hi - lo)), self.measure(b.name)
+            key = (b.name, round(wide), round(full, 1))
+            if key != b.shown_key:  # Measured again only when the name, its room or its lettering changes.
+                b.shown_key, b.full = key, full / 2.0
+                b.shown, b.cut = self._shown(b.name, full, wide)
+                b.name_half = self.measure(b.shown) / 2.0 if b.shown != b.name else full / 2.0
+            b.half = b.name_half if b.cut is None else b.cut / 2.0
+
+    def _shown(self, name, full, wide):
+        """(shown text, cut width): the whole name if it fits wide; else the whole words that fit, less any small
+        words they end on, with no fade and no ellipsis; else, when its first word alone is wider, that word, cut at
+        wide (it fades over its last NAME_FADE px)."""
+        if full <= wide:
+            return name, None
+        words = name.split(" ")
+        if self.measure(words[0]) > wide:
+            return words[0], wide
+        n = 1
+        while n < len(words) and self.measure(" ".join(words[:n + 1])) <= wide:
+            n += 1
+        while n > 1 and words[n - 1].lower() in SMALL_WORDS:
+            n -= 1
+        return " ".join(words[:n]), None
 
     def _on_loop(self, b, now, at=None):
         """Whether its name or its body would meet the loop or the "LAST ANSWER" hint, or its body is behind the loop:
@@ -1802,9 +1827,11 @@ class Familiars:
         while it is not clear, then fades it in over 0.3 s. It dissolves as its body unwinds. The always-on view shows
         no names.
 
-        API: a name wider than its room is cut. After names(), name_cuts[i] is the i-th name's cut width in px, or None
-        for a whole name. x is the whole name's middle, so its ink starts at x minus half its whole width; draw it only
-        to that start plus the cut width, fading out over the last NAME_FADE px, with no ellipsis."""
+        API: the name is the text it shows: the whole name, or the whole words that fit its room (see _shown), centred
+        under its body, with no fade and no ellipsis. Body.name_half is half that text's width. Only when its first word
+        alone is wider than the room is the text that word, cut: then name_cuts[i] is the cut width in px (else None),
+        x is the word's middle, so its ink starts at x minus half its width; draw it only to that start plus the cut
+        width, fading out over the last NAME_FADE px."""
         self.name_cuts = []
         out = []
         if not self.stage.names:
@@ -1823,8 +1850,8 @@ class Familiars:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
             if a > 0.01:
                 x0, _ = b.name_span(x)
-                out.append((b.name, x0 + b.name_half, y + b.low + NAME_GAP, a, reveal, "c"))
-                self.name_cuts.append(2.0 * b.half if b.name_half > b.half + 0.5 else None)
+                out.append((b.shown, x0 + b.name_half, y + b.low + NAME_GAP, a, reveal, "c"))
+                self.name_cuts.append(b.cut)
         return out
 
 
@@ -1925,7 +1952,7 @@ class Familiars:
         boxes = self.landed_boxes()
         live = [b for b in self.bodies.values() if b.finish_at is None]
         key = (boxes, round(shrink, 3), round(spread, 3), tuple(
-            (min(b.name_half, self.stage.name_room / 2.0), len(b.young), b.asking_at is not None and b.answered_at is None)
+            (min(b.full, self.stage.name_room / 2.0), len(b.young), b.asking_at is not None and b.answered_at is None)
             for b in live))
         if key != self._give_key:
             self._give_key = key
@@ -1941,7 +1968,7 @@ class Familiars:
         reach_ = []
         for b in live:
             out, up = trail_reach(b.plan, len(b.young), big)  # Its trail reaches further out than its asking row.
-            inner = max(min(b.name_half, st.name_room / 2.0), reach(b.plan) * big)
+            inner = max(min(b.full, st.name_room / 2.0), reach(b.plan) * big)
             reach_.append((inner, max(inner, out), max(reach(b.plan) * big, -up), b.low + NAME_GAP + 14.0 * ns))
 
         def clear(f):
@@ -1993,7 +2020,7 @@ class Familiars:
         st = self.stage
         ns = st.name_scale
         x, y = b.last[0], b.last[1]
-        cut = b.name_half > b.half + 0.5
+        cut = b.shown != b.name
         top = y + b.low + NAME_GAP + (0.0 if cut else 16.0 * ns)  # A cut name's detail takes its place, whole.
         young = sum(1 for yg in b.young if yg.gone is None)
         words = [w for w in (model_label(b.model), _ago(now - b.since, short=True),

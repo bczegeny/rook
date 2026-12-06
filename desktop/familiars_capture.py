@@ -755,7 +755,7 @@ def detail_room(stage, n):
             flock.step(now)
             rows = flock.rows(now)
             lines = flock.details(now)  # As the overlay asks for it each frame.
-        shown = [a for name, *_, a in shown_names(flock, now) if name == b.name]
+        shown = [a for name, *_, a in shown_names(flock, now) if name == b.shown]
         empty += not lines and not (shown and shown[0] > 0.2)  # Its detail, or else its own name, says whose it is.
         boxes = []
         for text, x, yy, _, _, anchor in lines:
@@ -764,7 +764,7 @@ def detail_room(stage, n):
             t = yy - (4.0 * ns if anchor != "c" else 0.0)
             boxes.append((x0, t, x0 + w, t + 11.0 * ns))
         others = list(keep) + [c for c in flock.landed_boxes() if c]
-        others += [(x0, top, x1, top + 14.0 * ns) for name, x0, top, x1, a in shown_names(flock, now) if name != b.name]
+        others += [(x0, top, x1, top + 14.0 * ns) for name, x0, top, x1, a in shown_names(flock, now) if name != b.shown]
         for o in flock.bodies.values():
             slots = [(y.slot, len(y.grains)) for y in o.young if y.slot is not None] + [
                 (y.hair, y.nh) for y in o.young if y.hair is not None]
@@ -774,6 +774,30 @@ def detail_room(stage, n):
                        if rows[i * 11 + 2] > 0.02]
         least = min([least] + [fm._gap(bx, o) for bx in boxes for o in others])
     return least, empty
+
+
+def word_cuts(stage, titles, n):
+    """Run n threads named from titles in turn: the shown texts that end inside a word (other than a lone word too
+    wide for its room), the most a shown text passes its room by, and the settled bodies that ever lack a name."""
+    flock = layout_flock(n, stage)
+    for k, b in enumerate(flock.bodies.values()):
+        b.name = titles[k % len(titles)]
+    mid, over, unnamed = [], -1e9, 0
+    for f in range(-120, 120):
+        now = f / FPS
+        flock.step(now)
+        flock.rows(now)
+        if f < 0:
+            continue
+        shown = {name: (x1 - x0, a) for name, x0, top, x1, a in shown_names(flock, now)}
+        unnamed = max(unnamed, n - sum(1 for _, a in shown.values() if a > 0.2))
+        for b in flock.bodies.values():
+            whole = b.name == b.shown or b.name.startswith(b.shown + " ")
+            if not whole and not (b.cut is not None and b.shown == b.name.split(" ")[0]) and b.name not in mid:
+                mid.append(b.name)
+            if b.shown in shown:
+                over = max(over, shown[b.shown][0] - stage.name_room)
+    return mid, over, unnamed
 
 
 def shown_names(flock, now):
@@ -1232,7 +1256,7 @@ def check(timed=True):
                 flock.details(f / FPS)  # As the overlay asks for it each frame.
             now = 59 / FPS
             ns = stage.name_scale
-            mine = [a for name, *_, a in shown_names(flock, now) if name == b.name]
+            mine = [a for name, *_, a in shown_names(flock, now) if name == b.shown]
             lines = flock.details(now)
             first = lines[0][2] - (4.0 * ns if lines and lines[0][5] != "c" else 0.0) if lines else None
             top = b.last[1] + b.low + fm.NAME_GAP
@@ -1245,6 +1269,16 @@ def check(timed=True):
                 print(f"hover on the {where}, cut name: name alpha {mine[0] if mine else 0.0:.2f} (0), detail's first "
                       f"line {first - top if first is not None else float('nan'):.1f} px from the name's top (0)")
                 ok &= not mine and first is not None and abs(first - top) <= 1.0
+    from flights_capture import NAMES as TITLES  # The builder's invented thread titles, at real length.
+    titles = list(TITLES) + [LONG[3], "AntidisestablishmentarianismFloccinaucinihilipilificationism"]
+    for stage in (fm.OVERLAY, fm.COMPANION):
+        for k in range(0, len(titles), 10):
+            group = titles[k:k + 10]
+            mid, over, unnamed = word_cuts(stage, group, len(group))
+            print(f"word cuts on the {'stage' if stage is fm.COMPANION else 'main overlay'}, titles {k + 1} to "
+                  f"{k + len(group)}: {len(mid)} shown texts end inside a word{(' ' + repr(mid)) if mid else ''}; a text "
+                  f"passes its room by {over:.1f} px at most; {unnamed} settled bodies without a name")
+            ok &= not mid and over <= 0.01 and not unnamed
     for stage in (fm.OVERLAY, fm.COMPANION):
         for n in (6, 10):
             least, empty = detail_room(stage, n)
