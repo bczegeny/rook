@@ -938,13 +938,16 @@ def p1_sheet(out, ids=SHEET_IDS, name="p1-sheet.png", note=""):
 P1_MOONS = {"oak/t0": 2, "oak/t3": 4}
 
 
-def _p90(img, box):
-    """The 90th-percentile drawn pixel (its brightest channel, 0 to 1) inside box (x0, y0, x1, y1) on img."""
+def _p90(img, box, mean=False):
+    """The 90th-percentile drawn pixel (its brightest channel, 0 to 1) inside box (x0, y0, x1, y1) on img, or with
+    mean the drawn pixels' mean."""
     img.flush()
     w, h, st, d = img.get_width(), img.get_height(), img.get_stride(), img.get_data()
     vals = sorted(v for y in range(max(0, round(box[1])), min(h, round(box[3])))
                   for x in range(max(0, round(box[0])), min(w, round(box[2])))
                   for v in (max(d[y * st + x * 4], d[y * st + x * 4 + 1], d[y * st + x * 4 + 2]) / 255.0,) if v > 0.08)
+    if mean:
+        return sum(vals) / len(vals) if vals else 0.0
     return vals[int(0.9 * (len(vals) - 1))] if vals else 0.0
 
 
@@ -968,8 +971,18 @@ def p1_six(out, prefix="p1"):
         loop = _p90(img, ((cam.CX - 70) * k, (cam.CY - 32) * k, (cam.CX + 70) * k, (cam.CY + 32) * k))
         lit = {o.tid: _p90(img, ((cam.CX + o.last[0] - o.last[3]) * k, (cam.CY + o.last[1] - o.last[3]) * k,
                                  (cam.CX + o.last[0]) * k, (cam.CY + o.last[1]) * k)) for o in flock.bodies.values()}
-        print(f"{where}: the loop's p90 pixel {loop:.2f}; each world's lit-quarter p90 against it: " +
-              ", ".join(f"{t} {v / loop:.2f}" for t, v in lit.items()))
+        loop_mean = _p90(img, ((cam.CX - 70) * k, (cam.CY - 32) * k, (cam.CX + 70) * k, (cam.CY + 32) * k), mean=True)
+        mean = {o.tid: _p90(img, ((cam.CX + o.last[0] - 1.1 * o.last[3]) * k, (cam.CY + o.last[1] - 1.1 * o.last[3]) * k,
+                                  (cam.CX + o.last[0] + 1.1 * o.last[3]) * k, (cam.CY + o.last[1] + 1.1 * o.last[3]) * k),
+                            mean=True) for o in flock.bodies.values()}
+        asking = [t for t in lit if flock.bodies[t].asking_at is not None]
+        low = [t for t in lit if t not in asking and (lit[t] < 0.82 * loop or mean[t] < 0.85 * loop_mean)]
+        print(f"{where}: the loop's p90 pixel {loop:.2f}, its drawn mean {loop_mean:.2f}; each world's lit-quarter p90 "
+              f"against the loop's (0.82): " + ", ".join(f"{t} {v / loop:.2f}" for t, v in lit.items()) +
+              "; each disc's drawn mean against the loop's (0.85): " +
+              ", ".join(f"{t} {v / loop_mean:.2f}" for t, v in mean.items()) +
+              (f"; {', '.join(low)} FAILED" if low else "; ok") + (f" ({', '.join(asking)} asks: not judged here)"
+                                                                     if asking else ""))
         for tid, n in P1_MOONS.items():
             b = flock.bodies[tid]
             size = b.last[3] * (ov.COMPANION_SCALE if stage is fm.COMPANION else 1.0)
@@ -1190,9 +1203,10 @@ def planet_checks():
     (neighbour pairs), 4 (two processes), 5 (moonlets hide and count), 8 (shimmer), 9 (asking) and 10 (grains)."""
     ok = True
     # 1: at 24 and 33 px every planet shows its limb and a curved band; it is lit from the upper
-    # left (its upper-left quarter 1.6 to 2.2 times its lower-right), its centre is never its brightest part, and
+    # left (its lit grains 2.0 to 3.5 times its night ones), bright enough beside the loop, its centre never
+    # brighter than its lit side, and
     # nothing behind it shows across its disc (band grains on the far side, rings behind it).
-    worst_c, worst_q, most_q, back, bare = 0.0, 1e9, 0.0, 0.0, []
+    worst_c, worst_q, most_q, back, bare, means = 0.0, 1e9, 0.0, 0.0, [], []
     for tall in (24.0, 33.0):
         for k in range(200):
             tid = f"oak/t{k}"
@@ -1208,19 +1222,28 @@ def planet_checks():
                 rows = [(pts[i], pts[i + 1], pts[i + 2], g[4]) for i, g in zip(range(0, len(pts), 11), grains)]
                 centre = max([v for x, y, v, _ in rows if math.hypot(x, y) < 0.35 * tall / 2] or [0.0])
                 worst_c = max(worst_c, centre / max(v for *_, v, _ in rows))
-                ul = sum(v for x, y, v, _ in rows if x < 0 and y < 0)
-                q = ul / max(1e-9, sum(v for x, y, v, _ in rows if x > 0 and y > 0))
-                worst_q, most_q = min(worst_q, q), max(most_q, q)
+                # Per grain, on screen (the overlay writes sRGB): lit surface grains (n . L over 0.3) against night
+                # ones (under -0.3), and the mean of every drawn grain against a loop rest grain (1).
+                r0, lit, night = tall / 2, [], []
+                for (x, y, v, part), zn in zip(rows, pts[3::11]):
+                    if part != 1 and v > 0.002:
+                        face = x / r0 * fm._LIGHT[0] + y / r0 * fm._LIGHT[1] + min(1.0, zn / 0.45) * fm._LIGHT[2]
+                        (lit if face > 0.3 else night if face < -0.3 else []).append(v ** (1 / 2.2))
+                if lit and night:
+                    q = (sum(lit) / len(lit)) / (sum(night) / len(night))
+                    worst_q, most_q = min(worst_q, q), max(most_q, q)
+                drawn = [v ** (1 / 2.2) for v in pts[2::11] if v > 0.002]
+                means.append(sum(drawn) / len(drawn))
                 for (x, y, v, part), zn, held in zip(rows, pts[3::11], fm._still(grains, b.mats())):
                     if part == 1 and held[2] < 0.0 and math.hypot(held[0], held[1]) < 0.95:
                         back = max(back, v)  # A ring behind the planet, inside its disc.
                     elif part in (0, 3) and zn < 0.0:
                         back = max(back, v)  # A band or storm grain on the far side.
     print(f"test 1: 400 planets at 24 and 33 px: {len(bare)} lack a band; upper-left "
-          f"quarter {worst_q:.2f} to {most_q:.2f} times the lower-right (1.6 to 2.2); centre at most {worst_c:.2f} of the brightest "
+          f"lit grains {worst_q:.2f} to {most_q:.2f} times the night ones on screen (2.0 to 3.5); its drawn grains' mean on screen "
+          f"{min(means):.2f} of a loop rest grain at least (judged against the loop in the p3 frames); centre at most {worst_c:.2f} of the brightest "
           f"grain (1.00 or less: the lit side may match it, never pass it); brightest grain behind the disc {back:.3f} (0)")
-    ok &= not bare and worst_c <= 1.0 and back <= 0.001  # The quarter band is reported: grain mass, not light, can
-    # push a world with leaning bands out of it.
+    ok &= not bare and worst_c <= 1.0 and back <= 0.001 and 2.0 <= worst_q and most_q <= 3.5
     glow = world_glow()
     print(f"glow: the twelve worlds' total light on screen, in loop rest grains: {sum(t for t, _ in glow) / 12:.1f} on average "
           f"(least {min(t for t, _ in glow):.1f}); 90th-percentile grain {sum(p for _, p in glow) / 12:.2f}")

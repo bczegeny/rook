@@ -19,6 +19,7 @@ for its whole life. A settled planet costs one rotation of its own small point s
 
 from __future__ import annotations
 
+import bisect
 import math
 import random
 import re
@@ -152,14 +153,15 @@ def planet_spec(key):
     sp.ring_roll = math.radians(r.uniform(-25.0, 25.0))
     sp.ring_pitch = math.asin(r.uniform(0.18, 0.35))  # The ring's aspect, 0.18 to 0.35.
     outer = r.uniform(1.6, 1.9)
-    sp.ring_r = {"none": (), "one": (outer,), "two": (1.55, 1.85), "halo": (HALO[1],)}[sp.rings]
+    sp.ring_r = {"none": (), "one": (outer,), "two": (1.5, 1.9), "halo": (HALO[1],)}[sp.rings]
     sp.storm = r.random() < (0.8 if sp.rings == "none" else 0.23)  # A ringless world has a storm 80% of the time.
     lats = [r.uniform(-0.6, -0.35)]  # One band on the lit upper side, off the centre line; a storm rides it.
-    for _ in range(200):  # Bounded: three bands can leave no room for a fourth 0.3 from them all.
+    low = 0.75 - sp.pitch  # Seen from above, a lower band's nearest point sits at sin(lat + pitch): kept well inside.
+    for _ in range(200):  # Bounded: three bands can leave no room for a fourth 0.25 from them all.
         if len(lats) == sp.band_n:
             break
-        lat = r.uniform(-BAND_LAT, BAND_LAT)
-        if all(abs(lat - o) > 0.3 for o in lats):
+        lat = r.uniform(-BAND_LAT, low)
+        if all(abs(lat - o) > 0.25 for o in lats):
             lats.append(lat)
     sp.band_n = len(lats)
     sp.tilt = math.radians(TILTS[(sp.band_n + kind) % 4])  # Two worlds with one band count differ in tilt.
@@ -198,11 +200,34 @@ def rails(sp, tall):
     return bands, storm
 
 
+BAND_INSET = 0.85  # A band's arc stays this far from the centre on screen at most: 0.15 R inside the limb, so its
+# grains never bunch against the limb into a haze.
+
+
+def _band_r(lat, psi, mt):
+    """A band point's distance from the centre on screen, in radii."""
+    x, y, z = cos(lat) * cos(psi), sin(lat), cos(lat) * sin(psi)
+    return math.hypot(mt[0] * x + mt[1] * y + mt[2] * z, mt[3] * x + mt[4] * y + mt[5] * z)
+
+
 def _band_span(lat, mt):
-    """How far round a band at lat is in view under the tilt mt, in radians: its grains ride that arc only, so none
-    is spent behind the planet."""
+    """How far round a band at lat runs under the tilt mt, in radians, centred on its nearest point: in view, and
+    BAND_INSET from the centre at most. Its grains ride that arc only. At least 0.2 rad (see the latitudes' bounds)."""
     k = -mt[7] * sin(lat) / (mt[8] * cos(lat))  # In view where sin(psi) > k.
-    return math.pi - 2.0 * math.asin(max(-1.0, min(1.0, k)))  # It meets the limb at both ends.
+    lo, hi = 0.0, (math.pi - 2.0 * math.asin(max(-1.0, min(1.0, k)))) / 2.0
+    if _band_r(lat, math.pi / 2.0 + hi, mt) > BAND_INSET:
+        for _ in range(24):  # The half-run whose end sits at BAND_INSET.
+            mid = (lo + hi) / 2.0
+            lo, hi = (mid, hi) if _band_r(lat, math.pi / 2.0 + mid, mt) <= BAND_INSET else (lo, mid)
+    return max(0.2, 2.0 * lo if lo else 2.0 * hi)
+
+
+def _band_speed(lat, span, mt):
+    """How fast a band's grains move on screen on average, in radii per radian of their run."""
+    pts = [(lambda x, y, z: (mt[0] * x + mt[1] * y + mt[2] * z, mt[3] * x + mt[4] * y + mt[5] * z))(
+        cos(lat) * cos(psi), sin(lat), cos(lat) * sin(psi))
+        for psi in (math.pi / 2.0 + span * (i / 20.0 - 0.5) for i in range(21))]
+    return sum(math.dist(a, b) for a, b in zip(pts, pts[1:])) / span  # The mean: the inset keeps the ends near it.
 
 
 def _band(lat, u, span):
@@ -230,9 +255,9 @@ def _planet_paths(sp, tall):
         def arc(u, lat=lat):
             psi = sp.storm_at + sp.storm_span * (u - 0.5)
             return cos(lat) * cos(psi) * 1.01, sin(lat) * 1.01, cos(lat) * sin(psi) * 1.01
-        out.append((arc, min(1.0, BAND_GLOW * 1.2), 0, 0.4, 0.7, None))
-    for rr in sp.ring_r:
-        gap = sp.rings == "halo"
+        out.append((arc, BAND_GLOW, 0, 0.4, 0.7, None))
+    for rr in sp.ring_r[:1] if sp.rings == "two" and tall < 28.0 else sp.ring_r:  # Under 28 px two rings merge:
+        gap = sp.rings == "halo"  # the inner one draws alone.
 
         def ring(u, rr=rr):
             psi = TAU * u
@@ -240,6 +265,12 @@ def _planet_paths(sp, tall):
         out.append((ring, 0.5 if gap else 1.0 if sp.rings == "two" and rr == sp.ring_r[0] else RING_GLOW, 1, 0.55, 1.0,
                     None))
     return out
+
+
+def _mul_pt(m, p):
+    """Point p turned by the 3 x 3 matrix m."""
+    x, y, z = p
+    return m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z
 
 
 def _hidden_ring(p, m1):
@@ -270,17 +301,30 @@ def build_planet(key, n, tall):
             lengths.append(sum(math.dist(a, b) for a, b in zip(pts, pts[1:])))
         rest = sum(lengths[1:]) or 1.0
         counts = [round(lit * LIMB_SHARE)] + [max(3, round(lit * (1.0 - LIMB_SHARE) * L / rest)) for L in lengths[1:]]
+        gap = TAU / max(1, counts[0])  # The limb's grain spacing: no band or storm grain sits closer to the next.
+        mt = _mul(_rz(sp.tilt), _rx(-sp.pitch))
+        for i, (fn, glow, part, o0, o1, lat) in enumerate(paths):
+            if part == 3:  # On screen a band's grains sit no closer than the limb's, or the engine's bloom stacks.
+                span = _band_span(lat, mt)
+                counts[i] = max(3, min(counts[i], int(span * _band_speed(lat, span, mt) / gap)))
+            elif part == 0:  # The storm is a short arc: the same rule.
+                counts[i] = max(2, min(counts[i], int(0.6 * lengths[i] / gap)))
         rng = random.Random(zlib.crc32(key.encode("utf-8")) + n)
         grains = []
         m1 = _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch))
         for (fn, glow, part, o0, o1, lat), m in zip(paths, counts):
             seen = None
-            if part == 1:  # A ring holds still: its slots go to the part the disc does not hide.
-                seen = [k / 400.0 for k in range(400) if not _hidden_ring(fn(k / 400.0), m1)] or [0.0]
+            if part == 1:  # A ring holds still: its slots go to the part the disc does not hide, evenly spaced on
+                # screen, so its grains never bunch at the ring's ends (the engine's bloom would stack there).
+                seen, run = [k / 400.0 for k in range(400) if not _hidden_ring(fn(k / 400.0), m1)] or [0.0], [0.0]
+                pts = [_mul_pt(m1, fn(u)) for u in seen]
+                for a, b in zip(pts, pts[1:]):
+                    run.append(run[-1] + min(math.dist(a[:2], b[:2]), 0.2))  # A jump across the hidden part: none.
+                seen = [seen[min(len(seen) - 1, bisect.bisect_left(run, run[-1] * (g + 0.5) / m))] for g in range(m)]
             for g in range(m):
                 u = (g + 0.5) / m
                 if seen is not None:
-                    u = seen[int(u * len(seen))]
+                    u = seen[g]
                 x, y, z = (cos(lat), u, sin(lat)) if part == 3 else fn(u)  # A band keeps its latitude's cos and sin.
                 if part == 1 and sp.rings == "halo":  # A halo: a sparse wide band of dust, with no hard edge.
                     rr = rng.uniform(*HALO)
@@ -570,12 +614,20 @@ class Stage:
         self._bottoms, self._under = [], None  # Each seat's lowest point (its name's foot), and the rows' top.
         self._next_rank = 0  # The first row under the window that may still have room.
 
-    def use(self, n):
-        """Seat n threads: on a ring stage with rooms, the name room for the count, each room with its own seats,
-        solved once and kept."""
+    def room_for(self, n):
+        """API: the name room for n threads on a ring stage with rooms (see use)."""
+        return next(r for most, r in self.rooms if most is None or n <= most)
+
+    def inside(self, k):
+        """Whether seat k lies inside the window, not in the rows under it."""
+        self.seat(k)
+        return self._bottoms[k] <= self.box[2] - EDGE_CLEAR + 0.5
+
+    def use(self, room):
+        """API: seat with this name room (a width from rooms), each room with its own seats, solved once and kept. A
+        flock keeps its own room (see Familiars._respace); a stage may serve more than one flock."""
         if not self.rooms:
             return
-        room = next(r for most, r in self.rooms if most is None or n <= most)
         if room != self.name_room:
             self._solved[self.name_room] = (self._seats, self._boxes, self._rows, self._bottoms, self._under,
                                             self._next_rank)
@@ -900,14 +952,14 @@ class Body:
         """Its seat's place (x, y, z) at now, or ahead seconds later if nothing changes meanwhile."""
         st = self.stage
         if st.rings:  # Its ring seat, eased from the last one, with a slow drift of its own.
-            k = smoother((now + ahead - self.seat_at) / 2.6)
+            k = smoother((now + ahead - self.seat_at) / GLIDE)
             (fx, fy), (sx, sy) = self.xy_from or self.xy, self.xy
             ph = self.phase
             return (fx + (sx - fx) * k + DRIFT * sin(0.13 * ph), fy + (sy - fy) * k + DRIFT * sin(0.17 * ph + 1.0),
                     1.0)
         theta = self.theta
         if ahead:  # The orbit's pace and the seat's own ease, as step() moves them.
-            k = smoother((now + ahead - self.seat_at) / 2.6)
+            k = smoother((now + ahead - self.seat_at) / GLIDE)
             theta = self.seat_from + ORBIT * ahead + (self.seat - self.seat_from) * k
         return st.at(theta, self.spread, self.sides)
 
@@ -994,6 +1046,7 @@ class Familiars:
         self.pool = Pool()
         self.bodies = {}
         self.order = []
+        self.room = None  # Its name room on a ring stage with rooms: kept until a seat must fall under the window.
         self.lap_at = []  # API: kept for the overlay; the model asks for no lap of light now (see hits).
         self.beams = []  # (tid, at, a, flight): pulses of light from a planet to the loop (see beam).
         self.hits = []  # API: (u, at, strength) where and when a pulse reaches the loop (see shimmer).
@@ -1035,6 +1088,8 @@ class Familiars:
             return None
         hw, top, bottom = st.box
         feet = []
+        if st.rings and st.rooms and self.room is not None:
+            st.use(self.room)
         for b in self.bodies.values() if st.rings else ():
             if b.finish_at is None and b.seat_k is not None:
                 feet.append(st._bottoms[b.seat_k] + EDGE_CLEAR)  # Seated for the count now (see _respace).
@@ -1148,39 +1203,61 @@ class Familiars:
         return TAU * best / 72
 
     def _respace(self, now, without=None):
-        """Seats evenly round the orbit, in arrival order; a new arrival takes the widest gap."""
+        """Seats are stable. A body keeps its seat; a new one takes a free seat and nobody else moves; an ending
+        leaves its seat empty. The others move only when they must: on a ring stage, when a seat would fall under the
+        window in the flock's name room, it takes the next narrower room and everyone glides to its new seat (names
+        out first, see step); on an orbit, when the widest gap is under half an even share."""
         live = [self.bodies[t] for t in self.order if self.bodies[t].finish_at is None and self.bodies[t] is not without]
-        if self.stage.rings:
-            self.stage.use(len(live))  # The name room for the count, and its seats.
-            # A body keeps its seat. A new one takes the first free seat; when one frees, the outermost body glides
-            # in to fill it, so the rings stay filled from the inside out.
-            taken = {b.seat_k: b for b in live if b.seat_k is not None}
+        st = self.stage
+        if st.rings:
+            if st.rooms:
+                if self.room is None or not live:
+                    self.room = st.room_for(max(1, len(live)))
+                st.use(self.room)
+            taken = {b.seat_k for b in live if b.seat_k is not None}
             for b in live:
                 if b.seat_k is None:
-                    b.seat_k = next(i for i in range(len(live) + 1) if i not in taken)
-                    taken[b.seat_k] = b
-            while taken:
-                free = next(i for i in range(len(live) + 1) if i not in taken)
-                last = max(taken)
-                if free > last:
-                    break
-                b = taken.pop(last)
-                b.seat_k = free
-                taken[free] = b
+                    b.seat_k = next(i for i in range(len(taken) + 1) if i not in taken)
+                    taken.add(b.seat_k)
+            rooms = [r for _, r in st.rooms or ()]
+            if rooms and not all(st.inside(b.seat_k) for b in live) and rooms.index(self.room) < len(rooms) - 1:
+                for room in rooms[rooms.index(self.room) + 1:]:  # The next narrower room that holds them all.
+                    st.use(room)
+                    if all(st.inside(k) for k in range(len(live))) or room == rooms[-1]:
+                        break
+                self.room = room
+                for k, b in enumerate(live):  # Everyone takes a new seat, in arrival order.
+                    b.seat_k = k
             for b in live:
-                seat = self.stage.seat(b.seat_k)
+                seat = st.seat(b.seat_k)
                 if b.xy != seat:
+                    glide = b.xy is not None and b.last is not None  # Seated and drawn: it glides, names out first.
                     b.xy_from = b.last[:2] if b.last else seat
-                    b.xy, b.seat_at = seat, now
+                    b.xy, b.seat_at = seat, now + (NAME_OUT if glide else 0.0)
             return
-        if len(live) <= 1:
+        new = [b for b in live if b.seat_k is None]  # On an orbit, seat_k only marks a body as placed.
+        old = [b for b in live if b.seat_k is not None]
+        for b in new:
+            b.seat_k = 0
+        if len(live) <= 1 or not new:  # Only an arrival may need a place.
             return
-        base = live[0].theta
-        for k, b in enumerate(live):
-            want = base + TAU * k / len(live)
-            b.seat_from = b.theta
-            b.seat = b.theta + ((want - b.theta + math.pi) % TAU - math.pi)
-            b.seat_at = now
+        for b in new:  # The middle of the widest gap, if it is wide enough; else everyone spreads out evenly.
+            if old:
+                ths = sorted(o.theta % TAU for o in old)
+                gaps = [((ths[(i + 1) % len(ths)] - t) % TAU or TAU, t) for i, t in enumerate(ths)]
+                gap, t = max(gaps)
+                if gap / 2.0 >= 0.5 * TAU / len(live):
+                    b.theta = b.seat = b.seat_from = t + gap / 2.0
+                    b.seat_at = now
+                    old.append(b)
+                    continue
+            base = (old or live)[0].theta
+            for k, o in enumerate(live):
+                want = base + TAU * k / len(live)
+                o.seat_from = o.theta
+                o.seat = o.theta + ((want - o.theta + math.pi) % TAU - math.pi)
+                o.seat_at = now
+            return
 
     def _rebudget(self, now, coming=0):
         """Set the grain counts for what is on screen now (and coming more bodies), and give a new body its slots.
@@ -1287,7 +1364,7 @@ class Familiars:
             b.rate = (1.0 - ask) * (1.0 - fin)  # Asking, it stops its spin and its moonlets hold: stillness.
             b.phase += dt * b.rhythm * b.rate
             orbit = ORBIT
-            k = smoother((now - b.seat_at) / 2.6)
+            k = smoother((now - b.seat_at) / GLIDE)
             b.seat += orbit * dt
             b.seat_from += orbit * dt
             b.theta = b.seat_from + (b.seat - b.seat_from) * k
@@ -1305,6 +1382,8 @@ class Familiars:
             # A seated planet always shows its name. One condensing on screen holds its name at nothing until it has
             # found its rails, then fades it in.
             want = 0.0 if b.origin is not None and (b.slot is None or now < b.born + CONDENSE) else 1.0
+            if b.xy_from is not None and b.xy_from != b.xy and now < b.seat_at + GLIDE:
+                want = 0.0  # Gliding to a new seat: its name is out first and back once it rests.
             if b.name_at is None:
                 if b.origin is None or want:
                     b.name_at = b.born if b.origin is None else now
@@ -1312,7 +1391,7 @@ class Familiars:
                     b.name_a = 0.0
             if not want:
                 b.name_a = 0.0
-            b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
+            b.name_a += max(-dt / NAME_OUT, min(dt / NAME_OUT, want - b.name_a))
             # Hovered, a cut name gives way to its detail, which starts with the whole name; while the detail finds no
             # clear place, the cut name stays.
             want = 1.0 if self.hovered == b.tid and (b.shown != b.name or b.cut is not None) and b.told else 0.0
@@ -2139,6 +2218,8 @@ UNWIND, FLIGHT, SETTLE = 0.0, THIN, 0.2  # API: a landed planet thins over FLIGH
 LOOP_REST = 1.0  # The loop's rest grain's brightness in dust rows: a limb's lit arc matches it.
 QUIET = 0.8  # The other planets' light while one asks.
 ASK_BREATH, ASK_RISE, ASK_LOW, ASK_HIGH = 2.0, 0.6, 0.55, 1.35  # An asking planet's breath: period, first rise, range.
+GLIDE = 1.8  # Seconds a body takes to glide to a new seat, on an ease in and out with no overshoot.
+NAME_OUT = 0.25  # Seconds a name takes to fade out before its body glides, and back in once it rests.
 FLARE = 0.2  # Seconds the limb rises to 1.3 times on a pulse's side as it leaves.
 BEAM_GAP = 0.4  # The least time between two pulses from one planet; extras queue.
 BEAM_TIME = 0.5  # Seconds a pulse's head takes from the limb to the loop, at an even speed.
