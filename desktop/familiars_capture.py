@@ -171,7 +171,8 @@ class Camera:
         key = (name, kind)
         if key not in self.sprites:
             probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
-            grow = self.name_grow * (fm.LANDED_SCALE if kind == "landed" else 1.0)  # Landed lines: smaller labels.
+            # Landed lines: smaller labels. Names: NAME_SIZE of the stage's lettering, so the bodies lead.
+            grow = self.name_grow * (fm.LANDED_SCALE if kind == "landed" else fm.NAME_SIZE if kind == "name" else 1.0)
             kind = "label" if kind == "landed" else kind
             text = ov._cased(name, kind)  # The whole name: no ellipsis inside a name.
             sprite = ov._lettering_sprite(probe, text, self.SCALE, kind, None, grow)[0]

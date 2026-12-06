@@ -614,6 +614,8 @@ LOOP_BOX = (70.0, 32.0)  # The loop's half extent, grains and all, about its cen
 HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
 NAME_FLOOR = 120.0  # The least room a name has, in px, wherever it sits.
 NAME_FADE = 32.0  # A lone word wider than its room is cut there and fades out over its last this many px.
+NAME_SIZE = 0.85  # API: names letter at this share of the stage's name_scale, so the bodies lead (labels as before).
+NAME_LIGHT = 0.75  # Names show at this share of their brightness, except the hovered body's.
 SMALL_WORDS = {"of", "the", "a", "an", "and", "for", "to", "on", "in", "from", "with"}  # Never the last word shown.
 NAME_SPACE = 24.0  # The least gap between two names on one row, in px at name scale 1: more than a word space.
 DRIFT = 2.0  # A seated body's slow drift about its seat, in px.
@@ -1052,7 +1054,7 @@ class Familiars:
         landed and detail lines); gid0 is the instance number the dust shader gives the pool's first slot (0 when
         flights rows come first among the extra rows)."""
         self.stage, self.loop_y = stage, loop_y
-        self.measure = measure or (lambda name: 10.0 * len(name) * stage.name_scale)
+        self.measure = measure or (lambda name: 10.0 * len(name) * stage.name_scale * NAME_SIZE)
         self.measure_label = measure_label or (lambda text: 0.82 * self.measure(text))
         # The shader makes about one grain in eight a sparkle by its instance number and draws it 2.25 times as bright.
         # On a small body that reads as a lit spot beside the rail, so the pool evens those slots out.
@@ -1911,6 +1913,7 @@ class Familiars:
                 continue
             reveal = now - b.name_at
             a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a * (1.0 - b.swap)
+            a *= NAME_LIGHT + (1.0 - NAME_LIGHT) * (self.hover_a if self.hovered == b.tid else 0.0)  # Hovered: full.
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
             k = 1.0 if b.was is None else smooth((now - b.was_at) / 0.4)  # A changed text cross-fades.
