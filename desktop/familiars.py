@@ -1522,6 +1522,7 @@ class Familiars:
                                                                          (SHIMMER_MOST - SHIMMER_PEAK))
 
     def finish(self, tid, at):
+        self._flush()  # A due body has no place yet, and once finishing it would never be seated.
         b = self.bodies[tid]
         if self.hovered == tid:  # A finishing body is no longer pointed at: its detail goes.
             self.hovered = None

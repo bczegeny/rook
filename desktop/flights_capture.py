@@ -665,7 +665,7 @@ def check():
     # Landing: it thins in place, and the stage's lines would list it.
     feed(sc, {"flights": roster([1, 2], asking=(1,), landed=(0,))}, t[0])
     assert b0.finish_at is not None and fl.flock.landed["oak/t0"].name == NAMES[0]
-    run_for(4.0)
+    run_for(0.5 + fm.UNWIND + fm.FLIGHT + fm.SETTLE + 0.3)  # Its moonlet thins, it unwinds, then the ripple ends.
     assert "oak/t0" not in fl.flock.bodies and sc.replay_pulse_at == -math.inf, "it thinned, and no lap ran"
     # A hostile string: cleaned, capped, and laid out with no error.
     evil = "\ud800<b>x</b>\x00\x07‮" + "W" * 5000
@@ -1204,7 +1204,7 @@ def check_early_landing():
     feed(sc, {"flights": roster([0, 1, 5])}, clock.t)
     feed(sc, {"flights": roster([0, 1], landed=(5,))}, clock.t)
     assert sc.flights.flock.bodies["oak/t5"].last is None
-    run(4.0)
+    run(fm.UNWIND + fm.FLIGHT + fm.SETTLE + 0.3)  # It unwinds, then its ripple ends.
     assert sc.flights is not None and "oak/t5" not in sc.flights.flock.bodies
     point(sc, clock.t, on_loop=True)
     run(3.0)  # The always view folds and opens again with names.
@@ -1667,7 +1667,7 @@ def check_form_shimmer():
 
 
 def check_ask_and_land():
-    """Asking stops the planet's spin and it breathes; a landed planet leaves nothing 1.2 s after it starts to thin."""
+    """Asking stops the planet's spin and it breathes; a landed planet leaves nothing once it has unwound into the loop."""
     sc, clock, run = live((0, 1, 2))
     opened(sc, clock, run)
     feed(sc, {"flights": roster((0, 1, 2), asking=(1,))}, clock.t)
@@ -1681,7 +1681,7 @@ def check_ask_and_land():
         assert asker.rate == 0.0 and min(b.rate for b in others) > 0.5, "the asker holds still, the others spin"
     assert max(breath) - min(breath) > 0.1, "and it breathes"
     feed(sc, {"flights": roster((1, 2), asking=(1,), landed=(0,))}, clock.t)
-    run(flock.bodies["oak/t0"].finish_at + 1.2 - clock.t)  # It thins from the moment its last pulse lands.
+    run(flock.bodies["oak/t0"].finish_at + fm.RETURN + 0.1 - clock.t)  # It unwinds from the moment its last pulse lands.
     b, rows, used = flock.bodies.get("oak/t0"), flock.rows(clock.t), dict(flock.pool.used)
     slots = [] if b is None else [s for s in [b.slot] + [y.slot for y in b.young] if s is not None]
     assert all(rows[11 * k + 2] < 0.005 for s in slots for k in grains(s, used) if 11 * k < len(rows)), "nothing left"
