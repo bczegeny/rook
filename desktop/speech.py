@@ -235,7 +235,8 @@ def read_pronunciations(path=None):
                       if isinstance(w, str) and isinstance(s, str) and w.strip() and s.strip()}
               for group, entries in data.items() if group in ("words", "small", "medium") and isinstance(entries, dict)}
     senses = data.get("senses") if isinstance(data.get("senses"), dict) else {}
-    senses = {name: {w.strip(): (e["spelling"].strip().lower(), e["sense"].strip()) for w, e in entries.items()
+    senses = {name: {w.strip(): (e["spelling"].strip().lower().replace("\u2019", "'"), e["sense"].strip())
+                     for w, e in entries.items()
                      if isinstance(w, str) and w.strip() and isinstance(e, dict)
                      and all(isinstance(e.get(k), str) and e[k].strip() for k in ("spelling", "sense"))}
               for name, entries in senses.items() if name in ("small", "medium") and isinstance(entries, dict)}
@@ -246,9 +247,11 @@ def read_pronunciations(path=None):
 
 def word_pattern(word):
     """A whole-word pattern for word. A word with a capital letter matches that case only. A lowercase word matches any
-    case. An apostrophe matches a straight or a typographic one, as in "lie've" and "lie\u2019ve"."""
+    case. An apostrophe matches a straight or a typographic one, as in "lie've" and "lie\u2019ve". A word joined to
+    another by an apostrophe, as "lie" or "ve" in "lie've", is not whole, but a possessive "'s" may follow it."""
     escaped = re.escape(word.replace("\u2019", "'")).replace("'", "['\u2019]")
-    return re.compile(rf"(?<!\w){escaped}(?!\w)", 0 if word != word.lower() else re.IGNORECASE)
+    return re.compile(rf"(?<!\w)(?<!\w['\u2019]){escaped}(?!\w)(?!['\u2019](?![sS](?!\w))\w)",
+                      0 if word != word.lower() else re.IGNORECASE)
 
 
 def cased(found, spelling):
@@ -1134,6 +1137,14 @@ def check_words():
     assert respell("Rook and rook's.", "medium") == "Rookk and rookk's." and respell("Rook.") == "Rook."
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"Rook": "ruk"}}))
     assert respell("Rook and rook.", "medium") == "Ruk and rook."
+    # A word joined to another by an apostrophe is not whole, so no part of "lie've" or "I've" is respelled.
+    PRONUNCIATIONS.write_text(json.dumps({"words": {"lie": "lye", "ve": "vee"}}))
+    assert respell("It is lie've now. Don't lie. Lie's fine. I've got ve.", "medium") == \
+        "It is lie've now. Don't lye. Lye's fine. I've got vee."
+    # A shorter sense spelling of the other engine leaves "lie've" whole, and a typographic apostrophe becomes straight.
+    PRONUNCIATIONS.write_text(json.dumps({"senses": {"small": {"fib": {"spelling": "lie", "sense": "a lie"},
+                                                               "Tear": {"spelling": "TEER\u2019D", "sense": "a drop"}}}}))
+    assert respell("It is lie've now.", "medium") == "It is lie've now." and senses("small")["Tear"][0] == "teer'd"
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"WoW": "wow"}, "medium_fixes": False}))
     # A medium spelling from a prompt built earlier becomes the word, since the fixes are off.
     assert respell("WoW BiS is lighve at 6:05.", "medium") == "Wow BiS is live at six oh five."

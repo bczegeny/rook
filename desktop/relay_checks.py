@@ -347,6 +347,7 @@ def check_settings():
         # A sense spelling maps back to one word on screen: its own word, or another entry's spelling or word, is refused.
         before_senses = (cfg_home / "rook/pronunciations.json").read_text()
         for spelling, why in (("Tear", "is the word itself"), ("lyve", 'is already the spelling of "live"'),
+                              ("Lie\u2019ve", 'is already the spelling of "live"'),
                               ("live", "is already a word with its own spelling")):
             refused = run_cli("pronounce", "sense", "add", "tear", spelling, "the noun for a drop from the eye")
             assert refused.returncode and why in refused.stderr, (spelling, refused.stdout, refused.stderr)

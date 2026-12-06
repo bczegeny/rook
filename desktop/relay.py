@@ -2555,7 +2555,7 @@ def pronounce_command(argv):
         told = "The medium voice now skips Rook's built-in pronunciation fixes. Your own pronunciations still apply."
     elif argv[0] == "add" and sense:
         # Each sense spelling maps back to one word on screen, so it may be no other entry's spelling or word.
-        spelling = argv[2].strip().lower()
+        spelling = argv[2].strip().lower().replace("\u2019", "'")  # The voice gets a straight apostrophe.
         if spelling == word.lower():
             sys.exit(f'"{argv[2].strip()}" is the word itself, so nothing changed. Give another spelling.')
         for table in (speech.SENSES, speech.read_pronunciations(path).get("senses", {})):
