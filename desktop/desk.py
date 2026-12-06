@@ -1125,6 +1125,42 @@ class _Mac(_Linux):
         state = self.helper_access()
         return None if state is None else state.get("microphone") == "allowed"
 
+    async def capture_focused(self, max_width, timeout):
+        """(name, jpeg) for the front window of the front app, at most max_width pixels wide, or None. Rook.app's helper
+        captures that window only, never a screen region, and needs Screen Recording. A helper still running after
+        timeout seconds, or whose caller stops waiting, is killed and reaped."""
+        import asyncio
+        import base64
+        import contextlib
+        import json
+        helper = os.environ.get("ROOK_MAC_HELPER")
+        if not helper:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                helper, "--capture-focused", "--max-width", str(int(max_width)), stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        except OSError:
+            return None
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except BaseException as exc:  # A hung helper, or a caller that stopped waiting, never leaves it running.
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+            if isinstance(exc, TimeoutError):
+                return None
+            raise
+        try:
+            item = json.loads(out.decode().strip().splitlines()[-1])
+            jpeg = base64.b64decode(item["jpeg"], validate=True)
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            return None
+        app, title = item.get("app"), item.get("title")
+        named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
+        return (named, jpeg) if proc.returncode == 0 and jpeg else None
+
     def audio_device(self, direction="input", timeout=10.0):
         """The default input (or output) device, from system_profiler: virtual for a CoreAudio virtual device such as
         a loopback driver, real for built-in, USB, Bluetooth and other hardware, unknown for an aggregate."""

@@ -3863,6 +3863,14 @@ class Companion:
         or no image when the focused window cannot be identified with certainty."""
         if relay.read_settings()[0].get("screenshots") == "off":  # The person turned screenshots off.
             return "Images: none. Screenshots are off in Rook's settings.", []
+        if capture_focused := getattr(_desk.PLATFORM, "capture_focused", None):
+            # A Mac: Rook.app's helper finds the front app's front window and captures that window only.
+            found = await capture_focused(2000, SHOT_SECONDS)
+            if not found:
+                return "Images: none. The focused window could not be captured.", []
+            named, shot = found
+            self.window_shot = shot, named  # submit() leaves it out when the agent already has this exact frame.
+            return f"Images: 1 is the focused window ({named}).", [shot]
         if not _desk.PLATFORM.supports_capture:
             return "Images: none. Window capture is not on this system yet.", []
         if not window:
