@@ -5,8 +5,8 @@ pointer through FlightsState.pointer, the call the overlay's loop hover makes.
 
 Run from the repo root, under scripts/capped with scratch XDG folders and no display (see AGENTS.md):
   /usr/bin/python desktop/flights_capture.py check                the named check: sampled cases, no GL, under a minute
-  /usr/bin/python desktop/flights_capture.py sweep                by hand: every count, the 100 and 500 thread lists, and
-                                                                  the model's full self-check (several minutes)
+  /usr/bin/python desktop/flights_capture.py sweep                by hand: every count, the big lists and the model's
+                                                                  full self-check (several minutes)
   /usr/bin/python desktop/flights_capture.py hover OUT [T ...]    a full life on the main overlay, hover view
   /usr/bin/python desktop/flights_capture.py always OUT [T ...]   the always view, then a hover over it
   /usr/bin/python desktop/flights_capture.py stage OUT [T ...]    six threads on the companion stage
@@ -18,11 +18,13 @@ Run from the repo root, under scripts/capped with scratch XDG folders and no dis
   /usr/bin/python desktop/flights_capture.py perf [N ...]         Python tick times at 0, 3, 6, 10 and 20 threads, or N
 With T, only stills at those seconds; without, every frame at 60 fps as fNNNN.png. --light draws the light theme.
 """
+import atexit
 import ctypes
 import inspect
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 import types
@@ -584,13 +586,19 @@ def perf(counts=(0, 3, 6, 10, 20)):
 def check():
     """A scripted FlightsState case with no display and no GL: birth, a young that buds and goes home, asking and its
     answer, landing, pulses, the views, the pointer's region, a hostile string and an empty list; then the named cases.
-    The sweep (SWEEP) runs the model's full self-check first, and every count in the cases."""
+    The model's fast core runs beside them in its own process. The sweep (SWEEP) runs the model's full self-check
+    first instead, and every count in the cases."""
     fc.setup_engine()
+    core = None
     if SWEEP:
         try:
             fc.check(timed=False)  # It asserts no wall-clock time; perf mode measures it.
         except SystemExit as done:
             assert not done.code, "the Familiars model's self-check failed"
+    else:
+        core = subprocess.Popen([sys.executable, os.path.abspath(fc.__file__), "core"], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        atexit.register(core.kill)  # A failed case ends the run: the core goes with it.
     assert fm.family_of("claudeAgent", "claude-opus-5-5") == "bell" and fm.family_of("antigravity", None) == "whorl"
     assert fm.family_of("antigravity", "claude-opus-5-5") == "bell" and fm.family_of("codex", "gpt-6.2-sol") == "star"
     assert fm.family_of("herdr", None) == fm.family_of(None, None) == fm.family_of("pi", "x") == "pod"
@@ -700,6 +708,9 @@ def check():
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
     for case in (check_pulses, check_form_shimmer, check_ask_and_land, check_bodies, check_hidden_paths, check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_landed_stacks, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
+    if core is not None:
+        said = core.communicate()[0]
+        assert core.returncode == 0, "the Familiars model's fast core failed:\n" + said[-3000:]
     print("flights: ok")
 
 
@@ -736,8 +747,8 @@ def rects(sc, stage=None):
 
 def check_pool():
     """Past 30 bodies and young each moon holds its slots, rows keep every slot in place, a fold touches
-    only its own slots, a crowd past the budget's floors grows the pool and hides no one, and at 30 threads with 60
-    young and one asking (and in the sweep at 100 with no young), every body and young has slots and every body a name."""
+    only its own slots, a crowd past the budget's floors grows the pool and hides no one, and (in the sweep) at 100
+    threads with no young, or 30 with 60 young and one asking, every body and young has slots and every body a name."""
     flock, clock = fm.Familiars(fm.OVERLAY), types.SimpleNamespace(t=0.0)
 
     def frames(n):
@@ -768,7 +779,7 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body keeps its slots"
-    for n, young, asking in ((((100, {}, ()),) if SWEEP else ()) + ((30, {k: 2 for k in range(30)}, (1,)),)):
+    for n, young, asking in ((100, {}, ()), (30, {k: 2 for k in range(30)}, (1,))) if SWEEP else ():
         sc, clock, run = live(range(n))
         feed(sc, {"flights": roster(range(n), asking=asking, young=young)}, clock.t)
         point(sc, clock.t, on_loop=True)
@@ -1379,8 +1390,9 @@ def check_hover_survey():
     # Some have no honest room (see details).
     whole = {False: {3: 3, 6: 6, 10: 7, 15: 10}, True: {3: 3, 6: 6, 10: 9}}
     for staged in (False, True):
-        # At 15 the main window has grown. The named check samples the counts that ever fell short; the sweep, all.
-        for n in ((3, 6, 10) + (() if staged else (15,))) if SWEEP else (6, 10) if staged else (10, 15):
+        # At 15 the main window has grown. The named check samples one count a surface (the core hovers the stage at
+        # 6); the sweep, all.
+        for n in ((3, 6, 10) + (() if staged else (15,))) if SWEEP else (10,) if staged else (15,):
             counts, least, _ = hover_survey(n, staged)
             print("hover", "stage" if staged else "main", n, "whole name, model line, nothing:", counts,
                   "least gap", round(least[0], 1), "to", least[1], flush=True)
@@ -1424,14 +1436,16 @@ def check_theme_wraps():
 
 
 def check_wide_words():
-    """Hovered at 3 threads on both surfaces, a 72 and a 200 character word, and an 80 character word then "fix"; and
-    at 10 threads the 200 character word on the lowest body. The stage shows the whole name at 3, and at least a first
-    part on its lowest body at 10. The main overlay shows the whole name, a first part of more than one word or piece
-    holding at least what the name shows, or leaves the name lit; never both, never neither. Every detail line stays inside the window. A name of only spaces raises nothing."""
+    """Hovered at 3 threads on both surfaces, a 200 character word (and, in the sweep, a 72), and an 80 character word
+    then "fix"; and at 10 threads the 200 character word on the lowest body. The stage shows the whole name at 3, and at
+    least a first part on its lowest body at 10. The main overlay shows the whole name, a first part of more than one
+    word or piece holding at least what the name shows, or leaves the name lit; never both, never neither. Every detail
+    line stays inside the window. A name of only spaces raises nothing."""
     long = "Installersuitesfromataglesscloneandtheparitygateagainstmainandthephonebundle" * 3
     outcomes = []
     for staged in (False, True):
-        for n, name in ((3, long[:72]), (3, long[:200]), (3, long[:80] + " fix"), (10, long[:200])):
+        sweep = ((3, long[:72]),) if SWEEP else ()
+        for n, name in sweep + ((3, long[:200]), (3, long[:80] + " fix"), (10, long[:200])):
             sc, clock, run = live(ids=(), staged=staged)
             feed(sc, {"flights": [flight(k) for k in range(n)]}, clock.t)
             if not staged:
@@ -1514,8 +1528,9 @@ def lit_and_bodied(sc, clock, run, n, why):
 
 
 def check_bodies():
-    """Fifteen threads all have bodies, on the main overlay and on the stage."""
-    for staged in (False, True):
+    """Fifteen threads all have bodies, on the main overlay (and, in the sweep, on the stage: the model's core has
+    the stage at 15, and check_hidden_paths the stage lit)."""
+    for staged in (False, True) if SWEEP else (False,):
         sc, clock, run = live(range(15), staged=staged)
         lit_and_bodied(sc, clock, run, 15, "stage" if staged else "main")
 
