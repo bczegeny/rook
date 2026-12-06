@@ -8180,25 +8180,32 @@ class Companion:
         """The call streams that hold Rook, as microphone_streams reads them, less the call the owner released with
         relay.py call muted. The release ends once none of its streams is left, so a new call holds again. A caller
         it does not cover still holds, and an unknown read (None) holds as before."""
+        release = getattr(self, "call_release", None)  # Taken before the read: a muted or back meanwhile wins.
         callers = await self.microphone_streams(timeout)
-        release = getattr(self, "call_release", None)
         if not release or callers is None:
             return callers
-        if not any(call_key(caller) in release for caller in callers):
-            self.call_release = None
-            self.log("call_release_ended")
-            return callers
-        return [caller for caller in callers if call_key(caller) not in release]
+        kept = release & {call_key(caller) for caller in callers}  # A released stream that ended leaves the release.
+        if self.call_release is release and kept != release:
+            self.call_release = kept or None
+            if not kept:
+                self.log("call_release_ended")
+        return [caller for caller in callers if call_key(caller) not in kept]
 
     async def call_request(self, command):
         """relay.py call muted, back, and status. muted releases the call hold for the call streams on now."""
+        self.call_asks = getattr(self, "call_asks", 0) + 1  # The latest request wins over one still reading.
+        ask = self.call_asks
         if command == "muted":
             callers = await self.microphone_streams(TURN_PROBE_SECONDS)
+            if ask != self.call_asks:
+                return {"ok": True, "released": bool(getattr(self, "call_release", None))}
             if callers is None:
                 return {"ok": False, "error": "Rook could not read the microphone, so the call still holds updates."}
             if not callers:
                 return {"ok": False, "error": "Rook sees no call now, so there is nothing to release."}
-            self.call_release = {call_key(caller) for caller in callers}
+            if any(caller.get("stream") is None for caller in callers):  # Without a stream, a later call looks the same.
+                return {"ok": False, "error": "Rook cannot tell this call from the next one here, so it still holds."}
+            self.call_release = frozenset(call_key(caller) for caller in callers)
             self.log("call_release", callers=[caller.get("name") or caller.get("binary") for caller in callers])
         elif command == "back":
             if getattr(self, "call_release", None):

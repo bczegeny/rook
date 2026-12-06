@@ -4510,6 +4510,33 @@ def check_dark():
         await c.call_request("muted")
         assert (await c.call_request("status"))["released"]
         assert not (await c.call_request("back"))["released"] and await c.microphone_busy() == [discord]
+        reads[:] = [[discord, zoom]]
+        await c.call_request("muted")
+        reads[:] = [[zoom]]  # One released stream ends: it leaves the release, the other stays released.
+        assert await c.microphone_busy() == [] and c.call_release == {call_key(zoom)}
+        reads[:] = [[{**discord, "stream": None}]]  # A call with no stream index cannot be told from the next.
+        assert not (await c.call_request("muted"))["ok"]
+        c.call_release = None
+        gate, slow_reads = asyncio.Event(), [[discord]]
+
+        async def slow(timeout=None):
+            await gate.wait()
+            return slow_reads[0]
+        c.microphone_streams = slow
+        muting = asyncio.create_task(c.call_request("muted"))
+        await asyncio.sleep(0)
+        await c.call_request("back")  # Back while muted still reads: back is the later request, so it wins.
+        gate.set()
+        await muting
+        assert c.call_release is None
+        gate.clear()
+        c.call_release, slow_reads[:] = frozenset({call_key(discord)}), [[]]
+        stale = asyncio.create_task(c.microphone_busy())  # A read that began before a new muted never clears it.
+        await asyncio.sleep(0)
+        c.call_release = frozenset({call_key(zoom)})
+        gate.set()
+        await stale
+        assert c.call_release == {call_key(zoom)}
 
     asyncio.run(run())
     asyncio.run(held())
