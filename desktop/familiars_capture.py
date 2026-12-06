@@ -24,6 +24,7 @@ import familiars as fm  # noqa: E402
 import overlay as ov  # noqa: E402
 
 FPS = 60
+ORIGIN = {"c": "centre", "l": "left", "r": "right"}  # Where a name's dust reveal spreads from, by its anchor.
 NAMES = {"opus": "Tech", "neon": "Neon Review", "sol": "Feed", "herdr": "Herdr Pane", "pi": "Pi Agent"}
 
 
@@ -75,6 +76,7 @@ class Camera:
         gl._build = build
         self.sprites = {}
         self.hide_mark = None
+        self.name_grow = 1.0
 
     def frame(self, sc, flock, now, extra_names=()):
         """The frame at now as a Cairo image: the engine's dust with the Familiars' grains, then the labels, the
@@ -82,10 +84,10 @@ class Camera:
         scale = self.SCALE
         names = flock.names(now) if flock else []
         reveal = []
-        for name, x, top, a, t_r in names:
-            sprite, geo, sx, sy = self._name(name, x, top)
+        for name, x, top, a, t_r, anchor in names:
+            sprite, geo, sx, sy = self._name(name, x, top, anchor)
             if 0.0 <= t_r < ov.REVEAL_SECONDS:
-                reveal += ov._reveal_rows(geo, t_r, "centre", sx, sy)
+                reveal += ov._reveal_rows(geo, t_r, ORIGIN[anchor], sx, sy)
         rows = flock.rows(now) if flock else []
         orig = type(sc).dispatch_gl_rows
         sc.dispatch_gl_rows = lambda n=None: rows + orig(sc, n) + reveal
@@ -112,28 +114,32 @@ class Camera:
             cr.restore()
         else:
             sc.draw_dispatch_overlay(cr, self.CX, self.CY, now)
-        for name, x, top, a, t_r in names:
-            sprite, geo, sx, sy = self._name(name, x, top)
+        for name, x, top, a, t_r, anchor in names:
+            sprite, geo, sx, sy = self._name(name, x, top, anchor)
             px, py = self.CX + sx, self.CY + sy
             cr.set_source_surface(sprite, px, py)
             if 0.0 <= t_r < ov.REVEAL_SECONDS:
-                cr.mask(ov._reveal_mask(geo[0], t_r, "centre", px, py, a))
+                cr.mask(ov._reveal_mask(geo[0], t_r, ORIGIN[anchor], px, py, a))
             else:
                 cr.paint_with_alpha(a)
         return image
 
-    def _name(self, name, x, top):
+    def _name(self, name, x, top, anchor="c"):
         key = name
         if key not in self.sprites:
             probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
             text = ov._cased(ov._short_name(name), "name")
-            sprite = ov._lettering_sprite(probe, text, self.SCALE, "name")[0]
+            grow = self.name_grow
+            sprite = ov._lettering_sprite(probe, text, self.SCALE, "name", None, grow)[0]
             kind = ov.LETTERING["name"]
-            geo = ov._type_geometry(text, kind["font"], kind["spacing"])
+            geo = ov._type_geometry(text, ov._grown(kind["font"], grow), kind["spacing"] * grow)
             self.sprites[key] = (sprite, geo)
         sprite, geo = self.sprites[key]
         ix, iy, iw, ih = geo[0]
-        return sprite, geo, round(x - ix - iw / 2), round(top - iy)
+        if anchor == "c":  # Centred on x, its ink's top at top.
+            return sprite, geo, round(x - ix - iw / 2), round(top - iy)
+        # Beside the body: its ink starts (l) or ends (r) at x, centred on the height top.
+        return sprite, geo, round(x - ix if anchor == "l" else x - ix - iw), round(top - iy - ih / 2)
 
     def close(self):
         self.ctx.clear_current()
@@ -265,6 +271,9 @@ def orrery_flock(stage, threads, moons, asking=(), start=-8.0):
             flock.spawn(tid, f"{tid}c{c}", start - 20.0 + 0.4 * c)
     for tid in asking:
         flock.ask(tid, start - 6.0)
+    shrink, spread = fm.count_scale(len(threads))
+    for b in flock.bodies.values():
+        b.shrink, b.spread = shrink, spread
     return flock
 
 
@@ -272,6 +281,7 @@ def orrery(out, at):
     W, H = ov.COMPANION_STAGE
     SCALE = ov.COMPANION_SCALE
     cam = Camera(W, H, SCALE, W / 2 / SCALE, 344 / SCALE)
+    cam.name_grow = fm.COMPANION.name_scale
     sc = new_scene(W / SCALE)
     flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",))
     pre = 8.0
@@ -332,7 +342,65 @@ def layout_still(n, out):
 
 
 def sheet(out):
-    pass
+    """sheet.png: each family working and asking, at 1:1 and as 4x nearest-neighbour crops; then the main overlay's
+    layouts at 3, 6 and 10 threads, at 1:1."""
+    fams = (("opus", "Opus: the Bell"), ("neon", "Neon: the Whorl"), ("sol", "Sol: the Star"),
+            ("herdr", "Herdr and Pi: the Pod"))
+    cell, crop = 380, (84, 64)
+    tiles = []
+    for fam, _ in fams:
+        row = []
+        for ask in (False, True):
+            img, (bx, by) = family_still(fam, out, ask=ask)
+            row.append((img, bx, by))
+        tiles.append(row)
+    layouts = [layout_still(n, out) for n in (3, 6, 10)]
+    W = 2 * 760
+    H = 40 + 2 * (24 + 170 + 4 * crop[1] + 16) + 2 * (24 + 340)
+    sheet_img = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
+    cr = cairo.Context(sheet_img)
+    cr.set_source_rgb(0.02, 0.02, 0.025)
+    cr.paint()
+
+    def caption(text, x, y, size=13):
+        cr.select_font_face("Noto Serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(size)
+        cr.set_source_rgb(0.85, 0.78, 0.62)
+        cr.move_to(x, y)
+        cr.show_text(text)
+
+    caption("Flights, concept B: Familiars. Each family working and asking: 1:1 above, 4x nearest-neighbour below.",
+            12, 26, 15)
+    y = 40
+    for state, k in (("working", 0), ("asking", 1)):
+        for c, ((fam, label), row) in enumerate(zip(fams, tiles)):
+            img, bx, by = row[k]
+            x = c * cell
+            caption(f"{label}, {state}", x + 12, y + 18)
+            cr.save()
+            cr.rectangle(x, y + 24, cell, 170)
+            cr.clip()
+            cr.set_source_surface(img, x + (cell - img.get_width()) / 2, y + 24)
+            cr.paint()
+            cr.restore()
+            zx, zy = (cell - 4 * crop[0]) / 2 + x, y + 24 + 170
+            cr.save()
+            cr.rectangle(zx, zy, 4 * crop[0], 4 * crop[1])
+            cr.clip()
+            cr.translate(zx, zy)
+            cr.scale(4, 4)
+            src = (cell - img.get_width()) / 2
+            cr.set_source_surface(img, -(bx - crop[0] / 2), -(by - crop[1] / 2))
+            cr.get_source().set_filter(cairo.FILTER_NEAREST)
+            cr.paint()
+            cr.restore()
+        y += 24 + 170 + 4 * crop[1] + 16
+    for k, (n, (img, flock)) in enumerate(zip((3, 6, 10), layouts)):
+        x, yy = (k % 2) * 760, y + (k // 2) * (24 + 340)
+        caption(f"{n} threads on the main overlay, 1:1: {flock.pool.total()} flights grains", x + 12, yy + 18)
+        cr.set_source_surface(img, x, yy + 24)
+        cr.paint()
+    sheet_img.write_to_png(os.path.join(out, "sheet.png"))
 
 
 PART, MAX_DB = 4.0, 0.2  # icons_read7._motion's limits: shape parting in px, and a lit grain's glow step per frame.
