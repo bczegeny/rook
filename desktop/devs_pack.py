@@ -226,9 +226,9 @@ def _ease_out(x):
 
 
 def _ease_back(x, over=1.6):
-    """Ease out with a small overshoot: the click of a part locking home."""
-    x = min(1.0, max(0.0, x)) - 1.0
-    return 1.0 + x * x * ((over + 1.0) * x + over)
+    """A part locking home: eased out, with no overshoot, as no grain may pass its place and come back. The name and
+    `over` stay for the many icon callers; the overshoot itself is gone."""
+    return _ease_out(x)
 
 
 def _send_points(name, grains, rng, parts):
