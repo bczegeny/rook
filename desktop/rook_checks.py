@@ -5848,6 +5848,23 @@ def check_mailbox():
                           "may be missing from this list.", "A read of T3 on oak has failed in its last scan, so what "
                           "waits there may be missing from this list."], lines
     assert held_since(0) != relay.time_of_day(0) and time.strftime("%A", time.localtime(0)) in held_since(0)  # Its day.
+    # A thread whose own read failed: its line names it, by title when there is one, and only its items are marked.
+    oak = {**row, "kind": "needs", "machine": "oak"}
+    block = waiting_block([{**oak, "id": "mb-t", "summary": "Chart waits", "thread": "t-1"},
+                           {**oak, "id": "mb-u", "summary": "Other waits", "thread": "t-2"}],
+                          60, lambda machine, thread: "Chart work" if thread == "t-1" else None,
+                          {("oak", "t-1"): 0, ("elm", "t-5"): 0})
+    assert "Chart waits [check in T3, last known waiting] [id mb-t]" in block, block
+    assert "Other waits [check in T3] [id mb-u]" in block, block
+    assert block.split("\n")[-2:] == [
+        f"A read of T3 thread t-5 on elm has failed since {held_since(0)}, so what waits in it may be missing from "
+        "this list.",
+        f'A read of T3 thread "Chart work" t-1 on oak has failed since {held_since(0)}, so what waits in it may be '
+        "missing from this list."], block
+    # A failed scan covers its machine's threads: one machine line, as before, and no thread line for it.
+    watcher = SimpleNamespace(scan_errors={"oak": "oak: could not reach"},
+                              entries={("oak", "t-1"): {"failed_since": 5}, ("elm", "t-5"): {"failed_since": 7}})
+    assert Companion.t3_unread(SimpleNamespace(watcher=watcher)) == {"oak": 5, ("elm", "t-5"): 7}
     # Machines whose T3 the startup refresh could not read: one no scan has read since, and one a scan read since.
     block = waiting_block([{**row, "id": "mb-h", "kind": "needs", "summary": "Fix login waits", "machine": "nimbus-pc",
                             "thread": "t-9", "request": {"count": 1}}], 60, start_failed={"nimbus-pc": False, "oak": True})

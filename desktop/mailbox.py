@@ -1890,7 +1890,8 @@ def item_source_failed(item, failed_sources):
     """Return True when sync failed to read the live source behind item."""
     if not failed_sources:
         return False
-    if item["kind"] in ("needs", "question") and item.get("machine") in failed_sources:
+    if item["kind"] in ("needs", "question") and (item.get("machine") in failed_sources
+                                                  or (item.get("machine"), item.get("thread")) in failed_sources):
         return True
     if item["kind"] == "pr" and "github" in failed_sources:
         return True
