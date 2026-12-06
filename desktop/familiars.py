@@ -592,6 +592,7 @@ def _group_box(tall, side):
                                                                                                DRIFT)))
 YOUNG = 0.45  # A young body's size against its parent's.
 NAME_GAP = 8.0  # A name's top below its parent body's bottom, in px.
+NAME_MID = 0.85  # A name's brightness at mid depth: 0.7 behind, 1.0 in front.
 LOOP_H = 60.0  # The resting loop's height on the main overlay, in px.
 # A parent body's height (dome and arms, without its young) against the loop's, by the most threads it shares with.
 STANDS = ((3, 0.55), (6, 0.48), (None, 0.40))
@@ -1480,7 +1481,7 @@ class Familiars:
             # A body born from a send strand takes over its name there: the name reveals at the strand's end as the
             # strand lands and rides under the body from the first frame, so it never stays behind at the strand.
             reveal = now - b.born
-            a = (0.7 + 0.3 * (0.5 + 0.5 * z)) * b.name_a
+            a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
             if a > 0.01:
@@ -1505,7 +1506,8 @@ class Familiars:
         for k, (name, at) in enumerate(shown):
             # Each newer line pushes it up one line, eased as the newer one arrives.
             lift = sum(smoother((now - later) / 0.6) for _, later in shown[k + 1:])
-            a = 0.62 * smooth((now - at) / 0.5) * (1.0 - smooth((now - at - keep) / 1.0))
+            # 0.7 of a name's brightness at mid depth, so a landed line never competes with a live body's name.
+            a = 0.7 * NAME_MID * smooth((now - at) / 0.5) * (1.0 - smooth((now - at - keep) / 1.0))
             if len(shown) - k > LANDED_MAX:
                 a *= 1.0 - smooth((now - shown[k + LANDED_MAX][1]) / 0.6)
             if a > 0.01:
