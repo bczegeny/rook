@@ -638,7 +638,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_hover_survey, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_hover_survey, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     print("flights: ok")
 
@@ -797,6 +797,10 @@ def check_long_name():
             assert left >= -fl.edge - 1.0, "its ink starts inside the stage"
             if text == word:
                 assert name[8] is not None and tail is not None and tail[1] <= fl.edge + 0.5, "the word is cut, fading"
+                point(sc, clock.t, tid=b.tid)
+                run(0.8)
+                lines = "".join(s[0] for s in fl.spots if s[7] == "label" and s[6] == fl.flock.stage.name_scale)
+                assert lines.startswith(ov._cased(word, "label")), ("hovered, the whole word shows", lines)
             else:
                 shown = ov._cased(b.shown, "name")
                 assert name[8] is None and name[0] == shown and (text + " ").startswith(b.shown + " "), "whole words"
@@ -1127,6 +1131,28 @@ def check_small_words():
     flock = fm.Familiars(fm.OVERLAY, measure=lambda text: 10.0 * len(text))
     assert flock._shown("Feed reader keeps its place on reload", 370.0, 215.0)[0] == "Feed reader keeps"
     assert flock._shown("Pi agent answers through the relay", 340.0, 245.0)[0] == "Pi agent answers"
+    word = " Installersuitesfromataglesscloneandtheparitygateagainstmains"
+    assert flock._shown(word, 610.0, 150.0)[0] and flock._shown("Feed  reader keeps", 180.0, 100.0)[0], "never empty"
+
+
+def check_room_change_height():
+    """Landings that change the main overlay's name room while a body still unwinds (4 to 2, 7 to 5, and 4 to none
+    live) leave the window's height sound: no fault, flights still on."""
+    for n, lands in ((4, ((0,), (3,))), (7, ((0,), (6,))), (4, ((0, 1, 2), (3,)))):
+        sc, clock, run = live(range(n))
+        opened(sc, clock, run)
+        stub = types.SimpleNamespace(scene=sc, bounds=(0, 0, 1920, 1440), top=0)
+        landed = set()
+        for group in lands:
+            landed |= set(group)
+            feed(sc, {"flights": [flight(k, state="landed" if k in landed else "working") for k in range(n)]}, clock.t)
+            for _ in range(round(0.5 * FPS)):
+                run(1 / FPS)
+                ov.Overlay._flights_grow(stub)
+        for _ in range(round(3.5 * FPS)):
+            run(1 / FPS)
+            ov.Overlay._flights_grow(stub)
+        assert sc.flights is not None and not sc.flights_faulted, (n, lands)
 
 
 def hover_survey(n, staged):
