@@ -736,6 +736,46 @@ def long_room(stage, n, seconds=8.0):
     return worst
 
 
+def detail_room(stage, n):
+    """Hover each body of n long-named threads in turn: the least gap from any detail line's box to another body's or
+    any young's grains and hair, another name, the loop, the hint and the landed columns; and how many showed none."""
+    st, ns = stage, stage.name_scale
+    lx, ly = fm.LOOP_BOX
+    keep = [(-lx, -ly, lx, ly)] + ([(-st.hint[0], st.hint[1], st.hint[0], st.hint[2])] if st.hint else [])
+    flock = long_flock(stage, n)
+    for f in range(-120, 0):
+        flock.step(f / FPS)
+        flock.rows(f / FPS)
+    least, empty, f = 1e9, 0, 0
+    for tid, b in flock.bodies.items():
+        flock.hover(tid)
+        for _ in range(36):  # Its detail settles in, then is measured over the last frames.
+            now = f / FPS
+            f += 1
+            flock.step(now)
+            rows = flock.rows(now)
+            lines = flock.details(now)  # As the overlay asks for it each frame.
+        shown = [a for name, *_, a in shown_names(flock, now) if name == b.name]
+        empty += not lines and not (shown and shown[0] > 0.2)  # Its detail, or else its own name, says whose it is.
+        boxes = []
+        for text, x, yy, _, _, anchor in lines:
+            w = flock.measure_label(text)
+            x0 = x - w if anchor == "r" else x if anchor == "l" else x - w / 2.0
+            t = yy - (4.0 * ns if anchor != "c" else 0.0)
+            boxes.append((x0, t, x0 + w, t + 11.0 * ns))
+        others = list(keep) + [c for c in flock.landed_boxes() if c]
+        others += [(x0, top, x1, top + 14.0 * ns) for name, x0, top, x1, a in shown_names(flock, now) if name != b.name]
+        for o in flock.bodies.values():
+            slots = [(y.slot, len(y.grains)) for y in o.young if y.slot is not None] + [
+                (y.hair, y.nh) for y in o.young if y.hair is not None]
+            if o is not b:
+                slots.append((o.slot, len(o.grains)))
+            others += [(rows[i * 11], rows[i * 11 + 1]) * 2 for s_, c in slots for i in fm.slot_range(s_, c)
+                       if rows[i * 11 + 2] > 0.02]
+        least = min([least] + [fm._gap(bx, o) for bx in boxes for o in others])
+    return least, empty
+
+
 def shown_names(flock, now):
     """(name, left, top, right, alpha) for each name as it draws, cut at its room."""
     out = []
@@ -1189,6 +1229,7 @@ def check(timed=True):
                     flock.hover("t3")
                 flock.step(f / FPS)
                 flock.rows(f / FPS)
+                flock.details(f / FPS)  # As the overlay asks for it each frame.
             now = 59 / FPS
             ns = stage.name_scale
             mine = [a for name, *_, a in shown_names(flock, now) if name == b.name]
@@ -1204,6 +1245,13 @@ def check(timed=True):
                 print(f"hover on the {where}, cut name: name alpha {mine[0] if mine else 0.0:.2f} (0), detail's first "
                       f"line {first - top if first is not None else float('nan'):.1f} px from the name's top (0)")
                 ok &= not mine and first is not None and abs(first - top) <= 1.0
+    for stage in (fm.OVERLAY, fm.COMPANION):
+        for n in (6, 10):
+            least, empty = detail_room(stage, n)
+            print(f"hover detail on the {'stage' if stage is fm.COMPANION else 'main overlay'} at {n} threads, each "
+                  f"body in turn: least gap to bodies, young, hair, names, the loop, the hint and landed lines "
+                  f"{least:.1f} px ({8.0 * stage.name_scale:.1f}); {empty} showed nothing")
+            ok &= least >= 8.0 * stage.name_scale - 0.01 and not empty
     st = copy.deepcopy(fm.OVERLAY)  # A fresh main overlay: none of its seats solved yet.
     st._seats, st._boxes, st._rows, st._bottoms, st._under, st._next_rank = [], [], [], [], None, 0
     began = time.perf_counter()

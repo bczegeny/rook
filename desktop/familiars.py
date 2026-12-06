@@ -724,7 +724,7 @@ FIL = 36  # Grains in an asking filament.
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Young:
-    __slots__ = ("cid", "born", "gone", "place", "speed", "slot", "grains", "hair", "nh", "seed")
+    __slots__ = ("cid", "born", "gone", "place", "speed", "slot", "grains", "hair", "nh", "seed", "box")
 
     def __init__(self, cid, born, k, seed):
         self.cid, self.born, self.gone, self.seed = cid, born, None, seed
@@ -734,6 +734,7 @@ class Young:
         self.slot = self.hair = None
         self.nh = 0  # Its hair's grains: the budget's count when it took its slots.
         self.grains = None
+        self.box = None  # The box its body and hair took on the last frame drawn, so a detail line keeps off it.
 
 
 class Body:
@@ -775,6 +776,7 @@ class Body:
         self.half = 0.0  # Half the width its name draws: the whole name, or its room when that is narrower.
         self.span = (-1e9, 1e9)  # The stretch its name draws in (see Familiars._cut).
         self.swap = 0.0  # How far a hovered cut name has given way to its detail (see details).
+        self.told = False  # Whether details() placed its detail on the last call: only then does a cut name give way.
         self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
         self.ask_p = self.gather_p = self.fil_p = 0.0  # The asking ramps, moved by step().
         self.behind = 0.0  # How far it is dimmed for passing behind the loop.
@@ -1280,7 +1282,9 @@ class Familiars:
             if not want:
                 b.name_a = 0.0  # On its way in, its name holds at nothing while it is not clear, then fades in.
             b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
-            want = 1.0 if self.hovered == b.tid and b.name_half > b.half + 0.5 else 0.0  # Hovered, a cut name gives way.
+            # Hovered, a cut name gives way to its detail, which starts with the whole name; while the detail finds no
+            # clear place, the cut name stays.
+            want = 1.0 if self.hovered == b.tid and b.name_half > b.half + 0.5 and b.told else 0.0
             b.swap += max(-dt / 0.15, min(dt / 0.15, want - b.swap))
             want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
@@ -1755,6 +1759,9 @@ class Familiars:
             hair.extend((hx, hy, a_h * sin(math.pi * u) ** 1.5, 0.0, 0.0, 0.0, 0.8 * self.stage.grain_rad, 0.5,
                          1.0, float(i % 3), 1.0))
         out.append((yg.hair, hair))
+        yr = max(hw, (bottom - top) / 2.0) * s  # Its body's reach, turned any way, and its hair's curve.
+        yg.box = (min(cx - yr, p0[0], p1[0]), min(cy - yr, p0[1], p1[1]), max(cx + yr, p0[0], p1[0]),
+                  max(cy + yr, p0[1], p1[1]))
         return out
 
     @staticmethod
@@ -1998,21 +2005,32 @@ class Familiars:
             others.append((-hx - 16.0, self.loop_y + hy0 - 16.0, hx + 16.0, self.loop_y + hy1 + 16.0))
         others += [(c[0] - LANDED_GAP, c[1] - LANDED_GAP, c[2] + LANDED_GAP, c[3] + LANDED_GAP)
                    for c in self.landed_boxes() if c]  # The landed columns, and 16 px.
+        g = 8.0 * ns  # Every body, young, hair and name: 8 px at name scale 1.
         for o in self.bodies.values():
-            if o is not b and o.last is not None:
+            if o.last is None:
+                continue
+            others += [(y0[0] - g, y0[1] - g, y0[2] + g, y0[3] + g) for y0 in (yg.box for yg in o.young
+                                                                                if yg.slot is not None) if y0]
+            if o is not b:
                 ox, oy = o.last[0], o.last[1]
-                r = reach(o.plan) * o.last[3]
+                r = reach(o.plan) * o.last[3] + g
                 others.append((ox - r, oy - r, ox + r, oy + r))  # Its body.
                 if o.name_a > 0.01:
                     ot = oy + o.low + NAME_GAP
                     ox0, ox1 = o.name_span(ox)
-                    others.append((ox0, ot, ox1, ot + 14.0 * ns))
+                    others.append((ox0 - g, ot - g, ox1 + g, ot + 14.0 * ns + g))
         edge = st.box[0] - 24.0 if st.box else 1e9  # 24 px inside the stage's edge.
-        anchor = "c" if abs(x) < lx else "r" if x < 0.0 else "l"
-        x0, x1 = b.name_span(x)
-        at = x1 if anchor == "r" else x0 if anchor == "l" else x
-        at = max(-edge, min(edge, at))
-        room = min(DETAIL_WIDE, at + edge if anchor == "r" else edge - at if anchor == "l" else 2.0 * (edge - abs(at)))
+        # Its places, in order: growing away from the loop (ending under its name's right end left of the loop,
+        # starting under its left end right of it, centred under the loop), then the other ways.
+        own = "c" if abs(x) < lx else "r" if x < 0.0 else "l"
+        anchors = [own] + [a for a in ("l", "r", "c") if a != own]
+        n0, n1 = b.name_span(x)
+
+        def spot(anchor):
+            at = n1 if anchor == "r" else n0 if anchor == "l" else (n0 + n1) / 2.0
+            at = max(-edge, min(edge, at))
+            return at, min(DETAIL_WIDE, at + edge if anchor == "r" else edge - at if anchor == "l" else
+                           2.0 * (edge - abs(at)))
         measure = self.measure_label
         joined = lambda ws: measure(" \u00b7 ".join(ws))
         head = b.name.split(" ") if cut else []  # A cut name shows whole, first.
@@ -2029,50 +2047,55 @@ class Familiars:
                 ws.pop()
             return []
 
-        coming = b.origin is not None and now < b.born + 2.7
-        while True:
-            # Its room on the far side first, then each break into two lines, then the full width slid inward: each
-            # width once, and none narrower than one that already ran past two lines.
-            fails = 0.0
-            for wide in dict.fromkeys([max(1.0, room)] + [min(DETAIL_WIDE, max(joined(words[:i]), joined(words[i:])))
-                                                          for i in range(1, len(words))] + [DETAIL_WIDE] +
-                                         ([2.0 * b.half] if cut else [])):  # Last, in the cut name's own width.
-                if wide <= fails:
-                    continue
-                lines = _wrap(words, min(wide, 2.0 * edge), measure) if words else []
-                if lines is None:
-                    fails = max(fails, wide)
-                    continue
-                lines = heading(min(wide, 2.0 * edge)) + lines
-                if not lines:
-                    continue
-                placed, boxes = [], []
-                for k, line in enumerate(lines):
-                    w = measure(line)
-                    if w > 2.0 * edge:
-                        break
-                    if anchor == "r":
-                        x1 = max(at, -edge + w)
-                        x0, ax = x1 - w, x1
-                    elif anchor == "l":
-                        x0 = min(at, edge - w)
-                        ax = x0
-                    else:
-                        x0 = max(-edge, min(edge - w, at - w / 2.0))
-                        ax = x0 + w / 2.0
-                    t = top + k * 14.0 * ns
-                    boxes.append((x0 - 4.0, t - 2.0, x0 + w + 4.0, t + 13.0 * ns))
-                    placed.append((line, ax, t + (4.0 * ns if anchor != "c" else 0.0)))
+        def fit(anchor, at, lines):
+            """The lines placed at anchor and at, or None if one would leave the stage or meet any of others."""
+            placed = []
+            for k, line in enumerate(lines):
+                w = measure(line)
+                if w > 2.0 * edge:
+                    return None
+                if anchor == "r":
+                    right = max(at, -edge + w)
+                    left, ax = right - w, right
+                elif anchor == "l":
+                    left = ax = min(at, edge - w)
                 else:
-                    if not any(bx[0] < o[2] and o[0] < bx[2] and bx[1] < o[3] and o[1] < bx[3] for bx in boxes
-                               for o in others):
-                        a = 0.8 * self.hover_a * (b.name_a if coming else 1.0)
-                        return [(line, ax, ty, a, 9.0, anchor) for line, ax, ty in placed]
+                    left = max(-edge, min(edge - w, at - w / 2.0))
+                    ax = left + w / 2.0
+                t = top + k * 14.0 * ns
+                box = (left - 4.0, t - 2.0, left + w + 4.0, t + 13.0 * ns)
+                if any(box[0] < o[2] and o[0] < box[2] and box[1] < o[3] and o[1] < box[3] for o in others):
+                    return None
+                placed.append((line, ax, t + (4.0 * ns if anchor != "c" else 0.0)))
+            return placed
+
+        alpha = 0.8 * self.hover_a * (b.name_a if b.origin is not None and now < b.born + 2.7 else 1.0)
+        while True:
+            # Each place in turn; at each, its room on the far side first, then each break into two lines, then the
+            # full width slid inward, then a cut name's own width: each width once, and none narrower than one that
+            # already ran past two lines.
+            for anchor in anchors:
+                at, room = spot(anchor)
+                fails = 0.0
+                for wide in dict.fromkeys([max(1.0, room)] + [min(DETAIL_WIDE, max(joined(words[:i]), joined(words[i:])))
+                                                              for i in range(1, len(words))] + [DETAIL_WIDE] +
+                                          ([2.0 * b.half] if cut else [])):
+                    if wide <= fails:
+                        continue
+                    lines = _wrap(words, min(wide, 2.0 * edge), measure) if words else []
+                    if lines is None:
+                        fails = max(fails, wide)
+                        continue
+                    placed = fit(anchor, at, heading(min(wide, 2.0 * edge)) + lines)
+                    if placed:
+                        b.told = True
+                        return [(line, ax, ty, alpha, 9.0, anchor) for line, ax, ty in placed]
             if words:
                 words.pop()  # It drops words from its end rather than meet any of them, or run past two lines.
             elif head and most > 1:
                 most = 1  # Last, a cut name alone on one line, so the pointer still finds out whose body it is.
             else:
+                b.told = False
                 return []
 
 
