@@ -1726,6 +1726,9 @@ def check_hover_ends():
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if a not in ("--light", "--2x")]
+    if args[:1] in ([], ["check"]):  # The check; renders and perf go on.
+        import desk
+        desk.refuse_real_state()
     mode = args[0]
     if mode == "check":
         check()

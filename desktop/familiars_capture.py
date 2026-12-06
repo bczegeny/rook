@@ -2242,6 +2242,9 @@ def check(timed=True):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] in ([], ["check"], ["core"], ["seats"], ["haze"], ["planets"]):  # The checks; renders go on.
+        import desk
+        desk.refuse_real_state()
     setup_engine()
     mode, rest = sys.argv[1], sys.argv[2:]
     if mode == "check":
