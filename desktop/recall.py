@@ -41,7 +41,7 @@ MOST_TURNS = 8
 REQUEST_WHOLE = 400  # Characters. A longer request shows as a snippet of REQUEST_TOKENS tokens.
 REQUEST_TOKENS = 32
 ANSWER_TOKENS = 48
-NOTE_WHOLE = 600  # Characters. A longer note paragraph shows its start and " …".
+NOTE_WHOLE = 600  # Characters. A longer note paragraph shows a snippet around its match.
 WHO = {"spoken": "the owner spoke", "typed": "the owner typed"}
 NO_WORDS = "Give one or more words to search for."
 
@@ -71,8 +71,9 @@ def log_path():
 
 
 def notes_dir():
-    """The memory notes folder, or None when there is none to search. These lines mirror memory.is_shared(),
-    memory.memory_dir() and memory.rook_workspace(), because importing memory costs a search 50 ms or more."""
+    """The memory notes folder, None when there is none to search, or False when memory-dir fails now, so the notes
+    the index knows stay. These lines mirror memory.is_shared(), memory.memory_dir() and memory.rook_workspace(),
+    because importing memory costs a search 50 ms or more."""
     home = Path.home()
     if not (home / ".agents/hooks/memory-context.sh").is_file():
         return desk.data_dir() / "rook/memory"
@@ -82,8 +83,10 @@ def notes_dir():
         done = subprocess.run([str(home / ".agents/bin/memory-dir"), "--start", str(home / "Work")],
                               capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
+        return False
+    if done.returncode == 3:
         return None
-    return Path(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
+    return Path(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else False
 
 
 def _version():
@@ -170,6 +173,8 @@ def _note_files(folder):
     """Each note in folder, as path -> (mtime_ns, size), or None when the folder cannot be listed now, so the notes
     the index knows stay. Links are skipped, as memory.py skips them."""
     found = {}
+    if folder is False:
+        return None
     if not folder:
         return found
     try:
@@ -181,7 +186,7 @@ def _note_files(folder):
                     if entry.is_file(follow_symlinks=False):
                         info = entry.stat(follow_symlinks=False)
                         found[entry.path] = (info.st_mtime_ns, info.st_size)
-                except OSError:  # Gone since the listing.
+                except FileNotFoundError:  # Gone since the listing. Any other error is the folder's.
                     pass
     except (FileNotFoundError, NotADirectoryError):  # No folder: its notes are gone.
         return {}
@@ -530,6 +535,12 @@ def check():
         finally:
             os.scandir = real_scandir
         (notes / "a-gone.md").unlink()
+        # A folder that can be listed but not entered keeps the notes the index knows.
+        notes.chmod(0o400)
+        try:
+            assert "«Pelican»" in found("pelican")
+        finally:
+            notes.chmod(0o700)
         # No turn has all the words, so any word ranks, and none at all prints the no-match line.
         assert found("zebra", "kumquat").startswith('Search for "zebra kumquat" (any word): 0 notes, 1 turn,')
         assert found("xylophone") == 'No turn or note matches "xylophone", with all the words or with any of them.\n'
@@ -667,7 +678,8 @@ def check():
     assert (code, out) == (1, "") and "Search needs SQLite 3.27 or newer with FTS5" in err and "secret" not in err, err
     assert len(logged()) == count
 
-    # Shared mode: the notes come from the folder memory-dir prints, and exit 3 leaves the journal only.
+    # Shared mode: the notes come from the folder memory-dir prints, exit 3 leaves the journal only, and a failing
+    # memory-dir keeps the notes the index knows.
     shared = base / "shared-notes"
     shared.mkdir()
     (shared / "people.md").write_text("Ada runs the observatory.\n")
@@ -676,12 +688,12 @@ def check():
     (agents / "hooks/memory-context.sh").write_text("")
     (agents / "bin").mkdir()
     memory_dir = agents / "bin/memory-dir"
-    for code in (0, 3):
+    for code in (0, 1, 3):
         memory_dir.write_text(f'#!/bin/sh\n[ "$1 $2" = "--start {Path.home() / "Work"}" ] || exit 9\n'
                               f'echo {shared}\nexit {code}\n')
         memory_dir.chmod(0o700)
         out = found("observatory")
-        assert ("«observatory»" in out) == (code == 0), (code, out)
+        assert ("«observatory»" in out) == (code != 3), (code, out)
     shutil.rmtree(agents)
 
     # The command line: no words is exit 2.
