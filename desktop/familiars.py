@@ -1882,7 +1882,7 @@ class Familiars:
         """Each column's box (x0, y0, x1, y1) as it is now and is going, or None: its widest line (as wide as an hour's
         "88 min ago"), from its highest line to its lowest, 7 px over and under each line's middle."""
         st = self.stage
-        if st.box is None or not st.names:
+        if st.box is None or not st.names or st.rings:  # The main overlay draws no landed lines.
             return (None, None)
         hw, top, bottom = st.box
         boxes = []
@@ -2078,6 +2078,8 @@ def _wrap(words, room, measure, most=2):
                 while lo < hi:  # The longest start of the word that fits.
                     mid = (lo + hi + 1) // 2
                     lo, hi = (mid, hi) if measure(w[:mid]) <= room else (lo, mid - 1)
+                if not lo:  # Narrower than one letter: no lines here, so a wider room is tried.
+                    return None
                 w = w[:lo]
             t = cur + (" " if i else " \u00b7 ") + w if cur else w
             if measure(t) <= room:
