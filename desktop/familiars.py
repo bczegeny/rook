@@ -449,11 +449,12 @@ class Stage:
     orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
     every body and name stays 24 px inside; grains is the most grains a body takes."""
     def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
-                 grains=176, dim=1.0, names=True, stands=False, rings=None):
+                 grains=176, dim=1.0, names=True, stands=False, rings=None, hint=None):
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
         self.trace, self.tilt, self.warp, self.box, self.grains = trace, tilt, warp, box, grains
         self.dim, self.names, self.stands = dim, names, stands  # stands: bodies take STANDS' heights, not size.
         self.rings, self._seats = rings, []  # rings: seats about the loop instead of an orbit (see seat()).
+        self.hint = hint  # The "LAST ANSWER" hint's box under the loop, on the main overlay: (half width, top, bottom).
         self._boxes, self._rows = [], []  # The seats' boxes so far: bodies and names, and asking rows.
 
     def seat(self, k):
@@ -536,6 +537,9 @@ class Stage:
         return x, self.cy + y, cos(th)
 
 
+HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
+
+
 # The main overlay. Its window (740 x 370) starts at the screen's top edge and the loop rests about 67 px below it, so
 # nothing sits above the loop. Few sit close and the rings widen with the count: four seats 110 px out (right, left,
 # below right, below left), then six at 190 px, then the rest at 270 px, each ring opening only when the one inside
@@ -543,7 +547,7 @@ class Stage:
 # under the loop's brightness, so the loop stays the hero.
 RINGS = ((110.0, 4), (190.0, 6), (270.0, None))  # (radius, seats); the last ring holds the rest.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=0.9)
+                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=0.9, hint=HINT_BOX)
 # The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
 # 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
 # or below the loop, where the title block and the send fan live.
@@ -551,8 +555,9 @@ COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain
                   box=(385.0, -172.0, 188.0))
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-               grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS)
-HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
+               grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
+               hint=HINT_BOX)
+LOOP_BOX = (70.0, 32.0)  # The loop's half extent, grains and all, about its centre.
 HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
 NAME_ROOM = 60.0  # Half the widest name a seat keeps room for.
 DRIFT = 2.0  # A seated body's slow drift about its seat, in px.
@@ -1365,6 +1370,39 @@ class Familiars:
             out[n + 3] = out[n + 3] * (1.0 - min(1.0, k))
         return out
 
+    def tether(self, b, x, y, size):
+        """(p0, p1, p2): the hanging curve from a body at (x, y) to the loop, for its asking filament and its pulses.
+        It ends on the loop's lobe on the body's own side, at the point nearest the body that is clear of the hint by
+        HINT_CLEAR, and it hangs a little, as a hair does; where it would pass within HINT_CLEAR of the hint, it bows
+        out round it, away from the loop's middle."""
+        side = 1.0 if x >= 0.0 else -1.0
+        hint = self.stage.hint
+        hx, hy0, hy1 = hint or (0.0, 0.0, 0.0)
+        zone = (-hx - HINT_CLEAR, self.loop_y + hy0 - HINT_CLEAR, hx + HINT_CLEAR, self.loop_y + hy1 + HINT_CLEAR)
+        best, lx, ly = 1e18, side * 60.0, self.loop_y
+        for k in range(48):
+            a = math.pi * (k + 0.5) / 48  # One lobe: x = 60 sin a keeps the body's sign.
+            px, py = side * 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
+            d = math.hypot(px - x, py - y) or 1.0
+            ex, ey = px + (x - px) * 9.0 / d, py + (y - py) * 9.0 / d  # The tether's end, just off the loop.
+            if hint and zone[0] < ex < zone[2] and zone[1] < ey < zone[3]:
+                continue
+            if d < best:
+                best, lx, ly = d, px, py
+        dx, dy = lx - x, ly - y
+        d = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / d, dy / d
+        p0 = (x + ux * size * 1.05, y + uy * size * 1.05)
+        p2 = (lx - ux * 6.0, ly - uy * 6.0)
+        p1 = [(p0[0] + p2[0]) / 2 + 0.06 * d * abs(uy) * side, (p0[1] + p2[1]) / 2 + 0.1 * d]
+        for _ in range(24 if hint else 0):
+            if not any(zone[0] < v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0] < zone[2] and
+                       zone[1] < v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1] < zone[3]
+                       for u, v in ((i / 16.0, 1.0 - i / 16.0) for i in range(17))):
+                break
+            p1[0] += side * 6.0
+        return p0, tuple(p1), p2
+
     def _loop_angle(self, x, y):
         """The loop parameter a (x = 60 sin a, y = 52 sin a cos a) of the loop's point nearest (x, y)."""
         best, ba = 1e18, 0.0
@@ -1465,15 +1503,7 @@ class Familiars:
         grow = smoother(b.fil_p)
         if grow <= 0.0 or b.asking_at is None:
             return None
-        a = self._loop_angle(x, y)
-        lx, ly = 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
-        dx, dy = lx - x, ly - y
-        d = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / d, dy / d
-        p0 = (x + ux * size * 1.05, y + uy * size * 1.05)
-        p2 = (lx - ux * 6.0, ly - uy * 6.0)
-        p1 = ((p0[0] + p2[0]) / 2 + 0.12 * d * abs(uy) * (1 if ux > 0 else -1) * 0.5,
-              (p0[1] + p2[1]) / 2 + 0.1 * d)  # It hangs a little, as a hair does.
+        p0, p1, p2 = self.tether(b, x, y, size)
         n = FIL
         if b.fil is None:
             b.fil = (self._take(n), n)  # Counted in the budget since the ask.
@@ -1561,11 +1591,13 @@ class Familiars:
 
     def details(self, now):
         """(text, x, y, alpha, reveal seconds, anchor) per line for the hovered body: a small line under its name (model,
-        how long it has run, how many subagents, and what it is doing), at most DETAIL_WIDE wide and 24 px inside the
-        stage. It wraps between words onto a second line, and it ends under its name's end in the stage's right third
-        (starts under its start in the left third). It drops words from its end rather than meet a neighbour's name or
-        body, and shows nothing if even its first word would. y is a centred line's top, or a left or right anchored
-        line's middle."""
+        how long it has run, how many subagents, and what it is doing). It grows away from the loop: for a body left of
+        the loop it ends under its name's right end, for one right of it it starts under its name's left end, and under
+        the loop it is centred. It wraps between words at DETAIL_WIDE onto a second line, keeps 24 px inside the stage,
+        keeps 16 px off the loop's box and the "LAST ANSWER" hint, and slides toward the loop only when the stage's edge
+        leaves it no room. It drops words from its end rather than meet any of those or a neighbour's name or body, and
+        shows nothing if even its first word would. x is a line's right end ("r"), left end ("l") or middle ("c"); y is
+        a centred line's top, or a left or right anchored line's middle."""
         b = self.bodies.get(self.hovered)
         if b is None or b.last is None or self.hover_a <= 0.01 or not self.stage.names:
             return []
@@ -1576,7 +1608,11 @@ class Familiars:
         young = sum(1 for yg in b.young if yg.gone is None)
         words = [w for w in (model_label(b.model), _ago(now - b.since, short=True),
                              f"{young} subagent{'' if young == 1 else 's'}" if young else None, b.doing) if w]
-        others = []
+        lx, ly = LOOP_BOX
+        others = [(-lx - 16.0, self.loop_y - ly - 16.0, lx + 16.0, self.loop_y + ly + 16.0)]  # The loop, and 16 px.
+        if st.hint:
+            hx, hy0, hy1 = st.hint
+            others.append((-hx - 16.0, self.loop_y + hy0 - 16.0, hx + 16.0, self.loop_y + hy1 + 16.0))
         for o in self.bodies.values():
             if o is not b and o.last is not None:
                 ox, oy = o.last[0], o.last[1]
@@ -1586,34 +1622,46 @@ class Familiars:
                     ot = oy + o.low + NAME_GAP
                     others.append((ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * ns))
         edge = st.box[0] - 24.0 if st.box else 1e9  # 24 px inside the stage's edge.
-        # In the stage's right third it ends under its name's end; in the left third it starts under its name's start.
-        anchor = "r" if x > edge / 3.0 else "l" if x < -edge / 3.0 else "c"
+        anchor = "c" if abs(x) < lx else "r" if x < 0.0 else "l"
         at = x + b.name_half if anchor == "r" else x - b.name_half if anchor == "l" else x
         at = max(-edge, min(edge, at))
         room = min(DETAIL_WIDE, at + edge if anchor == "r" else edge - at if anchor == "l" else 2.0 * (edge - abs(at)))
+        measure = self.measure_label
+        joined = lambda ws: measure(" \u00b7 ".join(ws))
         while words:
-            # It tries its full width, then each break into two lines, so it wraps before it drops a word.
-            joined = lambda ws: self.measure_label(" · ".join(ws))
-            for wide in [room] + [min(room, max(joined(words[:i]), joined(words[i:]))) for i in range(1, len(words))]:
-                lines = _wrap(words, wide, self.measure_label)
-                if len(lines) <= 2:
-                  boxes = []
-                  for k, line in enumerate(lines):
-                      w = self.measure_label(line)
-                      x0 = at - w if anchor == "r" else at if anchor == "l" else at - w / 2.0
-                      t = top + k * 14.0 * ns
-                      boxes.append((x0 - 4.0, t - 2.0, x0 + w + 4.0, t + 13.0 * ns))
-                  if not any(bx[0] < o[2] and o[0] < bx[2] and bx[1] < o[3] and o[1] < bx[3] for bx in boxes
-                             for o in others):
-                      a = 0.8 * self.hover_a * b.name_a
-                      # A left or right anchored line is placed by its middle; a centred one by its top.
-                      return [(line, at, top + k * 14.0 * ns + (4.0 * ns if anchor != "c" else 0.0), a, 9.0, anchor)
-                              for k, line in enumerate(lines)]
-            words.pop()  # It drops words from its end rather than meet a neighbour, or run past two lines.
+            # Its room on the far side first, then each break into two lines, then the full width slid inward.
+            for wide in [room] + [min(DETAIL_WIDE, max(joined(words[:i]), joined(words[i:])))
+                                  for i in range(1, len(words))] + [DETAIL_WIDE]:
+                lines = _wrap(words, max(1.0, wide), measure)
+                if len(lines) > 2:
+                    continue
+                placed, boxes = [], []
+                for k, line in enumerate(lines):
+                    w = measure(line)
+                    if w > 2.0 * edge:
+                        break
+                    if anchor == "r":
+                        x1 = max(at, -edge + w)
+                        x0, ax = x1 - w, x1
+                    elif anchor == "l":
+                        x0 = min(at, edge - w)
+                        ax = x0
+                    else:
+                        x0 = max(-edge, min(edge - w, at - w / 2.0))
+                        ax = x0 + w / 2.0
+                    t = top + k * 14.0 * ns
+                    boxes.append((x0 - 4.0, t - 2.0, x0 + w + 4.0, t + 13.0 * ns))
+                    placed.append((line, ax, t + (4.0 * ns if anchor != "c" else 0.0)))
+                else:
+                    if not any(bx[0] < o[2] and o[0] < bx[2] and bx[1] < o[3] and o[1] < bx[3] for bx in boxes
+                               for o in others):
+                        a = 0.8 * self.hover_a * b.name_a
+                        return [(line, ax, ty, a, 9.0, anchor) for line, ax, ty in placed]
+            words.pop()  # It drops words from its end rather than meet any of them, or run past two lines.
         return []
 
 
-DETAIL_WIDE = 520.0  # The detail line's widest, in px.
+DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
 
 
 def _wrap(words, room, measure):
@@ -1773,14 +1821,7 @@ def pulse_rows(flock, pulses, now, seconds, start=POOL):
         if b is None or b.last is None or not 0.0 <= t < 1.0:
             continue
         x, y, _, size, _ = b.last
-        lx, ly = loop_point(flock, x, y)
-        dx, dy = lx - x, ly - y
-        d = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / d, dy / d
-        r = reach(b.plan) * size
-        p0 = (x + ux * r * 0.9, y + uy * r * 0.9)
-        p2 = (lx - ux * 6.0, ly - uy * 6.0)
-        p1 = ((p0[0] + p2[0]) / 2 + 0.06 * d * abs(uy) * (1 if ux > 0 else -1), (p0[1] + p2[1]) / 2 + 0.1 * d)
+        p0, p1, p2 = flock.tether(b, x, y, size)
         head = -0.2 + 1.4 * smoother(t)
         head = 1.0 - head if way == "out" else head  # u is 0 at the body and 1 at the loop.
         env = smooth(t / 0.15) * (1.0 - smooth((t - 0.8) / 0.2))

@@ -585,7 +585,7 @@ def room(n, seconds=8.0):
     for tid in ("t3", "t6"):  # More asking rows, on both sides.
         if tid in flock.bodies:
             flock.ask(tid, 1.0)
-    gaps = {"loop": 1e9, "hint": 1e9, "above": 1e9, "names": 1e9, "edge": 1e9}
+    gaps = {"loop": 1e9, "hint": 1e9, "above": 1e9, "names": 1e9, "edge": 1e9, "tether": 1e9}
     hx, hy0, hy1 = fm.HINT_BOX
     hint = (-hx, hy0, hx, hy1)
     for f in range(-120, round(seconds * FPS)):
@@ -599,6 +599,11 @@ def room(n, seconds=8.0):
             slots += [i for s_, n_ in ((b.slot, len(b.grains)),) + tuple((y.slot, len(y.grains)) for y in b.young
                                                                        if y.slot is not None) for i in
                       fm.slot_range(s_, n_)]
+        for b in flock.bodies.values():
+            if b.fil is not None:
+                for i in fm.slot_range(*b.fil):
+                    if rows[i * 11 + 2] > 0.02:
+                        gaps["tether"] = min(gaps["tether"], fm._gap((rows[i * 11], rows[i * 11 + 1]) * 2, hint))
         for i in slots:
             x, y, a = rows[i * 11], rows[i * 11 + 1], rows[i * 11 + 2]
             if a < 0.02:
@@ -654,29 +659,42 @@ def check(timed=True):
     print(f"families: {len(kinds) - len(wrong)} of {len(kinds)} agent and model pairs right" +
           (f"; wrong: {wrong}" if wrong else ""))
     ok &= not wrong
-    # Each stage body hovered in turn, over a whole lap: its detail line stays 24 px inside the stage, 520 px at most.
-    flock = orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",))
-    edge, worst = fm.COMPANION.box[0] - 24.0, 1e9
-    for tid, _, _ in ORRERY:
-        flock.detail(tid, model="claude-opus-5-5", doing="Writing the landing copy for the new release page",
-                     since=-260.0)
-    for f in range(0, round(120.0 * FPS), 5):
-        now = f / FPS
-        flock.hover(ORRERY[f // 600 % len(ORRERY)][0])
-        flock.step(now)
-        flock.rows(now)
-        for text, x, _, _, _, anchor in flock.details(now):
-            w = flock.measure_label(text)
-            x0 = x - w if anchor == "r" else x if anchor == "l" else x - w / 2.0
-            worst = min(worst, edge - (x0 + w), x0 + edge, fm.DETAIL_WIDE - w)
-    print(f"detail line: least room inside the stage's 24 px margin and the 520 px width {worst:.0f} px")
-    ok &= worst >= 0.0
+    # Each body hovered in turn, on the stage over a whole lap and on the main overlay at 10 threads: its detail line
+    # stays 24 px inside, at most DETAIL_WIDE a line, and 16 px off the loop's box and the hint.
+    for flock in (orrery_flock(fm.COMPANION, ORRERY, {"t0": 3, "t2": 2, "t3": 1}, asking=("t1",)), layout_flock(10)):
+        st = flock.stage
+        edge, worst, shown = st.box[0] - 24.0, 1e9, 0
+        lx, ly = fm.LOOP_BOX
+        keep_off = [(-lx - 16.0, -ly - 16.0, lx + 16.0, ly + 16.0)]
+        if st.hint:
+            keep_off.append((-st.hint[0] - 16.0, st.hint[1] - 16.0, st.hint[0] + 16.0, st.hint[2] + 16.0))
+        tids = list(flock.bodies)
+        for tid in tids:
+            flock.detail(tid, model="claude-opus-5-5", doing="Writing the landing copy for the new release page",
+                         since=-260.0)
+        for f in range(0, round(60.0 * FPS), 5):
+            now = f / FPS
+            flock.hover(tids[f // 300 % len(tids)])
+            flock.step(now)
+            flock.rows(now)
+            for text, x, yy, _, _, anchor in flock.details(now):
+                shown += 1
+                w = flock.measure_label(text)
+                x0 = x - w if anchor == "r" else x if anchor == "l" else x - w / 2.0
+                t = yy - (4.0 * st.name_scale if anchor != "c" else 0.0)
+                box = (x0, t, x0 + w, t + 11.0 * st.name_scale)
+                worst = min([worst, edge - (x0 + w), x0 + edge, fm.DETAIL_WIDE - w] + [-1.0 for o in keep_off if
+                                                                                    fm._gap(box, o) < 0.0])
+        where = "stage" if st is fm.COMPANION else "main overlay"
+        print(f"detail line on the {where}: {shown} lines shown; least room inside the 24 px margin, the "
+              f"{fm.DETAIL_WIDE:.0f} px width and clear of the loop and hint {worst:.3f} px")
+        ok &= worst >= -0.01 and shown > 0  # A line may touch its margin exactly.
     for n in (1, 3, 6, 10):
         g = room(n)
         print(f"main overlay {n:2d} threads: least gap to the loop {g['loop']:.0f} px (20), to the hint {g['hint']:.0f} px "
               f"(16), below the loop's top {g['above']:.0f} px (0), between names {f"{g['names']:.0f} px" if g['names'] < 1e8 else "(one name)"}, to the window's "
-              f"edge {g['edge']:.0f} px")
-        ok &= g["loop"] >= 20.0 and g["hint"] >= 16.0 and g["above"] >= 0.0 and g["names"] > 0.0 and g["edge"] > 0.0
+              f"edge {g['edge']:.0f} px, asking tether to the hint {g['tether']:.0f} px (16)")
+        ok &= g["loop"] >= 20.0 and g["hint"] >= 16.0 and g["above"] >= 0.0 and g["names"] > 0.0 and g["edge"] > 0.0 and g["tether"] >= 16.0
     fams = ["opus", "neon", "sol", "herdr", "pi"]
     for stage, n in ((fm.OVERLAY, 0), (fm.OVERLAY, 3), (fm.OVERLAY, 6), (fm.OVERLAY, 10), (fm.COMPANION, 10),
                      (fm.ALWAYS, 10)):
