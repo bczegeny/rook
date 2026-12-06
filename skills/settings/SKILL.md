@@ -60,7 +60,7 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/
 
 - `relay.py get` prints each setting, its value, and where the value comes from.
 - `relay.py voices` lists every voice with a short description. The current one is marked.
-- `relay.py set voice "<name>" --say "<one short line>"` switches the voice and has the new voice say the line.
+- `relay.py set voice "<name>"` switches the voice. Add `--say "<one short line>"` only when ⟦owner⟧ asks to hear a demo, and the new voice says the line.
 - `relay.py set voice previous` goes back to the voice before the last change.
 - `relay.py set speed <1-100>`, `relay.py set volume <0-100>`, and `relay.py set expressiveness <1-100>` change speed, volume, or expressiveness.
 - `relay.py set speed previous`, `volume previous`, or `expressiveness previous` goes back to the value before the last change.
@@ -96,13 +96,15 @@ When ⟦owner⟧ asks to change the voice without naming one, run `relay.py voic
 
 A name ⟦verb:he says|they say⟧ may be misheard. `set` accepts a close spelling or one word of a longer name, such as Aldric for Master Aldric, when only one voice fits. When it says the name could be several voices, ask which one.
 
-## Auditioning a voice
+## Changing the voice
 
-⟦Owner⟧ chooses voices by ear, so every voice change is an audition:
+A voice change speaks once, in your answer:
 
-1. Run `relay.py set voice "<name>" --say "<line>"`. Make the line short and in the voice's character, and give its name, such as "This is Hugh. Shall I keep this voice?".
-2. When the command succeeds, your spoken answer is in the new voice too. Keep it to one or two sentences, and ask whether ⟦verb:he wants|they want⟧ to keep it, try another, or go back.
+1. Run `relay.py set voice "<name>"`, with no `--say`.
+2. When the command succeeds, your spoken answer is in the new voice. Confirm the change in one short sentence, such as "Hugh here now." Never ask whether to keep it or try another. ⟦Owner⟧ tells you when ⟦verb:he wants|they want⟧ a change.
 3. When it fails, say so in one sentence, and say that you still speak with the old voice.
+
+Demo a voice only when ⟦owner⟧ asks to hear or compare voices. Then add `--say "<line>"` with a short line in the voice's character that gives its name.
 
 ## Offering and trying fonts
 
@@ -135,8 +137,8 @@ The swarm redraws at once in the light theme. In the dark theme the choice is sa
 
 ## Small and medium voice
 
-- "Use your medium voice" means `relay.py set voice_engine medium --say "<line>"`.
-- "Use Quiet Pilot" or "try Fireside Alto" means `relay.py set voice_medium "<name>"`, then `relay.py set voice_engine medium --say "<line>"`.
+- "Use your medium voice" means `relay.py set voice_engine medium`.
+- "Use Quiet Pilot" or "switch to Fireside Alto" means `relay.py set voice_medium "<name>"`, then `relay.py set voice_engine medium`. Confirm once, as in "Changing the voice".
 - "Go back to your small voice" means `relay.py set voice_engine small`. It frees the medium voice server's graphics card.
 - When the medium voice server is down or slow, a sentence uses the small voice. `relay.py get voice_engine` counts those sentences. Tell ⟦owner⟧ when it shows any.
 - Speed, volume, and expressiveness change both voices. Each 10 speed points is about 4% on the medium voice.
