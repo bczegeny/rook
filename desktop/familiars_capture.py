@@ -930,11 +930,16 @@ def check(timed=True):
             bodies = sum(1 for b in flock.bodies.values() if b.slot is not None)
             print(f"  only {drawn} of {n + young} bodies and young have slots ({bodies} of {n} bodies)")
             ok = False
+        if any(b.asking_at is not None and b.answered_at is None and b.fil is None for b in flock.bodies.values()):
+            print("  an asking body has no filament")
+            ok = False
+        if flock.pool.total() > fm.POOL:  # Young keep the size they budded at; the pool grows rather than hide one.
+            print(f"  {flock.pool.total() - fm.POOL} grains past POOL")
         print(f"{where:7s} {n:2d} threads, {young:2d} subagents: {flock.pool.total():4d} grains in slots, {lit:4d} lit; tick mean "
               f"{sum(ticks) / len(ticks):.2f} ms, p95 {ticks[int(0.95 * len(ticks))]:.2f} ms, max {ticks[-1]:.2f} ms; "
               f"array for upload {sum(uploads) / len(uploads):.2f} ms")
         # The tick budget holds to ten threads; past that, every body and young still has its slots.
-        ok &= flock.pool.total() <= fm.POOL and (not timed or n > 10 or ticks[int(0.95 * len(ticks))] < 2.0)
+        ok &= not timed or n > 10 or ticks[int(0.95 * len(ticks))] < 2.0
     print("ok" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 

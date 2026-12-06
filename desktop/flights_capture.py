@@ -293,9 +293,8 @@ def sheet(out):
             st, sc = settled(n, staged)
             cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
             sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
-            point(sc, 0.0, on_loop=True)
             for step in range(round(6.0 * FPS)):
-                if step == FPS:
+                if step == FPS and not staged:  # The stage needs no pointer to show its view.
                     point(sc, step / FPS, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
                 centre, k = tick(cam, st, sc, step / FPS)
                 sc.dispatch_gl_rows(step / FPS)
@@ -363,7 +362,7 @@ def gsk(out):
         cam = Camera(st.w, st.h, 1.0) if staged else Camera(ov.WIDTH, LIFT + ov.ORB_H, 1.0)
         sc.spring_back = lambda sc=sc, cam=cam: cam.gl.read_springs(sc)
         for step in range(round(6.0 * FPS)):
-            if step == FPS:
+            if step == FPS and not staged:  # The stage needs no pointer to show its view.
                 point(sc, step / FPS, on_loop=True)  # Once home has settled, as a pointer moving on the loop.
             centre, k = tick(cam, st, sc, step / FPS)
             sc.dispatch_gl_rows(step / FPS)
@@ -411,7 +410,6 @@ def perf():
             feed(sc, {"state": "ready"}, 0.0)
             if n:
                 feed(sc, {"flights": roster(range(n), asking=(1,), young={0: 3, 2: 2, 3: 1})}, 0.0)
-            point(sc, 0.0, on_loop=True)
             ticks = []
             for step in range(round(14 * FPS)):
                 now = step / FPS
@@ -585,7 +583,8 @@ def rects(sc, stage=None):
 
 def check_pool():
     """Past 30 bodies and young each hair holds the budget's grains, rows keep every slot in place, a fold touches
-    only its own slots, a full pool leaves a body waiting with no fault, and drops give every waiting body its slots."""
+    only its own slots, a crowd past the budget's floors grows the pool and hides no one, and at 100 threads with no
+    young, or 30 with 60 young and one asking, every body and young has slots and every body a name."""
     flock, clock = fm.Familiars(fm.OVERLAY), types.SimpleNamespace(t=0.0)
 
     def frames(n):
@@ -609,16 +608,26 @@ def check_pool():
         n for _, n in y.hair)) == y.nh for y in young) and min(y.nh for y in young) < 10, "each hair fills its slots"
     fm.fold(flock, rows, clock.t, 0.5)
     assert len(rows) <= fm.POOL * 11
-    k = 12
-    while all(b.slot is not None for b in flock.bodies.values()):
+    for k in range(12, 100):
         flock.add(f"p{k}", f"Pool {k}", "bell", clock.t)
-        k += 1
     rows = frames(3)
-    fm.fold(flock, rows, clock.t, 0.5)  # A body with no slot folds with no fault.
-    for tid in list(flock.bodies)[:k - 12]:
+    fm.fold(flock, rows, clock.t, 0.5)
+    assert flock.pool.size > fm.POOL and all(b.slot is not None for b in flock.bodies.values()), "the pool grows"
+    for tid in list(flock.bodies)[:50]:
         fm.drop_now(flock, tid)
     frames(3)
-    assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+    assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body keeps its slots"
+    for n, young, asking in ((100, {}, ()), (30, {k: 2 for k in range(30)}, (1,))):
+        sc, clock, run = live(range(n))
+        feed(sc, {"flights": roster(range(n), asking=asking, young=young)}, clock.t)
+        point(sc, clock.t, on_loop=True)
+        run(3.0)
+        flock = sc.flights.flock
+        bodies = list(flock.bodies.values())
+        named = {name for name, *_ in flock.names(clock.t)}
+        assert len(bodies) == n and all(b.slot is not None and b.last is not None for b in bodies), n
+        assert sum(1 for b in bodies for y in b.young if y.slot is not None and y.hair is not None) == 2 * len(young)
+        assert all(b.name in named for b in bodies), ("every body has a name", n)
 
 
 def check_strand_birth():
@@ -751,6 +760,10 @@ def check_early_landing():
     assert sc.flights.flock.bodies["oak/t5"].last is None
     run(4.0)
     assert sc.flights is not None and "oak/t5" not in sc.flights.flock.bodies
+    point(sc, clock.t, on_loop=True)
+    run(3.0)  # The always view folds and opens again with names.
+    assert sc.flights.flock.landed and sc.flights.spots and all(
+        "\u00b7" not in text for text, *_ in sc.flights.spots), "the main overlay draws no landed line"
 
 
 def check_give_way():
@@ -788,6 +801,8 @@ def check_faults():
     sc, clock, run = live()
     ov.Overlay._append_flight_names(types.SimpleNamespace(scene=sc, _flight_names=boom), None, 0.0, 0.0, 1.0)
     assert sc.flights is None and run(0.1) == [], "the names: contained"
+    feed(sc, {"flights": roster([0, 1])}, clock.t)
+    assert sc.flights is None, "flights stay off after a fault until the overlay restarts"
 
 
 def opened(sc, clock, run):

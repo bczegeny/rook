@@ -5082,6 +5082,11 @@ def _parse_flights(items):
     return out
 
 
+def _flight_font():
+    """What the flights' names are set in, for their cache keys: the pack's lettering, or the label font."""
+    return id(LETTERING) if LETTERING else (LABEL_FONT.to_string(), LABEL_SPACING)
+
+
 class FlightsState:
     """The live threads around the resting loop (the flights_view setting): each thread in flight is a body of the
     Familiars model (familiars.py), each running subagent a young on a hair of dust. The daemon sends the whole list
@@ -5216,9 +5221,10 @@ class FlightsState:
             path = ds.row_path(row)
             (ex, ey), (bx, by) = ds._at3(path, 1.0), ds._at3(path, 0.9)
             d = math.hypot(ex - bx, ey - by) or 1.0
-            row["familiar"] = True
             y = ey + scene.dispatch_y_offset() - scene.rest_y_offset()
-            return self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y), ((bx - ex) / d, (by - ey) / d))
+            b = self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y), ((bx - ex) / d, (by - ey) / d))
+            row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
+            return b
         b = self._add(f, now)
         x, y = self.flock.stage.at(b.seat)[:2]
         lx, ly = familiars.loop_point(self.flock, x, y)
@@ -5270,6 +5276,12 @@ class FlightsState:
         self.hover_on = on
         if self.flock is not None:
             self.flock.hover(hit)
+
+    def clear_hover(self):
+        """The window was rebuilt or moved: no leave may follow, so the hover and its body boxes end here."""
+        self.hover_on, self.hover_until, self.boxes = False, -math.inf, []
+        if self.flock is not None:
+            self.flock.hover(None)
 
     def body_boxes(self):
         """Each body's small box, loop-relative, while the view with names is open: the pointer may rest there."""
@@ -5373,7 +5385,7 @@ class FlightsState:
     # ---- names ----
     def geometry(self, text, grow, kind="name"):
         """Where _flight_sprite's letters sit in it (see _type_geometry)."""
-        key = (text, grow, kind, id(LETTERING), id(PALETTE))
+        key = (text, grow, kind, _flight_font(), id(PALETTE))
         if key not in self._geometry:
             while len(self._geometry) > max(256, 2 * len(self.spots)):  # The oldest goes; what is on screen stays.
                 del self._geometry[next(iter(self._geometry))]
@@ -5401,7 +5413,7 @@ class FlightsState:
         flock, grow = self.flock, self.flock.stage.name_scale
         self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
         lines = [(n, "name") for n in flock.names(now)] + [(n, "label") for n in flock.details(now)] + [
-            (n, "label") for n in flock.landed_lines(now)]
+            (n, "label") for n in (flock.landed_lines(now) if self.staged else ())]  # The main overlay seats none.
         for (text, x, top, a, t_r, anchor), kind in lines:
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
@@ -5528,6 +5540,7 @@ class Scene:
         self.waiting = ""
         self.flights_view = "hover"  # The flights_view setting, as Rook last sent it.
         self.flights = None  # The live threads around the loop (FlightsState), once a list comes and the view is on.
+        self.flights_faulted = False  # A fault turned flights off for this run of the overlay (see flights_fault).
         self.flights_staged = False  # On the companion stage: set by the window.
         self.flights_hidden = False  # The overlay is hiding (dark, or a game without the game mode): set by the window.
         self.flights_panel = False  # The answer panel is open or opening, which flights give way to: set by the window.
@@ -6201,7 +6214,8 @@ class Scene:
                 self.flights = None
             elif self.flights is not None:
                 self.flights.view = self.flights_view
-        if isinstance(msg.get("flights"), list) and self.flights_view != "off" and (msg["flights"] or self.flights):
+        if (isinstance(msg.get("flights"), list) and self.flights_view != "off" and not self.flights_faulted
+                and (msg["flights"] or self.flights)):
             if self.flights is None:  # Made only once a thread is in flight: until then flights cost nothing.
                 self.flights = FlightsState(self.flights_view, self.flights_staged)
             try:  # A fault turns flights off; the rest of this message still applies.
@@ -6267,6 +6281,8 @@ class Scene:
         self.retheme()
         for c in self.captions:
             c.relayout()
+        if self.flights is not None:
+            self.flights.measured = False  # Its names are measured again in the new font as the view shows.
 
     def resting(self, now):
         return bool(self.captions) or now - max(self.state_at, self.caption_gone_at) < REST_SECONDS
@@ -6342,9 +6358,9 @@ class Scene:
         return turns[int((now - self.activity_at) / TURN_SECONDS) % len(turns)] if turns else self.activity
 
     def flights_fault(self, where, error):
-        print(f"the flights are off after a fault in {where}: {type(error).__name__}: {error}", file=sys.stderr,
-              flush=True)
-        self.flights = None
+        print(f"the flights are off until the overlay restarts, after a fault in {where}: {type(error).__name__}: "
+              f"{error}", file=sys.stderr, flush=True)
+        self.flights, self.flights_faulted = None, True
 
     def _step_flights(self, now):
         """The flights' frame."""
@@ -11807,6 +11823,9 @@ class Overlay(Gtk.Application):
         new = monitor.get_connector() if monitor is not None else None
         if new != old:
             print(f"moved from {old} to {new}: {why}", file=sys.stderr, flush=True)
+        if self.scene.flights is not None and (new != old or (left, top) != (self.left, self.top)
+                                               or in_game != self.in_game):
+            self.scene.flights.clear_hover()
         self.monitor, self.left, self.top = monitor, left, top
         self.home_xy = (left, top)
         if self.bounds is not None:
@@ -11859,6 +11878,8 @@ class Overlay(Gtk.Application):
         """Give the window a new layer surface on the monitor _place picks, and log why."""
         shown = self.win.get_visible()
         self.win.set_visible(False)
+        if self.scene.flights is not None:
+            self.scene.flights.clear_hover()
         self._place(f"placed again: {why}")
         if shown:
             self.win.set_visible(True)
@@ -12639,7 +12660,7 @@ class Overlay(Gtk.Application):
         lettering's dust as the fan's names are, then faded with its body and the view."""
         flights = self.scene.flights
         for text, x, top, alpha, t_r, anchor, grow, kind in flights.spots if flights is not None else ():
-            key = ("flight", text, scale, grow, kind, id(LETTERING), id(PALETTE))
+            key = ("flight", text, scale, grow, kind, _flight_font(), id(PALETTE))
             if key not in self._name_textures:
                 while len(self._name_textures) > max(64, 2 * len(flights.spots)):  # The oldest goes; on screen stays.
                     del self._name_textures[next(iter(self._name_textures))]
@@ -15916,6 +15937,12 @@ def _check_placement():
                 fd_watches.append((fd, fn))
                 return 999
 
+            def hovering(scene):
+                """The flights' view open under the pointer, with one body's box in the input region."""
+                scene.flights = FlightsState()
+                scene.flights.hover_on, scene.flights.boxes = True, [("oak/t0", 0.0, 0.0, 9.0, 9.0)]
+                return scene.flights
+
             def make_stub_overlay(display_names):
                 ov = Overlay.__new__(Overlay)
                 disp = _FakeDisplay(display_names)
@@ -16139,8 +16166,10 @@ def _check_placement():
                     scattered = []
                     orig_scatter = ov.scene.scatter
                     ov.scene.scatter = lambda: scattered.append(1) or orig_scatter()
+                    fl = hovering(ov.scene)
                     assert ov._follow_focus() is False
                     assert ov.monitor.get_connector() == "DP-2" and scattered == [1], (ov.monitor, scattered)
+                    assert not fl.hover_on and fl.boxes == [], "a move ends the flights' hover: no leave may follow"
                     # Back at rest, _check_focus detects focus moved back to DP-1 via .socket.sock.
                     ov.scene = Scene(0.0)
                     m_d1["focused"], m_d2["focused"] = True, False
@@ -16189,8 +16218,10 @@ def _check_placement():
                     # Unplugged: the monitor-change path places Rook on the focused monitor, and focus moves it again.
                     hypr_state["monitors"] = [m_d1]
                     write_state()
+                    fl = hovering(ov.scene)
                     ov._replace("the monitors changed")
                     assert ov.monitor.get_connector() == "DP-1"
+                    assert not fl.hover_on and fl.boxes == [], "a rebuild ends the flights' hover"
                     # Plugged back in: the once-a-second check brings Rook back to it.
                     hypr_state["monitors"] = [m_d1, m_d2]
                     write_state()
@@ -16243,8 +16274,10 @@ def _check_placement():
                     assert ov._game_leave is None and not ov.in_game
                     # The game takes focus back: Rook enters its window at once, with no wait.
                     timers.clear()
+                    fl = hovering(ov.scene)
                     ov._set_focus(True)
                     assert ov.in_game and ov.monitor.get_connector() == "DP-1" and not timers, timers
+                    assert not fl.hover_on and fl.boxes == [], "entering the game ends the flights' hover"
                     # The game takes focus back inside the wait, once or in a quick double toggle: each wait is
                     # cancelled, and Rook never moves.
                     into_game(False)
