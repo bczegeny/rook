@@ -883,14 +883,23 @@ def onboard_scan(as_tool=None):
     # Window capture needs the platform's support and Hyprland's window list. Rook's agent may have started before the
     # session's variables reached Rook, so the scan looks for the session itself.
     desk.find_session()
-    capture = desk.PLATFORM.supports_capture and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+    # On a Mac, Rook.app's helper captures once the Mac user allows Screen Recording, read from inside Rook.
+    capture = ((desk.PLATFORM.helper_access() or {}).get("screen") is True if desk.IS_MAC else
+               desk.PLATFORM.supports_capture and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))
     # Each claim is true in the code: no harness keeps a session on disk (Antigravity's copy sits in the runtime
-    # folder, which is memory on Linux, the only system that captures, and is wiped at each launch and session end).
+    # folder, which is memory on Linux but disk on a Mac, and is wiped at each launch and session end).
     # The agent's session keeps each shot in its context, and Rook keeps the last one, until Rook restarts.
+    kept = ("Screenshots stay on disk only until the session ends" if desk.IS_MAC and agent == "antigravity" else
+            "Screenshots aren't saved to disk")
+    monthly = (" About once a month, macOS asks again whether I may see your screen. Allow it to keep screenshots."
+               if desk.IS_MAC else "")
     print("Screenshots: " + (
         "Rook can take one of the focused window here. Say: \"When you talk to me, I see a screenshot of your focused "
-        "window. It gives me the context I need. Screenshots aren't saved to disk, and I forget them when I "
-        "restart.\"" if capture else
+        f"window. It gives me the context I need. {kept}, and I forget them when I restart.{monthly}\"" if capture else
+        "Rook needs macOS's Screen Recording permission for screenshots, and it is not on. Run relay.py mac-access ask "
+        "screen and tell the person: \"Turn on Rook in Screen & System Audio Recording, and click Later if macOS "
+        "offers to quit it.\" Then run relay.py mac-access wait screen, which restarts Rook. Say: "
+        f"\"{monthly.strip()}\"" if desk.IS_MAC else
         "Rook cannot take screenshots on this system yet. Say: \"On this computer I can't see your screen yet, so I "
         "work from your words. I send nothing to the people who made me.\" Give --screenshots on."))
     tidy, claude = agent in TIDY_AGENTS, bool(shutil.which("claude"))

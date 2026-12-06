@@ -19,7 +19,7 @@ cp "$here/Info.plist" "$out/Contents/Info.plist"
 
 clang -O2 -fobjc-arc -Wall -Wextra \
   -framework Cocoa -framework WebKit -framework CoreGraphics \
-  -framework AVFoundation -framework ApplicationServices \
+  -framework AVFoundation -framework ApplicationServices -framework ScreenCaptureKit \
   "$here/main.m" -o "$macos_dir/RookHelper"
 
 if [ -n "${ROOK_SIGN_IDENTITY:-}" ]; then

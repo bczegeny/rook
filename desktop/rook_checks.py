@@ -16838,13 +16838,71 @@ def check_desktop():
                     assert len(hypr.requests) == reqs_before and len(_read_lines(hypr_cli_log)) == cli_before, (
                         "supports_hyprland=False: hyprctl must not touch Hyprland socket or CLI"
                     )
-                    # Capture: toplevels() returns [] and screenshot() skips grim with explicit message.
+                    # Capture: toplevels() returns [], grim never runs, and Rook.app's helper (a stand-in here)
+                    # captures the front window: label, image, the helper's arguments, its error, off, and a hang.
                     grim_before_mac = len(_read_lines(grim_log))
                     assert toplevels() == [], "supports_capture=False: toplevels must return []"
-                    assert await c_cap.screenshot(normal_win) == (
-                        "Images: none. Window capture is not on this system yet.", []
-                    ), "supports_capture=False: screenshot must report unavailable"
-                    assert len(_read_lines(grim_log)) == grim_before_mac, "supports_capture=False: must not invoke grim"
+                    saved_helper = os.environ.pop("ROOK_MAC_HELPER", None)
+                    helper_args, helper_cfg = base / "mac-capture-args.json", base / "mac-capture-cfg.json"
+                    fake_helper = bin_dir / "rook-helper-capture"
+                    fake_helper.write_text(
+                        f"#!{sys.executable}\n"
+                        "import base64, json, os, pathlib, sys, time\n"
+                        f"pathlib.Path({str(helper_args)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                        f"cfg = json.loads(pathlib.Path({str(helper_cfg)!r}).read_text())\n"
+                        "if cfg.get('hang'): pathlib.Path(cfg['hang']).write_text(str(os.getpid())); time.sleep(60)\n"
+                        "if cfg.get('error'): print(json.dumps({'error': cfg['error']})); raise SystemExit(1)\n"
+                        "print(json.dumps({'app': 'Safari', 'title': 'Docs', 'width': 1600, 'height': 900,\n"
+                        "                  'jpeg': base64.b64encode(b'\\xff\\xd8mac\\xff\\xd9').decode()}))\n"
+                    )
+                    fake_helper.chmod(0o755)
+                    settings_file = rook_settings.CONFIG
+                    settings_before = settings_file.read_bytes() if settings_file.exists() else None
+                    try:
+                        assert await c_cap.screenshot(normal_win) == (
+                            "Images: none. The focused window could not be captured.", []), "no helper: no image"
+                        os.environ["ROOK_MAC_HELPER"] = str(fake_helper)
+                        helper_cfg.write_text("{}")
+                        assert await c_cap.screenshot(normal_win) == (
+                            "Images: 1 is the focused window (Safari: Docs).", [b"\xff\xd8mac\xff\xd9"])
+                        assert json.loads(helper_args.read_text()) == ["--capture-focused", "--max-width", "2000"]
+                        assert c_cap.window_shot == (b"\xff\xd8mac\xff\xd9", "Safari: Docs"), c_cap.window_shot
+                        helper_cfg.write_text(json.dumps({"error": "Screen Recording is not allowed for Rook.app."}))
+                        assert await c_cap.screenshot(normal_win) == (
+                            "Images: none. The focused window could not be captured.", [])
+                        helper_args.unlink()
+                        rook_settings.write_settings({"screenshots": "off"}, {})
+                        assert await c_cap.screenshot(normal_win) == (
+                            "Images: none. Screenshots are off in Rook's settings.", [])
+                        assert not helper_args.exists(), "screenshots off: the helper must not run"
+                        if settings_before is None:
+                            settings_file.unlink()
+                        else:
+                            settings_file.write_bytes(settings_before)
+                        # A hung helper is killed at SHOT_SECONDS, as a hung grim is.
+                        hang_pid = base / "mac-capture-hang.pid"
+                        helper_cfg.write_text(json.dumps({"hang": str(hang_pid)}))
+                        globals()["SHOT_SECONDS"] = 0.5
+                        hung_at = time.monotonic()
+                        assert await c_cap.screenshot(normal_win) == (
+                            "Images: none. The focused window could not be captured.", [])
+                        assert time.monotonic() - hung_at < 1.5, time.monotonic() - hung_at
+                        hung_pid = int(hang_pid.read_text())
+                        for _ in range(40):
+                            if not os.path.exists(f"/proc/{hung_pid}"):
+                                break
+                            await asyncio.sleep(0.05)
+                        assert not os.path.exists(f"/proc/{hung_pid}"), "a hung capture helper must be killed and reaped"
+                    finally:
+                        globals()["SHOT_SECONDS"] = 3
+                        os.environ.pop("ROOK_MAC_HELPER", None)
+                        if saved_helper is not None:
+                            os.environ["ROOK_MAC_HELPER"] = saved_helper
+                        if settings_before is not None:
+                            settings_file.write_bytes(settings_before)
+                        else:
+                            settings_file.unlink(missing_ok=True)
+                    assert len(_read_lines(grim_log)) == grim_before_mac, "the Mac capture must not invoke grim"
                     # Overlay start & reload: build Companion through __init__ (default overlay=None) as the service does.
                     mac_dir = base / "mac-init"
                     saved_init = (STATE, SKILLS, MEDIA_DIR, AGY_SESSIONS, RENDER_DIR, AUDIO_DIR, AirtypePipeline, INBOX)
