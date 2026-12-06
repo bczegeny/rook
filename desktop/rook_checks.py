@@ -1865,16 +1865,25 @@ def check_agent():
     # On a Mac, RookHelper reads the keys. A change writes one talk_keys line to its stdin, the saved keys a Mac lacks
     # drop out, and a list with none of its keys arms the default, never none.
     sent, was_mac = [], _desk.IS_MAC
-    c.mac_helper = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=sent.append))
+    c.mac_helper = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=sent.append, is_closing=lambda: False))
     try:
         _desk.IS_MAC = True
         assert c.arm_talk_keys({"talk_keys": ["RightMeta", "CapsLock", "F13"]}) == ["RightMeta", "F13"]
         assert c.arm_talk_keys({"talk_keys": ["RightMeta", "F13"]}) == ["RightMeta", "F13"]  # Unchanged: no line.
-        default = relay.settings.HOLD_KEYS.split(",")
-        assert c.arm_talk_keys({"talk_keys": ["CapsLock"]}) == c.talk_key_names == default
+        assert c.arm_talk_keys({"talk_keys": ["CapsLock"]}) == c.talk_key_names == ["RightAlt"]
         assert [json.loads(line) for line in sent] == [{"event": "talk_keys", "keys": ["RightMeta", "F13"]},
-                                                       {"event": "talk_keys", "keys": default}], sent
+                                                       {"event": "talk_keys", "keys": ["RightAlt"]}], sent
         assert keys == {ecodes.KEY_RIGHTALT}  # The Linux key reader's sets stay as they were.
+
+        def broken(_line):
+            raise BrokenPipeError
+
+        # A helper that just exited: a closing pipe, a broken pipe or no pipe never raises into the settings apply.
+        for stdin in (SimpleNamespace(write=sent.append, is_closing=lambda: True),
+                      SimpleNamespace(write=broken, is_closing=lambda: False), None):
+            c.mac_helper.stdin, c.talk_key_names = stdin, []
+            assert c.arm_talk_keys({"talk_keys": ["F14"]}) == c.talk_key_names == ["F14"]
+        assert len(sent) == 2, sent
     finally:
         _desk.IS_MAC = was_mac
         del c.mac_helper

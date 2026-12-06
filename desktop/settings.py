@@ -61,7 +61,8 @@ ASSISTANT = "Rook"
 TALK_KEY_NAMES = ("RightAlt", "RightCtrl", "RightShift", "RightMeta", "CapsLock", "ScrollLock", "Pause", "Insert",
                   *(f"F{n}" for n in range(13, 25)))
 CHORD_KEYS = ("RightAlt",)
-HOLD_KEYS = "RightAlt" if desk.IS_MAC else "RightCtrl,F15,F14"  # rook.py's --hold-key default: Right Option on a Mac.
+MAC_TALK_KEY = "RightAlt"  # The Mac default, Right Option, and the key a Mac falls back to: never none.
+HOLD_KEYS = MAC_TALK_KEY if desk.IS_MAC else "RightCtrl,F15,F14"  # rook.py's --hold-key default.
 # The talk keys RookHelper hears on a Mac. Right Shift works, but onboarding does not offer it.
 MAC_TALK_KEY_NAMES = ("RightAlt", "RightMeta", "RightCtrl", "RightShift", *(f"F{n}" for n in range(13, 21)))
 # Where Rook hands coding work: T3 Code (the default), Herdr, Pi, or none yet.

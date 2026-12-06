@@ -837,7 +837,7 @@ def onboard_scan(as_tool=None):
     agent = saved.get("agent", "claude")
     print(f"System: {platform.system()}. Rook's agent: {AGENT_NAMES.get(agent, agent)}.")
     keys = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0]
-    mac_keys = [k for k in keys if k in settings.MAC_TALK_KEY_NAMES] or settings.HOLD_KEYS.split(",")
+    mac_keys = [k for k in keys if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
     if desk.IS_MAC and mac_keys != keys:  # RookHelper hears only the keys a Mac has, and never none.
         print(f"Talk keys saved: {', '.join(keys) or 'none'}, which do not all work on a Mac. Say once: \"The talk "
               f"key you saved doesn't work on a Mac, so I listen for {' and '.join(map(settings.key_words, mac_keys))}"
@@ -1017,7 +1017,7 @@ def onboard_command(argv):
     # Left out, the talk keys and the permission mode keep what is saved (rook included), else the defaults.
     keys = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0] if choices["key"] is None else None  # "Keep it".
     if desk.IS_MAC and keys is not None:  # On a Mac, "keep it" keeps the saved keys RookHelper hears.
-        keys = [k for k in keys if k in settings.MAC_TALK_KEY_NAMES] or settings.HOLD_KEYS.split(",")
+        keys = [k for k in keys if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
     offered = MAC_TALK_KEYS if desk.IS_MAC else TALK_KEYS
     wanted = [offered[0]] if choices["key"] is None else [k.strip() for k in choices["key"].split(",") if k.strip()]
     key = [next((k for k in offered if fold(k) == fold(name)), None) for name in wanted]  # Several keys: a comma list.
@@ -1713,6 +1713,8 @@ def early_turns(rows):
 def row_talk(ctx):
     """One real first turn: the person holds the talk key and speaks; Rook's own log shows each link of the chain."""
     key = settings.talk_keys_in_force(ctx["saved"], settings.HOLD_KEYS)[0]
+    if desk.IS_MAC:  # The keys RookHelper really armed.
+        key = [k for k in key if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
     name = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", key[0]).replace("Ctrl", "Control") if key else "the talk key"
     if desk.IS_MAC:
         name = name.replace("Alt", "Option").replace("Meta", "Command")

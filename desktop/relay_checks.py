@@ -1134,9 +1134,37 @@ def check_settings():
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
             assert "Fn is not a talk key" in run_cli("set", "talk_keys", "Fn").stderr
-            # A Mac refuses Caps Lock and keys its keyboard lacks, each with a plain sentence.
-            assert not settings.mac_key_refusal("RightMeta") and "Caps Lock" in settings.mac_key_refusal("CapsLock")
-            assert "no such key" in settings.mac_key_refusal("ScrollLock") + settings.mac_key_refusal("F21")
+            # A Mac refuses Caps Lock, keys its keyboard lacks, and no key at all, each with a plain sentence, and
+            # leaves the settings file as it was. Dropping a key it refuses, such as -CapsLock, stays allowed.
+            assert settings.mac_key_refusal("RightMeta") is None
+            assert "Caps Lock cannot" in settings.mac_key_refusal("CapsLock")
+            assert "no such key" in settings.mac_key_refusal("ScrollLock")
+            assert "no such key" in settings.mac_key_refusal("F21")
+            import contextlib
+            import io
+            was_mac, was_env = desk.IS_MAC, {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_RUNTIME_DIR")}
+            os.environ.update(XDG_CONFIG_HOME=str(cfg_home), XDG_RUNTIME_DIR=str(rt_dir))
+            try:
+                desk.IS_MAC = True
+                before = settings_path.read_text()
+                for value, why in (("CapsLock", "Caps Lock cannot"), ("ScrollLock", "no such key"),
+                                   ("F21", "no such key"), ("none", "at least one talk key"),
+                                   ("-RightCtrl,F15", "at least one talk key")):
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            settings_command(["set", "talk_keys", value])
+                    except SystemExit as stop:
+                        assert why in str(stop.code), (value, stop.code)
+                    else:
+                        raise AssertionError(f"A Mac saved talk_keys {value}.")
+                    assert settings_path.read_text() == before, value
+                with contextlib.redirect_stdout(io.StringIO()):
+                    settings_command(["set", "talk_keys", "-CapsLock"])
+                assert json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"]
+            finally:
+                desk.IS_MAC = was_mac
+                for name, old in was_env.items():
+                    os.environ.pop(name) if old is None else os.environ.update({name: old})
             assert run_cli("set", "talk_keys", "+F13").returncode == 0
             assert json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15", "F13"]
             assert run_cli("set", "talk_keys", "-f15").returncode == 0

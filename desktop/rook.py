@@ -7123,10 +7123,14 @@ class Companion:
         names = relay.settings.talk_keys_in_force(saved, getattr(self.args, "hold_key", None))[0]
         if _desk.IS_MAC:  # RookHelper reads the keys: the saved ones a Mac has, else the default, never none.
             names = ([name for name in names if name in relay.settings.MAC_TALK_KEY_NAMES]
-                     or relay.settings.HOLD_KEYS.split(","))
+                     or [relay.settings.MAC_TALK_KEY])
             helper = getattr(self, "mac_helper", None)
-            if names != self.talk_key_names and helper and helper.returncode is None:
-                helper.stdin.write((json.dumps({"event": "talk_keys", "keys": names}) + "\n").encode())
+            if (names != self.talk_key_names and helper and helper.returncode is None and helper.stdin
+                    and not helper.stdin.is_closing()):
+                try:
+                    helper.stdin.write((json.dumps({"event": "talk_keys", "keys": names}) + "\n").encode())
+                except (OSError, RuntimeError):
+                    pass  # The helper just exited, so it has no keys to change.
             self.talk_key_names = names
             return names
         codes = {name: getattr(ecodes, "KEY_" + name.upper(), None) for name in names} if ecodes is not None else {}
