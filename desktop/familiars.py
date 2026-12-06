@@ -1733,7 +1733,8 @@ class Familiars:
                     out[q][0] += min(right, over - dp)
         for p, q in pairs:  # Still meeting: the left one is cut short of the right one.
             out[p][1] = max(0.0, min(out[p][1], out[q][0] - space - out[p][0]))
-        return {b: (x0, x0 + w) for b, (x0, w) in out.items()}
+        edge = st.box[0] - 24.0 if st.box is not None else 1e9  # A stretch closed past the edge: kept inside it.
+        return {b: (max(-edge, min(edge - w, x0)), max(-edge, min(edge - w, x0)) + w) for b, (x0, w) in out.items()}
 
     def _shown(self, name, full, wide):
         """(shown text, cut width): the whole name if it fits wide; else the whole words that fit, less any small
