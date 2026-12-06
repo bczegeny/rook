@@ -177,11 +177,12 @@ def life_script():
              (0.9, {"send": [{"id": "t0", "outcome": "landed"}]}), (1.0, {"state": "ready"})]
     events = [
         (0.52, "birth", "t0", "Tech", "opus"),
-        (3.05, "attend", "t0"),
-        (3.55, "spawn", "t0", "c1"), (3.95, "spawn", "t0", "c2"), (4.35, "spawn", "t0", "c3"),
-        (6.15, "retire", "t0", "c2"),
-        (7.55, "ask", "t0"),
-        (9.95, "finish", "t0"),
+        (2.9, "attend", "t0"),  # A report goes in: it tips toward the loop.
+        (3.2, "spawn", "t0", "c1"), (3.5, "spawn", "t0", "c2"), (3.8, "spawn", "t0", "c3"),
+        (5.0, "retire", "t0", "c2"),
+        (6.0, "ask", "t0"),
+        (9.2, "answered", "t0"), (9.2, "retire", "t0", "c1"), (9.32, "retire", "t0", "c3"),
+        (9.6, "finish", "t0"),
     ]
     return scene, events, 12.0
 
@@ -204,6 +205,8 @@ def run_events(flock, sc, events, t, now):
             flock.ask(e[2], now)
         elif kind == "attend":
             flock.attend(e[2], now)
+        elif kind == "answered":
+            flock.answered(e[2], now)
         elif kind == "finish":
             flock.finish(e[2], now)
 
@@ -259,7 +262,7 @@ ORRERY = [("t0", "Tech", "opus"), ("t1", "Neon Review", "neon"), ("t2", "Feed", 
           ("t3", "Herdr Pane", "herdr"), ("t4", "Landing Page", "opus"), ("t5", "Pi Agent", "pi")]
 
 
-ORRERY_EVENTS = [(1.4, "spawn", "t4", "t4c0"), (3.0, "attend", "t5"), (5.2, "finish", "t2")]
+ORRERY_EVENTS = [(1.4, "spawn", "t4", "t4c0"), (3.0, "attend", "t5"), (4.5, "finish", "t2")]
 
 
 def orrery_flock(stage, threads, moons, asking=(), start=-8.0):

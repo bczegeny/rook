@@ -8,8 +8,8 @@ build, its posture and its rhythm:
   from its crown to its rim, and its arms sway behind the beat.
 - Neon, the Whorl: a chambered shell, a coil of ribs that grows outward to an open mouth. It rocks slowly, and a soft
   light runs from its innermost chamber out to the mouth.
-- Sol, the Brim: a ribbed crown on a wide brim of curved rays. The brim turns, and the whole body tilts slowly from
-  side to side, as a head does when it listens.
+- Sol, the Star: an open ring with five swept, tapering arms. It turns slowly in its own plane, tilts like a head
+  that listens, and its arms lift and settle in turn, a slow wave round the star.
 - Herdr and Pi, the Pod: a ribbed seed pod with trailing filaments. It rolls about its long axis, swims nose first
   round its orbit, and its filaments wave behind it.
 
@@ -593,7 +593,7 @@ class Familiars:
         for o in self.bodies.values():
             if o is not b and o.finish_at is None:
                 o.lean.append((b.finish_at + 0.4, x))
-        self.lap_at.append(b.finish_at + UNWIND + FLIGHT * 0.8)
+        self.lap_at.append(b.finish_at + 0.5 * UNWIND + 0.8 * FLIGHT)  # As about half its grains have landed.
 
     # Layout. --------------------------------------------------------------------------------------------------------
     def _nearest_seat(self, origin):
@@ -956,7 +956,7 @@ class Familiars:
         """The asking breath: the body fills with light (0 to 1) as each breath gathers, then lets it go."""
         if b.asking_at is None:
             return 0.0
-        c = (now - b.asking_at - 1.0) % BREATH
+        c = (now - b.asking_at - BREATH_LEAD) % BREATH
         return smooth(c / 1.0) * (1.0 - smooth((c - 1.1) / 0.9))
 
     def _filament(self, b, now, x, y, size, ask):
@@ -980,7 +980,7 @@ class Familiars:
         n = 36
         if b.fil is None:
             b.fil = (self.pool.alloc(n), n)
-        c = (now - b.asking_at - 1.0) % BREATH
+        c = (now - b.asking_at - BREATH_LEAD) % BREATH
         head = -0.25 + 1.5 * smoother((c - 0.9) / 1.9)
         rows = []
         for i in range(n):
@@ -1011,8 +1011,8 @@ class Familiars:
             a = 0.62 + 0.38 * (0.5 + 0.5 * z)
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
-            k = smooth((now - b.name_at) / 0.6)
-            for side, w in ((b.name_side, k), (b.name_prev, 1.0 - k)):
+            d = now - b.name_at  # The old name fades out, then the new one fades in: never two at once.
+            for side, w in ((b.name_side, smooth((d - 0.3) / 0.35)), (b.name_prev, 1.0 - smooth(d / 0.3))):
                 if a * w <= 0.01:
                     continue
                 if side == 0.0:
@@ -1027,3 +1027,4 @@ class Familiars:
 UNWIND, FLIGHT, SETTLE = 1.0, 0.85, 0.4
 XFADE = 0.7  # Seconds a body takes to crossfade to a new grain count.  # Seconds: grains leave over UNWIND, fly FLIGHT each, then ride the loop.
 BREATH = 3.0  # One asking breath: the body fills, then the light runs down the filament.
+BREATH_LEAD = 0.6  # Seconds from the ask to the first breath, once the body has turned and the filament reached.
