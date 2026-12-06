@@ -183,7 +183,7 @@ static void emitJSON(NSDictionary *payload) {
 // One TalkKeyMachine per armed key, and the listen-only event tap that feeds them.
 @interface EventTapHost : NSObject
 @property (nonatomic, readonly, copy) NSArray<TalkKeyMachine *> *machines;
-- (void)armKeys:(id)keys ts:(double)ts;
+- (void)armKeys:(id)keys ts:(double)ts isDown:(BOOL (^)(int64_t keyCode))isDown;
 - (NSArray<NSDictionary *> *)handleEvent:(CGEventType)type
                                  keyCode:(int64_t)keyCode
                                    flags:(CGEventFlags)flags
@@ -209,10 +209,11 @@ static NSArray<NSString *> *talkKeyList(NSString *text) {
 // Stand-in event source mode: tests the talk keys from stdin JSON lines with zero CoreGraphics or AppKit calls.
 // A {"event": "talk_keys", "keys": [...]} line arms keys, as Rook's own line does. Event lines name the modifiers
 // held after the event in "down", such as ["Option", "Shift"]. A {"event": "reenabled", "keysDown": [...]} line
-// stands in for macOS turning the tap back on, with the keycodes that are really down then.
+// stands in for macOS turning the tap back on, with the keycodes that are really down then. A talk_keys line may
+// carry "keysDown" too, for the keys already down when a new key is armed.
 static int runKeyTestMode(NSString *talkKeys) {
     EventTapHost *host = [[EventTapHost alloc] init];
-    if (talkKeys) [host armKeys:talkKeyList(talkKeys) ts:0.0];
+    if (talkKeys) [host armKeys:talkKeyList(talkKeys) ts:0.0 isDown:nil];
     NSDictionary<NSString *, NSNumber *> *modifierFlags = @{
         @"Option": @(kCGEventFlagMaskAlternate), @"Command": @(kCGEventFlagMaskCommand),
         @"Control": @(kCGEventFlagMaskControl), @"Shift": @(kCGEventFlagMaskShift)};
@@ -241,7 +242,8 @@ static int runKeyTestMode(NSString *talkKeys) {
             NSArray *keysDown = [dict[@"keysDown"] isKindOfClass:[NSArray class]] ? dict[@"keysDown"] : @[];
             NSArray<NSDictionary *> *out = @[];
             if ([event isEqualToString:@"talk_keys"]) {
-                [host armKeys:dict[@"keys"] ts:ts];
+                [host armKeys:dict[@"keys"] ts:ts
+                       isDown:^BOOL(int64_t code) { return [keysDown containsObject:@(code)]; }];
             } else if ([event isEqualToString:@"flags"]) {
                 out = [host handleEvent:kCGEventFlagsChanged keyCode:keyCode flags:flags autorepeat:NO ts:ts];
             } else if ([event isEqualToString:@"keyDown"]) {
@@ -262,6 +264,11 @@ static int runKeyTestMode(NSString *talkKeys) {
     return 0;
 }
 
+// A key's real state, as the live tap reads it.
+static BOOL realKeyDown(int64_t code) {
+    return CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)code);
+}
+
 static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *userInfo) {
     (void)proxy;
     if (!userInfo) return event;
@@ -269,9 +276,8 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         [host reenable];  // macOS switched the tap off; without this the keys stay deaf until a restart.
         // A release while the tap was off never arrived, so read each held key's real state.
-        NSArray<NSDictionary *> *lost = [host resync:^BOOL(int64_t code) {
-            return CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)code);
-        } ts:[[NSProcessInfo processInfo] systemUptime]];
+        NSArray<NSDictionary *> *lost = [host resync:^BOOL(int64_t code) { return realKeyDown(code); }
+                                                  ts:[[NSProcessInfo processInfo] systemUptime]];
         for (NSDictionary *item in lost) {
             emitJSON(item);
         }
@@ -313,9 +319,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 // Arm a list of key names, keeping the machine of a key that stays armed. A key dropped while down ends its press
-// as a chord does. A bad list keeps the old keys and says why. Call it on the main queue: the tap reads the
-// machines there.
-- (void)armKeys:(id)keys ts:(double)ts {
+// as a chord does. A new machine reads its left twin's state from isDown, else from the real keys once the tap
+// runs. A bad list keeps the old keys and says why. Call it on the main queue: the tap reads the machines there.
+- (void)armKeys:(id)keys ts:(double)ts isDown:(BOOL (^)(int64_t keyCode))isDown {
+    if (!isDown && _tap) isDown = ^BOOL(int64_t code) { return realKeyDown(code); };
     NSString *why = nil;
     NSMutableArray<TalkKeyMachine *> *next = [NSMutableArray array];
     if (![keys isKindOfClass:[NSArray class]] || [(NSArray *)keys count] == 0) {
@@ -332,7 +339,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
             for (TalkKeyMachine *machine in _machines) {
                 if ([machine.name isEqualToString:name]) kept = machine;
             }
-            [next addObject:kept ?: [[TalkKeyMachine alloc] initWithSpec:spec]];
+            if (!kept) {
+                kept = [[TalkKeyMachine alloc] initWithSpec:spec];
+                if (isDown) [kept resync:isDown ts:ts];  // A left twin already down counts from the start.
+            }
+            [next addObject:kept];
         }
     }
     if (why) {
@@ -408,6 +419,8 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     _source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _tap, 0);
     CFRunLoopAddSource(CFRunLoopGetMain(), _source, kCFRunLoopCommonModes);
     CGEventTapEnable(_tap, true);
+    // A left twin already down when the tap starts counts from the start. No key is held yet, so nothing is sent.
+    [self resync:^BOOL(int64_t code) { return realKeyDown(code); } ts:[[NSProcessInfo processInfo] systemUptime]];
     emitJSON(@{@"type": @"keys_ready", @"keys": [self keyNames]});
     return YES;
 }
@@ -499,7 +512,9 @@ static BOOL isLoopbackURL(NSURL *url) {
 
     if (self.enableKeys) {
         EventTapHost *tap = [[EventTapHost alloc] init];
-        if (self.talkKeys) [tap armKeys:talkKeyList(self.talkKeys) ts:[[NSProcessInfo processInfo] systemUptime]];
+        if (self.talkKeys) {
+            [tap armKeys:talkKeyList(self.talkKeys) ts:[[NSProcessInfo processInfo] systemUptime] isDown:nil];
+        }
         [tap startIfAuthorized];
         self.eventTap = tap;
     }
@@ -603,7 +618,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 // Kinds the helper handles itself, on the main queue. Return NO to send the line to the page.
 - (BOOL)handleNativeKind:(NSString *)kind message:(NSDictionary *)message {
     if ([kind isEqualToString:@"talk_keys"]) {
-        [self.eventTap armKeys:message[@"keys"] ts:[[NSProcessInfo processInfo] systemUptime]];
+        [self.eventTap armKeys:message[@"keys"] ts:[[NSProcessInfo processInfo] systemUptime] isDown:nil];
         return YES;
     }
     return NO;
