@@ -10,6 +10,7 @@ microphone-in-use) report cleanly as absent so Rook keeps running.
 import os
 from pathlib import Path
 import sys
+import threading
 
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
@@ -749,6 +750,20 @@ def _mac_pid_commands(pids, timeout=0.4):
     return out
 
 
+def _mac_pid_parents(pids, timeout=0.4):
+    """The parent of each live pid in one bounded ps call: {pid: parent pid}. {} when ps fails."""
+    import subprocess
+    if not pids:
+        return {}
+    try:
+        done = subprocess.run(["/bin/ps", "-o", "pid=,ppid=", "-p", ",".join(str(int(p)) for p in pids)],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    rows = (line.split() for line in done.stdout.splitlines())
+    return {int(row[0]): int(row[1]) for row in rows if len(row) == 2 and row[0].isdigit() and row[1].isdigit()}
+
+
 def _mac_filter_mic_apps(entries, ignore_raw="", own_pid=None):
     """Filter (pid, command_line) pairs of processes capturing macOS mic input into Linux-compatible caller dicts
     {name, pid, binary}. Drops Rook's own PID and any comma-separated case-insensitive substrings in ignore_raw."""
@@ -916,6 +931,7 @@ def _mac_output_apps():
         cf.CFStringGetCString.argtypes = [c_void_p, ctypes.c_char_p, ctypes.c_long, c_uint32]
         cf.CFStringGetCString.restype = ctypes.c_bool
         cf.CFRelease.argtypes = [c_void_p]
+        cf.CFRelease.restype = None
         running_addr = _Addr(_mac_fourcc("piro"), _mac_fourcc("glob"), 0)
         pid_addr = _Addr(_mac_fourcc("ppid"), _mac_fourcc("glob"), 0)
         bundle_addr = _Addr(_mac_fourcc("pbid"), _mac_fourcc("glob"), 0)
@@ -1056,7 +1072,9 @@ class _Mac(_Linux):
     # index is negative, so it never meets a CoreAudio object id.
     _players = (("org.mpris.MediaPlayer2.spotify", "Spotify", "com.spotify.client", -1),
                 ("org.mpris.MediaPlayer2.music", "Music", "com.apple.Music", -2))
-    _player_pass = {}  # The last mpris_list read, by bundle id. mpris_properties uses each row once.
+    # Per thread, the last mpris_list read by bundle id, and when it goes stale: after the read's own time-out.
+    # mpris_properties uses each row once.
+    _player_pass = threading.local()
 
     def _mac_players(self, timeout):
         """Read every running scriptable player in one osascript call: {bundle id: {status, volume, title, artist,
@@ -1105,8 +1123,9 @@ class _Mac(_Linux):
         return True, None
 
     def mpris_list(self, timeout=0.5):
+        import time
         rows = self._mac_players(timeout) or {}
-        self._player_pass = rows
+        self._player_pass.rows, self._player_pass.stale_at = rows, time.monotonic() + timeout
         return [{"bus": bus, "pid": None, "process": name} for bus, name, bundle, _ in self._players if bundle in rows]
 
     def mpris_properties(self, bus_name, interface, timeout=0.5):
@@ -1115,7 +1134,9 @@ class _Mac(_Linux):
             return {}
         if interface == "org.mpris.MediaPlayer2":
             return {"Identity": player[1]}
-        row = self._player_pass.pop(player[2], None)
+        import time
+        mine = self._player_pass
+        row = mine.rows.pop(player[2], None) if getattr(mine, "stale_at", 0) >= time.monotonic() else None
         if row is None:  # Not read in this pass, such as resume_if_still_paused's check: read it now.
             row = (self._mac_players(timeout) or {}).get(player[2])
         if row is None:
@@ -1146,8 +1167,12 @@ class _Mac(_Linux):
                     "title": row["title"], "node": "", "passive": False, "virtual": False}
                    for _, name, bundle, index in self._players if (row := rows.get(bundle))]
         scriptable = {p[2] for p in self._players}
-        for obj, pid, bundle in _mac_output_apps() or ():  # None or below 14.2: other sound is unknown, as before.
-            if bundle not in scriptable:
+        others = [row for row in _mac_output_apps() or () if row[2] not in scriptable]  # None or below 14.2: unknown.
+        # Rook speaks from its own child process (speech.py), so a child of Rook is Rook too. A pid that ps cannot
+        # place counts as silence, as a failed read does.
+        parents = _mac_pid_parents([pid for _, pid, _ in others], timeout=timeout)
+        for obj, pid, bundle in others:
+            if parents.get(pid) not in (None, os.getpid()):
                 streams.append({"index": obj, "corked": False, "mute": False, "volumes": [65536],
                                 "app": bundle or f"pid {pid}", "binary": "", "pid": pid, "media": "", "title": "",
                                 "node": "", "passive": False, "virtual": False, "fixed": True})
@@ -2299,10 +2324,14 @@ def _check():
             spotify, music = "org.mpris.MediaPlayer2.spotify", "org.mpris.MediaPlayer2.music"
             ids = ["com.spotify.client", "com.apple.Music"]
             title = 'Say "hi",\n|} ok\\ \u00e9\U0001f3b5'  # A title holds any character: it stays data.
-            orig_out = _mac_output_apps
+            orig_out, orig_parents = _mac_output_apps, _mac_pid_parents
+            assert _mac_pid_parents([os.getpid()]) == {os.getpid(): os.getppid()}  # The real ps, which Linux has too.
             try:
+                # 504 is Rook's own voice (a child of Rook), and ps cannot place 505: both count as silence.
                 globals()["_mac_output_apps"] = lambda: [(77, 501, "com.apple.WebKit.GPU"), (78, 502, ""),
-                                                          (79, 503, "com.spotify.client")]
+                                                          (79, 503, "com.spotify.client"), (80, 504, "org.python"),
+                                                          (81, 505, "com.example.gone")]
+                globals()["_mac_pid_parents"] = lambda pids, timeout=0.4: {501: 1, 502: 1, 503: 1, 504: os.getpid()}
                 osa(running={})
                 assert mac.mpris_list() == [] and osa_calls() == [ids]
                 osa(running={"com.spotify.client": {"state": "playing", "volume": 80, "title": title, "artist": "A",
@@ -2315,6 +2344,13 @@ def _check():
                 assert len(osa_calls()) == 1, "a media pass must read the players once"
                 assert mac.mpris_properties(spotify, "org.mpris.MediaPlayer2.Player")["PlaybackStatus"] == "Playing"
                 assert len(osa_calls()) == 2, "a read outside a pass must be fresh"
+                mac.mpris_list()
+                other = threading.Thread(target=mac.mpris_properties, args=(spotify, "org.mpris.MediaPlayer2.Player"))
+                other.start()
+                other.join()
+                mac._player_pass.stale_at = 0  # This thread's row is past its read's time-out.
+                assert mac.mpris_properties(spotify, "org.mpris.MediaPlayer2.Player")["PlaybackStatus"] == "Playing"
+                assert len(osa_calls()) == 5, "another thread's read, or a stale one, must be fresh"
                 assert mac.mpris_properties(music, "org.mpris.MediaPlayer2.Player") == {}
                 streams = mac.sink_inputs()
                 assert streams[0] == {"index": -1, "corked": False, "mute": False, "volumes": [52429], "app": "Spotify",
@@ -2348,6 +2384,7 @@ def _check():
                 assert [s["index"] for s in mac.sink_inputs()] == [-1]
             finally:
                 globals()["_mac_output_apps"] = orig_out
+                globals()["_mac_pid_parents"] = orig_parents
                 os.environ.pop("ROOK_DISABLE_MEDIA", None)
                 fake_osa.unlink()
             # Verify macOS microphone_busy matches Linux caller-dict / None-on-error contract and ROOK_MIC_IGNORE.

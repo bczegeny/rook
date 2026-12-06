@@ -637,7 +637,8 @@ def audible_streams(timeout=0.4):
 
     A stream counts when it could be ducked (uncorked, unmuted, not Rook's own pw-play voice, not a system
     filter) and its loudest channel is above AUDIBLE_FLOOR, so music ducked to 25 percent still counts. A
-    stream whose MPRIS players are all paused or stopped counts as silent, such as a video Rook paused. A
+    stream whose MPRIS players are all paused or stopped counts as silent, such as a video Rook paused. A fixed
+    stream (a Mac app with no volume of its own) has no such player, so a paused player never silences it. A
     failed stream list counts as silence, as before this check.
     """
     raw = _desk.sink_inputs(timeout=timeout) or []
@@ -649,7 +650,7 @@ def audible_streams(timeout=0.4):
     still = [p for p in players if p["status"] != "Playing"]
     playing = [p for p in players if p["status"] == "Playing"]
     return [s.get("app") or s.get("binary") or str(s["index"]) for s in loud
-            if any(_stream_matches_player(s, p) for p in playing)
+            if s.get("fixed") or any(_stream_matches_player(s, p) for p in playing)
             or not any(_stream_matches_player(s, p) for p in still)]
 
 
@@ -802,6 +803,7 @@ class Ducker:
             })
 
             applied = False
+            landed = set()  # Streams whose last step was set. Any other may sit part way down.
             for step in range(1, self.steps + 1):
                 if self._cancel.is_set():
                     break
@@ -810,13 +812,16 @@ class Ducker:
                     vals = [round(s + (t - s) * frac) for s, t in zip(start_vols, rec["target"])]
                     ok, _ = _desk.set_sink_input_volume(rec["index"], vals, timeout=timeout)
                     applied = applied or ok
+                    if ok and step == self.steps:
+                        landed.add(rec["index"])
                 if step < self.steps and self.step_seconds > 0:
                     if self._cancel.wait(self.step_seconds):
                         break
 
             if not self._cancel.is_set():
                 for rec, _ in to_duck:
-                    rec["ramping"] = False
+                    if rec["index"] in landed:
+                        rec["ramping"] = False
                 _write_private_json(self.state_path, {
                     "version": 1,
                     "ducked_at": time.time(),
@@ -917,6 +922,8 @@ class Ducker:
                 verify_raw = _desk.sink_inputs(timeout=timeout)
                 verify_map = {s["index"]: s for s in verify_raw} if verify_raw is not None else None
                 for rec, _, label in to_restore:
+                    if steps > 1:  # A ramp began, so a stream kept for retry may sit anywhere between the two.
+                        rec["ramping"] = True
                     if not final_ok.get(rec["index"]) or verify_map is None:
                         remaining.append(rec)
                         result["failed"].append(label)
