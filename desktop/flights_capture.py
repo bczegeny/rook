@@ -492,7 +492,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_hover_ends, check_faults, check_give_way, check_pool):
+    for case in (check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing):
         case()
     print("flights: ok")
 
@@ -563,6 +563,17 @@ def check_pool():
         fm.drop_now(flock, tid)
     frames(3)
     assert flock.bodies and all(b.slot is not None for b in flock.bodies.values()), "every body has its slots again"
+
+
+def check_early_landing():
+    """A flight that lands, shown, before its first frame is drawn pours home with no fault."""
+    sc, clock, run = live(view="always")
+    run(1.0)
+    feed(sc, {"flights": roster([0, 1, 5])}, clock.t)
+    feed(sc, {"flights": roster([0, 1], landed=(5,))}, clock.t)
+    assert sc.flights.flock.bodies["oak/t5"].last is None
+    run(4.0)
+    assert sc.flights is not None and "oak/t5" not in sc.flights.flock.bodies
 
 
 def check_give_way():

@@ -1237,7 +1237,7 @@ class Familiars:
         if b.origin is not None and t < 2.0:
             pts = self._birth(b, pts, t)
         if b.finish_at is not None:
-            pts = self._unwind(b, pts, now)
+            pts = self._unwind(b, pts, now, x, y)
         b.last = (x, y, z, size, pts)
         chunks.append((b.slot, pts))
         b.low = extent(b.plan)[2] * size  # Its name starts under its own body: the young sit above, never below.
@@ -1309,7 +1309,7 @@ class Familiars:
             out[n + 2] = pts[n + 2] * smooth(k / 0.6)
         return out
 
-    def _unwind(self, b, pts, now):
+    def _unwind(self, b, pts, now, x, y):
         """Grain by grain along its own paths, the body leaves for the loop: each grain flies a curved eased way to
         a place on the loop, rides the loop's own flow there and fades into it."""
         T = now - b.finish_at
@@ -1317,7 +1317,7 @@ class Familiars:
             return pts
         out = list(pts)
         if b.home_a is None:  # Where on the loop it lands: fixed once, at the loop's point nearest the body.
-            b.home_a = self._loop_angle(b.last[0], b.last[1])
+            b.home_a = self._loop_angle(x, y)
         for i, g in enumerate(b.grains):
             o = g[11]
             k = (T - UNWIND * o) / FLIGHT
