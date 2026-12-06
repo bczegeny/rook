@@ -5117,8 +5117,9 @@ class FlightsState:
         if self.flock is None:
             stage = stage or self._stage(False)
             grow = stage.name_scale
-            self.flock = familiars.Familiars(stage, measure=lambda name: self.geometry(_cased(name, "name"), grow,
-                                                                                    "name")[0][2])
+            self.flock = familiars.Familiars(
+                stage, measure=lambda name: self.geometry(_cased(name, "name"), grow, "name")[0][2],
+                measure_label=lambda text: self.geometry(_cased(text, "label"), grow, "label")[0][2])
         return self.flock
 
     def _rebuild(self, now, stage):

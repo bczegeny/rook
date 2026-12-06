@@ -392,6 +392,8 @@ def check():
     assert fm.family_of("claudeAgent", "claude-opus-5-5") == "bell" and fm.family_of("antigravity", None) == "whorl"
     assert fm.family_of("antigravity", "claude-opus-5-5") == "bell" and fm.family_of("codex", "gpt-6.2-sol") == "star"
     assert fm.family_of("herdr", None) == fm.family_of(None, None) == fm.family_of("pi", "x") == "pod"
+    assert [fm.family_of(agent, None) for agent in ("claudeAgent", "codex", "antigravity", "pi")] == [
+        "bell", "star", "whorl", "pod"], "an agent kind with no model"
     _, sc = main_scene()
     t = [0.0]
 
