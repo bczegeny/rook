@@ -1,3 +1,32 @@
+/* The caption fonts, by their names in desktop/fonts.json, with its weights, sizes and spacing. The font setting
+   changes the captions and the label. None of the six families ships with macOS, so each stack names the real family
+   first, used when it is installed, then a close macOS font. WebKit reaches New York only as ui-serif, and SF Mono as
+   ui-monospace. An element with data-font takes its row; anything else keeps the first. */
+:root, [data-font="serif"] {
+  --face: "Noto Serif", ui-serif, Georgia, serif;
+  --weight: 700; --size: 21px; --lines: 1.35; --label-weight: 900; --label-size: 10px; --track: 2.4px;
+}
+[data-font="display"] {
+  --face: "Noto Serif Display", Didot, "Bodoni 72", serif;
+  --weight: 700; --size: 23px; --lines: 1.28; --label-weight: 900; --label-size: 11px; --track: 2.6px;
+}
+[data-font="plex"] {
+  --face: "IBM Plex Sans", "Avenir Next", "Helvetica Neue", sans-serif;
+  --weight: 600; --size: 20px; --lines: 1.39; --label-weight: 700; --label-size: 9.5px; --track: 2.4px;
+}
+[data-font="grotesk"] {
+  --face: "Space Grotesk", "Avenir Next", Futura, sans-serif;
+  --weight: 600; --size: 20px; --lines: 1.35; --label-weight: 700; --label-size: 10px; --track: 2.2px;
+}
+[data-font="mono"] {
+  --face: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --weight: 700; --size: 18px; --lines: 1.42; --label-weight: 700; --label-size: 9.5px; --track: 1.6px;
+}
+[data-font="garamond"] {
+  --face: "Cormorant Garamond", "EB Garamond", Garamond, Baskerville, serif;
+  --weight: 700; --size: 25px; --lines: 1.32; --label-weight: 700; --label-size: 12px; --track: 2.6px;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -22,7 +51,6 @@ html, body {
   display: grid;
   inline-size: 528px;
   margin: 8px auto 0;
-  font: 700 21px/1.35 "Noto Serif", Georgia, serif;
   color: rgb(255 242 214);
   text-align: center;
   overflow-wrap: anywhere;
@@ -32,6 +60,7 @@ html, body {
 /* Each page, and the box that measures them, keeps its own height and the plate's room at both sides. */
 #caption > div {
   grid-area: 1 / 1;
+  font: var(--weight) var(--size) / var(--lines) var(--face);
   align-self: start;
   padding-inline: 11px;
 }
@@ -61,14 +90,72 @@ html, body {
 
   /* A line is as tall as its plate before the plate shows, so no line moves when its first word comes in. */
   #caption > div > div {
-    line-height: calc(1.35em + 12px);
+    line-height: calc(var(--lines) * 1em + 12px);
   }
 
   #caption .plate {
-    line-height: 1.35;
+    line-height: var(--lines);
     padding: 6px 11px;
     margin-inline: -11px;
     border-radius: 8px;
     background: rgb(54 54 54 / 0.94);
+  }
+}
+
+/* The tool label and what it works on, set as the Linux overlay sets its labels (desktop/overlay.py, _label): under
+   the form, centred near the form's foot, in the label lettering, upper case, at LABEL_ALPHA. It fades out in 0.18 s
+   and in over 0.3 s, as Linux does. It grows up over the form, never down, so it never reaches the captions under the
+   form's box. The dark theme sets it in the dust's gold (DUST_TONES[1]) with an ink outline (label_outline 1.4 px at
+   0.92), the light theme in plain ink with a paper hairline (0.6 px at 0.8). No plate, halo or shadow. */
+#label {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  block-size: 220px;
+  box-sizing: border-box;
+  padding-block-end: 6px;
+  display: flex;
+  flex-direction: column;
+  justify-content: end;
+  align-items: center;
+  gap: 2px;
+  text-align: center;
+  color: rgb(249 207 125);
+  -webkit-text-stroke: 2.8px rgb(9 12 26 / 0.92);
+  paint-order: stroke fill;
+  opacity: 0;
+  transition: opacity 0.18s cubic-bezier(0.32, 0, 0.67, 0);
+}
+
+#label.on {
+  opacity: 0.9;
+  transition: opacity 0.3s cubic-bezier(0.33, 1, 0.68, 1);
+}
+
+#label > div {
+  inline-size: 528px;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+}
+
+#label > div:first-child {
+  font: var(--label-weight) var(--label-size) / 1.3 var(--face);
+  letter-spacing: var(--track);
+  text-transform: uppercase;
+}
+
+/* What the tool works on: a file name, a command or a thread's title, in the terminal's monospace as Linux sets it. */
+#label > div:last-child {
+  font: 600 12px / 1.3 ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+#label > div:empty {
+  display: none;
+}
+
+@media (prefers-color-scheme: light) {
+  #label {
+    color: rgb(43 26 8);
+    -webkit-text-stroke: 1.2px rgb(247 245 237 / 0.8);
   }
 }

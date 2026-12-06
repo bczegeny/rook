@@ -5568,6 +5568,53 @@ def check_speech():
                 raise BrokenPipeError
             c.mac_helper.stdin.write = broken
             Companion.show(c, None, caption="Still here.", seconds=1.0)
+            # A state change goes to the panel as the overlay's own payload, before its caption: RookHelper follows the
+            # active screen sooner in a turn, and the page hides the label in a quiet one. A font change goes as the
+            # overlay's font line, and the font in force at start goes once, when the helper says its page is ready.
+            c.mac_helper.stdin.write = piped.append
+            del piped[:]
+            Companion.show(c, "speaking", caption="Hi.", seconds=0.5)
+            assert [json.loads(line) for line in piped] == [
+                {"event": "overlay", "overlay": {"state": "speaking", "caption": "Hi.", "seconds": 0.5}},
+                {"event": "caption", "caption": "Hi.", "seconds": 0.5}], piped
+            saved_font, was_read = {"font": "mono"}, relay.read_settings
+            relay.read_settings = lambda *args, **kwargs: (dict(saved_font), {})
+            c.dark = None  # Not dark: send_font reads it for the Linux overlay stand-in too.
+            try:
+                # Linux: a state change and a font change write nothing to the pipe.
+                del piped[:]
+                _desk.IS_MAC = False
+                Companion.show(c, "listening", level=0.1)
+                Companion.show(c, "speaking", caption="Hi.", seconds=0.5)
+                Companion.send_font(c)
+                _desk.IS_MAC = True
+                assert piped == [], piped
+                # The mic meter's 30 levels a second write a level line each, and one overlay line only at the change.
+                Companion.show(c, "listening", level=0.1)
+                Companion.show(c, "listening", level=0.2)
+                Companion.show(c, "listening", level=0.3)
+                assert [json.loads(line) for line in piped] == [
+                    {"event": "overlay", "overlay": {"state": "listening", "level": 0.1}},
+                    {"event": "level", "level": 0.1}, {"event": "level", "level": 0.2},
+                    {"event": "level", "level": 0.3}], piped
+                del piped[:]
+                Companion.send_font(c)
+                saved_font["font"] = "garamond"
+                Companion.send_font(c)
+                assert [json.loads(line) for line in piped] == [{"event": "overlay", "overlay": {"font": "mono"}},
+                                                                {"event": "overlay", "overlay": {"font": "garamond"}}]
+
+                async def helper_says(*lines):
+                    out = [*lines, b""]
+                    helper = SimpleNamespace(stdout=SimpleNamespace(readline=lambda: asyncio.sleep(0, out.pop(0))))
+                    await Companion.read_mac_helper(c, helper)
+                del piped[:]
+                c.make_mac_talk_router = lambda: None
+                await helper_says(b'{"type": "keys_ready", "keys": ["RightAlt"]}\n', b'{"type": "ready"}\n')
+                assert [json.loads(line) for line in piped] == [{"event": "overlay", "overlay": {"font": "garamond"}}]
+            finally:
+                relay.read_settings = was_read
+                c.__dict__.pop("make_mac_talk_router", None)
         finally:
             _desk.IS_MAC = was_mac
         speech.check_words()

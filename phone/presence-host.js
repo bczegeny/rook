@@ -11,6 +11,8 @@
     dark: false,
     card: null,
     activity: null,
+    quiet: false,
+    font: "",
     step: 0,
     lastId: 0,
     connected: false,
@@ -23,6 +25,35 @@
     if (state.activity && state.rook !== "speaking") return ["thinking", state.activity.kind || null, state.activity.n];
     if (["listening", "transcribing", "speaking", "thinking", "error"].includes(state.rook)) return [state.rook, null, null];
     return [state.dark ? "dark" : "resting", null, null];
+  }
+
+  // The label under the form, as the Linux overlay's label_text picks it: the running tool's label while thinking,
+  // else the state's own word. A quiet turn, a card, speaking and rest show none.
+  const STATE_LABELS = { listening: "Listening", transcribing: "Transcribing", thinking: "Thinking" };
+  const LABEL_OUT = 180;  // ms: Linux fades the old label out in 0.18 s before the new one comes in.
+  let labelShown = "\n";
+  let labelTimer = 0;
+
+  function drawLabel() {
+    let [text, detail] = ["", ""];
+    if (state.quiet || state.card) {
+      // Nothing to show.
+    } else if (state.rook === "thinking" && state.activity) {  // Only while thinking, as on Linux.
+      text = (state.activity.label || STATE_LABELS.thinking).replace(/\.$/, "");
+      detail = state.activity.detail || "";
+    } else {
+      text = STATE_LABELS[state.rook] || "";
+    }
+    if (`${text}\n${detail}` === labelShown) return;
+    labelShown = `${text}\n${detail}`;
+    const el = document.getElementById("label");
+    el.classList.remove("on");
+    clearTimeout(labelTimer);
+    labelTimer = setTimeout(() => {
+      el.firstElementChild.textContent = text;
+      el.lastElementChild.textContent = detail;
+      el.classList.toggle("on", Boolean(text));
+    }, LABEL_OUT);
   }
 
   // Captions, timed as the Linux overlay times them (desktop/overlay.py: Caption and _caption_pages). Times are seconds.
@@ -91,6 +122,7 @@
     if (!Number.isFinite(seconds) || seconds <= 0) seconds = text.length * SECONDS_PER_CHAR;
     const root = document.getElementById("caption");
     const box = root.appendChild(document.createElement("div"));
+    box.dataset.font = state.font;  // Each caption keeps the font it was measured in, so a font change never moves it.
     box.style.visibility = "hidden";
     // Measure 16 px narrower than the lines are drawn, as the Linux overlay does (_caption_pages in
     // desktop/overlay.py), so rounding never wraps a drawn line.
@@ -107,6 +139,7 @@
       // A page starts unseen. Each line is a block of its own with its own plate, so plates never overlap and a
       // word never changes line as its plate grows.
       const el = root.appendChild(document.createElement("div"));
+      el.dataset.font = state.font;
       el.style.opacity = 0;
       const timed = page.flatMap((line) => {
         const row = el.appendChild(document.createElement("div"));
@@ -202,6 +235,7 @@
   }
 
   function render() {
+    drawLabel();
     if (!presence) return;
     const [mood, kind, n] = moodAndKind();
     presence.set(mood, kind, n);
@@ -220,7 +254,7 @@
       if (data.state === "ready") state.activity = null;
       if (typeof data.level === "number" && presence) presence.setLevel(data.level);
     } else if (kind === "activity") {
-      state.activity = { kind: data.kind || null, n: ++state.step };
+      state.activity = { kind: data.kind || null, label: data.label, detail: data.detail, n: ++state.step };
     } else if (kind === "card") {
       state.card = data.state === "resolved" ? null : data;
     } else if (kind === "request") {
@@ -232,6 +266,12 @@
       state.rook = data.mood === "resting" ? "ready" : data.mood;
       state.activity = data.kind ? { kind: data.kind, n: ++state.step } : null;
       if (typeof data.level === "number" && presence) presence.setLevel(data.level);
+    } else if (kind === "overlay" && data.overlay && typeof data.overlay === "object") {
+      // What the Linux overlay gets, from Rook through RookHelper. The page reads the font and whether a turn is
+      // quiet from it. The state, the activity, the captions and the level come from their own lines, as before.
+      const o = data.overlay;
+      if (typeof o.font === "string") document.getElementById("label").dataset.font = state.font = o.font;
+      if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;
     }
     render();
   }
@@ -246,7 +286,8 @@
         state.dark = Boolean(snap.dark);
         state.card = snap.card || null;
         const lastAct = Array.isArray(snap.activity) ? snap.activity.at(-1) : null;
-        state.activity = lastAct ? { kind: lastAct.kind || null, n: ++state.step } : null;
+        state.activity = lastAct ? { kind: lastAct.kind || null, label: lastAct.label, detail: lastAct.detail,
+                                     n: ++state.step } : null;
         render();
       }
     } catch {}
