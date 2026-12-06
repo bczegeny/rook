@@ -505,7 +505,7 @@ class Stage:
                     break
             if best:
                 break
-        if best is None:  # ponytail: past what the window holds (about 12 threads), a seat stacks on the last ring.
+        if best is None:  # Past what the window holds (about 12 threads), a seat stacks on the last ring.
             x, y = side * radius, radius
             return x, min(y, bottom - EDGE_CLEAR - low)
         self._boxes = self._boxes + best[2]
@@ -563,6 +563,27 @@ NAME_ROOM = 60.0  # Half the widest name a seat keeps room for.
 DRIFT = 2.0  # A seated body's slow drift about its seat, in px.
 LOOP_TOP = -26.0  # The loop's top, about its centre: nothing on a ring stage rises above it.
 LOOP_OUTLINE = [(60.0 * sin(TAU * i / 64), 52.0 * sin(TAU * i / 64) * cos(TAU * i / 64)) for i in range(64)]
+
+
+def _around_loop(p, q, k, pad):
+    """The point k (0 to 1) of the way from p to q about the loop's centre. Where the straight way would pass within
+    pad of the loop's box, it goes round the box's lower side instead (nothing passes above the loop), on an ellipse
+    that holds the box and pad, easing off it at both ends."""
+    hx, hy = LOOP_BOX[0] + pad, LOOP_BOX[1] + pad
+    if not any(abs(p[0] + (q[0] - p[0]) * i / 16.0) < hx and abs(p[1] + (q[1] - p[1]) * i / 16.0) < hy
+               for i in range(17)):
+        return p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k
+    A, B = hx * math.sqrt(2.0), hy * math.sqrt(2.0)  # The smallest such ellipse that holds the box.
+    tp, rp = math.atan2(p[1] / B, p[0] / A), math.hypot(p[0] / A, p[1] / B)
+    tq, rq = math.atan2(q[1] / B, q[0] / A), math.hypot(q[0] / A, q[1] / B)
+    d = (tq - tp) % TAU
+    if sin(tp + (d - TAU) / 2.0) > sin(tp + d / 2.0):  # The way whose middle is lower: round under the loop.
+        d -= TAU
+    th = tp + d * k
+    r = rp + (rq - rp) * k
+    lift = smoother(min(1.0, k / 0.2)) * smoother(min(1.0, (1.0 - k) / 0.2))
+    r += max(0.0, 1.0 - r) * lift
+    return A * r * cos(th), B * r * sin(th)
 
 
 def _gap(a, b):
@@ -703,6 +724,7 @@ class Body:
         self.fil = None
         self.low = reach(self.plan) * (stage.size if stage else 1.0)  # How far below its centre its body ends.
         self.name_a = 1.0  # Its name's alpha: it fades over 0.3 s while the name would sit on the loop.
+        self.name_at = None  # When its name first showed: a body born from a strand holds it back until it is clear.
         self.name_half = 0.0  # Half its name's width, so the stage can keep the name inside its edge.
         self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
         self.ask_p = self.gather_p = self.fil_p = 0.0  # The asking ramps, moved by step().
@@ -743,10 +765,12 @@ class Body:
             ox, oy, oz = st.at(self.theta, self.spread)
         t = now - self.born
         if self.origin is not None:
+            # Born where its strand landed, it glides to its seat, round the loop (never across it) when its way
+            # would pass within LOOP_CLEAR of the loop's box.
             glide = smoother((t - 0.95) / 1.75)
             unfurl = 0.62 + 0.38 * smoother(t / 1.2)
-            x = self.origin[0] + (ox - self.origin[0]) * glide
-            y = self.origin[1] + (oy - self.origin[1]) * glide
+            r = reach(self.plan) * (stands_px(1) / extent(self.plan)[5] if st.stands else st.size)
+            x, y = _around_loop(self.origin, (ox, oy), glide, LOOP_CLEAR + r)
             z = oz * glide
         else:
             x, y, z, unfurl = ox, oy, oz, 1.0
@@ -1120,6 +1144,11 @@ class Familiars:
                 y.angle = want if y.angle is None else y.angle + (want - y.angle) * (1.0 - math.exp(-dt / 0.8))
             at = b.place(now)  # Once per body and frame.
             want = 0.0 if self._on_loop(b, now, at) else 1.0
+            if b.name_at is None:
+                if b.origin is None or want:  # A body born from a strand shows its name only once it is clear.
+                    b.name_at = b.born if b.origin is None else now
+                else:
+                    b.name_a = 0.0
             b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
             want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
@@ -1138,14 +1167,18 @@ class Familiars:
                     b.young.remove(y)
 
     def _on_loop(self, b, now, at=None):
-        """Whether its name would sit on the loop, or its body is behind the loop: then the name fades out. at is its
-        place now, when the caller has it."""
+        """Whether its name or its body would meet the loop or the "LAST ANSWER" hint, or its body is behind the loop:
+        then the name fades out. at is its place now, when the caller has it."""
         x, y, z, size = at = at or b.place(now)
-        lx, ly = 70.0, 32.0  # The loop's half extent, grains and all, about (0, loop_y).
+        lx, ly = LOOP_BOX
         top = y + b.low + NAME_GAP
-        name = abs(x) < lx + b.name_half and top < self.loop_y + ly and top + 14.0 * self.stage.name_scale > \
-            self.loop_y - ly
-        return name or self._behind(b, now, at)
+        r = reach(b.plan) * size
+        boxes = [(x - b.name_half, top, x + b.name_half, top + 14.0 * self.stage.name_scale), (x - r, y - r, x + r, y + r)]
+        keep = [(-lx, self.loop_y - ly, lx, self.loop_y + ly)]
+        if self.stage.hint:
+            hx, hy0, hy1 = self.stage.hint
+            keep.append((-hx, self.loop_y + hy0, hx, self.loop_y + hy1))
+        return any(_gap(a, k) < 0.0 for a in boxes for k in keep) or self._behind(b, now, at)
 
     def _behind(self, b, now, at=None):
         """Whether its body is behind the loop and meets it on screen."""
@@ -1535,9 +1568,11 @@ class Familiars:
             if b.last is None:
                 continue
             x, y, z, size, _ = b.last
-            # A body born from a send strand takes over its name there: the name reveals at the strand's end as the
-            # strand lands and rides under the body from the first frame, so it never stays behind at the strand.
-            reveal = now - b.born
+            # A body born from a send strand takes over its name: the name rides under the body from the first frame,
+            # held back while it or the body meets the loop or the hint, and reveals once it is clear.
+            if b.name_at is None:
+                continue
+            reveal = now - b.name_at
             a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
@@ -1629,11 +1664,16 @@ class Familiars:
         measure = self.measure_label
         joined = lambda ws: measure(" \u00b7 ".join(ws))
         while words:
-            # Its room on the far side first, then each break into two lines, then the full width slid inward.
-            for wide in [room] + [min(DETAIL_WIDE, max(joined(words[:i]), joined(words[i:])))
-                                  for i in range(1, len(words))] + [DETAIL_WIDE]:
-                lines = _wrap(words, max(1.0, wide), measure)
-                if len(lines) > 2:
+            # Its room on the far side first, then each break into two lines, then the full width slid inward: each
+            # width once, and none narrower than one that already ran past two lines.
+            fails = 0.0
+            for wide in dict.fromkeys([max(1.0, room)] + [min(DETAIL_WIDE, max(joined(words[:i]), joined(words[i:])))
+                                                          for i in range(1, len(words))] + [DETAIL_WIDE]):
+                if wide <= fails:
+                    continue
+                lines = _wrap(words, min(wide, 2.0 * edge), measure)
+                if lines is None:
+                    fails = max(fails, wide)
                     continue
                 placed, boxes = [], []
                 for k, line in enumerate(lines):
@@ -1664,18 +1704,26 @@ class Familiars:
 DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
 
 
-def _wrap(words, room, measure):
-    """The detail line's words in lines no wider than room, broken between its parts, or between the words of one
-    part that is too wide alone."""
+def _wrap(words, room, measure, most=2):
+    """The detail line's words in at most `most` lines no wider than room, broken between its parts, or between the
+    words of a part too wide alone; None as soon as another line would start. A word wider than room alone (a long path)
+    is cut at room, by letters, with no ellipsis: nothing runs past the margin."""
     lines, cur = [], ""
     for part in words:
         for i, w in enumerate([part] if measure(part) <= room else part.split(" ")):
+            if measure(w) > room:
+                lo, hi = 0, len(w)
+                while lo < hi:  # The longest start of the word that fits.
+                    mid = (lo + hi + 1) // 2
+                    lo, hi = (mid, hi) if measure(w[:mid]) <= room else (lo, mid - 1)
+                w = w[:lo]
             t = cur + (" " if i else " \u00b7 ") + w if cur else w
             if measure(t) <= room:
                 cur = t
             else:
-                if cur:
-                    lines.append(cur)
+                lines.append(cur)
+                if len(lines) >= most:
+                    return None
                 cur = w
     if cur:
         lines.append(cur)

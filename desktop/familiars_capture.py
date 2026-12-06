@@ -622,6 +622,43 @@ def room(n, seconds=8.0):
     return gaps
 
 
+def birth_flock(at=0.0):
+    """A body already seated on the main overlay's right, and a new one born at `at` from a strand that landed on
+    the right, whose seat is on the left: it has to go round the loop."""
+    flock = fm.Familiars(fm.OVERLAY)
+    flock.add("t0", "Tech", "opus", at - 30.0)
+    flock.spawn("t0", "t0c0", at - 25.0)
+    b = flock.add("t1", "Neon Review", "neon", at)
+    b.origin, b.back = (168.0, -4.0), (-1.0, 0.0)
+    return flock
+
+
+def birth_room(seconds=4.0):
+    """The least gap from the new body's grains to the loop's box over its birth (once it has gathered off the
+    strand), and the most its name shows while the name or the body meets the loop or the hint."""
+    flock = birth_flock()
+    lx, ly = fm.LOOP_BOX
+    hx, hy0, hy1 = fm.HINT_BOX
+    keep = ((-lx, -ly, lx, ly), (-hx, hy0, hx, hy1))
+    gap, leak = 1e9, 0.0
+    for f in range(-60, round(seconds * FPS)):
+        now = f / FPS
+        flock.step(now)
+        rows = flock.rows(now)
+        b = flock.bodies["t1"]
+        if now >= 1.0 and b.slot is not None:
+            for i in fm.slot_range(b.slot, len(b.grains)):
+                if rows[i * 11 + 2] > 0.02:
+                    gap = min(gap, fm._gap((rows[i * 11], rows[i * 11 + 1]) * 2, keep[0]))
+        x, y, _, size, _ = b.last
+        top = y + b.low + fm.NAME_GAP
+        r = fm.reach(b.plan) * size
+        if any(fm._gap(box, k) < 0.0 for box in ((x - b.name_half, top, x + b.name_half, top + 14.0),
+                                                 (x - r, y - r, x + r, y + r)) for k in keep):
+            leak = max([leak] + [a for name, _, _, a, _, _ in flock.names(now) if name == "Neon Review"])
+    return gap, leak
+
+
 def check(timed=True):
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or, when timed, the tick goes over budget."""
@@ -689,6 +726,10 @@ def check(timed=True):
         print(f"detail line on the {where}: {shown} lines shown; least room inside the 24 px margin, the "
               f"{fm.DETAIL_WIDE:.0f} px width and clear of the loop and hint {worst:.3f} px")
         ok &= worst >= -0.01 and shown > 0  # A line may touch its margin exactly.
+    gap, leak = birth_room()
+    print(f"birth round the loop: least gap from the new body to the loop's box {gap:.0f} px (20); its name shows "
+          f"{leak:.2f} at most while it meets the loop or the hint (0)")
+    ok &= gap >= 20.0 and leak <= 0.01
     for n in (1, 3, 6, 10):
         g = room(n)
         print(f"main overlay {n:2d} threads: least gap to the loop {g['loop']:.0f} px (20), to the hint {g['hint']:.0f} px "
