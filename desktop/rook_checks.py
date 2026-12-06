@@ -2384,6 +2384,7 @@ def check_agent():
                             relay.write_settings({"memory": "on"}, {})
                             c, on, _ = await start_session(kind)
                             assert on == default, (mode, kind)  # The setup turn holds a new id and folder each start.
+                            on_setup = json.dumps(c.check_setup)
                             relay.write_settings({"memory": "off"}, {})
                             c, off, _ = await start_session(kind)
                             off_setup = json.dumps(c.check_setup)
@@ -2392,13 +2393,14 @@ def check_agent():
                                      "Your memory folder is" if mode == "own" else "Your memory is the agent memory folder"]
                             lines += ["machine: oak"] if kind != "claude" else []  # Claude Code runs its own hook.
                             for line in lines:
-                                assert line in on + default_setup and line not in off + off_setup, (mode, kind, line)
+                                assert line in default + default_setup and line in on + on_setup, (mode, kind, line)
+                                assert line not in off + off_setup, (mode, kind, line)
                             assert "It is your memory of that conversation. Old screenshots are not kept.\n\n" in off, kind
                 finally:
                     relay.settings.CONFIG = relay.CONFIG = old_cfg
                     (agents / "hooks/memory-context.sh").unlink(missing_ok=True)
-                    if made_agents:
-                        shutil.rmtree(agents)
+                    if made_agents:  # Not there yet when an own mode assert failed.
+                        shutil.rmtree(agents, ignore_errors=True)
                 # The setup turn carries the delegate skill as each agent reads its own rendered copy, and the person's
                 # workspace skill, both with no frontmatter. No tool call loads them.
                 def strings(value):

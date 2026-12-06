@@ -773,8 +773,8 @@ def settings_command(argv):
             utter("Saved memory = on. relay.py remember, recall.py search and Rook's own dream work again at once. "
                   "Rook's memory lines and index come back at its next start.")
         elif value == "on":
-            utter("Saved memory = on. recall.py search works again at once. Rook's memory lines come back at its "
-                  "next start.")
+            utter("Saved memory = on. recall.py search works again at once. Rook's memory lines and session start "
+                  "hook come back at its next start.")
         elif not shared:
             utter("Saved memory = off. relay.py remember, recall.py search and Rook's nightly dream stop at once. "
                   "From Rook's next start, Rook loads no memory index and has no memory lines in its prompt. Your "

@@ -1147,12 +1147,15 @@ def check_settings():
             (shared_home / ".agents/hooks").mkdir(parents=True)
             (shared_home / ".agents/hooks/memory-context.sh").write_text("")
             told = run_cli("set", "memory", "off", HOME=str(shared_home)).stdout
-            assert told.startswith("Saved memory = off. recall.py search stops at once. From Rook's next start, ") \
-                and "Claude Code still runs your own session start hook" in told and "remember and" not in told \
-                and "dream stop" not in told and "relay.py memory remove-shared" in told, told
+            assert told == ("Saved memory = off. recall.py search stops at once. From Rook's next start, Rook adds no "
+                            "memory lines to its prompt and runs no session start hook itself. Your notes and the "
+                            "journal stay as they are. The shared nightly dream still reads Rook's conversations into "
+                            "Rook's notes. Claude Code still runs your own session start hook, which loads the shared "
+                            "memory index and tells the agent how to save a note. relay.py memory remove-shared "
+                            "removes the shared memory system for every agent.\n"), told
             told = run_cli("set", "memory", "on", HOME=str(shared_home)).stdout
-            assert told == ("Saved memory = on. recall.py search works again at once. Rook's memory lines come back "
-                            "at its next start.\n"), told
+            assert told == ("Saved memory = on. recall.py search works again at once. Rook's memory lines and session "
+                            "start hook come back at its next start.\n"), told
             keys = run_cli("set", "talk_keys", "rightctrl, F15")
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
