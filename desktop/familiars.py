@@ -446,10 +446,81 @@ class Stage:
     orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
     every body and name stays 24 px inside; grains is the most grains a body takes."""
     def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
-                 grains=176, dim=1.0, names=True, stands=False):
+                 grains=176, dim=1.0, names=True, stands=False, rings=None):
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
         self.trace, self.tilt, self.warp, self.box, self.grains = trace, tilt, warp, box, grains
         self.dim, self.names, self.stands = dim, names, stands  # stands: bodies take STANDS' heights, not size.
+        self.rings, self._seats = rings, []  # rings: seats about the loop instead of an orbit (see seat()).
+        self._boxes, self._rows = [], []  # The seats' boxes so far: bodies and names, and asking rows.
+
+    def seat(self, k):
+        """The k-th seat (x, y) about the loop's centre on a ring stage. Rings fill inside out: (radius, seats) each,
+        the last holding the rest, and each opens only when the one inside is full. Seats alternate right and left; each
+        takes the place nearest its ring's radius, highest first, where its body, young, asking row and name clear the
+        loop by LOOP_CLEAR, the hint by HINT_CLEAR, the window's edges and every earlier seat, so the near seats sit
+        beside the loop and the later ones further round below it. Seats never depend on how many are filled, so a
+        body keeps its seat as others come and go."""
+        while len(self._seats) <= k:
+            x, y = self._solve(len(self._seats))
+            self._seats += [(x, y), (-x, y)]  # Seats come in mirrored pairs: right, then left.
+        return self._seats[k]
+
+    def _solve(self, k):
+        hw, top, bottom = self.box
+        j = k
+        for r, (radius, seats) in enumerate(self.rings):
+            if seats is None or j < seats:
+                break
+            j -= seats
+        # Its own angle below the horizontal: the ring's seats pair up right and left, spread from beside the loop
+        # down; the first ring starts level with the loop, the outer rings half a step lower, between its seats.
+        pairs = (seats or 8) // 2
+        want = 90.0 * (j // 2 + (0.0 if r == 0 else 0.5)) / pairs
+        side = 1.0
+        tall = stands_px(k + 1)  # The body's height when this seat opens.
+        group, row = _group_box(tall, side)
+        low = group[3] + NAME_GAP + 10.0
+        best = None
+        for step in range(100):  # Out from the ring's radius, 4 px at a time, near its own angle.
+            r = radius + 4.0 * step
+            for turn in (0, 3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18, 21, -21):
+                if not 0.0 <= want + turn <= 90.0:
+                    continue
+                phi = math.radians(want + turn)
+                x = side * r * cos(phi)
+                y = max(LOOP_TOP - group[1], min(r * sin(phi), bottom - EDGE_CLEAR - low))
+                mine = [(x + group[0], y + group[1], x + group[2], y + group[3]),
+                        (x - NAME_ROOM, y + group[3], x + NAME_ROOM, y + low)]
+                mine += [(-x1, y0, -x0, y1) for x0, y0, x1, y1 in mine]  # And its mirror on the left.
+                # Its asking row runs out on the side away from the loop. Two rows may share room (two bodies
+                # seldom ask at once), but a row clears the loop, the hint, the edges and every body and name.
+                rbox = (x + row[0], y + row[1], x + row[2], y + row[3])
+                rows = [rbox, (-rbox[2], rbox[1], -rbox[0], rbox[3])]
+                if _apart(mine) and self._clear(mine, self._boxes + self._rows) and self._clear(rows, self._boxes):
+                    best = (x, y, mine, rows)
+                    break
+            if best:
+                break
+        if best is None:  # ponytail: past what the window holds (about 12 threads), a seat stacks on the last ring.
+            x, y = side * radius, radius
+            return x, min(y, bottom - EDGE_CLEAR - low)
+        self._boxes = self._boxes + best[2]
+        self._rows += best[3]
+        return best[0], best[1]
+
+    def _clear(self, mine, others):
+        hw, top, bottom = self.box
+        hx, hy0, hy1 = HINT_BOX
+        for x0, y0, x1, y1 in mine:
+            if x0 < -hw + EDGE_CLEAR or x1 > hw - EDGE_CLEAR or y0 < top + EDGE_CLEAR or y1 > bottom - EDGE_CLEAR:
+                return False
+            if _gap((x0, y0, x1, y1), (-hx, hy0, hx, hy1)) < HINT_CLEAR:
+                return False
+            if any(_gap((x0, y0, x1, y1), o) < 8.0 for o in others):
+                return False
+            if any(_gap((x0, y0, x1, y1), (lx, ly, lx, ly)) < LOOP_CLEAR for lx, ly in LOOP_OUTLINE):
+                return False
+        return True
 
     def at(self, th, spread=1.0):
         """Orbit place for angle th: x, y, and depth z (1 in front, below the loop; -1 behind, above it). spread
@@ -462,13 +533,14 @@ class Stage:
         return x, self.cy + y, cos(th)
 
 
-# The main overlay. Its window starts at the screen's top edge and the loop rests 62 to 72 px below it, so nothing sits
-# above the loop: a wide, flat orbit tilted 12 degrees, whose near arc swings beside and below the loop, clear under
-# the "LAST ANSWER" hint (HINT_BOX), and whose far arc passes behind the loop at the loop's own height, dimmed, its
-# name faded. A body stands at STANDS' share of the loop's height and a little under the loop's brightness, so the
-# loop stays the hero.
+# The main overlay. Its window (740 x 370) starts at the screen's top edge and the loop rests about 67 px below it, so
+# nothing sits above the loop. Few sit close and the rings widen with the count: four seats 110 px out (right, left,
+# below right, below left), then six at 190 px, then the rest at 270 px, each ring opening only when the one inside
+# is full, flattened downward to fit the window. A body stands at STANDS' share of the loop's height and a little
+# under the loop's brightness, so the loop stays the hero.
+RINGS = ((110.0, 4), (190.0, 6), (270.0, None))  # (radius, seats); the last ring holds the rest.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=160, box=(370.0, -47.0, 303.0), stands=True)
+                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS)
 # The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
 # 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
 # or below the loop, where the title block and the send fan live.
@@ -476,8 +548,48 @@ COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain
                   box=(385.0, -172.0, 188.0))
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness, with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-               grains=120, dim=0.6, names=False, box=(370.0, -47.0, 303.0), stands=True)
-HINT_BOX = (56.0, 38.0, 55.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, top and bottom.
+               grains=120, dim=0.6, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS)
+HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
+HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
+NAME_ROOM = 60.0  # Half the widest name a seat keeps room for.
+DRIFT = 2.0  # A seated body's slow drift about its seat, in px.
+LOOP_TOP = -26.0  # The loop's top, about its centre: nothing on a ring stage rises above it.
+LOOP_OUTLINE = [(60.0 * sin(TAU * i / 64), 52.0 * sin(TAU * i / 64) * cos(TAU * i / 64)) for i in range(64)]
+
+
+def _gap(a, b):
+    """The gap between two boxes (x0, y0, x1, y1): 0 or less when they meet."""
+    dx = max(a[0] - b[2], b[0] - a[2])
+    dy = max(a[1] - b[3], b[1] - a[3])
+    return math.hypot(max(dx, 0.0), max(dy, 0.0)) if dx > 0.0 or dy > 0.0 else min(dx, dy)
+
+
+def _apart(boxes):
+    """Whether a seat's boxes and its mirror's (the second half of the list) keep 8 px apart."""
+    half = len(boxes) // 2
+    return all(_gap(a, b) >= 8.0 for a in boxes[:half] for b in boxes[half:])
+
+
+def _group_box(tall, side):
+    """The boxes about a parent's centre that it with its young on their arc, and its asking row of three (on side),
+    can take for any family standing tall px, with DRIFT all round: ((x0, y0, x1, y1), row box)."""
+    x0 = y0 = rx = 1e9
+    x1 = y1 = ry = -1e9
+    for plan in PLANS:
+        hw, top, bottom, dcy, dr, height = extent(plan)
+        s = tall / height
+        dcy_, R, widest = young_arc(plan)
+        yr = YOUNG * max(hw, (bottom - top) / 2.0)
+        reach_x = R * sin(min(widest, math.pi / 2)) + yr
+        row = hw + (3.0 + 3.0 * 3.0) / s + 6.0 * YOUNG * hw  # Three young in a row, 3 px apart.
+        x0, x1 = min(x0, -reach_x * s), max(x1, reach_x * s)
+        rx, ry = min(rx, -row * s), max(ry, row * s)
+        y0 = min(y0, (dcy_ - R - yr) * s)
+        y1 = max(y1, bottom * s)
+    yr_ = YOUNG * max(extent(p)[0] for p in PLANS) * tall / min(extent(p)[5] for p in PLANS)
+    row = (0.0, -yr_, ry, yr_) if side > 0 else (rx, -yr_, 0.0, yr_)
+    return (x0 - DRIFT, y0 - DRIFT, x1 + DRIFT, y1 + DRIFT), tuple(v + d for v, d in zip(row, (-DRIFT, -DRIFT, DRIFT,
+                                                                                               DRIFT)))
 YOUNG = 0.45  # A young body's size against its parent's.
 NAME_GAP = 8.0  # A name's top below its parent body's bottom, in px.
 LOOP_H = 60.0  # The resting loop's height on the main overlay, in px.
@@ -563,6 +675,7 @@ class Body:
         self.phase = r.uniform(0, 40.0)
         self.rate = 1.0
         self.theta = seat  # Orbit angle now; it eases toward its seat as the set changes.
+        self.xy = self.xy_from = self.seat_k = None  # Its ring seat, where it left from, and the seat's number.
         self.seat = seat
         self.seat_from, self.seat_at = seat, born
         self.asking_at = self.answered_at = None
@@ -609,7 +722,15 @@ class Body:
     def place(self, now):
         """Screen centre (x, y) about the presence, depth z, and size in px per unit of its radius."""
         st = self.stage
-        ox, oy, oz = st.at(self.theta, self.spread)
+        if st.rings:  # Its ring seat, eased from the last one, with a slow drift of its own.
+            k = smoother((now - self.seat_at) / 2.6)
+            (fx, fy), (sx, sy) = self.xy_from or self.xy, self.xy
+            ph = self.phase
+            ox = fx + (sx - fx) * k + DRIFT * sin(0.13 * ph)
+            oy = fy + (sy - fy) * k + DRIFT * sin(0.17 * ph + 1.0)
+            oz = 1.0
+        else:
+            ox, oy, oz = st.at(self.theta, self.spread)
         t = now - self.born
         if self.origin is not None:
             glide = smoother((t - 0.95) / 1.75)
@@ -834,7 +955,7 @@ class Familiars:
         b.finish_at = at + (0.9 if live else 0.0)
         if b.asking_at is not None and b.answered_at is None:
             b.answered_at = at
-        x = self.stage.at(b.theta)[0]
+        x = b.last[0] if b.last else self.stage.at(b.theta)[0]
         for o in self.bodies.values():
             if o is not b and o.finish_at is None:
                 o.lean.append((b.finish_at + 0.4, x))
@@ -851,6 +972,28 @@ class Familiars:
     def _respace(self, now, without=None):
         """Seats evenly round the orbit, in arrival order; a new arrival takes the widest gap."""
         live = [self.bodies[t] for t in self.order if self.bodies[t].finish_at is None and self.bodies[t] is not without]
+        if self.stage.rings:
+            # A body keeps its seat. A new one takes the first free seat; when one frees, the outermost body glides
+            # in to fill it, so the rings stay filled from the inside out.
+            taken = {b.seat_k: b for b in live if b.seat_k is not None}
+            for b in live:
+                if b.seat_k is None:
+                    b.seat_k = next(i for i in range(len(live) + 1) if i not in taken)
+                    taken[b.seat_k] = b
+            while taken:
+                free = next(i for i in range(len(live) + 1) if i not in taken)
+                last = max(taken)
+                if free > last:
+                    break
+                b = taken.pop(last)
+                b.seat_k = free
+                taken[free] = b
+            for b in live:
+                seat = self.stage.seat(b.seat_k)
+                if b.xy != seat:
+                    b.xy_from = b.last[:2] if b.last else seat
+                    b.xy, b.seat_at = seat, now
+            return
         if len(live) <= 1:
             return
         base = live[0].theta

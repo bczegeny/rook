@@ -366,13 +366,7 @@ HINT = ("Last answer", 0.0, 41.0, 0.85, 9.0, "c")  # The hint the overlay letter
 def layout_still(n, out, stage=None):
     W, H = MAIN_W, MAIN_H
     cam = Camera(W, H, 1.0, W / 2, MAIN_LOOP)
-    bots = [("Tech", "opus"), ("Neon Review", "neon"), ("Feed", "sol"), ("Herdr Pane", "herdr"), ("Landing Page", "opus"),
-            ("Pi Agent", "pi"), ("Architect", "neon"), ("Voices", "sol"), ("Site", "opus"), ("Docs", "herdr")]
-    threads = [(f"t{k}",) + bots[k] for k in range(n)]
-    moons = {"t0": 3, "t2": 1, "t4": 2} if n >= 6 else {"t0": 2}
-    if n >= 10:
-        moons.update({"t7": 2, "t8": 1})
-    flock = orrery_flock(stage or fm.OVERLAY, threads, moons, asking=("t1",) if n >= 3 else (), measure=cam.measure)
+    flock = layout_flock(n, stage, cam.measure)
     sc = new_scene(W)
     t = 4.0
     for f in range(round(-8 * FPS), round(t * FPS)):
@@ -541,6 +535,60 @@ class Motion:
         return self.part[0] <= PART and self.step[0] <= MAX_DB
 
 
+LAYOUT = [("Tech", "opus"), ("Neon Review", "neon"), ("Feed", "sol"), ("Herdr Pane", "herdr"),
+          ("Landing Page", "opus"), ("Pi Agent", "pi"), ("Architect", "neon"), ("Voices", "sol"), ("Site", "opus"),
+          ("Docs", "herdr")]
+
+
+def layout_flock(n, stage=None, measure=None):
+    """n threads of LAYOUT on the main overlay (or stage), with young, and the second thread asking."""
+    threads = [(f"t{k}",) + LAYOUT[k] for k in range(n)]
+    moons = {"t0": 3, "t2": 1, "t4": 2} if n >= 6 else {"t0": 2}
+    if n >= 10:
+        moons.update({"t7": 2, "t8": 1})
+    return orrery_flock(stage or fm.OVERLAY, threads, moons, asking=("t1",) if n >= 3 else (), measure=measure)
+
+
+def room(n, seconds=8.0):
+    """The least gaps over a run of n threads on the main overlay, every frame, from any body or young grain (and any
+    name) to the loop's outline, to the "LAST ANSWER" hint, and above the loop's top; and any two names that meet.
+    Names are measured at 10 px a letter, a little wider than the Filament caps."""
+    flock = layout_flock(n)
+    for tid in ("t3", "t6"):  # More asking rows, on both sides.
+        if tid in flock.bodies:
+            flock.ask(tid, 1.0)
+    gaps = {"loop": 1e9, "hint": 1e9, "above": 1e9, "names": 1e9, "edge": 1e9}
+    hx, hy0, hy1 = fm.HINT_BOX
+    hint = (-hx, hy0, hx, hy1)
+    for f in range(-120, round(seconds * FPS)):
+        now = f / FPS
+        flock.step(now)
+        rows = flock.rows(now)
+        if f < 0:
+            continue
+        slots = []
+        for b in flock.bodies.values():
+            slots += [i for s_, n_ in ((b.slot, len(b.grains)),) + tuple((y.slot, len(y.grains)) for y in b.young
+                                                                       if y.slot is not None) for i in
+                      fm.slot_range(s_, n_)]
+        for i in slots:
+            x, y, a = rows[i * 11], rows[i * 11 + 1], rows[i * 11 + 2]
+            if a < 0.02:
+                continue
+            gaps["loop"] = min(gaps["loop"], min(math.hypot(x - lx, y - ly) for lx, ly in fm.LOOP_OUTLINE[::2]))
+            gaps["hint"] = min(gaps["hint"], fm._gap((x, y, x, y), hint))
+            gaps["above"] = min(gaps["above"], y - fm.LOOP_TOP)
+        boxes = []
+        for name, x, top, a, _, _ in flock.names(now):
+            w = 5.0 * len(name)
+            box = (x - w, top, x + w, top + 8.0)
+            gaps["hint"] = min(gaps["hint"], fm._gap(box, hint))
+            gaps["names"] = min([gaps["names"]] + [fm._gap(box, o) for o in boxes])
+            gaps["edge"] = min(gaps["edge"], 370.0 - abs(x) - w, 303.0 - top - 8.0)
+            boxes.append(box)
+    return gaps
+
+
 def check():
     """The motion limits over the whole life script and the orrery, and the flights tick at 0, 3, 6 and 10 threads.
     Exits non-zero if a limit is broken or the tick goes over budget."""
@@ -578,6 +626,12 @@ def check():
     print(f"families: {len(kinds) - len(wrong)} of {len(kinds)} agent and model pairs right" +
           (f"; wrong: {wrong}" if wrong else ""))
     ok &= not wrong
+    for n in (1, 3, 6, 10):
+        g = room(n)
+        print(f"main overlay {n:2d} threads: least gap to the loop {g['loop']:.0f} px (20), to the hint {g['hint']:.0f} px "
+              f"(16), below the loop's top {g['above']:.0f} px (0), between names {f"{g['names']:.0f} px" if g['names'] < 1e8 else "(one name)"}, to the window's "
+              f"edge {g['edge']:.0f} px")
+        ok &= g["loop"] >= 20.0 and g["hint"] >= 16.0 and g["above"] >= 0.0 and g["names"] > 0.0 and g["edge"] > 0.0
     fams = ["opus", "neon", "sol", "herdr", "pi"]
     for stage, n in ((fm.OVERLAY, 0), (fm.OVERLAY, 3), (fm.OVERLAY, 6), (fm.OVERLAY, 10), (fm.COMPANION, 10),
                      (fm.ALWAYS, 10)):
@@ -643,7 +697,7 @@ if __name__ == "__main__":
                     img, _ = family_still(fam, out, scale=scale, ask=ask, moons=int(os.environ.get("FAM_MOONS", "2")))
                     img.write_to_png(os.path.join(out, f"fam-{fam}{'-ask' if ask else ''}-{scale:g}x.png"))
         elif mode == "layout":
-            for n in (3, 6, 10):
+            for n in (1, 3, 6, 10):
                 img, flock = layout_still(n, out)
                 img.write_to_png(os.path.join(out, f"layout-{n}.png"))
                 print(n, "threads:", flock.pool.total(), "grains in use")
