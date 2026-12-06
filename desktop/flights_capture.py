@@ -1001,6 +1001,14 @@ def check_name_cut():
     got = Gdk.TextureDownloader.new(texture).download_bytes()[0].get_data()
     worst = max(abs(got[y * got_stride + i] - data[y * stride + i]) for y in range(h) for i in range(4 * w) if i % 4 != 3)
     assert worst <= 24 and max(data) > 0, f"a revealing cut name: Cairo and GSK differ by {worst}"
+    # Hovered, the cut name goes out and its detail, which starts with the whole name, takes its place: drawn once.
+    point(sc, clock.t, tid=flight(0)["id"])
+    run(0.6)
+    labels = [s for s in fl.spots if s[7] == "label"]
+    assert not [s for s in fl.spots if s[7] == "name" and s[0] == cut_spot[0]], "the cut name is not drawn"
+    assert " ".join(s[0] for s in labels).startswith(ov._cased(long, "label")), "the detail starts with the whole name"
+    top = [fl.corner(fl.geometry(s[0], s[6], s[7]), s[1], s[2], s[5])[1] for s in (labels[0], cut_spot)]
+    assert abs(top[0] - top[1]) < 2.0 and ov._cased(short, "name") in [s[0] for s in fl.spots], "in its place"
     sc, clock, run = live(range(500))
     opened(sc, clock, run)
     assert sc.flights is not None and not sc.flights_faulted and len(sc.flights.flock.bodies) == 500, "500 threads"
