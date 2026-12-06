@@ -79,7 +79,7 @@ Edit your personality file to change how Rook talks. You can also tell Rook, suc
 
 ## Contributing
 
-Run `scripts/release-checks` before you send a change.
+For a change, run the named checks for the code you touched: `scripts/release-checks <name>`. Before a release, run the full `scripts/release-checks`. It must finish in under 2 minutes.
 
 ## Plugins in development
 

@@ -5371,7 +5371,7 @@ def check_speech():
             relay.CONFIG.unlink(missing_ok=True)
 
         # 16b. Key clicks in the listen window: a short spike never counts as speech and never breaks quiet.
-        async def listen_window(level_at, end_after=None):
+        async def listen_window(level_at, end_after=None, pause=None):
             c, _, rows, _, _, _, _ = make_companion()
             shots = []
 
@@ -5400,9 +5400,12 @@ def check_speech():
 
             feeder = asyncio.create_task(feed())
             ender = c.loop.call_later(end_after, c.end_listen_after) if end_after else None
+            real_pause = LISTEN_AFTER_PAUSE_SECONDS
+            globals()["LISTEN_AFTER_PAUSE_SECONDS"] = pause or real_pause
             try:
                 await Companion.listen_after(c)
             finally:
+                globals()["LISTEN_AFTER_PAUSE_SECONDS"] = real_pause
                 feeder.cancel()
                 if ender:
                     ender.cancel()
@@ -5411,12 +5414,13 @@ def check_speech():
         def typing(t):  # A 30 ms click every 300 ms, so one poll at most sees each.
             return 0.02 if t % 0.3 < 0.03 else 0.002
 
-        # Speech for 0.6 s, then typing: the pause still ends the window 4.5 s after the speech.
-        row, heard, _ = await listen_window(lambda t: 0.03 if t < 0.6 else typing(t))
-        assert heard and row["ended"] == "pause" and 4.9 <= row["seconds"] <= 5.6, row
-        # A sustained 0.02 for 200 ms is speech: it resets quiet, so the pause ends 4.5 s after it.
-        row, heard, _ = await listen_window(lambda t: 0.03 if t < 0.6 else 0.02 if 2.0 <= t < 2.2 else 0.002)
-        assert heard and row["ended"] == "pause" and 6.5 <= row["seconds"] <= 7.2, row
+        # The pause-ended windows below use a 2 s pause in place of 4.5 s, to keep the check short.
+        # Speech for 0.6 s, then typing: the pause still ends the window 2 s after the speech.
+        row, heard, _ = await listen_window(lambda t: 0.03 if t < 0.6 else typing(t), pause=2.0)
+        assert heard and row["ended"] == "pause" and 2.4 <= row["seconds"] <= 3.1, row
+        # A sustained 0.02 for 200 ms is speech: it resets quiet, so the pause ends 2 s after it, not at 2.6 s.
+        row, heard, _ = await listen_window(lambda t: 0.03 if t < 0.6 else 0.02 if 2.0 <= t < 2.2 else 0.002, pause=2.0)
+        assert heard and row["ended"] == "pause" and 4.0 <= row["seconds"] <= 4.7, row
         # Clicks before any speech: nothing is heard and no screenshot is taken.
         row, heard, shots = await listen_window(typing, end_after=1.5)
         assert not heard and not shots and row["outcome"] == "cancelled", (row, heard, shots)
@@ -5458,7 +5462,7 @@ def check_speech():
                     )
 
             async def smart_turn_window(level_at, detector, smart_turn="on", threshold=None,
-                                        on_began=None, audio_chunks=None, tail_text=None):
+                                        on_began=None, audio_chunks=None, tail_text=None, pause=None):
                 relay.CONFIG.parent.mkdir(parents=True, exist_ok=True)
                 cfg = {"smart_turn": smart_turn}
                 if threshold is not None:
@@ -5503,17 +5507,20 @@ def check_speech():
                         await asyncio.sleep(0.01)
 
                 feeder = asyncio.create_task(feed())
+                real_pause = LISTEN_AFTER_PAUSE_SECONDS
+                globals()["LISTEN_AFTER_PAUSE_SECONDS"] = pause or real_pause
                 try:
                     await Companion.listen_after(c)
                 finally:
+                    globals()["LISTEN_AFTER_PAUSE_SECONDS"] = real_pause
                     feeder.cancel()
                     relay.CONFIG.unlink(missing_ok=True)
                 return [f for ev, f in rows if ev == "listen_after"][-1], began
 
-            # 16c-1. smart_turn off (default) -> waits full 4.5s pause, unloads stale detector, calls == 0.
+            # 16c-1. smart_turn off (default) -> waits the full pause (2 s here), unloads stale detector, calls == 0.
             det_off = FakeSmartTurnDetector([0.99])
-            row, _ = await smart_turn_window(lambda t: 0.03 if t < 0.6 else 0.002, det_off, smart_turn="off")
-            assert det_off.calls == 0 and det_off.unloads == 1 and row["ended"] == "pause" and 4.9 <= row["seconds"] <= 5.6, (det_off.calls, row)
+            row, _ = await smart_turn_window(lambda t: 0.03 if t < 0.6 else 0.002, det_off, smart_turn="off", pause=2.0)
+            assert det_off.calls == 0 and det_off.unloads == 1 and row["ended"] == "pause" and 2.4 <= row["seconds"] <= 3.1, (det_off.calls, row)
             assert row["smart_turn"] == "off" and "smart_turn_p" not in row and "smart_turn_ms" not in row, row
 
             # 16c-2. smart_turn on + complete (p=0.92) -> waits SMART_TURN_PAUSE_SECONDS then ends early (< 2.1s).
@@ -5522,10 +5529,10 @@ def check_speech():
             assert det_done.calls == 1 and row["ended"] == "turn_complete" and 1.5 <= row["seconds"] < 2.1, (det_done.calls, row)
             assert row["smart_turn"] == "on" and row["smart_turn_p"] == 0.92 and "smart_turn_ms" in row, row
 
-            # 16c-3. smart_turn on + incomplete (p=0.12) -> once-per-pause (calls == 1), falls back at 4.5s.
+            # 16c-3. smart_turn on + incomplete (p=0.12) -> once-per-pause (calls == 1), falls back at the pause (2 s here).
             det_hold = FakeSmartTurnDetector([0.12])
-            row, _ = await smart_turn_window(lambda t: 0.03 if t < 0.6 else 0.002, det_hold, smart_turn="on")
-            assert det_hold.calls == 1 and row["ended"] == "pause" and 4.9 <= row["seconds"] <= 5.6, (det_hold.calls, row)
+            row, _ = await smart_turn_window(lambda t: 0.03 if t < 0.6 else 0.002, det_hold, smart_turn="on", pause=2.0)
+            assert det_hold.calls == 1 and row["ended"] == "pause" and 2.4 <= row["seconds"] <= 3.1, (det_hold.calls, row)
             assert row["smart_turn_p"] == 0.12, row
 
             # 16c-3b. Coin-flip mid-clause pause (p=0.51) at default SMART_TURN_THRESHOLD (0.75) holds instead
@@ -5643,21 +5650,22 @@ def check_speech():
             )
 
             # 16c-6b. A long request: past SMART_TURN_SPEECH_SECONDS of speech (1 s here, to keep the check short)
-            # Smart Turn never runs, so a finished sentence and a 1 s thinking pause do not send it. The 4.5 s pause does.
+            # Smart Turn never runs, so a finished sentence and a 1 s thinking pause do not send it. The pause (2 s here) does.
             det_long = FakeSmartTurnDetector([0.95])
             globals()["SMART_TURN_SPEECH_SECONDS"] = 1
             try:
-                row, _ = await smart_turn_window(lambda t: 0.03 if t < 1.5 else 0.002, det_long, smart_turn="on")
+                row, _ = await smart_turn_window(lambda t: 0.03 if t < 1.5 else 0.002, det_long, smart_turn="on", pause=2.0)
             finally:
                 globals()["SMART_TURN_SPEECH_SECONDS"] = 15
-            assert det_long.calls == 0 and row["ended"] == "pause" and 5.8 <= row["seconds"] <= 6.5, (det_long.calls, row)
+            assert det_long.calls == 0 and row["ended"] == "pause" and 3.3 <= row["seconds"] <= 4.0, (det_long.calls, row)
 
             # 16c-6c. The 2026-11-26 13:38 cut: Smart Turn said 0.9108 after a 7 s request that stopped on "like".
-            # A transcript ending on a hanging word holds the window to the 4.5 s pause.
+            # A transcript ending on a hanging word holds the window to the pause (2 s here).
             det_mid = FakeSmartTurnDetector([0.9108])
-            row, _ = await smart_turn_window(lambda t: 0.03 if t < 0.6 else 0.002, det_mid, smart_turn="on",
+            row, _ = await smart_turn_window(lambda t: 0.03 if t < 0.6 else 0.002, det_mid, smart_turn="on", pause=2.0,
                                              tail_text="sure, but we have to tell them like you know, m most of your key like")
             assert det_mid.calls == 1 and row["ended"] == "pause" and row["smart_turn_p"] == 0.9108, (det_mid.calls, row)
+            assert 2.4 <= row["seconds"] <= 3.1, row
             assert not any(turn_end.ends_mid_thought(t) for t in (
                 "I'd like to see it.", "Is this on Omarchy or on Mac?", "make sure that everything's taken care of.",
                 "Come on line, and I can't hear you either, and I like to.")), "real ends must still send"
@@ -5748,7 +5756,7 @@ def check_speech():
             written = "Nginx is lyeve."
             sp, _, _, resp = await stream_answer(written, [written])
             assert [m["text"] for _, m in sp] == [written] and resp["spoken"] == written, (sp, resp)
-            assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lyeve."
+            assert speech.respell(sp[0][1]["text"], "medium") == "Engine x is lie've."
         finally:
             speech.PRONUNCIATIONS.unlink()
         # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.

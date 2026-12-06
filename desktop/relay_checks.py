@@ -7,6 +7,78 @@ Imported on its own, as the state-paths scan does, this file only defines its fu
 """
 
 
+def run_relay(args, env, input=None, child_setup=None):
+    """Run `python3 relay.py ARGS` with env and input, and return a CompletedProcess with text output.
+
+    A fresh interpreter takes about 0.3 s to start and import relay.py, and the checks make hundreds of calls.
+    So on POSIX this forks the checking process, which has relay.py loaded already, and runs main() in the child.
+    The child takes the given environment, argv and standard streams, and re-reads the few constants that
+    modules read from the environment at import. child_setup undoes the caller's own patches of relay globals.
+    ROOK_CHECK_SUBPROCESS=1 starts a real interpreter for every call, to compare the two ways.
+    The calls fork while a check's stand-in socket server thread runs. Those threads hold no lock the child needs.
+    """
+    import tempfile
+    import traceback
+    import warnings
+    cmd = [sys.executable, str(SCRIPT), *args]
+    if not hasattr(os, "fork") or os.environ.get("ROOK_CHECK_SUBPROCESS") == "1":
+        return subprocess.run(cmd, input=input, text=True, capture_output=True, env=env)
+    with tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        given.write((input or "").encode())
+        given.seek(0)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # Python warns on any fork while a thread runs.
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                for fd, file in ((0, given), (1, out), (2, err)):
+                    os.dup2(file.fileno(), fd)
+                sys.stdin = open(0, closefd=False)
+                sys.stdout = open(1, "w", closefd=False)
+                sys.stderr = open(2, "w", errors="backslashreplace", closefd=False)
+                if env is not None:
+                    os.environ.clear()
+                    os.environ.update(env)
+                sys.argv = [str(SCRIPT), *args]
+                # ponytail: these are every module-level environment read and once-per-process cache in the modules
+                # relay.py loads at start. A new one must join this list, or forked calls keep the checking process's.
+                settings._OWNER.clear()
+                globals()["_LIGHT_DUSTS_CACHE"] = settings._LIGHT_DUSTS_CACHE = None
+                watch._MACHINES_WARNING = watch._LAST_MACHINES_ERROR = None
+                globals()["SYSTEMCTL"] = os.environ.get("SYSTEMCTL", "systemctl")
+                url = os.environ.get("ROOK_MEDIUM_VOICE_URL", "").strip().rstrip("/")
+                globals()["MEDIUM_VOICE_URL"] = settings.MEDIUM_VOICE_URL = url
+                desk.LAUNCHD_LABEL = os.environ.get("ROOK_LAUNCHD_LABEL", "com.rook.companion")
+                update_check.PUBLIC = os.environ.get("ROOK_PUBLIC_SOURCE") or "https://github.com/topmass/rook.git"
+                if child_setup:
+                    child_setup()
+                main()
+                code = 0
+            except SystemExit as stop:
+                if stop.code is None or isinstance(stop.code, int):
+                    code = stop.code or 0
+                else:
+                    print(stop.code, file=sys.stderr)
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                finally:
+                    os._exit(code)
+        status = os.waitpid(pid, 0)[1]
+        out.seek(0)
+        err.seek(0)
+
+        def text(file):
+            return file.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        return subprocess.CompletedProcess(cmd, os.waitstatus_to_exitcode(status), text(out), text(err))
+
+
 def check_settings():
     """Self-check point conversions, round trips, friendly names, previous, and refusals on scratch folders."""
     import tempfile
@@ -163,7 +235,7 @@ def check_settings():
                        XDG_CACHE_HOME=str(base / "cache"), ROOK_NO_MODEL_DOWNLOAD="1", **extra)
             if med_url is not None:
                 env["ROOK_MEDIUM_VOICE_URL"] = med_url  # Never nimbus-pc.
-            return subprocess.run([sys.executable, str(SCRIPT), *args], text=True, capture_output=True, env=env)
+            return run_relay(args, env)
 
         got = run_cli("get")
         assert got.returncode == 0, got.stderr
@@ -347,11 +419,14 @@ def check_settings():
         # A sense spelling maps back to one word on screen: its own word, or another entry's spelling or word, is refused.
         before_senses = (cfg_home / "rook/pronunciations.json").read_text()
         for spelling, why in (("Tear", "is the word itself"), ("lyve", 'is already the spelling of "live"'),
+                              ("Lie\u2019ve", 'is already the spelling of "live"'),
                               ("live", "is already a word with its own spelling")):
             refused = run_cli("pronounce", "sense", "add", "tear", spelling, "the noun for a drop from the eye")
             assert refused.returncode and why in refused.stderr, (spelling, refused.stdout, refused.stderr)
         refused = run_cli("pronounce", "sense", "add", "LYVE", "lahyve", "the adjective")
         assert refused.returncode and '"LYVE" is already the spelling of "live"' in refused.stderr, refused.stderr
+        refused = run_cli("pronounce", "sense", "add", "Lie’ve", "lahyve", "the adjective")
+        assert refused.returncode and 'is already the spelling of "live"' in refused.stderr, refused.stderr
         assert (cfg_home / "rook/pronunciations.json").read_text() == before_senses
         # An add replaces the word in every case form, and stores its spelling in lowercase.
         (cfg_home / "rook/pronunciations.json").write_text(json.dumps({"senses": {"small": {
@@ -2435,6 +2510,12 @@ def check():
         parses.append(1)
         return real_parse(source, *args, **kwargs)
 
+    def fresh():
+        """In a forked relay.py call, undo this check's patches, as a fresh interpreter never has them."""
+        global INBOX, OVERLAY
+        INBOX, ast.parse = real_inbox, real_parse
+        OVERLAY = settings.OVERLAY = real_overlay
+
     def run_cli(state_dir, args, stdin_text="", path_prefix=None, cfg_dir=None):
         env = {k: v for k, v in os.environ.items() if k != "T3CODE_THREAD_ID"}
         env.update(XDG_STATE_HOME=str(state_dir), ROOK_AGENT="1", XDG_RUNTIME_DIR=str(iso / "run"),
@@ -2442,8 +2523,7 @@ def check():
                    XDG_DATA_HOME=str(iso / "data"), XDG_CACHE_HOME=str(iso / "cache"))
         if path_prefix is not None:
             env["PATH"] = f"{path_prefix}:{env.get('PATH', '')}"
-        return subprocess.run([sys.executable, str(SCRIPT), *args], input=stdin_text, text=True,
-                              capture_output=True, env=env)
+        return run_relay(args, env, stdin_text, fresh)
 
     def strip_times(entry):
         return {k: v for k, v in entry.items() if k not in ("made", "changed")}
@@ -2463,7 +2543,7 @@ def check():
             env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT")}
             env.update(caller, XDG_RUNTIME_DIR=str(iso / "run"))
             for args in (["surface", "type", "hi"], ["surface", "note", "hi"], ["surface", "window"]):
-                done = subprocess.run([sys.executable, str(SCRIPT), *args], text=True, capture_output=True, env=env)
+                done = run_relay(args, env, child_setup=fresh)
                 answer = json.loads(done.stdout)
                 assert done.returncode == 1 and answer["ok"] is False and want in answer["error"], (caller, args, done)
             assert len(trap_hits) == hits, "a surface call reached the caller's Rook"
@@ -2686,8 +2766,7 @@ def check():
                 env = {k: v for k, v in os.environ.items() if k != "ROOK_AGENT"}
                 env.update(XDG_STATE_HOME=str(named_state), T3CODE_THREAD_ID=test_fable, XDG_RUNTIME_DIR=str(iso / "run"),
                            XDG_CONFIG_HOME=str(test_cfg), XDG_DATA_HOME=str(iso / "data"), XDG_CACHE_HOME=str(iso / "cache"))
-                return subprocess.run([sys.executable, str(SCRIPT), "work", "update", *args], text=True,
-                                      capture_output=True, env=env)
+                return run_relay(["work", "update", *args], env, child_setup=fresh)
             with work.changing(named_state / "rook/work.json") as data:
                 work.add(data, {"wish": "tune the dust", "name": "dust tune", "project": "rook", "thread": test_fable},
                          "rook", time.time())
@@ -2822,7 +2901,7 @@ def check():
                 assert env["ROOK_DREAM_COMMAND"].startswith(sys.executable), env["ROOK_DREAM_COMMAND"]
                 if rook_agent:
                     env["ROOK_AGENT"] = "1"
-                return subprocess.run([sys.executable, str(SCRIPT), *args], text=True, capture_output=True, env=env)
+                return run_relay(args, env, child_setup=fresh)
 
             try:
                 # Older companion without the restart verb: restart, reload overlay, and daily-restart fall back to idle.
@@ -3069,8 +3148,7 @@ def check():
         ast.parse = real_parse
         OVERLAY = settings.OVERLAY = real_overlay
         _LIGHT_DUSTS_CACHE = settings._LIGHT_DUSTS_CACHE = real_cache
-    check_settings()
-    print("Relay cache and handoff: all checks passed.")
+    print("Relay cache and handoff: all checks passed. relay-settings runs check_settings() on its own.")
 
 
 def check_memory():

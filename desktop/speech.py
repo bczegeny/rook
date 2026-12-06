@@ -178,11 +178,12 @@ MEDIUM_WORDS = {"rook": "rookk"}
 # Both voices read "live" as the verb in most adjective uses.
 # On Qwen3-TTS, "lyve" came back as "leave" in 1 of 12 probes. A recogniser cannot hear the vowel, so the owner picks
 # the medium spelling by ear: on 2026-12-02 he heard "lighve" said as "leave", and of "laive", "lyeve" and "lahyve",
-# "lyeve" sounded right.
+# "lyeve" sounded right. On 2026-12-06 the owner heard "lyeve" said as "leave" at times, on both medium voices, so it
+# was retired. "lie've" sounded right in all 20 test sentences, and "I live here" still sounded natural beside it.
 LIVE_SENSE = 'the adjective, as in "it is live" or "a live demo"'
-SENSES = {"small": {"live": ("lyve", LIVE_SENSE)}, "medium": {"live": ("lyeve", LIVE_SENSE)}}
+SENSES = {"small": {"live": ("lyve", LIVE_SENSE)}, "medium": {"live": ("lie've", LIVE_SENSE)}}
 # Spellings no longer in SENSES, with their word, so text written with one still reads and sounds right.
-RETIRED_SPELLINGS = {"lighve": "live"}
+RETIRED_SPELLINGS = {"lighve": "live", "lyeve": "live"}
 # The owner's own respellings, for speech only: {"words": {WORD: SPELLING}, "small": {...}, "medium": {...}}.
 # An engine's entries win over "words". A missing or broken file gives no entries.
 # "senses": {"small"|"medium": {WORD: {"spelling": SPELLING, "sense": SENSE}}} holds the owner's own SENSES entries.
@@ -230,11 +231,12 @@ def read_pronunciations(path=None):
         return {}
     if not isinstance(data, dict):
         return {}
-    groups = {group: {w.strip(): s.strip() for w, s in entries.items()
+    groups = {group: {w.strip(): s.strip().replace("’", "'") for w, s in entries.items()
                       if isinstance(w, str) and isinstance(s, str) and w.strip() and s.strip()}
               for group, entries in data.items() if group in ("words", "small", "medium") and isinstance(entries, dict)}
     senses = data.get("senses") if isinstance(data.get("senses"), dict) else {}
-    senses = {name: {w.strip(): (e["spelling"].strip().lower(), e["sense"].strip()) for w, e in entries.items()
+    senses = {name: {w.strip(): (e["spelling"].strip().lower().replace("\u2019", "'"), e["sense"].strip())
+                     for w, e in entries.items()
                      if isinstance(w, str) and w.strip() and isinstance(e, dict)
                      and all(isinstance(e.get(k), str) and e[k].strip() for k in ("spelling", "sense"))}
               for name, entries in senses.items() if name in ("small", "medium") and isinstance(entries, dict)}
@@ -245,8 +247,11 @@ def read_pronunciations(path=None):
 
 def word_pattern(word):
     """A whole-word pattern for word. A word with a capital letter matches that case only. A lowercase word matches any
-    case."""
-    return re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", 0 if word != word.lower() else re.IGNORECASE)
+    case. An apostrophe matches a straight or a typographic one, as in "lie've" and "lie\u2019ve". A word joined to
+    another by an apostrophe, as "lie" or "ve" in "lie've", is not whole, but a possessive "'s" may follow it."""
+    escaped = re.escape(word.replace("\u2019", "'")).replace("'", "['\u2019]")
+    return re.compile(rf"(?<!\w)(?<!\w['\u2019]){escaped}(?!\w)(?!['\u2019](?![sS](?!\w))\w)",
+                      0 if word != word.lower() else re.IGNORECASE)
 
 
 def cased(found, spelling):
@@ -884,7 +889,7 @@ def check_words():
     end = " Everywhere else, write the real word. Never mention or explain these spellings.\n\n"
     live = 'only as the adjective, as in "it is live" or "a live demo".'
     assert sense_section("small") == lead + f'Write "lyve" for "live" {live}' + end, sense_section("small")
-    assert sense_section("medium") == lead + f'Write "lyeve" for "live" {live}' + end, sense_section("medium")
+    assert sense_section("medium") == lead + f"Write \"lie've\" for \"live\" {live}" + end, sense_section("medium")
     assert respell("Best BiS in WoW: Forever and WoW.") == "Best biss in Wow Forever and Wow."
     assert respell("WOW and WoW's bags.") == "Wow and Wow's bags."
     # Every spelling of WoW Friend (plain, possessive, plural) reaches speech as "wow friend(s)".
@@ -998,13 +1003,13 @@ def check_words():
             assert b"".join(gen(raw, threading.Event(), {"voice": "Miles"})) and small_seen[-1] == want, small_seen[-1]
         # Rook writes the sense spelling, and the plain word reaches the voice as it is.
         assert b"".join(gen("It is lighve now, where I live.", threading.Event()))
-        assert med_seen[-1] == "It is lyeve now, where I live.", med_seen[-1]  # A retired spelling becomes today's.
+        assert med_seen[-1] == "It is lie've now, where I live.", med_seen[-1]  # A retired spelling becomes today's.
         # The owner's pronunciations reach the voice text only. The caller's text, which captions and logs show,
         # stays as written. An engine's own entry wins over a shared one.
         PRONUNCIATIONS.write_text(json.dumps({"words": {"nginx": "engine x", "Nginx Plus": "engine x plus"},
                                               "medium": {"nginx": "engine ex"}}))
         caption = "Nginx is lighve on nginx."
-        assert b"".join(gen(caption, threading.Event())) and med_seen[-1] == "Engine ex is lyeve on engine ex."
+        assert b"".join(gen(caption, threading.Event())) and med_seen[-1] == "Engine ex is lie've on engine ex."
         assert b"".join(gen(caption, threading.Event(), {"voice": "Miles"})) and \
             small_seen[-1] == "Engine x is lyve on engine x.", small_seen[-1]
         assert caption == "Nginx is lighve on nginx." and respell("Nginx Plus", "small") == "Engine x plus"
@@ -1106,10 +1111,17 @@ def check_words():
     assert respell(whole) == respell(whole, "medium") == whole, respell(whole)
     # At the voice, a sense spelling of either engine becomes the speaking engine's, whole words only, capital carried.
     assert respell("Lighve, lyve and LIGHVE, not lighvely.") == "Lyve, lyve and Lyve, not lighvely."
-    assert respell("Lyve, lighve, lyeve.", "medium") == "Lyeve, lyeve, lyeve."
+    assert respell("Lyve, lighve, lyeve.", "medium") == "Lie've, lie've, lie've."
+    assert respell("Lie've, LIE'VE, lie\u2019ve, lyeve and I live here.") == "Lyve, Lyve, lyve, lyve and I live here."
+    # The medium spelling holds an apostrophe. A typographic one matches too, and the voice gets the straight one.
+    # Other words around an apostrophe stay as they are: "I've", "lie", "lied", "lie's", "lives" and "lively".
+    near = "I've lied, lie's a lie, lives, lively, liver, lie'vey, olie've."
+    assert respell(f"Lie\u2019ve? LIE'VE, lie've. {near}", "medium") == f"Lie've? Lie've, lie've. {near}"
+    assert respell(f"'lie've' {near}") == f"'lyve' {near}" and shown(near) == near
     # Every reader sees the word: both engines' spellings go back to it, whole words only, capital carried.
     assert shown("Lighve now, lyve later, LYVE, lyeve. Lyves and lighvely stay.") == \
         "Live now, live later, Live, live. Lyves and lighvely stay."
+    assert shown("Lie've, LIE'VE, lie\u2019ve: I live here.") == "Live, Live, live: I live here."
     # The pronunciations file: whole words only. A word with a capital letter matches only that case, and a
     # lowercase word matches any case. A rewrite applies at the next sentence. A broken file gives no entries.
     PRONUNCIATIONS.write_text(json.dumps({"words": {"SQL": "sequel", "C#": "see sharp", "us": "uss"},
@@ -1125,6 +1137,15 @@ def check_words():
     assert respell("Rook and rook's.", "medium") == "Rookk and rookk's." and respell("Rook.") == "Rook."
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"Rook": "ruk"}}))
     assert respell("Rook and rook.", "medium") == "Ruk and rook."
+    # A word joined to another by an apostrophe is not whole, so no part of "lie've" or "I've" is respelled.
+    PRONUNCIATIONS.write_text(json.dumps({"words": {"lie": "lye", "ve": "vee"}, "medium": {"Tear": "teer’d"}}))
+    assert read_pronunciations()["medium"]["Tear"] == "teer'd"
+    assert respell("It is lie've now. Don't lie. Lie's fine. I've got ve.", "medium") == \
+        "It is lie've now. Don't lye. Lye's fine. I've got vee."
+    # A shorter sense spelling of the other engine leaves "lie've" whole, and a typographic apostrophe becomes straight.
+    PRONUNCIATIONS.write_text(json.dumps({"senses": {"small": {"fib": {"spelling": "lie", "sense": "a lie"},
+                                                               "Tear": {"spelling": "TEER\u2019D", "sense": "a drop"}}}}))
+    assert respell("It is lie've now.", "medium") == "It is lie've now." and senses("small")["Tear"][0] == "teer'd"
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"WoW": "wow"}, "medium_fixes": False}))
     # A medium spelling from a prompt built earlier becomes the word, since the fixes are off.
     assert respell("WoW BiS is lighve at 6:05.", "medium") == "Wow BiS is live at six oh five."

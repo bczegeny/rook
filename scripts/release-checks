@@ -2,16 +2,31 @@
 # Usage: scripts/release-checks [name ...]
 # Runs Rook's fast self-checks under scripts/capped, in scratch XDG folders, with no window, sound or microphone.
 # Each check's output goes to the scratch folder. A failed check prints its last lines. Names pick a subset.
-# rook-media and rook-phone are slower, so they run only when named.
+# Some checks run only when named: rook-media, rook-phone, flights, overlay-render, read-icons, read-icons7 and
+# git-icons4. The list at the end says why. Name them when you touch that code.
+# ROOK_CHECK_REAL_SPEECH=1 makes relay-verify also run the real small voice and recogniser round trip.
 # ROOK_PYTHON names Rook's Python. The default is the installer's venv, then the AirType tool's Python.
 # KEEP_SCRATCH=1 keeps the scratch folder for a look afterwards.
-# Checks run in parallel, ROOK_CHECK_JOBS at a time (default 4), each in its own scratch HOME, XDG and working folders.
+# Checks run in parallel, ROOK_CHECK_JOBS at a time (default 6, at most half the cores), each in its own scratch
+# HOME, XDG and working folders.
+# The whole run must finish within ROOK_CHECK_BUDGET seconds (default 120), and each check within ROOK_CHECK_LIMIT
+# seconds (default 90). A run over the budget fails: prune or speed up slow checks before adding more.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 
 if [ -z "${ROOK_RELEASE_CHECKS_CAPPED:-}" ]; then
     ROOK_RELEASE_CHECKS_CAPPED=1 exec "$REPO/scripts/capped" env ROOK_RELEASE_CHECKS_CAPPED=1 "$0" "$@"
 fi
+began=$(date +%s)
+LIMIT_SET=0
+[ -n "${ROOK_CHECK_LIMIT:-}" ] && LIMIT_SET=1
+BUDGET_SET=0
+[ -n "${ROOK_CHECK_BUDGET:-}" ] && BUDGET_SET=1
+LIMIT=${ROOK_CHECK_LIMIT:-90}
+BUDGET=${ROOK_CHECK_BUDGET:-120}
+# GNU timeout stops a hung check. A Mac without coreutils runs each check without it.
+HAS_TIMEOUT=0
+command -v timeout >/dev/null 2>&1 && HAS_TIMEOUT=1
 
 # Read the real folders before the scratch ones replace them.
 REAL_DATA=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -78,11 +93,17 @@ unset $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p')  # A project-locating v
 cd "$REPO" || exit 2
 
 # A pipe holds one token per free slot. Each check takes a token to start and puts it back when it ends.
-JOBS=${ROOK_CHECK_JOBS:-4}
+cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+JOBS=$((cores / 2))
+[ "$JOBS" -gt 6 ] && JOBS=6
+[ "$JOBS" -lt 2 ] && JOBS=2
+JOBS=${ROOK_CHECK_JOBS:-$JOBS}
 mkfifo "$X/slots" && exec 3<>"$X/slots" && rm "$X/slots" || exit 2
 i=0
 while [ "$i" -lt "$JOBS" ]; do echo >&3; i=$((i + 1)); done
 names=""
+used_named=0
+RUN_LIMIT=$LIMIT
 run() {
     name=$1
     shift
@@ -90,6 +111,7 @@ run() {
         case " $PICK " in *" $name "*) ;; *) return ;; esac
     fi
     names="$names $name"
+    check_limit=$RUN_LIMIT
     read -r _ <&3
     (
         scratch "$X/c/$name"
@@ -99,62 +121,88 @@ run() {
         # The check runs from its scratch working folder. The check guard runs first, so a wrong start writes nothing.
         { cd "$X/c/$name/work" &&
             "$SYS_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import desk; desk.refuse_real_state()' "$REPO/desktop" &&
-            "$py" "$REPO/$file" "$@"; } > "$X/out-$name.txt" 2>&1 < /dev/null
-        echo "$? $(( $(date +%s) - start ))" > "$X/res-$name"
+            if [ "$HAS_TIMEOUT" -eq 1 ] && [ -n "$check_limit" ]; then
+                timeout -k 5 "$check_limit" "$py" "$REPO/$file" "$@"
+            else
+                "$py" "$REPO/$file" "$@"
+            fi; } > "$X/out-$name.txt" 2>&1 < /dev/null
+        echo "$? $(( $(date +%s) - start )) ${check_limit:-0}" > "$X/res-$name"
         echo >&3
     ) &
 }
+# A check that runs only when named. Skip default caps unless the caller set ROOK_CHECK_LIMIT or ROOK_CHECK_BUDGET.
+named() {
+    case " $PICK " in
+        *" $1 "*)
+            used_named=1
+            [ "$LIMIT_SET" -eq 0 ] && RUN_LIMIT=""
+            run "$@"
+            RUN_LIMIT=$LIMIT
+            ;;
+    esac
+}
 PICK="$*"
 
-for flag in speech start journal restart agent steps replay dark timing mailbox desktop; do  # The slowest first.
-    run "rook-$flag" "$PY" desktop/rook.py "--check-$flag"
-done
-# Slower checks with a headless browser or media: they run only when named, such as rook-media.
-for flag in media phone; do
-    case " $PICK " in *" rook-$flag "*) run "rook-$flag" "$PY" desktop/rook.py "--check-$flag" ;; esac
-done
-run agy-harness "$PY" desktop/agy_harness.py --check
-run antigravity-home "$SYS_PY" desktop/antigravity_home.py check
-run codex-harness "$SYS_PY" desktop/codex_harness.py --check
-run pi-harness "$SYS_PY" desktop/pi_harness.py --check-pi
-run relay "$SYS_PY" desktop/relay.py --check
+# Every check, slowest first, so the slow ones start at once and none is left running alone at the end.
+run rook-mailbox "$PY" desktop/rook.py --check-mailbox
+run rook-journal "$PY" desktop/rook.py --check-journal
+run render "$SYS_PY" desktop/render.py --check
+run rook-speech "$PY" desktop/rook.py --check-speech
+run rook-restart "$PY" desktop/rook.py --check-restart
+run rook-desktop "$PY" desktop/rook.py --check-desktop
 run relay-settings "$SYS_PY" desktop/relay.py --check-settings
 run relay-herdr "$SYS_PY" desktop/relay.py --check-herdr
-run relay-memory "$SYS_PY" desktop/relay.py --check-memory
-run relay-shared-memory "$SYS_PY" desktop/relay.py --check-shared-memory
-run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
-run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
-run relay-verify "$PY" desktop/relay.py --check-verify
-run models "$SYS_PY" desktop/models.py --check
-run work "$SYS_PY" desktop/work.py
-run watch "$SYS_PY" desktop/watch.py
-run t3-state "$SYS_PY" desktop/t3_state.py --check
-run mailbox "$SYS_PY" desktop/mailbox.py
-run journal "$SYS_PY" desktop/journal.py
-run reflect "$SYS_PY" desktop/reflect.py
-run recall "$SYS_PY" desktop/recall.py --check
-run agent-inbox "$SYS_PY" desktop/agent_inbox.py --check
-run render "$SYS_PY" desktop/render.py --check
-run server "$PY" desktop/server.py --check
-run surface "$SYS_PY" desktop/surface.py --check
-run speech-words "$PY" desktop/speech.py --check-words
-run speech-warm "$PY" desktop/speech.py --check-warm
-run turn-end "$PY" desktop/turn_end.py --check
-run desk "$SYS_PY" desktop/desk.py
-run start-limit "$SYS_PY" desktop/start_limit.py --check
-run update-check "$SYS_PY" desktop/update_check.py --check
 run restart-needs "$SYS_PY" desktop/restart_needs.py --check
-run machine "$SYS_PY" desktop/machine.py
-run boundaries "$SYS_PY" scripts/check_boundaries.py
-run state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
-run check-guard "$SYS_PY" scripts/check_state_paths.py --guard "$PY" "$SYS_PY"
+run rook-start "$PY" desktop/rook.py --check-start
+run relay-memory "$SYS_PY" desktop/relay.py --check-memory
 run overlay-placement "$SYS_PY" desktop/overlay.py --check-placement
-run overlay-render "$SYS_PY" desktop/overlay.py --check-render
-run flights "$SYS_PY" desktop/flights_capture.py check
+run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
+run relay "$SYS_PY" desktop/relay.py --check
+run watch "$SYS_PY" desktop/watch.py
+run mailbox "$SYS_PY" desktop/mailbox.py
+run relay-verify "$PY" desktop/relay.py --check-verify
+run rook-agent "$PY" desktop/rook.py --check-agent
+run pi-harness "$SYS_PY" desktop/pi_harness.py --check-pi
+run rook-dark "$PY" desktop/rook.py --check-dark
+run relay-shared-memory "$SYS_PY" desktop/relay.py --check-shared-memory
+run update-check "$SYS_PY" desktop/update_check.py --check
+run check-guard "$SYS_PY" scripts/check_state_paths.py --guard "$PY" "$SYS_PY"
+run surface "$SYS_PY" desktop/surface.py --check
+run agy-harness "$PY" desktop/agy_harness.py --check
+run state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
+run rook-replay "$PY" desktop/rook.py --check-replay
+run antigravity-home "$SYS_PY" desktop/antigravity_home.py check
+run speech-warm "$PY" desktop/speech.py --check-warm
+run desk "$SYS_PY" desktop/desk.py
+run server "$PY" desktop/server.py --check
+run rook-timing "$PY" desktop/rook.py --check-timing
+run rook-steps "$PY" desktop/rook.py --check-steps
+run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
+run reflect "$SYS_PY" desktop/reflect.py
+run boundaries "$SYS_PY" scripts/check_boundaries.py
+run turn-end "$PY" desktop/turn_end.py --check
+run start-limit "$SYS_PY" desktop/start_limit.py --check
+run recall "$SYS_PY" desktop/recall.py --check
 run overlay-viewer "$SYS_PY" desktop/overlay.py --check-viewer
-run read-icons "$SYS_PY" desktop/icons_read.py
-run read-icons7 "$SYS_PY" desktop/icons_read7.py
-run git-icons4 "$SYS_PY" desktop/icons_git4.py
+run journal "$SYS_PY" desktop/journal.py
+run codex-harness "$SYS_PY" desktop/codex_harness.py --check
+run work "$SYS_PY" desktop/work.py
+run t3-state "$SYS_PY" desktop/t3_state.py --check
+run speech-words "$PY" desktop/speech.py --check-words
+run models "$SYS_PY" desktop/models.py --check
+run machine "$SYS_PY" desktop/machine.py
+run agent-inbox "$SYS_PY" desktop/agent_inbox.py --check
+# Checks that run only when named: each alone takes a large share of the 2-minute budget.
+# rook-media and rook-phone use a headless browser or media; flights runs the flights hover survey (about 5
+# minutes); overlay-render uses the GPU and runs placement again; the three icon checks simulate frozen icon
+# math again. Name them when you touch that code.
+named rook-media "$PY" desktop/rook.py --check-media
+named rook-phone "$PY" desktop/rook.py --check-phone
+named flights "$SYS_PY" desktop/flights_capture.py check
+named overlay-render "$SYS_PY" desktop/overlay.py --check-render
+named read-icons "$SYS_PY" desktop/icons_read.py
+named read-icons7 "$SYS_PY" desktop/icons_read7.py
+named git-icons4 "$SYS_PY" desktop/icons_git4.py
 wait
 
 if [ ! -d "$X" ]; then
@@ -163,16 +211,33 @@ if [ ! -d "$X" ]; then
 fi
 failed=0
 for name in $names; do
-    read -r code secs < "$X/res-$name" 2>/dev/null || { code=99; secs=0; }
+    read -r code secs lim < "$X/res-$name" 2>/dev/null || { code=99; secs=0; lim=0; }
     if [ "$code" -eq 0 ]; then
         echo "ok    $name ($secs s)"
+        echo "$secs $name" >> "$X/times"
     else
         failed=$((failed + 1))
-        echo "FAIL  $name (exit $code)"
+        if [ "$HAS_TIMEOUT" -eq 1 ] && [ "$lim" -gt 0 ] && { [ "$code" -eq 124 ] || { [ "$code" -eq 137 ] && [ "$secs" -ge "$lim" ]; }; }; then
+            echo "FAIL  $name (timed out after $lim s)"
+        else
+            echo "FAIL  $name (exit $code)"
+        fi
         tail -n 5 "$X/out-$name.txt" | sed 's/^/      /'
     fi
 done
 
+total=$(( $(date +%s) - began ))
+if [ "$used_named" -eq 1 ] && [ "$BUDGET_SET" -eq 0 ]; then
+    echo "Total: $total s (opt-in named check; default $BUDGET s budget skipped). Slowest:"
+    sort -rn "$X/times" 2>/dev/null | head -n 5 | sed 's/^\([0-9]*\) \(.*\)/      \2 (\1 s)/'
+else
+    echo "Total: $total s (budget $BUDGET s). Slowest:"
+    sort -rn "$X/times" 2>/dev/null | head -n 5 | sed 's/^\([0-9]*\) \(.*\)/      \2 (\1 s)/'
+    if [ "$total" -gt "$BUDGET" ]; then
+        failed=$((failed + 1))
+        echo "release-checks: over the $BUDGET s budget; prune or speed up slow checks before adding more, or rerun quietly if the machine was busy."
+    fi
+fi
 [ -n "${KEEP_SCRATCH:-}" ] && echo "Output is in $X"
 if [ "$failed" -gt 0 ]; then
     echo "$failed check(s) failed."
