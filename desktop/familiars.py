@@ -449,12 +449,14 @@ class Stage:
     orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
     every body and name stays 24 px inside; grains is the most grains a body takes."""
     def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
-                 grains=176, dim=1.0, names=True, stands=False, rings=None):
+                 grains=176, dim=1.0, names=True, stands=False, rings=None, hint=None):
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
         self.trace, self.tilt, self.warp, self.box, self.grains = trace, tilt, warp, box, grains
         self.dim, self.names, self.stands = dim, names, stands  # stands: bodies take STANDS' heights, not size.
         self.rings, self._seats = rings, []  # rings: seats about the loop instead of an orbit (see seat()).
+        self.hint = hint  # The "LAST ANSWER" hint's box under the loop, on the main overlay: (half width, top, bottom).
         self._boxes, self._rows = [], []  # The seats' boxes so far: bodies and names, and asking rows.
+        self._bottoms, self._under = [], None  # Each seat's lowest point (its name's foot), and the rows' top.
 
     def seat(self, k):
         """The k-th seat (x, y) about the loop's centre on a ring stage. Rings fill inside out: (radius, seats) each,
@@ -483,39 +485,68 @@ class Stage:
         tall = stands_px(k + 1)  # The body's height when this seat opens.
         group, row = _group_box(tall, side)
         low = group[3] + NAME_GAP + 10.0
+        def fits(x, y, below=False):
+            """The seat's boxes at (x, y) and its mirror's, if they clear everything: (core and name boxes, rows)."""
+            mine = [(x + group[0], y + group[1], x + group[2], y + group[3]),
+                    (x - NAME_ROOM, y + group[3], x + NAME_ROOM, y + low)]
+            mine += [(-x1, y0, -x0, y1) for x0, y0, x1, y1 in mine]  # And its mirror on the left.
+            # Its asking row runs out on the side away from the loop. Two rows may share room (two bodies seldom ask
+            # at once), but a row clears the loop, the hint, the edges and every body and name.
+            rbox = (x + row[0], y + row[1], x + row[2], y + row[3])
+            rows = [rbox, (-rbox[2], rbox[1], -rbox[0], rbox[3])]
+            if _apart(mine) and self._clear(mine, self._boxes + self._rows, below) and self._clear(
+                    rows, self._boxes, below):
+                return mine, rows
+            return None
+
         best = None
-        for step in range(100):  # Out from the ring's radius, 4 px at a time, near its own angle.
-            r = radius + 4.0 * step
-            for turn in (0, 3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18, 21, -21):
-                if not 0.0 <= want + turn <= 90.0:
-                    continue
-                phi = math.radians(want + turn)
-                x = side * r * cos(phi)
-                y = max(LOOP_TOP - group[1], min(r * sin(phi), bottom - EDGE_CLEAR - low))
-                mine = [(x + group[0], y + group[1], x + group[2], y + group[3]),
-                        (x - NAME_ROOM, y + group[3], x + NAME_ROOM, y + low)]
-                mine += [(-x1, y0, -x0, y1) for x0, y0, x1, y1 in mine]  # And its mirror on the left.
-                # Its asking row runs out on the side away from the loop. Two rows may share room (two bodies
-                # seldom ask at once), but a row clears the loop, the hint, the edges and every body and name.
-                rbox = (x + row[0], y + row[1], x + row[2], y + row[3])
-                rows = [rbox, (-rbox[2], rbox[1], -rbox[0], rbox[3])]
-                if _apart(mine) and self._clear(mine, self._boxes + self._rows) and self._clear(rows, self._boxes):
-                    best = (x, y, mine, rows)
+        # Out from the ring's radius, 4 px at a time, near its own angle; then at any angle.
+        for turns in ((0, 3, -3, 6, -6, 9, -9, 12, -12, 15, -15, 18, -18, 21, -21),
+                      [t * s for t in range(0, 93, 3) for s in (1, -1)]):
+            for step in range(100):
+                r = radius + 4.0 * step
+                for turn in turns:
+                    if not 0.0 <= want + turn <= 90.0:
+                        continue
+                    phi = math.radians(want + turn)
+                    x = side * r * cos(phi)
+                    y = max(LOOP_TOP - group[1], min(r * sin(phi), bottom - EDGE_CLEAR - low))
+                    got = fits(x, y)
+                    if got:
+                        best = (x, y) + got
+                        break
+                if best:
                     break
             if best:
                 break
-        if best is None:  # ponytail: past what the window holds (about 12 threads), a seat stacks on the last ring.
-            x, y = side * radius, radius
-            return x, min(y, bottom - EDGE_CLEAR - low)
+        if best is None:
+            # Past what the window holds, rows under everything, each offset by half a column from the one above,
+            # filled from the middle out: the overlay grows its window down to hold them (see needed_height).
+            x0, x1 = min(group[0], -NAME_ROOM), max(group[2], row[2], NAME_ROOM)
+            col, pitch = x1 - x0 + 8.0, low - group[1] + 8.0
+            if self._under is None:  # The rows start under the lowest seat the window holds.
+                self._under = max(b[3] for b in self._boxes) + 8.0
+            first = self._under - group[1]
+            for n in range(400):
+                rank, j = divmod(n, 8)
+                x = 4.0 - x0 + (j + 0.5 * (rank % 2)) * col
+                y = first + rank * pitch
+                got = fits(x, y, below=True) if x + x1 <= hw - EDGE_CLEAR else None
+                if got:
+                    best = (x, y) + got
+                    break
         self._boxes = self._boxes + best[2]
         self._rows += best[3]
+        self._bottoms += [best[1] + low] * 2
         return best[0], best[1]
 
-    def _clear(self, mine, others):
+    def _clear(self, mine, others, below=False):
+        """Whether boxes clear the window's edges (all but its bottom, below), the hint, the loop, and others."""
         hw, top, bottom = self.box
         hx, hy0, hy1 = HINT_BOX
         for x0, y0, x1, y1 in mine:
-            if x0 < -hw + EDGE_CLEAR or x1 > hw - EDGE_CLEAR or y0 < top + EDGE_CLEAR or y1 > bottom - EDGE_CLEAR:
+            if x0 < -hw + EDGE_CLEAR or x1 > hw - EDGE_CLEAR or y0 < top + EDGE_CLEAR or (
+                    y1 > bottom - EDGE_CLEAR and not below):
                 return False
             if _gap((x0, y0, x1, y1), (-hx, hy0, hx, hy1)) < HINT_CLEAR:
                 return False
@@ -525,15 +556,19 @@ class Stage:
                 return False
         return True
 
-    def at(self, th, spread=1.0):
+    def at(self, th, spread=1.0, sides=(1.0, 1.0)):
         """Orbit place for angle th: x, y, and depth z (1 in front, below the loop; -1 behind, above it). spread
-        widens the orbit as the count rises."""
+        widens the orbit as the count rises; sides narrows its left and right halves, where landed lines need room."""
         th = th + self.warp * sin(2.0 * th)
         x, y = self.rx * spread * sin(th), self.ry * (0.6 + 0.4 * spread * spread) * cos(th)
+        x *= sides[0] if x < 0.0 else sides[1]
         if self.tilt:
             c, s = cos(self.tilt), sin(self.tilt)
             x, y = x * c - y * s, x * s + y * c
         return x, self.cy + y, cos(th)
+
+
+HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
 
 
 # The main overlay. Its window (740 x 370) starts at the screen's top edge and the loop rests about 67 px below it, so
@@ -543,7 +578,7 @@ class Stage:
 # under the loop's brightness, so the loop stays the hero.
 RINGS = ((110.0, 4), (190.0, 6), (270.0, None))  # (radius, seats); the last ring holds the rest.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=0.9)
+                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=0.9, hint=HINT_BOX)
 # The companion stage (logical px; it draws at 2x): bodies 1.6 times the overlay's, on a wide, flat orbit tilted
 # 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight above
 # or below the loop, where the title block and the send fan live.
@@ -551,13 +586,35 @@ COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=17.6, name_scale=0.8, grain
                   box=(385.0, -172.0, 188.0))
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-               grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS)
-HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
+               grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
+               hint=HINT_BOX)
+LOOP_BOX = (70.0, 32.0)  # The loop's half extent, grains and all, about its centre.
 HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
 NAME_ROOM = 60.0  # Half the widest name a seat keeps room for.
 DRIFT = 2.0  # A seated body's slow drift about its seat, in px.
 LOOP_TOP = -26.0  # The loop's top, about its centre: nothing on a ring stage rises above it.
 LOOP_OUTLINE = [(60.0 * sin(TAU * i / 64), 52.0 * sin(TAU * i / 64) * cos(TAU * i / 64)) for i in range(64)]
+
+
+def _around_loop(p, q, k, pad):
+    """The point k (0 to 1) of the way from p to q about the loop's centre. Where the straight way would pass within
+    pad of the loop's box, it goes round the box's lower side instead (nothing passes above the loop), on an ellipse
+    that holds the box and pad, easing off it at both ends."""
+    hx, hy = LOOP_BOX[0] + pad, LOOP_BOX[1] + pad
+    if not any(abs(p[0] + (q[0] - p[0]) * i / 16.0) < hx and abs(p[1] + (q[1] - p[1]) * i / 16.0) < hy
+               for i in range(17)):
+        return p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k
+    A, B = hx * math.sqrt(2.0), hy * math.sqrt(2.0)  # The smallest such ellipse that holds the box.
+    tp, rp = math.atan2(p[1] / B, p[0] / A), math.hypot(p[0] / A, p[1] / B)
+    tq, rq = math.atan2(q[1] / B, q[0] / A), math.hypot(q[0] / A, q[1] / B)
+    d = (tq - tp) % TAU
+    if sin(tp + (d - TAU) / 2.0) > sin(tp + d / 2.0):  # The way whose middle is lower: round under the loop.
+        d -= TAU
+    th = tp + d * k
+    r = rp + (rq - rp) * k
+    lift = smoother(min(1.0, k / 0.2)) * smoother(min(1.0, (1.0 - k) / 0.2))
+    r += max(0.0, 1.0 - r) * lift
+    return A * r * cos(th), B * r * sin(th)
 
 
 def _gap(a, b):
@@ -574,21 +631,21 @@ def _apart(boxes):
 
 
 def _group_box(tall, side):
-    """The boxes about a parent's centre that it with its young on their arc, and its asking row of three (on side),
+    """The boxes about a parent's centre that it with a trail of three young (on side), and its asking row of three,
     can take for any family standing tall px, with DRIFT all round: ((x0, y0, x1, y1), row box)."""
     x0 = y0 = rx = 1e9
     x1 = y1 = ry = -1e9
     for plan in PLANS:
         hw, top, bottom, dcy, dr, height = extent(plan)
         s = tall / height
-        dcy_, R, widest = young_arc(plan)
-        yr = YOUNG * max(hw, (bottom - top) / 2.0)
-        reach_x = R * sin(min(widest, math.pi / 2)) + yr
+        out, up = trail_reach(plan, 3, s)
         row = hw + (3.0 + 3.0 * 3.0) / s + 6.0 * YOUNG * hw  # Three young in a row, 3 px apart.
-        x0, x1 = min(x0, -reach_x * s), max(x1, reach_x * s)
+        x0, x1 = min(x0, -max(hw, reach(plan)) * s), max(x1, out)
         rx, ry = min(rx, -row * s), max(ry, row * s)
-        y0 = min(y0, (dcy_ - R - yr) * s)
+        y0 = min(y0, -reach(plan) * s, up)
         y1 = max(y1, bottom * s)
+    if side < 0:
+        x0, x1 = -x1, -x0
     yr_ = YOUNG * max(extent(p)[0] for p in PLANS) * tall / min(extent(p)[5] for p in PLANS)
     row = (0.0, -yr_, ry, yr_) if side > 0 else (rx, -yr_, 0.0, yr_)
     return (x0 - DRIFT, y0 - DRIFT, x1 + DRIFT, y1 + DRIFT), tuple(v + d for v, d in zip(row, (-DRIFT, -DRIFT, DRIFT,
@@ -658,12 +715,12 @@ FIL = 36  # Grains in an asking filament.
 # ---------------------------------------------------------------------------------------------------------------------
 
 class Young:
-    __slots__ = ("cid", "born", "gone", "angle", "speed", "slot", "grains", "hair", "nh", "seed")
+    __slots__ = ("cid", "born", "gone", "place", "speed", "slot", "grains", "hair", "nh", "seed")
 
     def __init__(self, cid, born, k, seed):
         self.cid, self.born, self.gone, self.seed = cid, born, None, seed
         r = random.Random(seed)
-        self.angle = None  # Its place on its parent's upper arc, from straight up; step() eases it to its share.
+        self.place = None  # Its place in its parent's trail, 0 nearest; step() eases it to its share.
         self.speed = (0.5 + 0.18 * r.random()) * (1 if k % 2 == 0 else -1)
         self.slot = self.hair = None
         self.nh = 0  # Its hair's grains: the budget's count when it took its slots.
@@ -694,10 +751,12 @@ class Body:
         self.seed = seed
         self.home_a = None  # Where on the loop it lands when it unwinds.
         self.shrink, self.spread = 1.0, 1.0  # Its size and its orbit's width for the number of threads on screen.
+        self.sides = (1.0, 1.0)  # How far its orbit's left and right halves give way to landed lines (the flock's).
         self.old = None  # (slot, grains, since): the grain set it crossfades out of after a new budget.
         self.fil = None
         self.low = reach(self.plan) * (stage.size if stage else 1.0)  # How far below its centre its body ends.
         self.name_a = 1.0  # Its name's alpha: it fades over 0.3 s while the name would sit on the loop.
+        self.name_at = None  # When its name first showed: a body born from a strand holds it back until it is clear.
         self.name_half = 0.0  # Half its name's width, so the stage can keep the name inside its edge.
         self.model, self.doing, self.since = None, None, born  # For the detail line on hover.
         self.ask_p = self.gather_p = self.fil_p = 0.0  # The asking ramps, moved by step().
@@ -735,13 +794,15 @@ class Body:
             oy = fy + (sy - fy) * k + DRIFT * sin(0.17 * ph + 1.0)
             oz = 1.0
         else:
-            ox, oy, oz = st.at(self.theta, self.spread)
+            ox, oy, oz = st.at(self.theta, self.spread, self.sides)
         t = now - self.born
         if self.origin is not None:
+            # Born where its strand landed, it glides to its seat, round the loop (never across it) when its way
+            # would pass within LOOP_CLEAR of the loop's box.
             glide = smoother((t - 0.95) / 1.75)
             unfurl = 0.62 + 0.38 * smoother(t / 1.2)
-            x = self.origin[0] + (ox - self.origin[0]) * glide
-            y = self.origin[1] + (oy - self.origin[1]) * glide
+            r = reach(self.plan) * (stands_px(1) / extent(self.plan)[5] if st.stands else st.size)
+            x, y = _around_loop(self.origin, (ox, oy), glide, LOOP_CLEAR + r)
             z = oz * glide
         else:
             x, y, z, unfurl = ox, oy, oz, 1.0
@@ -750,12 +811,17 @@ class Body:
         else:
             size = st.size * self.shrink * (1.0 + 0.16 * z) * unfurl
         if st.box is not None:
-            # The orbit gives way at the stage's edge, never the name: the body and its name stay 24 px inside.
+            # The orbit gives way at the stage's edge, never the name: the body, its trail of young and its name stay
+            # 24 px inside.
             hw, top, bottom = st.box
             r = reach(self.plan) * size
-            side = max(0.0, hw - 24.0 - max(r, self.name_half))
+            n = sum(1 for y in self.young if y.gone is None)
+            side = max(0.0, hw - 24.0 - max(r, self.name_half, trail_reach(self.plan, n, size)[0] if n else 0.0))
             x = _soft_limit(x, -side, side)
-            y = _soft_limit(y, top + 24.0 + r, bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale)
+            foot = bottom - 24.0 - self.low - NAME_GAP - 14.0 * st.name_scale
+            if self.xy is not None and self.xy[1] + DRIFT > foot:  # A seat in the rows under the window, which grows.
+                foot = self.xy[1] + DRIFT
+            y = _soft_limit(y, top + 24.0 + r, foot)
         return x, y, z, size
 
     def attention(self, now):
@@ -860,24 +926,28 @@ class Body:
         return out
 
 
-def young_arc(plan):
-    """(dome centre y, ring radius, widest angle) of the young's arc about a parent, per unit of its size. The young sit
-    1.6 dome radii out, on the upper three quarters of the circle at most, and never lower than the body's own bottom,
-    so a young never hangs below its parent or meets its name."""
+def young_trail(plan, place, s, side=1.0):
+    """Where a working young sits about its parent's centre, (x, y) in px, at its place in the trail (0 nearest, eased
+    between whole places) for a parent of size s: on the side away from the loop, each one further out and a little
+    higher than the last, in a zigzag, from just over the parent's mid-height up. side runs from -1 (left) to 1; in
+    between, the trail swings over the parent's top."""
     hw, top, bottom, dcy, dr, _ = extent(plan)
-    yh = YOUNG * (bottom - top) / 2.0
-    R = max(1.6 * dr, dr + YOUNG * max(hw, (bottom - top) / 2.0) + 0.1)
-    return dcy, R, min(0.75 * math.pi, math.acos(max(-1.0, min(1.0, (dcy + yh - bottom) / R))))
+    yw = YOUNG * hw * s
+    x = hw * s + 4.0 + yw + place * (2.0 * yw + 6.0)
+    y = -hw * s * (0.1 + 0.12 * place + 0.22 * (0.5 - 0.5 * cos(math.pi * place)))
+    if side != 1.0:
+        dy0 = dcy * s
+        phi, r = math.atan2(x, dy0 - y) * side, math.hypot(x, y - dy0)
+        x, y = r * sin(phi), dy0 - r * cos(phi)
+    return x, y
 
 
-def young_angle(b, k, n, ask):
-    """Where the k-th of n young sits on its parent's upper arc, from straight up: spread evenly, all swinging slowly
-    together along the arc (still while it asks), each its own little way, never past the arc's ends."""
-    widest = young_arc(b.plan)[2]
-    step = 2.0 * widest / (n + 1)
-    a = -widest + step * (k + 1) + (0.45 * step * sin(TAU * b.phase / 13.0) + 0.06 * sin(0.5 * b.phase + 1.7 * k)) * (
-        1.0 - ask)
-    return max(-widest, min(widest, a))
+def trail_reach(plan, n, s):
+    """How far a trail of n young reaches out from its parent's centre, and how high (px, negative up)."""
+    hw, top, bottom = extent(plan)[:3]
+    yr = YOUNG * max(hw, (bottom - top) / 2.0) * s
+    spots = [young_trail(plan, k, s) for k in range(n)] or [(0.0, 0.0)]
+    return max(x for x, _ in spots) + yr + 2.0, min(y for _, y in spots) - yr - 2.0  # 2 px of drift.
 
 
 def to_loop_yaw(theta, x):
@@ -905,7 +975,9 @@ class Familiars:
         self.bodies = {}
         self.order = []
         self.lap_at = []  # When the loop should take a lap of light (the capture hands these to the scene).
-        self.landed = []  # (name, when it landed): finished work, shown as quiet lines on the companion stage.
+        self.landed = {}  # {flight id: Landed}: finished work, shown as quiet lines on the companion stage.
+        self.sides, self.landed_t = [1.0, 1.0], None  # The orbit's halves as they give way (see _give), eased.
+        self._give_key = self._give_want = None
         self.hovered, self.hover_a = None, 0.0  # The body under the pointer, and its detail line's alpha.
         self.gid0 = gid0
         self.light = False  # Set for the light theme: ink-gold rows.
@@ -930,6 +1002,16 @@ class Familiars:
         if not later:
             self.placed(at)
         return b
+
+    def needed_height(self):
+        """API: the window height in px the stage needs for the bodies here now: its own (370 on the main overlay), or
+        more once a seat lies in the rows under it, so the overlay can grow its window downward. None with no box."""
+        st = self.stage
+        if st.box is None:
+            return None
+        hw, top, bottom = st.box
+        feet = [st._bottoms[b.seat_k] + EDGE_CLEAR for b in self.bodies.values() if b.seat_k is not None and st.rings]
+        return max([bottom] + feet) - top
 
     def placed(self, now):
         """The budget and the seats for every body now here."""
@@ -974,7 +1056,7 @@ class Familiars:
             if o is not b and o.finish_at is None:
                 o.lean.append((b.finish_at + 0.4, x))
         self.lap_at.append(b.finish_at + 0.5 * UNWIND + 0.8 * FLIGHT)  # As about half its grains have landed.
-        self.land(b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has poured in.
+        self.land(tid, b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has poured in.
 
     # Layout. --------------------------------------------------------------------------------------------------------
     def _nearest_seat(self, origin):
@@ -1089,9 +1171,14 @@ class Familiars:
         shrink, spread = count_scale(n)
         if self.stage.stands:
             shrink = stands_px(n) / stands_px(1)
+        e = 1.0 - math.exp(-dt / 0.5)
+        # The orbit's halves narrow for landed lines at 0.8 a second and widen again at 0.3, arriving exactly, so a
+        # new line can wait until they have (see landed_lines).
+        self.sides = [w if abs(w - s) <= dt * (0.8 if w < s else 0.3) else s + math.copysign(
+            dt * (0.8 if w < s else 0.3), w - s) for s, w in zip(self.sides, self._give(shrink, spread))]
         for b in self.bodies.values():
             # Eased toward the count's size and width: about a second and a half to settle, never a jump.
-            e = 1.0 - math.exp(-dt / 0.5)
+            b.sides = tuple(self.sides)
             b.shrink += (shrink - b.shrink) * e
             b.spread += (spread - b.spread) * e
             b._ramp(now, dt)
@@ -1109,10 +1196,14 @@ class Familiars:
             b.theta = b.seat_from + (b.seat - b.seat_from) * k
             live = [y for y in b.young if y.gone is None]
             for k, y in enumerate(live):
-                want = young_angle(b, k, len(live), ask)
-                y.angle = want if y.angle is None else y.angle + (want - y.angle) * (1.0 - math.exp(-dt / 0.8))
+                y.place = k if y.place is None else y.place + (k - y.place) * (1.0 - math.exp(-dt / 0.8))
             at = b.place(now)  # Once per body and frame.
             want = 0.0 if self._on_loop(b, now, at) else 1.0
+            if b.name_at is None:
+                if b.origin is None or want:  # A body born from a strand shows its name only once it is clear.
+                    b.name_at = b.born if b.origin is None else now
+                else:
+                    b.name_a = 0.0
             b.name_a += max(-dt / 0.3, min(dt / 0.3, want - b.name_a))
             want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
@@ -1131,14 +1222,26 @@ class Familiars:
                     b.young.remove(y)
 
     def _on_loop(self, b, now, at=None):
-        """Whether its name would sit on the loop, or its body is behind the loop: then the name fades out. at is its
+        """Whether its name or its body would meet the loop or the "LAST ANSWER" hint, or its body is behind the loop:
+        then the name fades out. While it glides in from its strand, another body or name counts too. at is its
         place now, when the caller has it."""
         x, y, z, size = at = at or b.place(now)
-        lx, ly = 70.0, 32.0  # The loop's half extent, grains and all, about (0, loop_y).
+        lx, ly = LOOP_BOX
         top = y + b.low + NAME_GAP
-        name = abs(x) < lx + b.name_half and top < self.loop_y + ly and top + 14.0 * self.stage.name_scale > \
-            self.loop_y - ly
-        return name or self._behind(b, now, at)
+        r = reach(b.plan) * size
+        boxes = [(x - b.name_half, top, x + b.name_half, top + 14.0 * self.stage.name_scale), (x - r, y - r, x + r, y + r)]
+        keep = [(-lx, self.loop_y - ly, lx, self.loop_y + ly)]
+        if self.stage.hint:
+            hx, hy0, hy1 = self.stage.hint
+            keep.append((-hx, self.loop_y + hy0, hx, self.loop_y + hy1))
+        if b.origin is not None and now < b.born + 2.7:  # The glide ends 2.7 s after birth (see Body.place).
+            for o in self.bodies.values():
+                if o is not b and o.last is not None:
+                    ox, oy, _, osize, _ = o.last
+                    orr, ot = reach(o.plan) * osize, oy + o.low + NAME_GAP
+                    keep += [(ox - orr, oy - orr, ox + orr, oy + orr),
+                             (ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * self.stage.name_scale)]
+        return any(_gap(a, k) < 0.0 for a in boxes for k in keep) or self._behind(b, now, at)
 
     def _behind(self, b, now, at=None):
         """Whether its body is behind the loop and meets it on screen."""
@@ -1176,7 +1279,7 @@ class Familiars:
         rows, flow = [], now * 0.052
         for i in range(n):
             th = TAU * (i + 0.5) / n + flow
-            x, y, z = st.at(th, self.spread())
+            x, y, z = st.at(th, self.spread(), self.sides)
             a = show * st.dim * (0.07 + 0.1 * (0.5 + 0.5 * z)) * (0.6 + 0.4 * ((i * 0.618) % 1.0))
             rows.extend((x, y, a, 0.4 * z, 0.0, 0.0, 0.75 * st.grain_rad, 0.4, 1.0, float(i % 3), 1.0))
         return (self.trace_slot, rows)
@@ -1367,6 +1470,39 @@ class Familiars:
             out[n + 3] = out[n + 3] * (1.0 - min(1.0, k))
         return out
 
+    def tether(self, b, x, y, size):
+        """(p0, p1, p2): the hanging curve from a body at (x, y) to the loop, for its asking filament and its pulses.
+        It ends on the loop's lobe on the body's own side, at the point nearest the body that is clear of the hint by
+        HINT_CLEAR, and it hangs a little, as a hair does; where it would pass within HINT_CLEAR of the hint, it bows
+        out round it, away from the loop's middle."""
+        side = 1.0 if x >= 0.0 else -1.0
+        hint = self.stage.hint
+        hx, hy0, hy1 = hint or (0.0, 0.0, 0.0)
+        zone = (-hx - HINT_CLEAR, self.loop_y + hy0 - HINT_CLEAR, hx + HINT_CLEAR, self.loop_y + hy1 + HINT_CLEAR)
+        best, lx, ly = 1e18, side * 60.0, self.loop_y
+        for k in range(48):
+            a = math.pi * (k + 0.5) / 48  # One lobe: x = 60 sin a keeps the body's sign.
+            px, py = side * 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
+            d = math.hypot(px - x, py - y) or 1.0
+            ex, ey = px + (x - px) * 9.0 / d, py + (y - py) * 9.0 / d  # The tether's end, just off the loop.
+            if hint and zone[0] < ex < zone[2] and zone[1] < ey < zone[3]:
+                continue
+            if d < best:
+                best, lx, ly = d, px, py
+        dx, dy = lx - x, ly - y
+        d = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / d, dy / d
+        p0 = (x + ux * size * 1.05, y + uy * size * 1.05)
+        p2 = (lx - ux * 6.0, ly - uy * 6.0)
+        p1 = [(p0[0] + p2[0]) / 2 + 0.06 * d * abs(uy) * side, (p0[1] + p2[1]) / 2 + 0.1 * d]
+        for _ in range(24 if hint else 0):
+            if not any(zone[0] < v * v * p0[0] + 2 * v * u * p1[0] + u * u * p2[0] < zone[2] and
+                       zone[1] < v * v * p0[1] + 2 * v * u * p1[1] + u * u * p2[1] < zone[3]
+                       for u, v in ((i / 16.0, 1.0 - i / 16.0) for i in range(17))):
+                break
+            p1[0] += side * 6.0
+        return p0, tuple(p1), p2
+
     def _loop_angle(self, x, y):
         """The loop parameter a (x = 60 sin a, y = 52 sin a cos a) of the loop's point nearest (x, y)."""
         best, ba = 1e18, 0.0
@@ -1383,25 +1519,24 @@ class Familiars:
         out = []
         bud = smoother(t / 1.35)
         home = 0.0 if yg.gone is None else smoother((now - yg.gone) / 0.85)
-        hw, top, bottom, _, dr, _ = extent(b.plan)
-        dcy, R, _ = young_arc(b.plan)
+        hw, top, bottom, dcy, dr, _ = extent(b.plan)
         s_full = bsize * YOUNG
         dy0 = dcy * bsize  # The dome's centre below the body's.
-        ang = yg.angle if yg.angle is not None else young_angle(b, k, len(live), ask)
-        # Working, it sits on its parent's upper arc.
-        ox, oy, oz = R * bsize * sin(ang), dy0 - R * bsize * cos(ang), 0.0
-        # Asking, the young hang still in one row on the side away from the loop, at the body's mid-height, 3 px
-        # apart. They swing over the top to get there, never across the parent or below it.
-        g = b.gather(now)
+        place = yg.place if yg.place is not None else k
+        # Working, the young trail on the side away from the loop (see young_trail), drifting slowly. A body on the
+        # orbit that passes the loop's middle swings its trail over its top to the other side.
         side = 1.0 if bx >= 0.0 else -1.0
+        swing = side * smoother(min(1.0, abs(bx) / 40.0))
+        drift = 0.08 * hw * bsize * (1.0 - ask)
+        ph = TAU * b.phase / 11.0 + 1.7 * place
+        ox, oy = young_trail(b.plan, place, bsize, swing)
+        ox, oy, oz = ox + drift * sin(ph), oy + drift * sin(0.77 * ph + 1.3), 0.0
+        # Asking, they go still in one level row on the same side, at the body's mid-height, 3 px apart.
+        g = b.gather(now)
         yw = hw * s_full
         if g > 0.0:
-            row_x, row_y = side * (hw * bsize + 3.0 + yw + k * (2.0 * yw + 3.0)), 0.0
-            a0, r0 = math.atan2(ox, dy0 - oy), math.hypot(ox, oy - dy0)
-            a1, r1 = math.atan2(row_x, dy0 - row_y), math.hypot(row_x, row_y - dy0)
-            a = a0 + ((a1 - a0 + math.pi) % TAU - math.pi) * g
-            r = r0 + (r1 - r0) * g
-            ox, oy = r * sin(a), dy0 - r * cos(a)
+            row_x = side * (hw * bsize + 3.0 + yw + place * (2.0 * yw + 3.0))
+            ox, oy = ox + (row_x - ox) * g, oy * (1.0 - g)
         cx, cy = bx + ox, by + oy
         s = s_full * (0.55 + 0.45 * bud) * (1.0 - 0.45 * home)
         m = _mul(_rz(0.3 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(0.4), _ry(0.6 * b.phase + yg.seed)))
@@ -1409,15 +1544,25 @@ class Familiars:
             m = _mul(_rz(0.25 * sin(0.5 * b.phase + yg.seed)), _mul(_rx(-0.32), _ry(0.35 * sin(0.4 * b.phase + yg.seed))))
         depth = 0.82 + 0.18 * oz
         pts = self._shape(yg.grains, m, m, table, cx, cy, s, light * depth, self.stage.grain_rad * 0.95)
-        # The hair of dust from the parent's dome to the young; asking, a short curved hair from the one before it.
+        # A short curved hair of dust from the one before it in the trail (the parent's rim for the first). It buds
+        # off the parent's rim, and goes home the same way.
         dx, dy = cx - bx, cy - (by + dy0)
         d = math.hypot(dx, dy) or 1.0
         ux, uy = dx / d, dy / d
-        p0 = (bx + ux * dr * bsize * 0.9, by + dy0 + uy * dr * bsize * 0.9)
-        if g > 0.0:
-            cx0 = bx + side * hw * bsize * 0.9 if k == 0 else bx + side * (hw * bsize + 3.0 + yw + (k - 1) * (
-                2.0 * yw + 3.0) + 0.9 * yw)
-            p0 = (p0[0] + (cx0 - p0[0]) * g, p0[1] + (by - p0[1]) * g)
+        root = (bx + ux * dr * bsize * 0.9, by + dy0 + uy * dr * bsize * 0.9)
+        if place > 0.5:
+            px, py = young_trail(b.plan, place - 1.0, bsize, swing)
+            if g > 0.0:
+                px, py = px + (side * (hw * bsize + 3.0 + yw + (place - 1.0) * (2.0 * yw + 3.0)) - px) * g, py * (1.0 - g)
+            qx, qy = cx - (bx + px), cy - (by + py)
+            q = math.hypot(qx, qy) or 1.0
+            p0 = (bx + px + qx / q * 0.9 * yw, by + py + qy / q * 0.9 * yw)
+        else:
+            p0 = root
+            if g > 0.0:
+                p0 = (p0[0] + (bx + side * hw * bsize * 0.9 - p0[0]) * g, p0[1] + (by - p0[1]) * g)
+        grown = bud * (1.0 - home)
+        p0 = (root[0] + (p0[0] - root[0]) * grown, root[1] + (p0[1] - root[1]) * grown)
         dx, dy = cx - p0[0], cy - p0[1]
         d = math.hypot(dx, dy) or 1.0
         ux, uy = dx / d, dy / d
@@ -1430,16 +1575,17 @@ class Familiars:
                 n = i * 11
                 o = yg.grains[i][11]
                 kk = ease_out((t - 0.4 * o) / 0.8) if home == 0.0 else 1.0 - smoother((now - yg.gone - 0.35 - 0.3 * o) / 0.6)
-                pts[n] = p0[0] + (pts[n] - p0[0]) * kk
-                pts[n + 1] = p0[1] + (pts[n + 1] - p0[1]) * kk
+                pts[n] = root[0] + (pts[n] - root[0]) * kk
+                pts[n + 1] = root[1] + (pts[n + 1] - root[1]) * kk
                 fade = smooth(t / 0.25) if home == 0.0 else 1.0 - smooth((now - yg.gone - 0.75) / 0.3)
                 pts[n + 2] *= fade * (0.35 + 0.65 * kk)
         out.append((yg.slot, pts))
         nh = yg.nh
         hair = []
-        sway = -0.22 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - ask)
         up = -1.0 if ux > 0 else 1.0  # Its perpendicular that points up the screen.
-        bow = sway + 0.5 * up * g  # Asking, each hair bows up a little: a short curve, never a straight leg.
+        # Working, the hairs bow one way and the next, so the trail reads as a soft wave; asking, each bows up a
+        # little. A short curve, never a straight leg.
+        bow = 0.3 * (1.0 if yg.speed > 0 else -1.0) * (1.0 - g) + 0.5 * up * g
         p1 = ((p0[0] + p2[0]) / 2 - uy * d * bow * 0.5, (p0[1] + p2[1]) / 2 + ux * d * bow * 0.5)
         show = smooth((t - 0.2) / 0.6) * (1.0 - smooth((now - (1e9 if yg.gone is None else yg.gone)) / 0.6))
         span = math.dist(p0, p2)
@@ -1467,15 +1613,7 @@ class Familiars:
         grow = smoother(b.fil_p)
         if grow <= 0.0 or b.asking_at is None:
             return None
-        a = self._loop_angle(x, y)
-        lx, ly = 60.0 * sin(a), self.loop_y + 52.0 * sin(a) * cos(a)
-        dx, dy = lx - x, ly - y
-        d = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / d, dy / d
-        p0 = (x + ux * size * 1.05, y + uy * size * 1.05)
-        p2 = (lx - ux * 6.0, ly - uy * 6.0)
-        p1 = ((p0[0] + p2[0]) / 2 + 0.12 * d * abs(uy) * (1 if ux > 0 else -1) * 0.5,
-              (p0[1] + p2[1]) / 2 + 0.1 * d)  # It hangs a little, as a hair does.
+        p0, p1, p2 = self.tether(b, x, y, size)
         n = FIL
         if b.fil is None:
             b.fil = (self._take(n), n)  # Counted in the budget since the ask.
@@ -1504,9 +1642,11 @@ class Familiars:
             if b.last is None:
                 continue
             x, y, z, size, _ = b.last
-            # A body born from a send strand takes over its name there: the name reveals at the strand's end as the
-            # strand lands and rides under the body from the first frame, so it never stays behind at the strand.
-            reveal = now - b.born
+            # A body born from a send strand takes over its name: the name rides under the body from the first frame,
+            # held back while it or the body meets the loop or the hint, and reveals once it is clear.
+            if b.name_at is None:
+                continue
+            reveal = now - b.name_at
             a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
@@ -1516,35 +1656,141 @@ class Familiars:
 
 
     # The companion stage's landed lines, and the hover detail line. --------------------------------------------------
-    def landed_lines(self, now, keep=None):
-        """(text, x, centre y, alpha, reveal seconds, anchor) per finished thread on the companion stage: its name once
-        and how long ago, in the stage's small caps, quiet. They stack in the stage's lower left corner, clear of the
-        orbit, the title block and the send fan, newest at the bottom; a line arrives as its body has poured into the
-        loop and fades when its time is up (keep seconds)."""
-        keep = LANDED_KEEP if keep is None else keep
+    def land(self, fid, name, at):
+        """API: flight fid has landed at time at: its line shows until unland(fid), whatever the count. Landing again
+        renames it in place."""
+        line = self.landed.get(fid)
+        if line is None:
+            cols = [sum(1 for o in self.landed.values() if o.col == c) for c in (0, 1)]
+            # The left column first: the tilted orbit leaves the lower left free, and dips into the lower right.
+            self.landed[fid] = Landed(name, at, 0 if cols[0] < cols[1] + 5 else 1)
+        else:
+            line.name, line.at, line.gone, line.w = name, at, None, None
+
+    def unland(self, fid):
+        """API: flight fid has left the feed: its line fades out, and the lines over it close up."""
+        line = self.landed.get(fid)
+        if line is not None and line.gone is None:
+            line.gone = self.last_t if self.last_t is not None else line.at
+
+    def landed_lines(self, now):
+        """(text, x, centre y, alpha, reveal seconds, anchor) per landed flight on the companion stage: its name once
+        and how long ago, in the stage's small caps at LANDED_SCALE, quiet. Every line shows, in two columns at the
+        stage's left and right edges, each newest at the bottom; the right one takes a line once the left holds five
+        more. The orbit's halves give way to the
+        columns (see _give), so no body, young, name or detail line ever meets them, and a line shows only once the
+        orbit has made its room."""
         st = self.stage
-        self.landed = [(n, at) for n, at in self.landed if now < at + keep + 1.0][-LANDED_MAX - 1:]
+        dt = 0.0 if self.landed_t is None else max(0.0, min(0.1, now - self.landed_t))
+        self.landed_t = now
+        for fid, line in list(self.landed.items()):
+            if line.gone is not None and now > line.gone + 0.5:
+                del self.landed[fid]
         if st.box is None or not st.names:
             return []
         hw, top, bottom = st.box
+        # The orbit has made room for the columns as they are now: solved for them, and arrived.
+        ready = self._give_key is not None and self._give_key[0] == self.landed_boxes() and list(
+            self.sides) == list(self._give_want)
         out = []
-        shown = [(n, at) for n, at in self.landed if now >= at]
-        for k, (name, at) in enumerate(shown):
-            # Each newer line pushes it up one line, eased as the newer one arrives.
-            lift = sum(smoother((now - later) / 0.6) for _, later in shown[k + 1:])
-            # 0.7 of a name's brightness at mid depth, so a landed line never competes with a live body's name.
-            a = 0.7 * NAME_MID * smooth((now - at) / 0.5) * (1.0 - smooth((now - at - keep) / 1.0))
-            if len(shown) - k > LANDED_MAX:
-                a *= 1.0 - smooth((now - shown[k + LANDED_MAX][1]) / 0.6)
-            if a > 0.01:
-                out.append((f"{name} \u00b7 {_ago(now - at)}", -hw + 24.0, bottom - 32.0 - 16.0 * lift, a, now - at,
-                            "l"))
+        for col, lines in enumerate(self._columns()):
+            pitch = self._pitch(len(lines))
+            for k, line in enumerate(reversed(lines)):  # Newest at the bottom.
+                want = bottom - 32.0 - pitch * k
+                line.y = want if line.y is None else line.y + (want - line.y) * (1.0 - math.exp(-dt / 0.15))
+                if line.shown is None and ready:
+                    line.shown = now
+                if line.shown is None or now < line.at:
+                    continue
+                # 0.7 of a name's brightness at mid depth, so a landed line never competes with a live body's name.
+                a = 0.7 * NAME_MID * smooth((now - max(line.at, line.shown)) / 0.5)
+                if line.gone is not None:
+                    a *= 1.0 - smooth((now - line.gone) / 0.5)
+                if a > 0.01:
+                    out.append((f"{line.name} \u00b7 {_ago(now - line.at)}", -hw + 24.0 if col == 0 else hw - 24.0,
+                                line.y, a, now - max(line.at, line.shown), "l" if col == 0 else "r"))
         return out
 
-    def land(self, name, at):
-        """A landed line for name from time at, and every line past its keep time dropped."""
-        now = max(at, self.last_t or at)
-        self.landed = [(n, t) for n, t in self.landed if now < t + LANDED_KEEP + 1.0] + [(name, at)]
+    def _columns(self):
+        """The landed lines in each column, oldest first."""
+        cols = ([], [])
+        for line in sorted(self.landed.values(), key=lambda o: o.at):
+            cols[line.col].append(line)
+        return cols
+
+    def _pitch(self, n):
+        """A column's line pitch: LANDED_PITCH, closer only when its n lines would pass the stage's top margin."""
+        hw, top, bottom = self.stage.box
+        return LANDED_PITCH if n < 2 else min(LANDED_PITCH, (bottom - 32.0 - top - 24.0 - 7.0) / (n - 1))
+
+    def landed_boxes(self):
+        """Each column's box (x0, y0, x1, y1) as it is now and is going, or None: its widest line (as wide as an hour's
+        "88 min ago"), from its highest line to its lowest, 7 px over and under each line's middle."""
+        st = self.stage
+        if st.box is None or not st.names:
+            return (None, None)
+        hw, top, bottom = st.box
+        boxes = []
+        for col, lines in enumerate(self._columns()):
+            if not lines:
+                boxes.append(None)
+                continue
+            for line in lines:
+                if line.w is None:
+                    line.w = LANDED_SCALE * self.measure_label(f"{line.name} \u00b7 88 min ago")
+            w = max(line.w for line in lines)
+            y0 = min(bottom - 32.0 - self._pitch(len(lines)) * (len(lines) - 1),
+                     min(line.y for line in lines if line.y is not None) if any(l.y is not None for l in lines) else 1e9)
+            x0 = -hw + 24.0 if col == 0 else hw - 24.0 - w
+            boxes.append((round(x0), round(y0 - 7.0), round(x0 + w), round(bottom - 32.0 + 7.0)))
+        return tuple(boxes)
+
+    def _give(self, shrink, spread):
+        """How far the orbit's left and right halves narrow, 1 (not at all) down to GIVE_MOST, so no body, young or
+        name on them comes within LANDED_GAP of a landed column. Solved only when the columns, the count
+        or a body's reach changes."""
+        boxes = self.landed_boxes()
+        live = [b for b in self.bodies.values() if b.finish_at is None]
+        key = (boxes, round(shrink, 3), round(spread, 3), tuple(
+            (b.name_half, len(b.young), b.asking_at is not None and b.answered_at is None) for b in live))
+        if key != self._give_key:
+            self._give_key = key
+            self._give_want = tuple(self._give_side(side, box, shrink, spread, live) for side, box in enumerate(boxes))
+        return self._give_want
+
+    def _give_side(self, side, box, shrink, spread, live):
+        if box is None or not live:
+            return 1.0
+        st, ns = self.stage, self.stage.name_scale
+        x0, y0, x1, y1 = box[0] - LANDED_GAP, box[1] - LANDED_GAP, box[2] + LANDED_GAP, box[3] + LANDED_GAP
+        big = st.size * shrink * 1.16  # A body's size in front, its largest: each reach is taken at that size.
+        reach_ = []
+        for b in live:
+            out, up = trail_reach(b.plan, len(b.young), big)  # Its trail reaches further out than its asking row.
+            inner = max(b.name_half, reach(b.plan) * big)
+            reach_.append((inner, max(inner, out), max(reach(b.plan) * big, -up), b.low + NAME_GAP + 14.0 * ns))
+
+        def clear(f):
+            sides = (f, 1.0) if side == 0 else (1.0, f)
+            for i in range(48):
+                x, y, z = st.at(TAU * i / 48, spread, sides)
+                if (x < 0.0) != (side == 0):
+                    continue
+                for inner, outer, up, low in reach_:
+                    bx0, bx1 = (x - outer, x + inner) if x < 0.0 else (x - inner, x + outer)
+                    if bx0 < x1 and x0 < bx1 and y - up < y1 and y0 < y + low:
+                        return False
+            return True
+
+        if clear(1.0):
+            return 1.0
+        if not clear(GIVE_MOST):
+            return GIVE_MOST
+        lo, hi = GIVE_MOST, 1.0
+        for _ in range(7):
+            mid = (lo + hi) / 2.0
+            lo, hi = (mid, hi) if clear(mid) else (lo, mid)
+        return lo
 
     def hover(self, tid):
         """The body under the pointer (its tid), or None."""
@@ -1560,11 +1806,13 @@ class Familiars:
 
     def details(self, now):
         """(text, x, y, alpha, reveal seconds, anchor) per line for the hovered body: a small line under its name (model,
-        how long it has run, how many subagents, and what it is doing), at most DETAIL_WIDE wide and 24 px inside the
-        stage. It wraps between words onto a second line, and it ends under its name's end in the stage's right third
-        (starts under its start in the left third). It drops words from its end rather than meet a neighbour's name or
-        body, and shows nothing if even its first word would. y is a centred line's top, or a left or right anchored
-        line's middle."""
+        how long it has run, how many subagents, and what it is doing). It grows away from the loop: for a body left of
+        the loop it ends under its name's right end, for one right of it it starts under its name's left end, and under
+        the loop it is centred. It wraps between words at DETAIL_WIDE onto a second line, keeps 24 px inside the stage,
+        keeps 16 px off the loop's box, the "LAST ANSWER" hint and the landed columns, and slides toward the loop only
+        when the stage's edge leaves it no room. It drops words from its end rather than meet any of those or a
+        neighbour's name or body, and shows nothing if even its first word would. x is a line's right end ("r"), left end ("l") or middle ("c"); y is
+        a centred line's top, or a left or right anchored line's middle."""
         b = self.bodies.get(self.hovered)
         if b is None or b.last is None or self.hover_a <= 0.01 or not self.stage.names:
             return []
@@ -1575,7 +1823,13 @@ class Familiars:
         young = sum(1 for yg in b.young if yg.gone is None)
         words = [w for w in (model_label(b.model), _ago(now - b.since, short=True),
                              f"{young} subagent{'' if young == 1 else 's'}" if young else None, b.doing) if w]
-        others = []
+        lx, ly = LOOP_BOX
+        others = [(-lx - 16.0, self.loop_y - ly - 16.0, lx + 16.0, self.loop_y + ly + 16.0)]  # The loop, and 16 px.
+        if st.hint:
+            hx, hy0, hy1 = st.hint
+            others.append((-hx - 16.0, self.loop_y + hy0 - 16.0, hx + 16.0, self.loop_y + hy1 + 16.0))
+        others += [(c[0] - LANDED_GAP, c[1] - LANDED_GAP, c[2] + LANDED_GAP, c[3] + LANDED_GAP)
+                   for c in self.landed_boxes() if c]  # The landed columns, and 16 px.
         for o in self.bodies.values():
             if o is not b and o.last is not None:
                 ox, oy = o.last[0], o.last[1]
@@ -1585,48 +1839,73 @@ class Familiars:
                     ot = oy + o.low + NAME_GAP
                     others.append((ox - o.name_half, ot, ox + o.name_half, ot + 14.0 * ns))
         edge = st.box[0] - 24.0 if st.box else 1e9  # 24 px inside the stage's edge.
-        # In the stage's right third it ends under its name's end; in the left third it starts under its name's start.
-        anchor = "r" if x > edge / 3.0 else "l" if x < -edge / 3.0 else "c"
+        anchor = "c" if abs(x) < lx else "r" if x < 0.0 else "l"
         at = x + b.name_half if anchor == "r" else x - b.name_half if anchor == "l" else x
         at = max(-edge, min(edge, at))
         room = min(DETAIL_WIDE, at + edge if anchor == "r" else edge - at if anchor == "l" else 2.0 * (edge - abs(at)))
+        measure = self.measure_label
+        joined = lambda ws: measure(" \u00b7 ".join(ws))
         while words:
-            # It tries its full width, then each break into two lines, so it wraps before it drops a word.
-            joined = lambda ws: self.measure_label(" · ".join(ws))
-            for wide in [room] + [min(room, max(joined(words[:i]), joined(words[i:]))) for i in range(1, len(words))]:
-                lines = _wrap(words, wide, self.measure_label)
-                if len(lines) <= 2:
-                  boxes = []
-                  for k, line in enumerate(lines):
-                      w = self.measure_label(line)
-                      x0 = at - w if anchor == "r" else at if anchor == "l" else at - w / 2.0
-                      t = top + k * 14.0 * ns
-                      boxes.append((x0 - 4.0, t - 2.0, x0 + w + 4.0, t + 13.0 * ns))
-                  if not any(bx[0] < o[2] and o[0] < bx[2] and bx[1] < o[3] and o[1] < bx[3] for bx in boxes
-                             for o in others):
-                      a = 0.8 * self.hover_a * b.name_a
-                      # A left or right anchored line is placed by its middle; a centred one by its top.
-                      return [(line, at, top + k * 14.0 * ns + (4.0 * ns if anchor != "c" else 0.0), a, 9.0, anchor)
-                              for k, line in enumerate(lines)]
-            words.pop()  # It drops words from its end rather than meet a neighbour, or run past two lines.
+            # Its room on the far side first, then each break into two lines, then the full width slid inward: each
+            # width once, and none narrower than one that already ran past two lines.
+            fails = 0.0
+            for wide in dict.fromkeys([max(1.0, room)] + [min(DETAIL_WIDE, max(joined(words[:i]), joined(words[i:])))
+                                                          for i in range(1, len(words))] + [DETAIL_WIDE]):
+                if wide <= fails:
+                    continue
+                lines = _wrap(words, min(wide, 2.0 * edge), measure)
+                if lines is None:
+                    fails = max(fails, wide)
+                    continue
+                placed, boxes = [], []
+                for k, line in enumerate(lines):
+                    w = measure(line)
+                    if w > 2.0 * edge:
+                        break
+                    if anchor == "r":
+                        x1 = max(at, -edge + w)
+                        x0, ax = x1 - w, x1
+                    elif anchor == "l":
+                        x0 = min(at, edge - w)
+                        ax = x0
+                    else:
+                        x0 = max(-edge, min(edge - w, at - w / 2.0))
+                        ax = x0 + w / 2.0
+                    t = top + k * 14.0 * ns
+                    boxes.append((x0 - 4.0, t - 2.0, x0 + w + 4.0, t + 13.0 * ns))
+                    placed.append((line, ax, t + (4.0 * ns if anchor != "c" else 0.0)))
+                else:
+                    if not any(bx[0] < o[2] and o[0] < bx[2] and bx[1] < o[3] and o[1] < bx[3] for bx in boxes
+                               for o in others):
+                        a = 0.8 * self.hover_a * b.name_a
+                        return [(line, ax, ty, a, 9.0, anchor) for line, ax, ty in placed]
+            words.pop()  # It drops words from its end rather than meet any of them, or run past two lines.
         return []
 
 
-DETAIL_WIDE = 520.0  # The detail line's widest, in px.
+DETAIL_WIDE = 360.0  # The detail line's widest before it wraps, in px.
 
 
-def _wrap(words, room, measure):
-    """The detail line's words in lines no wider than room, broken between its parts, or between the words of one
-    part that is too wide alone."""
+def _wrap(words, room, measure, most=2):
+    """The detail line's words in at most `most` lines no wider than room, broken between its parts, or between the
+    words of a part too wide alone; None as soon as another line would start. A word wider than room alone (a long path)
+    is cut at room, by letters, with no ellipsis: nothing runs past the margin."""
     lines, cur = [], ""
     for part in words:
         for i, w in enumerate([part] if measure(part) <= room else part.split(" ")):
+            if measure(w) > room:
+                lo, hi = 0, len(w)
+                while lo < hi:  # The longest start of the word that fits.
+                    mid = (lo + hi + 1) // 2
+                    lo, hi = (mid, hi) if measure(w[:mid]) <= room else (lo, mid - 1)
+                w = w[:lo]
             t = cur + (" " if i else " \u00b7 ") + w if cur else w
             if measure(t) <= room:
                 cur = t
             else:
-                if cur:
-                    lines.append(cur)
+                lines.append(cur)
+                if len(lines) >= most:
+                    return None
                 cur = w
     if cur:
         lines.append(cur)
@@ -1657,8 +1936,20 @@ def _ago(seconds, short=False):
     return text if short else text + " ago"
 
 
-LANDED_KEEP = 600.0  # Seconds a landed line stays.
-LANDED_MAX = 4  # Landed lines at once; a fifth pushes the oldest out.
+class Landed:
+    """A landed flight's line: its name, when it landed, its column (0 left, 1 right), its middle's y as it eases, when
+    it first showed, when it began to leave, and its column's width for it."""
+    __slots__ = ("name", "at", "col", "y", "shown", "gone", "w")
+
+    def __init__(self, name, at, col):
+        self.name, self.at, self.col, self.y, self.shown, self.gone, self.w = name, at, col, None, None, None, None
+
+
+LANDED_GAP = 16.0  # The least gap from a landed column to any body, young, name or detail line.
+# API: landed lines are lettered at LANDED_SCALE of a label's size on the stage, LANDED_PITCH px apart, so twenty and
+# more fit beside six bodies.
+LANDED_SCALE, LANDED_PITCH = 0.75, 12.0
+GIVE_MOST = 0.37  # The narrowest an orbit's half gets for landed lines: its end still clears the loop by 20 px.
 
 
 UNWIND, FLIGHT, SETTLE = 1.0, 0.85, 0.4
@@ -1772,14 +2063,7 @@ def pulse_rows(flock, pulses, now, seconds, start=POOL):
         if b is None or b.last is None or not 0.0 <= t < 1.0:
             continue
         x, y, _, size, _ = b.last
-        lx, ly = loop_point(flock, x, y)
-        dx, dy = lx - x, ly - y
-        d = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / d, dy / d
-        r = reach(b.plan) * size
-        p0 = (x + ux * r * 0.9, y + uy * r * 0.9)
-        p2 = (lx - ux * 6.0, ly - uy * 6.0)
-        p1 = ((p0[0] + p2[0]) / 2 + 0.06 * d * abs(uy) * (1 if ux > 0 else -1), (p0[1] + p2[1]) / 2 + 0.1 * d)
+        p0, p1, p2 = flock.tether(b, x, y, size)
         head = -0.2 + 1.4 * smoother(t)
         head = 1.0 - head if way == "out" else head  # u is 0 at the body and 1 at the loop.
         env = smooth(t / 0.15) * (1.0 - smooth((t - 0.8) / 0.2))
