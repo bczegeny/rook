@@ -10621,7 +10621,7 @@ class _DustGL:
         depth, n = scene.depth, len(scene.depth)
         for k, i in enumerate(self.spring_idx):
             dim = 1.0 if i % rest_every == 0 else scene.extra
-            if i < n and dim > 0.05:
+            if i < n and dim > 0.05 and math.isfinite(rows[k * 11 + 2]):  # A bad row never reaches Python's springs.
                 depth[i] = rows[k * 11 + 2] / dim
 
     def follow(self, scene):
