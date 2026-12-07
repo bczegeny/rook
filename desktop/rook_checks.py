@@ -13378,6 +13378,13 @@ def check_phone():
         va_clip = next(d for _, k, d in got_va if k == "speech" and d.get("turn") == v_ask["turn"])
         st_va, _, _ = await http_raw(c, "GET", f"/speech/{va_clip['id']}", cookie_val=cookie)
         assert st_va == 200
+        voice, c.voice = c.voice, None  # A voice-wanting ask with no voice worker goes to the device as text.
+        _, nw, _ = await http(c, "POST", "/command", {"id": "ask-v-none", "kind": "ask", "text": "No voice.", "voice": True}, cookie)
+        await until(lambda: agent.turns and agent.turns[-1][0] == nw["turn"])
+        c.voice = voice
+        assert "\nYour answer goes to that device as text, and" in agent.turns[-1][1], agent.turns[-1][1]
+        agent.answer()
+        await until(lambda: not c.pending_turns)
         for cid, bad_voice in (("ask-v-str", "true"), ("ask-v-int", 1)):
             before_rc = len(render_calls)
             _, nv, _ = await http(c, "POST", "/command",

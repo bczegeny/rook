@@ -4222,7 +4222,8 @@ class Companion:
             name = v.get("voice_medium") if medium else v.get("voice")  # As start_voice picks it.
             now += f" Your voice is {relay.settings.MEDIUM_VOICE_LOOKS.get(name, name) if medium else name}."
         if client:  # Where this answer plays, as can_speak_stream and the phone's speech queue decide it.
-            voiced = self.phone and self.phone.wants_voice(self.latest_turn)
+            voiced = (self.phone and self.phone.wants_voice(self.latest_turn)
+                      and self.voice and self.voice.returncode is None)  # render_speech's own test.
             now += (f"\nYour answer goes to that device{' as voice and text' if voiced else ' as text'}, and your voice "
                     "does not speak it at the desk.")
         elif self.away_asked and source not in ("spoken", "typed"):
