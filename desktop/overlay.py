@@ -7327,8 +7327,10 @@ class Scene:
 
     def _switch_fly(self):
         """How long each grain's target eases from the old form to the new: SWITCH_FLY, shorter for the card's fast
-        flights. Listening and speaking switch at once, so the voice never waits on a flight (0)."""
-        return 0.0 if self.state in ("listening", "speaking") else SWITCH_FLY * self.delay_scale
+        flights. Listening and speaking switch at once, so the voice never waits on a flight (0). So does the loop at
+        a turn's end: its grains go home as fast as before."""
+        at_once = self.state in ("listening", "speaking") or self.form == "loop"
+        return 0.0 if at_once else SWITCH_FLY * self.delay_scale
 
     def _move(self, now, dt):
         tx, ty, tb = self._targets(self.form, now)
@@ -7339,9 +7341,10 @@ class Scene:
         waiting = now < self.form_at + 0.31 * self.delay_scale
         if waiting:
             # The old form at its own age, as it was showing: at the new form's age it would be back on the loop, and
-            # every grain would leave it at once. A send form has gathered its grains home on the loop already.
+            # every grain would leave it at once. A send form has gathered its grains home on the loop already. Going
+            # home to the loop, leaving at once is the point: the turn's end takes no longer than before.
             at = self.form_at
-            if self.prev not in devs_pack.SEND_FORMS:
+            if self.prev not in devs_pack.SEND_FORMS and self.form != "loop":
                 self.form_at = self.prev_at
             try:
                 old = self._targets(self.prev, now)
