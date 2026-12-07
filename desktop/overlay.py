@@ -5346,9 +5346,10 @@ class FlightsState:
         # a flight home after a drag) they ease out and then cost nothing.
         resting = scene.home and scene.form == "loop" and not scene.dispatch_active(now)
         # On the companion stage the orbit stays through Rook's turn as it is: only the centre changes, so the planets
-        # never blink with a state. Elsewhere flights give way to every form but the resting loop and a send fan.
+        # never blink with a state, but gives way to a diagram or a card's frame. Elsewhere flights give way to every
+        # form but the resting loop and a send fan.
         give = not scene.dark and scene.view is None and scene.spring_gl and not scene.flights_panel and (
-            self.staged or resting or self._fan_at_loop(scene, now))
+            (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now))
         if not self.flock.bodies and not (self.staged and self.flock.landed):
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
         if not give or scene.flights_hidden:
@@ -14394,7 +14395,9 @@ class Overlay(Gtk.Application):
             self._step_stage(now)
         self.scene.flights_staged = self.companion_stage is not None
         self.scene.flights_hidden = not show
-        self.scene.flights_panel = self.answer_open or self.answer_mix > 0 or self._stage_panel
+        stage = self.companion_stage
+        self.scene.flights_panel = (self.answer_open or self.answer_mix > 0 or self._stage_panel
+                                    or self.card.get_visible() or (stage is not None and stage.panel_scene is not None))
         try:
             self.scene.step(now, self._held())
         except Exception as error:
@@ -17699,9 +17702,11 @@ def _check_render():
     # loop, the staged assembly, the strands with the device until the teardown, the gather into the centre, then the
     # next form, never the loop or a lone device. The device stays on the presence's centre, and nothing jumps.
     assert devs_pack.SEND_LOOP_FLOW == 2 * math.pi / LOOP_PERIOD
-    assert set(devs_pack.ICONS["cascade"]["cycle"]) == set(devs_pack.SEND_FORMS) == set(SEND_CYCLE)
+    assert set(devs_pack.ICONS["cascade"]["cycle"]) == set(devs_pack.SEND_FORMS) >= set(SEND_CYCLE)
     three = [{"id": f"x{i}", "name": name, "outcome": "pending"} for i, name in enumerate(("Lark", "Harbor", "Ferns"))]
     ss, t_s, sent, cost = Scene(0.0), 0.0, [], {}
+    loop_line = [(60.0 * math.sin(a), 52.0 * math.sin(a) * math.cos(a))
+                 for a in (k * math.tau / 360 for k in range(360))]
 
     def device_centre(form, now):
         """The device's own centre at this pose, from the grains' own records: the mean of every part's place as drawn,
@@ -17739,9 +17744,9 @@ def _check_render():
             frames.append((time.perf_counter() - started) * 1000.0)
             assert len(tx_s) == GRAINS == len(_form(form)) and all(map(math.isfinite, tx_s + ty_s))
             T, y_off = t_f - ss.form_at, ss.dispatch_y_offset()
-            if 0.45 < T < devs_pack.SEND_MORPH:  # The loop shows before the assembly: every grain's place is on it.
-                looped += 1
-                for i, rec in enumerate(_form(form)):
+            if 0.45 < T < devs_pack.SEND_MORPH:  # The loop shows before the assembly: every grain's place is on it,
+                looped += 1  # in the resting loop's phase (devs_pack._phased).
+                for i, rec in enumerate(devs_pack._phased(_form(form), ss.form_at)):
                     a = rec[0] + T * devs_pack.SEND_LOOP_FLOW
                     assert abs(tx_s[i] - 60.0 * math.sin(a)) < 1e-6, (form, "not on the loop before the assembly")
                     assert abs(ty_s[i] - y_off - 52.0 * math.sin(a) * math.cos(a)) < 1e-6, form
@@ -17768,11 +17773,12 @@ def _check_render():
         for row in ss.dispatch.rows:
             assert ss.dispatch.row_path(row)[:2] == ports[1 if row["side"] > 0 else -1]
         y_off = ss.dispatch_y_offset()
+        recs = devs_pack._phased(_form(form), ss.form_at)  # The record each grain carries.
         for side in (1, -1):
             if form == "send_turbine":
-                mouth = [i for i, rec in enumerate(_form(form)) if rec[3] == 1 and rec[5] == side * 14.0]
+                mouth = [i for i, rec in enumerate(recs) if rec[3] == 1 and rec[5] == side * 14.0]
             else:
-                mouth = [i for i, rec in enumerate(_form(form)) if rec[3] == 2 and rec[4] == side]
+                mouth = [i for i, rec in enumerate(recs) if rec[3] == 2 and rec[4] == side]
             mx = sum(tx_s[i] for i in mouth) / len(mouth)
             my = sum(ty_s[i] - y_off for i in mouth) / len(mouth)
             assert math.hypot(mx - ports[side][0], my - ports[side][1]) < 1.5, (form, side, mx, my, ports[side])
@@ -17794,20 +17800,25 @@ def _check_render():
                     assert ss.dispatch.total == total and ss.dispatch_leaving(t_f), "a late outcome reopened the fan"
                 if ss.send_clock(t_f)[1] > 0.6:
                     pulled_in = pulled_in or abs(ss.dispatch.ports[1][0]) < 0.5 * held_reach
-                y_off = ss.dispatch_y_offset()
-                gathered = sorted(math.hypot(ss.x[i], ss.y[i] - y_off) for i in range(GRAINS))[GRAINS * 9 // 10]
+                gathered = (ss.x[:GRAINS], ss.y[:GRAINS], ss.dispatch_y_offset())  # Measured once it ends.
             else:
                 after += 1
                 assert ss.form not in (*devs_pack.SEND_FORMS, "loop"), (form, ss.form, "after the fan")
                 assert ss.label_text(t_f) == LABELS["thinking"], ss.label_text(t_f)  # The label follows the form.
-        # Nine grains in ten lie near the centre as the next form starts (a few always slip loose).
-        assert gathered is not None and gathered < 10.0, (form, gathered)
+        # Nine grains in ten lie on the loop's line as the next form starts: no knot at the centre.
+        assert gathered is not None, form
+        gx, gy, y_off = gathered
+        gathered = sorted(min(math.hypot(gx[i] - lx, gy[i] - y_off - ly) for lx, ly in loop_line)
+                          for i in range(GRAINS))[GRAINS * 9 // 10]
+        spread = sorted(math.hypot(gx[i], gy[i] - y_off) for i in range(GRAINS))[GRAINS // 2]
+        assert gathered < 10.0 and spread > 25.0, (form, gathered, spread)  # The loop's crossing is its centre too.
         assert pulled_in and repeated and after > 60 and ss.state == "thinking", (pulled_in, after, ss.form)
         ss.handle({"state": "speaking"}, t_f + 0.1)
         ss.step(t_f + 0.15)
         assert ss.dispatch is None and ss.form not in devs_pack.SEND_FORMS
         t_s = t_f + 1.0
-    assert sent[0] != sent[1] and sent[2:] == sent[:2] and set(sent) == set(devs_pack.SEND_FORMS), sent
+    k = len(SEND_CYCLE)  # Sends take the cycle's forms in turn.
+    assert set(sent) == set(SEND_CYCLE) and sent[k:] == sent[:-k], sent
     # The send tool starts at 2 s and its fan comes at 7 s: no device before the fan, then the whole sequence.
     sl, t_l = Scene(0.0), 0.0
     sl.handle({"state": "thinking"}, 0.0)
@@ -18211,7 +18222,7 @@ def _check_send_window_gl():
     try:
         for form in saved:
             others = [f for f in saved if f != form]
-            SEND_CYCLE[:] = [others[0], form, *others[1:]]  # A new send rotates the cycle once, so form comes first.
+            SEND_CYCLE[:] = [*others[:1], form, *others[1:]]  # A new send rotates the cycle once, so form comes first.
             _check_send_window_gl_one()
     finally:
         SEND_CYCLE[:] = saved

@@ -450,15 +450,19 @@ def _phased(points, form_at):
     no grain slides round the eight across the hand-over. The parts keep the free grains nearest them
     (_send_points); the shift only renames which grain carries each record."""
     n = len(points)
+    if not n or not math.isfinite(form_at):
+        return points
     k = round((form_at * SEND_LOOP_FLOW) % _TAU / _TAU * n) % n
     key = (id(points), n, k)
-    if key not in _PHASED:
+    hit = _PHASED.get(key)
+    if hit is None or hit[0] is not points:  # It holds its list, so a freed list's id never returns its records.
         if len(_PHASED) > 16:
             _PHASED.clear()
         order = sorted(range(n), key=lambda i: points[i][0] % _TAU)
         rank = {g: r for r, g in enumerate(order)}
-        _PHASED[key] = [points[order[(rank[i] + k) % n]] for i in range(n)]
-    return _PHASED[key]
+        hit = (points, [points[order[(rank[i] + k) % n]] for i in range(n)])
+        _PHASED[key] = hit
+    return hit[1]
 
 
 def eval_send_tech(name, points, now: float, form_at: float, fire_at: float, gather: float = 0.0,
