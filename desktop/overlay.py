@@ -13239,8 +13239,10 @@ class Overlay(Gtk.Application):
     def _place_card(self, stage):
         x, _, w, _ = stage.panel()
         left = x + (w - CARD_W) / 2
-        if self._hover_card():  # Rook stays in the stage's middle: the Stop card sits at its right.
-            left = max(left, stage.w / 2 + ORB * COMPANION_SCALE / 2 + 24)
+        if self._hover_card() and stage.mode == "alone":
+            # Rook stays in the stage's middle: the Stop card touches its pointer box at its right, so the pointer never
+            # crosses a gap on the way, and the hover holds.
+            left = max(left, stage.w / 2 + ORB * COMPANION_SCALE / 2 - 1)
         lower = self.lower
         lower.set_halign(Gtk.Align.START)
         lower.set_valign(Gtk.Align.CENTER)
@@ -13262,6 +13264,8 @@ class Overlay(Gtk.Application):
         stage = self.companion_stage
         # Media shows on the main screen (view_scene), not in the panel, so only the answer panel and a card count.
         stage.step(self.scene, now, extra=self.answer_open or self.card.get_visible() and not self._hover_card())
+        if self.card.get_visible() and self._stage_box is not None:
+            self._place_card(stage)  # The Stop card follows the stage in and out of wide; same margins are no-ops.
         ps, gl = stage.panel_scene, self._panel_dust()
         if ps is None:
             return
@@ -16792,6 +16796,22 @@ def _check_placement():
         Overlay.handle(ov, {"toggle_answer": True})
         assert ov.toggled == ([True] if answer else []), (answer, on, ov.toggled)
     _check_answer_while_busy()
+    # The companion stage's Stop card on hover: Rook stays in the middle, and the card touches its pointer box.
+    stage, margins = CompanionStage(), {}
+    lower = types.SimpleNamespace(set_halign=lambda _a: None, set_valign=lambda _a: None,
+                                  set_margin_start=lambda px: margins.update(start=px),
+                                  set_margin_bottom=lambda px: margins.update(bottom=px))
+    ov = types.SimpleNamespace(hovered=True, scene=types.SimpleNamespace(state="thinking"), lower=lower)
+    ov._hover_card = Overlay._hover_card.__get__(ov)
+    stage.step(Scene(0.0), 0.0)
+    assert stage.mode == "alone", stage.mode
+    Overlay._place_card(ov, stage)
+    right = stage.centre(0.0)[0] + ORB * COMPANION_SCALE / 2  # The working form's pointer box, as _input_rects has it.
+    assert right - 2 <= margins["start"] + 12 <= right, (margins, right)
+    ov.hovered = False  # Any other card lies centred in the panel, as before.
+    Overlay._place_card(ov, stage)
+    x, _, w, _ = stage.panel()
+    assert abs(margins["start"] + 12 - (x + (w - CARD_W) / 2)) <= 1, (margins, stage.panel())
     print("placement and focus following (monitors, fractional scale, reserved, follow, start order): ok")
     _check_companion_stage()
 
@@ -16833,7 +16853,7 @@ def _check_answer_while_busy():
     def click(ov):
         """A click at the middle of the first rect where the window takes the pointer, and every inner corner hits.
         Rest, as the scene's step would find it: no turn, and no captions in these stand-ins."""
-        ov.scene.home = ov.scene.state not in ("thinking", "speaking")
+        ov.scene.home = ov.scene.state not in ("listening", "thinking", "speaking")
         x, y, w, h = ov._input_rects()[0]
         for px, py in ((x + 1, y + 1), (x + w - 1, y + 1), (x + 1, y + h - 1), (x + w - 1, y + h - 1)):
             assert ov._on_loop(px, py, busy=True), (ov.scene.state, (x, y, w, h), (px, py))
