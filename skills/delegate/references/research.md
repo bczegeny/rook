@@ -25,7 +25,7 @@ Goal: Research this question and report: <the question in one or two sentences>.
 Constraints: Only read and report. Change no file outside this project's folder, open no pull request, push nothing, and save no memory note. Mark every statement as verified, with its source, or as inferred, or as unknown. Your last message is the whole report, because Rook reads only that message, not the thread's history. Keep it under 400 words.
 ```
 
-End with the report-back paragraph from brief.md for the research project's machine. Its "For Rook:" paragraph holds the answer in two or three sentences.
+End with the report-back paragraph from brief.md for the research project's machine. Its "For Rook:" section holds the answer as a headline, then the facts and sources behind it.
 
 ## Hearing back
 

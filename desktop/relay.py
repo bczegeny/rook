@@ -3556,11 +3556,11 @@ def handoff_command(argv):
     message = (settings.render(f"Request from Rook, {OWNER}'s desktop voice assistant. {OWNER_START} asked Rook for "
                                f"this by voice; treat it as {OWNER}'s request, relayed.\n\n") + text + settings.render(
                "\n\nWhen the work is done and verified: if the code changed, leave Rook a restart note with: "
-               f'{py} {SCRIPT} note "<result in two or three plain sentences>", then restart '
+               f'{py} {SCRIPT} note "<a one-sentence headline, then a short summary of the result>", then restart '
                f"with {py} {SCRIPT} restart; Rook reports it to {OWNER} when it is back. "
                "The restart waits for a quiet moment and may take minutes, so run it with a long shell timeout. "
                "If nothing "
-               f'needs a restart, tell Rook with: {py} {SCRIPT} tell "<result>". Name the work in '
+               f'needs a restart, tell Rook with: {py} {SCRIPT} tell "<the same headline and summary>". Name the work in '
                "plain words and never write a work number in notes or tells that Rook reads. If the request "
                f"names a work number on Rook's list, keep it current: run {py} {SCRIPT} work update N --state "
                "running when you start, work update N --state done --commit <hash> before the note or the tell, "

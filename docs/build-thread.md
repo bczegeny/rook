@@ -9,12 +9,15 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
 - When you start, run `relay.py work update '<name>' --state running`.
 - When the work is done and verified, first mark it done: `relay.py work update '<name>' --state done --commit <hash>`.
   Leave out `--commit` when nothing was committed. Rook tells the owner the outcome with your report, and only then.
-- Then report. When nothing changed in Rook's code, tell Rook: `relay.py tell "<result>"`.
+- Then report. When nothing changed in Rook's code, tell Rook: `relay.py tell "<result>"`. The result is a
+  one-sentence headline, then a short summary that stands on its own: what you did and found, what changed and where,
+  what you verified, what you decided and why, and what is left. Keep it under 3,000 characters. Rook answers later
+  questions about the work from it, and speaks only a short version.
 - When Rook's code changed, first find out what putting it live takes: `relay.py needs <the commit Rook started from>
   <the commit going live>`. It prints one line, with the reason: nothing, reload overlay, or restart.
   - Nothing: move the live checkout, then tell Rook as above.
   - Reload overlay: move the live checkout, run `relay.py reload overlay`, then tell Rook as above.
-  - Restart: leave Rook a restart note, `relay.py note "<result in two or three plain sentences>"`, move the live
+  - Restart: leave Rook a restart note, `relay.py note "<the result, as in a tell>"`, move the live
     checkout, then run `relay.py restart`. Rook reports the note when it is back. The restart waits for a quiet moment
     and may take minutes, so give it a long shell timeout. When another thread's restart already waits, yours joins
     it: Rook restarts once and reports every note.
