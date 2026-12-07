@@ -449,7 +449,7 @@ FORM_FOR_STATE = {"listening": "ear", "transcribing": "rows", "thinking": "latti
 ACTIVITY_FORMS = {"find_npc": "figure2_a", "find_quest": "exclaim2_a", "find_item": "chest2_a",
                   "find_upgrades": "sword3_a", "find_price": ("coins2_a", "coins2_c"), "find_object": "pickaxe3_e",
                   "WebSearch": ("globe3_a", "globe3_c"), "WebFetch": ("globe3_a", "globe3_c"), "Grep": "magnifier", "Glob": "magnifier", "Read": ("read7_a", "read7_b"),
-                  "Edit": "writing2_b", "Write": "writing2_a", "NotebookEdit": "writing2_b", "Bash": ("prompt3_b", "prompt2_c"), "Skill": "cog2_a",
+                  "Edit": "writing2_b", "Write": "writing2_a", "NotebookEdit": "writing2_b", "Bash": "prompt2_c", "Skill": "cog2_a",
                   "recall": "book2_a", "note": "book2_a", "forget": "book2_a",
                   "t3_thread_send": "send_turbine", "t3_thread_launch": "send_turbine", "handoff": "send_turbine",
                   "t3_pending_request": "send_turbine",  # rook.py names only an answer so; a list or read reads.
