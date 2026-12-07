@@ -4148,6 +4148,7 @@ class Companion:
         noted, took_news = [], False
         if (self.cut_note and self.cut_note.get("entries") and source in ("spoken", "typed") and not self.dark
                 and not client and self.voice and self.voice.returncode is None):
+            # A message deliver_one holds mid-hand-over is not taken: it comes back through the queue.
             keys, head = set(self.cut_note["entries"]), self.deliver_head
             if head and not self.deliver_handing and (head[0], *head[1][:2]) in keys:
                 noted, self.deliver_head = [head], None  # deliver_one sees it gone and lets it go.
@@ -4167,7 +4168,7 @@ class Companion:
                     "result is not told yet.")
             note = f"{line}\n{note}" if note else line
         prior_tools = len(self.turn_tools) if steer else 0
-        if joined:  # What the run said before his words joined is not his answer.
+        if steer and source in ("spoken", "typed"):  # What the run said before these words is not their answer.
             self.spoken_from = len(self.turn_spoken)
         self.finish_deferred(heard=False)
         turn = turn or str(uuid4())
@@ -9388,7 +9389,7 @@ class Companion:
                         self.cut_note = None
                     else:  # The owner's unheard answer stays: only this message leaves the note.
                         left = [key for key in self.cut_note["entries"] if key != (arrived, event, text)]
-                        self.cut_note = {**self.cut_note, "entries": left, "news": self.cut_note["news"] if left else None}
+                        self.cut_note = {**self.cut_note, "entries": left, "news": self.cut_note.get("news") if left else None}
 
     def unheard(self, stamp, quiet=False):
         """The owner did not hear the turn that took this stamp's news along, to its end. That news goes back to the

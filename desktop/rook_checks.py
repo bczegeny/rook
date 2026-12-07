@@ -11429,17 +11429,18 @@ def check_journal():
         await agent(c, result(c, "PASS"))
         await asyncio.sleep(0.05)
         assert len(sent) == before + 1, sent[before:]
-        # What the run spoke before his words joined is not his answer: a PASS after it still asks again.
-        c.pending_turns, c.matt_turn, c.turn_source, c.turn_spoken = {"t-timer"}, False, "timer", ["The timer is done."]
-        await talk(c, "What time is it?")
-        before = len(sent)
-        await agent(c, result(c, "PASS"))
-        for _ in range(100):
-            if len(sent) > before:
-                break
-            await asyncio.sleep(0.01)
-        assert len(sent) == before + 1 and "You answered PASS" in sent[-1], sent[before:]
-        await agent(c, result(c, "PASS"))
+        # What the run spoke before his words joined, or before his second steer, is not his answer: PASS asks again.
+        for mine, source in ((False, "timer"), (True, "spoken")):
+            c.pending_turns, c.matt_turn, c.turn_source, c.turn_spoken = {"t-run"}, mine, source, ["Checking that now."]
+            await talk(c, "What time is it?")
+            before = len(sent)
+            await agent(c, result(c, "PASS"))
+            for _ in range(100):
+                if len(sent) > before:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(sent) == before + 1 and "You answered PASS" in sent[-1], sent[before:]
+            await agent(c, result(c, "PASS"))
         # It spoke between tools, then closed on PASS: what it spoke is the answer, and nothing asks again.
         await talk(c, "Change the voice.")
         before = len(sent)
