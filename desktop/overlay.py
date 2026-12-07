@@ -7400,12 +7400,13 @@ class Scene:
         sin, cos = math.sin, math.cos
         n_tz = len(tz)
         n_oz = len(old_z) if old_z is not None else 0
+        n_old = len(old[0]) if old is not None else 0  # A grown swarm's new grains take their own target.
         px, py = self.push
         for i in self.idx:
             since = now - start - delay[i] * dscale
             gx, gy, gb = tx[i], ty[i], tb[i]
             gz = tz[i] if i < n_tz else 0.0
-            if old is not None and since < fly:
+            if i < n_old and since < fly:
                 # Eased from the old form's place to the new one's over fly, as _SPRING_COMP does.
                 e = 0.0 if since <= 0.0 else 1.0 - (1.0 - since / fly) ** 3
                 oz = old_z[i] if i < n_oz else 0.0
