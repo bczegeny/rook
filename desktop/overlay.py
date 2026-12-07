@@ -1991,6 +1991,13 @@ def _reveal_rows(geometry, t, origin, x, y):
     return rows
 
 
+def _fade_rows(rows, k):
+    """Reveal rows (see _reveal_rows) with each grain's alpha scaled by k."""
+    if k < 1.0:
+        rows[2::11] = [a * k for a in rows[2::11]]
+    return rows
+
+
 def _paint_reveal_rows(cr, rows, cx=0.0, cy=0.0):
     """The Cairo fallback for _reveal_rows: small additive gold grains, as DispatchState.draw_strands_cairo draws."""
     if not rows:
@@ -5595,6 +5602,7 @@ class Scene:
         self.replay_pulse_at = -math.inf  # When the debug replay was armed, for the loop's faint pulse.
         self.label_anchor = None
         self.label_offset = None  # On the companion stage: where the label's middle goes about the working centre.
+        self.label_fade = 1.0  # On the companion stage: how much of the label shows (see CompanionStage.label_fade).
         self.label = ""
         self.label_alpha = 0.0
         self.label_at = -math.inf  # When the label took a new text: its reveal runs from here (see _reveal_rows).
@@ -7827,7 +7835,7 @@ class Scene:
             geometry = self._label_geometry()
             cr.mask(_reveal_mask(geometry[0], t, origin, offset, -h / 2, alpha))
             if grains:
-                _paint_reveal_rows(cr, _reveal_rows(geometry, t, origin, offset, -h / 2))
+                _paint_reveal_rows(cr, _fade_rows(_reveal_rows(geometry, t, origin, offset, -h / 2), fade))
         else:
             cr.paint_with_alpha(alpha)
         cr.restore()
@@ -7853,12 +7861,12 @@ class Scene:
         """The label's reveal grains for the dust engine, relative to the working centre; empty at rest."""
         t = now - self.label_at
         if (not LETTERING or LETTERING["reveal"] != "spread" or not 0.0 <= t < REVEAL_SECONDS or not self.label
-                or self.label_alpha <= 0.01 or PALETTE["label_plate"]):
+                or self.label_alpha <= 0.01 or PALETTE["label_plate"] or self.label_fade <= 0.005):
             return []
         geometry = self._label_geometry()
         w, h = geometry[2]
         x, y, offset, origin = self._label_spot(0.0, 0.0, w)
-        return _reveal_rows(geometry, t, origin, x + offset, y - h / 2)
+        return _fade_rows(_reveal_rows(geometry, t, origin, x + offset, y - h / 2), self.label_fade)
 
     def _step_guide(self, now, dt):
         """The guide fades out, then reveals its new text or place, as the label does. In a turn it glides down under a
@@ -7929,7 +7937,7 @@ class Scene:
             cr.set_source_surface(sprite, sx, sy)
             if reveal:
                 cr.mask(_reveal_mask(geometry[0], t, "centre", sx, sy, a * alpha))
-                _paint_reveal_rows(cr, _reveal_rows(geometry, t, "centre", sx, sy))
+                _paint_reveal_rows(cr, _fade_rows(_reveal_rows(geometry, t, "centre", sx, sy), 1 - dim))
             else:
                 cr.paint_with_alpha(a * alpha)
             y += ih + GUIDE_GAP
@@ -8080,6 +8088,7 @@ class CompanionStage:
     glide that turns mid-way turns from where it is. A diagram lives in a panel scene of its own, whose grains come out
     of the presence and go back into it. No GTK: the overlay, the renders and the checks drive it the same way."""
 
+    _probe = None  # A 1 x 1 Cairo context to measure READ MORE with (see read_more), made once.
     CAPTION_PAD = 24  # Room at the caption column's left for the light theme's caption plates and the halo.
 
     def __init__(self, size=COMPANION_STAGE):
@@ -8234,8 +8243,9 @@ class CompanionStage:
             crossed = fl.detail_crosses(fl.foot)
             fx, fy, fw, _ = self.foot()
             fl.band = ((fx - cx) / k, (fy - COMPANION_BAND - cy) / k - off, (fx + fw - cx) / k, (self.h - cy) / k - off,
-                       max((line[4] for line in fl.foot), default=0.0))
+                       max([line[4] for line in fl.foot] + [self.talk(scene, now) * (1 - self.detail_dim)]))
         self.detail_dim = min(1.0, self.detail_dim + dt / 0.18) if crossed else max(0.0, self.detail_dim - dt / 0.3)
+        scene.label_fade = self.label_fade(scene, now)  # So the label's reveal grains fade with it too.
         ps = self.panel_scene
         if ps is not None:
             if ps.state != scene.state:
@@ -8395,7 +8405,7 @@ class CompanionStage:
                     bx, by, bw, bh = s.box(c.clock)
                     top = y + (CAPTION_TOP + by - bh / 2) * k
                     out.append((x + (bx - bw / 2) * k, top, x + (bx + bw / 2) * k, top + bh * k, c.alpha(now) * a))
-        talk = max((line[4] for line in out), default=0.0)
+        talk = self.talk(scene, now)
         guide = self.guide_weight(scene) * (1 - talk)
         if guide > 0.0:
             gx, gy, gk = self.guide_spot(scene)
@@ -8410,8 +8420,8 @@ class CompanionStage:
         return out
 
     def talk(self, scene, now):
-        """How strongly the captions show."""
-        return max((c.alpha(now) * a for c in scene.captions for _, a in c.visible()), default=0.0)
+        """How strongly the captions show: whole across a page turn and a hand-over, falling only as a caption ends."""
+        return max((c.alpha(now) for c in scene.captions), default=0.0)
 
     def guide_weight(self, scene):
         """How strongly the held guide shows on the foot line: in a turn out of the wide panel, else 0."""
@@ -8425,8 +8435,9 @@ class CompanionStage:
 
     @staticmethod
     def _guide_tall(scene):
-        """The held guide's lines' height, in its own units."""
-        return sum(_type_geometry(*line)[0][3] for line in _guide_lines(*scene.guide_shown[:2]))
+        """The held guide's lines' height with the gaps between them, in its own units."""
+        lines = _guide_lines(*scene.guide_shown[:2])
+        return sum(_type_geometry(*line)[0][3] for line in lines) + GUIDE_GAP * (len(lines) - 1)
 
     def label_fade(self, scene, now):
         """How much of Rook's label shows: on the foot line it gives way to the captions, the held guide and a hover
@@ -8442,14 +8453,15 @@ class CompanionStage:
         the wide panel it sits on the foot line instead, as the planets under the presence leave no room there."""
         cx, cy = self.centre(scene.last)
         k, room = COMPANION_SCALE, self.w - 2 * COMPANION_MARGIN
+        if self.guide_weight(scene):  # Centred on the stage, whatever the side, through a glide back from wide too.
+            k = min(k, room / max(1, scene.guide_w))
+            fx, fy, fw, fh = self.foot()
+            return self.w / 2 / k, (fy + fh / 2) / k - self._guide_tall(scene) / 2, k
         if self.side(scene.last) > 0.0:
             room = self.panel()[0] - 2 * COMPANION_MARGIN
             cx = COMPANION_MARGIN + room / 2
         k = min(k, room / max(1, scene.guide_w))
         x = min(max(cx, COMPANION_MARGIN + scene.guide_w * k / 2), self.w - COMPANION_MARGIN - scene.guide_w * k / 2)
-        if self.guide_weight(scene):
-            fx, fy, fw, fh = self.foot()
-            return x / k, (fy + fh / 2) / k - self._guide_tall(scene) / 2, k
         y = cy / k + (scene.rest_y_offset() + GUIDE_REST_DY if scene.guide_shown[2] else ORB / 2 + 34) * (
             COMPANION_SCALE / k)
         return x / k, y, k
@@ -8478,8 +8490,9 @@ class CompanionStage:
 
     def read_more(self, scene):
         """READ MORE's room beside the foot line's end, in caption units: the gap and its sprite."""
-        probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
-        return READ_MORE_GAP + scene._label_sprite(probe, "READ MORE")[1]
+        if CompanionStage._probe is None:
+            CompanionStage._probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+        return READ_MORE_GAP + scene._label_sprite(CompanionStage._probe, "READ MORE")[1]
 
     def paint_hud(self, cr, scene, now, dim=0.0):
         """The captions on the stage, COMPANION_CAPTION times their size (see caption_place)."""
@@ -13072,7 +13085,7 @@ class Overlay(Gtk.Application):
             CAPTION_LEFT, CAPTION_COLUMN = stage is not None, column  # The stage's column, one line a page.
             self.scene.refont()
         scene = self.scene
-        scene.push, scene.diagram_room, scene.label_offset = (0.0, 0.0), None, None
+        scene.push, scene.diagram_room, scene.label_offset, scene.label_fade = (0.0, 0.0), None, None, 1.0
         if stage is None:
             self._stage_widgets(None)
             self._win_width = WIDTH
@@ -15507,7 +15520,7 @@ def _check_companion_stage():
         st, sc = CompanionStage(), Scene(0.0)
         sc.lift, sc.rest_pad = round(st.horizon()) - ORB // 2, round(st.horizon())
         t = [0.0]
-        xs = []
+        xs, fades = [], []  # The presence's x, and the label's fade with the caption pages showing, each frame.
 
         def run(seconds, extra=False):
             end = t[0] + seconds
@@ -15520,6 +15533,7 @@ def _check_companion_stage():
                     st.panel_scene.step(t[0])
                 sc.step(t[0])
                 xs.append(st.centre(t[0])[0])
+                fades.append((st.label_fade(sc, t[0]), {id(p) for c in sc.captions for p, _ in c.visible()}))
             return pushed
 
         def x():
@@ -15575,6 +15589,7 @@ def _check_companion_stage():
             sc.handle({"activity_detail": detail}, t[0])
             if k == 1:
                 sc.handle({"caption": long, "seconds": 2.0}, t[0])
+                fades.clear()
             run(1.6)
             assert st.mode == "alone" and sc.label == ACTIVITY_LABELS[tool], (sc.label, tool)
             if k == 1:
@@ -15584,6 +15599,13 @@ def _check_companion_stage():
                 assert abs(words(cap)[0] + words(cap)[2] / 2 - st.w / 2) < 2, cap  # Centred.
                 assert fy - 1 <= words(cap)[1] and words(cap)[1] + words(cap)[3] <= fy + fh + 1, (cap, st.foot())
                 assert st.label_fade(sc, t[0]) < 0.01, st.label_fade(sc, t[0])  # The label gives way.
+                after = fades[next(n for n, (f, _) in enumerate(fades) if f < 0.01):]  # And holds there through a turn.
+                assert max(f for f, _ in after) < 0.01 and len(set().union(*(p for _, p in after))) > 1, after
+                sc.handle({"activity": "Edit"}, t[0])  # A new label under the caption: its reveal shows no grains.
+                run(0.35)
+                assert sc.label_fade < 0.01 and sc.reveal_gl_rows(t[0]) == [], (sc.label_fade, LETTERING)
+                sc.label_fade = 1.0
+                assert not (LETTERING and LETTERING["reveal"] == "spread") or sc.reveal_gl_rows(t[0]), "no reveal"
             sc.handle({"state": "thinking", "activity": ""}, t[0])
             if k == 1:
                 sc.handle({"caption": ""}, t[0])
