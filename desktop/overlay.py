@@ -5565,8 +5565,9 @@ class Scene:
         self._target_z = [0.0] * n
         self.omega = [rng.uniform(7.5, 10.0) for _ in range(n)]
         self.delay = [rng.uniform(0, 0.3) for _ in range(n)]  # Drawn still, so the draws after it stay the same.
-        # Each grain's delay follows its place on the loop, so neighbours leave together, not as a cloud.
-        self.delay = [0.15 - 0.15 * math.cos(along) for along, _ in _form("loop")[:n]]
+        # Each grain's delay follows its place on the loop, so neighbours leave together, not as a cloud. Both tips
+        # leave first and the crossing last, so a form arrives centred, never from one side.
+        self.delay = [0.15 - 0.15 * math.cos(2 * along) for along, _ in _form("loop")[:n]]
         self.curl = [rng.uniform(-0.7, 0.7) for _ in range(n)]
         # Shimmer frequencies are whole multiples of the loop's, so the resting loop repeats exactly.
         beat = 2 * math.pi / LOOP_PERIOD
