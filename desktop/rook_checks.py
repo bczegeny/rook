@@ -6084,7 +6084,8 @@ def check_timing():
                                   stdin=SimpleNamespace(write=lambda line: sent_voice.append(json.loads(line)))),
             log=lambda event, **fields: rows.append((event, fields)),
             show=lambda state, **fields: None,
-            harness=SimpleNamespace(turn=lambda *args: None, name="Stand-in"))
+            harness=SimpleNamespace(turn=lambda *args: None, name="Stand-in"),
+            turn_lock=asyncio.Lock(), list_read=lambda: asyncio.sleep(0))  # A PASS on an owner turn asks again.
         c.capture_finished.set()
         c.exit.set()
         voice_reader = asyncio.create_task(c.read_voice(c.voice))
