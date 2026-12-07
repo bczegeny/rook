@@ -2914,6 +2914,7 @@ class Companion:
     phone_turns = frozenset()  # Turns a device sent, whose answers go to that device and are not spoken here.
     turn_clients = MappingProxyType({})  # turn: the device that sent it. __init__ gives each Companion its own.
     phone_task = None  # The phone server's start, which runs beside Rook's own.
+    away_asked = None  # When the owner's last request came from a device, until one comes from the desk. Wall time.
     answer_items = frozenset()  # Speech ids of answers. A timer line or an audition is not one, and owes nothing.
     # This reply's answer pieces in order: speech id -> [text, end]. end stays None until the piece ends, then holds
     # its (heard, middle, unheard). A new piece makes a new dict, so a note keeps the pieces it saw.
@@ -3654,7 +3655,11 @@ class Companion:
                   f"of {OWNER}'s talk key with nothing said only silences your voice: your turn goes on, and your next "
                   f"request says that {pn('he')} may not have heard that answer. When a "
                   f"request that is not from {OWNER} comes within about half a minute of your last speech, {pn('he has', 'they have')} had no "
-                  f"chance to answer you yet. Then do not ask again, and do not say you are still waiting. When {OWNER} asks for a timer, run "
+                  f"chance to answer you yet. Then do not ask again, and do not say you are still waiting. A request "
+                  f"from {pn('his')} phone or another device says where your answer goes. Your voice at the desk "
+                  "may then go unheard, so do a short job in that same turn and answer there, and do not promise to "
+                  f"tell {pn('him')} later by voice. A later request may say that {pn('his')} last request came from "
+                  f"a device, not the desk. Then {pn('he')} may not be at the desk to hear you. When {OWNER} asks for a timer, run "
                   f"{_desk.python_exe()} {ROOT}/desktop/relay.py timer set, then a duration such as 10m, 90s, or 1h30m, "
                   f"or --at with a clock time, such as 3:30 pm or 15:30. Add a short label only when {pn('he says', 'they say')} what it is for. timer list "
                   "shows the timers, and timer cancel, with an id, a label, or all, stops them. Confirm a new timer in one "
@@ -4192,6 +4197,9 @@ class Companion:
             self.last_matt_wall = time.time()
             self.matt_turn_seq += 1
             self.save_presence()
+            self.away_asked = None
+        elif source in ("spoken", "typed"):
+            self.away_asked = time.time()
         if self.dark:
             self.log("dark_turn", turn=self.latest_turn, source=source)
         if report is not None:
@@ -4213,6 +4221,14 @@ class Companion:
             medium = v.get("voice_engine") == "medium" and (relay.MEDIUM_VOICE_URL or v.get("medium_voice_url") or relay.medium_voice_url())
             name = v.get("voice_medium") if medium else v.get("voice")  # As start_voice picks it.
             now += f" Your voice is {relay.settings.MEDIUM_VOICE_LOOKS.get(name, name) if medium else name}."
+        if client:  # Where this answer plays, as can_speak_stream and the phone's speech queue decide it.
+            voiced = self.phone and self.phone.wants_voice(self.latest_turn)
+            now += (f"\nYour answer goes to that device{' as voice and text' if voiced else ' as text'}, and your voice "
+                    "does not speak it at the desk.")
+        elif self.away_asked and source not in ("spoken", "typed"):
+            now += relay.settings.render(f"\n{OWNER_START}'s last request came from a device, not the desk, "
+                                         f"{relay.span(time.time() - self.away_asked)} ago. None has come from the "
+                                         "desk since.")
         if self.dark:
             since = relay.time_of_day(self.dark["since"])
             until = (f"until {relay.time_of_day(self.dark['until'])}" if self.dark["until"]
