@@ -5501,12 +5501,14 @@ class Companion:
         compressed, its exact speech, and its diagram or media. It sends nothing to the agent and runs no tool or
         send: it only drives the overlay and the voice, so the agent's conversation never learns of it. wake skips
         the thinking phase and every form, so Rook wakes up into speech as an unprompted turn does."""
-        started, cut, think, real, replayed = time.monotonic(), True, 0.0, self.last_reply, None
+        started, cut, think = time.monotonic(), True, 0.0
         try:  # All of it: an error anywhere still clears replay_task, so Rook never stays busy.
+            reply = dict(tape["reply"])
             self.replay_rec, self.turn_timing = None, None
             self.scene_steps, self.diagram_names, self.diagram_seen = 0, (), frozenset()
             self.flush_pending_timing()
-            self.last_reply = replayed = dict(tape["reply"])
+            if not wake:  # A wake replay, maybe of a pinned older answer, leaves the newest as the last reply.
+                self.last_reply = reply
             think, turn, other = replay_thinking(random)
             events = tape["events"]
             if wake:  # Only the speaking state replays: no thinking state and no tool form.
@@ -5527,7 +5529,7 @@ class Companion:
                 elif kind == "say":
                     queued = set(self.voice_texts)
                     if wake and self.overlay_last.get("state") != "speaking":  # Its levels show only while speaking.
-                        self.show("speaking", details=self.last_reply.get("details"), replay=True)
+                        self.show("speaking", details=reply.get("details"), replay=True)
                     self.say(*value, answer=False)  # A replay, Shift+right-click's or a wake's, never marks a stamp.
                     if wake:  # The mark: the turn's books skip this speech.
                         self.replay_items = self.replay_items | (set(self.voice_texts) - queued)
@@ -5541,8 +5543,6 @@ class Companion:
         finally:
             if self.replay_task is asyncio.current_task():
                 self.replay_task = None
-            if wake and self.last_reply is replayed:  # A pinned older answer: the newest stays the last reply.
-                self.last_reply = real
             self.log("debug_replay", thinking=round(think, 1), seconds=round(time.monotonic() - started, 1),
                      recorded=round(tape["events"][-1][0], 1) if tape and tape["events"] else 0, cut=cut, wake=wake)
         if self.voice_id is None:  # Its speech already ended: the answer rests, and the music comes back.
