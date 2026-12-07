@@ -17924,7 +17924,8 @@ def _check_render():
     top = max(range(GRAINS), key=lit.__getitem__)
     gap = (_form("loop")[top][0] + 2.0 * 2 * math.pi / LOOP_PERIOD - 2.0 * 2 * math.pi / QUIET_LAP + math.pi) % (
         2 * math.pi) - math.pi
-    assert min(lit) > 1.07 and lit[top] > 1.75 and abs(gap) < 0.1, (min(lit), lit[top], gap)
+    lag = GLOW_TAU * 2 * math.pi * (1 / QUIET_LAP - 1 / LOOP_PERIOD)  # The grains' glow eases, so it trails the comet.
+    assert min(lit) > 1.07 and lit[top] > 1.75 and -0.1 - lag < gap < 0.1, (min(lit), lit[top], gap, lag)
     for end, home in (({"state": "speaking"}, False), ({"state": "hidden"}, True),
                       ({"state": "thinking", "quiet": False}, False)):
         q, ref = _simulate(work, 2.0)[0], _simulate([ready], 2.0)[0]  # ref: the same end with no quiet turn before.

@@ -855,7 +855,7 @@ def check_answers():
     feed(sc, {"flights": roster([0, 1], asking=(0,))}, clock.t)
     run(2.5)
     feed(sc, {"state": "thinking"}, clock.t)
-    run(0.5)
+    run(ov.REST_OUT + 0.1)
     feed(sc, {"flights": roster([0, 1])}, clock.t)
     assert not sc.flights.visible() and b.ask_p == 0.0, "an unseen answer"
     sc, clock, run = live(view="always")
@@ -928,7 +928,7 @@ def check_reused_ids():
     feed(sc, {"flights": roster([0, 1])}, clock.t)  # Oak/t1's young goes home...
     feed(sc, {"flights": roster([0, 1], young={1: 1})}, clock.t)  # ...and the same id buds again.
     feed(sc, {"state": "thinking"}, clock.t)  # The view hides as flights give way to a turn.
-    run(0.5)
+    run(ov.REST_OUT + 0.1)
     flock = sc.flights.flock
     assert not sc.flights.visible()
     assert "oak/t0" in flock.bodies and flock.bodies["oak/t0"].finish_at is None, "the flight that came back"
