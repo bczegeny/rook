@@ -250,7 +250,8 @@ QUIET_LAP, QUIET_PEAK, QUIET_LIFT, QUIET_IN, QUIET_OUT = 2.4, 2.2, 0.18, 0.4, 0.
 # A quiet turn replaces the comet: the loop rises over "rise" s to "level" of today, and a glare laps it once every
 # "lap" s: the loop's own grains brighten in a soft band "band" rad wide each side of its centre, up to 1 + "peak" times
 # the level, like light sliding along a metal ring. It adds no grains and no orb. When the quiet turn ends, the loop
-# falls back to rest over REST_FALL s. A turn of the owner's own lights it fully in REST_OUT s.
+# falls back to rest over REST_FALL s. A turn of the owner's own lights it fully in REST_OUT s, and the next form
+# starts in that same fading dim, so the light rises with no step (see _targets).
 REST_LOOK = "dense_fleck"
 REST_LOOKS = {
     "today": None,
@@ -263,8 +264,10 @@ REST_LOOKS = {
     "dense_fleck": {"dim": 0.3, "flecks": 14, "twinkle": (2.0, 4.0), "level": 1.0, "rise": 1.0, "lap": 4.0,
                     "peak": 1.4, "band": 0.40},
 }
-REST_SETTLE, REST_IN, REST_OUT, REST_FALL = 1.2, 2.0, 0.2, 1.5
+REST_SETTLE, REST_IN, REST_OUT, REST_FALL = 1.2, 2.0, 0.6, 1.5
 REST_EVERY = 3
+GLOW_TAU = 0.1  # Seconds a grain's glow takes to follow its target (1/e), so no grain lights or goes out in one frame.
+VOICE_FORMED = 0.6  # Past this many seconds into listening or speaking, glow that follows the voice or mic is instant.
 # Particle engine prototype variant: "baseline", "A" (soft HDR + depth), "B" (+ Kawase glow), "C" (+ 3D forms).
 PARTICLE_VARIANT = "C"
 KAWASE_BLOOM_STRENGTH = 0.38
@@ -6680,6 +6683,12 @@ class Scene:
             # hit point, about the form's centre, brightness only (Familiars.shimmer_at). The loop takes its own (see
             # _form_targets).
             tb = self._shimmer(tb, lambda flock: self._form_light(flock, tx, ty, now))
+        if name != "loop" and self.rest_dim > 0.0 and REST_LOOKS[REST_LOOK]:
+            # A form that follows the dim rest starts in it, as it fades over REST_OUT: each grain keeps its own rest
+            # light (its fleck or its dim), so the loop the form starts from does not light up in one step. The form
+            # a grain still holds on its delay (prev, see _move) takes it too.
+            tb = list(tb)
+            self._rest_look(REST_LOOKS[REST_LOOK], None, 0.0, tb, now, glare_on=False)
         if self.companion_home is not None and name != "render":
             # The companion stage's panel scene: every form but its diagram is the presence's own, at its size and place, so
             # the grains come out of the presence and go back into it (see CompanionStage.open_panel).
@@ -6709,9 +6718,9 @@ class Scene:
         cx, cy, longer = (left + right) / 2, (top + bottom) / 2, max(right - left, bottom - top)
         return lambda i: flock.shimmer_at(tx[i] - cx, ty[i] - cy, now, longer)
 
-    def _rest_look(self, look, points, flow, tb, now):
-        """REST_LOOK on the loop's brightness tb: the dim rest with its flecks, and the quiet turn's glare."""
-        rest, glare = _smooth(self.rest_dim), _smooth(self.glare_mix)
+    def _rest_look(self, look, points, flow, tb, now, glare_on=True):
+        """REST_LOOK on the loop's brightness tb: the dim rest with its flecks, and the quiet turn's glare (glare_on)."""
+        rest, glare = _smooth(self.rest_dim), _smooth(self.glare_mix) if glare_on else 0.0
         if not rest and not glare:
             return
         dim, cut, twinkle, level = look["dim"], look["flecks"], look["twinkle"], look["level"]
@@ -7263,6 +7272,12 @@ class Scene:
                 "close_el": (now - v.closing) if v.closing is not None else -1.0,
                 "turn": turn, "voice": voice, "heard": heard}
 
+    def _glow_tau(self, now):
+        """How fast each grain's glow follows its target: GLOW_TAU, so a grain never lights or goes out in one frame.
+        Once listening or speaking has formed, glow follows the voice or the mic at once, as before (0)."""
+        voiced = self.state in ("listening", "speaking") and now - self.form_at > VOICE_FORMED
+        return 0.0 if voiced else GLOW_TAU
+
     def _move(self, now, dt):
         tx, ty, tb = self._targets(self.form, now)
         tz = self._target_z
@@ -7288,7 +7303,8 @@ class Scene:
             goals = [v for i in self.idx for v in (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0)]
             self.spring_steps.append((now, dt / steps, steps, pace, self.cohesion,
                                       (30 + 580 * self.loosen) * pace * pace, self.extra, self.spring_kicks,
-                                      goals, held, self.form_at, dscale, self.spring_unloose, self.push))
+                                      goals, held, self.form_at, dscale, self.spring_unloose, self.push,
+                                      self._glow_tau(now)))
             self.spring_kicks, self.spring_unloose = [], False
             # At rest the grains ride their targets (the loop has no loose grains), and once a scene has settled they
             # keep to them but for a few loose ones: then the vignette follows the targets, and the chip's grains
@@ -7304,6 +7320,8 @@ class Scene:
         omega, delay, curl, freq, phase, loose = self.omega, self.delay, self.curl, self.freq, self.phase, self.loose_until
         cohesion, start = self.cohesion, self.form_at
         jitter = (30 + 580 * self.loosen) * self.pace * self.pace
+        tau = self._glow_tau(now)
+        g_glide = 1.0 if tau <= 0.0 else _glide(glide, tau)
         sin, cos = math.sin, math.cos
         n_tz = len(tz)
         n_oz = len(old_z) if old_z is not None else 0
@@ -7311,11 +7329,12 @@ class Scene:
         for i in self.idx:
             since = now - start - delay[i] * dscale
             if old is not None and since < 0:
-                gx, gy, depth[i] = old[0][i], old[1][i], old[2][i]
+                gx, gy, gb = old[0][i], old[1][i], old[2][i]
                 gz = old_z[i] if i < n_oz else 0.0
             else:
-                gx, gy, depth[i] = tx[i], ty[i], tb[i]
+                gx, gy, gb = tx[i], ty[i], tb[i]
                 gz = tz[i] if i < n_tz else 0.0
+            depth[i] += (gb - depth[i]) * g_glide
             z[i] += (gz - z[i]) * z_glide
             w = omega[i] * cohesion * pace
             k = w * w * (0.03 if loose[i] > now else 1.0)
@@ -9399,7 +9418,7 @@ layout(std430, binding = 2) buffer Springs { Spring grain[]; };
 layout(std430, binding = 3) buffer Rows { float row[]; };  // Instance rows for _DUST_VERT, 11 floats each.
 layout(std430, binding = 4) buffer Kicks { vec4 kick[]; };  // instance, dvx, dvy, loose until
 layout(std430, binding = 5) buffer Targets { vec4 target[]; };  // x, y, glow, straight per grain; then the old form's
-uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale;
+uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau;
 uniform vec2 push;  // Scene.push: an acceleration every grain feels, as the companion stage's glide carries the presence.
 uniform int steps, count, kicks, rest_every, has_old, unloose;
 // Scene._move: each grain's spring pulls it to its target, after its own delay (the old form's target until then),
@@ -9428,7 +9447,10 @@ void main() {
     uint index = uint(g.more.w);
     row[i * 11u] = g.pos.x;
     row[i * 11u + 1u] = g.pos.y;
-    row[i * 11u + 2u] = goal.z * (index % uint(rest_every) == 0u ? 1.0 : extra);  // As draw_swarm dims it.
+    float glow = goal.z * (index % uint(rest_every) == 0u ? 1.0 : extra);  // As draw_swarm dims it.
+    float gg = glow_tau > 0.0 ? 1.0 - exp(-dt * float(steps) / glow_tau) : 1.0;  // Scene._glow_tau.
+    float prev = row[i * 11u + 2u];  // A stale row from another owner may hold NaN or inf: it heals in one step.
+    row[i * 11u + 2u] = (gg < 1.0 && !isnan(prev) && !isinf(prev)) ? mix(prev, glow, gg) : glow;
     float target_z = goal.w < 1.5 ? goal.w : 0.0;
     float zg = 1.0 - exp(-dt * float(steps) / 0.14);
     row[i * 11u + 3u] = mix(row[i * 11u + 3u], target_z, zg);
@@ -10210,7 +10232,7 @@ class _DustGL:
         count, epoch = len(self.spring_idx), self.spring_epoch
         self._set(prog, count=count, rest_every=_rest_every())
         for (now, dt, steps, pace, cohesion, jitter, extra, kicks, targets, old, start, dscale, unloose,
-             push) in scene.spring_steps:
+             push, glow_tau) in scene.spring_steps:
             if kicks:
                 place = place or {i: k for k, i in enumerate(self.spring_idx)}
                 self._upload(self.kick_buf, [v for i, kx, ky, until in kicks
@@ -10219,7 +10241,7 @@ class _DustGL:
             self._set(prog, now_t=float(now - epoch), dt=float(dt), steps=steps, pace=float(pace),
                       cohesion=float(cohesion), jitter=float(jitter), extra=float(extra), kicks=len(kicks),
                       start_t=float(start - epoch), dscale=float(dscale), has_old=1 if old else 0,
-                      unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])))
+                      unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])), glow_tau=float(glow_tau))
             gl.DispatchCompute((count + 63) // 64, 1, 1)
             gl.MemoryBarrier(0xFFFFFFFF)
         scene.spring_steps.clear()
@@ -10552,6 +10574,19 @@ class _DustGL:
             if i < len(scene.x):  # A scene's extra grains may be gone already (Scene._size_swarm).
                 scene.x[i], scene.y[i], scene.vx[i], scene.vy[i] = data[k * 12:k * 12 + 4]
 
+    def _spring_glow(self, scene):
+        """Copy each grain's eased glow from its row into scene.depth when Python's springs take over, so the next
+        upload eases on from where the chip left it (GLOW_TAU). A grain dimmed nearly out keeps its old value."""
+        count, rest_every = len(self.spring_idx), _rest_every()
+        rows = (ctypes.c_float * (count * 11))()
+        self.gl.BindBuffer(0x90D2, self.main_rows)
+        self.gl.GetBufferSubData(0x90D2, 0, ctypes.sizeof(rows), rows)
+        depth, n = scene.depth, len(scene.depth)
+        for k, i in enumerate(self.spring_idx):
+            dim = 1.0 if i % rest_every == 0 else scene.extra
+            if i < n and dim > 0.05 and math.isfinite(rows[k * 11 + 2]):  # A bad row never reaches Python's springs.
+                depth[i] = rows[k * 11 + 2] / dim
+
     def follow(self, scene):
         """poll_springs, from outside a frame: the tick reads the grains before the scene steps, so what follows the
         grains in Python (the scrim) is one frame behind them, not two."""
@@ -10582,6 +10617,7 @@ class _DustGL:
         try:
             self.step_springs(scene)
             self._spring_state(scene)
+            self._spring_glow(scene)
             if self.spring_fence is not None:
                 self.gl.DeleteSync(self.spring_fence)
             self.springs_owned, self.spring_fence = False, None
@@ -17825,7 +17861,8 @@ def _check_render():
     top = max(range(GRAINS), key=lit.__getitem__)
     gap = (_form("loop")[top][0] + 2.0 * 2 * math.pi / LOOP_PERIOD - 2.0 * 2 * math.pi / QUIET_LAP + math.pi) % (
         2 * math.pi) - math.pi
-    assert min(lit) > 1.07 and lit[top] > 1.75 and abs(gap) < 0.1, (min(lit), lit[top], gap)
+    lag = GLOW_TAU * 2 * math.pi * (1 / QUIET_LAP - 1 / LOOP_PERIOD)  # The grains' glow eases, so it trails the comet.
+    assert min(lit) > 1.07 and lit[top] > 1.75 and -0.1 - lag < gap < 0.1, (min(lit), lit[top], gap, lag)
     for end, home in (({"state": "speaking"}, False), ({"state": "hidden"}, True),
                       ({"state": "thinking", "quiet": False}, False)):
         q, ref = _simulate(work, 2.0)[0], _simulate([ready], 2.0)[0]  # ref: the same end with no quiet turn before.
@@ -17871,8 +17908,8 @@ def _check_render():
             assert done.glare_mix == 0.0 and done.rest_dim == 1.0, name
             turn = _simulate(work, 6.0)[0]
             turn.handle({"state": "speaking"}, 6.0)
-            for t in (6.1, 6.2, 6.25):  # REST_OUT is 0.2 s.
-                turn.step(t)
+            for k in range(1, round((REST_OUT + 0.05) / 0.05) + 1):  # It fades over REST_OUT s.
+                turn.step(6.0 + 0.05 * k)
             assert turn.rest_dim == turn.glare_mix == 0.0, name
     finally:
         REST_LOOK = saved
