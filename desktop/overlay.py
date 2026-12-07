@@ -267,7 +267,8 @@ REST_LOOKS = {
 }
 REST_SETTLE, REST_IN, REST_OUT, REST_FALL = 1.2, 2.0, 0.6, 1.5
 REST_EVERY = 3
-GLOW_TAU = 0.1  # Seconds a grain's glow takes to follow its target (1/e), so no grain lights or goes out in one frame.
+GLOW_TAU = 0.1  # Seconds a grain's glow takes at most to change by 1.0, so no grain lights or goes out in one frame. A
+# slower change, such as an icon's own fade, is followed exactly: an icon that moves a grain once it is dark still hides it.
 VOICE_FORMED = 0.6  # Past this many seconds into listening or speaking, glow that follows the voice or mic is instant.
 SWITCH_FLY = 0.35  # Seconds each grain's target takes to ease from the old form to the new one, after its delay.
 # Particle engine prototype variant: "baseline", "A" (soft HDR + depth), "B" (+ Kawase glow), "C" (+ 3D forms).
@@ -7375,7 +7376,7 @@ class Scene:
         cohesion, start = self.cohesion, self.form_at
         jitter = (30 + 580 * self.loosen) * self.pace * self.pace
         tau = self._glow_tau(now)
-        g_glide = 1.0 if tau <= 0.0 else _glide(glide, tau)
+        g_step = math.inf if tau <= 0.0 else glide / tau  # The most a grain's glow changes this frame.
         sin, cos = math.sin, math.cos
         n_tz = len(tz)
         n_oz = len(old_z) if old_z is not None else 0
@@ -7390,7 +7391,7 @@ class Scene:
                 oz = old_z[i] if i < n_oz else 0.0
                 gx, gy = old[0][i] + (gx - old[0][i]) * e, old[1][i] + (gy - old[1][i]) * e
                 gb, gz = old[2][i] + (gb - old[2][i]) * e, oz + (gz - oz) * e
-            depth[i] += (gb - depth[i]) * g_glide
+            depth[i] = min(gb, depth[i] + g_step) if gb > depth[i] else max(gb, depth[i] - g_step)
             z[i] += (gz - z[i]) * z_glide
             w = omega[i] * cohesion * pace
             k = w * w * (0.03 if loose[i] > now else 1.0)
@@ -9515,9 +9516,9 @@ void main() {
     row[i * 11u] = g.pos.x;
     row[i * 11u + 1u] = g.pos.y;
     float glow = goal.z * (index % uint(rest_every) == 0u ? 1.0 : extra);  // As draw_swarm dims it.
-    float gg = glow_tau > 0.0 ? 1.0 - exp(-dt * float(steps) / glow_tau) : 1.0;  // Scene._glow_tau.
+    float gs = dt * float(steps) / max(glow_tau, 1e-6);  // The most glow changes this frame (Scene._glow_tau).
     float prev = row[i * 11u + 2u];  // A stale row from another owner may hold NaN or inf: it heals in one step.
-    row[i * 11u + 2u] = (gg < 1.0 && !isnan(prev) && !isinf(prev)) ? mix(prev, glow, gg) : glow;
+    row[i * 11u + 2u] = (glow_tau > 0.0 && !isnan(prev) && !isinf(prev)) ? clamp(glow, prev - gs, prev + gs) : glow;
     float target_z = goal.w < 1.5 ? goal.w : 0.0;
     float zg = 1.0 - exp(-dt * float(steps) / 0.14);
     row[i * 11u + 3u] = mix(row[i * 11u + 3u], target_z, zg);
