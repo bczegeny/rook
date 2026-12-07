@@ -258,7 +258,8 @@ QUIET_LAP, QUIET_PEAK, QUIET_LIFT, QUIET_IN, QUIET_OUT = 2.4, 2.2, 0.18, 0.4, 0.
 # A quiet turn replaces the comet: the loop rises over "rise" s to "level" of today, and a glare laps it once every
 # "lap" s: the loop's own grains brighten in a soft band "band" rad wide each side of its centre, up to 1 + "peak" times
 # the level, like light sliding along a metal ring. It adds no grains and no orb. When the quiet turn ends, the loop
-# falls back to rest over REST_FALL s. A turn of the owner's own lights it fully in REST_OUT s.
+# falls back to rest over REST_FALL s. A turn of the owner's own lights it fully in REST_OUT s, and the next form
+# starts in that same fading dim, so the light rises with no step (see _targets).
 REST_LOOK = "dense_fleck"
 REST_LOOKS = {
     "today": None,
@@ -271,7 +272,7 @@ REST_LOOKS = {
     "dense_fleck": {"dim": 0.3, "flecks": 14, "twinkle": (2.0, 4.0), "level": 1.0, "rise": 1.0, "lap": 4.0,
                     "peak": 1.4, "band": 0.40},
 }
-REST_SETTLE, REST_IN, REST_OUT, REST_FALL = 1.2, 2.0, 0.2, 1.5
+REST_SETTLE, REST_IN, REST_OUT, REST_FALL = 1.2, 2.0, 0.6, 1.5
 REST_EVERY = 3
 GLOW_TAU = 0.1  # Seconds a grain's glow takes to follow its target (1/e), so no grain lights or goes out in one frame.
 VOICE_FORMED = 0.6  # Past this many seconds into listening or speaking, glow that follows the voice or mic is instant.
@@ -6678,6 +6679,12 @@ class Scene:
             # hit point, about the form's centre, brightness only (Familiars.shimmer_at). The loop takes its own (see
             # _form_targets).
             tb = self._shimmer(tb, lambda flock: self._form_light(flock, tx, ty, now))
+        if name != "loop" and self.rest_dim > 0.0 and REST_LOOKS[REST_LOOK]:
+            # A form that follows the dim rest starts in it, as it fades over REST_OUT: each grain keeps its own rest
+            # light (its fleck or its dim), so the loop the form starts from does not light up in one step. The form
+            # a grain still holds on its delay (prev, see _move) takes it too.
+            tb = list(tb)
+            self._rest_look(REST_LOOKS[REST_LOOK], None, 0.0, tb, now, glare_on=False)
         if self.companion_home is not None and name != "render":
             # The companion stage's panel scene: every form but its diagram is the presence's own, at its size and place, so
             # the grains come out of the presence and go back into it (see CompanionStage.open_panel).
@@ -6707,9 +6714,9 @@ class Scene:
         cx, cy, longer = (left + right) / 2, (top + bottom) / 2, max(right - left, bottom - top)
         return lambda i: flock.shimmer_at(tx[i] - cx, ty[i] - cy, now, longer)
 
-    def _rest_look(self, look, points, flow, tb, now):
-        """REST_LOOK on the loop's brightness tb: the dim rest with its flecks, and the quiet turn's glare."""
-        rest, glare = _smooth(self.rest_dim), _smooth(self.glare_mix)
+    def _rest_look(self, look, points, flow, tb, now, glare_on=True):
+        """REST_LOOK on the loop's brightness tb: the dim rest with its flecks, and the quiet turn's glare (glare_on)."""
+        rest, glare = _smooth(self.rest_dim), _smooth(self.glare_mix) if glare_on else 0.0
         if not rest and not glare:
             return
         dim, cut, twinkle, level = look["dim"], look["flecks"], look["twinkle"], look["level"]
@@ -17963,8 +17970,8 @@ def _check_render():
             assert done.glare_mix == 0.0 and done.rest_dim == 1.0, name
             turn = _simulate(work, 6.0)[0]
             turn.handle({"state": "speaking"}, 6.0)
-            for t in (6.1, 6.2, 6.25):  # REST_OUT is 0.2 s.
-                turn.step(t)
+            for k in range(1, round((REST_OUT + 0.05) / 0.05) + 1):  # It fades over REST_OUT s.
+                turn.step(6.0 + 0.05 * k)
             assert turn.rest_dim == turn.glare_mix == 0.0, name
     finally:
         REST_LOOK = saved
