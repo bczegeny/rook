@@ -268,6 +268,7 @@ REST_SETTLE, REST_IN, REST_OUT, REST_FALL = 1.2, 2.0, 0.6, 1.5
 REST_EVERY = 3
 GLOW_TAU = 0.1  # Seconds a grain's glow takes to follow its target (1/e), so no grain lights or goes out in one frame.
 VOICE_FORMED = 0.6  # Past this many seconds into listening or speaking, glow that follows the voice or mic is instant.
+SWITCH_FLY = 0.35  # Seconds each grain's target takes to ease from the old form to the new one, after its delay.
 # Particle engine prototype variant: "baseline", "A" (soft HDR + depth), "B" (+ Kawase glow), "C" (+ 3D forms).
 PARTICLE_VARIANT = "C"
 KAWASE_BLOOM_STRENGTH = 0.38
@@ -5548,6 +5549,7 @@ class Scene:
         self.ripples = [[-math.inf, 0.0, 1.0, 1.0] for _ in range(devs_pack.RIPPLE_SLOTS)]
         self.ripple_due, self.ripple_spin = 1.0, 1.0
         self.form, self.prev, self.form_at = "cloud", "cloud", -math.inf
+        self.prev_at = -math.inf  # When the form before this one began, so it holds as it was showing (see _move).
         rng = random.Random(3)
         n = GRAINS
         self.x = [rng.uniform(-80, 80) for _ in range(n)]
@@ -6606,8 +6608,13 @@ class Scene:
             if form != self.form:
                 # Flights to and from the card are fast: stiffer springs and shorter delays.
                 fast = "frame" in (form, self.form)
+                shown = now - self.form_at >= 0.31 * self.delay_scale
                 self.pace, self.delay_scale = ((2.4 if form == "frame" else 2.0), 0.35) if fast else (1.0, 1.0)
-                self.prev, self.form, self.form_at = self.form, form, now
+                if shown:
+                    # A form that showed for less than its delays (the rook for a beat before a send's fan) never
+                    # became the old form: most grains still hold the one before it, so it stays the old form.
+                    self.prev, self.prev_at = self.form, self.form_at
+                self.form, self.form_at = form, now
                 # Every form takes the scenes' small arrival burst: a full one shakes the grains at their springs' pace
                 # into a cloud. Only the card's fast flights keep the full burst.
                 self.loosen = 1.0 if fast else RENDER_LOOSEN
@@ -7286,13 +7293,27 @@ class Scene:
         voiced = self.state in ("listening", "speaking") and now - self.form_at > VOICE_FORMED
         return 0.0 if voiced else GLOW_TAU
 
+    def _switch_fly(self):
+        """How long each grain's target eases from the old form to the new: SWITCH_FLY, shorter for the card's fast
+        flights. Listening and speaking switch at once, so the voice never waits on a flight (0)."""
+        return 0.0 if self.state in ("listening", "speaking") else SWITCH_FLY * self.delay_scale
+
     def _move(self, now, dt):
         tx, ty, tb = self._targets(self.form, now)
         tz = self._target_z
         old = None
         old_z = None
-        if now < self.form_at + 0.31 * self.delay_scale:
-            old = self._targets(self.prev, now)
+        fly = self._switch_fly()
+        if now < self.form_at + 0.31 * self.delay_scale + fly:
+            # The old form at its own age, as it was showing: at the new form's age it would be back on the loop, and
+            # every grain would leave it at once. A send form has gathered its grains home on the loop already.
+            at = self.form_at
+            if self.prev not in devs_pack.SEND_FORMS:
+                self.form_at = self.prev_at
+            try:
+                old = self._targets(self.prev, now)
+            finally:
+                self.form_at = at
             old_z = self._target_z
         self._helix_arrival(now, tx, ty)
         # A long step is split into steps of at most 0.034 s, so the springs stay stable at a low frame rate.
@@ -7312,7 +7333,7 @@ class Scene:
             self.spring_steps.append((now, dt / steps, steps, pace, self.cohesion,
                                       (30 + 580 * self.loosen) * pace * pace, self.extra, self.spring_kicks,
                                       goals, held, self.form_at, dscale, self.spring_unloose, self.push,
-                                      self._glow_tau(now)))
+                                      self._glow_tau(now), fly))
             self.spring_kicks, self.spring_unloose = [], False
             # At rest the grains ride their targets (the loop has no loose grains), and once a scene has settled they
             # keep to them but for a few loose ones: then the vignette follows the targets, and the chip's grains
@@ -7336,12 +7357,14 @@ class Scene:
         px, py = self.push
         for i in self.idx:
             since = now - start - delay[i] * dscale
-            if old is not None and since < 0:
-                gx, gy, gb = old[0][i], old[1][i], old[2][i]
-                gz = old_z[i] if i < n_oz else 0.0
-            else:
-                gx, gy, gb = tx[i], ty[i], tb[i]
-                gz = tz[i] if i < n_tz else 0.0
+            gx, gy, gb = tx[i], ty[i], tb[i]
+            gz = tz[i] if i < n_tz else 0.0
+            if old is not None and since < fly:
+                # Eased from the old form's place to the new one's over fly, as _SPRING_COMP does.
+                e = 0.0 if since <= 0.0 else 1.0 - (1.0 - since / fly) ** 3
+                oz = old_z[i] if i < n_oz else 0.0
+                gx, gy = old[0][i] + (gx - old[0][i]) * e, old[1][i] + (gy - old[1][i]) * e
+                gb, gz = old[2][i] + (gb - old[2][i]) * e, oz + (gz - oz) * e
             depth[i] += (gb - depth[i]) * g_glide
             z[i] += (gz - z[i]) * z_glide
             w = omega[i] * cohesion * pace
@@ -9431,7 +9454,7 @@ layout(std430, binding = 2) buffer Springs { Spring grain[]; };
 layout(std430, binding = 3) buffer Rows { float row[]; };  // Instance rows for _DUST_VERT, 11 floats each.
 layout(std430, binding = 4) buffer Kicks { vec4 kick[]; };  // instance, dvx, dvy, loose until
 layout(std430, binding = 5) buffer Targets { vec4 target[]; };  // x, y, glow, straight per grain; then the old form's
-uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau;
+uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau, fly;
 uniform vec2 push;  // Scene.push: an acceleration every grain feels, as the companion stage's glide carries the presence.
 uniform int steps, count, kicks, rest_every, has_old, unloose;
 // Scene._move: each grain's spring pulls it to its target, after its own delay (the old form's target until then),
@@ -9444,7 +9467,13 @@ void main() {
     for (int j = 0; j < kicks; j++)
         if (uint(kick[j].x) == i) { g.pos.zw += kick[j].yz; g.more.z = kick[j].w; }
     float since = now_t - start_t - g.more.x * dscale;
-    vec4 goal = has_old == 1 && since < 0.0 ? target[uint(count) + i] : target[i];
+    vec4 goal = target[i];
+    if (has_old == 1 && since < fly) {  // Eased from the old form's place to the new one's over fly (Scene._move).
+        float u = since <= 0.0 ? 0.0 : 1.0 - pow(1.0 - since / fly, 3.0);
+        vec4 was = target[uint(count) + i];
+        float w = was.w < 1.5 && goal.w < 1.5 ? mix(was.w, goal.w, u) : u < 1.0 ? was.w : goal.w;  // Depth, or straight.
+        goal = vec4(mix(was.xyz, goal.xyz, u), w);
+    }
     float w = g.spring.x * cohesion * pace;
     float k = w * w * (g.more.z > now_t ? 0.03 : 1.0);
     float bend = since > 0.0 && since < 0.5 / pace && goal.w < 1.5 ? g.more.y * k * 0.5 * (1.0 - since * 2.0 * pace)
@@ -10245,7 +10274,7 @@ class _DustGL:
         count, epoch = len(self.spring_idx), self.spring_epoch
         self._set(prog, count=count, rest_every=_rest_every())
         for (now, dt, steps, pace, cohesion, jitter, extra, kicks, targets, old, start, dscale, unloose,
-             push, glow_tau) in scene.spring_steps:
+             push, glow_tau, fly) in scene.spring_steps:
             if kicks:
                 place = place or {i: k for k, i in enumerate(self.spring_idx)}
                 self._upload(self.kick_buf, [v for i, kx, ky, until in kicks
@@ -10254,7 +10283,8 @@ class _DustGL:
             self._set(prog, now_t=float(now - epoch), dt=float(dt), steps=steps, pace=float(pace),
                       cohesion=float(cohesion), jitter=float(jitter), extra=float(extra), kicks=len(kicks),
                       start_t=float(start - epoch), dscale=float(dscale), has_old=1 if old else 0,
-                      unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])), glow_tau=float(glow_tau))
+                      unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])), glow_tau=float(glow_tau),
+                      fly=float(fly))
             gl.DispatchCompute((count + 63) // 64, 1, 1)
             gl.MemoryBarrier(0xFFFFFFFF)
         scene.spring_steps.clear()
