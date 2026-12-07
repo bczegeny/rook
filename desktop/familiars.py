@@ -118,7 +118,7 @@ def _rz(a):
 
 PLANET = "planet"
 RING_KINDS = ("none", "one", "two", "halo")
-HALO = (1.35, 1.9)  # A halo's band, inner and outer radius against the planet's.
+HALO = (1.6, 1.9)  # A halo's band, inner and outer radius against the planet's.
 BAND_GLOW, RING_GLOW = 0.9, 1.0  # A band's and a ring's light at full facing, as a share of LIT_PEAK. Two rings: both
 # at 1.0.
 RING_ODDS = (35, 35, 15, 15)
@@ -262,7 +262,7 @@ def _planet_paths(sp, tall):
         def ring(u, rr=rr):
             psi = TAU * u
             return rr * cos(psi), 0.0, rr * sin(psi)
-        out.append((ring, 0.5 if gap else 1.0 if sp.rings == "two" and rr == sp.ring_r[0] else RING_GLOW, 1, 0.55, 1.0,
+        out.append((ring, 0.75 if gap else 1.0 if sp.rings == "two" and rr == sp.ring_r[0] else RING_GLOW, 1, 0.55, 1.0,
                     None))
     return out
 
@@ -327,11 +327,11 @@ def build_planet(key, n, tall):
                 if seen is not None:
                     u = seen[g]
                 x, y, z = (cos(lat), u, sin(lat)) if part == 3 else fn(u)  # A band keeps its latitude's cos and sin.
-                if part == 1 and sp.rings == "halo":  # A halo: a sparse wide band of dust, with no hard edge.
-                    rr = rng.uniform(*HALO)
-                    k, edge = rr / HALO[1], min(rr - HALO[0], HALO[1] - rr) / (HALO[1] - HALO[0])
-                    x, y, z = x * k, rng.uniform(-0.04, 0.04), z * k
-                    grains.append((x, y, z, rng.uniform(0.35, 0.5) * smooth(edge / 0.25) / 0.5 * glow, part,
+                if part == 1 and sp.rings == "halo":  # A halo: a band of dust between HALO's radii, filled evenly:
+                    rr = HALO[0] + (HALO[1] - HALO[0]) * ((g * 0.618034 + 0.31) % 1.0)  # the golden ratio leaves no
+                    k = rr / HALO[1]  # clumps or holes, and both edges read.
+                    x, y, z = x * k, rng.uniform(-0.015, 0.015), z * k
+                    grains.append((x, y, z, rng.uniform(0.95, 1.0) * glow, part,
                                    _tone(rng.choice((0, 1, 1, 2)), sp.tone, g), rng.uniform(0.35, 0.95),
                                    o0 + (o1 - o0) * rng.random()))
                     continue
