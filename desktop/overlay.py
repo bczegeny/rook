@@ -221,6 +221,9 @@ COMPANION_HOLD = 2.0
 # The companion stage's caption column, in caption units (918 px at COMPANION_CAPTION): centred at the stage's foot it
 # keeps clear of the landed stacks in the corners, and in the wide panel it runs from the panel's left edge.
 COMPANION_COLUMN = 540
+# While anything shows on the foot line, a name fades whole once it comes inside the line's band: the column's full
+# width, from COMPANION_BAND stage px above the line to the stage's foot.
+COMPANION_BAND = 16
 # The grains feel COMPANION_TRAIL of the glide's acceleration, so the presence travels as one body and trails a little.
 COMPANION_TRAIL = 0.3
 # On the stage the captions are COMPANION_CAPTION times their size: one centred line at its foot, or a left-aligned
@@ -5115,6 +5118,7 @@ class FlightsState:
         self.boxes = []  # (id, x, y, w, h) of each body the pointer may rest on, loop-relative, while names show.
         self.edge = None  # Half the room names have about the loop: the stage's half width less its margin.
         self.foot = []  # The stage's foot line: (x0, y0, x1, y1, strength) about the loop (see CompanionStage.step).
+        self.band = None  # Where names fade with the foot line, and how strongly, in the same form (see COMPANION_BAND).
         self.settled = False  # Hidden with nothing left to settle: a hidden step then costs nothing.
         self.measured = False  # Every name measured: unseen, names are measured only once the view first shows.
         self.last = None
@@ -5467,10 +5471,9 @@ class FlightsState:
                     if left < -self.edge:  # Wider than the stage: it starts at the margin, and its tail fades (tail).
                         x, t_r = x - self.edge - left, -1.0
                 spot = (text, x, top, a * fade, t_r, anchor, grow, kind, cut)
-                if kind == "name" and self.staged and self.foot:  # A name fades under the stage's foot line.
-                    box = self.box(spot)
-                    under = max((f[4] for f in self.foot if familiars._gap(box, f) < 0.0), default=0.0)
-                    spot = spot[:3] + (a * fade * (1 - under),) + spot[4:]
+                band = self.band
+                if kind == "name" and self.staged and band and familiars._gap(self.box(spot), band) < 0.0:
+                    spot = spot[:3] + (a * fade * (1 - band[4]),) + spot[4:]  # It fades whole with the foot line.
                 self.spots.append(spot)
         return self.spots
 
@@ -8210,6 +8213,9 @@ class CompanionStage:
             fl.foot = [((x0 - cx) / k, (y0 - cy) / k - off, (x1 - cx) / k, (y1 - cy) / k - off, a * (1 - self.detail_dim))
                        for x0, y0, x1, y1, a in self.foot_lines(scene, now)]
             crossed = fl.detail_crosses(fl.foot)
+            fx, fy, fw, _ = self.foot()
+            fl.band = ((fx - cx) / k, (fy - COMPANION_BAND - cy) / k - off, (fx + fw - cx) / k, (self.h - cy) / k - off,
+                       max((line[4] for line in fl.foot), default=0.0))
         self.detail_dim = min(1.0, self.detail_dim + dt / 0.18) if crossed else max(0.0, self.detail_dim - dt / 0.3)
         ps = self.panel_scene
         if ps is not None:

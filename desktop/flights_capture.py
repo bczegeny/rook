@@ -1046,8 +1046,8 @@ def check_landed_stacks():
 def check_stage_foot():
     """On the stage at 10 threads, two moons each and 12 landed lines: Rook works on a tool, then talks with a full
     line, then listens with the held guide. The presence stays at the stage's middle; the tool's label, the caption
-    and the guide, each alone on the foot line, cross no planet, moon or landed part, and every name they cross has
-    faded under them."""
+    and the guide, each alone on the foot line, cross no planet, moon or landed part, and every name in the line's band
+    (COMPANION_BAND) has faded whole."""
     sc, clock, run = live(range(10), staged=True)
     feed(sc, {"flights": roster(range(10), young={k: 2 for k in range(10)}, landed=range(30, 42))}, clock.t)
     st, column = ov.CompanionStage(), ov.CAPTION_COLUMN
@@ -1077,8 +1077,13 @@ def check_stage_foot():
             others += [fl.box(sp) + ("landed",) for sp in fl.spots if sp[7] == "label" and sp[6] == small]
             for o in others:
                 assert fm._gap(lines[0], o) > 0.0, ("the foot line meets a " + o[4], msg, lines[0], o)
-            under = [sp for sp in fl.spots if sp[7] == "name" and fm._gap(fl.box(sp), lines[0]) < 0.0]
-            assert all(sp[3] < 0.05 for sp in under), ("a name under the line fades", [(sp[0], sp[3]) for sp in under])
+            fx, fy, fw, _ = st.foot()  # The band: the column's width, from COMPANION_BAND px above the line down.
+            k, off = st.zoom, sc.rest_y_offset()
+            band = ((fx - st.w / 2) / k, (fy - ov.COMPANION_BAND - st.horizon()) / k - off, (fx + fw - st.w / 2) / k,
+                    (st.h - st.horizon()) / k - off)
+            assert fl.band[:4] == band, (fl.band, band)
+            under = [sp for sp in fl.spots if sp[7] == "name" and fm._gap(fl.box(sp), band) < 0.0]
+            assert under and all(sp[3] < 0.05 for sp in under), ("names in the band fade", [(sp[0], sp[3]) for sp in under])
     finally:
         ov.CAPTION_COLUMN = column
 
