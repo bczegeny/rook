@@ -78,7 +78,7 @@ Your mailbox keeps what needs ⟦owner⟧ until it is settled. Use it for "what 
 
 A thread on this machine reports to Rook with this command. Copy it into the brief exactly as shown:
 
-`/usr/bin/python ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py tell "<two or three plain sentences>"`
+`/usr/bin/python ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py tell "<a one-sentence headline, then a short summary>"`
 
 ## Failures
 
