@@ -704,7 +704,8 @@ for _name, _make in SKETCHES.items():
     w2.SKETCHES[_name] = _make()
     BUILDERS[_name] = lambda grains, rng, n=_name: _build(n, grains, rng)
     EVAL[_name] = (lambda points, scene, now, n=_name:
-                   w2._evaluate(n, points, now, scene.form_at, float(dp.FORMS_META.get(n, {}).get("persp", PERSP))))
+                   w2._evaluate(n, points, now, scene.form_at, float(dp.FORMS_META.get(n, {}).get("persp", PERSP)),
+                                w2.start_for(scene, n)))
 
 
 def register():

@@ -161,6 +161,7 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 import cairo
 import devs_pack  # Data-driven Devs theme pack manifest and 3D form registry.
+import icons_wow2  # The icons' shared evaluator: where an icon's grains wait before they leave (Scene.form_start).
 import pack_player  # Switchable theme pack loader and flipbook atlas player (FORMAT.md).
 import constellation  # A diagram the model writes as one line, drawn by the presence's own grains.
 import desk  # The companion_screen monitor match, shared with relay.py.
@@ -266,8 +267,10 @@ REST_LOOKS = {
 }
 REST_SETTLE, REST_IN, REST_OUT, REST_FALL = 1.2, 2.0, 0.6, 1.5
 REST_EVERY = 3
-GLOW_TAU = 0.1  # Seconds a grain's glow takes to follow its target (1/e), so no grain lights or goes out in one frame.
+GLOW_TAU = 0.1  # Seconds a grain's glow takes at most to change by 1.0, so no grain lights or goes out in one frame. A
+# slower change, such as an icon's own fade, is followed exactly: an icon that moves a grain once it is dark still hides it.
 VOICE_FORMED = 0.6  # Past this many seconds into listening or speaking, glow that follows the voice or mic is instant.
+SWITCH_FLY = 0.35  # Seconds each grain's target takes to ease from the old form to the new one, after its delay.
 # Particle engine prototype variant: "baseline", "A" (soft HDR + depth), "B" (+ Kawase glow), "C" (+ 3D forms).
 PARTICLE_VARIANT = "C"
 KAWASE_BLOOM_STRENGTH = 0.38
@@ -5548,6 +5551,10 @@ class Scene:
         self.ripples = [[-math.inf, 0.0, 1.0, 1.0] for _ in range(devs_pack.RIPPLE_SLOTS)]
         self.ripple_due, self.ripple_spin = 1.0, 1.0
         self.form, self.prev, self.form_at = "cloud", "cloud", -math.inf
+        self.prev_at = -math.inf  # When the form before this one began, so it holds as it was showing (see _move).
+        self.form_start = None  # (icon, its grains' places at the change): where they wait (see _start_places).
+        # (form_at, old targets, old depths, the chip's copy of them) as the last grain left (see _move).
+        self.switch_from = (None, None, None, None)
         rng = random.Random(3)
         n = GRAINS
         self.x = [rng.uniform(-80, 80) for _ in range(n)]
@@ -5557,7 +5564,10 @@ class Scene:
         self.z = [0.0] * n  # Normalized depth in [-1, 1] for 3D depth sizing and warmth (0 on flat forms).
         self._target_z = [0.0] * n
         self.omega = [rng.uniform(7.5, 10.0) for _ in range(n)]
-        self.delay = [rng.uniform(0, 0.3) for _ in range(n)]
+        self.delay = [rng.uniform(0, 0.3) for _ in range(n)]  # Drawn still, so the draws after it stay the same.
+        # Each grain's delay follows its place on the loop, so neighbours leave together, not as a cloud. Both tips
+        # leave first and the crossing last, so a form arrives centred, never from one side.
+        self.delay = [0.15 - 0.15 * math.cos(2 * along) for along, _ in _form("loop")[:n]]
         self.curl = [rng.uniform(-0.7, 0.7) for _ in range(n)]
         # Shimmer frequencies are whole multiples of the loop's, so the resting loop repeats exactly.
         beat = 2 * math.pi / LOOP_PERIOD
@@ -5787,6 +5797,8 @@ class Scene:
         self.refont()
         self.flipbook = None
         self._cairo_flipbook = None
+        if self.springs_on_gpu and self.spring_back is not None:
+            self.spring_back()  # The chip's grains back first, as set_pack does.
         self.springs_on_gpu = False
         self.spring_steps.clear()
         pack_player.ATLAS_LOADER.reset_for_pack(None)
@@ -5832,6 +5844,8 @@ class Scene:
         if kind == "flipbook":
             self.spring_steps.clear()
         else:
+            if self.springs_on_gpu and self.spring_back is not None:
+                self.spring_back()
             self.springs_on_gpu = False
         return True
 
@@ -6085,7 +6099,7 @@ class Scene:
             self.form = FORM_FOR_STATE.get(self.state, "loop")
             self.form_at = now
         if self.prev in ("render", "render_old"):
-            self.prev = self.form
+            self.prev, self.prev_at = self.form, self.form_at
 
     def end_render(self, now, at_once=False):
         """End the scene: a diagram's extra grains fade first, then the swarm moves on. The viewer ends it at once."""
@@ -6100,7 +6114,7 @@ class Scene:
         """Make form the scene's form. A form that follows a form on screen morphs, with a small arrival burst."""
         old = self.render_form
         if self.form == "render":
-            self.render_old, self.prev, self.form_at = old, "render_old", now
+            self.render_old, self.prev, self.prev_at, self.form_at = old, "render_old", self.form_at, now
             self.loosen, self.delay_scale = RENDER_LOOSEN, 1.0
         form["start"] = now - self.render_since
         self.render_form = form
@@ -6326,7 +6340,7 @@ class Scene:
             label = msg.get("reading_label")
             self.reading_label = label if isinstance(label, str) and label else "READING CHANGES"
             if self.form == "frame":
-                self.prev, self.form_at, self.loosen = "frame", now, 1.0
+                self.prev, self.prev_at, self.form_at, self.loosen = "frame", self.form_at, now, 1.0
         caption = msg.get("caption")
         if isinstance(caption, str):
             if caption.strip():
@@ -6532,6 +6546,8 @@ class Scene:
         if (self.pack_kind == "flipbook" and self.flipbook is not None and not nova_standin
                 and self.view is None and self.render is None and self.reading is None):
             # Flipbook pack (e.g. Nova) needs no particle targets, spring integration, or compute queues.
+            if self.springs_on_gpu and self.spring_back is not None:
+                self.spring_back()
             self.spring_steps.clear()
             self.springs_on_gpu = False
             self.moved_at = now
@@ -6604,18 +6620,25 @@ class Scene:
             if form != self.form:
                 # Flights to and from the card are fast: stiffer springs and shorter delays.
                 fast = "frame" in (form, self.form)
+                shown = now - self.form_at >= 0.31 * self.delay_scale
                 self.pace, self.delay_scale = ((2.4 if form == "frame" else 2.0), 0.35) if fast else (1.0, 1.0)
-                self.prev, self.form, self.form_at = self.form, form, now
-                # A constellation pours out along its own paths: a scattering burst would blur its glyphs. A send form
-                # has already flowed each grain back to its place on the loop (devs_pack.eval_send_tech): a burst would
-                # only scatter a loop that is home.
-                self.loosen = RENDER_LOOSEN if (form == "render" and self.render_form.get("kind") == "constellation") \
-                    or (form == "loop" and self.prev in devs_pack.SEND_FORMS) else 1.0
+                if shown:
+                    # A form that showed for less than its delays (the rook for a beat before a send's fan) never
+                    # became the old form: most grains still hold the one before it, so it stays the old form.
+                    self.prev, self.prev_at = self.form, self.form_at
+                self.form, self.form_at = form, now
+                self.form_start = self._start_places(form, now)
+                # Every form takes the scenes' small arrival burst: a full one shakes the grains at their springs' pace
+                # into a cloud. Only the card's fast flights keep the full burst.
+                self.loosen = 1.0 if fast else RENDER_LOOSEN
                 self.loose_until = [-math.inf] * len(self.x)
                 self.spring_unloose = True  # The chip's grains let go of their loose springs too (see _DustGL.step_springs).
             if self.dispatch is not None:  # The strands leave the send form's ports as the form turns.
                 self.dispatch.ports = (devs_pack.send_ports(form, now - self.form_at, self.send_clock(now)[1])
                                        if form in devs_pack.SEND_FORMS else None)
+            if self.form_start is not None and (self.dark or self.flights_panel or self.view is not None
+                                                or icons_wow2.built(self.form, now - self.form_at)):
+                self.form_start = None  # Built, dark, or flights or a card take the surface: the places go.
             self._size_swarm(form, now)
             if self.swarm_vis < 1.0:
                 self.swarm_vis = min(1.0, self.swarm_vis + dt / VIEW_SWARM_FADE)
@@ -7286,14 +7309,58 @@ class Scene:
         voiced = self.state in ("listening", "speaking") and now - self.form_at > VOICE_FORMED
         return 0.0 if voiced else GLOW_TAU
 
+    def _start_places(self, form, now):
+        """Where an icon's grains wait until their part leaves: the old form's places, frozen at the change, in the
+        icon's own frame. So an icon that follows a form on screen builds straight from it, never back through the loop
+        (icons_wow2._evaluate). None, the loop as before, from the loop, a send, the card, a diagram or the voice forms,
+        and while dark."""
+        prev = self.prev
+        if (form not in icons_wow2.SKETCHES or prev in ("loop", "cloud", "frame", "render", "render_old", "sphere")
+                or prev in devs_pack.SEND_FORMS or prev in LISTEN_FORMS or self.dark or self.view is not None):
+            return None
+        at = self.form_at
+        if math.isfinite(self.prev_at):  # A form with no start (a new scene's) keeps form_at, as before fix 5.
+            self.form_at = self.prev_at
+        try:
+            tx, ty, tb = self._form_targets(prev, now)  # Its own frame: no fit, no rest look, no shimmer.
+        finally:
+            self.form_at = at
+        k0, dx0, dy0 = FORM_FIT.get(prev, (1.0, 0.0, 0.0))
+        k1, dx1, dy1 = FORM_FIT.get(form, (1.0, 0.0, 0.0))
+        return form, [((x * k0 + dx0 - dx1) / k1, (y * k0 + dy0 - dy1) / k1, b)
+                      for x, y, b in zip(tx[:GRAINS], ty[:GRAINS], tb[:GRAINS])]
+
+    def _switch_fly(self):
+        """How long each grain's target eases from the old form to the new: SWITCH_FLY, shorter for the card's fast
+        flights. Listening and speaking switch at once, so the voice never waits on a flight (0). So does the loop at
+        a turn's end: its grains go home as fast as before."""
+        at_once = self.state in ("listening", "speaking") or self.form == "loop"
+        return 0.0 if at_once else SWITCH_FLY * self.delay_scale
+
     def _move(self, now, dt):
         tx, ty, tb = self._targets(self.form, now)
         tz = self._target_z
         old = None
         old_z = None
-        if now < self.form_at + 0.31 * self.delay_scale:
-            old = self._targets(self.prev, now)
+        fly = self._switch_fly()
+        waiting = now < self.form_at + 0.31 * self.delay_scale
+        if waiting:
+            # The old form at its own age, as it was showing: at the new form's age it would be back on the loop, and
+            # every grain would leave it at once. A send form has gathered its grains home on the loop already. Going
+            # home to the loop, leaving at once is the point: the turn's end takes no longer than before.
+            at = self.form_at
+            if self.prev not in devs_pack.SEND_FORMS and self.form != "loop" and math.isfinite(self.prev_at):
+                self.form_at = self.prev_at
+            try:
+                old = self._targets(self.prev, now)
+            finally:
+                self.form_at = at
             old_z = self._target_z
+            self.switch_from = (self.form_at, old, old_z, None)
+        elif now < self.form_at + 0.31 * self.delay_scale + fly and self.switch_from[0] == self.form_at:
+            # Every grain has left: each flies on from the old form's places as the last one left them, so the old form
+            # needs no more evaluating.
+            old, old_z = self.switch_from[1:3]
         self._helix_arrival(now, tx, ty)
         # A long step is split into steps of at most 0.034 s, so the springs stay stable at a low frame rate.
         # Stiffer springs, such as the speaking globe's, take shorter steps.
@@ -7305,14 +7372,19 @@ class Scene:
             # The chip runs this step (see _DustGL.step_springs): the targets and settings below, for the grains drawn.
             # The old form may hold fewer grains than a scene's grown swarm; the new ones take their own target.
             n_tz, n_oz, n_old = len(tz), len(old_z) if old_z else 0, len(old[0]) if old is not None else 0
-            held = None if old is None else [v for i in self.idx for v in (
-                (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
-                if i < n_old else (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0))]
+            frozen = not waiting and old is not None and n_old >= len(self.x)
+            held = self.switch_from[3] if frozen and self.idx is self.all_idx else None
+            if held is None and old is not None:
+                held = [v for i in self.idx for v in (
+                    (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
+                    if i < n_old else (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0))]
+                if frozen and self.idx is self.all_idx:  # The same every frame once frozen: built once.
+                    self.switch_from = (*self.switch_from[:3], held)
             goals = [v for i in self.idx for v in (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0)]
             self.spring_steps.append((now, dt / steps, steps, pace, self.cohesion,
                                       (30 + 580 * self.loosen) * pace * pace, self.extra, self.spring_kicks,
                                       goals, held, self.form_at, dscale, self.spring_unloose, self.push,
-                                      self._glow_tau(now)))
+                                      self._glow_tau(now), fly))
             self.spring_kicks, self.spring_unloose = [], False
             # At rest the grains ride their targets (the loop has no loose grains), and once a scene has settled they
             # keep to them but for a few loose ones: then the vignette follows the targets, and the chip's grains
@@ -7329,20 +7401,23 @@ class Scene:
         cohesion, start = self.cohesion, self.form_at
         jitter = (30 + 580 * self.loosen) * self.pace * self.pace
         tau = self._glow_tau(now)
-        g_glide = 1.0 if tau <= 0.0 else _glide(glide, tau)
+        g_step = math.inf if tau <= 0.0 else glide / tau  # The most a grain's glow changes this frame.
         sin, cos = math.sin, math.cos
         n_tz = len(tz)
         n_oz = len(old_z) if old_z is not None else 0
+        n_old = len(old[0]) if old is not None else 0  # A grown swarm's new grains take their own target.
         px, py = self.push
         for i in self.idx:
             since = now - start - delay[i] * dscale
-            if old is not None and since < 0:
-                gx, gy, gb = old[0][i], old[1][i], old[2][i]
-                gz = old_z[i] if i < n_oz else 0.0
-            else:
-                gx, gy, gb = tx[i], ty[i], tb[i]
-                gz = tz[i] if i < n_tz else 0.0
-            depth[i] += (gb - depth[i]) * g_glide
+            gx, gy, gb = tx[i], ty[i], tb[i]
+            gz = tz[i] if i < n_tz else 0.0
+            if i < n_old and since < fly:
+                # Eased from the old form's place to the new one's over fly, as _SPRING_COMP does.
+                e = 0.0 if since <= 0.0 else 1.0 - (1.0 - since / fly) ** 3
+                oz = old_z[i] if i < n_oz else 0.0
+                gx, gy = old[0][i] + (gx - old[0][i]) * e, old[1][i] + (gy - old[1][i]) * e
+                gb, gz = old[2][i] + (gb - old[2][i]) * e, oz + (gz - oz) * e
+            depth[i] = min(gb, depth[i] + g_step) if gb > depth[i] else max(gb, depth[i] - g_step)
             z[i] += (gz - z[i]) * z_glide
             w = omega[i] * cohesion * pace
             k = w * w * (0.03 if loose[i] > now else 1.0)
@@ -8316,6 +8391,7 @@ class CompanionStage:
         ps.x[:n] = [px - qx + v * COMPANION_SCALE for v in tx[:n]]
         ps.y[:n] = [py - qy + v * COMPANION_SCALE for v in ty[:n]]
         ps.form = ps.prev = presence.form
+        ps.form_at, ps.prev_at = presence.form_at, presence.prev_at
         ps.companion_home = (px - qx, py - qy, COMPANION_SCALE)
         self.panel_scene, self.panel_end = ps, None
         return ps
@@ -9431,7 +9507,7 @@ layout(std430, binding = 2) buffer Springs { Spring grain[]; };
 layout(std430, binding = 3) buffer Rows { float row[]; };  // Instance rows for _DUST_VERT, 11 floats each.
 layout(std430, binding = 4) buffer Kicks { vec4 kick[]; };  // instance, dvx, dvy, loose until
 layout(std430, binding = 5) buffer Targets { vec4 target[]; };  // x, y, glow, straight per grain; then the old form's
-uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau;
+uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau, fly;
 uniform vec2 push;  // Scene.push: an acceleration every grain feels, as the companion stage's glide carries the presence.
 uniform int steps, count, kicks, rest_every, has_old, unloose;
 // Scene._move: each grain's spring pulls it to its target, after its own delay (the old form's target until then),
@@ -9444,7 +9520,15 @@ void main() {
     for (int j = 0; j < kicks; j++)
         if (uint(kick[j].x) == i) { g.pos.zw += kick[j].yz; g.more.z = kick[j].w; }
     float since = now_t - start_t - g.more.x * dscale;
-    vec4 goal = has_old == 1 && since < 0.0 ? target[uint(count) + i] : target[i];
+    vec4 goal = target[i];
+    if (has_old == 1 && since < fly) {  // Eased from the old form's place to the new one's over fly (Scene._move).
+        float t = 1.0 - since / fly;
+        float u = since <= 0.0 ? 0.0 : 1.0 - t * t * t;
+        vec4 was = target[uint(count) + i];
+        if (any(isnan(was)) || any(isinf(was))) was = goal;
+        float w = was.w < 1.5 && goal.w < 1.5 ? mix(was.w, goal.w, u) : u < 1.0 ? was.w : goal.w;  // Depth, or straight.
+        goal = vec4(mix(was.xyz, goal.xyz, u), w);
+    }
     float w = g.spring.x * cohesion * pace;
     float k = w * w * (g.more.z > now_t ? 0.03 : 1.0);
     float bend = since > 0.0 && since < 0.5 / pace && goal.w < 1.5 ? g.more.y * k * 0.5 * (1.0 - since * 2.0 * pace)
@@ -9461,12 +9545,13 @@ void main() {
     row[i * 11u] = g.pos.x;
     row[i * 11u + 1u] = g.pos.y;
     float glow = goal.z * (index % uint(rest_every) == 0u ? 1.0 : extra);  // As draw_swarm dims it.
-    float gg = glow_tau > 0.0 ? 1.0 - exp(-dt * float(steps) / glow_tau) : 1.0;  // Scene._glow_tau.
+    float gs = dt * float(steps) / max(glow_tau, 1e-6);  // The most glow changes this frame (Scene._glow_tau).
     float prev = row[i * 11u + 2u];  // A stale row from another owner may hold NaN or inf: it heals in one step.
-    row[i * 11u + 2u] = (gg < 1.0 && !isnan(prev) && !isinf(prev)) ? mix(prev, glow, gg) : glow;
+    row[i * 11u + 2u] = (glow_tau > 0.0 && !isnan(prev) && !isinf(prev)) ? clamp(glow, prev - gs, prev + gs) : glow;
     float target_z = goal.w < 1.5 ? goal.w : 0.0;
     float zg = 1.0 - exp(-dt * float(steps) / 0.14);
-    row[i * 11u + 3u] = mix(row[i * 11u + 3u], target_z, zg);
+    float pz = row[i * 11u + 3u];
+    row[i * 11u + 3u] = !isnan(pz) && !isinf(pz) ? mix(pz, target_z, zg) : target_z;
     row[i * 11u + 4u] = g.pos.z;
     row[i * 11u + 5u] = g.pos.w;
 }
@@ -10064,6 +10149,7 @@ class _DustGL:
         gl.TexParameteri(0x0DE1, 0x2801, 0x2600)  # GL_TEXTURE_MIN_FILTER: GL_NEAREST, so texelFetch has a whole texture
         # The main window's grains (see draw_main): their springs, which rows they write, and a fence for reading back.
         self.springs_owned, self.spring_idx, self.spring_epoch, self.spring_fence = False, None, 0.0, None
+        self.spring_scene = None  # The scene whose grains are on the chip (see _own).
         self.spring_sparks = False
         gl.BindBuffer(0x90D2, self.kick_buf)
         gl.BufferData(0x90D2, 16, None, 0x88E8)
@@ -10227,13 +10313,22 @@ class _DustGL:
         self._upload(self.spring_buf, state)
         self._upload(self.main_rows, rows)
         self.springs_owned, self.spring_idx, self.spring_epoch, self.spring_fence = True, scene.idx, now, None
-        self.spring_sparks = sparks
+        self.spring_scene, self.spring_sparks = scene, sparks
+
+    def _own(self, scene):
+        """Let go of another scene's grains on the chip, such as a diagram's panel scene that ended or was replaced, so
+        this scene uploads its own, never stepping or reading against another's rows and count. In the context."""
+        if self.springs_owned and self.spring_scene is not scene:
+            if self.spring_fence is not None:
+                self.gl.DeleteSync(self.spring_fence)
+            self.springs_owned, self.spring_fence, self.spring_scene = False, None, None
 
     def step_springs(self, scene):
         """Run the steps Scene._move left for the chip (scene.spring_steps), in order, as _move would have run them."""
         gl, prog = self.gl, self.spring_prog
         if not scene.spring_steps:
             return
+        self._own(scene)
         if not self.springs_owned:
             self._upload_springs(scene, scene.spring_steps[0][0])
         gl.UseProgram(prog)
@@ -10245,7 +10340,7 @@ class _DustGL:
         count, epoch = len(self.spring_idx), self.spring_epoch
         self._set(prog, count=count, rest_every=_rest_every())
         for (now, dt, steps, pace, cohesion, jitter, extra, kicks, targets, old, start, dscale, unloose,
-             push, glow_tau) in scene.spring_steps:
+             push, glow_tau, fly) in scene.spring_steps:
             if kicks:
                 place = place or {i: k for k, i in enumerate(self.spring_idx)}
                 self._upload(self.kick_buf, [v for i, kx, ky, until in kicks
@@ -10254,7 +10349,8 @@ class _DustGL:
             self._set(prog, now_t=float(now - epoch), dt=float(dt), steps=steps, pace=float(pace),
                       cohesion=float(cohesion), jitter=float(jitter), extra=float(extra), kicks=len(kicks),
                       start_t=float(start - epoch), dscale=float(dscale), has_old=1 if old else 0,
-                      unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])), glow_tau=float(glow_tau))
+                      unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])), glow_tau=float(glow_tau),
+                      fly=float(fly))
             gl.DispatchCompute((count + 63) // 64, 1, 1)
             gl.MemoryBarrier(0xFFFFFFFF)
         scene.spring_steps.clear()
@@ -10603,7 +10699,7 @@ class _DustGL:
     def follow(self, scene):
         """poll_springs, from outside a frame: the tick reads the grains before the scene steps, so what follows the
         grains in Python (the scrim) is one frame behind them, not two."""
-        if self.springs_owned and self.spring_fence is not None:
+        if self.springs_owned and self.spring_fence is not None and self.spring_scene is scene:
             self.ctx.make_current()
             try:
                 self.poll_springs(scene)
@@ -10613,6 +10709,7 @@ class _DustGL:
     def poll_springs(self, scene):
         """Keep Python's copy of the grains a frame behind the chip, for what reads them there (the scrim follows the
         grains): read the last frame's state once its fence says the chip has finished it, never waiting."""
+        self._own(scene)
         if self.springs_owned and self.spring_fence is not None and scene.grains_read:
             # At rest and in a settled scene nothing reads the grains in Python (the vignette follows their
             # targets): they come back only when the chip gives them up (read_springs).
@@ -10623,8 +10720,8 @@ class _DustGL:
 
     def read_springs(self, scene):
         """The chip's grains back into Python, after the steps still waiting, when Python's springs take over again."""
-        if not self.springs_owned:
-            scene.spring_steps.clear()
+        if not self.springs_owned or self.spring_scene is not scene:
+            scene.spring_steps.clear()  # Not its grains on the chip: its own, in Python, are the latest.
             return
         self.ctx.make_current()
         try:
@@ -10633,7 +10730,7 @@ class _DustGL:
             self._spring_glow(scene)
             if self.spring_fence is not None:
                 self.gl.DeleteSync(self.spring_fence)
-            self.springs_owned, self.spring_fence = False, None
+            self.springs_owned, self.spring_fence, self.spring_scene = False, None, None
             self._check("reading the grains back")
         finally:
             self.ctx.clear_current()
@@ -10804,6 +10901,10 @@ class _DustGL:
 
     def _draw_flipbook_gl(self, gl, scene, W, H, centre, scale):
         """Draw the active FORMAT.md flipbook pack; on any missing/corrupt atlas fall back to Devs on GL."""
+        if self.springs_owned:  # The flipbook draws no grains: the chip's are stale once Python's springs move again.
+            if self.spring_fence is not None:
+                gl.DeleteSync(self.spring_fence)
+            self.springs_owned, self.spring_fence, self.spring_scene = False, None, None
         try:
             gl.ClearColor(0.0, 0.0, 0.0, 0.0)
             gl.Clear(0x4000)
@@ -10901,6 +11002,7 @@ class _DustGL:
 
     def _draw_main(self, gl, palette, scene, w, h, centre, scale, under, window=False):
         W, H = max(1, math.ceil(w * scale)), max(1, math.ceil(h * scale))
+        self._own(scene)
         reuse_tex = None
         if (scene.pack_kind == "flipbook" and scene.flipbook is not None and scene.form != "render"
                 and not scene.dispatch_nova_standin(scene.last)):
@@ -14113,7 +14215,7 @@ class Overlay(Gtk.Application):
         if self._away():
             if self.reader_ready and scene.reading is None:  # A reading that came mid-flight holds the surface.
                 self._jump_home()
-                scene.prev, scene.form_at, scene.loosen = scene.form, now, 1.0
+                scene.prev, scene.prev_at, scene.form_at, scene.loosen = scene.form, scene.form_at, now, 1.0
             return
         top = scene.lift + ORB / 2
         if all(abs(scene.x[i]) < ORB_W / 2 - 6 and 6 - top < scene.y[i] < ORB_H - ORB / 2 - 6 for i in scene.idx):
@@ -15681,6 +15783,8 @@ def _check_companion_stage():
         sc.handle({"state": "thinking", "activity": "Read"}, t[0])
         run(COMPANION_GLIDE + 0.2)
         assert x() == 770.0
+        st.open_panel(sc, t[0]).step(t[0] + 1 / 60)  # A panel opened while the presence holds an icon steps cleanly.
+        st.panel_scene = None
         sc.handle({"activity": "t3_thread_send", "send": [{"id": "a", "name": "Rook build"},
                                                           {"id": "b", "name": "Docs"}]}, t[0])
         sc.handle({"caption": "Sending it to both threads now.", "seconds": 1.2}, t[0])
