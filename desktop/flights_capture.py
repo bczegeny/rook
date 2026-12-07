@@ -709,7 +709,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_pulses, check_form_shimmer, check_ask_and_land, check_bodies, check_hidden_paths, check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_landed_stacks, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_pulses, check_form_shimmer, check_ask_and_land, check_bodies, check_hidden_paths, check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_landed_stacks, check_stage_foot, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
         case()
     if core is not None:
         said = core.communicate()[0]
@@ -1041,6 +1041,51 @@ def check_landed_stacks():
             o = rbodies[tid]
             assert (b.seat, b.seat_k) == (o.seat, o.seat_k) and math.dist(b.last[:2], o.last[:2]) <= 0.5, (
                 "no seat moves at the first landing", tid)
+
+
+def check_stage_foot():
+    """On the stage at 10 threads, two moons each and 12 landed lines: Rook works on a tool, then talks with a full
+    line, then listens with the held guide. The presence stays at the stage's middle; the tool's label, the caption
+    and the guide, each alone on the foot line, cross no planet, moon or landed part, and every name in the line's band
+    (COMPANION_BAND) has faded whole."""
+    sc, clock, run = live(range(10), staged=True)
+    feed(sc, {"flights": roster(range(10), young={k: 2 for k in range(10)}, landed=range(30, 42))}, clock.t)
+    st, column = ov.CompanionStage(), ov.CAPTION_COLUMN
+    ov.CAPTION_COLUMN = ov.COMPANION_COLUMN  # As _use_stage sets it: the stage's column, one line a page.
+    long = "This sentence runs long on purpose, so that it fills the whole line a caption page holds on the stage."
+    try:
+        for msg, seconds in (({"state": "thinking", "activity": "recall"}, 2.0),  # CHECKING THE NOTEBOOK, the widest.
+                             ({"state": "speaking", "caption": long, "seconds": 30.0}, 3.0),
+                             ({"guide": {"text": "Hold Right Alt to answer", "until": "listening"},
+                               "state": "listening"}, 1.5)):  # The held guide, which takes the line from the label.
+            feed(sc, msg, clock.t)
+            for _ in range(round(seconds * FPS)):
+                st.step(sc, clock.t + 1 / FPS)
+                run(1 / FPS)
+                st.caption_image(sc, clock.t, 1.0)  # As the stage draws it, so its pages are laid out.
+                assert st.centre(clock.t) == (st.w / 2, st.horizon()), st.centre(clock.t)
+            fl = sc.flights
+            lines = [f for f in fl.foot if f[4] > 0.5]
+            assert len(lines) == 1, ("one line shows", msg, fl.foot)
+            assert abs(lines[0][0] + lines[0][2]) < 1.0, ("centred on the middle", msg, lines[0])
+            others = []
+            for b in fl.flock.bodies.values():
+                r = fm.reach(b.plan) * b.last[3]
+                others.append((b.last[0] - r, b.last[1] - r, b.last[0] + r, b.last[1] + r, "planet"))
+                others += [tuple(y.box[:4]) + ("moon",) for y in b.young if y.slot is not None and y.box]
+            small = fl.flock.stage.name_scale * fm.LANDED_SCALE
+            others += [fl.box(sp) + ("landed",) for sp in fl.spots if sp[7] == "label" and sp[6] == small]
+            for o in others:
+                assert fm._gap(lines[0], o) > 0.0, ("the foot line meets a " + o[4], msg, lines[0], o)
+            fx, fy, fw, _ = st.foot()  # The band: the column's width, from COMPANION_BAND px above the line down.
+            k, off = st.zoom, sc.rest_y_offset()
+            band = ((fx - st.w / 2) / k, (fy - ov.COMPANION_BAND - st.horizon()) / k - off, (fx + fw - st.w / 2) / k,
+                    (st.h - st.horizon()) / k - off)
+            assert fl.band[:4] == band, (fl.band, band)
+            under = [sp for sp in fl.spots if sp[7] == "name" and fm._gap(fl.box(sp), band) < 0.0]
+            assert under and all(sp[3] < 0.05 for sp in under), ("names in the band fade", [(sp[0], sp[3]) for sp in under])
+    finally:
+        ov.CAPTION_COLUMN = column
 
 
 def check_window_height():
