@@ -12,7 +12,7 @@ You may change exactly the settings in this table yourself. Everything else abou
 |---|---|---|
 | `voice` | The small voice, by its catalogue name. It is also the medium voice's fallback | One of the voices `relay.py voices` lists |
 | `voice_engine` | Which voice speaks: the small one on this computer, or the medium one on its own voice server | `small` (the default) or `medium` |
-| `voice_medium` | The medium voice | `late-night-architect` (the default), `quiet-pilot`, `fireside-alto`, `ember`, `coastal-calm`, `lone-star`, or `soft-synth` |
+| `voice_medium` | The medium voice | `late-night-architect` (the default), `quiet-pilot`, `fireside-alto`, `ember`, `coastal-calm`, `lone-star`, `soft-synth`, or `coffee-desk` |
 | `speed` | How fast the voice speaks. Higher is faster | 1 to 100. Default is 75 |
 | `volume` | Speech volume. Higher is louder | 1 to 100, or 0 for silent |
 | `expressiveness` | How freely the voice varies. Higher is more expressive | 1 to 100. Default is 60 |
