@@ -355,9 +355,15 @@ _LIGHT = tuple(v / math.sqrt(0.5 ** 2 + 0.6 ** 2 + 0.62 ** 2) for v in (-0.5, -0
 
 
 SCREEN_GAMMA = 2.2  # The overlay writes sRGB: a planet grain meant to show at v of a loop rest grain takes v ** 2.2.
-LIT_PEAK = 1.1  # On screen, a planet grain's light where its surface faces the key light, against a loop rest grain.
-NIGHT_FLOOR = 0.30  # Its light on the night side, as a share of LIT_PEAK: faint, never empty.
-RING_FLOOR = 0.45  # A ring's night-side floor: higher than the body's, as the ring is the cue at 24 px.
+LIT_PEAK = 1.5  # On screen, a planet grain's light where its surface faces the key light, against a loop rest grain:
+# above the loop's own, so a lit limb reaches the loop's pale gold and its bloom (the owner, 2026-12-06: "their bloom
+# and stuff is proper").
+NIGHT_FLOOR = 0.6  # Its light on the night side, as a share of LIT_PEAK: a dim gold grain reads deep orange, so the
+# night side stays bright enough to keep the loop's colour.
+RING_FLOOR = 0.65  # A ring's night-side floor: higher than the body's, as the ring is the cue at 24 px.
+TONE_LIFT = 1  # Planet grains draw one DUST_TONES step paler: the loop's grains sit nearer the pale end once they bloom.
+TONE_SHARE = 0.4  # Only this share of grains take the lift: the rest keep their warmer tone, so a planet holds a faint
+# orange beside the loop's gold (the owner, 2026-12-06: "just a tiny bit" of the orange back).
 LIGHT_EDGES = (-0.2, 0.9)  # The light's curve: a smoothstep of the facing (n . L) between these, so the terminator
 # wraps past the middle of the disc.
 
@@ -380,7 +386,7 @@ TONE_LUM = (0.574, 0.694, 0.805)  # The Devs pack's three grain tones (tones_lin
 SPARK_LUM = 0.912  # Its sparkle colour (spark_lin) as luminance; a sparkle's core takes 2.25 times (sparkle_boost).
 SPARK_HALO = 0.8  # A sparkle's halo's share of the bloom input against its core's, per unit of its light.
 CAP_STEPS = 32  # A band's light caps: one for each 1/32 of its run.
-BLOOM_AIM = 0.75  # The caps aim this far under the knee: a band mixes grain tones and sizes, so its brightest few sit
+BLOOM_AIM = 2.0  # The caps aim this far against the knee (past it, so a lit arc blooms as the loop does): a band mixes grain tones and sizes, so its brightest few sit
 # above its mean.
 
 
@@ -407,8 +413,7 @@ def _spark_rows(gids, grains):
     """(row offset, factor) for each grain with a close neighbour in a slot the engine draws as a sparkle (gids are
     the grains' instances, in order): the factor takes the boost off (see _caps)."""
     dense = getattr(grains, "dense", None) or [False] * len(grains)
-    return [(11 * i + 2, _unboost(g[5], g[6])) for i, (g, gid) in enumerate(zip(grains, gids))
-            if dense[i] and _spark(gid)]
+    return [(11 * i + 2, SPARK_KEEP) for i, (g, gid) in enumerate(zip(grains, gids)) if dense[i] and _spark(gid)]
 
 
 def _ink(b, tone, base):
@@ -543,6 +548,14 @@ def _held(grains, m1, mt):
     return out
 
 
+def _cap(caps, f):
+    """A band's light cap at f along its run, between its two nearest steps: a grain flowing along the band never
+    steps in light as it passes from one 1/32 to the next."""
+    x = min(CAP_STEPS - 1.0, max(0.0, f * CAP_STEPS - 0.5))
+    i = int(x)
+    return caps[i] if i >= CAP_STEPS - 1 else caps[i] + (caps[i + 1] - caps[i]) * (x - i)
+
+
 def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
     """A planet's grains as dust rows at (bx, by), s px per unit. mats (see Body.mats): m0 turns its surface, m1
     holds its rings, mt tilts its bands, whose grains flow along them by flow (radians) as it spins. light
@@ -553,7 +566,9 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
     m0, m1, mt, flow = mats
     out = []
     ext = out.extend
-    for (gx, gy, gz, glow, part, tone, base, _), held in zip(grains, _still(grains, mats)):
+    for i, ((gx, gy, gz, glow, part, tone, base, _), held) in enumerate(zip(grains, _still(grains, mats))):
+        if (i * 0.618034) % 1.0 < TONE_SHARE:
+            tone = min(2, tone + TONE_LIFT)
         if held.__class__ is tuple:  # The limb and the rings: still.
             xv, yv, zv, b = held
             b *= breath
@@ -565,7 +580,7 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
             if part == 3:  # A band: its grains flow along its near side and fade in and out at the ends of their run.
                 span, caps = held  # The run in radians, so every band turns at the spin's rate; the caps along it.
                 f = (gy + flow / span) % 1.0  # Can be 1.0 (-1e-17 % 1.0 is 1.0), so the cap's index is clamped.
-                glow *= caps[min(CAP_STEPS - 1, int(f * CAP_STEPS))] if caps.__class__ is tuple else caps
+                glow *= _cap(caps, f) if caps.__class__ is tuple else caps
                 if f < 0.1 or f > 0.9:
                     glow *= smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
                 psi = 1.5707963 + span * (f - 0.5)  # As _band, with its latitude's cos (gx) and sin (gz) kept.
@@ -576,7 +591,7 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
             if part == 0 and held:  # The storm rides its band: it takes the band's cap where it is along the run, and
                 span, caps = held  # fades at the run's ends as the band does, 0.15 R inside the limb.
                 f = ((math.atan2(gz, gx) + flow + 1.5707963) % TAU - math.pi) / span + 0.5
-                glow *= caps[min(CAP_STEPS - 1, max(0, int(f * CAP_STEPS)))] * smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
+                glow *= _cap(caps, f) * smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
             m = m0 if part == 0 else mt
             xv, yv, zv = m[0] * gx + m[1] * gy + m[2] * gz, m[3] * gx + m[4] * gy + m[5] * gz, m[6] * gx + m[7] * gy + \
                 m[8] * gz
@@ -631,7 +646,7 @@ def _moon_shape(ms, cx, cy, s, light, rad, n, limb):
             continue
         px, py, b = pts[i]
         out.extend((cx + px * s, cy + py * s, b ** SCREEN_GAMMA * light, 0.0, 0.0, 0.0, rad * 0.9, 0.5, 1.0,
-                    float(ms.tone), 1.0))
+                    float(min(2, ms.tone + TONE_LIFT)), 1.0))
     return out
 
 
@@ -692,6 +707,110 @@ def _thin(pts, orders, cx, cy, r, t, length=THIN, start=0):
         out[n], out[n + 1] = cx + rr * cos(a), cy + rr * sin(a)
         out[n + 2] = pts[n + 2] * (1.0 - e)
         out[n + 3] = pts[n + 3] * (1.0 - e)
+    return out
+
+
+def _bez(path, u):
+    """A send strand (sx, sy, c1x, c1y, c2x, c2y, ex, ey), as DispatchState draws it, at u: (x, y, unit tangent)."""
+    sx, sy, c1x, c1y, c2x, c2y, ex, ey = path
+    m = 1.0 - u
+    x = m * m * m * sx + 3.0 * m * m * u * c1x + 3.0 * m * u * u * c2x + u * u * u * ex
+    y = m * m * m * sy + 3.0 * m * m * u * c1y + 3.0 * m * u * u * c2y + u * u * u * ey
+    tx = 3.0 * m * m * (c1x - sx) + 6.0 * m * u * (c2x - c1x) + 3.0 * u * u * (ex - c2x)
+    ty = 3.0 * m * m * (c1y - sy) + 6.0 * m * u * (c2y - c1y) + 3.0 * u * u * (ey - c2y)
+    d = math.hypot(tx, ty) or 1.0
+    return x, y, tx / d, ty / d
+
+
+def _pour(pts, orders, strand, cx, cy, r, t):
+    """pts (a planet's rows about (cx, cy), r px its radius) as they are t s into its birth from a send: each grain
+    leaves the send form's port in its order (the limb first), rides the strand as one stream a few px wide, carries
+    on along the strand's own heading to the planet and winds in round its centre onto its rail. Each grain moves on
+    one smootherstep along that whole way, measured by length, so its speed never jumps where the strand ends; and no
+    grain is made or lost on the way: the stream is the planet's own dust."""
+    if t >= POUR:
+        return pts
+    out = list(pts)
+    ex, ey, etx, ety = _bez(strand, 1.0)
+    l1 = _strand_length(strand)
+    l2 = math.hypot(cx - ex, cy - ey) + r  # By the planet's centre, not each rail: a band grain's rail wraps round.
+    for n in range(0, len(pts), 11):
+        j = n // 11
+        f, h = (j * 0.618034) % 1.0, (j * 0.754878 + 0.31) % 1.0
+        k = (t - POUR_SPREAD * (0.7 * orders[j] + 0.3 * f)) / POUR_TRAVEL
+        if k >= 1.0:
+            continue
+        if k <= 0.0:
+            out[n + 2] = 0.0
+            continue
+        gx, gy = pts[n] - cx, pts[n + 1] - cy
+        go = smoother(k) * (l1 + l2)
+        if go < l1:  # On the strand: the stream's width opens out of the port and closes at the strand's end.
+            q = go / l1
+            px, py, tx, ty = _bez(strand, q)
+            lat = (h - 0.5) * 2.0 * POUR_WIDTH * math.sin(math.pi * q)
+            x, y, w = px - ty * lat, py + tx * lat, 0.0
+        else:  # Off the strand's end along its heading, bending onto its rail as it winds round the centre.
+            e = (go - l1) / l2
+            rot, grow = POUR_SWIRL * (1.0 - e), 1.0 + 0.8 * (1.0 - e) * (1.0 - e)
+            ax = cx + (gx * cos(rot) - gy * sin(rot)) * grow
+            ay = cy + (gx * sin(rot) + gy * cos(rot)) * grow
+            hx, hy = ex + etx * 0.45 * l2, ey + ety * 0.45 * l2
+            m = 1.0 - e
+            x, y = m * m * ex + 2.0 * m * e * hx + e * e * ax, m * m * ey + 2.0 * m * e * hy + e * e * ay
+            w = smooth((e - 0.25) / 0.75)
+        out[n], out[n + 1] = x, y
+        end = pts[n + 2]
+        v = POUR_LIGHT * (0.75 + 0.25 * f)
+        if end <= 0.0:  # A grain on the far side: it gives its light back before it reaches the planet.
+            v *= 1.0 - smooth(w / 0.6)
+        out[n + 2] = (v + (end - v) * w) * smooth(k / 0.06)
+        out[n + 3] = pts[n + 3] * w
+    return out
+
+
+_LENGTHS = {}
+
+
+def _strand_length(strand):
+    """A strand's length in px, by 24 chords (kept per strand)."""
+    if strand not in _LENGTHS:
+        if len(_LENGTHS) > 64:
+            _LENGTHS.clear()
+        pts = [_bez(strand, i / 24)[:2] for i in range(25)]
+        _LENGTHS[strand] = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:])) or 1.0
+    return _LENGTHS[strand]
+
+
+def _unwind(pts, orders, cx, cy, r, t, a, loop_y):
+    """pts as they are t s into a finished planet's way home: in the reverse order of its birth (its rings first, its
+    limb last) each grain lets go of its rail and flows along one gentle curve into the loop near its point a (the
+    loop parameter), spread along a stretch of the loop, and gives its light to the loop as it arrives. One
+    smootherstep per grain, a shared bend, and no grain gathers at a point."""
+    if t <= 0.0:
+        return pts
+    out = list(pts)
+    for n in range(0, len(pts), 11):
+        j = n // 11
+        f, h = (j * 0.618034) % 1.0, (j * 0.754878 + 0.31) % 1.0
+        k = (t - UNWIND_SPREAD * (0.75 * (1.0 - orders[j]) + 0.25 * f)) / UNWIND_TRAVEL
+        if k <= 0.0:
+            continue
+        if k >= 1.0:
+            out[n + 2] = 0.0
+            continue
+        s = smoother(k)
+        sx, sy = pts[n], pts[n + 1]
+        la = a + (h - 0.5) * UNWIND_BAND
+        lx, ly = 60.0 * sin(la), loop_y + 52.0 * sin(la) * cos(la)
+        dx, dy = lx - sx, ly - sy
+        bow = UNWIND_BOW * (0.8 + 0.4 * f)
+        mx, my = sx + 0.5 * dx - dy * bow, sy + 0.5 * dy + dx * bow  # Every grain bends the same way: one swirl.
+        m = 1.0 - s
+        out[n] = m * m * sx + 2.0 * m * s * mx + s * s * lx
+        out[n + 1] = m * m * sy + 2.0 * m * s * my + s * s * ly
+        out[n + 2] = pts[n + 2] * (1.0 + 0.35 * math.sin(math.pi * s)) * (1.0 - smooth((s - 0.7) / 0.3))
+        out[n + 3] = pts[n + 3] * m
     return out
 
 
@@ -923,6 +1042,7 @@ class Stage:
         return x, self.cy + y, cos(th)
 
 
+TRACE = 150  # Grains in the orbit's line (see TRACE_LIGHT); a finished planet's ripple lifts these same grains.
 HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
 
 
@@ -934,14 +1054,14 @@ HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the
 RINGS = ((110.0, 4), (190.0, 6), (270.0, None))  # (radius, seats); the last ring holds the rest.
 NAME_ROOMS = ((3, 240.0), (6, 200.0), (None, 150.0))  # The main overlay's name room by thread count: few, wider.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=160, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=1.0, hint=HINT_BOX,
+                grains=160, trace=TRACE, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=1.0, hint=HINT_BOX,
                 rooms=NAME_ROOMS)
 # The companion stage (logical px; it draws at 2x): bodies STAGE_WORLD of 24 px a radius, on a wide, flat orbit
 # tilted 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight
 # above or below the loop, where the title block and the send fan live.
 STAGE_WORLD = 0.85  # The stage's world size: body, rings and moons together; names keep theirs (the owner, 2026-12-06).
 COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=24.0 * STAGE_WORLD, name_scale=0.8, grain_rad=1.22,
-                  tilt=0.21, box=(385.0, -172.0, 188.0), name_room=300.0)
+                  tilt=0.21, trace=TRACE, box=(385.0, -172.0, 188.0), name_room=300.0)
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
                grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
@@ -1058,6 +1178,9 @@ class Body:
         self.seat_from, self.seat_at = seat, born
         self.asking_at = self.answered_at = None
         self.finish_at = None
+        self.merged = False  # A finished planet's first dust has reached the loop: its shimmer and ripple have left.
+        self.feed = None  # (strand, at): born from a send, its grains pour along that strand from the send form.
+        self.entry = None  # Finishing: the loop parameter where its dust pours in (see Familiars.finish).
         self.attend = []  # Times it was spoken to (a send): nothing new draws for these.
         self.flare = None  # (angle, at): the limb on that side rises as a pulse leaves (see Familiars.beam).
         self.beam_next = -math.inf  # The soonest its next pulse may leave: pulses are 0.4 s apart, extras queue.
@@ -1242,6 +1365,11 @@ class Familiars:
         self._pulses = set()  # The overlay's pulses already taken in (see pulse_rows).
         self.quiet = 0.0  # How far the other planets have settled while one asks.
         self.landed = {}  # {flight id: Landed}: finished work, shown as quiet lines on the companion stage.
+        self.open_k = 1.0  # API: how far the view has opened, 0 to 1: the orbit's line opens out of the loop with it.
+        self.ripples = []  # (orbit angle, at): a finished planet's ripple, running both ways round the orbit's line.
+        self.trace_slot = None  # The orbit's line, in slots of its own (taken on first use).
+        self.trace_spread = 1.0  # The orbit line's width, eased as the planets' is.
+        self.ring_w = [0.0] * len(stage.rings or ())  # Each ring line's light, eased (see _orbit_at).
         self.landed_t, self.fold = None, None  # When the landed layout last ran (its glide); the fold line.
         self.hovered, self.hover_a = None, 0.0  # The body under the pointer, and its detail line's alpha.
         self._wraps = (None, {})  # The hovered body's wraps, kept while its texts and the lettering hold (see details).
@@ -1366,7 +1494,7 @@ class Familiars:
                 continue
             f = 0.5 * ease_out(age / SHIMMER_TIME)  # How far each front has run, as a share of the path.
             d = abs((u - hu + 0.5) % 1.0 - 0.5)  # The way round from the hit, either way.
-            total += strength * (1.0 - f / 0.5) * exp(-0.5 * ((d - f) / SHIMMER_SIGMA) ** 2)
+            total += strength * smooth(age / 0.08) * (1.0 - f / 0.5) * exp(-0.5 * ((d - f) / SHIMMER_SIGMA) ** 2)
         if total <= SHIMMER_PEAK:
             return total
         return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) /
@@ -1394,16 +1522,19 @@ class Familiars:
                                                                          (SHIMMER_MOST - SHIMMER_PEAK))
 
     def finish(self, tid, at):
+        self._flush()  # A due body has no place yet, and once finishing it would never be seated.
         b = self.bodies[tid]
         if self.hovered == tid:  # A finishing body is no longer pointed at: its detail goes.
             self.hovered = None
-        # One pulse to the loop; then, as the ending runs the birth backward, its moonlets thin first, then it lets
-        # go of its rails (rings, bands, limb) and thins into dust at its seat. Nothing pours into the loop.
-        self.beam(tid, "in", at)
+        # It comes home: its moonlets thin first, then its grains unwind off their rails and pour into the loop's
+        # nearest point (see _unwind); the loop shimmers from there and a ripple runs round the orbit (see step). No
+        # pulse: the planet itself is the news.
         live = [y for y in b.young if y.gone is None]
         for k, y in enumerate(live):
             y.gone = at + 0.1 * k
-        b.finish_at = max(b.beam_next - BEAM_GAP, at) + BEAM_TIME + (0.5 if live else 0.0)
+        b.finish_at = at + (0.5 if live else 0.0)
+        x, y = b.last[:2] if b.last else b.place(at)[:2]  # Seated above, so a body not yet drawn has its place.
+        b.entry = self._hit(x, y)
         if b.asking_at is not None and b.answered_at is None:
             b.answered_at = at
         self.land(tid, b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has thinned.
@@ -1565,6 +1696,14 @@ class Familiars:
             b.attend = [at for at in b.attend if now - at < 2.6]
         self.beams = [bm for bm in self.beams if now < bm[1] + 1.5 * bm[3] + 0.1]  # Its tail is absorbed after.
         self.hits = [h for h in self.hits if now < h[1] + SHIMMER_TIME]
+        self.ripples = [r for r in self.ripples if now < r[1] + RIPPLE_TIME]
+        self.trace_phase = getattr(self, "trace_phase", 0.0) + ORBIT * dt
+        live = any(b.finish_at is None for b in self.bodies.values())
+        self.trace_a = min(1.0, max(0.0, getattr(self, "trace_a", 0.0) + (dt if live else -dt) / 0.8))
+        if self.stage.rings:  # Each ring's line eases in or out as it starts or stops holding a seat.
+            used = len(self._rings_in_use())
+            self.ring_w = [w + max(-dt / 0.8, min(dt / 0.8, (1.0 if k < used else 0.0) - w))
+                           for k, w in enumerate(self.ring_w)]
         asking = any(b.asking_at is not None and b.answered_at is None and b.finish_at is None
                      for b in self.bodies.values())
         self.quiet += max(-dt / 0.6, min(dt / 0.6, (1.0 if asking else 0.0) - self.quiet))
@@ -1576,6 +1715,7 @@ class Familiars:
             shrink = stands_px(n) / stands_px(1)
         e = 1.0 - math.exp(-dt / 0.5)
         self._cut()
+        self.trace_spread += (spread - self.trace_spread) * e
         for b in self.bodies.values():
             # Eased toward the count's size and width: about a second and a half to settle, never a jump.
             b.shrink += (shrink - b.shrink) * e
@@ -1584,6 +1724,8 @@ class Familiars:
             ask = b.asking(now)
             fin = 0.0 if b.finish_at is None else smooth((now - b.finish_at) / 1.2)
             b.rate = (1.0 - ask) * (1.0 - fin)  # Asking, it stops its spin and its moonlets hold: stillness.
+            if b.feed is not None:  # Pouring in, it holds its spin so no rail runs round under its arriving grains,
+                b.rate *= smooth((now - b.feed[1] - POUR + 0.3) / 0.9)  # then spins up as the last ones settle.
             b.phase += dt * b.rhythm * b.rate
             if b.rate < MOON_CREEP and self._level(b, now):
                 b.moon_lead += dt * b.rhythm * (MOON_CREEP - b.rate)
@@ -1595,7 +1737,13 @@ class Familiars:
             live = [y for y in b.young if y.gone is None]
             for k, y in enumerate(live):
                 y.place = k if y.place is None else y.place + (k - y.place) * (1.0 - math.exp(-dt / 0.8))
+            b.loop_y = self.loop_y
             at = b.place(now)  # Once per body and frame.
+            if b.finish_at is not None and not b.merged and now >= b.finish_at + UNWIND_ARRIVE:
+                b.merged = True  # Its first dust is home: the loop shimmers from there, and the orbit ripples.
+                a = b.entry if b.entry is not None else self._hit(at[0], at[1])
+                self.hits.append((a / TAU, now, SHIMMER_PEAK))
+                self.ripples.append((self._orbit_angle(at[0], at[1]), now))
             # Its seat may still be opening as the others move round: it condenses once they have made room, or once
             # it has waited SEAT_WAIT s.
             if b.origin is not None and 0.0 <= now - b.born < 0.05 and now - b.joined < SEAT_WAIT:
@@ -1804,6 +1952,10 @@ class Familiars:
     def rows(self, now):
         """Every flights grain as the dust engine's 11-float rows, relative to the presence centre, slot by slot."""
         chunks = []
+        if self.stage.trace:
+            if self.trace_slot is None:
+                self.trace_slot = self.pool.alloc(self.stage.trace)
+            chunks.append((self.trace_slot, self._trace_rows(now)))
         for b in self.bodies.values():
             chunks += self._body_rows(b, now)
         pieces = []
@@ -1843,6 +1995,8 @@ class Familiars:
         mats = b.mats()
         breath = b.breath(now)
         light = LOOP_REST * self.stage.dim * (1.0 - 0.45 * smooth(b.behind))
+        if b.finish_at is None:  # The ripple lifts the planets still in orbit, not the one going home.
+            light *= (1.0 + self._ripple_lift(x, y, now)) ** SCREEN_GAMMA
         if breath == 1.0 and self.quiet:  # Another planet asks: this one settles.
             light *= (1.0 - (1.0 - QUIET) * self.quiet) ** SCREEN_GAMMA
         flare = None
@@ -1862,10 +2016,14 @@ class Familiars:
                 chunks.append((b.old[0], old))
                 fade = k
         pts = _planet_shape(b.grains, mats, x, y, size, light * fade, breath, rad, flare)
-        if b.origin is not None and now - b.born < CONDENSE:
-            pts = _condense(pts, [g[7] for g in b.grains], x, y, size, now - b.born)
-        if b.finish_at is not None:
-            pts = _thin(pts, [g[7] for g in b.grains], x, y, size, now - b.finish_at)
+        orders = [g[7] for g in b.grains]
+        if b.feed is not None and now - b.feed[1] < POUR:
+            pts = _pour(pts, orders, b.feed[0], x, y, size, now - b.feed[1])
+        elif b.origin is not None and b.feed is None and now - b.born < CONDENSE:
+            pts = _condense(pts, orders, x, y, size, now - b.born)
+        if b.finish_at is not None and now > b.finish_at:
+            a = b.entry if b.entry is not None else 0.0
+            pts = _unwind(pts, orders, x, y, size, now - b.finish_at, a, self.loop_y)
         for o, k in self._sparks(b):
             pts[o] *= k
         b.last = (x, y, z, size, pts)
@@ -1876,6 +2034,99 @@ class Familiars:
                 chunks.append((yg.slot, self._young_rows(b, yg, now, x, y, size, light * breath ** SCREEN_GAMMA,
                                                          rad)))
         return chunks
+
+    def _orbit_angle(self, x, y):
+        """The angle round the orbit of (x, y) about the loop: in the orbit's own proportions, or round a ring."""
+        st, ly = self.stage, self.loop_y
+        if st.rings:
+            return math.atan2(y - ly, x)
+        return math.atan2((y - ly) / st.ry, x / st.rx)
+
+    def _ripple_lift(self, x, y, now, gain=1.0):
+        """How much brighter a thing at (x, y) glows as a ripple passes it now. A ripple starts where a finished planet
+        sat and runs both ways round the orbit to the far side in RIPPLE_TIME s, eased out: a soft bump of light,
+        RIPPLE_SIGMA radians wide, that swells in, travels and fades. Nothing moves; only light changes."""
+        if not self.ripples:
+            return 0.0
+        th, lift = self._orbit_angle(x, y), 0.0
+        for a0, at in self.ripples:
+            age = (now - at) / RIPPLE_TIME
+            if not 0.0 <= age < 1.0:
+                continue
+            d = abs((th - a0 + math.pi) % TAU - math.pi)  # The way round from where it starts, either way.
+            front = math.pi * smooth(age)  # It sets off gently, so it never sweeps a planet in a frame.
+            lift += gain * RIPPLE_LIFT * smooth(age / 0.12) * (1.0 - age) ** 1.2 * exp(
+                -0.5 * ((d - front) / RIPPLE_SIGMA) ** 2)
+        return lift
+
+    def _rings_in_use(self):
+        """On a ring stage, the radii of the rings that hold a seat now, inside out."""
+        n, out, cum = sum(1 for b in self.bodies.values() if b.finish_at is None), [], 0
+        for radius, seats in self.stage.rings:
+            out.append(radius)
+            if seats is None or n <= cum + seats:
+                break
+            cum += seats
+        return out
+
+    def _orbit_at(self, i, n, spread):
+        """Grain i of n on the orbit's line, about the loop: (x, y, z, light share). On a ring stage, a half ring
+        below the loop for each ring (each holds its share of the grains always, so none jumps when a ring comes or
+        goes), its grains flowing slowly round and fading at its ends; a ring not in use is dark (see ring_w)."""
+        st, ly, ph = self.stage, self.loop_y, getattr(self, "trace_phase", 0.0)
+        if not st.rings:
+            x, y, z = st.at(TAU * i / n + ph, spread)
+            return x, y - ly, z, 1.0
+        k = len(st.rings)
+        per = n // k
+        ring = min(i // per, k - 1)
+        r = st.rings[ring][0]
+        f = (i % per / per + ph / math.pi) % 1.0
+        phi = math.radians(-12.0 + 204.0 * f)
+        return r * cos(phi), r * sin(phi), sin(phi), smooth(f / 0.12) * smooth((1.0 - f) / 0.12) * self.ring_w[ring]
+
+    def _trace_rows(self, now):
+        """The orbit's line as dust rows (TRACE of them). It opens out of the loop with the view, parts round every
+        planet and its name, glows as a ripple passes, and fades once nothing orbits."""
+        st, ly, n = self.stage, self.loop_y, TRACE
+        grow = 0.25 + 0.75 * ease_out(self.open_k)
+        alpha = getattr(self, "trace_a", 0.0)
+        rad = st.grain_rad * 0.95
+        keep = [(b.last[0], b.last[1], b.last[3] * reach(b.plan) * 1.25, b) for b in self.bodies.values()
+                if b.last is not None and b.finish_at is None]
+        out = []
+        for i in range(n):
+            x, y, z, share = self._orbit_at(i, n, self.trace_spread)
+            x, y = x * grow, ly + y * grow
+            v = TRACE_LIGHT * (TRACE_BACK + (1.0 - TRACE_BACK) * (0.5 + 0.5 * z)) * alpha * share
+            for bx, by, r, b in keep:  # It parts round each planet, and round its name below it.
+                d = math.hypot(x - bx, y - by)
+                v *= smooth((d - r) / (0.6 * r))
+                ny = by + b.low + NAME_GAP + 7.0
+                if abs(y - ny) < 12.0 and abs(x - bx) < b.half + 10.0:
+                    v *= smooth((abs(x - bx) - b.half - 4.0) / 6.0)
+            v *= 1.0 + self._ripple_lift(x, y, now, TRACE_RIPPLE)
+            out.extend((x, y, v ** SCREEN_GAMMA if v > 0.0 else 0.0, 0.45 * z, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
+        return out
+
+    def pour(self, tid, ports, at):
+        """API: tid's new planet is born from a send (the companion stage): its grains pour out of the send form's
+        port nearest its seat (ports: {side: (x, y)} about the loop, side 1 right and -1 left), leave it heading
+        outward as a strand does and arc straight to the seat (see _pour). It takes its seat at once, with no glide,
+        so the stream ends where the planet forms. Its name waits until it has formed."""
+        self._flush()
+        b = self.bodies.get(tid)
+        if b is None or b.finish_at is not None:
+            return
+        b.seat_from, b.theta, b.xy_from = b.seat, b.seat, b.xy
+        sx, sy = b.place(at)[:2]
+        side = min(ports, key=lambda k: (ports[k][0] - sx) ** 2 + (ports[k][1] - sy) ** 2)
+        px, py = ports[side]
+        out_x = px + side * max(40.0, 0.35 * abs(sx - px))
+        b.feed = ((px, py, out_x, py, sx + 0.3 * (out_x - sx), sy + 0.3 * (py - sy), sx, sy), at)
+        b.born = at + POUR - CONDENSE  # Its name shows as the last of its grains find their rails.
+        b.joined = at - SEAT_WAIT  # Its seat is chosen: it never waits for room.
+        b.name_at, b.name_a = None, 0.0
 
     def _sparks(self, b):
         """(row offset, factor) for each of b's grains that has a close neighbour and sits in a slot the engine draws
@@ -1958,8 +2209,7 @@ class Familiars:
         pts = _moon_shape(yg.spec, cx, cy, s, light, rad, n, yg.limb)
         key = (yg.slot, n)  # Its grains are close: a sparkle slot among them loses its boost (see _sparks).
         if yg.sparks is None or yg.sparks[0] != key:
-            yg.sparks = (key, [(11 * i + 2, _unboost(yg.spec.tone, 0.5)) for i, gid in enumerate(self._gids(yg.slot, n))
-                               if _spark(gid)])
+            yg.sparks = (key, [(11 * i + 2, SPARK_KEEP) for i, gid in enumerate(self._gids(yg.slot, n)) if _spark(gid)])
         for o, k in yg.sparks[1]:
             pts[o] *= k
         born = yg.born if b.origin is None else max(yg.born, b.born + 0.8 * CONDENSE)
@@ -2583,7 +2833,35 @@ LANDED_GLIDE = 0.35  # The glide's time constant in s as a stack moves.
 LANDED_SETTLE = 1.0  # Seconds a new line waits while its stack glides, before it fades in.
 
 
-UNWIND, FLIGHT, SETTLE = 0.0, THIN, 0.2  # API: a landed planet thins over FLIGHT s from finish_at; nothing pours.
+# A finished thread comes home (the owner, 2026-12-06): its planet falls along an inward spiral into the loop's
+# crossing, the loop flares from there both ways, and a ripple leaves the loop along the orbit's own shape, lighting
+# the orbit's line and every planet it passes. An update is still a pulse; only the end comes home.
+# A finished thread comes home (the owner's pick, 2026-12-06): its grains unwind off their rails and flow into the
+# loop's nearest point; the loop shimmers from there and a ripple runs both ways round the orbit's line.
+UNWIND_SPREAD = 0.8  # Seconds between its first grain leaving (a ring) and its last (the limb).
+UNWIND_TRAVEL = 1.2  # Seconds each grain takes from its rail to the loop.
+UNWIND_BAND = 0.9  # The stretch of the loop its grains spread along, in loop parameter (radians of 2 pi).
+UNWIND_BOW = 0.22  # How far each grain's curve bends, as a share of its way: all bend the same way, one swirl.
+UNWIND_ARRIVE = 0.25 * UNWIND_SPREAD + 0.8 * UNWIND_TRAVEL  # When its dust reaches the loop: the shimmer and ripple.
+RETURN = UNWIND_SPREAD + UNWIND_TRAVEL
+RIPPLE_TIME = 2.2  # Seconds the ripple takes from the finished planet's seat to the far side of the orbit.
+RIPPLE_SIGMA = 0.45  # Its bump's width, in radians of the orbit.
+RIPPLE_LIFT = 0.6  # How much brighter a planet glows as the bump passes it.
+TRACE_RIPPLE = 2.2  # The orbit's line glows this many times RIPPLE_LIFT: it is faint, so the ripple reads on it.
+UNWIND, FLIGHT, SETTLE = 0.0, RETURN, RIPPLE_TIME  # API: a landed planet's way home, then its ripple, from finish_at.
+# The orbit's line (the owner, 2026-12-06: "a little bit of faint orbit lines when you open Rook"): one whisper of dust
+# along the orbit the planets ride. It opens out of the loop with the view, drifts at the planets' pace, and parts
+# round each planet and name, so it never crosses one.
+TRACE_LIGHT = 0.30  # Its light in front of the loop, before SCREEN_GAMMA (behind it, TRACE_BACK of that).
+TRACE_BACK = 0.55
+# A send that starts a thread (the owner's pick, 2026-12-06: the satellite delivers the planet): the new planet's own
+# grains leave the satellite's port, ride the send strand as one stream and wind onto their rails at the seat.
+POUR_SPREAD = 0.7  # Seconds between its first grain leaving the port (the limb) and its last (the rings).
+POUR_TRAVEL = 1.8  # Seconds each grain takes from the port to its rail.
+POUR = POUR_SPREAD + POUR_TRAVEL
+POUR_WIDTH = 3.0  # The stream's half width at its widest, in px.
+POUR_SWIRL = 1.1  # Radians each grain winds round the planet's centre as it settles onto its rail.
+POUR_LIGHT = 0.62  # A grain's light in the stream, in dust rows (the loop's rest grain is LOOP_REST).
 LOOP_REST = 1.0  # The loop's rest grain's brightness in dust rows: a limb's lit arc matches it.
 QUIET = 0.8  # The other planets' light while one asks.
 ASK_BREATH, ASK_RISE, ASK_LOW, ASK_HIGH = 2.0, 0.6, 0.55, 1.35  # An asking planet's breath: period, first rise, range.
@@ -2596,14 +2874,21 @@ GLIDE = 1.8  # Seconds a body takes to glide to a new seat, on an ease in and ou
 NAME_OUT = 0.25  # Seconds a name takes to fade out before its body glides, and back in once it rests.
 FLARE = 0.2  # Seconds the limb rises to 1.3 times on a pulse's side as it leaves.
 BEAM_GAP = 0.4  # The least time between two pulses from one planet; extras queue.
-BEAM_TIME = 0.5  # Seconds a pulse's head takes from the limb to the loop, at an even speed.
-BEAM_LEN, BEAM_HEAD = 40.0, 1.6  # A pulse's streak: its length in px (at most 40% of its way) and its head's light.
+BEAM_TIME = 0.55  # Seconds a pulse's head takes from the limb to the loop: it eases out of the limb and still
+# carries most of its speed into the loop, which takes it in.
+BEAM_HEAD = 1.6  # A pulse's head's light, against the loop's rest grain.
+BEAM_GRAINS = 22  # Grains in a pulse: its head and its tail.
+BEAM_LAG = 0.011  # Seconds each tail grain runs behind the one before it, on the head's own path: the tail is the
+# head's recent past, so it bends with the curve and never kinks.
+BEAM_BOW = 0.12  # How far the pulse's curve bows from the straight way, as a share of its length.
 SHIMMER_TIME, SHIMMER_SIGMA = 1.2, 0.06  # The loop's shimmer: how long it runs, and its bump's sigma (path share).
 SHIMMER_PEAK, SHIMMER_MOST = 0.55, 0.7  # One hit's bump, and the most that overlapping hits add up to.
 SHIMMER_FORM_SIGMA, SHIMMER_FORM_RUN = 0.12, 1.0  # On another form: the bump's sigma (a share of its longer side), and
 # the seconds its front takes to cross the form.
 MOON_CONDENSE, MOON_THIN = 0.8, 0.8  # Seconds a moonlet takes to condense, and to thin.
 DEBRIS_SIZE = 0.18  # A small moon's radius against its parent's, past the fourth.
+SPARK_KEEP = 0.6  # A sparkle slot among close neighbours keeps this share of its light: it twinkles as the loop's do,
+# without stacking into haze.
 SPARK_EVEN = 0.5  # A sparkle slot's brightness against its neighbours': 2.25 times this, so it still twinkles.
 XFADE = 0.7  # Seconds a planet takes to crossfade to a new grain count.
 
@@ -2691,10 +2976,10 @@ def fold(flock, rows, now, k):
 
 
 def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
-    """The pulses in flight as dust rows: each one crisp straight streak of light from a planet's limb to the loop's
-    nearest point, BEAM_LEN px long (at most 40% of the way), its head at BEAM_HEAD and its tail fading evenly to
-    nothing along its length. It grows out of the limb, runs at an even speed, and the loop takes it in where it lands:
-    nothing passes the hit point and nothing is left behind. pulses: the overlay's (tid, way, at) list; one not yet seen is taken in as Familiars.beam (a
+    """The pulses in flight as dust rows: each one a comet of BEAM_GRAINS grains from a planet's limb to the loop's
+    nearest point on a gentle curve, its head at BEAM_HEAD and its tail the head's recent past, fading and shedding a
+    little sideways. It eases out of the limb and the loop takes it in where it lands: nothing passes the hit point
+    and nothing is left behind. pulses: the overlay's (tid, way, at) list; one not yet seen is taken in as Familiars.beam (a
     send, way "out", draws nothing new). seconds is not used. The rows go after flock.rows' rows, which end at slot
     start; the sparkle slots among them are evened out too."""
     for p in pulses:
@@ -2704,30 +2989,33 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
     if len(flock._pulses) > 256:
         flock._pulses = set(pulses)
     out = []
+    rad = flock.stage.grain_rad
     for tid, at, a, flight in flock.beams:
         b = flock.bodies.get(tid)
-        t = (now - at) / flight
-        if b is None or b.last is None or t < 0.0:
+        t = now - at
+        if b is None or b.last is None or t < 0.0 or t > flight + BEAM_GRAINS * BEAM_LAG + 0.1:
             continue
         x, y, _, size, _ = b.last
         lx, ly = 60.0 * sin(a), flock.loop_y + 52.0 * sin(a) * cos(a)
         d = math.hypot(lx - x, ly - y) or 1.0
         ux, uy = (lx - x) / d, (ly - y) / d
         x0, y0 = x + ux * size, y + uy * size  # It leaves the limb.
-        run = max(1.0, d - size)
-        span = min(BEAM_LEN, 0.4 * run)
-        head = t * run
-        if head - span >= run:
-            continue
-        n = max(2, int(span / 1.5))
-        for i in range(n):
-            back = i * span / n
-            if head - back < 0.0:
-                break
-            if head - back > run:  # Taken in at the hit point.
+        bow = BEAM_BOW * (d - size) * (1.0 if x * uy - y * ux > 0.0 else -1.0)  # It bows with the orbit's turn.
+        mx, my = (x0 + lx) / 2.0 - uy * bow, (y0 + ly) / 2.0 + ux * bow
+        for j in range(BEAM_GRAINS):  # Always BEAM_GRAINS rows, so the rows after keep their instance numbers.
+            tj = (t - j * BEAM_LAG) / flight
+            if tj <= 0.0 or tj >= 1.0:
+                out.extend((lx, ly, 0.0, 0.3, 0.0, 0.0, rad, 0.6, 1.0, 2.0, 1.0))
                 continue
-            out.extend((x0 + ux * (head - back), y0 + uy * (head - back), BEAM_HEAD * LOOP_REST * (1.0 - i / n),
-                        0.3, 0.0, 0.0, flock.stage.grain_rad, 0.6, 1.0, 2.0, 1.0))
+            p = min(1.0, tj)
+            h = p * p * (2.2 - 1.2 * p)  # Out of the limb from rest; into the loop at most of its speed.
+            m = 1.0 - h
+            gx, gy = m * m * x0 + 2.0 * m * h * mx + h * h * lx, m * m * y0 + 2.0 * m * h * my + h * h * ly
+            sway = ((j * 0.754878 + 0.31) % 1.0 - 0.5) * 0.35 * j  # The tail sheds a little sideways as it thins.
+            gx, gy = gx - uy * sway, gy + ux * sway
+            v = BEAM_HEAD * LOOP_REST * (1.0 - j / BEAM_GRAINS) ** 1.6
+            v *= smooth((t - j * BEAM_LAG) / 0.12) * (1.0 - smooth((p - 0.75) / 0.25))  # Out of the limb; into the loop.
+            out.extend((gx, gy, v, 0.3, 0.0, 0.0, rad * (1.1 if j == 0 else 1.0), 0.6, 1.0, 2.0, 1.0))
     for i in range(2, len(out), 11):
         gid = flock.gid0 + start + i // 11
         if ((gid * 2654435761) & 0xFFFFFFFF) % 100 < 12:

@@ -1053,9 +1053,13 @@ def bloom_input(rows, x0, y0, w, h):
             for cy in ((y + 0.5) * 2.0 - 0.5 for y in range((h + 1) // 2))]
 
 
+HAZE_CAP = 2.4  # Stacked planet grains' bloom input against the caps' aim (one lit grain): 2.2 at most today.
+
+
 def haze_check(count=200):
-    """11: no pixel passes the engine's bloom knee from two or more planet grains: count ids at 24 and 33 px, each
-    with two moons, at two moments of its spin."""
+    """11: planet grains bloom as the loop does (the caps aim BLOOM_AIM times the engine's bloom knee), and stacked
+    grains never pass HAZE_CAP times that aim, so no cluster spreads into haze: count ids at 24 and 33 px, each with
+    two moons, at two moments of its spin."""
     worst, over = (0.0, ""), []
     for tall in (24.0, 33.0):
         for k in range(count):
@@ -1071,10 +1075,10 @@ def haze_check(count=200):
                 grid = bloom_input(rows, b.last[0] - half, b.last[1] - half, 2 * half, 2 * half)
                 v = max(max(r) for r in grid)
                 worst = max(worst, (v, f"{tid} at {tall:.0f} px"))
-                if v > fm.BLOOM_KNEE:
+                if v > HAZE_CAP * fm.BLOOM_AIM * fm.BLOOM_KNEE:
                     over.append(f"{tid} {tall:.0f} px {v:.2f}")
     print(f"test 11: {2 * count} worlds with two moons, two moments each: the highest bloom input from stacked planet grains "
-          f"{worst[0]:.3f} ({worst[1]}), {len(over)} over the knee {fm.BLOOM_KNEE}" +
+          f"{worst[0]:.3f} ({worst[1]}), {len(over)} over {HAZE_CAP * fm.BLOOM_AIM * fm.BLOOM_KNEE:.2f}" +
           (": " + ", ".join(over[:12]) if over else ""))
     return not over
 
@@ -1701,8 +1705,8 @@ def condense_check(stage, n):
 def lit_night(count=200):
     """Test 1 over the first count ids: whether it holds (see planet_checks)."""
     # 1: at 24 and 33 px every planet shows its limb and a curved band; it is lit from the upper
-    # left (its lit grains 1.8 to 3.5 times its night ones), bright enough beside the loop, its centre never
-    # brighter than its lit side, and
+    # left (its lit grains 1.1 to 2.0 times its night ones, as NIGHT_FLOOR 0.6 allows), bright enough beside the
+    # loop, its centre never brighter than its lit side, and
     # nothing behind it shows across its disc (band grains on the far side, rings behind it).
     worst_c, worst_q, most_q, back, bare, means = 0.0, 1e9, 0.0, 0.0, [], []
     for tall in (24.0, 33.0):
@@ -1738,10 +1742,10 @@ def lit_night(count=200):
                     elif part in (0, 3) and zn < 0.0:
                         back = max(back, v)  # A band or storm grain on the far side.
     print(f"test 1: {2 * count} planets at 24 and 33 px: {len(bare)} lack a band; upper-left "
-          f"lit grains {worst_q:.2f} to {most_q:.2f} times the night ones on screen (1.8 to 3.5); its drawn grains' mean on screen "
+          f"lit grains {worst_q:.2f} to {most_q:.2f} times the night ones on screen (1.1 to 2.0); its drawn grains' mean on screen "
           f"{min(means):.2f} of a loop rest grain at least (judged against the loop in the p3 frames); centre at most {worst_c:.2f} of the brightest "
           f"grain (1.00 or less: the lit side may match it, never pass it); brightest grain behind the disc {back:.3f} (0)")
-    return not bare and worst_c <= 1.0 and back <= 0.001 and 1.8 <= worst_q and most_q <= 3.5
+    return not bare and worst_c <= 1.0 and back <= 0.001 and 1.1 <= worst_q and most_q <= 2.0
 
 
 def planet_checks():

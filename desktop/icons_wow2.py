@@ -450,7 +450,7 @@ def _evaluate(name, points, now, form_at, persp=PERSP):
     lx_, ly_, lz_ = LIGHT
     inv = 1.0 / persp
     tx, ty, tb, tz = [], [], [], []
-    for rec in points:
+    for rec in dp._phased(points, form_at):  # The resting loop's phase, as eval_send_tech.
         p = rec[1]
         if formed:
             k = 1.0

@@ -199,8 +199,8 @@ def build_hourglass_3d(grains: int, rng: random.Random):
 # The two send forms, which sends take in turn: the turbine, a ducted rotor seen three-quarter on, and the array, a
 # small box body whose two solar wings deploy. The grains first fly into the loop. Each part then leaves the loop from
 # the stretch nearest where it lands, arrives, aligns and locks with a small overshoot. The strands fire from the
-# ports, the form holds in motion while the fan shows, and as the fan leaves the form gathers into its centre, the
-# strands drawing back into the ports with it. Times are seconds after the form began.
+# ports, the form holds in motion while the fan shows, and as the fan leaves each grain flows back to its place on the
+# loop, the strands drawing back into the ports with it. Times are seconds after the form began.
 # ---------------------------------------------------------------------------
 
 SEND_FORMS = ("send_turbine", "send_array")
@@ -439,6 +439,32 @@ def send_ports(name, T, gather: float = 0.0, persp: float = 320.0):
     return out
 
 
+_PHASED = {}
+
+
+def _phased(points, form_at):
+    """points with each grain's record taken from the grain one loop shift along: the overlay's resting loop flows on
+    the clock (overlay's loop form: along + now * the loop's pace), the send form's loop on its own clock from
+    form_at. Grain i takes the record of the grain whose place on the loop is form_at of flow ahead of its own, so on
+    the send form's loop every grain sits exactly where the resting loop has it, as the form starts and as it ends:
+    no grain slides round the eight across the hand-over. The parts keep the free grains nearest them
+    (_send_points); the shift only renames which grain carries each record."""
+    n = len(points)
+    if not n or not math.isfinite(form_at):
+        return points
+    k = round((form_at * SEND_LOOP_FLOW) % _TAU / _TAU * n) % n
+    key = (id(points), n, k)
+    hit = _PHASED.get(key)
+    if hit is None or hit[0] is not points:  # It holds its list, so a freed list's id never returns its records.
+        if len(_PHASED) > 16:
+            _PHASED.clear()
+        order = sorted(range(n), key=lambda i: points[i][0] % _TAU)
+        rank = {g: r for r, g in enumerate(order)}
+        hit = (points, [points[order[(rank[i] + k) % n]] for i in range(n)])
+        _PHASED[key] = hit
+    return hit[1]
+
+
 def eval_send_tech(name, points, now: float, form_at: float, fire_at: float, gather: float = 0.0,
                    persp: float = 320.0, y_off: float = 0.0):
     """Evaluate (tx, ty, tb, tz) for a send form. fire_at is when the first strand leaves; gather is how far the form
@@ -452,7 +478,7 @@ def eval_send_tech(name, points, now: float, form_at: float, fire_at: float, gat
     ox, oy = _send_centre(name, T, persp)
     flow = T * SEND_LOOP_FLOW  # The loop's phase counts from the form's start, as _send_points matched it.
     tx, ty, tb, tz = [], [], [], []
-    for rec in points:
+    for rec in _phased(points, form_at):
         if formed:
             k = 1.0
         else:
@@ -476,12 +502,16 @@ def eval_send_tech(name, points, now: float, form_at: float, fire_at: float, gat
             else:
                 swirl = sin(math.pi * k) * 7.0 * (d - 0.5)
                 gx, gy, b, zn = lx + (gx - lx) * k, ly + (gy - ly) * k + swirl, lb + (b - lb) * k, zn * k
-        if gather > 0.0:  # Into a small turning knot at the centre, the outer grains a beat behind.
-            g = _ease_out(gather * 2.2 - (1.0 - rec[2]) * 0.6)
-            a = rec[0] + 2.0 * T
-            gx += (5.0 * sin(3.0 * a) - gx) * g
-            gy += (4.0 * cos(5.0 * a) - gy) * g
-            zn *= 1.0 - g
+        if gather > 0.0:  # Back onto the loop, each grain to the place it left (the form's start, run backward),
+            # the outer grains a beat behind: no grain gathers at the centre, so no knot blooms there, and the loop
+            # that follows finds every grain already home.
+            g = gather * 1.6 - (1.0 - rec[2]) * 0.6
+            g = 0.0 if g <= 0.0 else 1.0 if g >= 1.0 else g * g * g * (g * (6.0 * g - 15.0) + 10.0)
+            a = rec[0] + flow
+            sa, ca = sin(a), cos(a)
+            lx, ly, lb = 60.0 * sa, 52.0 * sa * ca, 0.55 + 0.225 * (ca + 1.0)
+            swirl = sin(math.pi * g) * 7.0 * (rec[2] - 0.5)
+            gx, gy, b, zn = gx + (lx - gx) * g, gy + (ly - gy) * g + swirl, b + (lb - b) * g, zn * (1.0 - g)
         tx.append(gx)
         ty.append(y_off + gy)
         tb.append(b)
