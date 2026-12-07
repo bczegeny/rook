@@ -5797,6 +5797,8 @@ class Scene:
         self.refont()
         self.flipbook = None
         self._cairo_flipbook = None
+        if self.springs_on_gpu and self.spring_back is not None:
+            self.spring_back()  # The chip's grains back first, as set_pack does.
         self.springs_on_gpu = False
         self.spring_steps.clear()
         pack_player.ATLAS_LOADER.reset_for_pack(None)
@@ -6097,7 +6099,7 @@ class Scene:
             self.form = FORM_FOR_STATE.get(self.state, "loop")
             self.form_at = now
         if self.prev in ("render", "render_old"):
-            self.prev = self.form
+            self.prev, self.prev_at = self.form, self.form_at
 
     def end_render(self, now, at_once=False):
         """End the scene: a diagram's extra grains fade first, then the swarm moves on. The viewer ends it at once."""
@@ -6112,7 +6114,7 @@ class Scene:
         """Make form the scene's form. A form that follows a form on screen morphs, with a small arrival burst."""
         old = self.render_form
         if self.form == "render":
-            self.render_old, self.prev, self.form_at = old, "render_old", now
+            self.render_old, self.prev, self.prev_at, self.form_at = old, "render_old", self.form_at, now
             self.loosen, self.delay_scale = RENDER_LOOSEN, 1.0
         form["start"] = now - self.render_since
         self.render_form = form
@@ -6338,7 +6340,7 @@ class Scene:
             label = msg.get("reading_label")
             self.reading_label = label if isinstance(label, str) and label else "READING CHANGES"
             if self.form == "frame":
-                self.prev, self.form_at, self.loosen = "frame", now, 1.0
+                self.prev, self.prev_at, self.form_at, self.loosen = "frame", self.form_at, now, 1.0
         caption = msg.get("caption")
         if isinstance(caption, str):
             if caption.strip():
@@ -7316,7 +7318,9 @@ class Scene:
         if (form not in icons_wow2.SKETCHES or prev in ("loop", "cloud", "frame", "render", "render_old", "sphere")
                 or prev in devs_pack.SEND_FORMS or prev in LISTEN_FORMS or self.dark or self.view is not None):
             return None
-        at, self.form_at = self.form_at, self.prev_at
+        at = self.form_at
+        if math.isfinite(self.prev_at):  # A form with no start (a new scene's) keeps form_at, as before fix 5.
+            self.form_at = self.prev_at
         try:
             tx, ty, tb = self._form_targets(prev, now)  # Its own frame: no fit, no rest look, no shimmer.
         finally:
@@ -7345,7 +7349,7 @@ class Scene:
             # every grain would leave it at once. A send form has gathered its grains home on the loop already. Going
             # home to the loop, leaving at once is the point: the turn's end takes no longer than before.
             at = self.form_at
-            if self.prev not in devs_pack.SEND_FORMS and self.form != "loop":
+            if self.prev not in devs_pack.SEND_FORMS and self.form != "loop" and math.isfinite(self.prev_at):
                 self.form_at = self.prev_at
             try:
                 old = self._targets(self.prev, now)
@@ -7369,7 +7373,7 @@ class Scene:
             # The old form may hold fewer grains than a scene's grown swarm; the new ones take their own target.
             n_tz, n_oz, n_old = len(tz), len(old_z) if old_z else 0, len(old[0]) if old is not None else 0
             frozen = not waiting and old is not None and n_old >= len(self.x)
-            held = self.switch_from[3] if frozen else None
+            held = self.switch_from[3] if frozen and self.idx is self.all_idx else None
             if held is None and old is not None:
                 held = [v for i in self.idx for v in (
                     (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
@@ -8387,6 +8391,7 @@ class CompanionStage:
         ps.x[:n] = [px - qx + v * COMPANION_SCALE for v in tx[:n]]
         ps.y[:n] = [py - qy + v * COMPANION_SCALE for v in ty[:n]]
         ps.form = ps.prev = presence.form
+        ps.form_at, ps.prev_at = presence.form_at, presence.prev_at
         ps.companion_home = (px - qx, py - qy, COMPANION_SCALE)
         self.panel_scene, self.panel_end = ps, None
         return ps
@@ -9517,7 +9522,8 @@ void main() {
     float since = now_t - start_t - g.more.x * dscale;
     vec4 goal = target[i];
     if (has_old == 1 && since < fly) {  // Eased from the old form's place to the new one's over fly (Scene._move).
-        float u = since <= 0.0 ? 0.0 : 1.0 - pow(1.0 - since / fly, 3.0);
+        float t = 1.0 - since / fly;
+        float u = since <= 0.0 ? 0.0 : 1.0 - t * t * t;
         vec4 was = target[uint(count) + i];
         if (any(isnan(was)) || any(isinf(was))) was = goal;
         float w = was.w < 1.5 && goal.w < 1.5 ? mix(was.w, goal.w, u) : u < 1.0 ? was.w : goal.w;  // Depth, or straight.
@@ -14209,7 +14215,7 @@ class Overlay(Gtk.Application):
         if self._away():
             if self.reader_ready and scene.reading is None:  # A reading that came mid-flight holds the surface.
                 self._jump_home()
-                scene.prev, scene.form_at, scene.loosen = scene.form, now, 1.0
+                scene.prev, scene.prev_at, scene.form_at, scene.loosen = scene.form, scene.form_at, now, 1.0
             return
         top = scene.lift + ORB / 2
         if all(abs(scene.x[i]) < ORB_W / 2 - 6 and 6 - top < scene.y[i] < ORB_H - ORB / 2 - 6 for i in scene.idx):
@@ -15777,6 +15783,8 @@ def _check_companion_stage():
         sc.handle({"state": "thinking", "activity": "Read"}, t[0])
         run(COMPANION_GLIDE + 0.2)
         assert x() == 770.0
+        st.open_panel(sc, t[0]).step(t[0] + 1 / 60)  # A panel opened while the presence holds an icon steps cleanly.
+        st.panel_scene = None
         sc.handle({"activity": "t3_thread_send", "send": [{"id": "a", "name": "Rook build"},
                                                           {"id": "b", "name": "Docs"}]}, t[0])
         sc.handle({"caption": "Sending it to both threads now.", "seconds": 1.2}, t[0])
