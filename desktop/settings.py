@@ -133,7 +133,7 @@ RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-t
 MEDIUM_VOICES = ("late-night-architect", "quiet-pilot",
                  "fireside-alto", "ember",
                  "coastal-calm", "lone-star",
-                 "soft-synth", "coffee-desk")  # The first is the default. The server's /health lists its own.
+                 "soft-synth", "coffee-desk", "sound-engineer")  # The first is the default. The server's /health lists its own.
 # Each medium voice's name and a few words on how it sounds. Each turn names the voice in use with these words.
 MEDIUM_VOICE_LOOKS = {"late-night-architect": "Late Night Architect - a midnight desk friend a step ahead",
                       "quiet-pilot": "Quiet Pilot - a calm mission lead",
@@ -142,9 +142,10 @@ MEDIUM_VOICE_LOOKS = {"late-night-architect": "Late Night Architect - a midnight
                       "coastal-calm": "Coastal Calm - a breezy friend at sunset",
                       "lone-star": "Lone Star - a dry, laconic rancher",
                       "soft-synth": "Soft Synth - warm, with the odd systems-check aside",
-                      "coffee-desk": "Coffee Desk - an easy, friendly smile across the desk"}
+                      "coffee-desk": "Coffee Desk - an easy, friendly smile across the desk",
+                      "sound-engineer": "Sound Engineer - smooth and close to the mic"}
 # An old medium voice name, and the name the voice goes by now. A saved old name reads as the new one.
-MEDIUM_VOICE_RENAMES = {"southern-ember": "ember"}
+MEDIUM_VOICE_RENAMES = {"southern-ember": "ember", "velvet-test": "sound-engineer"}
 MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
