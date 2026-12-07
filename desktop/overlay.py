@@ -5553,6 +5553,8 @@ class Scene:
         self.form, self.prev, self.form_at = "cloud", "cloud", -math.inf
         self.prev_at = -math.inf  # When the form before this one began, so it holds as it was showing (see _move).
         self.form_start = None  # (icon, its grains' places at the change): where they wait (see _start_places).
+        # (form_at, old targets, old depths, the chip's copy of them) as the last grain left (see _move).
+        self.switch_from = (None, None, None, None)
         rng = random.Random(3)
         n = GRAINS
         self.x = [rng.uniform(-80, 80) for _ in range(n)]
@@ -7334,7 +7336,8 @@ class Scene:
         old = None
         old_z = None
         fly = self._switch_fly()
-        if now < self.form_at + 0.31 * self.delay_scale + fly:
+        waiting = now < self.form_at + 0.31 * self.delay_scale
+        if waiting:
             # The old form at its own age, as it was showing: at the new form's age it would be back on the loop, and
             # every grain would leave it at once. A send form has gathered its grains home on the loop already.
             at = self.form_at
@@ -7345,6 +7348,11 @@ class Scene:
             finally:
                 self.form_at = at
             old_z = self._target_z
+            self.switch_from = (self.form_at, old, old_z, None)
+        elif now < self.form_at + 0.31 * self.delay_scale + fly and self.switch_from[0] == self.form_at:
+            # Every grain has left: each flies on from the old form's places as the last one left them, so the old form
+            # needs no more evaluating.
+            old, old_z = self.switch_from[1:3]
         self._helix_arrival(now, tx, ty)
         # A long step is split into steps of at most 0.034 s, so the springs stay stable at a low frame rate.
         # Stiffer springs, such as the speaking globe's, take shorter steps.
@@ -7356,9 +7364,14 @@ class Scene:
             # The chip runs this step (see _DustGL.step_springs): the targets and settings below, for the grains drawn.
             # The old form may hold fewer grains than a scene's grown swarm; the new ones take their own target.
             n_tz, n_oz, n_old = len(tz), len(old_z) if old_z else 0, len(old[0]) if old is not None else 0
-            held = None if old is None else [v for i in self.idx for v in (
-                (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
-                if i < n_old else (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0))]
+            frozen = not waiting and old is not None and n_old >= len(self.x)
+            held = self.switch_from[3] if frozen else None
+            if held is None and old is not None:
+                held = [v for i in self.idx for v in (
+                    (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
+                    if i < n_old else (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0))]
+                if frozen and self.idx is self.all_idx:  # The same every frame once frozen: built once.
+                    self.switch_from = (*self.switch_from[:3], held)
             goals = [v for i in self.idx for v in (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0)]
             self.spring_steps.append((now, dt / steps, steps, pace, self.cohesion,
                                       (30 + 580 * self.loosen) * pace * pace, self.extra, self.spring_kicks,
