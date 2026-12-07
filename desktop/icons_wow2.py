@@ -435,9 +435,20 @@ def _build(name, grains, rng):
     return pts
 
 
-def _evaluate(name, points, now, form_at, persp=PERSP):
+def start_for(scene, name):
+    """The places a form's grains start from (see Scene.form_start), or None: the flowing loop, as today."""
+    start = getattr(scene, "form_start", None)
+    return start[1] if start is not None and start[0] == name else None
+
+
+def built(name, T):
+    """True once every grain of a form that began T seconds ago has reached its solid (see _evaluate)."""
+    return T - MORPH > max(SKETCHES[name].arrive) + FLY + 0.2
+
+
+def _evaluate(name, points, now, form_at, persp=PERSP, start=None):
     """(tx, ty, tb, tz), as eval_send_tech: on the flowing loop until a grain's part leaves, then in flight with a
-    small swirl, then on the lit solid."""
+    small swirl, then on the lit solid. With start, each grain waits at start[i] (x, y, light) in place of the loop."""
     sk = SKETCHES[name]
     T = now - form_at
     V, poses, occ = sk.frame(T)
@@ -450,7 +461,7 @@ def _evaluate(name, points, now, form_at, persp=PERSP):
     lx_, ly_, lz_ = LIGHT
     inv = 1.0 / persp
     tx, ty, tb, tz = [], [], [], []
-    for rec in dp._phased(points, form_at):  # The resting loop's phase, as eval_send_tech.
+    for i, rec in enumerate(dp._phased(points, form_at)):  # The resting loop's phase, as eval_send_tech.
         p = rec[1]
         if formed:
             k = 1.0
@@ -475,9 +486,12 @@ def _evaluate(name, points, now, form_at, persp=PERSP):
             if occ is not None and p in hides:
                 b *= occ(xv, yv, zv)
         if k < 1.0:
-            a = rec[0] + flow
-            sa, ca = sin(a), cos(a)
-            lx, ly, lb = 60.0 * sa, 52.0 * sa * ca, 0.55 + 0.225 * (ca + 1.0)
+            if start is None:
+                a = rec[0] + flow
+                sa, ca = sin(a), cos(a)
+                lx, ly, lb = 60.0 * sa, 52.0 * sa * ca, 0.55 + 0.225 * (ca + 1.0)
+            else:
+                lx, ly, lb = start[i]
             if k <= 0.0:
                 gx, gy, b, zn = lx, ly, lb, 0.0
             else:
@@ -1713,7 +1727,8 @@ for _name, _make in [(f"{i}2_{l}", m) for i, (_, ms) in ICONS.items() for l, m i
     SKETCHES[_name] = _make()
     BUILDERS[_name] = lambda grains, rng, n=_name: _build(n, grains, rng)
     EVAL[_name] = (lambda points, scene, now, n=_name:
-                   _evaluate(n, points, now, scene.form_at, float(dp.FORMS_META.get(n, {}).get("persp", PERSP))))
+                   _evaluate(n, points, now, scene.form_at, float(dp.FORMS_META.get(n, {}).get("persp", PERSP)),
+                             start_for(scene, n)))
 
 
 def register():

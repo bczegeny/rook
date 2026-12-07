@@ -161,6 +161,7 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 import cairo
 import devs_pack  # Data-driven Devs theme pack manifest and 3D form registry.
+import icons_wow2  # The icons' shared evaluator: where an icon's grains wait before they leave (Scene.form_start).
 import pack_player  # Switchable theme pack loader and flipbook atlas player (FORMAT.md).
 import constellation  # A diagram the model writes as one line, drawn by the presence's own grains.
 import desk  # The companion_screen monitor match, shared with relay.py.
@@ -5550,6 +5551,7 @@ class Scene:
         self.ripple_due, self.ripple_spin = 1.0, 1.0
         self.form, self.prev, self.form_at = "cloud", "cloud", -math.inf
         self.prev_at = -math.inf  # When the form before this one began, so it holds as it was showing (see _move).
+        self.form_start = None  # (icon, its grains' places at the change): where they wait (see _start_places).
         rng = random.Random(3)
         n = GRAINS
         self.x = [rng.uniform(-80, 80) for _ in range(n)]
@@ -6615,6 +6617,7 @@ class Scene:
                     # became the old form: most grains still hold the one before it, so it stays the old form.
                     self.prev, self.prev_at = self.form, self.form_at
                 self.form, self.form_at = form, now
+                self.form_start = self._start_places(form, now)
                 # Every form takes the scenes' small arrival burst: a full one shakes the grains at their springs' pace
                 # into a cloud. Only the card's fast flights keep the full burst.
                 self.loosen = 1.0 if fast else RENDER_LOOSEN
@@ -6623,6 +6626,9 @@ class Scene:
             if self.dispatch is not None:  # The strands leave the send form's ports as the form turns.
                 self.dispatch.ports = (devs_pack.send_ports(form, now - self.form_at, self.send_clock(now)[1])
                                        if form in devs_pack.SEND_FORMS else None)
+            if self.form_start is not None and (self.dark or self.flights_panel or self.view is not None
+                                                or icons_wow2.built(self.form, now - self.form_at)):
+                self.form_start = None  # Built, dark, or flights or a card take the surface: the places go.
             self._size_swarm(form, now)
             if self.swarm_vis < 1.0:
                 self.swarm_vis = min(1.0, self.swarm_vis + dt / VIEW_SWARM_FADE)
@@ -7292,6 +7298,25 @@ class Scene:
         Once listening or speaking has formed, glow follows the voice or the mic at once, as before (0)."""
         voiced = self.state in ("listening", "speaking") and now - self.form_at > VOICE_FORMED
         return 0.0 if voiced else GLOW_TAU
+
+    def _start_places(self, form, now):
+        """Where an icon's grains wait until their part leaves: the old form's places, frozen at the change, in the
+        icon's own frame. So an icon that follows a form on screen builds straight from it, never back through the loop
+        (icons_wow2._evaluate). None, the loop as before, from the loop, a send, the card, a diagram or the voice forms,
+        and while dark."""
+        prev = self.prev
+        if (form not in icons_wow2.SKETCHES or prev in ("loop", "cloud", "frame", "render", "render_old", "sphere")
+                or prev in devs_pack.SEND_FORMS or prev in LISTEN_FORMS or self.dark or self.view is not None):
+            return None
+        at, self.form_at = self.form_at, self.prev_at
+        try:
+            tx, ty, tb = self._form_targets(prev, now)  # Its own frame: no fit, no rest look, no shimmer.
+        finally:
+            self.form_at = at
+        k0, dx0, dy0 = FORM_FIT.get(prev, (1.0, 0.0, 0.0))
+        k1, dx1, dy1 = FORM_FIT.get(form, (1.0, 0.0, 0.0))
+        return form, [((x * k0 + dx0 - dx1) / k1, (y * k0 + dy0 - dy1) / k1, b)
+                      for x, y, b in zip(tx[:GRAINS], ty[:GRAINS], tb[:GRAINS])]
 
     def _switch_fly(self):
         """How long each grain's target eases from the old form to the new: SWITCH_FLY, shorter for the card's fast
