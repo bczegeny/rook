@@ -4,12 +4,12 @@
      NotLost       the message is never settled by an answer that was not its own, and never vanishes untold.
      NoDoubleTell  no turn plays it to its end twice, unless an unheard end came between: a cut, or an answer
                    that came while the owner talked. Telling cut-off speech again is the owner's design.
-   Run: npx everystate docs/formal/TurnNews.tla (reads TurnNews.cfg). FixSteer and FixNote FALSE give the code
-   before this model; each breaks a promise. Last confirmed against the code at the commit that added it.
+   Run: npx everystate docs/formal/TurnNews.tla (reads TurnNews.cfg). FixSteer, FixNote and FixJoin FALSE give the
+   code before each fix; each breaks a promise. Last confirmed against the code at the commit that added it.
    Left out: phone turns and a stopped voice (the note's messages then stay in the queue), dark mode, a restart. *)
 EXTENDS Naturals
 
-CONSTANTS FixSteer, FixNote
+CONSTANTS FixSteer, FixNote, FixJoin
 
 VARIABLES
     q,          \* In the inbox queue, or deliver_one's head, and its kept row.
@@ -64,11 +64,15 @@ OwnerTurn ==
     /\ TakeNote
     /\ UNCHANGED <<told, toldBy, tells, timerLine>>
 
-\* The owner's words join a running news turn: submit with steer. With FixSteer its news goes back to wait.
+\* The owner's words join a running news turn: submit with steer, which takes the note too. With FixJoin a note
+\* that lists the news turn's message moves it to his turn. Otherwise, with FixSteer, its news goes back to wait.
 Steer ==
     /\ run = "running" /\ ~ownerRun /\ holder = "news"
-    /\ ownerRun' = TRUE /\ talking' = FALSE /\ note' = note /\ shows' = FALSE
-    /\ IF FixSteer THEN q' = TRUE /\ holder' = "none" ELSE UNCHANGED <<q, holder>>
+    /\ ownerRun' = TRUE /\ talking' = FALSE /\ note' = FALSE
+    /\ IF note /\ FixNote /\ FixJoin
+       THEN holder' = "owner" /\ shows' = FALSE /\ UNCHANGED q
+       ELSE /\ shows' = note
+            /\ IF FixSteer THEN q' = TRUE /\ holder' = "none" ELSE UNCHANGED <<q, holder>>
     /\ UNCHANGED <<run, told, toldBy, tells, timerLine>>
 
 \* The owner's words join a timer's running job: one line for Rook, and nothing on the queue changes.

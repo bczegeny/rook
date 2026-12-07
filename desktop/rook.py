@@ -2921,6 +2921,7 @@ class Companion:
     reply_said = MappingProxyType({})
     speech_started = None  # (speech id, wall-clock time, monotonic time) of the item that last started. __init__ too.
     speech_length = None  # (speech id, seconds): the real length of the piece that last reported one.
+    spoken_from = 0  # Where the owner's pieces start in turn_spoken, once his words joined a run he did not start.
     cut_note = None  # What the owner heard of the answer at the last cut or failure, for the owner's next turn.
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
     recording_released = None  # The event that ends the running key recording, for the stuck-recording watchdog.
@@ -4137,9 +4138,14 @@ class Companion:
             told, ids = work_told(item_text, seen["work"].get(work_source(event, extra), ()), along_work)
             along_told.append((at, event, told, extra))
             along_work += ids
+        steer = bool(self.pending_turns)  # A turn is running: this one folds into it.
+        # The owner's words join a run he did not start: its news waits for a turn of its own after his, and any other
+        # job's untold result is told to Rook as a fact.
+        joined = steer and source in ("spoken", "typed") and not self.matt_turn
         # The news an answer he talked over gave back goes with the turn whose note tells him that answer: told once he
-        # hears this turn to its end, and back to the queue otherwise. Taken with no await, as above.
-        noted = []
+        # hears this turn to its end, and back to the queue otherwise. Taken with no await, as above: from the queue,
+        # and from the stamp of the run he joins, which may tell it now.
+        noted, took_news = [], False
         if (self.cut_note and self.cut_note.get("entries") and source in ("spoken", "typed") and not self.dark
                 and not client and self.voice and self.voice.returncode is None):
             keys, head = set(self.cut_note["entries"]), self.deliver_head
@@ -4147,19 +4153,22 @@ class Companion:
                 noted, self.deliver_head = [head], None  # deliver_one sees it gone and lets it go.
             noted += self.inbox.take_where(lambda entry: (entry[0], *entry[1][:2]) in keys)
             noted = [(at, item[0], item[1], list(item[2:])) for at, item in noted]
+            if joined and self.stamp and self.stamp["turn"] in self.pending_turns:
+                news = self.stamp.get("news", ())
+                noted += [entry for entry in news if entry[1] in BATCHED and tuple(entry[:3]) in keys]
+                self.stamp["news"] = [entry for entry in news if not (entry[1] in BATCHED and tuple(entry[:3]) in keys)]
+                took_news = len(self.stamp["news"]) < len(news)
         if client and self.pending_turns:  # A spoken turn or an event started in an await above.
             if prefs_update:  # The next turn carries the preferences update instead.
                 self.prefs_stamp = prefs_before
             return False  # Nothing registered: its row stays queued, and its sender waits for idle again.
-        steer = bool(self.pending_turns)  # A turn is running: this one folds into it.
-        # The owner's words join a run he did not start: its news waits for a turn of its own after his, and any other
-        # job's untold result is told to Rook as a fact.
-        joined = steer and source in ("spoken", "typed") and not self.matt_turn
         if joined and self.turn_source and self.turn_source not in (*BATCHED, "batch") and not self.turn_spoken:
             line = (f"This request joined your turn for the {self.turn_source}, which was still running. That turn's "
                     "result is not told yet.")
             note = f"{line}\n{note}" if note else line
         prior_tools = len(self.turn_tools) if steer else 0
+        if joined:  # What the run said before his words joined is not his answer.
+            self.spoken_from = len(self.turn_spoken)
         self.finish_deferred(heard=False)
         turn = turn or str(uuid4())
         inbox_ids = self.inbox.ids_for(inbox_entries) if inbox_entries else ()
@@ -4199,7 +4208,7 @@ class Companion:
             owner = source in ("spoken", "typed") and not client
             self.replay_rec = ({"at": time.monotonic(), "events": [], "owner": owner}
                                if owner or self.debug_replay_on else None)
-            self.turn_spoken = []
+            self.turn_spoken, self.spoken_from = [], 0
             self.turn_thoughts = []
             self.reply_said = {}  # A new reply: a note holds the pieces of one reply only.
             self.unheard(self.stamp)
@@ -4366,6 +4375,8 @@ class Companion:
                 news = self.stamp.get("news", ())
                 self.stamp["news"] = [entry for entry in news if entry[1] not in BATCHED]
                 self.unheard({"turn": self.stamp["turn"], "news": [entry for entry in news if entry[1] in BATCHED]})
+                if (news or took_news) and not (self.stamp["news"] or self.stamp.get("along") or self.stamp.get("back")):
+                    self.stamp = None  # As for a turn nobody heard: its items wait for its news to come back.
             self.unmark()  # its news back. A merged one's own answer must sound before a press settles it.
         self.carry(carried, release=release, notices=owed[3] if owed else (), told=[] if release else checkin_ids,
                    work_ids=work.finished_ids(text) if report is not None else ())
@@ -4485,7 +4496,7 @@ class Companion:
                     answer = self.strip_pass(answer)
                 # The owner's own request that spoke between tools and then closed on PASS: what it spoke is the answer.
                 if (self.matt_turn and self.latest_turn in completed and not message.get("is_error") and answer
-                        and passed(spoken_lead(answer)) and self.turn_spoken):
+                        and passed(spoken_lead(answer)) and self.turn_spoken[self.spoken_from:]):
                     answer = self.turn_spoken[-1]
                 # The diagram mark leaves the spoken text too, so it matches what the stream spoke.
                 diagram, marked, answer = DIAGRAM_MARK.search(answer), undiagrammed(answer), unmarked(answer)
@@ -4530,10 +4541,12 @@ class Companion:
                     entries = [(arrived, event, text) for arrived, event, text, _ in (
                         *self.stamp.get("along", ()), *self.stamp.get("news", ()))
                         if event in BATCHED] if news else []
+                    alone = bool(news) and not (self.matt_turn or self.stamp.get("along") or self.stamp.get("back")
+                                                or any(entry[1] not in BATCHED for entry in self.stamp.get("news", ())))
                     self.settle_stamp(completed, False, quiet)  # The owner talks: the answer is not spoken now.
                     if (answer and not quiet and self.silenced_turn not in completed and not muted
                             and self.voice is not None and self.voice.returncode is None):
-                        self.note_unplayed(spoken_lead(answer), news, entries)  # The owner's next turn says so.
+                        self.note_unplayed(spoken_lead(answer), news, entries, alone)  # His next turn says so.
                     self.settle_request(completed, answer, message.get("is_error"), False)
                     self.finish_turn_timing(completed)
                     continue
@@ -4556,15 +4569,20 @@ class Companion:
                         self.speak()
                 else:
                     self.show("hidden")
-                    if answer and self.matt_turn and not muted and self.silenced_turn not in completed:
-                        # PASS on the owner's own request that said nothing: one more turn asks for the answer. It has
-                        # no source, so it is no owner turn, and its own PASS asks for no second one.
-                        async def ask_again(text):
+                    if (answer and self.matt_turn and not muted and self.silenced_turn not in completed
+                            and not self.pending_turns):
+                        # PASS on the owner's own request that said nothing: one more turn asks for the answer, handed
+                        # over as deliver_one does: the list, then the lock and a fresh check that nothing came since.
+                        # It has no source, so it is no owner turn, and its own PASS asks for no second one.
+                        async def ask_again(text, after, stopped):
                             listed = await self.list_read()
-                            await self.submit(text, source=None, listed=listed)
+                            async with self.turn_lock:
+                                if (self.latest_turn == after and self.cut_at == stopped and not self.busy_with()
+                                        and not self.permission and not self.exit.is_set()):
+                                    await self.submit(text, source=None, listed=listed)
                         self.loop.create_task(ask_again(relay.settings.render(
                             f"You answered PASS, but {OWNER} spoke or typed that request, and PASS is only for news. "
-                            f"Answer {pn('his')} request now.")))
+                            f"Answer {pn('his')} request now."), self.latest_turn, self.cut_at))
                 speaking = (not message.get("is_error") and bool(answer) and not passed(spoken_lead(answer))
                              and self.silenced_turn not in completed and not muted)
                 # Its speech still to play may open a listen window at its end. PASS, silenced, or dark opens none.
@@ -9366,7 +9384,11 @@ class Companion:
                 if event == "watch":
                     extra[1]()
                 if self.cut_note and (arrived, event, text) in self.cut_note.get("entries", ()):
-                    self.cut_note = None  # The note's unheard answer told this: it would tell it again.
+                    if self.cut_note.get("alone"):  # A news turn's answer alone, which this turn told: it goes.
+                        self.cut_note = None
+                    else:  # The owner's unheard answer stays: only this message leaves the note.
+                        left = [key for key in self.cut_note["entries"] if key != (arrived, event, text)]
+                        self.cut_note = {**self.cut_note, "entries": left, "news": self.cut_note["news"] if left else None}
 
     def unheard(self, stamp, quiet=False):
         """The owner did not hear the turn that took this stamp's news along, to its end. That news goes back to the
@@ -9995,11 +10017,12 @@ class Companion:
                 return " ".join(sentences[:index]), sentence, " ".join(sentences[index + 1:])
             end += 1  # The space after it.
 
-    def note_unplayed(self, lead, news, entries=()):
+    def note_unplayed(self, lead, news, entries=(), alone=False):
         """The turn ended while the owner talked, so what its spoken answer had not queued yet never plays. The longest
         run of the reply's last pieces that starts the answer was queued, so only the words after it join the reply as
         a piece not heard. news is when the messages the answer carried went back to wait, or None, and entries their
-        (arrived, event, text): the owner's next turn takes them along with the note, unless speech was cut first."""
+        (arrived, event, text): the owner's next turn takes them along with the note, unless speech was cut first.
+        alone says the answer was a news turn's alone, with no owner turn in it."""
         lead, texts = " ".join(lead.split()), [" ".join(piece[0].split()) for piece in self.reply_said.values()]
         rest = lead
         for start in range(len(texts)):
@@ -10016,7 +10039,7 @@ class Companion:
         # An answer that came while he talked sends its news along with his next turn. Speech cut first gives its news
         # back to be told again, as it always did.
         self.cut_note = {**note, "said": self.reply_said, "news": news or note.get("news"),
-                         "entries": [] if mine else list(entries)}
+                         "entries": [] if mine else list(entries), "alone": alone and not mine}
 
     def cut_lines(self, cut):
         """The lines a note gives the owner's next turn: each answer piece's part, in spoken order. A piece that has not

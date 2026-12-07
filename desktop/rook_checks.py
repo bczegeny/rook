@@ -11233,7 +11233,7 @@ def check_journal():
         await c.submit("What changed?", source="typed")
         problem = "Pi refused the request: busy"
         await agent(c, alone(c.latest_turn, problem, is_error=True, errors=[problem], turn_goes_on=True))
-        assert "refused" not in reported and c.stamp and c.pending_turns == {news_turn}, (reported, c.pending_turns)
+        assert "refused" not in reported and c.pending_turns == {news_turn}, (reported, c.pending_turns)
         await agent(c, alone(news_turn, "The refused thread merged.\n\nDetails."))
         await voice(c)
         assert "refused" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
@@ -11393,6 +11393,23 @@ def check_journal():
         assert "joined" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
         assert await watch_turn("joined", "The joined thread merged.\n\nDetails.", queue=False)
         assert reported[-1] == "joined" and c.inbox.empty(), (reported, c.inbox.entries())
+        # The same, while his last note lists that news: the news turn's copy rides with his turn, told once.
+        assert await watch_turn("join-note", "The join-note thread merged.\n\nDetails.", talk=True) == []
+        assert c.cut_note and len(c.inbox.entries()) == 1, c.inbox.entries()
+        c.spoke_at, before = None, len(sent)
+        delivery = asyncio.create_task(c.deliver())
+        for _ in range(500):
+            if len(sent) > before:
+                break
+            await asyncio.sleep(0.01)
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+        await agent(c, tool("mcp__t3__t3_thread_read"), read_result())
+        await talk(c, "What else came in?")
+        assert "count as told once" in sent[-1] and c.inbox.empty(), (sent[-1], c.inbox.entries())
+        await agent(c, result(c, "The join-note thread merged.\n\nDetails."))
+        await voice(c)
+        assert reported.count("join-note") == 1 and c.inbox.empty(), (reported, c.inbox.entries())
         # A timer's job still runs when he speaks: his turn is told, as a fact, that the job's result is not told yet.
         c.pending_turns, c.matt_turn, c.turn_source, c.turn_spoken = {"t-timer"}, False, "timer", []
         await talk(c, "What time is it?")
@@ -11412,6 +11429,17 @@ def check_journal():
         await agent(c, result(c, "PASS"))
         await asyncio.sleep(0.05)
         assert len(sent) == before + 1, sent[before:]
+        # What the run spoke before his words joined is not his answer: a PASS after it still asks again.
+        c.pending_turns, c.matt_turn, c.turn_source, c.turn_spoken = {"t-timer"}, False, "timer", ["The timer is done."]
+        await talk(c, "What time is it?")
+        before = len(sent)
+        await agent(c, result(c, "PASS"))
+        for _ in range(100):
+            if len(sent) > before:
+                break
+            await asyncio.sleep(0.01)
+        assert len(sent) == before + 1 and "You answered PASS" in sent[-1], sent[before:]
+        await agent(c, result(c, "PASS"))
         # It spoke between tools, then closed on PASS: what it spoke is the answer, and nothing asks again.
         await talk(c, "Change the voice.")
         before = len(sent)
