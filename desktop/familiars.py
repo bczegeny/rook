@@ -1042,7 +1042,7 @@ class Stage:
         return x, self.cy + y, cos(th)
 
 
-TRACE = 150  # Grains in the orbit's line (see TRACE_LIGHT); as many again carry a finished planet's ripple.
+TRACE = 150  # Grains in the orbit's line (see TRACE_LIGHT); a finished planet's ripple lifts these same grains.
 HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
 
 
@@ -1054,14 +1054,14 @@ HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the
 RINGS = ((110.0, 4), (190.0, 6), (270.0, None))  # (radius, seats); the last ring holds the rest.
 NAME_ROOMS = ((3, 240.0), (6, 200.0), (None, 150.0))  # The main overlay's name room by thread count: few, wider.
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-                grains=160, trace=2 * TRACE, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=1.0, hint=HINT_BOX,
+                grains=160, trace=TRACE, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=1.0, hint=HINT_BOX,
                 rooms=NAME_ROOMS)
 # The companion stage (logical px; it draws at 2x): bodies STAGE_WORLD of 24 px a radius, on a wide, flat orbit
 # tilted 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight
 # above or below the loop, where the title block and the send fan live.
 STAGE_WORLD = 0.85  # The stage's world size: body, rings and moons together; names keep theirs (the owner, 2026-12-06).
 COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=24.0 * STAGE_WORLD, name_scale=0.8, grain_rad=1.22,
-                  tilt=0.21, trace=2 * TRACE, box=(385.0, -172.0, 188.0), name_room=300.0)
+                  tilt=0.21, trace=TRACE, box=(385.0, -172.0, 188.0), name_room=300.0)
 # The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
                grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
@@ -1533,8 +1533,8 @@ class Familiars:
         for k, y in enumerate(live):
             y.gone = at + 0.1 * k
         b.finish_at = at + (0.5 if live else 0.0)
-        if b.last is not None:
-            b.entry = self._hit(b.last[0], b.last[1])
+        x, y = b.last[:2] if b.last else b.place(at)[:2]  # Seated above, so a body not yet drawn has its place.
+        b.entry = self._hit(x, y)
         if b.asking_at is not None and b.answered_at is None:
             b.answered_at = at
         self.land(tid, b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has thinned.

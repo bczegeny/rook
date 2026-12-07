@@ -1226,6 +1226,18 @@ def check_give_way():
     feed(sc, {"send": [{"id": "k0", "name": NAMES[0], "flight": "oak/t0", "outcome": "pending"}]}, clock.t)
     run(1.0)
     assert sc.dispatch.rest_anchor and sc.dispatch_active(clock.t) and not sc.flights.visible(), "a send fan"
+    # The companion stage keeps its planets through a turn, but gives way to a diagram, and to a card or the stage's
+    # own panel (Overlay._tick sets flights_panel for those).
+    sc, clock, run = live(staged=True)
+    run(1.0)
+    assert sc.flights.visible(), "the stage shows its planets"
+    assert sc.render_command({"diagram": {"graph": "a > b", "title": ""}}, clock.t).get("ok", True) is not False
+    run(1.0)
+    assert sc.form == "render" and not sc.flights.visible() and not sc.flights.spots, "a diagram on the stage"
+    sc.render_command({"clear": True}, clock.t)
+    sc.flights_panel = True
+    run(1.0)
+    assert not sc.flights.visible() and not sc.flights.spots, "a card or the stage's panel"
 
 
 def check_land_again():
