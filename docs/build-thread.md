@@ -13,6 +13,7 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
   one-sentence headline, then a short summary that stands on its own: what you did and found, what changed and where,
   what you verified, what you decided and why, and what is left. Keep it under 3,000 characters. Rook answers later
   questions about the work from it, and speaks only a short version.
+  For a long result, pass it on stdin to skip shell quoting: `relay.py tell - <<'EOF'`.
 - When Rook's code changed, first find out what putting it live takes: `relay.py needs <the commit Rook started from>
   <the commit going live>`. It prints one line, with the reason: nothing, reload overlay, or restart.
   - Nothing: move the live checkout, then tell Rook as above.
