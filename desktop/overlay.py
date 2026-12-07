@@ -5557,7 +5557,9 @@ class Scene:
         self.z = [0.0] * n  # Normalized depth in [-1, 1] for 3D depth sizing and warmth (0 on flat forms).
         self._target_z = [0.0] * n
         self.omega = [rng.uniform(7.5, 10.0) for _ in range(n)]
-        self.delay = [rng.uniform(0, 0.3) for _ in range(n)]
+        self.delay = [rng.uniform(0, 0.3) for _ in range(n)]  # Drawn still, so the draws after it stay the same.
+        # Each grain's delay follows its place on the loop, so neighbours leave together, not as a cloud.
+        self.delay = [0.15 - 0.15 * math.cos(along) for along, _ in _form("loop")[:n]]
         self.curl = [rng.uniform(-0.7, 0.7) for _ in range(n)]
         # Shimmer frequencies are whole multiples of the loop's, so the resting loop repeats exactly.
         beat = 2 * math.pi / LOOP_PERIOD
@@ -6606,11 +6608,9 @@ class Scene:
                 fast = "frame" in (form, self.form)
                 self.pace, self.delay_scale = ((2.4 if form == "frame" else 2.0), 0.35) if fast else (1.0, 1.0)
                 self.prev, self.form, self.form_at = self.form, form, now
-                # A constellation pours out along its own paths: a scattering burst would blur its glyphs. A send form
-                # has already flowed each grain back to its place on the loop (devs_pack.eval_send_tech): a burst would
-                # only scatter a loop that is home.
-                self.loosen = RENDER_LOOSEN if (form == "render" and self.render_form.get("kind") == "constellation") \
-                    or (form == "loop" and self.prev in devs_pack.SEND_FORMS) else 1.0
+                # Every form takes the scenes' small arrival burst: a full one shakes the grains at their springs' pace
+                # into a cloud. Only the card's fast flights keep the full burst.
+                self.loosen = 1.0 if fast else RENDER_LOOSEN
                 self.loose_until = [-math.inf] * len(self.x)
                 self.spring_unloose = True  # The chip's grains let go of their loose springs too (see _DustGL.step_springs).
             if self.dispatch is not None:  # The strands leave the send form's ports as the form turns.
