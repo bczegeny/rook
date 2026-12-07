@@ -410,6 +410,7 @@ def check_replay():
         assert replay_wake == real_wake and [m["caption"] for m in shown if m.get("caption")] == real_captions, shown
         assert not any(m.get("state") == "thinking" or "think" in m or m.get("activity") for m in shown), shown
         assert any(m.get("state") == "speaking" for m in shown) and shown[-1]["state"] == "result", shown
+        assert all(m.get("replay") is True for m in shown if m.get("state") == "speaking"), shown  # No second copy.
         new = [event for event, _ in rows[logged:]]
         assert "debug_replay" in new and not {"request", "response"} & set(new) and not journal_rows, (new, journal_rows)
         assert [f for e, f in rows[logged:] if e == "debug_replay"][0]["wake"] is True

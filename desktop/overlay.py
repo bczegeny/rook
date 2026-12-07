@@ -11740,6 +11740,7 @@ class Overlay(Gtk.Application):
         self._theme_shown = None  # The theme last applied and logged.
         self.spoken = ""
         self.details = ""  # This turn's written answer; it makes the captions clickable.
+        self.details_replayed = False  # The details came with a Shift+left-click replay: they never join the history.
         # The last written answer, kept across turns so the resting loop can reopen it, and its panel.
         self.answer = ""  # The answer the panel shows: the newest, or an older one the arrows stepped back to.
         self.answers = []  # The last ANSWER_HISTORY answers, oldest first.
@@ -13561,7 +13562,7 @@ class Overlay(Gtk.Application):
             self._cancel_render()
         if self.scene.state != previous and self.opacity == 0 and self._should_show(time.monotonic()):
             self.scene.scatter()
-        if (previous == "speaking" != self.scene.state and self.details.strip() and not (
+        if (previous == "speaking" != self.scene.state and self.details.strip() and not self.details_replayed and not (
                 self.scene.state != "permission" and isinstance(msg.get("details"), str) and msg["details"].strip())):
             self._set_answer(self.details)  # The spoken answer is done: it joins the history, unless msg brings it.
         if self.scene.state != previous and self.scene.state == "listening":
@@ -13574,9 +13575,10 @@ class Overlay(Gtk.Application):
                 self.request_label.set_label(_safe_utf8(details))
                 self.card_details = details
             else:
-                self.details = details
-                if details.strip() and self.scene.state != "speaking":  # One being spoken joins when it ends.
-                    self._set_answer(details)
+                # A Shift+left-click replay's answer is already in the history: it never joins again.
+                self.details, self.details_replayed = details, msg.get("replay") is True
+                if details.strip() and self.scene.state != "speaking" and not self.details_replayed:
+                    self._set_answer(details)  # One being spoken joins when it ends.
         if msg.get("state") == "permission":
             self._open_card(msg)
         elif "count" in msg and self.face is not None:  # The queue behind the card grew.
@@ -16772,7 +16774,7 @@ def _check_placement():
     # A left click on the resting loop. With debug_replay off, the default, it toggles an answer's panel here and tells
     # Rook nothing, as before. On, it goes to Rook, answer or not, and Rook's toggle_answer toggles a panel with an answer.
     ov = types.SimpleNamespace(wow=False, replay_on=False, emitted=[], toggled=[], dark=False, stage_on=False,
-                               scene=Scene(0.0), _staged=None, opacity=1.0, face=None, spoken="", details="",
+                               scene=Scene(0.0), _staged=None, opacity=1.0, face=None, spoken="", details="", details_replayed=False,
                                area=types.SimpleNamespace(queue_draw=lambda: None))
     ov.__dict__.update(_on_loop=lambda x, y, busy=False: True, _on_stage_captions=lambda x, y: False, _emit=ov.emitted.append,
                        _toggle_answer=lambda: ov.toggled.append(True), _should_show=lambda _now: True,
@@ -16808,7 +16810,7 @@ def _check_answer_while_busy():
                                        get_height=lambda: height)
         ov = types.SimpleNamespace(
             wow=False, replay_on=False, dark=False, stage_on=False, scene=Scene(0.0), _staged=None, opacity=1.0,
-            face=None, spoken="", details="", answer="", answers=[], answer_at=0, answer_open=False,
+            face=None, spoken="", details="", details_replayed=False, answer="", answers=[], answer_at=0, answer_open=False,
             _stage_panel=False, _region_key=None, companion_stage=stage, _centred=True, in_game=False,
             area=types.SimpleNamespace(queue_draw=lambda: None, get_width=lambda: width,
                                        compute_bounds=lambda _win: (True, bounds)),
@@ -16896,6 +16898,11 @@ def _check_answer_while_busy():
     Overlay.handle(ov, {"state": "listening"})  # Cut short: what was written still joins.
     assert ov.answers[-1] == "Fourth." and ov.answer_at == 2 and ov.answer == "Third.", ov.answers
     assert "3 / 4" in marks["label"] and marks["back"] and marks["next"] and not shows, marks
+    # A Shift+left-click replay of an older answer speaks it again, and the history stays as it was.
+    Overlay.handle(ov, {"state": "speaking", "details": "Second.", "replay": True})
+    Overlay.handle(ov, {"state": "result"})
+    Overlay.handle(ov, {"state": "result", "details": "Second.", "replay": True})
+    assert ov.answers == ["First.", "Second.", "Third.", "Fourth."], ov.answers
     # More of the answer in the newest slot updates in place, at the same scroll; the same text in an older slot stays.
     ov.answers, ov.answer, ov.answer_at = ["Done.", "Other.", "Done."], "Done.", 2
     ov._set_answer("Done.\n\nMore.")

@@ -5448,8 +5448,8 @@ class Companion:
     def pin_answer(self, text, newest):
         """The answer panel closed on text. Closed on an older answer, Shift+left-click replays that answer's turn, as
         new turns come, until the panel next closes. Closed on the newest, it follows the newest turn again."""
-        def head(answer):  # As the panel tells answers apart: by the first paragraph.
-            return str(answer or "").strip().split("\n\n")[0]
+        def head(answer):  # As the panel tells answers apart: by the first paragraph, as shown, never sense-spelt.
+            return speech.shown(str(answer or "")).strip().split("\n\n")[0]
         self.wake_pin = None if newest or not head(text) else next(
             (tape for tape in reversed(self.wake_tapes) if head(tape["reply"].get("details")) == head(text)), None)
         self.log("debug_replay_pin", pinned=self.wake_pin is not None, newest=bool(newest))
@@ -5501,12 +5501,12 @@ class Companion:
         compressed, its exact speech, and its diagram or media. It sends nothing to the agent and runs no tool or
         send: it only drives the overlay and the voice, so the agent's conversation never learns of it. wake skips
         the thinking phase and every form, so Rook wakes up into speech as an unprompted turn does."""
-        started, cut, think = time.monotonic(), True, 0.0
+        started, cut, think, real, replayed = time.monotonic(), True, 0.0, self.last_reply, None
         try:  # All of it: an error anywhere still clears replay_task, so Rook never stays busy.
             self.replay_rec, self.turn_timing = None, None
             self.scene_steps, self.diagram_names, self.diagram_seen = 0, (), frozenset()
             self.flush_pending_timing()
-            self.last_reply = dict(tape["reply"])
+            self.last_reply = replayed = dict(tape["reply"])
             think, turn, other = replay_thinking(random)
             events = tape["events"]
             if wake:  # Only the speaking state replays: no thinking state and no tool form.
@@ -5522,12 +5522,12 @@ class Companion:
                 last, hold = at, 0.0
                 if kind == "show":
                     state, fields = value
-                    self.show(state, **fields)
+                    self.show(state, **fields, **({"replay": True} if wake else {}))  # Never joins the history.
                     hold = REPLAY_FORM_SECONDS if fields.get("activity") else 0.0
                 elif kind == "say":
                     queued = set(self.voice_texts)
                     if wake and self.overlay_last.get("state") != "speaking":  # Its levels show only while speaking.
-                        self.show("speaking", details=self.last_reply.get("details"))
+                        self.show("speaking", details=self.last_reply.get("details"), replay=True)
                     self.say(*value, answer=False)  # A replay, Shift+right-click's or a wake's, never marks a stamp.
                     if wake:  # The mark: the turn's books skip this speech.
                         self.replay_items = self.replay_items | (set(self.voice_texts) - queued)
@@ -5541,6 +5541,8 @@ class Companion:
         finally:
             if self.replay_task is asyncio.current_task():
                 self.replay_task = None
+            if wake and self.last_reply is replayed:  # A pinned older answer: the newest stays the last reply.
+                self.last_reply = real
             self.log("debug_replay", thinking=round(think, 1), seconds=round(time.monotonic() - started, 1),
                      recorded=round(tape["events"][-1][0], 1) if tape and tape["events"] else 0, cut=cut, wake=wake)
         if self.voice_id is None:  # Its speech already ended: the answer rests, and the music comes back.
