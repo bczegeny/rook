@@ -9486,7 +9486,8 @@ void main() {
     row[i * 11u + 1u] = g.pos.y;
     float glow = goal.z * (index % uint(rest_every) == 0u ? 1.0 : extra);  // As draw_swarm dims it.
     float gg = glow_tau > 0.0 ? 1.0 - exp(-dt * float(steps) / glow_tau) : 1.0;  // Scene._glow_tau.
-    row[i * 11u + 2u] = mix(row[i * 11u + 2u], glow, gg);
+    float prev = row[i * 11u + 2u];  // A stale row from another owner may hold NaN or inf: it heals in one step.
+    row[i * 11u + 2u] = (gg < 1.0 && !isnan(prev) && !isinf(prev)) ? mix(prev, glow, gg) : glow;
     float target_z = goal.w < 1.5 ? goal.w : 0.0;
     float zg = 1.0 - exp(-dt * float(steps) / 0.14);
     row[i * 11u + 3u] = mix(row[i * 11u + 3u], target_z, zg);
