@@ -96,6 +96,8 @@ Protocol, stdout (one JSON object per line, one per button press or viewer chang
     {"event": "loop_click", "shift": false}  (a left click on the resting loop while {"debug_replay": true} is in force;
         Rook answers {"toggle_answer": true}, which opens or closes the answer panel, unless Shift+left-click starts its
         debug replay. With {"debug_replay": false}, the default, the click toggles the panel here as before)
+    {"event": "answer_closed", "answer": "the answer shown", "newest": true}  (the answer panel closed on that answer;
+        on an older one, Shift+left-click replays its turn until the panel next closes)
     {"event": "permission", "allow": true, "answers": {...}, "card": "the id of the card it answers"}
     {"event": "shown", "path": "...", "kind": "image"|"animation"|"video", "width": 1920, "height": 1080}
     {"event": "closed", "path": "...", "why": "click"|"escape"|"close mark"|"rook"|"replaced"|"ended"|"game"|"error"}
@@ -14060,6 +14062,9 @@ class Overlay(Gtk.Application):
     def _close_answer(self, at_once=False):
         """Close the panel: only from its close mark, Escape, a click on the resting loop or the captions, or when
         Rook steps aside (the game takes focus without WoW mode, or loses it in WoW mode)."""
+        if self.answer_open or self._stage_panel:  # Rook pins the answer it closed on for Shift+left-click.
+            self._emit({"event": "answer_closed", "answer": self.answer,
+                        "newest": self.answer_at >= len(self.answers) - 1})
         if self._stage_panel:
             self._stage_hide()
         self.answer_open = False
@@ -16792,7 +16797,7 @@ def _check_answer_while_busy():
     at 1080p, at 1440p, at the fallback placement and on the companion stage, and on the resting loop at rest. The card
     shows the last finished answer. The answer being spoken joins the history once, when its speech ends; an open card
     stays on the slot the owner reads, through a trim at ANSWER_HISTORY too, and its position and count move."""
-    sent, marks, shows = [], {}, []
+    sent, marks, shows, closed = [], {}, [], []
 
     class Display:
         def get_monitors(self):
@@ -16818,7 +16823,7 @@ def _check_answer_while_busy():
         ov.__dict__.update(_on_stage_captions=lambda x, y: False, _should_show=lambda _now: True,
                            _apply_state=lambda: None, _off_screen=lambda: False, _stage_context=lambda: None,
                            _staging=lambda: True, _viewer_drawing=lambda: False,
-                           _show_answer=lambda keep_scroll=False: shows.append(keep_scroll))
+                           _show_answer=lambda keep_scroll=False: shows.append(keep_scroll), _emit=closed.append)
         return ov
 
     def click(ov):
@@ -16872,6 +16877,7 @@ def _check_answer_while_busy():
     assert ov.answers[-1] == "Third, being spoken. And more." and len(ov.answers) == 3, ov.answers
     assert ov.answer == "Second." and shown() == ("Second.", 1, 3), shown()
     click(ov)
+    assert closed[-1] == {"event": "answer_closed", "answer": "Second.", "newest": False}, closed[-1:]
     click(ov)
     assert shown() == ("Third, being spoken. And more.", 0, 3), "the card opens on the newest again"
     # A message that leaves speaking with its own, different answer adds that one alone.

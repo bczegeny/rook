@@ -420,10 +420,17 @@ def check_replay():
         # its first speech, shows no thinking state when that speech ends between its events, writes no journal row,
         # and closes nothing and asks for no listen window when its own speech ends.
         single = "The deploy is done. Every service came back up, and the logs look clean."
+        pinned = c.wake_tape
+        c.pin_answer(wake, False)  # The panel closed on an older answer: Shift+left-click keeps it as turns come.
         await turn("news", single, pieces=3)
         await play([])
         await turn("watch", "PASS")
         assert c.wake_tape["reply"]["spoken"] == single, c.wake_tape
+        assert c.wake_pick() is pinned and c.wake_pick() is not c.wake_tape, c.wake_pin
+        c.pin_answer(single, True)  # Closed on the newest: the click follows the newest turn again.
+        assert c.wake_pick() is c.wake_tape and rows[-1] == ("debug_replay_pin", {"pinned": False, "newest": True})
+        c.pin_answer("An answer no turn spoke.", False)
+        assert c.wake_pin is None, c.wake_pin
         says = [i for i, (_, kind, _) in enumerate(c.wake_tape["events"]) if kind == "say"]
         events = c.wake_tape["events"]
         gapped = events[:says[0] + 1] + [(at + 0.5, kind, value) for at, kind, value in events[says[0] + 1:]]

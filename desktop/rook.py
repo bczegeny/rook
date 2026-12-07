@@ -2967,6 +2967,8 @@ class Companion:
     # debug_replay setting is on. Shift+right-click keeps replay_tape: it answers the owner's words, so it must replay
     # an answer to the owner, never a news update.
     wake_tape = None
+    wake_tapes = ()  # The last spoken turns' tapes, as many as the answer panel keeps answers, oldest first.
+    wake_pin = None  # The tape of the older answer the owner closed the answer panel on: Shift+left-click plays it.
     wake_wait = None  # The timer of a Shift+left-click replay, until it plays.
     wake_task = None  # The Shift+left-click replay that plays now, also in replay_task.
     replay_items = frozenset()  # The speech ids a Shift+left-click replay queued: no turn owns them.
@@ -4606,6 +4608,7 @@ class Companion:
                         self.replay_tape = tape
                     if self.debug_replay_on:
                         self.wake_tape = tape
+                        self.wake_tapes = (*self.wake_tapes, tape)[-10:]  # The panel keeps 10 answers.
                 if self.staged_item is None:  # The turn ended with no speech after the scene.
                     self.reveal_scene(self.staged, fallback=True)
                 if not speaking or not self.voice_id:
@@ -5427,15 +5430,29 @@ class Companion:
             self.wake_wait.cancel()
             self.wake_wait = None
             self.log("debug_replay_wake_cancelled", why="a second Shift+left-click")
-        elif self.wake_tape is None:
+        elif self.wake_pick() is None:
             self.log("debug_replay_unarmed", why="no spoken turn recorded since the setting went on")
         elif busy := self.wake_replay_busy():
             self.log("debug_replay_unarmed", why="something live or queued", busy=busy)
         else:
             self.wake_wait = self.loop.call_later(WAKE_REPLAY_SECONDS, self.wake_replay_due)
-            self.log("debug_replay_wake_armed", seconds=WAKE_REPLAY_SECONDS, events=len(self.wake_tape["events"]))
+            self.log("debug_replay_wake_armed", seconds=WAKE_REPLAY_SECONDS, events=len(self.wake_pick()["events"]),
+                     pinned=self.wake_pick() is not self.wake_tape)
             self.show(None, replay_armed=True)  # The arm pulse, once, at the click only.
         return True
+
+    def wake_pick(self):
+        """The tape Shift+left-click plays: the pinned answer's while it is among the last answers, else the newest."""
+        return self.wake_pin if any(tape is self.wake_pin for tape in self.wake_tapes) else self.wake_tape
+
+    def pin_answer(self, text, newest):
+        """The answer panel closed on text. Closed on an older answer, Shift+left-click replays that answer's turn, as
+        new turns come, until the panel next closes. Closed on the newest, it follows the newest turn again."""
+        def head(answer):  # As the panel tells answers apart: by the first paragraph.
+            return str(answer or "").strip().split("\n\n")[0]
+        self.wake_pin = None if newest or not head(text) else next(
+            (tape for tape in reversed(self.wake_tapes) if head(tape["reply"].get("details")) == head(text)), None)
+        self.log("debug_replay_pin", pinned=self.wake_pin is not None, newest=bool(newest))
 
     def wake_replay_busy(self):
         """What keeps a Shift+left-click replay from arming or playing now, as names: it never plays with, over or into
@@ -5452,7 +5469,7 @@ class Companion:
             self.log("debug_replay_wake_skipped", busy=busy)
             return
         self.replay_items = frozenset()
-        self.replay_task = self.wake_task = self.loop.create_task(self.debug_replay(self.wake_tape, wake=True))
+        self.replay_task = self.wake_task = self.loop.create_task(self.debug_replay(self.wake_pick(), wake=True))
 
     def end_wake_replay(self):
         """A real turn commits, or the setting goes off: a Shift+left-click replay gives way, its wait or its play,
@@ -6022,7 +6039,7 @@ class Companion:
         self.companion_screen_on = companion_screen != "off"  # The companion stage's panel shows what a running tool works on.
         was, self.debug_replay_on = self.debug_replay_on, relay.settings.debug_replay_in_force(saved)[0] == "on"
         if not self.debug_replay_on:
-            self.wake_tape = None
+            self.wake_tape, self.wake_tapes, self.wake_pin = None, (), None
             if was and self.end_wake_replay():  # Ended mid-play, with no turn to take over: the answer rests.
                 self.show("result", details=self.last_reply.get("details"))
         if (was or self.debug_replay_on) and self.overlay and self.overlay.returncode is None:
@@ -7578,6 +7595,8 @@ class Companion:
                     case "loop_click":
                         if not self.wake_replay_click(message.get("shift")) and self.overlay.returncode is None:
                             send(self.overlay, {"toggle_answer": True})
+                    case "answer_closed":
+                        self.pin_answer(message.get("answer"), message.get("newest"))
                     case "permission":
                         self.answer_permission(message.get("allow", False), message.get("answers"), message.get("card"))
                     case "shown" | "show_error" as event:
