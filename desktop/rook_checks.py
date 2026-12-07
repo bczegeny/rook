@@ -12755,6 +12755,7 @@ def check_phone():
         assert [state for _, state in mine] == ["queued", "answered"] and all(seq for seq, _ in mine), mine
         assert agent.turns[-1][1].startswith(relay.settings.render(f"Images: none. {OWNER_START} typed this on {pn('his')} phone.\n"))
         assert agent.turns[-1][0] == sent["turn"]
+        assert "\nYour answer goes to that device as text, and your voice does not speak it at the desk." in agent.turns[-1][1]
         await until(lambda: state_of(c, sent["turn"]) == ("closed", device))
         assert c.last_request == presence and list(c.voice_texts) == spoke and c.answered is None
         assert any(seq is None and kind == "state" and data.get("live") for seq, kind, data in got)
@@ -12783,9 +12784,17 @@ def check_phone():
         await until(lambda: state_of(c, held["turn"])[0] == "closed")
         phone_text = next(text for turn, text, _ in agent.turns if turn == held["turn"])
         assert "your report waited" not in phone_text and "the docs" not in phone_text and c.held_note, phone_text
+        # A later turn that is not the owner's says the last request came from a device, until one comes from the desk.
+        await c.submit("A timer is due.", source="timer")
+        await until(lambda: not c.pending_turns)
+        assert relay.settings.render(f"{OWNER_START}'s last request came from a device, not the desk, less than a minute ago.") in agent.turns[-1][1], agent.turns[-1][1]
         await c.submit("What did I miss?", source="typed")
         await until(lambda: not c.pending_turns)
         assert "your report waited" in agent.turns[-1][1] and "the docs" in agent.turns[-1][1] and c.held_note is None
+        assert "came from a device" not in agent.turns[-1][1]
+        await c.submit("Another timer is due.", source="timer")
+        await until(lambda: not c.pending_turns)
+        assert "came from a device" not in agent.turns[-1][1], agent.turns[-1][1]
         mailbox.focus_clear()
         # The listen window never opens beside a phone request: a phone answer never speaks, and a phone request that
         # waits its turn holds the turn lock. While it waits, a restart counts it as a turn.
@@ -13369,6 +13378,13 @@ def check_phone():
         va_clip = next(d for _, k, d in got_va if k == "speech" and d.get("turn") == v_ask["turn"])
         st_va, _, _ = await http_raw(c, "GET", f"/speech/{va_clip['id']}", cookie_val=cookie)
         assert st_va == 200
+        voice, c.voice = c.voice, None  # A voice-wanting ask with no voice worker goes to the device as text.
+        _, nw, _ = await http(c, "POST", "/command", {"id": "ask-v-none", "kind": "ask", "text": "No voice.", "voice": True}, cookie)
+        await until(lambda: agent.turns and agent.turns[-1][0] == nw["turn"])
+        c.voice = voice
+        assert "\nYour answer goes to that device as text, and" in agent.turns[-1][1], agent.turns[-1][1]
+        agent.answer()
+        await until(lambda: not c.pending_turns)
         for cid, bad_voice in (("ask-v-str", "true"), ("ask-v-int", 1)):
             before_rc = len(render_calls)
             _, nv, _ = await http(c, "POST", "/command",
