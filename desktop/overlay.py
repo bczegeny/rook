@@ -5839,6 +5839,8 @@ class Scene:
         if kind == "flipbook":
             self.spring_steps.clear()
         else:
+            if self.springs_on_gpu and self.spring_back is not None:
+                self.spring_back()
             self.springs_on_gpu = False
         return True
 
@@ -6539,6 +6541,8 @@ class Scene:
         if (self.pack_kind == "flipbook" and self.flipbook is not None and not nova_standin
                 and self.view is None and self.render is None and self.reading is None):
             # Flipbook pack (e.g. Nova) needs no particle targets, spring integration, or compute queues.
+            if self.springs_on_gpu and self.spring_back is not None:
+                self.spring_back()
             self.spring_steps.clear()
             self.springs_on_gpu = False
             self.moved_at = now
@@ -9497,6 +9501,7 @@ void main() {
     if (has_old == 1 && since < fly) {  // Eased from the old form's place to the new one's over fly (Scene._move).
         float u = since <= 0.0 ? 0.0 : 1.0 - pow(1.0 - since / fly, 3.0);
         vec4 was = target[uint(count) + i];
+        if (any(isnan(was)) || any(isinf(was))) was = goal;
         float w = was.w < 1.5 && goal.w < 1.5 ? mix(was.w, goal.w, u) : u < 1.0 ? was.w : goal.w;  // Depth, or straight.
         goal = vec4(mix(was.xyz, goal.xyz, u), w);
     }
@@ -9521,7 +9526,8 @@ void main() {
     row[i * 11u + 2u] = (glow_tau > 0.0 && !isnan(prev) && !isinf(prev)) ? clamp(glow, prev - gs, prev + gs) : glow;
     float target_z = goal.w < 1.5 ? goal.w : 0.0;
     float zg = 1.0 - exp(-dt * float(steps) / 0.14);
-    row[i * 11u + 3u] = mix(row[i * 11u + 3u], target_z, zg);
+    float pz = row[i * 11u + 3u];
+    row[i * 11u + 3u] = !isnan(pz) && !isinf(pz) ? mix(pz, target_z, zg) : target_z;
     row[i * 11u + 4u] = g.pos.z;
     row[i * 11u + 5u] = g.pos.w;
 }
@@ -10119,6 +10125,7 @@ class _DustGL:
         gl.TexParameteri(0x0DE1, 0x2801, 0x2600)  # GL_TEXTURE_MIN_FILTER: GL_NEAREST, so texelFetch has a whole texture
         # The main window's grains (see draw_main): their springs, which rows they write, and a fence for reading back.
         self.springs_owned, self.spring_idx, self.spring_epoch, self.spring_fence = False, None, 0.0, None
+        self.spring_scene = None  # The scene whose grains are on the chip (see _own).
         self.spring_sparks = False
         gl.BindBuffer(0x90D2, self.kick_buf)
         gl.BufferData(0x90D2, 16, None, 0x88E8)
@@ -10282,13 +10289,22 @@ class _DustGL:
         self._upload(self.spring_buf, state)
         self._upload(self.main_rows, rows)
         self.springs_owned, self.spring_idx, self.spring_epoch, self.spring_fence = True, scene.idx, now, None
-        self.spring_sparks = sparks
+        self.spring_scene, self.spring_sparks = scene, sparks
+
+    def _own(self, scene):
+        """Let go of another scene's grains on the chip, such as a diagram's panel scene that ended or was replaced, so
+        this scene uploads its own, never stepping or reading against another's rows and count. In the context."""
+        if self.springs_owned and self.spring_scene is not scene:
+            if self.spring_fence is not None:
+                self.gl.DeleteSync(self.spring_fence)
+            self.springs_owned, self.spring_fence, self.spring_scene = False, None, None
 
     def step_springs(self, scene):
         """Run the steps Scene._move left for the chip (scene.spring_steps), in order, as _move would have run them."""
         gl, prog = self.gl, self.spring_prog
         if not scene.spring_steps:
             return
+        self._own(scene)
         if not self.springs_owned:
             self._upload_springs(scene, scene.spring_steps[0][0])
         gl.UseProgram(prog)
@@ -10659,7 +10675,7 @@ class _DustGL:
     def follow(self, scene):
         """poll_springs, from outside a frame: the tick reads the grains before the scene steps, so what follows the
         grains in Python (the scrim) is one frame behind them, not two."""
-        if self.springs_owned and self.spring_fence is not None:
+        if self.springs_owned and self.spring_fence is not None and self.spring_scene is scene:
             self.ctx.make_current()
             try:
                 self.poll_springs(scene)
@@ -10669,6 +10685,7 @@ class _DustGL:
     def poll_springs(self, scene):
         """Keep Python's copy of the grains a frame behind the chip, for what reads them there (the scrim follows the
         grains): read the last frame's state once its fence says the chip has finished it, never waiting."""
+        self._own(scene)
         if self.springs_owned and self.spring_fence is not None and scene.grains_read:
             # At rest and in a settled scene nothing reads the grains in Python (the vignette follows their
             # targets): they come back only when the chip gives them up (read_springs).
@@ -10679,8 +10696,8 @@ class _DustGL:
 
     def read_springs(self, scene):
         """The chip's grains back into Python, after the steps still waiting, when Python's springs take over again."""
-        if not self.springs_owned:
-            scene.spring_steps.clear()
+        if not self.springs_owned or self.spring_scene is not scene:
+            scene.spring_steps.clear()  # Not its grains on the chip: its own, in Python, are the latest.
             return
         self.ctx.make_current()
         try:
@@ -10689,7 +10706,7 @@ class _DustGL:
             self._spring_glow(scene)
             if self.spring_fence is not None:
                 self.gl.DeleteSync(self.spring_fence)
-            self.springs_owned, self.spring_fence = False, None
+            self.springs_owned, self.spring_fence, self.spring_scene = False, None, None
             self._check("reading the grains back")
         finally:
             self.ctx.clear_current()
@@ -10860,6 +10877,10 @@ class _DustGL:
 
     def _draw_flipbook_gl(self, gl, scene, W, H, centre, scale):
         """Draw the active FORMAT.md flipbook pack; on any missing/corrupt atlas fall back to Devs on GL."""
+        if self.springs_owned:  # The flipbook draws no grains: the chip's are stale once Python's springs move again.
+            if self.spring_fence is not None:
+                gl.DeleteSync(self.spring_fence)
+            self.springs_owned, self.spring_fence, self.spring_scene = False, None, None
         try:
             gl.ClearColor(0.0, 0.0, 0.0, 0.0)
             gl.Clear(0x4000)
@@ -10957,6 +10978,7 @@ class _DustGL:
 
     def _draw_main(self, gl, palette, scene, w, h, centre, scale, under, window=False):
         W, H = max(1, math.ceil(w * scale)), max(1, math.ceil(h * scale))
+        self._own(scene)
         reuse_tex = None
         if (scene.pack_kind == "flipbook" and scene.flipbook is not None and scene.form != "render"
                 and not scene.dispatch_nova_standin(scene.last)):
