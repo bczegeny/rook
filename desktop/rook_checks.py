@@ -3334,6 +3334,49 @@ def check_agent():
                 stalls = [fields for event, fields in rows if event == "agent_fallback"]
                 assert stalls == [{"agent": "antigravity", "reason": "Claude Code stalled twice in ten minutes."}], rows
                 assert c.agent_name == "claude" and lines == [STALL_ASK, STALL_ASK]
+                # Item 10: an owner's turn that fails with a transient provider error, with no tool mark, goes to the
+                # same agent once more. A second failure is said, and never given a third time.
+                c, procs, sent, lines, rows = await silent_session(bound=30)
+                await c.submit("Read the notes.", source="spoken")
+                transient = {"type": "result", "result": "API Error: 529", "is_error": True, "failure_kind": "transient"}
+                procs[0].feed({**transient, "user_message_uuids": [sent[-1][1]]})
+                await until(lambda: len(sent) == 2)
+                assert lines == [RETRY_AGAIN] and len(procs) == 1 and sent[1][1] in c.redone, (lines, sent)
+                assert "Read the notes." in sent[1][2] and c.health["claude"]["failures"] == 1
+                procs[0].feed({**transient, "user_message_uuids": [sent[-1][1]]})
+                await until(lambda: len(lines) == 2)
+                await asyncio.sleep(0.05)
+                assert len(sent) == 2 and lines[1] != RETRY_AGAIN and c.health["claude"]["failures"] == 2, lines
+                assert not c.turn_given, "turn_given must clear after turn ends so screenshot bytes are not retained"
+                # A stopped turn returning a transient error is NOT retried; a typed waiter re-binds across retry.
+                c, procs, sent, lines, rows = await silent_session(bound=30)
+                await c.submit("Stop me.", source="spoken")
+                c.cut_waiting = frozenset(c.pending_turns)
+                procs[0].feed({**transient, "user_message_uuids": [sent[-1][1]]})
+                await until(lambda: not c.pending_turns)
+                await asyncio.sleep(0.05)
+                assert len(sent) == 1, f"stopped turn must not retry: {sent}"
+                waiter = asyncio.get_running_loop().create_future()
+                await c.submit("Typed ask.", source="typed")
+                c.waiters[sent[-1][1]] = waiter
+                procs[0].feed({**transient, "user_message_uuids": [sent[-1][1]]})
+                await until(lambda: len(sent) == 3)
+                assert not waiter.done(), "typed waiter must wait for the retried turn"
+                procs[0].feed({"type": "result", "user_message_uuids": [sent[-1][1]], "result": "Retried OK.",
+                               "terminal_reason": "completed"})
+                assert (await asyncio.wait_for(waiter, 2))["ok"] is True
+                # Malformed provider/settings payloads never crash read_stream, note_quota, or settings.valid.
+                assert harness.claude_windows("bad") == [] and harness.claude_windows({"unifiedWindows": []}) == []
+                assert relay.settings.valid({"agent_fallbacks": [{}]}) == {}
+                c.note_quota("claude", [{"name": "seven_day", "percent": 90, "resets_at": True},
+                                        {"name": "daily", "percent": 91, "resets_at": 1e20}])
+                assert c.health["claude"]["quota"]["seven_day"]["percent"] == 90
+                # Resetting non-default agent_model back to default does not short-circuit as "already running".
+                c.agent_name, c.fallback, c.switch_task = "claude", None, None
+                c.agent_choice = {"agent": "claude", "agent_model": "claude-opus-5-5"}
+                c.pick_agent = lambda *a, **k: (None, "stub refusal")
+                reset_res = await c.agent_use_request(["claude"], "{}")
+                assert not reset_res["ok"] and "stub refusal" in reset_res["error"], reset_res
                 # Review 40, point 7: a request given again goes as it was first given. Its mailbox lines are read
                 # afresh, never carried twice, and a held start-up report goes back to wait, not into its words.
                 c, procs, sent, lines, rows = await silent_session()
@@ -4374,6 +4417,159 @@ def check_agent():
             assert rc.turn_sent_quotes == {} and rc.pending_quote_calls == {}
         finally:
             SKILLS, STATE, AirtypePipeline = real_skills, real_state, real_pipe
+    # Item 10: provider health, quota, D13 failover and the live switch, with stand-ins and no real process.
+    import tempfile
+    old_cfg, cfg_dir = relay.CONFIG, tempfile.mkdtemp(dir=os.environ.get("XDG_RUNTIME_DIR"))
+    relay.settings.CONFIG = relay.CONFIG = Path(cfg_dir) / "rook/settings.json"
+    relay.CONFIG.parent.mkdir(parents=True)
+    real_codex, real_pi = harness.HARNESSES["codex"], harness.HARNESSES["pi"]
+    try:
+        # Claude Code: each rate_limit_event comes as a quota message too, and a failed result names its kind.
+        async def claude_read(lines):
+            async def stream():
+                for line in lines:
+                    yield line
+            return [message async for message in harness.Claude().read(stream())]
+        event = {"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "rateLimitType": "five_hour", "utilization": 0.42, "resetsAt": 1900000000,
+            "unifiedWindows": {"seven_day": {"utilization": 0.9, "resetsAt": 1900003600}}}}
+        out = asyncio.run(claude_read([event, {"type": "result", "is_error": False, "result": "ok"}]))
+        assert out[0] == {"type": "quota", "windows": [{"name": "seven_day", "percent": 90.0, "resets_at": 1900003600},
+                                                       {"name": "five_hour", "percent": 42.0, "resets_at": 1900000000}]}
+        assert out[1] is event and "failure_kind" not in out[2], out
+        rejected = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}
+        out = asyncio.run(claude_read([rejected, {"type": "result", "is_error": True, "result": "Limit."}]))
+        assert out == [rejected, {"type": "result", "is_error": True, "result": "Limit.", "failure_kind": "quota"}], out
+        overloaded = {"type": "assistant", "error": "server_error", "message": {"content": []}}
+        out = asyncio.run(claude_read([overloaded, {"type": "result", "is_error": True, "result": "API Error: 529"},
+                                       {"type": "result", "is_error": True, "result": "Bad request."}]))
+        assert [message.get("failure_kind") for message in out] == [None, "transient", None], out
+
+        notes, rows = [], []
+
+        def companion(name="claude", runner=None):
+            c = Companion.__new__(Companion)
+            c.__dict__.update(harness=runner or harness.Claude(), agent_name=name, agent_deaths=[], fallback=None,
+                              agent_told=True, agent_note=None, cut_waiting=frozenset(), agent_choice={"agent": name},
+                              inbox=SimpleNamespace(put_nowait=notes.append),
+                              log=lambda event, **fields: rows.append((event, fields)))
+            return c
+        # Health: a good turn, then failures in a row. Only the change to failing tells Rook, once, with the raw error.
+        c = companion()
+        c.result_health("claude", {"is_error": False, "terminal_reason": "completed"})
+        fact = c.health["claude"]
+        assert fact["failures"] == 0 and fact["last_good"] and not notes
+        c.result_health("claude", {"is_error": True, "result": "API Error: 500 {\"raw\": true}"})
+        c.result_health("claude", {"is_error": True, "errors": ["Second."]})
+        assert fact["failures"] == 2 and fact["last_error"] == "Second." and fact["first_failure"] and len(notes) == 1
+        assert notes[0][0] == "status" and notes[0][1].endswith("as it came: API Error: 500 {\"raw\": true}"), notes
+        c.cut_waiting = frozenset({"t"})  # A turn the owner's stop cut is no failure.
+        c.result_health("claude", {"is_error": True, "result": "Interrupted."})
+        c.cut_waiting = frozenset()
+        assert fact["failures"] == 2
+        c.result_health("claude", {"is_error": False, "subtype": "success"})
+        assert (fact["failures"], fact["first_failure"], fact["last_error"]) == (0, None, "Second.")
+        # Quota: one status item when a window passes 85 percent, again only after it drops below.
+        notes[:] = []
+        for percent in (84.9, 85, 97):
+            c.note_quota("claude", [{"name": "seven_day", "percent": percent, "resets_at": None}])
+        assert len(notes) == 1 and "seven_day quota is 85 percent used, past the 85 percent mark" in notes[0][1], notes
+        c.note_quota("claude", [{"name": "seven_day", "percent": 3}])
+        c.note_quota("claude", [{"name": "seven_day", "percent": 88}, {"name": "five_hour", "percent": 86},
+                                {"name": "bad", "percent": True}])
+        assert len(notes) == 3 and fact["quota"] == {"seven_day": {"percent": 88, "resets_at": None},
+                                                     "five_hour": {"percent": 86, "resets_at": None}}, fact
+        assert fact["failures"] == 0
+        # D13: the owner's list in order, then Claude Code. An agent that cannot start is skipped, and none is taken
+        # twice, so the fallback ends.
+        relay.CONFIG.write_text(json.dumps({"agent_fallbacks": ["codex", "pi", "nope"]}))
+        assert relay.read_settings()[0] == {}  # An unknown agent spoils the list: it is ignored.
+        relay.CONFIG.write_text(json.dumps({"agent_fallbacks": ["codex", "pi", "codex"]}))
+        assert relay.read_settings()[0] == {"agent_fallbacks": ["codex", "pi"]}
+        c = companion("antigravity", Standin())
+        assert c.fallback_names() == ["codex", "pi", "claude"]
+
+        class NotReady(Standin):
+            problem = "codex is not installed"
+        harness.HARNESSES["codex"], harness.HARNESSES["pi"] = NotReady, Standin
+        notes[:] = []
+        assert c.fall_back("Stand-in hit its usage limit.")
+        assert c.agent_name == "pi" and type(c.harness) is Standin and c.tried_agents == {"antigravity", "codex"}
+        assert ("agent_fallback_skipped", {"agent": "codex", "reason": "Codex could not start: codex is not installed."}
+                ) in rows, rows
+        assert notes == [("status", "Stand-in hit its usage limit. " + relay.settings.render(
+            f"You run on Stand-in for now. Tell {OWNER} that in one short sentence."))], notes
+        assert c.fall_back("Stand-in closed three times in one minute.") and c.agent_name == "claude"
+        assert c.fallback_names() == [] and not c.fall_back("Claude Code stalled twice.") and c.agent_name == "claude"
+        relay.CONFIG.write_text("{}")
+        assert companion("antigravity").fallback_names() == ["claude"] and companion().fallback_names() == []
+
+        # The live switch: at an idle moment, the old agent stops and the new one starts cold. One that works is
+        # saved; one that fails brings the old agent back. D13 tries each fallback in turn.
+        async def switching():
+            relay.CONFIG.write_text(json.dumps({"agent_fallbacks": ["pi"], "agent": "claude", "agent_model": "claude-x"}))
+            c = companion()
+            c.__dict__.update(exit=asyncio.Event(), loop=asyncio.get_running_loop(), agent=None, agent_reader=None,
+                              warming=False)
+            c.idle, launched, killed = (lambda: not c.busy), [], []
+            c.busy = True
+
+            async def launch():
+                launched.append(c.agent_name)
+                if c.agent_name == "pi":  # Pi's setup fails: it closes with its reason.
+                    c.agent, c.harness.setup_problem = SimpleNamespace(returncode=1), "Pi could not answer: no key."
+                else:
+                    c.agent = SimpleNamespace(returncode=None, kill=lambda: killed.append(c.agent_name))
+            c.launch_agent = launch
+            harness.HARNESSES["codex"] = Standin
+            notes[:] = []
+            refused = await c.agent_use_request(["codex"], json.dumps({"model": "claude-x"}))
+            assert not refused["ok"] and c.switch_task is None, refused  # A model of another agent.
+            answer = await c.agent_use_request(["codex"], json.dumps({"effort": "high"}))
+            assert answer["ok"] and "next idle moment" in answer["said"], answer
+            assert not (await c.agent_use_request(["pi"], "{}"))["ok"]  # One switch at a time.
+            await asyncio.sleep(0.1)
+            assert launched == [] and not c.switching  # The running turn goes on first.
+            c.busy = False
+            await asyncio.wait_for(c.switch_task, 3)
+            assert c.agent_name == "codex" and launched == ["codex"] and c.harness.effort == "high"
+            assert relay.read_settings()[0] == {"agent_fallbacks": ["pi"], "agent": "codex", "agent_effort": "high"}
+            assert notes[-1] == ("status", relay.settings.render(
+                f"You run on Stand-in now, switched from Claude Code as {OWNER} asked. Tell {OWNER} that in one short "
+                "sentence.")), notes
+            assert (await c.agent_use_request(["pi"], "{}"))["ok"]
+            await asyncio.wait_for(c.switch_task, 3)
+            assert c.agent_name == "codex" and launched == ["codex", "pi", "codex"] and killed == ["codex"]
+            assert relay.read_settings()[0]["agent"] == "codex" and c.health["pi"]["last_error"] == (
+                "Pi could not answer: no key."), c.health
+            assert notes[-1][1].endswith("What each agent said: pi: Pi could not answer: no key."), notes
+            # D13 after a quota refusal: pi fails its start, so Claude Code takes over. The setting stays.
+            assert c.cannot_answer("Stand-in hit its usage limit.")
+            await asyncio.wait_for(c.switch_task, 3)
+            assert c.agent_name == "claude" and launched[-2:] == ["pi", "claude"] and c.fallback.startswith("Stand-in")
+            assert c.tried_agents == {"codex", "pi"} and relay.read_settings()[0]["agent"] == "codex"
+            assert notes[-1][1].startswith("Stand-in hit its usage limit. You run on Claude Code now"), notes
+            assert not c.cannot_answer("Claude Code hit its usage limit.") and not c.switching  # None is left.
+        asyncio.run(switching())
+
+        # One retry: only an owner's request from the desk, with no tool mark on a harness that marks tools first.
+        c = companion()
+        c.__dict__.update(turn_tools=[], turn_calls={}, redone=frozenset())
+        given = lambda turn, source="spoken", client=None: (turn, "Hi.", "", [], source, None, client, None, False, 0)
+        c.turn_given = [given("t1"), given("t2", "watch"), given("t3", client="phone")]
+        transient = {"is_error": True, "failure_kind": "transient"}
+        assert [entry[0] for entry in c.retry_entries(transient, ["t1", "t2", "t3"])] == ["t1"]
+        assert c.retry_entries({**transient, "failure_kind": "quota"}, ["t1"]) == []
+        c.turn_calls = {"b1": ["Bash", {}, False]}
+        assert c.retry_entries(transient, ["t1"]) == []  # A tool ran.
+        c.turn_calls, c.redone = {}, frozenset({"t1"})
+        assert c.retry_entries(transient, ["t1"]) == []  # Given again once already.
+        c.redone, c.harness = frozenset(), SimpleNamespace(marks_tools_first=False)
+        assert c.retry_entries(transient, ["t1"]) == []  # Antigravity cannot prove that no tool ran.
+    finally:
+        harness.HARNESSES["codex"], harness.HARNESSES["pi"] = real_codex, real_pi
+        relay.settings.CONFIG = relay.CONFIG = old_cfg
+        shutil.rmtree(cfg_dir)
     print("Agent choice and fallback: all checks passed.")
 
 

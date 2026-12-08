@@ -146,7 +146,7 @@ SCRIPTS = {ROOT / "desktop/relay.py", ROOT / "skills/delegate/scripts/t3_threads
 # would show a card under agy anyway; it is empty, so dark and set pass as under Claude Code (the review agreed:
 # going dark is reversible, and set only saves a checked setting for the next start). RELAY_PROMPT are the prompt's own
 # commands. restart, reload and daily-restart are refused outright, by antigravity_home: Rook never restarts itself.
-RELAY_SKILLS = ("get", "voices", "fonts", "dusts", "screens", "set ", "show ", "dark ", "decisions", "job ", "media", "forge ", "wow-note ", "wow-data ", "project new ",
+RELAY_SKILLS = ("get", "voices", "fonts", "dusts", "screens", "set ", "agent use ", "show ", "dark ", "decisions", "job ", "media", "forge ", "wow-note ", "wow-data ", "project new ",
                 "watch ", "work ", "notify ", "status", "models", "inbox", "threads", "mailbox ", "handoff --print ", "clip ", "audition", "onboard ",
                 "starter ",
                 "herdr agents", "herdr read ", "pi ", "update --install", "pronounce ")
@@ -1144,7 +1144,9 @@ class Antigravity(Harness):
                    "terminal_reason": "error" if problem else "cancelled" if interrupted
                    else "completed" if stop == "end_turn" else stop,
                    "is_error": bool(problem), "errors": [problem] if problem else [],
-                   "usage": usage.from_acp((message.get("result") or {}).get("usage"), self.context)}
+                   "usage": usage.from_acp((message.get("result") or {}).get("usage"), self.context),
+                   # Item 10: the refusal stop is agy's quota, by its stop reason. Its error text is kept, never parsed.
+                   **({"failure_kind": "quota"} if stop == "refusal" and not error else {})}
         if kind in ("prompt", "late", "abandoned") and not (self.open or self.held or self.owed()):
             self.woken = False  # agy has answered everything: its wake steps are over.
 

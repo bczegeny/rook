@@ -568,6 +568,14 @@ def check():
             "input_tokens": 1624, "cache_read_input_tokens": 60240, "cache_creation_input_tokens": 422,
             "output_tokens": 80, "context_tokens": 31183}, out
         assert pi.steps == []
+        # Item 10: a failed model call's raw error is the health fact. Pi gives no quota and no failure_kind.
+        pi.running = "t10"
+        failed = {"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": "error",
+                                                      "errorMessage": "429 Too Many Requests: rate limited"}}
+        out = [m for event in (failed, {"type": "agent_settled", "aborted": False}) for m in pi.handle(event)]
+        (result,) = [m for m in out if m["type"] == "result"]
+        assert result["is_error"] and result["result"] == "429 Too Many Requests: rate limited", result
+        assert "failure_kind" not in result and not [m for m in out if m["type"] == "quota"], out
 
         # 4. The watcher and cards: a call a codemode script makes reaches Rook exactly as a direct call of that tool.
         send_args = {"threadId": "t", "message": "brief"}

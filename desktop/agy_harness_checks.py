@@ -382,7 +382,15 @@ def overlap_checks():
                 feed(agy, done("t1"), chunk("t1 finished."), usage, answer(a))
             assert agy.answer == "" and not agy.spoke_at, form
 
-    return (steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
+    def refusal_is_quota():  # Item 10: agy's refusal stop is its quota, by the stop reason. No error text is parsed.
+        agy, _ = fresh()
+        (refused,) = feed(agy, answer(request(agy, "r"), "refusal"))
+        assert refused["is_error"] and refused["failure_kind"] == "quota", refused
+        assert refused["result"] == "You have reached your Antigravity quota for now.", refused
+        (failed,) = feed(agy, {"id": request(agy, "e"), "error": {"message": "Error 503, Status: UNAVAILABLE"}})
+        assert failed["is_error"] and "failure_kind" not in failed and "UNAVAILABLE" in failed["result"], failed
+
+    return (refusal_is_quota, steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
             stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lost_answer,
             quiet_close_then_lone, late_answer_mid_wake, held_wake_over, quiet_release_keeps_wake, held_wake_due,
             silent_steer_keeps_heard, spoken_steer_restarts_once, held_settles_older, late_text_arms_nothing,

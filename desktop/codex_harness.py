@@ -592,6 +592,29 @@ def mcp_status_value(entry):
     return "failed" if tools_err else "connected"
 
 
+# Item 10. Codex's codexErrorInfo by Rook's failure_kind. An object such as {"httpConnectionFailed": {...}} counts by
+# its one key. Any other error, such as a bad request or a sign-in, is neither: a retry or another agent would not help.
+CODEX_FAILURES = {"usageLimitExceeded": "quota", "serverOverloaded": "transient", "internalServerError": "transient",
+                  "httpConnectionFailed": "transient", "responseStreamConnectionFailed": "transient",
+                  "responseStreamDisconnected": "transient"}
+
+
+def failure_kind(info):
+    """Rook's failure_kind for a codexErrorInfo, or None."""
+    key = next(iter(info), None) if isinstance(info, dict) else info
+    return CODEX_FAILURES.get(key) if isinstance(key, str) else None
+
+
+def quota(limits):
+    """account/rateLimits as Rook's quota message: each of primary and secondary with usedPercent, 0 to 100."""
+    if not isinstance(limits, dict):
+        return []
+    windows = [{"name": name, "percent": float(window["usedPercent"]), "resets_at": window.get("resetsAt")}
+               for name in ("primary", "secondary") if isinstance(window := limits.get(name), dict)
+               and isinstance(window.get("usedPercent"), (int, float)) and not isinstance(window["usedPercent"], bool)]
+    return [{"type": "quota", "windows": windows}] if windows else []
+
+
 def signed_out_error(error):
     """Whether a JSON-RPC error from Codex means it is not signed in."""
     if not isinstance(error, dict):
@@ -723,7 +746,7 @@ class Codex(Harness):
         self._wake = None  # Lazy asyncio.Event to wake read() immediately when a card promotes or withdraws
         self.mcp_statuses = {}  # server_name -> status from startupStatus notifications
         self.init_emitted = False
-        self.last_error = None
+        self.last_error = self.last_error_info = None
         self.usage = {}
         self.counted_total = None
         self.context = 0
@@ -866,7 +889,7 @@ class Codex(Harness):
         self.steered_uuids = []
         self.cancel_on_start = False
         self.answer = ""
-        self.last_error = None
+        self.last_error = self.last_error_info = None
         self.streamed_items.clear()
         self.active_tools.clear()
         self.heard = self.turn_began = time.monotonic()
@@ -1108,6 +1131,8 @@ class Codex(Harness):
                 self._start_turn(uuid, items)
             else:
                 self.queue.insert(0, (uuid, items, False))
+        elif kind == "account/rateLimits/read" and not error:
+            yield from quota(result.get("rateLimits"))
         elif kind == "turn/interrupt" and error:
             print(f"codex: turn/interrupt error: {brief(error.get('message'))}", file=sys.stderr)
 
@@ -1175,6 +1200,10 @@ class Codex(Harness):
             if not params.get("willRetry"):
                 err = params.get("error") or {}
                 self.last_error = brief(err.get("message") or "Codex reported an error.")
+                self.last_error_info = err.get("codexErrorInfo")
+            return
+        if method == "account/rateLimits/updated":
+            yield from quota(params.get("rateLimits"))
             return
         if method == "turn/started":
             tid = (params.get("turn") or {}).get("id")
@@ -1330,16 +1359,17 @@ class Codex(Harness):
         uuids = ([self.active_turn] if self.active_turn else []) + list(self.steered_uuids)
         status = turn.get("status") or "completed"
         err = turn.get("error") or {}
-        problem = None
+        problem = kind = None
         if status == "failed":
             problem = brief(err.get("message") or self.last_error or "Codex failed this turn.")
+            kind = failure_kind(err.get("codexErrorInfo") or self.last_error_info)
         answer = self.answer
         self.active_turn = None
         self.active_turn_id = None
         self.steered_uuids = []
         self.cancel_on_start = False
         self.answer = ""
-        self.last_error = None
+        self.last_error = self.last_error_info = None
         self.active_tools.clear()
         self.streamed_items.clear()
         reason = "error" if problem else ("cancelled" if status == "interrupted" else "completed")
@@ -1347,7 +1377,8 @@ class Codex(Harness):
         self.counted_total = (self.usage or {}).get("total")  # The next turn counts from here.
         yield {"type": "result", "user_message_uuids": uuids, "result": problem or answer,
                "terminal_reason": reason, "is_error": bool(problem), "errors": [problem] if problem else [],
-               "usage": counted}
+               "usage": counted, **({"failure_kind": kind} if kind else {})}
+        self.call("account/rateLimits/read", None)  # Item 10: the quota after each turn, the setup turn first.
         if self.queue:
             next_uuid, next_items, _ = self.queue.pop(0)
             self._start_turn(next_uuid, next_items)
@@ -2130,6 +2161,28 @@ def check():
         assert warm.resumable("thr-9") and not warm.resumable("thr-8") and not Codex().resumable("thr-9")
     finally:
         clear(desk.runtime_dir() / "rook-codex")
+
+    # Item 10: each turn's end reads the quota, the push updates it, and a failed turn names its codexErrorInfo's kind.
+    sent, cx = [], Codex()
+    cx.begin(SimpleNamespace(pid=None, kill=lambda: None,
+                             stdin=SimpleNamespace(write=lambda b: sent.append(json.loads(b)))), "s", "u", "Setup.")
+    cx.thread_id, cx.init_emitted, cx.active_turn, cx.active_turn_id = "thr-q", True, "u", "turn-s"
+    list(cx.handle({"method": "turn/completed", "params": {"threadId": "thr-q", "turn": {"id": "turn-s"}}}))
+    assert sent[-1]["method"] == "account/rateLimits/read" and sent[-1]["params"] is None, sent
+    window = {"usedPercent": 87, "windowDurationMins": 300, "resetsAt": 1900000000}
+    assert list(cx.handle({"id": sent[-1]["id"], "result": {"rateLimits": {"primary": window, "secondary": None}}})) == [
+        {"type": "quota", "windows": [{"name": "primary", "percent": 87.0, "resets_at": 1900000000}]}]
+    assert list(cx.handle({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+        "secondary": {"usedPercent": 12}}}})) == [
+        {"type": "quota", "windows": [{"name": "secondary", "percent": 12.0, "resets_at": None}]}]
+    assert list(cx.handle({"id": sent[-1]["id"] + 9, "error": {"message": "no"}})) == []  # An unknown answer: nothing.
+    for info, kind in (("usageLimitExceeded", "quota"), ({"httpConnectionFailed": {"httpStatusCode": 503}}, "transient"),
+                       ("badRequest", None), (None, None)):
+        cx.active_turn, cx.active_turn_id = "u-q", "turn-q"
+        done = [m for m in cx.handle({"method": "turn/completed", "params": {"threadId": "thr-q", "turn": {
+            "id": "turn-q", "status": "failed", "error": {"message": "Limit.", "codexErrorInfo": info}}}})
+            if m["type"] == "result"]
+        assert done[0]["is_error"] and done[0].get("failure_kind") == kind, (info, done)
 
     print("Codex harness: all checks passed.")
 
