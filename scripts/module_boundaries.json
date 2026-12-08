@@ -34,7 +34,8 @@
       "desktop/baseline.py",
       "desktop/deploy.py",
       "desktop/session_record.py",
-      "desktop/jobs.py"
+      "desktop/jobs.py",
+      "desktop/snapshot.py"
     ],
     "platform": [
       "desktop/desk.py"
