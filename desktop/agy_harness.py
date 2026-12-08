@@ -146,7 +146,7 @@ SCRIPTS = {ROOT / "desktop/relay.py", ROOT / "skills/delegate/scripts/t3_threads
 # would show a card under agy anyway; it is empty, so dark and set pass as under Claude Code (the review agreed:
 # going dark is reversible, and set only saves a checked setting for the next start). RELAY_PROMPT are the prompt's own
 # commands. restart, reload and daily-restart are refused outright, by antigravity_home: Rook never restarts itself.
-RELAY_SKILLS = ("get", "voices", "fonts", "dusts", "screens", "set ", "show ", "dark ", "media", "forge ", "wow-note ", "wow-data ", "project new ",
+RELAY_SKILLS = ("get", "voices", "fonts", "dusts", "screens", "set ", "show ", "dark ", "decisions", "media", "forge ", "wow-note ", "wow-data ", "project new ",
                 "watch ", "work ", "status", "models", "inbox", "threads", "mailbox ", "handoff --print ", "clip ", "audition", "onboard ",
                 "starter ",
                 "herdr agents", "herdr read ", "pi ", "update --install", "pronounce ")

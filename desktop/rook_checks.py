@@ -4861,10 +4861,192 @@ def check_dark():
         await stale
         assert c.call_release == {call_key(zoom)}
 
+    async def handsoff():
+        """Hands-off mode: the delivery rule, silent turns, the fact line, the phone and the desk, the ledger, the wake,
+        and the morning report written before dark.json clears."""
+        # The delivery rule: the night's news and wake run despite dark and away; a plain alarm rings; a task timer
+        # still waits for the owner; news waits for an owed morning report, but the back turn and the report do not.
+        night = {"dark": True, "handsoff": True, "away": True}
+        assert delivery("inbox", **night) == delivery("watch", **night) == delivery("wake", **night) == ("deliver", None)
+        assert delivery("show", **night) == ("hold", "dark") and delivery("timer", **night) == ("hold", "away")
+        assert delivery("wake") == ("drop", "dark") and delivery("wake", dark=True) == ("drop", "dark")
+        assert delivery("alarm", **night) == delivery("alarm", hold=True) == ("deliver", None)
+        assert delivery("alarm", call=True, **night) == ("hold", "microphone")
+        assert delivery("inbox", report=True) == ("hold", "report") and delivery("nudge", report=True)[0] == "drop"
+        assert delivery("back", report=True) == delivery("startup", report=True) == ("deliver", None)
+        assert delivery("inbox", report=True, owner=True, call=True) == ("hold", "report")  # His turn takes none along.
+        said, rows, sent, shown = [], [], [], []
+        goal = "Keep the export work moving, no release, and \u201cnever\u201d touch billing \u2013 ever."
+        record = journal.Journal().open()
+        c = Companion.__new__(Companion)
+        c.__dict__.update(
+            agent=SimpleNamespace(returncode=None, stdout=None), warming=False, warm_waits=0, pending_turns=set(),
+            latest_turn=None, turn_spoken=[], scene_steps=0, held_note=None, spoke_at=None, playing=set(),
+            silenced_at=None, silenced_turn=None, missed_events=0, fired=[], dark=None, matt_turn=False,
+            dark_turn=None, dark_call=None, session="s", waiters={}, permission=None, last_reply={}, voice_id=None,
+            voice_texts={}, voice_steps={}, step_loop=None, speech_rate=0.0, delegating={}, staged=None,
+            staged_item=None, capture_finished=asyncio.Event(), save_presence=lambda: None, dark_held=[],
+            dark_ended=None, game=None, run_id="check", started=time.time(), journal=record, journal_down=False,
+            journal_writes=ThreadPoolExecutor(1), journal_settled=True, loop=asyncio.get_running_loop(),
+            inbox=Inbox(STATE / "check-handsoff-inbox.json"), last_key=0.0, phone_turns=set(), turn_clients={},
+            tasks={"game events": SimpleNamespace(done=lambda: False, cancel=lambda: None)},
+            voice=SimpleNamespace(returncode=None, stdin=SimpleNamespace(
+                write=lambda line: said.append(json.loads(line)["text"]))),
+            log=lambda event, **fields: rows.append((event, fields)),
+            show=lambda state, **fields: shown.append(fields.get("dark")),
+            harness=SimpleNamespace(turn=lambda *args: sent.append(args[3])))
+        c.capture_finished.set()
+
+        def text(words):
+            yield {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}}
+            yield {"type": "stream_event", "event": {"type": "content_block_delta",
+                                                     "delta": {"type": "text_delta", "text": words}}}
+            yield {"type": "stream_event", "event": {"type": "content_block_stop"}}
+
+        def tool(name, command=""):
+            yield {"type": "stream_event", "event": {"type": "content_block_start",
+                                                     "content_block": {"type": "tool_use", "name": name}}}
+            yield {"type": "stream_event", "event": {"type": "content_block_stop"}}
+            yield {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name,
+                                                                 "input": {"command": command}}]}}
+
+        def result(answer):
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": answer,
+                   "terminal_reason": "completed"}
+
+        async def stream(*steps):
+            async def read(_):
+                for step in steps:
+                    if callable(step):
+                        await step()
+                    else:
+                        for message in step:
+                            yield message
+            c.harness.read = read
+            await c.read_stream()
+
+        def settled():  # Every queued record write has landed.
+            c.journal_writes.submit(lambda: None).result()
+
+        async def handsoff_on():
+            answer = c.dark_request("handsoff", json.dumps({"until": time.time() + 3600, "goal": goal}))
+            assert answer["ok"] and not answer["extended"], answer
+        try:
+            # The owner's go-hands-off turn says its one line, and nothing more.
+            await c.submit("I'm going to bed, keep the export moving.", source="spoken")
+            await stream(text("Hands-off for the night. I'll keep things moving."),
+                         tool("Bash", "/usr/bin/python /x/desktop/relay.py dark handsoff --goal x"), handsoff_on,
+                         text("Hands-off mode is on."), result("Hands-off mode is on."))
+            assert said == ["Hands-off for the night.", "I'll keep things moving."], said  # Nothing after the mode.
+            # dark.json keeps the mode, the goal as said and the night across a restart, and the record holds the night.
+            kept = load_dark()
+            assert kept == c.dark and kept["mode"] == "handsoff" and kept["goal"] == goal and c.gone_dark(), kept
+            assert record.read("SELECT goal FROM handsoff WHERE id = ?", (kept["night_id"],))[0][0] == goal
+            assert relay.dark_line(kept).endswith(goal) and "hands-off" in relay.dark_line(kept)
+            assert not c.dark_request("on", "{}")["ok"]  # Dark over hands-off would lose the night's report.
+            # A mailbox item waits on the export thread, which Rook answers at night.
+            record.write("INSERT INTO items (id, kind, source_key, state, summary, machine, thread, created, updated, "
+                         "observed_at) VALUES ('mb-1', 'question', 'k-1', 'open', 'Option A or B?', 'here', 't-acme', ?, "
+                         "?, ?)", (1.0, 1.0, 1.0))
+            # A thread's news at night: a silent turn whose first lines carry the fact line and the goal as said.
+            said.clear()
+            await c.submit("The export thread asks: A or B?", source="inbox")
+            night_turn = c.latest_turn
+            assert night_turn in c.handsoff_turns and "Hands-off mode is on, from" in sent[-1], sent[-1]
+            assert "Nobody hears you" in sent[-1] and goal in sent[-1] and "ledger record" in sent[-1], sent[-1]
+            c.call_key, c.work_job, c.fan_send = (lambda *a, **k: "k-a"), (lambda *a: None), (lambda *a: None)
+            c.journal_send("call-1", "mcp__t3__t3_pending_request", {"threadId": "t-acme", "action": "respond"})
+            for key, outcome in (("k-a", "landed"), ("k-b", "failed")):  # Code supplies each send, reason or not.
+                record.send_intent(key, "t3_pending_request", "here", "t-acme", "check", night_turn, f"send {key}")
+                record.send_settle(key, outcome, "refused" if outcome == "failed" else "sent")
+            # The end time passes while the turn runs. A record that cannot be written keeps the mode, and dark.json.
+            c.dark["until"] = time.time() - 1
+            real_writes, c.journal_writes = c.journal_writes, None
+            c.handsoff_tick()
+            c.journal_writes = real_writes
+            assert c.handsoff() and load_dark() and not record.morning_owed(), "the report must come first"
+            c.inbox.put_nowait(("wake", "A wake left from the night."))
+            c.dark_held.append((time.time(), ("show", json.dumps({"path": "/x/cat.png"}))))
+            c.handsoff_tick()
+            settled()
+            assert not c.handsoff() and load_dark() is None and c.dark_ended and c.dark_ended[3], c.dark_ended
+            reopened = journal.Journal().open()  # A restart now still owes the report.
+            try:
+                assert reopened.morning_owed() == list(c.morning_ids) and len(c.morning_ids) == 1, c.morning_ids
+            finally:
+                reopened.conn.close()
+            assert [entry[1][0] for entry in c.inbox.entries()] == ["show", "back"], c.inbox.entries()
+            # The turn that started in the mode stays silent to its end, and its answer is the record.
+            await stream(text("I picked option A."), result("Asked A or B. I picked A: the goal covers it."))
+            settled()
+            assert said == [] and night_turn not in c.handsoff_turns, said
+            # Held news waits for the report: delivery holds it, the back turn and the report go.
+            assert delivery("show", **c.dark_states()) == ("hold", "report"), c.dark_states()
+            assert delivery("back", **c.dark_states()) == ("deliver", None)
+            given = c.inbox.take(("show", "back"))
+            c.dark_held = [entry for entry in given if entry[1][0] == "show"]
+            # The ledger joins the turn's answer and its sends, and the item stays open, marked.
+            ledger = journal.with_sends(None, journal.handsoff_ledger)
+            for words in (goal, "Asked A or B. I picked A", "send k-a", "landed", "send k-b", "failed (refused)",
+                          "mb-1, answered_by_rook", "(now open)"):
+                assert words in ledger, (words, ledger)
+            assert record.read("SELECT state FROM items WHERE id = 'mb-1'")[0][0] == "open"
+            # The back turn tells the morning report first, with the night's record read again.
+            lead, told, owed = await c.news_turn([], c.dark_ended)
+            assert lead.startswith("Hands-off mode ended.") and told.startswith("Your morning report"), (lead, told)
+            assert "Asked A or B. I picked A" in told and "Open in the mailbox now" in told, told
+            assert "morning report" in startup_turn(time.time(), "", owed=owed), "a restart's report carries it"
+            c.notices_heard(owed[3])
+            settled()
+            assert not c.morning_ids and not record.morning_owed() and not c.dark_held, c.morning_ids
+            assert [entry[1][0] for entry in c.inbox.entries()] == ["show"], c.inbox.entries()
+            c.inbox.take(("show",))
+            # A phone request is answered and leaves the mode on; a word at the desk ends it.
+            c.matt_turn, c.latest_turn, c.pending_turns = False, None, set()
+            await handsoff_on()
+            await c.submit("What time is it?", source="typed", client="phone")
+            phone_turn = c.latest_turn
+            assert c.handsoff() and "Hands-off mode goes on" in sent[-1] and phone_turn not in c.handsoff_turns
+            await stream(result("Half past two."))
+            await c.submit("Good morning.", source="spoken")
+            assert not c.handsoff() and "Hands-off mode ended just now" in sent[-1] and c.morning_ids, sent[-1]
+            await stream(result("Morning."))
+            settled()
+            c.notices_heard(list(c.morning_ids))
+            c.inbox.take(("back",))
+            # A key at the desk after the first minute ends it too.
+            await handsoff_on()
+            c.last_key = c.handsoff_key_from + 1
+            c.handsoff_tick()
+            assert not c.handsoff() and c.morning_ids, "a key at the desk ends it"
+            settled()
+            c.notices_heard(list(c.morning_ids))
+            c.inbox.take(("back",))
+            # The wake carries each thread's last send and the open items, and goes when the mode ends.
+            c.last_key = 0.0
+            await handsoff_on()
+            c.handsoff_wake_at = 0.0
+            c.handsoff_tick()
+            for _ in range(50):
+                await asyncio.sleep(0.01)
+                if c.inbox.entries():
+                    break
+            (_, (kind, wake)), = c.inbox.entries()
+            assert kind == "wake" and "Hands-off wake" in wake and "(id t-acme)" in wake, wake
+            assert "you last sent to it" in wake and "mb-1, question from thread t-acme" in wake, wake
+            c.dark["until"] = time.time() - 1
+            c.handsoff_tick()
+            assert [entry[1][0] for entry in c.inbox.entries()] == ["back"], c.inbox.entries()
+            settled()
+        finally:
+            c.journal_writes.shutdown(wait=True)
+            record.conn.close()
+
     asyncio.run(run())
     asyncio.run(held())
     asyncio.run(plugin_feed())
     asyncio.run(call_release())
+    asyncio.run(handsoff())
     print("Dark turn speech: all checks passed.")
 
 

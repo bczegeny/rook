@@ -290,9 +290,18 @@ relay.py dark on [--for DURATION | --until TIME]
 relay.py dark hold [--for DURATION | --until TIME]
                             Hold updates: every message is held as while dark, but the swarm, the screenshots and
                             the game watcher stay. Hold while dark, or dark while holding, switches to it.
-relay.py dark off           End dark or the hold now. Run by Rook's own turn, it prints the brief of the held
-                            messages, for that turn to tell. Otherwise they follow in one turn.
-relay.py dark status        Say whether Rook is dark or holds updates, since when, and until when.
+relay.py dark handsoff [--for DURATION | --until TIME] [--goal TEXT]
+                            Hands-off mode: dark, but Rook keeps ⟦his⟧ threads moving in silent turns by its
+                            own judgment, wakes every 30 minutes, and keeps a ledger. It ends at its end time,
+                            the next 08:00 without one, or at a key or a word at the desk. --goal keeps
+                            ⟦owner⟧'s words as said. Again while hands-off moves the end.
+relay.py dark off           End dark, the hold or hands-off mode now. Run by Rook's own turn, it prints the brief
+                            of the held messages, for that turn to tell. Otherwise they follow in one turn.
+relay.py dark status        Say whether Rook is dark, holds updates or is hands-off, since when, and until when.
+relay.py decisions [--night ID | --all]
+                            Print the hands-off ledger of the latest night, a named one, or all: each turn's
+                            answer, which is its record, each send with its outcome, and the mailbox items
+                            Rook answered, which stay open until ⟦owner⟧ closes them.
 relay.py call muted         ⟦Owner⟧ is muted on this call: updates and speech go on as if no call were on. It
                             covers the calls on now, ends when they end, and a new call holds updates again.
 relay.py call back          ⟦Owner⟧ is back on the mic: the call holds updates again.
@@ -1992,6 +2001,8 @@ def status_command(argv):
     roster = answer["threads"] if answer and answer.get("ok") else None
     held = ask_rook("held", wait=10)  # Its answer as it came: status_lines tells a list, a time-out and a refusal apart.
     utter(status_lines(data, items, roster, set(watch.load()), set(active_build_threads().values()), held, now))
+    if (dark := ask_rook("dark status", wait=5)) and dark.get("ok") and dark.get("dark"):
+        utter(dark_line(dark["dark"]))
     if roster is None:
         utter("The thread roster lives in the running Rook, so no thread status shows now.")
     import jobs
@@ -2323,10 +2334,28 @@ def timer_command(argv):
         print(f"Cancelled timer {timer['id']}" + (f" ({timer['label']})." if timer.get("label") else "."))
 
 
+def dark_line(dark):
+    """Whether Rook is dark, holds updates or is hands-off, since when and until when, as one or two sentences."""
+    if not dark:
+        return "Rook is not dark."
+    end = (f"until {time_of_day(dark['until'])}, in {span(max(0, dark['until'] - time.time()))}" if dark.get("until")
+           else f"until {OWNER} ends it")
+    if dark.get("mode") == "handsoff":
+        return (f"Rook is hands-off since {time_of_day(dark['since'])}, {end}. "
+                + (f"{OWNER_START}'s goal: {dark['goal']}" if dark.get("goal") else f"{OWNER_START} stated no goal."))
+    return ("Rook holds updates since " if dark.get("hold") else "Rook is dark since ") + f"{time_of_day(dark['since'])}, {end}."
+
+
 def dark_command(argv):
     command, args = (argv[0] if argv else ""), argv[1:]
-    if command in ("on", "hold"):
-        until = None
+    goal = None
+    if command == "handsoff" and "--goal" in args:  # The owner's words as said, uncut.
+        at = args.index("--goal")
+        goal, args = " ".join(args[at + 1:]).strip(), args[:at]
+        if not goal:
+            leave(f"Give the goal after --goal, in {OWNER}'s words.")
+    if command in ("on", "hold", "handsoff"):
+        until = clock_time(["08:00"])[0] if command == "handsoff" else None  # No end: the next morning.
         if args[:1] == ["--until"] and len(args) in (2, 3):
             until, _, rest = clock_time(args[1:])
             if rest:
@@ -2339,11 +2368,12 @@ def dark_command(argv):
             until = time.time() + seconds
         elif args:
             leave(f"Usage: relay.py dark {command} [--for DURATION | --until TIME]")
-        answer = ask_rook(f"dark {command}", json.dumps({"until": until}))
+        answer = ask_rook(f"dark {command}", json.dumps({"until": until, **({"goal": goal} if goal else {})}))
     elif command in ("off", "status") and not args:
         answer = ask_rook(f"dark {command}")
     else:
-        leave("Usage: relay.py dark on|hold [--for DURATION | --until TIME], dark off, or dark status")
+        leave("Usage: relay.py dark on|hold|handsoff [--for DURATION | --until TIME], dark handsoff ... --goal TEXT, "
+              "dark off, or dark status")
     if answer is None:
         leave(f"Rook is not running, so it cannot go dark: nothing answers at {INBOX}.")
     if not answer.get("ok"):
@@ -2355,7 +2385,13 @@ def dark_command(argv):
         return (f"until {time_of_day(dark['until'])}, "
                 f"in {span(max(0, dark['until'] - time.time()))}")
 
-    if command == "on":
+    if command == "handsoff":
+        utter(("Rook stays hands-off, now " if answer["extended"] else "Rook is hands-off ") + end(answer["dark"]) + ".")
+        mode = settings.permission_mode_in_force(read_settings()[0])[0]
+        if mode != "full":  # A plain fact, and no gate: the mode is the owner's.
+            utter(f"Rook's own agent runs in {mode} permission mode, so it may raise a permission card that nobody "
+                  f"can click while {OWNER} sleeps.")
+    elif command == "on":
         utter(("Rook stays dark, now " if answer["extended"] else "Rook is dark ") + end(answer["dark"]) + ".")
     elif command == "hold":
         utter(("Rook still holds updates, now " if answer["extended"] else "Rook holds updates ") + end(answer["dark"])
@@ -2363,15 +2399,26 @@ def dark_command(argv):
     elif command == "off":
         was = answer["was"]
         utter(("Rook was not dark." if not was else
+               f"Rook ended hands-off mode after {span(time.time() - was['since'])}. Its morning report follows."
+               if was.get("mode") == "handsoff" else
                f"Rook released the updates it held for {span(time.time() - was['since'])}." if was.get("hold") else
                f"Rook is back online after {span(time.time() - was['since'])} dark.")
               + (f"\n\n{answer['brief']}" if answer.get("brief") else ""))
     else:
-        dark = answer["dark"]
-        utter(("Rook holds updates since " if dark.get("hold") else "Rook is dark since ")
-              + f"{time_of_day(dark['since'])}, {end(dark)}." if dark else "Rook is not dark.")
+        utter(dark_line(answer["dark"]))
         if "held" in answer:  # What waits to be told, from Rook's own list. An older Rook does not say.
             utter(held_lines(answer, time.time()))
+
+
+def decisions_command(argv):
+    """Print the hands-off ledger from Rook's record: the latest night, a named one, or all."""
+    import journal
+    if argv not in ([], ["--all"]) and not (len(argv) == 2 and argv[0] == "--night"):
+        leave("Usage: relay.py decisions [--night ID | --all]")
+    text = record_send(journal.handsoff_ledger, argv[1] if argv[:1] == ["--night"] else None, argv == ["--all"])
+    if text is None:
+        leave("Rook's record cannot be read now.")
+    print(text)
 
 
 def call_command(argv):
@@ -3934,6 +3981,8 @@ def main():
         return daily_restart()
     if len(sys.argv) >= 2 and sys.argv[1] == "dark":
         return dark_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "decisions":
+        return decisions_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "call":
         return call_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "timer":

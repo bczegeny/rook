@@ -287,6 +287,18 @@ LINE_TABLES = (
 JOB_FIRES = ("CREATE TABLE IF NOT EXISTS job_fires (job TEXT NOT NULL, fire TEXT NOT NULL, at REAL NOT NULL, "
              "PRIMARY KEY (job, fire))")
 LINE_TABLES += (JOB_FIRES,)
+# Hands-off mode: one row per night, the turns that ran in it, and the mailbox items a hands-off turn sent to. An item
+# stays open: only the owner closes it, after the morning report. report_notice is the owed notice of the morning
+# report, written in the same transaction that ends the night. New tables only, so an older Rook ignores them.
+HANDSOFF_TABLES = (
+    "CREATE TABLE IF NOT EXISTS handsoff (id TEXT PRIMARY KEY, started REAL NOT NULL, until REAL NOT NULL, ended REAL, "
+    "goal TEXT NOT NULL, report_notice INTEGER)",
+    "CREATE TABLE IF NOT EXISTS handsoff_turns (handsoff_id TEXT NOT NULL, turn TEXT NOT NULL, at REAL NOT NULL, "
+    "PRIMARY KEY (handsoff_id, turn))",
+    "CREATE TABLE IF NOT EXISTS handsoff_items (handsoff_id TEXT NOT NULL, item_id TEXT NOT NULL, turn TEXT, "
+    "at REAL NOT NULL, PRIMARY KEY (handsoff_id, item_id))",
+)
+LINE_TABLES += HANDSOFF_TABLES
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
@@ -706,16 +718,26 @@ class Journal:
         notice = self.conn.execute("INSERT INTO notices (client, kind, text, at) VALUES (?, ?, ?, ?)",
                                    (self.client, kind, text, at)).lastrowid
         self.event("notice", {"id": notice, "kind": kind, "state": "owed"})
+        return notice
 
     def notice(self, kind, text, at=None):
         with self.lock, self.transaction():
             self.owed_notice(kind, text, time.time() if at is None else at)
 
     def notices(self, offered=False):
-        """The notices the owner is still owed, oldest first. offered limits them to those a turn already carried."""
-        return self.read("SELECT * FROM notices WHERE cleared IS NULL AND client = ?" + (" AND offered > 0" if offered
-                                                                                        else "") + " ORDER BY at, id",
-                         (self.client,))
+        """The notices the owner is still owed, oldest first. offered limits them to those a turn already carried. A
+        morning report reads its night's ledger again, so a turn that ran on past the end is in it too. The text
+        written at the end stays when the night's row is gone."""
+        with self.lock:
+            rows = [dict(row) for row in self.conn.execute(
+                "SELECT * FROM notices WHERE cleared IS NULL AND client = ?" + (" AND offered > 0" if offered else "")
+                + " ORDER BY at, id", (self.client,)).fetchall()]
+            for row in rows:
+                night = row["kind"] == "handsoff" and self.conn.execute(
+                    "SELECT id FROM handsoff WHERE report_notice = ?", (row["id"],)).fetchone()
+                if night:
+                    row["text"] = handsoff_ledger(self.conn, night["id"], morning=True)
+        return rows
 
     def offered(self, ids):
         for notice in ids:
@@ -833,6 +855,49 @@ class Journal:
 
     def mark_timer_call(self, timer_id):
         self.write("UPDATE timers SET called = 1 WHERE id = ?", (str(timer_id),))
+
+    def handsoff_start(self, night, started, until, goal):
+        """Open a hands-off night, or move the end of the open one. A new goal replaces the old one, and none keeps it."""
+        self.write("INSERT INTO handsoff (id, started, until, goal) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
+                   "until = excluded.until, goal = CASE excluded.goal WHEN '' THEN goal ELSE excluded.goal END",
+                   (night, started, until, goal))
+
+    def handsoff_turn(self, night, turn, at=None):
+        """A turn that started in the night's hands-off mode."""
+        self.write("INSERT OR IGNORE INTO handsoff_turns (handsoff_id, turn, at) VALUES (?, ?, ?)",
+                   (night, turn, time.time() if at is None else at))
+
+    def handsoff_items(self, night, turn, thread, at=None):
+        """Mark the open mailbox items of a thread that a hands-off turn sent to as answered by Rook. They stay open."""
+        self.write("INSERT OR IGNORE INTO handsoff_items (handsoff_id, item_id, turn, at) SELECT ?, id, ?, ? FROM items "
+                   "WHERE state = 'open' AND thread = ?", (night, turn, time.time() if at is None else at, thread))
+
+    def handsoff_end(self, night, now=None):
+        """End the night and owe the morning report, in one transaction, and return the notice's id. A night already
+        ended returns its notice again, so a retry after a lost answer writes no second report."""
+        now = time.time() if now is None else now
+        with self.lock, self.transaction():
+            row = self.conn.execute("SELECT report_notice FROM handsoff WHERE id = ?", (night,)).fetchone()
+            if row and row["report_notice"]:
+                return row["report_notice"]
+            self.conn.execute("UPDATE handsoff SET ended = coalesce(ended, ?) WHERE id = ?", (now, night))
+            notice = self.owed_notice("handsoff", handsoff_ledger(self.conn, night, morning=True), now)
+            self.conn.execute("UPDATE handsoff SET report_notice = ? WHERE id = ?", (notice, night))
+        return notice
+
+    def morning_owed(self):
+        """The ids of the morning reports the owner has not heard yet."""
+        return [row["id"] for row in self.read("SELECT id FROM notices WHERE cleared IS NULL AND client = ? AND "
+                                               "kind = 'handsoff'", (self.client,))]
+
+    def handsoff_facts(self):
+        """The open mailbox items, and when Rook last sent to each thread, for the hands-off wake."""
+        items = [dict(row) for row in self.read("SELECT id, kind, summary, machine, thread, created FROM items WHERE "
+                                                "state = 'open' ORDER BY created, id")]
+        sent = {(row["machine"], row["thread"]): row["at"] for row in self.read(
+            "SELECT machine, thread, max(at) AS at FROM sends WHERE client = ? AND thread IS NOT NULL GROUP BY machine, "
+            "thread", (self.client,))}
+        return {"items": items, "sent": sent}
 
     def load_repeats(self):
         """The active recurring timers, as dicts, by next due time."""
@@ -1188,6 +1253,59 @@ class Journal:
         """Replace the text of the cut notice from this time that no turn carried yet. Return whether one was."""
         return self.write("UPDATE notices SET text = ? WHERE client = ? AND kind = 'cut' AND at = ? AND offered = 0 "
                           "AND cleared IS NULL", (text, self.client, at)).rowcount > 0
+
+
+def handsoff_ledger(conn, night=None, every=False, morning=False):
+    """The hands-off ledger as text: the night's turns with Rook's answer, which is its record, and each send of each
+    turn with its outcome, which code supplies even when the answer gives no reason, then the mailbox items Rook sent
+    to. night names one night, else the latest; every gives them all. morning adds what still waits on the owner.
+    Text only: the record keeps no screenshot."""
+    def at(stamp):
+        return time.strftime("%a %d %b %H:%M", time.localtime(stamp))
+    conn.row_factory = sqlite3.Row  # relay.py's own connection reads rows by name too.
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handsoff'").fetchone():
+        return "Rook keeps no hands-off night yet."
+    nights = conn.execute("SELECT * FROM handsoff" + (" WHERE id = ?" if night else "") + " ORDER BY started" + (
+        "" if every or night else " DESC LIMIT 1"), (night,) if night else ()).fetchall()
+    if not nights:
+        return f"Rook keeps no hands-off night {night}." if night else "Rook keeps no hands-off night yet."
+    parts = []
+    for row in nights:
+        lines = [f"Hands-off night {row['id']}: from {at(row['started'])} until {at(row['until'])}, "
+                 + (f"ended {at(row['ended'])}." if row["ended"] else "still on."),
+                 "The owner's goal: " + (row["goal"] if row["goal"] else "none stated.")]
+        turns = conn.execute("SELECT t.turn, t.at, r.source, r.answer, r.state FROM handsoff_turns t LEFT JOIN requests "
+                             "r ON r.turn = t.turn WHERE t.handsoff_id = ? ORDER BY t.at, t.turn", (row["id"],)).fetchall()
+        tally = {}
+        lines.append(f"Turns Rook ran in it: {len(turns)}." if turns else "Rook ran no turn in it.")
+        for turn in turns:
+            lines.append(f"- {at(turn['at'])}, {turn['source'] or 'unrecorded'} turn. Rook's answer, its record: "
+                         + (turn["answer"] if turn["answer"] else f"none recorded ({turn['state'] or 'no request row'})."))
+            for send in conn.execute("SELECT * FROM sends WHERE turn = ? ORDER BY at, id", (turn["turn"],)).fetchall():
+                outcome = send["outcome"] or "not settled yet"
+                tally[outcome] = tally.get(outcome, 0) + 1
+                lines.append(f"  Send: {send['tool']} to thread {send['thread'] or 'none'}"
+                             + (f" ({send['project']})" if send["project"] else "")
+                             + (f" on {send['machine']}" if send["machine"] else "") + f" at {at(send['at'])}: {outcome}"
+                             + (f" ({send['result']})" if send["result"] and outcome != "landed" else "") + "."
+                             + (f" {send['description']}" if send["description"] else ""))
+        if tally:
+            lines.append("Sends: " + ", ".join(f"{count} {outcome}" for outcome, count in sorted(tally.items())) + ".")
+        items = conn.execute("SELECT h.item_id, h.at, i.kind, i.summary, i.state FROM handsoff_items h LEFT JOIN items i "
+                             "ON i.id = h.item_id WHERE h.handsoff_id = ? ORDER BY h.at, h.item_id", (row["id"],)).fetchall()
+        if items:
+            lines.append("Mailbox items Rook answered at night. Each stays open until the owner closes it:")
+            lines += [f"- {item['item_id']}, answered_by_rook at {at(item['at'])}: {item['kind'] or 'item'}, "
+                      f"{item['summary'] or 'no summary'} (now {item['state'] or 'gone'})." for item in items]
+        if morning:
+            waiting = conn.execute("SELECT id, kind, summary, detail FROM items WHERE state = 'open' ORDER BY created, id"
+                                   ).fetchall()
+            lines.append("Open in the mailbox now, waiting on the owner, permission requests among them:" if waiting
+                         else "Nothing is open in the mailbox now.")
+            lines += [f"- {item['id']}, {item['kind']}: {item['summary']}"
+                      + (f" {item['detail']}" if item["detail"] else "") for item in waiting]
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
 
 
 def card_event(key, turn, tool, summary):
