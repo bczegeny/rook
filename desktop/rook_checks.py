@@ -3784,7 +3784,7 @@ def check_agent():
                     return found, None if found is not None else "T3's state file could not be read", names, local_m
                 c.read_flights, c.log = read_flights, lambda event, **fields: rows_logged.append((event, fields))
                 # A Herdr agent saved as working before this start: no refresh has heard Herdr yet, so it never shows.
-                c.flights_view, c.flights_sent, heard[:] = "hover", None, []
+                c.flights_view, c.flights_sent, heard[:], c.launched = "hover", None, [], None  # Not the launches above.
                 c.roster = watch.Roster([{"orchestrator": "herdr", "machine": local_m, "id": "saved", "title": "saved",
                                           "status": "working", "scope": "herdr"}])
                 old_flight_seconds, globals()["FLIGHT_SECONDS"] = FLIGHT_SECONDS, 0.02
@@ -3810,6 +3810,26 @@ def check_agent():
                     assert [f["id"] for f in [m["flights"] for m in heard if "flights" in m][-1]] == [
                         f"{local_m}/t1", "herdr:saved"], heard[-1]
                     c.roster.herdr_seen.clear()
+                    # A launch on another machine: its planet shows once the result names its thread, before the
+                    # roster reads that machine, and lands when a read that began after the launch does not name it.
+                    c.show = lambda *args, **kwargs: None
+                    c.fan = {"turn": 1, "new": False, "rows": [{"id": "k-l", "name": "Far work", "outcome": "pending",
+                                                                "machine": "host-b", "model": "claude-opus-5-5"}]}
+                    c.fan_flight("k-l", "host-b/tl")
+
+                    def far():
+                        return next(f for f in [m["flights"] for m in heard if "flights" in m][-1] if f["id"] == "host-b/tl")
+                    await asyncio.sleep(0.06)
+                    assert (far()["state"], far()["model"], far()["machine"]) == ("working", "claude-opus-5-5", "host-b")
+                    c.roster.flights["host-b"] = (time.monotonic(), [])
+                    await asyncio.sleep(0.06)
+                    assert far()["state"] == "working", far()  # A read that began before the launch says nothing of it.
+                    c.roster.flights_begun["host-b"] = time.monotonic()
+                    await asyncio.sleep(0.06)
+                    assert far()["state"] == "landed" and not c.launched, (far(), c.launched)
+                    c.roster.flights.clear()
+                    c.roster.flights_begun.clear()
+                    del c.show
                     # The setting, on send_font's path: the overlay hears it, and off stops the reads.
                     settings_file = relay.settings.CONFIG
                     settings_file.parent.mkdir(parents=True, exist_ok=True)

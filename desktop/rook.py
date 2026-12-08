@@ -3092,6 +3092,7 @@ class Companion:
     debug_replay_on = False  # The debug_replay setting as the overlay last heard it.
     flights_view = "off"  # The flights_view setting, from send_font. Until then the flights task reads nothing.
     flights_sent = None  # The flights list the overlay last heard. None sends the next list, as after an overlay start.
+    launched = None  # {flight id: (monotonic time, flight)}: a launch's planet until its machine's own read names it.
     replay_rec = None  # The tape the running turn records into, until its answer comes.
     replay_armed = False
     replay_task = None  # The replay that plays now.
@@ -10327,6 +10328,8 @@ class Companion:
                "machine": watch.machine_for(args.get("environmentId"))}
         if isinstance(args.get("projectId"), str):
             row["project"] = args["projectId"][:60]
+        if tool == "t3_thread_launch" and isinstance(args.get("modelSelection"), dict):  # Its planet's kind (fan_flight).
+            row["agent"], row["model"] = args["modelSelection"].get("instanceId"), args["modelSelection"].get("model")
         if isinstance(thread, str) and thread and row["machine"]:
             row["flight"] = flight_id(row["machine"], thread)  # Its body, if one is born, comes out of this strand.
         self.fan["rows"].append(row)
@@ -10399,6 +10402,7 @@ class Companion:
                 flights = {}  # What ends while nothing shows never lands late as fresh news.
                 await self.flights_wake.wait()
             else:
+                begun = time.monotonic()
                 found, why, names, here = await asyncio.to_thread(self.read_flights, names)
                 if why != problem and why:
                     self.log("flights_unknown", machine=here, why=why)
@@ -10412,6 +10416,15 @@ class Companion:
                 rows = [row for key, row in self.roster.rows.items() if key[0] == "herdr" and (
                     key[1] in known or now - self.roster.touched.get(key, 0) < fresh)]
                 flights = flight_list(flights, t3, rows, known, names[1], here, now)
+                for fid, (at, flight) in list((self.launched or {}).items()):
+                    # A launch's planet is born with its send's burst, though another machine's threads are read only
+                    # each ROSTER_SECONDS. It holds until a read that began after the launch says whether it still runs.
+                    read = begun if flight["machine"] == here else self.roster.flights_begun.get(flight["machine"], -math.inf)
+                    if (flights.get(fid, {}).get("state") in ("working", "asking") or read > at
+                            or time.monotonic() - at > fresh):
+                        del self.launched[fid]
+                    else:
+                        flights[fid] = flight
                 shown = list(flights.values())
                 if shown != self.flights_sent and self.flights_view != "off" and overlay.returncode is None:
                     send(overlay, {"flights": shown})
@@ -10426,6 +10439,12 @@ class Companion:
         row = next((row for row in (self.fan or {}).get("rows", ()) if row["id"] == key), None)
         if row and not row.get("flight"):
             row["flight"] = flight
+            self.launched = {**(self.launched or {}), flight: (time.monotonic(), {
+                "id": flight, "name": row["name"], "agent": row.get("agent"), "model": row.get("model"),
+                "machine": flight.split("/", 1)[0], "state": "working", "since": int(time.time()), "finished": None,
+                "doing": row["name"], "children": []})}
+            if wake := getattr(self, "flights_wake", None):  # Its planet now, while the burst can still give it birth.
+                wake.set()
             if self.overlay and self.overlay.returncode is None:
                 self.show(None, send=[{"id": key, "outcome": row["outcome"], "flight": flight}])
 

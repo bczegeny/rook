@@ -1563,6 +1563,7 @@ class Roster:
         self.touched = {}  # key: when Rook's own tool call last changed it. A refresh begun before keeps it.
         # machine: (monotonic time, what t3_state.read gave there, or None) for each other machine, from its refresh.
         self.flights = {}
+        self.flights_begun = {}  # machine: monotonic time its last flights read there began.
         self.herdr_seen = {}  # machine: monotonic time its Herdr last answered a refresh. Gone while it does not.
 
     def _saved(self, puts, drops):
@@ -2263,6 +2264,7 @@ async def refresh_roster(roster, log, projects=None, local=True):
                 T3_STATE_SOURCE = await asyncio.to_thread(Path(t3_state.__file__).read_text)
             script += (f"; python3 -c {shlex.quote(T3_STATE_SOURCE)} 2>/dev/null; "
                        "printf '\\n##%s\\n' $?")
+        begun = time.monotonic()
         output, error = await output_of(on_quietly(machine, "sh", "-c", script), LIST_SECONDS)
         if error:
             log("roster_unreachable", machine=machine, error=error)
@@ -2277,6 +2279,7 @@ async def refresh_roster(roster, log, projects=None, local=True):
             if flights is None and roster.flights.get(machine, (0, []))[1] is not None:
                 log("flights_unknown", machine=machine, why=error or "no answer from t3_state there")
             roster.flights[machine] = (time.monotonic(), flights)
+            roster.flights_begun[machine] = begun
         if error and not sections:
             return
         fresh, done = {}, set()
