@@ -640,6 +640,25 @@ def skills_entries(rook_dir=None, shared_dirs=None, plugin_dirs=None, host_skill
     return entries
 
 
+def refresh_skills(wow=False):
+    """Render Rook's skills for a running agy again. Its copy stays a real folder: whether agy follows a linked skills
+    folder is not probed, so the new copy is rendered beside it and two renames swap them. A reader sees the old copy
+    or the new one, or for a moment none, and never one half built."""
+    plugin = HOME / "config/plugins/rook"
+    fresh, old = plugin / ".skills.new", plugin / ".skills.old"
+    for folder in (fresh, old):
+        shutil.rmtree(folder, ignore_errors=True)
+    try:
+        skills(fresh, wow=wow)
+    except BaseException:
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise
+    if (plugin / "skills").exists():
+        os.rename(plugin / "skills", old)
+    os.rename(fresh, plugin / "skills")
+    shutil.rmtree(old, ignore_errors=True)
+
+
 def build(wow=False):
     """Build HOME/config and return HOME, the folder for agy's --gemini-dir."""
     config = HOME / "config"

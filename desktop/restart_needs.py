@@ -1,4 +1,5 @@
-"""What a deploy needs, worked out from the code: nothing, a reload of a child Rook supervises, or a restart.
+"""What a deploy needs, worked out from the code: nothing, a turn note, a reload of a child Rook supervises, or a
+restart.
 
 relay.py needs FROM [TO] compares two commits, and relay.py needs --files PATH... takes the changed files. Each
 long-lived process is an entry file in PROCESSES. A process needs new code only when a module it loads changes in a
@@ -45,10 +46,17 @@ FILES = (
                                "install-shared installs it"),
     (("phone/*",), "nothing", "the phone server reads each app file from disk when a phone asks for it"),
     (("themes/*",), ("desktop/pack_player.py", "desktop/devs_pack.py"), "the modules that load theme packs keep them"),
-    (("skills/*", "plugin/*", "plugins/*"), "restart", "the agent gets its copy of the skills when it starts"),
-    (("prompts/*",), "restart", "Rook builds the prompt when the agent starts"),
+    # Each turn Rook compares the files that a turn note can replace with its agent's start, renders its skill copies
+    # again, and tells its agent what changed. The prompt's fixed parts, plugin activation and the tools stay restarts.
+    (("skills/*",), "note", "Rook renders its skill copies again and tells its agent with its next request"),
+    (("prompts/personality.md",), "note", "it is the starter of the owner's personality file, a change to which "
+                                          "reaches Rook as a note with its next request"),
+    (("prompts/memory-writer.md", "prompts/reflect.md"), "nothing", "each memory write and reflection reads it "
+                                                                     "afresh"),
+    (("plugin/*", "plugins/*"), "restart", "the agent gets its plugins, their commands and tools when it starts"),
+    (("prompts/*",), "restart", "Rook builds the prompt's fixed part, such as the house style, when the agent starts"),
 )
-STEPS = ("nothing", "reload overlay", "restart")  # Weakest first. A restart also starts a new overlay.
+STEPS = ("nothing", "note", "reload overlay", "restart")  # Weakest first. A restart also starts a new overlay.
 ALL = "all"  # A module whose every part counts as reached.
 
 
@@ -521,8 +529,19 @@ def check():
         assert step == expect and all(w in reason for w in words), (changed, step, reason)
         print(f"{', '.join(changed)}: {step}: {reason}")
 
-    # A skill alone: the agent copies skills when it starts.
-    case(["skills/delegate/SKILL.md"], base, "restart", ["agent gets its copy"])
+    # A skill or the personality starter alone: a turn note. The house style is a fixed input, and plugins and
+    # unknown prompt files need a restart. The memory writer and reflection prompts are read afresh at each use.
+    case(["skills/delegate/SKILL.md"], base, "note", ["skill copies again"])
+    case(["prompts/personality.md"], base, "note", ["personality"])
+    case(["prompts/house-style.md"], base, "restart", ["house style"])
+    case(["prompts/reflect.md", "prompts/memory-writer.md"], base, "nothing", ["afresh"])
+    case(["plugins/omarchy/plugin.json"], base, "restart", ["plugins"])
+    case(["plugin/.claude-plugin/plugin.json"], base, "restart", ["plugins"])
+    case(["prompts/new-thing.md"], base, "restart", ["fixed part"])
+    # Mixed: a note beats nothing, the overlay beats a note, and a restart beats all.
+    case(["docs/thin-clients.md", "skills/delegate/SKILL.md"], base, "note", ["skills/delegate/SKILL.md"])
+    case(["skills/delegate/SKILL.md", "themes/devs/manifest.json"], base, "reload overlay", ["themes"])
+    case(["skills/delegate/SKILL.md", "prompts/house-style.md"], base, "restart", ["house-style"])
     # relay.py alone, in a command only relay.py runs: nothing, since each command loads it fresh.
     case(["desktop/relay.py"], edit("desktop/relay.py", 'def timer_command(argv):\n',
                                     'def timer_command(argv):\n    argv = list(argv)\n'),

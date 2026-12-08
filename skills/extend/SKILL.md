@@ -9,4 +9,4 @@ description: "Add a new skill to Rook's own skills folder for ⟦owner⟧. Use w
 2. Write `SKILL.md` in it. Start with front matter that holds `name` and a one-line `description` that says when to use the skill.
 3. Keep the skill short and flat: a few plain steps, and no chain of reference files. Prefer a `relay.py` command to a new tool.
 4. Never write into Rook's own code folders. Ask before you change a skill that is already there.
-5. A new skill loads at the next restart, and you never restart yourself. Tell ⟦owner⟧ that it is saved and needs a restart.
+5. The skill is usable now, with no restart. Run `relay.py refresh`: your next request then carries a note with its path. To use it in this turn, read its `SKILL.md`. Tell ⟦owner⟧ that it is saved and ready.

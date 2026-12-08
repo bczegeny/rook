@@ -41,6 +41,7 @@ import time
 import tomllib
 
 import desk
+import harness
 from harness import Harness, bare_skill_names, image_type, plugin_user_skills, rook_skills_dir, skill_sources
 import plugin_loader
 import settings as rook_settings
@@ -372,6 +373,53 @@ def clear(home=None):
         shutil.rmtree(Path(target), ignore_errors=True)
 
 
+def write_skills(link, wow=False, plugin_skills=None, user_rook_skills=None, agents_dir=None, host_skills=None,
+                 user_home=None):
+    """Codex's skills folder: Rook's skills rendered for Codex, then links to the owner's own Rook skills, the active
+    user plugins' skills and the host skills they allow. Switched whole by harness.swap_folder, so relay.py refresh
+    can render it again, and link a new skill of the owner's, while Codex runs."""
+    real_home = user_codex_home() if user_home is None else Path(user_home)
+    agents = AGENTS if agents_dir is None else Path(agents_dir)
+
+    def fill(skills_dir):
+        render_skills(skills_dir, source=plugin_skills, wow=wow)
+        custom_dir = rook_skills_dir() if user_rook_skills is None else Path(user_rook_skills)
+        if custom_dir.is_dir():
+            try:
+                entries = sorted(custom_dir.iterdir())
+            except OSError:
+                entries = []
+            for entry in entries:
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+                if _has_surrogate(entry.name):
+                    print(f"codex: skipping custom skill with non-UTF-8 name: {os.fsencode(entry.name)!r}", file=sys.stderr)
+                    continue
+                dest = skills_dir / entry.name
+                if not dest.exists() and not dest.is_symlink():
+                    dest.symlink_to(entry)
+        for folder in plugin_user_skills():  # Active user plugins' skills, linked as the user's own are.
+            try:
+                entries = sorted(folder.iterdir())
+            except OSError as exc:  # The folder went away after discovery: skip it, as the Claude path does.
+                print(f"codex: skipping plugin skills in {folder}: {exc.strerror or exc!r}", file=sys.stderr)
+                continue
+            for entry in entries:
+                dest = skills_dir / entry.name
+                if (entry / "SKILL.md").is_file() and not dest.exists() and not dest.is_symlink():
+                    dest.symlink_to(entry)
+        allowed_host = tuple(dict.fromkeys(plugin_loader.host_skills_allow() if host_skills is None else host_skills))
+        for name in allowed_host:
+            if (agents / "skills" / name / "SKILL.md").is_file():
+                continue
+            for extra in (GEMINI_SKILLS / name, real_home / "skills" / name):
+                dest = skills_dir / name
+                if (extra / "SKILL.md").is_file() and not dest.exists() and not dest.is_symlink():
+                    dest.symlink_to(extra)
+                    break
+    return harness.swap_folder(link, fill)
+
+
 def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_skills=None,
                user_rook_skills=None, agents_dir=None, wow=None, host_skills=None):
     """Build Rook's private CODEX_HOME and return its Path.
@@ -405,43 +453,9 @@ def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_
 
     # Skills: render Rook's skills/ (plus wow/skills only with --wow), link ~/.config/rook/skills, and the
     # active plugins' allowed host skills.
-    skills_dir = target / "skills"
-    skills_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    render_skills(skills_dir, source=plugin_skills, wow=("wow" in (servers or {}) if wow is None else wow))
-    custom_dir = rook_skills_dir() if user_rook_skills is None else Path(user_rook_skills)
-    if custom_dir.is_dir():
-        try:
-            entries = sorted(custom_dir.iterdir())
-        except OSError:
-            entries = []
-        for entry in entries:
-            if entry.name.startswith(".") or not entry.is_dir():
-                continue
-            if _has_surrogate(entry.name):
-                print(f"codex: skipping custom skill with non-UTF-8 name: {os.fsencode(entry.name)!r}", file=sys.stderr)
-                continue
-            dest = skills_dir / entry.name
-            if not dest.exists() and not dest.is_symlink():
-                dest.symlink_to(entry)
-    for folder in plugin_user_skills():  # Active user plugins' skills, linked as the user's own are.
-        try:
-            entries = sorted(folder.iterdir())
-        except OSError as exc:  # The folder went away after discovery: skip it, as the Claude path does.
-            print(f"codex: skipping plugin skills in {folder}: {exc.strerror or exc!r}", file=sys.stderr)
-            continue
-        for entry in entries:
-            dest = skills_dir / entry.name
-            if (entry / "SKILL.md").is_file() and not dest.exists() and not dest.is_symlink():
-                dest.symlink_to(entry)
+    write_skills(target / "skills", wow=("wow" in (servers or {}) if wow is None else wow), plugin_skills=plugin_skills,
+                 user_rook_skills=user_rook_skills, agents_dir=agents_dir, host_skills=host_skills, user_home=real_home)
     allowed_host = tuple(dict.fromkeys(plugin_loader.host_skills_allow() if host_skills is None else host_skills))
-    for name in allowed_host:
-        if (agents / "skills" / name / "SKILL.md").is_file():
-            continue
-        for extra in (GEMINI_SKILLS / name, real_home / "skills" / name):
-            dest = skills_dir / name
-            if (extra / "SKILL.md").is_file() and not dest.exists() and not dest.is_symlink():
-                dest.symlink_to(extra)
-                break
 
     if mapping := PERMISSION_MODES.get(mode):
         cfg["sandbox_mode"] = mapping["sandbox"]
@@ -655,8 +669,14 @@ class Codex(Harness):
             clear(self.home)
         self.home = build_home(self.servers, denied=self.denied, mode=self.mode)
         self.rendered_skills = self.home / "skills"
+        self.wow = "wow" in self.servers
         return ["env", f"CODEX_HOME={self.home}", f"BROWSER={desk.false_exe()}",
                 "codex", "app-server", "--listen", "stdio://"]
+
+    def refresh_skills(self):
+        """Render Rook's skills for Codex again and link any new skill of the owner's, switched whole."""
+        if self.home is not None:
+            write_skills(self.home / "skills", wow=getattr(self, "wow", False))
 
     def setup(self, start, later, wow):
         """Return the setup turn text. Codex loads MCP tool catalogs at thread start."""

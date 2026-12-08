@@ -557,6 +557,10 @@ class Antigravity(Harness):
         super().__init__(model, effort)
         self.process, self.heard = None, 0
 
+    def refresh_skills(self):
+        if self.rendered_skills:
+            antigravity_home.refresh_skills(wow="wow" in getattr(self, "servers", {}))
+
     def ready(self):
         """None when agy is installed, else why not, in one sentence, which also goes to the journal. Rook starts no
         agy to check: each start unpacks about 1 GB. The real launch reports a missing sign-in itself, and Rook then

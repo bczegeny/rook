@@ -30,7 +30,8 @@
       "desktop/recall.py",
       "desktop/media.py",
       "desktop/usage.py",
-      "desktop/why.py"
+      "desktop/why.py",
+      "desktop/baseline.py"
     ],
     "platform": [
       "desktop/desk.py"

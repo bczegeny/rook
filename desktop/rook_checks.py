@@ -2434,7 +2434,7 @@ def check_agent():
                     assert "\nname: delegate\n" not in setup and "Test Owner's setup, front." not in setup, kind
                     assert "# Workspace\n\nMachine oak runs the dashboards project." in setup, kind
                     assert ("--- The rook:delegate skill, from " in setup) is (kind == "claude"), kind
-                    assert "skills are loaded below. Never load either again." in setup and \
+                    assert "skills are loaded below. Do not load either again unless a note says it changed." in setup and \
                         "--- End of the workspace skill" in setup.replace("rook-user:", ""), kind
                 workspace_md.unlink()
                 c, _, _ = await start_session("antigravity")
@@ -2497,7 +2497,8 @@ def check_agent():
                 c, _, _ = await start_session("claude")
                 setup = "\n".join(strings(c.check_setup))
                 assert "Machine � oak." in setup and setup.endswith("Then reply ready."), setup[-200:]
-                assert "The rook:delegate and rook-user:workspace skills are loaded below. Never load either again." in setup
+                assert ("The rook:delegate and rook-user:workspace skills are loaded below. Do not load either again unless a "
+                        "note says it changed.") in setup
                 # Claude Code gets the preloaded skills' allowed-tools, the grant a Skill load would give.
                 workspace_md.write_text("---\nname: workspace\nallowed-tools: Bash(t3 thread show *), Read(~/a, b.md)\n"
                                         "---\n\nBody.\n")
@@ -2507,6 +2508,113 @@ def check_agent():
                 assert "Bash(t3 environment list)" in grants and grants[-2:] == ["Bash(t3 thread show *)",
                                                                                  "Read(~/a, b.md)"], grants
                 workspace_md.unlink()
+                # B2a and item 2. The baseline is taken at launch, in memory and in the runtime folder, private. The
+                # fixed hash ignores the personality file, a replaceable input, and follows the harness, a fixed one.
+                personality_md = globals()["PERSONALITY"]  # This function makes the name global further down.
+                built_in = Path(folder) / "baseline-skills"
+                (built_in / "delegate").mkdir(parents=True)
+                (built_in / "delegate/SKILL.md").write_text("---\nname: delegate\ndescription: Hand work over.\n---\n\nOne.\n")
+                real_sources = harness.skill_sources
+                harness.skill_sources = lambda wow=False, plugin_skills=None: (built_in,)
+                kept_personality = personality_md.read_bytes() if personality_md.exists() else None
+                try:
+                    personality_md.write_text("Be brief.\n")
+                    c, _, written = await start_session("claude")
+                    saved = _desk.runtime_dir() / baseline.FILE
+                    assert baseline.load(saved) == c.baseline and saved.stat().st_mode & 0o777 == 0o600
+                    copy = c.harness.rendered_skills / "delegate/SKILL.md"
+                    assert c.harness.rendered_skills.is_symlink() and "One." in copy.read_text()
+                    assert c.baseline.files["skill:delegate"] == baseline.Input(
+                        str(copy), baseline.folder_digest(built_in / "delegate"), "Hand work over."), c.baseline.files
+                    assert c.baseline.files["personality"].path == str(personality_md)
+                    personality_md.write_text("Be warm.\n")
+                    other, _, _ = await start_session("claude")
+                    assert other.baseline.fixed_hash == c.baseline.fixed_hash
+                    assert other.baseline.files["personality"].digest != c.baseline.files["personality"].digest
+                    assert (await start_session("codex"))[0].baseline.fixed_hash != c.baseline.fixed_hash
+
+                    def baseline_turn():
+                        c.pending_turns.clear()  # A new turn, never a steer.
+                        return c.submit("Hello.", "Images: none.", source="spoken")
+
+                    def baseline_words():
+                        return written[-1]["message"]["content"][-1]["text"]
+                    # One new turn carries a note for each change: a changed built-in skill names its rendered copy,
+                    # rendered again, and says the preloaded copy is stale; a new skill and a changed file too.
+                    personality_md.write_text("Be dry.\n")
+                    workspace_md.write_text("---\nname: workspace\ndescription: The machines.\n---\n\nBody.\n")
+                    (built_in / "delegate/SKILL.md").write_text("---\nname: delegate\ndescription: Hand work over.\n"
+                                                                "---\n\nTwo.\n")
+                    await baseline_turn()
+                    sent_words = baseline_words()
+                    assert "Notes for you, not from" in sent_words, sent_words
+                    assert (f'Your built-in skill "delegate" changed, at {copy}. It replaces what your prompt holds from '
+                            "that file. It says: Hand work over. The copy loaded in your setup turn is stale") in sent_words
+                    assert "Two." in copy.read_text() and "Two." not in sent_words  # Rendered again; no body sent.
+                    assert f'Your skill "workspace" is new, at {workspace_md}. It says: The machines.' in sent_words
+                    assert f"Your personality notes changed, at {personality_md}." in sent_words
+                    assert baseline.load(saved) == c.baseline  # Moved on, in the runtime folder too.
+                    await baseline_turn()
+                    assert "Notes for you, not from" not in baseline_words()  # Each change is told once.
+                    # A steered turn leaves a note for the next new turn.
+                    personality_md.write_text("Be plain.\n")
+                    c.pending_turns.add("running")
+                    await c.submit("Also this.", "Images: none.", source="spoken")
+                    assert "personality notes changed" not in baseline_words()
+                    await baseline_turn()
+                    assert f"Your personality notes changed, at {personality_md}." in baseline_words()
+                    # A changed preloaded owner skill is stale too. A removed one is gone and must not be used.
+                    workspace_md.write_text("---\nname: workspace\ndescription: The machines.\n---\n\nMore.\n")
+                    await baseline_turn()
+                    assert "The copy loaded in your setup turn is stale" in baseline_words() and "More." not in baseline_words()
+                    shutil.rmtree(workspace_md.parent)
+                    personality_md.unlink()
+                    await baseline_turn()
+                    assert f'{workspace_md} is gone. It held your skill "workspace". Do not use it' in baseline_words(), baseline_words()
+                    assert f"{personality_md} is gone. It held your personality notes." in baseline_words()
+                    # relay.py refresh renders the copies again and owes the notes to the next new turn.
+                    (built_in / "fresh").mkdir()
+                    (built_in / "fresh/SKILL.md").write_text("---\nname: fresh\ndescription: Something new.\n---\n\nX.\n")
+                    answer = c.refresh_request()
+                    assert answer["ok"] and answer["changes"] == ["added skill:fresh"], answer
+                    assert (c.harness.rendered_skills / "fresh/SKILL.md").is_file()
+                    await baseline_turn()
+                    assert f'Your built-in skill "fresh" is new, at {c.harness.rendered_skills / "fresh/SKILL.md"}' in baseline_words()
+                    assert c.refresh_request()["changes"] == []
+                finally:
+                    harness.skill_sources = real_sources
+                    if kept_personality is None:
+                        personality_md.unlink(missing_ok=True)
+                    else:
+                        personality_md.write_bytes(kept_personality)
+                    shutil.rmtree(built_in)
+                # Each other agent renders its copies again on refresh. Codex links a new skill of the owner's too.
+                fresh_md = harness.rook_skills_dir() / "fresh-own/SKILL.md"
+                for kind in ("codex", "pi", "antigravity"):
+                    c, _, _ = await start_session(kind)
+                    fresh_md.parent.mkdir(parents=True, exist_ok=True)
+                    fresh_md.write_text("---\nname: fresh-own\ndescription: Mine.\n---\n\nX.\n")
+                    c.harness.refresh_skills()
+                    assert (c.harness.rendered_skills / "delegate/SKILL.md").is_file(), kind
+                    assert (kind == "codex") is (c.harness.rendered_skills / "fresh-own").is_symlink(), kind
+                    shutil.rmtree(fresh_md.parent)
+                # The swap: each render goes to a new numbered folder and one rename switches the link. An older
+                # Rook's real folder goes at the first switch, the previous copy stays, and a failed render changes
+                # nothing.
+                link = Path(folder) / "swap/skills"
+                link.mkdir(parents=True)
+                (link / "old.md").write_text("old")
+                for n in (1, 2, 3):
+                    harness.swap_folder(link, lambda made, n=n: (made / "a.md").write_text(str(n)))
+                    assert link.is_symlink() and (link / "a.md").read_text() == str(n)
+                assert sorted(path.name for path in link.parent.iterdir()) == ["skills", "skills.2", "skills.3"]
+                try:
+                    harness.swap_folder(link, lambda made: (made / "a.md").write_text("half") and 1 / 0)
+                except ZeroDivisionError:
+                    pass
+                assert os.readlink(link) == "skills.3" and (link / "a.md").read_text() == "3"
+                assert sorted(path.name for path in link.parent.iterdir()) == ["skills", "skills.2", "skills.3"]
+                shutil.rmtree(link.parent)
                 # A screenshot the agent already has, the same frame, is left out of the turn. A changed frame goes,
                 # and so does the first one of a new session. Any other image becomes the last one.
                 c, _, written = await start_session("claude")
