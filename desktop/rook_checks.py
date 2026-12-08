@@ -6289,6 +6289,24 @@ def check_mailbox():
     long = checkin_line([{**base, "id": "r2", "detail": "word " * 400 + "end"}], 0, 60)
     assert "Detail: " + "word " * 400 + "end" in long and "has the rest" not in long, long
     assert "Detail:" not in checkin_line([{**base, "id": "r3", "detail": ""}], 0, 60)
+    def shows_checkin(text):  # A check-in line opens with one of these heads.
+        return "Still waiting for " in text or "New for " in text
+    # An item the owner never heard reads as new, never as still waiting; a heard one reads as still waiting.
+    fresh = {"kind": "review", "state": "open", "created": 0, "checkin_count": 0, "asked_at": None,
+             "summary": "Merge the docs?", "id": "f1", "detail": ""}
+    heard = {**fresh, "id": "h1", "summary": "Book the dentist.", "checkin_count": 1}
+    asked = {**fresh, "id": "a1", "summary": "Pick the venue?", "asked_at": 30}
+    line = checkin_line([fresh], 0, 3600)
+    assert line.startswith(relay.settings.render(f"New for {OWNER}: ")) and "these still wait" not in line, line
+    line = checkin_line([heard, asked], 0, 3600)
+    assert line.startswith(relay.settings.render(f"Still waiting for {OWNER}: ")) and "new, not mentioned" not in line
+    assert "Book the dentist. (a reminder: it has waited 1h) [id h1]" in line and "these still wait" in line, line
+    line = checkin_line([heard, fresh], 0, 3600)
+    assert line.startswith(relay.settings.render(f"Still waiting for {OWNER}: ")), line
+    assert "Merge the docs? (new, not mentioned yet) [id f1]" in line and "dentist. (new" not in line, line
+    assert "this still waits on" not in nudge_text(fresh, 0) and "not heard about it yet" in nudge_text(fresh, 0)
+    assert all("this still waits on" in nudge_text(item, 0) and "not heard" not in nudge_text(item, 0)
+               for item in (heard, asked))
     # The list in every turn: every open and later item whole, with its kind, thread and marks, and one line when none.
     render = relay.settings.render
     row = {"state": "open", "created": 0, "asked_at": None, "pr": None, "project": None, "request": None}
@@ -6666,6 +6684,8 @@ def check_mailbox():
         # An old finish is dropped. An agent that still waits is never too old, and its batch never offers PASS.
         assert "t-p1" in sent[-1] and "t-p2" in sent[-1] and '"t-old"' in sent[-1] and "t-oldf" not in sent[-1], sent[-1]
         assert "PASS" not in sent[-1], sent[-1]
+        # A fresh read confirmed them open, and the owner hears them now for the first time: new, never still waiting.
+        assert "has not heard these messages yet" in sent[-1] and "still waits on" not in sent[-1], sent[-1]
         await agent(result("PASS"))
         await hear()
         for tid in ("t-p1", "t-p2", "t-old"):
@@ -6839,7 +6859,7 @@ def check_mailbox():
             tick(150)
         for minute in range(0, 30, 3):
             await sam(f"A tangent at minute {minute}.")
-        checkins = [text for text in sent if relay.settings.render(f"Still waiting for {OWNER}") in text]
+        checkins = [text for text in sent if shows_checkin(text)]
         assert not checkins and not any("blue logo" in text for text in sent), checkins  # Silent on the owner's turns.
         mailbox.focus_set([("oak", "t-main")], topic="the website")
         await sam("Let's stay on the website.")
@@ -6891,7 +6911,7 @@ def check_mailbox():
         c = companion()  # A restart: the unchanged backlog is not offered again.
         for minute in range(0, 15, 3):
             await sam(f"After the restart, minute {minute}.")
-        assert not [text for text in sent if relay.settings.render(f"Still waiting for {OWNER}") in text]
+        assert not [text for text in sent if shows_checkin(text)]
         # A permission "answered" by a spoken yes: nothing approves it, and the mailbox refuses an answer.
         thread("t-perm", count=1)
         c.watcher.add("t-perm", "oak", "t-perm", 1, "started")
@@ -6964,7 +6984,7 @@ def check_mailbox():
         assert all(relay.settings.render(f"The mailbox could not be read just now, so this turn has no list of what "
                                          f"waits on {OWNER}.") in text for text in whole[-2:]), whole[-2:]
         assert err.getvalue().count("the mailbox failed") == 1, err.getvalue()
-        assert "Still waiting" not in sent[0] and "focus" not in sent[0]
+        assert not shows_checkin(sent[0]) and "focus" not in sent[0]
         # The tell waited past a minute, so it goes as a batch of one, as on main, with nothing from the mailbox.
         assert sent[1].startswith(relay.settings.render(LABELS["batch"]) + "\nLocal time: ") and sent[1].count("\n") == 8, sent[1]
         assert sent[1].endswith("\nA decision is needed: Merge it?\nAll done.\nDecision needed: Merge it?"), sent[1]
@@ -7026,17 +7046,17 @@ def check_mailbox():
         # Things to look at ride on the owner's turns, each on its own schedule. A wait on the owner never does.
         mailbox.observe("review", "Renew the passport.", machine="oak", thread="t-p1", run="r1")
         mailbox.observe("decision", "Pick the venue?", machine="oak", thread="t-p3", run="r1")
-        assert "Still waiting" not in await turn_at(14)
+        assert not shows_checkin(await turn_at(14))
         line = await turn_at(15)
         assert "Renew the passport." in line and "a reminder" not in line and "more wait" not in line, line
         assert "Pick the venue?" not in line, line
         clock[0] = start + 18 * 60
         mailbox.observe("review", "Book the dentist.", machine="oak", thread="t-p2", run="r1")
-        assert "Still waiting" not in await turn_at(32)
+        assert not shows_checkin(await turn_at(32))
         line = await turn_at(33)  # No gap after the passport's mention holds the dentist back.
         assert "Book the dentist." in line and "Renew the passport." not in line and "1 more waits" in line, line
         c = companion()  # A restart in the middle of the ladder.
-        assert "Still waiting" not in await turn_at(74)
+        assert not shows_checkin(await turn_at(74))
         line = await turn_at(76)
         assert "Renew the passport. (a reminder: it has waited 1h)" in line and "Book the dentist." not in line, line
         line = await turn_at(110)
@@ -7468,7 +7488,7 @@ def check_mailbox():
         closed = mailbox.get(rem_done["id"])
         assert closed["state"] == "done" and closed["resolution"] == relay.settings.render(f"told {mailbox.OWNER}"), closed
         later_line = await say_at(90, "Anything else?")
-        assert "Still waiting" not in later_line and "Reply to Connor" not in later_line, later_line
+        assert not shows_checkin(later_line) and "Reply to Connor" not in later_line, later_line
 
         # 17b. Reminder in a cut turn, a silenced turn, or a PASS turn stays open; once spoken later, it closes.
         clock[0] = start + 120 * 60
@@ -7492,7 +7512,7 @@ def check_mailbox():
         rem_dark = mailbox.observe("reminder", "Water the plants.")
         c.dark = {"since": clock[0], "until": None}
         dark_line = await say_at(2060, "What time is it?")
-        assert "Water the plants." not in dark_line and "Still waiting" not in dark_line, dark_line
+        assert "Water the plants." not in dark_line and not shows_checkin(dark_line), dark_line
         assert mailbox.get(rem_dark["id"])["state"] == "open"
         c.dark = None
         after_dark = await say_at(2095, "Back online.")
