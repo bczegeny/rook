@@ -33,8 +33,9 @@ from uuid import uuid4
 import wave
 
 import start_limit  # Before Rook's own modules: on a Mac, a start that dies, even on an import error, counts.
-if __name__ == "__main__" and not sys.argv[1:2] or __name__ == "__main__" and not sys.argv[1].startswith("--check"):
-    start_limit.install()  # A real start, not a self-check. It does nothing on Linux.
+if __name__ == "__main__" and not sys.argv[1:2] or __name__ == "__main__" and not sys.argv[1].startswith(("--check",
+                                                                                                         "--probe")):
+    start_limit.install()  # A real start, not a self-check or a deploy's probe. It does nothing on Linux.
 
 if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1].startswith("--check"):
     import desk as _desk
@@ -3073,6 +3074,10 @@ class Companion:
         self.turn_sent_quotes = {}  # turn -> quote -> {targets, projects, logged_cross}, for passive bleed logging.
         self.pending_quote_calls = {}  # tool_use id -> issuing turn id, resolved when tool_result confirms the send.
         self.overlay_reload = None  # A future while relay.py reload overlay waits for the new overlay.
+        # relay.py deploy waits for the ready verb: the lock, the databases, the socket, the voice and the agent's
+        # launch are done. Whether the agent answers is health, not readiness. main() fills in the attempt and commit.
+        self.ready = False
+        self.deploy_attempt = self.started_commit = None
         self.viewing = None  # (path, title) of the file the viewer shows, opened again in a reloaded overlay.
         self.reload_lock = asyncio.Lock()  # One overlay reload at a time.
         self.state_at = 0.0  # When the overlay's state last changed, on the monotonic clock.
@@ -6570,6 +6575,9 @@ class Companion:
                     + (["scene"] if self.scene_showing() else [])}
         if verb == "restart":
             return self.restart_request(arg.strip(), body)
+        if verb == "ready":  # relay.py deploy: whether this start is done, for which deploy attempt and commit.
+            return {"ok": True, "ready": bool(self.ready and (self.phone_task is None or self.phone_task.done())),
+                    "attempt": self.deploy_attempt, "commit": self.started_commit, "pid": os.getpid()}
         if verb == "show":
             return await self.show_request(body)
         if verb == "reload" and arg.strip() == "overlay":
@@ -10986,6 +10994,7 @@ class Companion:
         ):
             self.keep("desktop start", lambda: self.watch_desktop_start(start_state), optional=True)
         self.log("service_started", agent=self.agent_name, model=self.harness.model, effort=self.harness.effort)
+        self.ready = True
         print(f"Rook is ready. {hint}", flush=True)
         if _desk.IS_MAC:
             start_limit.cleared()  # A good start: the failed ones before it no longer count.
@@ -11076,6 +11085,69 @@ class Companion:
         return task
 
 
+def probe():
+    """rook.py --probe, as relay.py deploy runs it from a scratch export of the candidate commit: whether this build
+    can start. Running this file imported Rook's own modules. It compiles every module, imports the overlay and the
+    speech worker in the Python that runs each, reads the settings and the prompt's files, and refuses a mailbox
+    schema version that differs from the file on disk. It takes no lock, opens no socket, reads no key, starts no
+    agent, plays no sound and opens no window. The prompt itself is built in launch_agent, beside the agent's start,
+    so the probe renders the files and settings it reads. Return 0, or 1 with each problem on stderr."""
+    import restart_needs
+    problems = []
+    # What this process imported has compiled already. A *_checks.py file runs only under a --check flag.
+    loaded = {str(Path(module.__file__).resolve()) for module in list(sys.modules.values())
+              if getattr(module, "__file__", None)}
+    for path, source in restart_needs.local_modules(ROOT).items():
+        if path.endswith("_checks.py") or str((ROOT / path).resolve()) in loaded:
+            continue
+        try:
+            compile(source, path, "exec")
+        except SyntaxError as error:
+            problems.append(f"{path} does not parse at line {error.lineno}: {error.msg}")
+    # The tool servers run under uv with their own packages, so compiling them is all a probe can do.
+    pythons = {"desktop/overlay.py": _desk.python_exe() if _desk.IS_LINUX else None,
+               "desktop/speech.py": relay.voice_python(DATA.parent)}
+    quiet = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}
+    for entry, label, _ in restart_needs.PROCESSES:
+        if not (python := pythons.get(entry)) or not (ROOT / entry).is_file():
+            continue
+        try:
+            done = subprocess.run([str(python), "-c", "import sys; sys.path.insert(0, sys.argv[1]); import "
+                                   + Path(entry).stem, str(ROOT / "desktop")], capture_output=True, text=True,
+                                  timeout=60, env=quiet, stdin=subprocess.DEVNULL, cwd=ROOT)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            problems.append(f"{label} could not be imported: {error}")
+            continue
+        if done.returncode:
+            problems.append(f"{label} does not import: {(done.stderr.strip().splitlines() or ['no output'])[-1]}")
+    try:
+        relay.read_settings()
+        relay.settings.render((ROOT / "prompts/house-style.md").read_text())
+        if PERSONALITY.exists():
+            upgrade_starter_personality(PERSONALITY.read_text(errors="replace"))
+        read_preferences()
+        speech.sense_section("small")
+    except Exception as error:  # Any failure here would stop the agent's launch.
+        problems.append(f"the prompt's parts do not render: {error!r}")
+    if mailbox.MAILBOX.is_file():
+        try:
+            conn = sqlite3.connect(f"{Path(mailbox.MAILBOX).resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+            try:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+            finally:
+                conn.close()
+        except sqlite3.Error:  # A file in WAL mode with no -shm beside it: the version is in the header, bytes 60-63.
+            with open(mailbox.MAILBOX, "rb") as db:
+                version = int.from_bytes(db.read(64)[60:64], "big")
+        if version != mailbox.SCHEMA_VERSION:
+            problems.append(f"the mailbox on disk is schema version {version} and this build is version "
+                            f"{mailbox.SCHEMA_VERSION}. A deploy never changes a schema version, so the build before "
+                            "it can still start after a rollback")
+    for problem in problems:
+        print(f"probe: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
 def main():
     if sys.argv[1:2] and sys.argv[1].startswith("--check"):
         # The self-checks live in rook_checks.py, run in this module's namespace to see and change its globals.
@@ -11083,6 +11155,8 @@ def main():
         exec(compile(checks.read_bytes(), str(checks), "exec"), globals())
         if (ran := run_check()) is not NotImplemented:
             return ran
+    if sys.argv[1:] == ["--probe"]:
+        sys.exit(probe())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key", default="",
                         help="Press this key to start talking, and again to send. An empty value means none.")
@@ -11124,7 +11198,11 @@ def main():
         print("Rook is already running.", flush=True)
         return
     import restart_needs  # The commit this start runs, beside the lock, so relay.py needs knows FROM.
-    restart_needs.record_start()
+    started_commit = restart_needs.record_start()
+    try:  # The deploy attempt that started this Rook, if any, for the ready verb. relay.py deploy writes it first.
+        deploy_attempt = json.loads((DATA / "deploy.json").read_text()).get("attempt")
+    except (OSError, ValueError, AttributeError):
+        deploy_attempt = None
     try:  # A broken settings file reads as empty everywhere, so say once why the owner's settings are not in force.
         relay.settings.read_settings(strict=True)
     except (OSError, ValueError) as error:
@@ -11133,6 +11211,7 @@ def main():
 
     async def run():
         companion = Companion(args)
+        companion.started_commit, companion.deploy_attempt = started_commit, deploy_attempt
         try:
             await companion.run()
         except BaseException:  # A start that failed: end the children while the loop runs, so no transport is left.

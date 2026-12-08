@@ -31,7 +31,8 @@
       "desktop/media.py",
       "desktop/usage.py",
       "desktop/why.py",
-      "desktop/baseline.py"
+      "desktop/baseline.py",
+      "desktop/deploy.py"
     ],
     "platform": [
       "desktop/desk.py"

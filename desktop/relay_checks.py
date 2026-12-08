@@ -3253,7 +3253,127 @@ def check():
         ast.parse = real_parse
         OVERLAY = settings.OVERLAY = real_overlay
         _LIGHT_DUSTS_CACHE = settings._LIGHT_DUSTS_CACHE = real_cache
+    check_deploy()
     print("Relay cache and handoff: all checks passed. relay-settings runs check_settings() on its own.")
+
+
+def check_deploy():
+    """relay.py deploy on a scratch checkout, with stand-ins for Rook: a candidate that fails the probe, one whose
+    change needs a note, one that restarts and answers ready, and one that never does, which the real recovery tool
+    rolls back once. The probe of a real tree, schema check included, is rook-start's."""
+    from dataclasses import replace
+    import deploy
+    import fcntl
+    import tempfile
+    import threading
+    with tempfile.TemporaryDirectory(prefix="rook-deploy-") as folder:
+        base = Path(folder)
+        repo, data = base / "live", base / "data"
+        record, lock, recover, note, log = (data / "deploy.json", data / "deploy.lock", data / "recover.py",
+                                            base / "run/rook-restart-note", base / "start.log")
+        log.write_text("".join(f"line {n}\n" for n in range(30)) + "ImportError: the failed start\n")
+
+        def git_out(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True,
+                                  env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout.strip()
+
+        def commit(files):
+            for name, text in files.items():
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text(text)
+            git_out("add", "-A")
+            git_out("-c", "user.name=Test Owner", "-c", "user.email=owner@example.invalid", "commit", "-qm", "c")
+            return git_out("rev-parse", "HEAD")
+
+        repo.mkdir()
+        git_out("init", "-q")
+        good = "import sys\nsys.setrecursionlimit(1000 + {})\nif sys.argv[1:] == ['--probe']:\n    sys.exit(0)\n"
+        c0 = commit({"desktop/rook.py": good.format(0), "skills/demo/SKILL.md": "v1\n",
+                     deploy.RECOVER: (ROOT / deploy.RECOVER).read_text()})
+        git_out("checkout", "-q", "--detach", c0)
+        rook = {"ready": None, "good": True}
+        calls = []
+
+        def ask(command, body="", wait=300):
+            calls.append(command)
+            return rook["ready"] if command == "ready" else {"ok": True} if command == "refresh" else None
+
+        def restart(reason):  # A new Rook reads the attempt from the record as it starts, as main() does.
+            calls.append("restart")
+            if rook.get("refused"):
+                sys.exit("Rook did not grant the restart in time.")
+            if rook["good"]:
+                rook["ready"] = {"ok": True, "ready": True, "attempt": json.loads(record.read_text())["attempt"],
+                                 "commit": git_out("rev-parse", "HEAD"), "pid": 1}
+
+        steps = deploy.Steps(ask, restart, lambda reason: calls.append("reload"))
+        said = []
+
+        def run(commit_id, **options):
+            said.clear()
+            calls.clear()
+            return deploy.run(commit_id, repo, steps, python=sys.executable, ready_seconds=1, record_path=record,
+                              lock=lock, recover=recover, say=said.append,
+                              recover_args=("--note", str(note), "--log", str(log), "--no-service"), **options)
+
+        # 1. A candidate that does not parse fails the probe: nothing moves, no record, Rook untouched.
+        bad = commit({"desktop/rook.py": "def broken(:\n"})
+        git_out("checkout", "-q", "--detach", c0)
+        assert run(bad) == 1 and git_out("rev-parse", "HEAD") == c0 and not record.exists() and not calls, said
+        assert "nothing moved" in said[-1] and "SyntaxError" in said[-1], said
+        # 2. A skill change needs a note: the checkout moves, Rook refreshes, no restart. The recovery tool syncs.
+        git_out("checkout", "-q", "--detach", c0)
+        c1 = commit({"skills/demo/SKILL.md": "v2\n"})
+        git_out("checkout", "-q", "--detach", c0)
+        assert run(c1) == 0, said
+        assert git_out("rev-parse", "HEAD") == c1 and calls == ["refresh"], calls
+        assert deploy.read_record(record).state == "ready"
+        assert recover.read_text() == (ROOT / deploy.RECOVER).read_text()
+        assert record.stat().st_mode & 0o777 == 0o600
+        # 3. Rook's own code changed: a restart, and the new Rook answers ready with this attempt and commit.
+        c2 = commit({"desktop/rook.py": good.format(2)})
+        git_out("checkout", "-q", "--detach", c1)
+        assert run(c2) == 0 and "restart" in calls, (said, calls)
+        assert git_out("rev-parse", "HEAD") == c2 and deploy.read_record(record).state == "ready"
+        # 4. A candidate that never answers ready: the real recovery tool puts c2 back, leaves the note, once.
+        c3 = commit({"desktop/rook.py": good.format(3)})
+        git_out("checkout", "-q", "--detach", c2)
+        rook["good"] = False
+        assert run(c3) == 1 and "did not answer ready" in "\n".join(said), said
+        after = deploy.read_record(record)
+        assert git_out("rev-parse", "HEAD") == c2 and after.state == "rolled_back" and after.rolled_back, after
+        text = note.read_text()
+        assert c3[:7] in text and c2[:7] in text and "ImportError: the failed start" in text and "line 9\n" not in text
+        again = [sys.executable, str(recover), "--record", str(record), "--lock", str(lock), "--note", str(note),
+                 "--log", str(log), "--no-service"]
+        done = subprocess.run(again, capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0 and "handled" in done.stdout, done  # The hook that waited: no notice needed.
+        assert note.read_text() == text and deploy.read_record(record) == after and git_out("rev-parse", "HEAD") == c2
+        deploy.write_record(replace(after, at=after.at - 1000), record)
+        assert subprocess.run(again, capture_output=True, timeout=30).returncode == 2 and note.read_text() == text
+        # 5. A record left unfinished while Rook is not ready stops the next deploy until it is rolled back.
+        deploy.write_record(replace(after, state="started", rolled_back=False), record)
+        rook["ready"] = {"ok": True, "ready": False}
+        assert run(c3) == 1 and "did not finish" in said[-1] and git_out("rev-parse", "HEAD") == c2, said
+        # 6. One deploy at a time: a second one waits for the lock.
+        deploy.write_record(after, record)
+        rook.update(good=True)
+        finished = []
+        with open(lock, "a") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            waiter = threading.Thread(target=lambda: finished.append(run(c3)))
+            waiter.start()
+            time.sleep(0.3)
+            assert not finished
+        waiter.join(10)
+        assert finished == [0] and git_out("rev-parse", "HEAD") == c3, said
+        # 7. A restart that never happened, such as one whose wait ran out: the checkout moves back, once.
+        c4 = commit({"desktop/rook.py": good.format(4)})
+        git_out("checkout", "-q", "--detach", c3)
+        rook["refused"] = True
+        assert run(c4) == 1 and "did not grant" in "\n".join(said), said
+        assert git_out("rev-parse", "HEAD") == c3 and deploy.read_record(record).state == "rolled_back"
+    print("Relay deploy: all checks passed.")
 
 
 def check_memory():

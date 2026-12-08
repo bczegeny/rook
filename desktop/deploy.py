@@ -1,0 +1,341 @@
+"""relay.py deploy COMMIT: the one way to put a new build of Rook live.
+
+Under one lock, one deploy at a time, it:
+1. exports COMMIT to a private scratch folder and runs rook.py --probe from it with Rook's own Python. On a failure
+   nothing moves, the running Rook goes on, and the caller gets the reason;
+2. writes the deploy record, outside the checkout, so a broken checkout cannot damage it;
+3. asks restart_needs what the change takes, moves the checkout, and does that one thing. A restart goes through
+   Rook's restart grant, and then the deploy waits for the new Rook to answer ready with this attempt and commit.
+   When it never does, the recovery tool in the data folder puts the previous commit back and restarts Rook once.
+
+An install that is not a git checkout has no commit to move to or back to: relay.py deploy with no COMMIT probes it as
+it is, restarts Rook and waits for ready, with no rollback.
+
+Standard library only: relay.py loads it for its own command.
+"""
+from __future__ import annotations
+
+import contextlib
+from dataclasses import asdict, dataclass, replace
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from typing import Callable, Iterator, Optional
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+STATES = ("probed", "moved", "started", "ready", "failed", "rolled_back")
+READY_SECONDS = 45  # A good start answers ready in a few seconds. The cap counts toward the 2-minute rule.
+PROBE_SECONDS = 90
+GIT_SECONDS = 30
+# What the probe reads: the code, the prompt's files, and the theme manifests the overlay reads as it loads.
+EXPORTED = ("desktop", "prompts", "themes")
+RECOVER = "install/rook-recover.py"
+# Changes that moving the checkout back cannot undo: installed packages and the Mac helper.
+NOT_UNDONE = ("install/requirements-*.txt", "macos/RookHelper")
+
+Ask = Callable[..., Optional[dict]]
+
+
+def data_dir() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "rook"
+
+
+@dataclass(frozen=True)
+class DeployRecord:
+    """One deploy attempt, as deploy.json holds it. previous and candidate are None outside a git checkout."""
+    attempt: str
+    previous: Optional[str]
+    candidate: Optional[str]
+    state: str
+    rolled_back: bool
+    checkout: str
+    at: float
+    error: Optional[str] = None
+
+    def but(self, **changes) -> DeployRecord:
+        return replace(self, at=time.time(), **changes)
+
+    @property
+    def finished(self) -> bool:
+        return self.rolled_back or self.state in ("ready", "rolled_back")
+
+
+def read_record(path: Path) -> Optional[DeployRecord]:
+    try:
+        data = json.loads(path.read_text())
+        return DeployRecord(**{k: data.get(k) for k in DeployRecord.__dataclass_fields__})
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def write_record(record: DeployRecord, path: Path) -> None:
+    """Replace the record in one rename, mode 0600."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(asdict(record), out)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+@contextlib.contextmanager
+def held(lock: Path) -> Iterator[int]:
+    """Hold the deploy lock, waiting for a deploy or recovery that holds it. Yields its file descriptor."""
+    lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def git(checkout: Path, *args: str, text: bool = True) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=text, timeout=GIT_SECONDS,
+                          env={**env, "GIT_TERMINAL_PROMPT": "0"})
+
+
+def commit_of(checkout: Path, rev: str) -> Optional[str]:
+    done = git(checkout, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
+
+
+def export(checkout: Path, commit: str, folder: Path) -> None:
+    """The parts of commit that the probe reads, into folder."""
+    held = git(checkout, "ls-tree", "--name-only", commit).stdout.split()
+    if "desktop" not in held:
+        raise ValueError(f"{commit[:7]} has no desktop folder")
+    done = git(checkout, "archive", "--format=tar", commit, "--", *(name for name in EXPORTED if name in held),
+               text=False)
+    if done.returncode:
+        raise ValueError(done.stderr.decode(errors="replace").strip() or "git archive failed")
+    with tarfile.open(fileobj=io.BytesIO(done.stdout)) as tar:
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(folder, filter="data")
+        else:
+            tar.extractall(folder)  # An older Python on a Mac. The archive is a commit of this checkout.
+
+
+def probe(root: Path, python: str) -> Optional[str]:
+    """Run root's rook.py --probe. Return None when it passes, else the reason."""
+    try:
+        done = subprocess.run([python, str(root / "desktop/rook.py"), "--probe"], cwd=root, capture_output=True,
+                              text=True, timeout=PROBE_SECONDS, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return f"the probe took over {PROBE_SECONDS} seconds"
+    except OSError as error:
+        return f"the probe could not start: {error}"
+    if done.returncode == 0:
+        return None
+    lines = (done.stderr.strip() or done.stdout.strip() or f"exit {done.returncode}").splitlines()
+    return "\n".join(lines[-12:])
+
+
+def sync_recover(source: Path, target: Path) -> None:
+    """Copy the candidate's recovery tool to the data folder, when it parses: a broken copy would undo nothing."""
+    try:
+        text = source.read_text()
+        compile(text, str(source), "exec")
+    except (OSError, SyntaxError, ValueError):
+        return
+    with contextlib.suppress(OSError):
+        if target.read_text() == text:
+            return
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(text)
+        os.replace(temp, target)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def step_for(checkout: Path, previous: Optional[str], candidate: Optional[str]) -> tuple[str, str]:
+    """restart_needs' answer for the move, or restart when it cannot tell."""
+    if not (previous and candidate):
+        return "restart", "this install is not a git checkout, so what changed is unknown"
+    import restart_needs
+    try:
+        return restart_needs.answer([previous, candidate], root=checkout)
+    except (ValueError, OSError, SyntaxError) as error:
+        return "restart", f"what the change takes is unknown: {error}"
+
+
+def not_undone(checkout: Path, previous: Optional[str], candidate: Optional[str]) -> list[str]:
+    """The changed files that a rollback cannot undo."""
+    if not (previous and candidate):
+        return []
+    done = git(checkout, "diff", "--name-only", previous, candidate, "--", *NOT_UNDONE)
+    return done.stdout.split() if done.returncode == 0 else []
+
+
+def wait_ready(ask: Ask, attempt: str, candidate: Optional[str], seconds: float, poll: float = 0.5) -> bool:
+    """Whether Rook answers ready with this attempt, and this commit in a git checkout, within seconds."""
+    deadline = time.monotonic() + seconds
+    while True:
+        answer = ask("ready", wait=5)
+        if (isinstance(answer, dict) and answer.get("ready") is True and answer.get("attempt") == attempt
+                and (candidate is None or answer.get("commit") == candidate)):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll)
+
+
+def rook_python(ask: Ask) -> str:
+    """The Python the running Rook uses, else the installer's, else this one."""
+    answer = ask("probe python", wait=5)
+    if isinstance(answer, dict) and answer.get("ok") and answer.get("python") and Path(answer["python"]).exists():
+        return answer["python"]
+    venv = data_dir() / "venv/bin/python"
+    return str(venv) if venv.exists() else sys.executable
+
+
+@dataclass(frozen=True)
+class Steps:
+    """What a deploy does to the running Rook. relay.py gives its own commands; checks give stand-ins. Each raises
+    SystemExit with a message on failure, as relay.py's commands do."""
+    ask: Ask
+    restart: Callable[[str], None]
+    reload_overlay: Callable[[str], None]
+
+
+def failed(stop: SystemExit) -> Optional[str]:
+    """The message of a SystemExit that means a failure, else None."""
+    if stop.code in (None, 0):
+        return None
+    return stop.code if isinstance(stop.code, str) else f"exit {stop.code}"
+
+
+def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional[str] = None,
+        ready_seconds: float = READY_SECONDS, record_path: Optional[Path] = None, lock: Optional[Path] = None,
+        recover: Optional[Path] = None, recover_args: tuple[str, ...] = (), always_restart: bool = False,
+        say: Callable[[str], None] = print) -> int:
+    """One deploy. Return the exit code; say() gets each line for the caller. recover_args go to the recovery tool,
+    so a check can point it at scratch files. relay.py update asks for always_restart, so Rook always reports a new
+    version."""
+    record_path = record_path or data_dir() / "deploy.json"
+    lock = lock or data_dir() / "deploy.lock"
+    recover = recover or data_dir() / "recover.py"
+    is_git = (checkout / ".git").exists()
+    if is_git and not commit:
+        say("Usage: relay.py deploy COMMIT")
+        return 2
+    if commit and not is_git:
+        say(f"{checkout} is not a git checkout, so there is no commit to move to. Run relay.py deploy with no commit "
+            "to probe and restart it as it is.")
+        return 2
+    with held(lock) as lock_fd:
+        if (old := read_record(record_path)) and not old.finished:
+            answer = steps.ask("ready", wait=5)
+            if not (isinstance(answer, dict) and answer.get("ready") is True):
+                say(f"Deploy attempt {old.attempt} did not finish, and Rook is not ready. Roll it back first with: "
+                    f"python3 {recover}")
+                return 1
+        previous = candidate = None
+        if is_git:
+            if git(checkout, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+                say(f"{checkout} has local changes, so nothing moved.")
+                return 1
+            previous, candidate = commit_of(checkout, "HEAD"), commit_of(checkout, commit)
+            if not candidate:
+                say(f"{commit} is not a commit in {checkout}. Fetch it first.")
+                return 1
+            if candidate == previous:
+                say(f"Rook is already at {candidate[:7]}.")
+                return 0
+        python = python or rook_python(steps.ask)
+        with tempfile.TemporaryDirectory(prefix="rook-probe-") as folder:
+            root = Path(folder) if is_git else checkout
+            try:
+                if is_git:
+                    export(checkout, candidate, root)
+                problem = probe(root, python)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                problem = f"the export failed: {error}"
+            if problem:
+                say(f"The probe of {candidate[:7] if candidate else 'this install'} failed, so nothing moved and the "
+                    f"running Rook goes on:\n{problem}")
+                return 1
+            say(f"The probe of {candidate[:7] if candidate else 'this install'} passed.")
+            if is_git and (text := git(checkout, "show", f"{candidate}:{RECOVER}").stdout):
+                (root / "rook-recover.py").write_text(text)
+                sync_recover(root / "rook-recover.py", recover)
+        attempt = uuid.uuid4().hex[:12]
+        record = DeployRecord(attempt, previous, candidate, "probed", False, str(checkout), time.time())
+        write_record(record, record_path)
+        step, reason = ("restart", "an update always restarts") if always_restart else step_for(checkout, previous,
+                                                                                                 candidate)
+        if loose := not_undone(checkout, previous, candidate):
+            say(f"WARNING: this deploy changes {', '.join(loose)}. Run the installer for them, as relay.py update "
+                "does. A rollback moves the checkout back, but it cannot undo what the installer changes.")
+        if is_git:
+            done = git(checkout, "checkout", "-q", "--detach", candidate)
+            if done.returncode:
+                write_record(record.but(state="failed", error=done.stderr.strip()), record_path)
+                say(f"Could not move the checkout to {candidate[:7]}: {done.stderr.strip()}")
+                return 1
+            say(f"Moved Rook from {previous[:7]} to {candidate[:7]}. {step.capitalize()}: {reason}.")
+        record = record.but(state="moved")
+        write_record(record, record_path)
+        if step == "nothing":
+            write_record(record.but(state="ready"), record_path)
+            return 0
+        if step == "note":
+            answer = steps.ask("refresh", wait=30)
+            if isinstance(answer, dict) and not answer.get("ok"):
+                say(f"Rook could not refresh its skills: {answer.get('error')}. Its next start reads them afresh.")
+            write_record(record.but(state="ready"), record_path)
+            return 0
+        if step == "reload overlay":
+            try:
+                steps.reload_overlay(f"a deploy of {candidate[:7]}")
+            except SystemExit as stop:
+                if why := failed(stop):  # Rook itself runs on: the overlay keeps its old code until a restart.
+                    say(f"The overlay reload failed: {why}. Rook runs on, and its next restart loads the new overlay.")
+                    write_record(record.but(state="ready", error=f"the overlay reload failed: {why}"), record_path)
+                    return 1
+            write_record(record.but(state="ready"), record_path)
+            return 0
+        error = None
+        try:
+            steps.restart(f"a deploy of {candidate[:7] if candidate else 'this install'}")
+        except SystemExit as stop:
+            error = failed(stop)
+        restarted = error is None
+        if restarted:
+            record = record.but(state="started")
+            write_record(record, record_path)
+            if wait_ready(steps.ask, attempt, candidate, ready_seconds):
+                write_record(record.but(state="ready"), record_path)
+                say(f"Rook is ready on {candidate[:7] if candidate else 'this install'}.")
+                return 0
+            error = f"Rook did not answer ready within {ready_seconds:g} seconds"
+        write_record(record.but(state="failed", error=error), record_path)
+        if not candidate:
+            say(f"{error}. This install is not a git checkout, so there is no build to roll back to.")
+            return 1
+        say(f"{error}. Rolling back to {previous[:7]}.")
+        tool = recover if recover.exists() else checkout / RECOVER
+        # A restart that never happened, such as one whose wait ran out, left the old Rook running: only the checkout
+        # moves back.
+        quiet = () if restarted or "--no-service" in recover_args else ("--no-service",)
+        done = subprocess.run([sys.executable, str(tool), "--record", str(record_path), "--lock-fd", str(lock_fd),
+                               *recover_args, *quiet], pass_fds=(lock_fd,), capture_output=True, text=True,
+                              timeout=120)
+        say((done.stdout + done.stderr).strip() or f"The recovery tool exited {done.returncode}.")
+        return 1

@@ -662,9 +662,25 @@ for raw_entry in manifest.get("entries") or []:
         if norm not in seen_targets:
             seen_targets.add(norm)
             to_remove.append((norm, "dir", role))
+    elif kind == "file" and role == "recover_tool":
+        if is_link or not is_file or parent_real != DATA_REAL or os.path.basename(norm) != "recover.py":
+            skipped_bad.append((raw_path, "recovery tool entry is not recover.py in the data folder"))
+            remaining_entries.append(raw_entry)
+            continue
+        if norm not in seen_targets:
+            seen_targets.add(norm)
+            to_remove.append((norm, "file", "recovery tool"))
     else:
         skipped_bad.append((raw_path, f"unknown entry kind '{kind}'"))
         remaining_entries.append(raw_entry)
+
+# relay.py deploy's record and lock, which only the recovery tool reads, go with it.
+if any(note == "recovery tool" for _, _, note in to_remove):
+    for name, note in (("deploy.json", "deploy record"), ("deploy.lock", "deploy lock")):
+        found = os.path.join(DATA_NORM, name)
+        if (os.path.isfile(found) and not os.path.islink(found)
+                and os.path.realpath(os.path.dirname(found)) == DATA_REAL):
+            to_remove.append((found, "file", note))
 
 # Record kept items from manifest that still exist so plan shows them clearly and manifest retains them.
 remaining_kept = []
