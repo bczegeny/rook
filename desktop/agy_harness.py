@@ -40,6 +40,7 @@ from harness import Harness, image_type
 import machine
 import plugin_loader
 import settings  # noqa: E402
+import usage
 OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -715,7 +716,7 @@ class Antigravity(Harness):
         yield from self.close_text()
         uuids, self.folded, answer, self.answer = self.folded + [uuid], [], self.answer, ""
         yield {"type": "result", "user_message_uuids": uuids, "result": answer, "terminal_reason": "completed",
-               "is_error": False, "errors": []}
+               "is_error": False, "errors": [], "usage": usage.from_acp(self.held_line[2], self.context)}
 
     def turn_line(self, began, first, usage):
         """One journal line a turn: speed and size, never content. A slowdown shows here before the owner feels it.
@@ -1122,7 +1123,8 @@ class Antigravity(Harness):
             yield {"type": "result", "user_message_uuids": uuids, "result": problem or answer,
                    "terminal_reason": "error" if problem else "cancelled" if interrupted
                    else "completed" if stop == "end_turn" else stop,
-                   "is_error": bool(problem), "errors": [problem] if problem else []}
+                   "is_error": bool(problem), "errors": [problem] if problem else [],
+                   "usage": usage.from_acp((message.get("result") or {}).get("usage"), self.context)}
         if kind in ("prompt", "late", "abandoned") and not (self.open or self.held or self.owed()):
             self.woken = False  # agy has answered everything: its wake steps are over.
 

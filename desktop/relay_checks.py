@@ -3141,6 +3141,72 @@ def check():
         finally:
             globals()["ask_rook"] = real_ask
         assert asked == [("call muted", "")], asked
+        # relay.py note: a restart note by default and with --restart, a turn note with --turn, and why reads it all
+        # back in one timeline. why only reads: a due snooze stays as it is.
+        import journal
+        import mailbox
+        import sqlite3
+        why_state = iso / "why-state"
+        db_path = why_state / "rook/mailbox.db"
+        record = journal.Journal(db_path).open()
+        for args, said in ((["note", "Fixed the dust."], "A restart note"), (["note", "--restart", "-"], "A restart note"),
+                           (["note", "--turn", "The halo skill changed."], "A turn note")):
+            done = run_cli(why_state, args, stdin_text="Fixed the font.")
+            assert done.returncode == 0 and done.stdout.startswith(said), (args, done)
+        note_file = iso / "run" / RESTART_NOTE.name
+        assert note_file.read_text() == "Fixed the dust.\n\nFixed the font.", note_file.read_text()
+        note_file.unlink()
+        assert [(line.text, line.source) for line in record.owed_turn_lines()] == [("The halo skill changed.", "terminal")]
+        assert run_cli(why_state, ["note", "--soon", "x"]).returncode != 0
+        base = time.time() - 600
+        item = mailbox.observe("review", "The halo build finished.", thread="thread-w", machine="desk",
+                               observed_at=base, path=db_path)
+        mailbox.snooze(item["id"], base + 60, now=base, path=db_path)  # Due now: mailbox.items would wake it.
+        record.accept("turn-w1", "s1", "watch", "Thread thread-w finished.", at=base + 5)
+        record.link_items("turn-w1", [("watch", base + 1, item["id"], "desk", "thread-w")], at=base + 5)
+        record.answer(["turn-w1"], "The halo build is done.")
+        record.speech("turn-w1", "ended")
+        record.accept("turn-w2", "s1", "typed", "Did the halo build finish?", at=base + 90)
+        journal.with_sends(db_path, journal.intend, journal.CLIENT, "k-w", "t3_thread_send", "desk", "thread-w",
+                           at=base + 95, turn="turn-w2", description="Asked for the test log")
+        (why_state / "rook/turns.jsonl").write_text("\n".join(json.dumps(row) for row in (
+            {"at": "2020-01-01T00:00:00+00:00", "event": "service_started"},
+            {"at": datetime.fromtimestamp(base + 2).astimezone().isoformat(), "event": "turn_waiting",
+             "item": "watch", "reason": "busy", "arrived": round(base + 1)},
+            {"at": datetime.fromtimestamp(base + 4).astimezone().isoformat(), "event": "turn_waiting",
+             "item": "watch", "reason": "microphone", "arrived": round(base + 1)})) + "\n")
+        before = db_path.read_bytes()
+        for argv in (["thread-w"], ["--text", "halo build"], ["--turn", "turn-w1"], ["--turn", "turn-w"]):
+            out = run_cli(why_state, ["why", *argv])
+            assert out.returncode == 0, (argv, out)
+            told = out.stdout
+            assert "Rook is not running, so what it holds now is unknown." in told, told
+            if argv[0] != "--turn":
+                assert "It waited: busy." in told and "It waited: microphone." in told, told
+                assert "Turn turn-w2 began, from typed" in told and "Asked for the test log" in told, told
+            assert "It went into turn turn-w1." in told and "The owner heard it to its end." in told, told
+            lines = told.splitlines()
+            assert lines.index(next(x for x in lines if "It went into turn" in x)) > lines.index(
+                next(x for x in lines if "came in for Rook to tell" in x)), told
+        assert db_path.read_bytes() == before, "why wrote to the mailbox file"
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute("SELECT state FROM items WHERE id = ?", (item["id"],)).fetchone()[0] == "snoozed"
+        assert run_cli(why_state, ["why"]).returncode != 0
+        assert "No record names it." in run_cli(why_state, ["why", "--turn", "no-such-turn"]).stdout
+        # The running Rook's held list, when it answers.
+        globals()["ask_rook"] = lambda cmd, body="", wait=300: {"ok": True, "held": [
+            {"summary": "A finished thread", "since": time.time() - 30, "why": "a call holds the microphone"}]}
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                os.environ["XDG_STATE_HOME"], real_state = str(why_state), os.environ["XDG_STATE_HOME"]
+                try:
+                    why_command(["thread-w"])
+                finally:
+                    os.environ["XDG_STATE_HOME"] = real_state
+            assert "Held now: A finished thread" in buf.getvalue() and "a call holds the microphone" in buf.getvalue()
+        finally:
+            globals()["ask_rook"] = real_ask
         # The trap stayed silent: no child and no in-process call reached a socket from the caller's runtime folder.
         time.sleep(0.1)
         assert not trap_hits, f"{len(trap_hits)} connection(s) reached the caller's rook.sock during the check."

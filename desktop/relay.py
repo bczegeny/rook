@@ -26,7 +26,14 @@ relay.py tell [--urgent] [TEXT|-]
                             it pauses the video while it talks and plays it again after.
 relay.py media [status|pause|play|toggle] [PLAYER]
                             Show active desktop media players in one line each, or pause, play, or toggle one.
-relay.py note [TEXT|-]      Leave the reason for a restart, which the next Rook start reports.
+relay.py note [--restart|--turn] [TEXT|-]
+                            Leave a note. A restart note (the default, or --restart) is the reason for a restart,
+                            which the next Rook start reports. A turn note (--turn) reaches Rook with its next
+                            turn, unheard, for Rook to judge.
+relay.py why THREAD|WORK|--turn ID|--text WORDS
+                            Print one timeline of what happened to a thread's news, a work entry, a turn or a
+                            request: when it came in, what held it and why, the turn that told it, and whether the
+                            answer was heard. It only reads.
 relay.py get [KEY]          Print Rook's settings and where each value comes from.
 relay.py voices             List the voices Rook can speak with.
 relay.py fonts              List the fonts Rook can show its text in.
@@ -341,6 +348,7 @@ ROOT = SCRIPT.parent.parent
 INBOX = desk.LazyPath(lambda: desk.runtime_dir() / "rook.sock")
 # Memory-backed, so the note never reaches the disk. Rook ignores a note older than ten minutes.
 RESTART_NOTE = desk.LazyPath(lambda: INBOX.with_name("rook-restart-note"))
+RESTART_NOTE_KEEP_SECONDS = 7 * 24 * 3600  # As journal.NOTE_KEEP_SECONDS: a note unread for a week is dropped.
 # The first line of a request on Rook's socket, such as a settings change, a watch, or a typed request.
 # Rook answers it with one JSON line. The name predates the other requests and stays for older Rooks.
 REQUEST = "rook-settings:"
@@ -1949,6 +1957,9 @@ def status_command(argv):
     utter(status_lines(data, items, roster, set(watch.load()), set(active_build_threads().values()), held, now))
     if roster is None:
         utter("The thread roster lives in the running Rook, so no thread status shows now.")
+    if (answer := ask_rook("usage", wait=5)) and answer.get("ok") and isinstance(answer.get("usage"), dict):
+        import usage
+        utter(usage.TurnUsage(**answer["usage"]).line())
 
 
 SMART_TURN_FETCH_SECONDS = 120  # The most the switch-on download may take.
@@ -2677,6 +2688,48 @@ def restart_note_lock():
     return held()
 
 
+def why_command(argv):
+    """relay.py why THREAD|WORK|--turn ID|--text WORDS: one timeline from Rook's own records. It only reads."""
+    import why
+    target = why.parse(argv)
+    if target is None:
+        leave("Usage: relay.py why THREAD|WORK|--turn ID|--text WORDS")
+    try:
+        entries = work.load()["entries"]
+    except work.Unreadable:
+        entries = []
+    held = ask_rook("held", wait=10)
+    db = why.read_only(why.state_dir() / "mailbox.db")
+    try:
+        print(why.render(*why.trace(target, db, why.log_rows(why.state_dir() / "turns.jsonl"), entries, held)))
+    finally:
+        if db is not None:
+            db.close()
+
+
+def note_command(argv):
+    """relay.py note: a restart note by default, as a build thread leaves one before relay.py restart, or a turn note
+    with --turn. Nothing here can tell whether a restart follows, so the caller says which."""
+    kind = argv.pop(0)[2:] if argv and argv[0] in ("--restart", "--turn") else "restart"
+    if len(argv) > 1 or argv and argv[0].startswith("--"):
+        sys.exit(_usage())
+    text = argv[0] if argv and argv[0] != "-" else sys.stdin.read()
+    if not (text := text.strip()):
+        sys.exit("Give the text as an argument or on stdin.")
+    if kind == "restart":
+        write_note(text)
+        print("A restart note: Rook reports it in its startup report after the next restart.")
+        return
+    import journal
+    import sqlite3
+    thread = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    try:
+        journal.with_sends(None, journal.add_line, text, f"thread {thread}" if thread else "terminal")
+    except sqlite3.Error:
+        sys.exit("Rook's record cannot be written now, so the turn note was not left. Start Rook once, then try again.")
+    print("A turn note: it reaches Rook with its next turn, unheard. Rook judges whether to mention it.")
+
+
 def write_note(text):
     """Leave the restart note atomically, private to the owner. A fresh note that no start has read yet is kept, and this
     one is added after it, whole. One writer at a time, each through a temporary file of its own."""
@@ -2685,7 +2738,8 @@ def write_note(text):
     try:
         with restart_note_lock():
             try:
-                if time.time() - RESTART_NOTE.stat().st_mtime <= 600 and (unread := RESTART_NOTE.read_text().strip()):
+                if (time.time() - RESTART_NOTE.stat().st_mtime <= RESTART_NOTE_KEEP_SECONDS
+                        and (unread := RESTART_NOTE.read_text().strip())):
                     text = f"{unread}\n\n{text}"
             except OSError:
                 pass
@@ -3792,14 +3846,9 @@ def main():
             print("Next time, end the tell with a Decision needed: line, with the question or none.", file=sys.stderr)
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "note":
-        if len(sys.argv) not in (2, 3):
-            sys.exit(_usage())
-        text = sys.argv[2] if len(sys.argv) == 3 and sys.argv[2] != "-" else sys.stdin.read()
-        if not (text := text.strip()):
-            sys.exit("Give the text as an argument or on stdin.")
-        write_note(text)
-        print("Rook reports the note when it next starts, within ten minutes.")
-        return
+        return note_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "why":
+        return why_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "mac-access":
         return mac_access_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "plugin":

@@ -10,6 +10,7 @@ Check its logic with scripts/release-checks journal
 """
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -213,6 +214,87 @@ ROSTER_TABLES = (
     """,
 )
 ROSTER_COLUMNS = ("orchestrator", "machine", "id", "project", "title", "status", "settled", "snoozed", "updated_at", "scope")
+# Turn notes, usage facts and the link from a queued item to the turn that told it. New tables only, so an older Rook
+# ignores them after a rollback.
+# turn_lines: a line for Rook that rides its next turn. owed, then carried by a turn, then settled once that turn's
+# agent produced output. A turn that ends before its output, or a restart, makes a carried line owed again: a line may
+# repeat, and is never lost. An unsettled line expires after NOTE_KEEP_SECONDS.
+# usage: numbers only, one row per finished agent turn.
+# item_turns: which queued item went into which turn, written at every hand-over, batch and ride-along, for relay.py
+# why. Ids and times only, never the item's words.
+LINE_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS turn_lines (
+        id TEXT PRIMARY KEY,
+        text TEXT NOT NULL,
+        source TEXT NOT NULL,
+        made REAL NOT NULL,
+        state TEXT NOT NULL,
+        turn TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_turn_lines_state ON turn_lines (state)",
+    """
+    CREATE TABLE IF NOT EXISTS usage (
+        turn TEXT PRIMARY KEY,
+        at REAL NOT NULL,
+        input INTEGER,
+        cache_read INTEGER,
+        cache_write INTEGER,
+        output INTEGER,
+        context INTEGER,
+        idle REAL,
+        first_output REAL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS item_turns (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        turn TEXT NOT NULL,
+        event TEXT NOT NULL,
+        arrived REAL NOT NULL,
+        item TEXT,
+        machine TEXT,
+        thread TEXT,
+        at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_item_turns_thread ON item_turns (thread)",
+    "CREATE INDEX IF NOT EXISTS idx_item_turns_turn ON item_turns (turn)",
+)
+
+
+@dataclass(frozen=True)
+class TurnLine:
+    """One turn note, as its row holds it."""
+    id: str
+    text: str
+    source: str
+    made: float
+    state: str
+    turn: str | None = None
+
+
+def owed_lines(conn, now=None):
+    """The owed turn lines on conn, oldest first, as TurnLine records. One older than NOTE_KEEP_SECONDS is never
+    given. Rook reads them on a reader connection of its own, which never waits on the record's writer."""
+    now = time.time() if now is None else now
+    return [TurnLine(*row) for row in conn.execute(
+        "SELECT id, text, source, made, state, turn FROM turn_lines WHERE state = 'owed' AND made >= ? "
+        "ORDER BY made, id", (now - NOTE_KEEP_SECONDS,)).fetchall()]
+
+
+def add_line(conn, text, source, made=None):
+    """Insert one owed turn line on conn and return its id. It makes the table when an older Rook's open did not, so
+    relay.py can leave a line for the next turn of any Rook. A blank text is refused."""
+    if not str(text).strip():
+        raise ValueError("a turn line needs words")
+    for statement in LINE_TABLES[:2]:
+        conn.execute(statement)
+    line = os.urandom(8).hex()
+    conn.execute("INSERT INTO turn_lines (id, text, source, made, state) VALUES (?, ?, ?, ?, 'owed')",
+                 (line, str(text).strip(), str(source or "unknown")[:80], time.time() if made is None else made))
+    return line
 EVENT_KEEP_SECONDS = 7 * 24 * 3600  # Events older than this are pruned at each start, a batch at a time.
 COMMAND_KEEP_SECONDS = 24 * 3600  # A device's command row, kept long past any retry of it.
 EVENT_PRUNE_BATCH = 500
@@ -257,7 +339,7 @@ class Journal:
             # created says this open made the tables: the first start with a record, whose cuts are still in the log.
             self.created = not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
                                             ).fetchone()
-            for statement in TABLES + SEND_TABLES + EVENT_TABLES + ROSTER_TABLES:
+            for statement in TABLES + SEND_TABLES + EVENT_TABLES + ROSTER_TABLES + LINE_TABLES:
                 conn.execute(statement)
             # brain names the Rook that owns a request, which recovers it at a restart; client is who sent it.
             if "brain" not in {row[1] for row in conn.execute("PRAGMA table_info(requests)")}:
@@ -398,6 +480,7 @@ class Journal:
                                       (state, reason, time.time(), turn))
                     if was[0] != "answered":
                         self.event("request", {"turn": turn, "state": state}, turn)
+                self.release_lines(turn)  # A line its agent never answered with output is owed again.
 
     def settle_start(self, conversation, notes, describe, cuts=(), describe_wait=None):
         """At a start, in one transaction: each restart note becomes an owed notice, once, and each open row of an
@@ -442,10 +525,69 @@ class Journal:
                                   (self.client, now - NOTE_KEEP_SECONDS))
                 self.conn.execute("DELETE FROM waits WHERE client = ? AND cleared IS NOT NULL AND cleared < ?",
                                   (self.client, now - NOTE_KEEP_SECONDS))
+                # A line a turn of the last run carried and never settled is owed again: the agent may not have read it.
+                self.conn.execute("UPDATE turn_lines SET state = 'owed', turn = NULL WHERE state = 'carried'")
+                self.conn.execute("DELETE FROM turn_lines WHERE state IN ('settled', 'expired') AND made < ?",
+                                  (now - NOTE_KEEP_SECONDS,))
+                self.conn.execute("DELETE FROM usage WHERE at < ?", (now - NOTE_KEEP_SECONDS,))
+                self.conn.execute("DELETE FROM item_turns WHERE at < ?", (now - NOTE_KEEP_SECONDS,))
                 self.committed()
             except BaseException:
                 self.rolled_back()
                 raise
+
+    def add_turn_line(self, text, source):
+        """Leave one line for Rook's next turn. Return its id."""
+        with self.lock, self.transaction():
+            return add_line(self.conn, text, source)
+
+    def owed_turn_lines(self, now=None):
+        """The owed turn lines, as owed_lines gives them, on the record's own connection."""
+        with self.lock:
+            return owed_lines(self.conn, now)
+
+    def take_turn_lines(self, turn, ids, now=None):
+        """The turn carried these lines: each still owed is now carried by it. Unsettled lines past their age
+        bound expire here too. Return how many it took."""
+        now = time.time() if now is None else now
+        with self.lock, self.transaction():
+            self.conn.execute("UPDATE turn_lines SET state = 'expired' WHERE state IN ('owed', 'carried') AND made < ?",
+                              (now - NOTE_KEEP_SECONDS,))
+            return sum(self.conn.execute("UPDATE turn_lines SET state = 'carried', turn = ? WHERE id = ? AND "
+                                         "state = 'owed'", (turn, line)).rowcount for line in ids)
+
+    def settle_turn_lines(self, turns):
+        """The agent produced output in these turns, so the lines they carried reached it."""
+        with self.lock, self.transaction():
+            for turn in turns:
+                self.conn.execute("UPDATE turn_lines SET state = 'settled' WHERE turn = ? AND state = 'carried'",
+                                  (turn,))
+
+    def release_lines(self, turn):
+        """In the open transaction: the lines this turn carried and never settled are owed again. close() runs it for
+        every turn it ends, so a turn cut before its agent's output gives its lines to a later turn."""
+        self.conn.execute("UPDATE turn_lines SET state = 'owed', turn = NULL WHERE turn = ? AND state = 'carried'",
+                          (turn,))
+
+    def record_usage(self, turn, numbers, at=None):
+        """One finished turn's usage.TurnUsage. Numbers only."""
+        self.write("INSERT OR REPLACE INTO usage (turn, at, input, cache_read, cache_write, output, context, idle, "
+                   "first_output) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (turn, time.time() if at is None else at, numbers.input_tokens, numbers.cache_read,
+                    numbers.cache_write, numbers.output_tokens, numbers.context_size, numbers.idle_seconds,
+                    numbers.first_output_seconds))
+
+    def latest_usage(self):
+        """The last turn's usage row, or None."""
+        rows = self.read("SELECT * FROM usage ORDER BY at DESC LIMIT 1")
+        return dict(rows[0]) if rows else None
+
+    def link_items(self, turn, items, at=None):
+        """Which queued items went into this turn: (event, arrived, mailbox item id, machine, thread) each."""
+        now = time.time() if at is None else at
+        with self.lock, self.transaction():
+            self.conn.executemany("INSERT INTO item_turns (turn, event, arrived, item, machine, thread, at) VALUES "
+                                  "(?, ?, ?, ?, ?, ?, ?)", [(turn, *item, now) for item in items])
 
     def owed_notice(self, kind, text, at):
         """Insert an owed notice and its event in the open transaction. A client learns of it, not its words."""
@@ -1042,7 +1184,7 @@ def check():
     for scope in (tree.body, journal_class.body):
         names = [node.name for node in scope if isinstance(node, ast.FunctionDef)]
         assert len(names) == len(set(names)), names
-    tables = re.findall(r"CREATE (?:TABLE|INDEX) IF NOT EXISTS (\w+)", "".join(TABLES + SEND_TABLES))
+    tables = re.findall(r"CREATE (?:TABLE|INDEX) IF NOT EXISTS (\w+)", "".join(TABLES + SEND_TABLES + LINE_TABLES))
     assert len(tables) == len(set(tables)), tables
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "rook/mailbox.db"
@@ -1229,6 +1371,38 @@ def check():
         record.settle_start("s4", [], lambda row: None,
                             describe_wait=lambda row: (row["at"], f"wait {row['kind']} {row['tool']}"))
         assert [n["text"] for n in record.notices() if n["text"].startswith("wait ")] == wait_notices
+        # Turn lines: owed, carried by a turn, settled by its agent's output. A turn closed before output and a restart
+        # make a carried line owed again, and a line past its age bound is never given.
+        lines = Journal(Path(folder) / "lines/mailbox.db").open()
+        lines.add_turn_line("The skill changed.", "test")
+        with_sends(lines.file, add_line, "From relay.", "relay")  # relay.py's own write, on its own connection.
+        old = lines.add_turn_line("An old line.", "test")
+        lines.write("UPDATE turn_lines SET made = ? WHERE id = ?", (time.time() - NOTE_KEEP_SECONDS - 1, old))
+        owed = lines.owed_turn_lines()
+        assert [line.text for line in owed] == ["The skill changed.", "From relay."], owed
+        assert isinstance(owed[0], TurnLine) and owed[0].state == "owed" and owed[1].source == "relay"
+        for turn in ("l1", "l2", "l3"):
+            lines.accept(turn, "s1", "typed", "Hi.")
+        assert lines.take_turn_lines("l1", [line.id for line in owed] + [old]) == 2 and not lines.owed_turn_lines()
+        assert lines.read("SELECT state FROM turn_lines WHERE id = ?", (old,))[0][0] == "expired"
+        lines.close(["l1"], "interrupted", "stop")  # No output came: both are owed again.
+        assert [line.id for line in lines.owed_turn_lines()] == [line.id for line in owed]
+        lines.take_turn_lines("l2", [owed[0].id])
+        lines.take_turn_lines("l3", [owed[1].id])
+        lines.settle_turn_lines(["l2"])
+        lines.close(["l2", "l3"])
+        assert [line.id for line in lines.owed_turn_lines()] == [owed[1].id]
+        lines.take_turn_lines("l3", [owed[1].id])
+        lines.settle_start("s2", [], lambda row: None)  # A restart: what a turn of the last run carried is owed again.
+        assert [line.id for line in lines.owed_turn_lines()] == [owed[1].id]
+        # Usage: numbers only, the latest first. Links: ids and times only.
+        import usage
+        lines.record_usage("l2", usage.TurnUsage(10, 200, 5, 30, 245, 12.0, 1.5), at=time.time() - 5)
+        lines.record_usage("l3", usage.TurnUsage(input_tokens=7))
+        assert lines.latest_usage()["input"] == 7 and lines.latest_usage()["first_output"] is None
+        lines.link_items("l2", [("watch", 1.5, "item-1", None, "thread-1")])
+        assert tuple(lines.read("SELECT turn, event, item, thread FROM item_turns")[0]) == ("l2", "watch", "item-1",
+                                                                                           "thread-1")
         # The mailbox keeps its own schema version, so a Rook without the journal opens the file, and a redeploy
         # opens it again with every row.
         with mailbox._connect(path) as conn:

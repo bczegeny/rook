@@ -35,6 +35,7 @@ import desk
 from harness import Harness, _has_skill, image_type, plugin_user_skills, rook_skills_dir, send
 import plugin_loader
 import settings
+import usage
 
 OWNER = settings.OWNER_TOKEN
 EXTENSION = Path(__file__).with_name("pi_extension.ts")
@@ -180,6 +181,8 @@ class Pi(Harness):
     model = effort = None  # Pi's own defaults.
     setup_quiet, setup_limit = 45, 90  # A local model may load slowly.
 
+    steps = ()  # The usage of each assistant message of the running turn.
+
     def __init__(self, model=None, effort=None):
         super().__init__(model, effort)
         self.chosen = model  # Only a model Rook's settings name goes on Pi's command line.
@@ -303,6 +306,7 @@ class Pi(Harness):
             self.answer = "".join(block.get("text", "") for block in message.get("content") or ()
                                   if isinstance(block, dict) and block.get("type") == "text")
             self.error = (message.get("errorMessage") or "Pi's model failed.") if message.get("stopReason") == "error" else None
+            self.steps = [*self.steps, message.get("usage")]  # Each model call's counts, summed into the turn's.
         elif kind == "tool_execution_start" and event.get("parentToolCallId"):  # A call a codemode script makes.
             name = NAMES.get(event.get("toolName"), event.get("toolName"))
             yield stream("content_block_start", content_block={"type": "tool_use", "id": event.get("toolCallId"), "name": name})
@@ -366,8 +370,8 @@ class Pi(Harness):
         for request_id in self.dropped + list(self.asks):
             yield {"type": "control_cancel_request", "request_id": request_id}
         self.dropped, self.asks = [], {}
-        uuids, problem, answer = [self.running, *self.steered], self.error, self.answer
-        self.running, self.steered, self.answer, self.error = None, [], "", None
+        uuids, problem, answer, counted = [self.running, *self.steered], self.error, self.answer, usage.from_pi(self.steps)
+        self.running, self.steered, self.answer, self.error, self.steps = None, [], "", None, []
         if uuids[0] == self.setup_uuid and problem:  # Rook falls back to Claude Code with this sentence.
             self.setup_problem = f"Pi could not answer its setup turn: {problem[:200].rstrip('.')}."
             print(f"pi: {self.setup_problem}", file=sys.stderr)
@@ -376,7 +380,7 @@ class Pi(Harness):
         if uuids[0] is not None:
             yield {"type": "result", "user_message_uuids": uuids, "result": problem or answer, "is_error": bool(problem),
                    "terminal_reason": "error" if problem else "cancelled" if aborted else "completed",
-                   "errors": [problem] if problem else []}
+                   "errors": [problem] if problem else [], "usage": counted}
         if self.queue:
             self.start(*self.queue.pop(0))
 
@@ -509,6 +513,20 @@ def check():
 
         pi, out = asyncio.run(run("broken", []))
         assert not results(out) and "No API key" in pi.setup_problem, (out, pi.setup_problem)
+
+        # Each assistant message's usage, as Pi sends it, is summed into the turn's, in Claude Code's keys (usage.py).
+        pi = Pi()
+        pi.__dict__.update(texting=False, servers_told=True, dropped=[], asks={}, running="t9", steered=[], error=None,
+                           answer="", setup_uuid="setup", queue=[])
+        step = {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+                                                   "stopReason": "stop", "usage": {
+                                                       "input": 812, "output": 40, "cacheRead": 30120, "cacheWrite": 211,
+                                                       "totalTokens": 31183, "cost": {"total": 0.01}}}}
+        out = [m for event in (step, step, {"type": "agent_settled", "aborted": False}) for m in pi.handle(event)]
+        assert next(m for m in out if m["type"] == "result")["usage"] == {
+            "input_tokens": 1624, "cache_read_input_tokens": 60240, "cache_creation_input_tokens": 422,
+            "output_tokens": 80, "context_tokens": 31183}, out
+        assert pi.steps == []
 
         # 4. The watcher and cards: a call a codemode script makes reaches Rook exactly as a direct call of that tool.
         send_args = {"threadId": "t", "message": "brief"}

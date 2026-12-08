@@ -34,8 +34,8 @@ PROCESSES = (
 )
 # Files that run as a new process for each use, so the next use loads the code on disk. relay.py loads the game part's
 # commands for each command, and plugin_loader reads both files' text afresh at each call. Antigravity runs
-# antigravity_home.py's guard as a new process for each tool call.
-PER_USE = ("desktop/relay.py", "wow/relay_commands.py", "desktop/antigravity_home.py")
+# antigravity_home.py's guard as a new process for each tool call. relay.py loads why.py for each why command.
+PER_USE = ("desktop/relay.py", "wow/relay_commands.py", "desktop/antigravity_home.py", "desktop/why.py")
 # Paths that are not modules, first match first. The step is a step, or the modules that cache those files, and then
 # the step is what each process that loads one of them needs. A path that matches no row needs a restart.
 FILES = (
