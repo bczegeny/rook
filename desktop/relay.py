@@ -3291,7 +3291,16 @@ def update_command(argv):
     if not (changed or helper):
         import deploy
         if install:
-            return detached(lambda: deploy.run(new, ROOT, deploy_steps("1h", note), always_restart=True))
+            if problem := deploy.preflight(new, ROOT, deploy_steps("1h", note)):
+                sys.exit(problem)
+
+            def finish_update():
+                lines = []
+                code = deploy.run(new, ROOT, deploy_steps("1h", note), always_restart=True, skip_probe=True,
+                                  say=lines.append)
+                if code and lines:
+                    ask_rook("tell", "\n".join(lines), wait=10)
+            return detached(finish_update)
         sys.exit(deploy.run(new, ROOT, deploy_steps(), always_restart=True))
     # A new requirement must be installed between the move and the restart, which the probe cannot do. A rollback
     # cannot undo it either, so this path moves, installs and restarts as before.

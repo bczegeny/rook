@@ -98,12 +98,13 @@ def leave_note(note, text):
 
 
 def rook_active():
-    """Whether systemd runs Rook now. On a Mac the start limit restarts Rook by its own exit, so this says yes."""
+    """Whether systemd runs or is starting Rook now. On a Mac the start limit restarts Rook by its own exit."""
     if MAC:
         return True
     try:
-        return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "rook.service"],
-                              timeout=15).returncode == 0
+        done = subprocess.run(["systemctl", "--user", "is-active", "rook.service"],
+                              capture_output=True, text=True, timeout=15)
+        return done.stdout.strip() in ("active", "activating")
     except (OSError, subprocess.TimeoutExpired):
         return True
 
@@ -146,13 +147,33 @@ def recover(record_path, lock, lock_fd, note, log, service):
         previous, candidate, checkout = record.get("previous"), record.get("candidate"), record.get("checkout")
         if record.get("rolled_back") and isinstance(record.get("at"), (int, float)) \
                 and 0 <= time.time() - record["at"] < HANDLED_SECONDS:
-            # A restart that reported a failure may still have started the candidate. Then the checkout is back, but
-            # Rook failed on the candidate: start it once on the build that was put back.
-            if service and not rook_active() and (failed := restart_rook()):
-                print(f"Rook could not be restarted: {failed}", file=sys.stderr)
-                return 1
-            print(f"Deploy attempt {record.get('attempt')} was rolled back moments ago, so this failure is handled.")
-            return 0
+            if service:
+                if rook_active():
+                    if not record.get("handled"):
+                        record["handled"] = True
+                        write_private(record_path, json.dumps(record))
+                    print(f"Deploy attempt {record.get('attempt')} was rolled back moments ago, so this failure is handled.")
+                    return 0
+                # A restart that reported a failure may still have started the candidate. Then the checkout is back, but
+                # Rook failed on the candidate: start it strictly once on the build that was put back.
+                if not record.get("restarted"):
+                    record["restarted"] = True
+                    record["handled"] = True
+                    write_private(record_path, json.dumps(record))
+                    if failed := restart_rook():
+                        print(f"Rook could not be restarted: {failed}", file=sys.stderr)
+                        return 1
+                    print(f"Deploy attempt {record.get('attempt')} was rolled back moments ago, so this failure is handled.")
+                    return 0
+                print(f"Deploy attempt {record.get('attempt')} was already restarted after rollback and is not running.")
+                return 2
+            if not record.get("handled"):
+                record["handled"] = True
+                write_private(record_path, json.dumps(record))
+                print(f"Deploy attempt {record.get('attempt')} was rolled back moments ago, so this failure is handled.")
+                return 0
+            print(f"Deploy attempt {record.get('attempt')} was already handled after rollback.")
+            return 2
         if record.get("rolled_back") or record.get("state") not in UNFINISHED:
             print(f"Deploy attempt {record.get('attempt')} is {record.get('state')}, so there is nothing to roll back.")
             return 2
@@ -173,7 +194,8 @@ def recover(record_path, lock, lock_fd, note, log, service):
             print(f"Could not move the checkout back to {previous[:7]}: {error}", file=sys.stderr)
             return 1
         reason = record.get("error") or "the new build did not become ready"
-        record.update(state="rolled_back", rolled_back=True, at=time.time(), error=reason)
+        record.update(state="rolled_back", rolled_back=True, restarted=bool(service), handled=False,
+                      at=time.time(), error=reason)
         write_private(record_path, json.dumps(record))
         leave_note(note, f"A deploy of {candidate[:7]} failed, so the recovery tool put Rook back on {previous[:7]}: "
                          f"{reason}. Tell the owner in one or two short sentences, and offer the details below. The "

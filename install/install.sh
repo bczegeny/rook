@@ -648,6 +648,34 @@ PY
   CREATED_SUMMARY+=("$path")
 }
 
+copy_file_atomic() {
+  local src="$1"
+  local dst="$2"
+  python3 -c '
+import os, stat, sys, tempfile
+from pathlib import Path
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+st = os.lstat(src)
+if not stat.S_ISREG(st.st_mode):
+    sys.exit(1)
+data = src.read_bytes()
+mode = stat.S_IMODE(st.st_mode)
+fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
+tmp = Path(tmp_name)
+try:
+    with os.fdopen(fd, "wb") as out:
+        os.fchmod(out.fileno(), mode)
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, dst)
+except BaseException:
+    tmp.unlink(missing_ok=True)
+    raise
+' "$src" "$dst"
+}
+
 manifest_remove_entry() {
   local path="$1"
   [ "$DRY_RUN" -eq 0 ] || return 0
@@ -2286,34 +2314,6 @@ except BaseException:
     tmp.unlink(missing_ok=True)
     raise
 ' "$target"
-}
-
-copy_file_atomic() {
-  local src="$1"
-  local dst="$2"
-  python3 -c '
-import os, stat, sys, tempfile
-from pathlib import Path
-src = Path(sys.argv[1])
-dst = Path(sys.argv[2])
-st = os.lstat(src)
-if not stat.S_ISREG(st.st_mode):
-    sys.exit(1)
-data = src.read_bytes()
-mode = stat.S_IMODE(st.st_mode)
-fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
-tmp = Path(tmp_name)
-try:
-    with os.fdopen(fd, "wb") as out:
-        os.fchmod(out.fileno(), mode)
-        out.write(data)
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(tmp, dst)
-except BaseException:
-    tmp.unlink(missing_ok=True)
-    raise
-' "$src" "$dst"
 }
 
 unit_can_install() {

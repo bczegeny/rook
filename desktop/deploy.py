@@ -221,10 +221,54 @@ def failed(stop: SystemExit) -> Optional[str]:
     return stop.code if isinstance(stop.code, str) else f"exit {stop.code}"
 
 
+def _probe_candidate(checkout: Path, is_git: bool, candidate: Optional[str], python: str, recover: Optional[Path]) -> Optional[str]:
+    """Export candidate (in a git checkout) and run its rook.py --probe. Sync recover.py when it passes."""
+    with tempfile.TemporaryDirectory(prefix="rook-probe-") as folder:
+        root = Path(folder) if is_git else checkout
+        try:
+            if is_git:
+                export(checkout, candidate, root)
+            problem = probe(root, python)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            problem = f"the export failed: {error}"
+        if problem:
+            return (f"The probe of {candidate[:7] if candidate else 'this install'} failed, so nothing moved and the "
+                    f"running Rook goes on:\n{problem}")
+        if recover and is_git and (text := git(checkout, "show", f"{candidate}:{RECOVER}").stdout):
+            (root / "rook-recover.py").write_text(text)
+            sync_recover(root / "rook-recover.py", recover)
+    return None
+
+
+def preflight(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional[str] = None,
+              record_path: Optional[Path] = None, lock: Optional[Path] = None,
+              recover: Optional[Path] = None) -> Optional[str]:
+    """Check unfinished records, git state and rook.py --probe synchronously before a detached deploy.
+    Return None when ready to proceed, else the error message for the caller."""
+    record_path = record_path or data_dir() / "deploy.json"
+    lock = lock or data_dir() / "deploy.lock"
+    recover = recover or data_dir() / "recover.py"
+    is_git = (checkout / ".git").exists()
+    with held(lock):
+        if (old := read_record(record_path)) and not old.finished:
+            answer = steps.ask("ready", wait=5)
+            if not (isinstance(answer, dict) and answer.get("ready") is True):
+                return (f"Deploy attempt {old.attempt} did not finish, and Rook is not ready. Roll it back first with: "
+                        f"python3 {recover}")
+        candidate = None
+        if is_git:
+            if git(checkout, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+                return f"{checkout} has local changes, so nothing moved."
+            candidate = commit_of(checkout, commit) if commit else None
+            if not candidate:
+                return f"{commit} is not a commit in {checkout}. Fetch it first."
+        return _probe_candidate(checkout, is_git, candidate, python or rook_python(steps.ask), recover)
+
+
 def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional[str] = None,
         ready_seconds: float = READY_SECONDS, record_path: Optional[Path] = None, lock: Optional[Path] = None,
         recover: Optional[Path] = None, recover_args: tuple[str, ...] = (), always_restart: bool = False,
-        say: Callable[[str], None] = print) -> int:
+        skip_probe: bool = False, say: Callable[[str], None] = print) -> int:
     """One deploy. Return the exit code; say() gets each line for the caller. recover_args go to the recovery tool,
     so a check can point it at scratch files. relay.py update asks for always_restart, so Rook always reports a new
     version."""
@@ -259,22 +303,11 @@ def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional
                 say(f"Rook is already at {candidate[:7]}.")
                 return 0
         python = python or rook_python(steps.ask)
-        with tempfile.TemporaryDirectory(prefix="rook-probe-") as folder:
-            root = Path(folder) if is_git else checkout
-            try:
-                if is_git:
-                    export(checkout, candidate, root)
-                problem = probe(root, python)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                problem = f"the export failed: {error}"
-            if problem:
-                say(f"The probe of {candidate[:7] if candidate else 'this install'} failed, so nothing moved and the "
-                    f"running Rook goes on:\n{problem}")
+        if not skip_probe:
+            if problem := _probe_candidate(checkout, is_git, candidate, python, recover):
+                say(problem)
                 return 1
             say(f"The probe of {candidate[:7] if candidate else 'this install'} passed.")
-            if is_git and (text := git(checkout, "show", f"{candidate}:{RECOVER}").stdout):
-                (root / "rook-recover.py").write_text(text)
-                sync_recover(root / "rook-recover.py", recover)
         attempt = uuid.uuid4().hex[:12]
         record = DeployRecord(attempt, previous, candidate, "probed", False, str(checkout), time.time())
         write_record(record, record_path)

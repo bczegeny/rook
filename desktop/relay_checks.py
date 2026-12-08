@@ -3319,6 +3319,8 @@ def check_deploy():
         # 1. A candidate that does not parse fails the probe: nothing moves, no record, Rook untouched.
         bad = commit({"desktop/rook.py": "def broken(:\n"})
         git_out("checkout", "-q", "--detach", c0)
+        assert "SyntaxError" in (deploy.preflight(bad, repo, steps, python=sys.executable, record_path=record,
+                                                  lock=lock, recover=recover) or "")
         assert run(bad) == 1 and git_out("rev-parse", "HEAD") == c0 and not record.exists() and not calls, said
         assert "nothing moved" in said[-1] and "SyntaxError" in said[-1], said
         # 2. A skill change needs a note: the checkout moves, Rook refreshes, no restart. The recovery tool syncs.
@@ -3349,6 +3351,9 @@ def check_deploy():
         done = subprocess.run(again, capture_output=True, text=True, timeout=30)
         assert done.returncode == 0 and "handled" in done.stdout, done  # The hook that waited: no notice needed.
         assert note.read_text() == text and deploy.read_record(record) == after and git_out("rev-parse", "HEAD") == c2
+        # A subsequent failure after rollback was already handled must not suppress alerts for 2 minutes.
+        done2 = subprocess.run(again, capture_output=True, text=True, timeout=30)
+        assert done2.returncode == 2 and note.read_text() == text, done2
         deploy.write_record(replace(after, at=after.at - 1000), record)
         assert subprocess.run(again, capture_output=True, timeout=30).returncode == 2 and note.read_text() == text
         # 5. A record left unfinished while Rook is not ready stops the next deploy until it is rolled back.
