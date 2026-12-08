@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: scripts/release-checks [name ...]
+# Usage: scripts/release-checks [--no-cache] [name ...]
 # Runs Rook's fast self-checks under scripts/capped, in scratch XDG folders, with no window, sound or microphone.
 # Each check's output goes to the scratch folder. A failed check prints its last lines. Names pick a subset.
 # Some checks run only when named: rook-media, rook-phone, flights, overlay-render, read-icons, read-icons7 and
@@ -11,12 +11,21 @@
 # HOME, XDG and working folders.
 # The whole run must finish within ROOK_CHECK_BUDGET seconds (default 120), and each check within ROOK_CHECK_LIMIT
 # seconds (default 90). A run over the budget fails: prune or speed up slow checks before adding more.
+# A pure check (run_pure) depends only on the tree and its Python. Its pass is kept in a cache, keyed by the tree hash
+# of this checkout as it is on disk, the check's name and arguments, and the Python. A rerun on the same tree prints
+# "cached". A failure is never kept. --no-cache runs every check. A copy with no .git gets no cache. A release from dev
+# to main runs with --no-cache.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 
 if [ -z "${ROOK_RELEASE_CHECKS_CAPPED:-}" ]; then
     ROOK_RELEASE_CHECKS_CAPPED=1 exec "$REPO/scripts/capped" env ROOK_RELEASE_CHECKS_CAPPED=1 "$0" "$@"
 fi
+NO_CACHE=0
+for arg do  # --no-cache is a flag, never a check name.
+    shift
+    if [ "$arg" = --no-cache ]; then NO_CACHE=1; else set -- "$@" "$arg"; fi
+done
 began=$(date +%s)
 LIMIT_SET=0
 [ -n "${ROOK_CHECK_LIMIT:-}" ] && LIMIT_SET=1
@@ -29,6 +38,7 @@ HAS_TIMEOUT=0
 command -v timeout >/dev/null 2>&1 && HAS_TIMEOUT=1
 
 # Read the real folders before the scratch ones replace them.
+REAL_HOME=$HOME
 REAL_DATA=${XDG_DATA_HOME:-$HOME/.local/share}
 REAL_CACHE=${XDG_CACHE_HOME:-$HOME/.cache}
 PY=${ROOK_PYTHON:-}
@@ -58,6 +68,37 @@ mkdir -p "$X/guard" "$X/gst"
 chmod 700 "$X"
 : > "$X/.rook-check-scratch"  # desk.CHECK_SCRATCH_MARK: each check's guard looks for it.
 
+# The tree hash of this checkout as it is on disk: tracked, changed and untracked files, and the local-only folders.
+# Git reads this checkout by path, with no GIT_ variable of the caller, a private index and a private object folder,
+# so nothing is written into the repository. The pinned requirements are in the tree, so the hash covers them.
+tree_hash() (
+    # shellcheck disable=SC2046  # Each GIT_ variable name is one word.
+    unset $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p')
+    [ -e "$REPO/.git" ] && cd "$REPO" || exit 1
+    [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)" ] || exit 1
+    common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+    GIT_DIR=$(git rev-parse --absolute-git-dir) || exit 1
+    mkdir -p "$X/git/objects" || exit 1
+    export GIT_DIR GIT_WORK_TREE="$REPO" GIT_INDEX_FILE="$X/git/index" GIT_OBJECT_DIRECTORY="$X/git/objects"
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES="$common/objects"
+    set -- -c core.autocrlf=false -c core.fsmonitor=false -c core.untrackedCache=false -c gc.auto=0 \
+        -c filter.lfs.smudge= -c filter.lfs.clean= -c filter.lfs.process= -c filter.lfs.required=false
+    git "$@" add -A . > /dev/null 2>&1 || exit 1
+    for local in wow stage AGENTS.md; do
+        if [ -e "$local" ]; then git "$@" add -A -f -- "$local" > /dev/null 2>&1 || exit 1; fi
+    done
+    git "$@" write-tree
+)
+TREE=""
+CACHE="$REAL_CACHE/rook/check-cache"
+if [ "$NO_CACHE" -eq 0 ] && TREE=$(tree_hash) && mkdir -p "$CACHE"; then
+    py_id() { "$1" -c 'import os, sqlite3, sys; print(os.path.realpath(sys.executable), sys.prefix, sys.version,
+sqlite3.sqlite_version)'; }
+    PY_ID=$(py_id "$PY") && SYS_PY_ID=$(py_id "$SYS_PY") || TREE=""
+else
+    TREE=""
+fi
+
 # A check that reaches a real desktop tool, the agent or the sound gets a refusal, never the real program.
 for tool in claude grim hyprctl notify-send paplay pw-play pw-cat pw-record arecord parecord pactl; do
     printf '#!/bin/sh\necho "guard: a check called the real %s" >&2\nexit 97\n' "$tool" > "$X/guard/$tool"
@@ -82,6 +123,8 @@ scratch() {
 export PATH="$X/guard:$PATH" PYTHONDONTWRITEBYTECODE=1 TMPDIR="${TMPDIR:-/tmp}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$REAL_CACHE/uv}" UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$REAL_DATA/uv/python}"
 export HF_HOME="${HF_HOME:-$REAL_CACHE/huggingface}" HF_HUB_OFFLINE=1
+# The real npm cache, so everystate runs from it offline under the scratch HOME.
+export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-$REAL_HOME/.npm}"
 # Empty GStreamer plugin folders, so no camera or audio plugin loads.
 export GST_PLUGIN_PATH_1_0="$X/gst" GST_PLUGIN_SYSTEM_PATH_1_0="$X/gst" GST_PLUGIN_PATH="$X/gst"
 export GST_PLUGIN_SYSTEM_PATH="$X/gst" GST_REGISTRY_1_0="$X/gst/registry.bin"
@@ -141,6 +184,20 @@ named() {
             ;;
     esac
 }
+# A pure check: a pass kept for this tree, check and Python prints as cached, and a new pass is kept.
+run_pure() {
+    if [ -n "$TREE" ] && { [ -z "$PICK" ] || case " $PICK " in *" $1 "*) true ;; *) false ;; esac; }; then
+        key=$(printf '%s\n' "$TREE" "$*" "$PY_ID" "$SYS_PY_ID" | git hash-object --stdin)  # Some run both Pythons.
+        if [ -f "$CACHE/$key" ]; then
+            names="$names $1"
+            echo "0 0 0" > "$X/res-$1"
+            cp "$CACHE/$key" "$X/hit-$1"
+            return
+        fi
+        echo "$key" > "$X/key-$1"
+    fi
+    run "$@"
+}
 PICK="$*"
 
 # Every check, slowest first, so the slow ones start at once and none is left running alone at the end.
@@ -166,10 +223,10 @@ run pi-harness "$SYS_PY" desktop/pi_harness.py --check-pi
 run rook-dark "$PY" desktop/rook.py --check-dark
 run relay-shared-memory "$SYS_PY" desktop/relay.py --check-shared-memory
 run update-check "$SYS_PY" desktop/update_check.py --check
-run check-guard "$SYS_PY" scripts/check_state_paths.py --guard "$PY" "$SYS_PY"
+run_pure check-guard "$SYS_PY" scripts/check_state_paths.py --guard "$PY" "$SYS_PY"
 run surface "$SYS_PY" desktop/surface.py --check
 run agy-harness "$PY" desktop/agy_harness.py --check
-run state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
+run_pure state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
 run rook-replay "$PY" desktop/rook.py --check-replay
 run antigravity-home "$SYS_PY" desktop/antigravity_home.py check
 run speech-warm "$PY" desktop/speech.py --check-warm
@@ -179,18 +236,20 @@ run rook-timing "$PY" desktop/rook.py --check-timing
 run rook-steps "$PY" desktop/rook.py --check-steps
 run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
 run reflect "$SYS_PY" desktop/reflect.py
-run boundaries "$SYS_PY" scripts/check_boundaries.py
+run_pure boundaries "$SYS_PY" scripts/check_boundaries.py
+run lint "$SYS_PY" scripts/check_lint.py
+run formal "$SYS_PY" scripts/check_formal.py
 run turn-end "$PY" desktop/turn_end.py --check
 run start-limit "$SYS_PY" desktop/start_limit.py --check
 run recall "$SYS_PY" desktop/recall.py --check
 run overlay-viewer "$SYS_PY" desktop/overlay.py --check-viewer
-run journal "$SYS_PY" desktop/journal.py
+run_pure journal "$SYS_PY" desktop/journal.py
 run codex-harness "$SYS_PY" desktop/codex_harness.py --check
 run work "$SYS_PY" desktop/work.py
 run t3-state "$SYS_PY" desktop/t3_state.py --check
 run speech-words "$PY" desktop/speech.py --check-words
 run models "$SYS_PY" desktop/models.py --check
-run machine "$SYS_PY" desktop/machine.py
+run_pure machine "$SYS_PY" desktop/machine.py
 run agent-inbox "$SYS_PY" desktop/agent_inbox.py --check
 # Checks that run only when named: each alone takes a large share of the 2-minute budget.
 # rook-media and rook-phone use a headless browser or media; flights runs sampled flights cases beside the model's
@@ -212,9 +271,18 @@ fi
 failed=0
 for name in $names; do
     read -r code secs lim < "$X/res-$name" 2>/dev/null || { code=99; secs=0; lim=0; }
-    if [ "$code" -eq 0 ]; then
+    if [ -f "$X/hit-$name" ]; then
+        age=$(( $(date +%s) - $(cat "$X/hit-$name") ))
+        if [ "$age" -lt 120 ]; then age="$age s"; elif [ "$age" -lt 7200 ]; then age="$((age / 60)) min"
+        elif [ "$age" -lt 172800 ]; then age="$((age / 3600)) h"; else age="$((age / 86400)) d"; fi
+        echo "ok    $name (cached, $age ago)"
+    elif [ "$code" -eq 0 ]; then
         echo "ok    $name ($secs s)"
         echo "$secs $name" >> "$X/times"
+        if [ -f "$X/key-$name" ]; then  # Kept whole or not at all: a private file, then a rename into place.
+            key=$(cat "$X/key-$name")
+            date +%s > "$CACHE/.$key.$$" && mv "$CACHE/.$key.$$" "$CACHE/$key"
+        fi
     else
         failed=$((failed + 1))
         if [ "$HAS_TIMEOUT" -eq 1 ] && [ "$lim" -gt 0 ] && { [ "$code" -eq 124 ] || { [ "$code" -eq 137 ] && [ "$secs" -ge "$lim" ]; }; }; then

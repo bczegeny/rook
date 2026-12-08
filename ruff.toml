@@ -1,0 +1,12 @@
+# Bug rules only, no style rules. scripts/check_lint.py runs ruff with this file over desktop/ and scripts/.
+# check_lint.py also holds the baseline of findings that were in the code when the lint check began.
+[lint]
+# F: pyflakes (undefined names, unused imports and variables, redefinitions). E711 and E712: comparison with None,
+# True or False. E722: a bare except. B006: a mutable default argument.
+select = ["F", "E711", "E712", "E722", "B006"]
+# An f-string with no placeholder is style, not a bug.
+ignore = ["F541"]
+
+[lint.per-file-ignores]
+# A *_checks.py file runs inside its module's namespace through exec(), so its names come from that module.
+"desktop/*_checks.py" = ["F821"]

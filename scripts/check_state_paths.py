@@ -147,7 +147,7 @@ def runner_entries():
     found = []
     for flags in re.findall(r"^for flag in ([a-z ]+);", text, re.M):
         found += [("PY", "desktop/rook.py", [f"--check-{flag}"]) for flag in flags.split()]
-    for python, file, args in re.findall(r'^\s*(?:run|named) [\w-]+ "\$(PY|SYS_PY)" (desktop/\S+\.py) ?(.*)$', text, re.M):
+    for python, file, args in re.findall(r'^\s*(?:run|run_pure|named) [\w-]+ "\$(PY|SYS_PY)" (desktop/\S+\.py) ?(.*)$', text, re.M):
         found.append((python, file, args.split()))  # The scripts/ checks read only the repo, so they are left out.
     return found
 
