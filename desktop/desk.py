@@ -876,6 +876,25 @@ def _mac_mic_apps(timeout=0.4):
         return None
 
 
+def mac_default_input_device():
+    """Return the current macOS CoreAudio default input AudioDeviceID (int), or None on non-macOS or error."""
+    import ctypes
+    from ctypes import c_uint32, byref
+
+    class _Addr(ctypes.Structure):
+        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+
+    try:
+        ca, _ = _mac_load_libs()
+        dev, size = c_uint32(0), c_uint32(4)
+        addr = _Addr(_mac_fourcc("dIn "), _mac_fourcc("glob"), 0)
+        if ca.AudioObjectGetPropertyData(1, byref(addr), 0, None, byref(size), byref(dev)) != 0 or not dev.value:
+            return None
+        return int(dev.value)
+    except (OSError, AttributeError):
+        return None
+
+
 def _mac_camera_active():
     """Return True when any macOS CoreMediaIO camera device is running, False when idle, or None on query error."""
     import ctypes
