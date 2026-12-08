@@ -5202,18 +5202,18 @@ class Companion:
             await self.read_stream()
         except Exception as exc:
             self.log("agent_read_failed", error=repr(exc))
-            if agent.returncode is None:
+            if agent.returncode is None and hasattr(agent, "kill"):
                 with contextlib.suppress(ProcessLookupError):
                     agent.kill()
                 if hasattr(agent, "wait"):
                     await agent.wait()
         if not self.exit.is_set():
-            if agent.returncode is None:
+            if agent.returncode is None and hasattr(agent, "kill"):
                 with contextlib.suppress(ProcessLookupError):
                     agent.kill()
                 if hasattr(agent, "wait"):
                     await agent.wait()
-            if self.agent is agent:
+            if self.agent is agent and hasattr(agent, "kill"):
                 self.agent = None
         self.clear_handoff()
         stall, self.stall_cut = self.stall_cut, None
