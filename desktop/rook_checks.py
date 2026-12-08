@@ -4944,20 +4944,34 @@ def check_dark():
             assert record.read("SELECT goal FROM handsoff WHERE id = ?", (kept["night_id"],))[0][0] == goal
             assert relay.dark_line(kept).endswith(goal) and "hands-off" in relay.dark_line(kept)
             assert not c.dark_request("on", "{}")["ok"]  # Dark over hands-off would lose the night's report.
-            # A mailbox item waits on the export thread, which Rook answers at night.
+            # Mailbox items wait on the export thread (question + needs), which Rook answers at night.
+            here = watch.machine_for(None)
+            record.write("INSERT INTO items (id, kind, source_key, state, summary, machine, thread, request, "
+                         "created, updated, observed_at) VALUES ('mb-1', 'question', 'k-1', 'open', 'Option A or B?', "
+                         "?, 't-acme', ?, ?, ?, ?)", (here, json.dumps({"id": "req-1"}), 1.0, 1.0, 1.0))
             record.write("INSERT INTO items (id, kind, source_key, state, summary, machine, thread, created, updated, "
-                         "observed_at) VALUES ('mb-1', 'question', 'k-1', 'open', 'Option A or B?', 'here', 't-acme', ?, "
-                         "?, ?)", (1.0, 1.0, 1.0))
+                         "observed_at) VALUES ('mb-2', 'needs', 'k-2', 'open', 'Waiting on export', ?, 't-acme', "
+                         "?, ?, ?)", (here, 1.0, 1.0, 1.0))
             # A thread's news at night: a silent turn whose first lines carry the fact line and the goal as said.
             said.clear()
             await c.submit("The export thread asks: A or B?", source="inbox")
             night_turn = c.latest_turn
             assert night_turn in c.handsoff_turns and "Hands-off mode is on, from" in sent[-1], sent[-1]
             assert "Nobody hears you" in sent[-1] and goal in sent[-1] and "ledger record" in sent[-1], sent[-1]
-            c.call_key, c.work_job, c.fan_send = (lambda *a, **k: "k-a"), (lambda *a: None), (lambda *a: None)
-            c.journal_send("call-1", "mcp__t3__t3_pending_request", {"threadId": "t-acme", "action": "respond"})
+            c.work_job, c.fan_send, c.pulse_send, c.flush_fan, c.settle_fan = (
+                (lambda *a: None), (lambda *a: None), (lambda *a: None), (lambda *a: None), (lambda *a: None))
+            c.pending_lock = asyncio.Lock()
+            # Answering a pending question card in a hands-off turn keeps the item open and marks it answered_by_rook.
+            respond_use = {"type": "assistant", "message": {"content": [{
+                "type": "tool_use", "id": "call-1", "name": "mcp__t3__t3_pending_request",
+                "input": {"threadId": "t-acme", "action": "respond", "requestId": "req-1", "answers": {"q1": "A"}},
+            }]}}
+            respond_res = {"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": "call-1",
+                "content": json.dumps({"sequence": 1, "status": "resolved", "requestId": "req-1"}),
+            }]}}
             for key, outcome in (("k-a", "landed"), ("k-b", "failed")):  # Code supplies each send, reason or not.
-                record.send_intent(key, "t3_pending_request", "here", "t-acme", "check", night_turn, f"send {key}")
+                record.send_intent(key, "t3_pending_request", here, "t-acme", "check", night_turn, f"send {key}")
                 record.send_settle(key, outcome, "refused" if outcome == "failed" else "sent")
             # The end time passes while the turn runs. A record that cannot be written keeps the mode, and dark.json.
             c.dark["until"] = time.time() - 1
@@ -4976,10 +4990,21 @@ def check_dark():
             finally:
                 reopened.conn.close()
             assert [entry[1][0] for entry in c.inbox.entries()] == ["show", "back"], c.inbox.entries()
+            # A turn already inside deliver_one when morning_ids becomes non-empty yields "dark" instead of looping.
+            c.hold_seen = {}
+            c.notify_waiting = lambda *a, **k: None
+            assert await c.deliver_one(time.time(), "inbox", "News waiting behind night turn.", []) == "dark"
             # The turn that started in the mode stays silent to its end, and its answer is the record.
-            await stream(text("I picked option A."), result("Asked A or B. I picked A: the goal covers it."))
+            await stream([respond_use, respond_res], text("I picked option A."),
+                         result("Asked A or B. I picked A: the goal covers it."))
+            await asyncio.sleep(0)
             settled()
             assert said == [] and night_turn not in c.handsoff_turns, said
+            # A later mailbox sync with zero pending requests still keeps hands-off-answered items open for the owner.
+            mailbox.sync({"all_threads": [{"machine": here, "thread_id": "t-acme", "pending_count": 0}]},
+                         question_lists={(here, "t-acme"): []})
+            assert record.read("SELECT state FROM items WHERE id = 'mb-1'")[0][0] == "open"
+            assert record.read("SELECT state FROM items WHERE id = 'mb-2'")[0][0] == "open"
             # Held news waits for the report: delivery holds it, the back turn and the report go.
             assert delivery("show", **c.dark_states()) == ("hold", "report"), c.dark_states()
             assert delivery("back", **c.dark_states()) == ("deliver", None)
@@ -4996,11 +5021,32 @@ def check_dark():
             assert lead.startswith("Hands-off mode ended.") and told.startswith("Your morning report"), (lead, told)
             assert "Asked A or B. I picked A" in told and "Open in the mailbox now" in told, told
             assert "morning report" in startup_turn(time.time(), "", owed=owed), "a restart's report carries it"
-            c.notices_heard(owed[3])
-            settled()
-            assert not c.morning_ids and not record.morning_owed() and not c.dark_held, c.morning_ids
-            assert [entry[1][0] for entry in c.inbox.entries()] == ["show"], c.inbox.entries()
-            c.inbox.take(("show",))
+            # A back turn carrying morning_ids that fails (error or PASS) schedules a retry instead of freezing news.
+            scheduled = []
+            real_call_later = c.loop.call_later
+            c.loop.call_later = lambda delay, fn, *a: scheduled.append((delay, fn, a))
+            try:
+                saved_dark_ended = c.dark_ended
+                c.dark_ended = None
+                c.unheard({"turn": "t-err", "back": saved_dark_ended, "notices": list(owed[3]), "news": []}, quiet=True)
+                assert c.dark_ended == saved_dark_ended and scheduled and scheduled[0][0] == RETRY_SECONDS, scheduled
+                scheduled[0][1](*scheduled[0][2])
+                assert [entry[1][0] for entry in c.inbox.entries()] == ["back"], c.inbox.entries()
+                c.inbox.take(("back",))
+            finally:
+                c.loop.call_later = real_call_later
+            # Without a running voice, a non-error morning-report turn shown as text settles morning_ids and releases news.
+            saved_voice, c.voice = c.voice, None
+            try:
+                await c.submit("Morning report turn.", source="back")
+                c.carry((), notices=owed[3], back=c.dark_ended)
+                await stream(result("Here is your morning report."))
+                settled()
+                assert not c.morning_ids and not record.morning_owed() and not c.dark_held, c.morning_ids
+                assert [entry[1][0] for entry in c.inbox.entries()] == ["show"], c.inbox.entries()
+                c.inbox.take(("show",))
+            finally:
+                c.voice = saved_voice
             # A phone request is answered and leaves the mode on; a word at the desk ends it.
             c.matt_turn, c.latest_turn, c.pending_turns = False, None, set()
             await handsoff_on()

@@ -867,10 +867,11 @@ class Journal:
         self.write("INSERT OR IGNORE INTO handsoff_turns (handsoff_id, turn, at) VALUES (?, ?, ?)",
                    (night, turn, time.time() if at is None else at))
 
-    def handsoff_items(self, night, turn, thread, at=None):
-        """Mark the open mailbox items of a thread that a hands-off turn sent to as answered by Rook. They stay open."""
+    def handsoff_items(self, night, turn, machine, thread, at=None):
+        """Mark the open mailbox items of a thread that a hands-off turn answered as answered by Rook. They stay open."""
         self.write("INSERT OR IGNORE INTO handsoff_items (handsoff_id, item_id, turn, at) SELECT ?, id, ?, ? FROM items "
-                   "WHERE state = 'open' AND thread = ?", (night, turn, time.time() if at is None else at, thread))
+                   "WHERE state = 'open' AND machine = ? AND thread = ?",
+                   (night, turn, time.time() if at is None else at, machine, thread))
 
     def handsoff_end(self, night, now=None):
         """End the night and owe the morning report, in one transaction, and return the notice's id. A night already

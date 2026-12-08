@@ -4983,12 +4983,13 @@ class Companion:
                 self.answered = self.latest_turn if speaking and self.voice_id else None
                 # Only a running voice can play the answer to its end, as settle_request says too.
                 # With no running voice, or a voice he silenced, the answer showed as text above: its news is used up.
-                if (self.silenced_turn in completed and self.stamp and self.stamp["turn"] in completed
-                        and self.stamp.get("notices")):  # He chose silence: its notices settle with its news, not apart.
+                no_voice = self.voice is None or self.voice.returncode is not None
+                if ((self.silenced_turn in completed or (no_voice and not message.get("is_error") and bool(answer)
+                                                         and not passed(spoken_lead(answer)) and not muted))
+                        and self.stamp and self.stamp["turn"] in completed and self.stamp.get("notices")):
                     self.notices_heard(self.stamp["notices"])
-                self.settle_stamp(completed, speaking and self.voice is not None and self.voice.returncode is None,
-                                  quiet or self.voice is None or self.voice.returncode is not None
-                                  or self.silenced_turn in completed)
+                self.settle_stamp(completed, speaking and not no_voice,
+                                  quiet or no_voice or self.silenced_turn in completed)
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and self.voice is not None and self.voice.returncode is None)
                 self.finish_turn_timing(completed)
@@ -5144,7 +5145,9 @@ class Companion:
                                  else self.hold_names(block.get("id"), block.get("input"))
                                  if block.get("name") == "mcp__t3__t3_thread_send"
                                  and message.get("parent_tool_use_id") is None else None)
-                        self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named)
+                        handsoff_call = ((self.handsoff_night, self.latest_turn)
+                                         if self.latest_turn in self.handsoff_turns else None)
+                        self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named, handsoff_call)
                         if block.get("name") in SEND_TOOLS:
                             self.journal_send(block.get("id"), block.get("name"), block.get("input"))
                             if not twin:  # A declined call's twin is the same send: it pulsed once.
@@ -5174,14 +5177,22 @@ class Companion:
                     if block.get("type") == "tool_result" and (record := self.delegating.pop(block.get("tool_use_id"),
                                                                                               None)):
                         call, named = record[:2], record[2] if len(record) > 2 else None
+                        handsoff_call = record[3] if len(record) > 3 else None
                         sent_key = None  # The key of a send whose entry moves once its result says where it went.
                         if call[0] in SEND_TOOLS and isinstance(call[1], dict) and (
                                 key := self.call_key(block.get("tool_use_id"), *call, done=True)):
                             sent_key = key
-                            if outcome := send_outcome(call[0], block.get("content"), block.get("is_error")):
+                            outcome = send_outcome(call[0], block.get("content"), block.get("is_error"))
+                            if outcome:
                                 self.journal_write("send_settle", key, *outcome)
                                 if outcome[0] == "failed":  # Its draft says the send failed, and a retry takes it.
                                     self.work_job(self.failed_work, key)
+                            if (handsoff_call and not block.get("is_error") and (not outcome or outcome[0] != "failed")
+                                    and call[1].get("threadId")
+                                    and (call[0] != "mcp__t3__t3_pending_request" or call[1].get("action") == "respond")):
+                                self.journal_write("handsoff_items", handsoff_call[0], handsoff_call[1],
+                                                   watch.machine_for(call[1].get("environmentId")),
+                                                   call[1]["threadId"], time.time())
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
                         if named and message.get("parent_tool_use_id") is not None:  # A subagent's, under its id.
                             self.share_note(block.get("tool_use_id"))
@@ -5200,7 +5211,9 @@ class Companion:
                                                           str(call[1]["threadId"]))
                         elif call[0] == "mcp__t3__t3_pending_request":  # Code, not the model, keeps questions current.
                             if seen := watch.pending(call[1], block.get("content"), block.get("is_error")):
-                                self.loop.create_task(self.note_pending(seen))
+                                # A question Rook answered at night stays open until the owner closes it after the report.
+                                if not (handsoff_call and seen[0] == "respond"):
+                                    self.loop.create_task(self.note_pending(seen))
                         elif found := watch.delegation(*call, block.get("content"), block.get("is_error")):
                             if found[0] not in relay.active_build_threads().values():
                                 # sent_work or cli_work below marks this send's own entry by its number. A mark
@@ -9475,8 +9488,6 @@ class Companion:
                       args.get("title") or "" if tool == "t3_thread_launch" else "",
                       args.get("message") if tool == "t3_thread_send" else None, args.get("projectId"))
             self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent)
-            if self.latest_turn in self.handsoff_turns and args.get("threadId"):  # Its items stay open, marked.
-                self.journal_write("handsoff_items", self.handsoff_night, self.latest_turn, args["threadId"], time.time())
             self.fan_send(key, tool, args)
 
     def named_closes(self, thread, message):
@@ -10113,6 +10124,7 @@ class Companion:
         interrupt() and read_agent() for a turn cut or left unanswered, and a turn the harness failed to send. The news
         an unprompted turn told itself goes back the same way, unless quiet: an answer with nothing to say aloud used it
         up untold, so it is not given again. An explicit stop or silence then settles it, in settle_cut."""
+        morning_left = bool(stamp and (set(stamp.get("notices") or ()) & self.morning_ids))
         if stamp and quiet:
             for arrived, event, text, extra in stamp.get("news", ()):
                 self.inbox.done(arrived, event, text)
@@ -10123,6 +10135,14 @@ class Companion:
             stamp.setdefault("dark_before", self.dark_ended)  # So a stop that settles it can put dark_ended back.
             self.dark_ended = self.dark_ended or stamp["back"]
             stamp["news"] = [*stamp.get("news", ()), (stamp["back"][1], "back", "", [])]
+        elif stamp and quiet and morning_left:
+            # A morning report that failed (error or PASS) stays owed: retry back after RETRY_SECONDS so news unblocks.
+            retry_back = stamp.get("back") or (self.started, time.time(), False, True)
+            self.dark_ended = self.dark_ended or retry_back
+            def retry_morning(entry=(retry_back[1], ("back", ""))):
+                if self.morning_ids and not self.inbox.has_urgent(lambda e: e[1][0] == "back"):
+                    self.inbox.requeue_first([entry])
+            self.loop.call_later(RETRY_SECONDS, retry_morning)
         if stamp:
             stamp["back"] = None
             stamp["began"] = False  # Given back: what the owner heard of it never counts again.
@@ -10549,7 +10569,7 @@ class Companion:
                         self.missed_events += 1
                     self.log("event_dropped", reason="stale", waited=round(time.time() - extra[1], 1))
                     return False
-                if reason == "dark":  # A task timer runs while dark; everything else is held.
+                if reason in ("dark", "report"):  # Dark or an owed morning report holds routine news until it ends.
                     if event == "startup":
                         self.held_note = None
                     return "dark"
