@@ -2676,6 +2676,70 @@ def check():
             # the new Rook has not opened yet. tell and timer reach the record through Rook's socket, and the
             # mailbox commands through the mailbox's own checked open.
             assert "sqlite3." + "connect" not in Path(__file__).read_text()
+            # A build brief carries, apart from the owner's words, what landed in the project in the last day and the
+            # later commits on the default branch that touch the files of the thread's last commit, here from a
+            # scratch repository. notify keeps a promise, and a thread's own live update leaves Rook a landing note.
+            import journal
+            land_cfg, land_state, repo = Path(folder) / "land-config", Path(folder) / "land", Path(folder) / "repo"
+            shutil.copytree(test_cfg, land_cfg)
+            (land_cfg / "rook/skills/workspace").mkdir(parents=True)
+            (land_cfg / "rook/skills/workspace/SKILL.md").write_text(f"| rook | `{repo}` | oak | rook | p1 |\n")
+            repo.mkdir()
+            hashes = []
+            for at, (name, subject) in enumerate((("a.py", "Base"), ("a.py", "Thread change"), ("b.py", "Other file"),
+                                                  ("a.py", "Later fix"))):
+                (repo / name).write_text(subject)
+                stamp = {"GIT_AUTHOR_DATE": f"@{1700000000 + at} +0000", "GIT_COMMITTER_DATE": f"@{1700000000 + at} +0000"}
+                for git_args in ((["init", "-q", "-b", "main"],) if not at else ()) + (["add", name], [
+                        "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", subject]):
+                    subprocess.run(["git", "-C", str(repo), *git_args], check=True, capture_output=True,
+                                   env={**os.environ, **stamp})
+                hashes.append(subprocess.run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], check=True,
+                                             capture_output=True, text=True).stdout.strip())
+            with work.changing(land_state / "rook/work.json") as data:
+                landed = work.add(data, {"wish": "fix the halo", "name": "halo fix", "project": "rook", "machine": "oak",
+                                         "thread": test_fable}, "thread x", time.time())
+                work.change(landed, {"state": "live", "commit": hashes[1]}, "thread x", time.time())
+                pending = work.add(data, {"wish": "dim the glow", "project": "rook", "machine": "oak",
+                                          "thread": test_fable}, "thread x", time.time())
+            land = run_cli(land_state, ["handoff", "--print", "-"], "Fix the glow.\n", cfg_dir=land_cfg)
+            assert land.returncode == 0, land.stderr
+            assert (f"Fix the glow.\n\nRook's own reading, from its records, not {settings.render(OWNER)}'s words:\n"
+                    f"What landed in this project in the last day:\n- Landed in rook: halo fix. Commit {hashes[1]}.\n\n"
+                    f"Later commits on the default branch of rook touch files that commit {hashes[1]} changed: "
+                    f"{hashes[3]} Later fix. A branch commit") in land.stdout, land.stdout
+            record = journal.Journal(land_state / "rook/mailbox.db").open()
+            record.conn.close()
+            kept = run_cli(land_state, ["notify", str(landed["id"]), "Tell when the halo fix is in use."], cfg_dir=land_cfg)
+            missing = run_cli(land_state, ["notify", "99", "Tell."], cfg_dir=land_cfg)
+            assert kept.returncode == 0 and missing.returncode != 0 and "no entry 99" in missing.stderr, (kept, missing)
+            land_env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT")}
+            land_env.update(XDG_STATE_HOME=str(land_state), XDG_RUNTIME_DIR=str(iso / "run"), XDG_CONFIG_HOME=str(land_cfg),
+                            XDG_DATA_HOME=str(iso / "data"), XDG_CACHE_HOME=str(iso / "cache"))
+            for _ in range(2):  # Only the update that makes it live leaves a note.
+                went = run_relay(["work", "update", str(pending["id"]), "--state", "live", "--commit", "c0ffee1"],
+                                 land_env, "", fresh)
+                assert went.returncode == 0, went.stderr
+            record = journal.Journal(land_state / "rook/mailbox.db").open()
+            assert [tuple(row) for row in record.read("SELECT work, text, closed FROM promises")] == [
+                (landed["id"], "Tell when the halo fix is in use.", None)]
+            assert [tuple(row) for row in record.read("SELECT text, source FROM turn_lines")] == [
+                ("Landed in rook: dim the glow. Commit c0ffee1.", "landing")]
+            record.conn.close()
+            # A flag-like commit cannot inject git options or write files.
+            pwn = Path(folder) / "git-inject-pwned"
+            with work.changing(land_state / "rook/work.json") as data:
+                work.change(work.find(data, pending["id"]), {"commit": f"--output={pwn}"}, "thread x", time.time())
+            safe_land = run_cli(land_state, ["handoff", "--print", "-"], "Fix the glow.\n", cfg_dir=land_cfg)
+            assert safe_land.returncode == 0 and not pwn.exists() and "Later commits" not in safe_land.stdout
+            # Explicit work close/drop closes open promises; a live update does not.
+            kept2 = run_cli(land_state, ["notify", str(pending["id"]), "Tell when dim glow ships."], cfg_dir=land_cfg)
+            assert kept2.returncode == 0, kept2.stderr
+            closed_res = run_cli(land_state, ["work", "close", str(landed["id"])], cfg_dir=land_cfg)
+            assert closed_res.returncode == 0, closed_res.stderr
+            record = journal.Journal(land_state / "rook/mailbox.db").open()
+            assert [row[0] for row in record.read("SELECT work FROM promises WHERE closed IS NULL")] == [pending["id"]]
+            record.conn.close()
             # Old handoff --print without --work writes no work entry and prints only the framed brief.
             plain_state = Path(folder) / "plain"
             plain_res = run_cli(plain_state, ["handoff", "--print", "-"], numbered_brief, cfg_dir=test_cfg)

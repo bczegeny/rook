@@ -57,6 +57,7 @@ STOP_SECONDS = 5  # A timed-out command gets this long after TERM to clean up, b
 KEEP_SECONDS = 30 * 60  # A thread that finished with nothing pending is watched this much longer.
 QUIET_SECONDS = 40 * 60  # A busy thread with no new item this long gets a silent "quiet since" mark.
 UNREACHABLE_SECONDS = 2 * 3600  # A thread that cannot be read this long is dropped quietly.
+GIT_SECONDS = 5  # One read-only git call for the overlap line of a resume.
 # With thread_milestones on, a busy thread's new "For Rook:" messages reach the owner at most this often. The ones in
 # between join the next.
 MILESTONE_SECONDS = 10 * 60
@@ -144,6 +145,45 @@ def local_machine():
         if not (entry.get("run") or []):
             return name
     return socket.gethostname().split(".")[0] or "local"
+
+
+def overlap(machine, project, commit):
+    """The later commits on the default branch of the project's repository that touch the files commit changed, as
+    "hash subject" lines, oldest last as git logs them. The repository is the project's folder on machine, from the
+    owner's projects table. [] when the commit, the folder or git is missing or fails, or the machine is another one.
+    It only reads."""
+    if not (isinstance(commit, str) and commit.strip() and project) or machine != local_machine():
+        return []
+    raw = commit.strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{4,64}", raw):
+        return []
+    import agent_inbox  # Here: the owner's projects table, read only for a resume to a thread with a commit.
+    path = next((folder for title, folder in agent_inbox.projects_by_machine().get(machine.lower(), ())
+                 if title.casefold() == project.casefold()), None)
+    if not path:
+        return []
+
+    def git(*args):
+        return subprocess.run(["git", "--no-optional-locks", "--literal-pathspecs", "-C", path,
+                               "-c", "core.quotepath=off", *args], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=GIT_SECONDS, check=True).stdout
+    try:
+        sha = git("rev-parse", "--verify", "--quiet", "--end-of-options", f"{raw}^{{commit}}").strip()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+            return []
+        files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "--root", sha).splitlines()
+        if not files:
+            return []
+        try:
+            branch = git("rev-parse", "--abbrev-ref", "origin/HEAD").strip()
+        except subprocess.CalledProcessError:  # No remote default: the checkout's own branch.
+            branch = "HEAD"
+        made = git("log", "-1", "--format=%ct", "--end-of-options", sha).strip()
+        if not made.isdigit():
+            return []
+        return git("log", f"--since={made}", "--format=%h %s", "--end-of-options", f"{sha}..{branch}", "--", *files).splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return []
 
 
 def on(machine, *args):
@@ -497,6 +537,9 @@ class Watcher:
         self.work_error = None  # The last error from the work list, logged once.
         self.machines_error_logged = None  # The last machines.json warning logged once.
         self.milestones = False  # The thread_milestones setting, read from the file at each poll.
+        # Rook sets this: promises(machine, thread, why) gives Rook the open promises on the thread's work entries when
+        # the watcher lets the thread go, or a build thread goes quiet. why says what happened to the thread.
+        self.promises = None
         self.roster = None  # Rook sets this: the global scan reads projects the roster knows by id too.
         self.scan_errors = {}  # machine: the last scan error, logged once.
         self.scanned = set()  # Each machine a scan has tried since this start, read or not.
@@ -517,6 +560,34 @@ class Watcher:
             self.log("machines_error", error=err)
         elif not err:
             self.machines_error_logged = None
+
+    def drop(self, key, why):
+        """Stop watching a T3 thread. An open promise on its work entries reaches Rook with why."""
+        self.entries.pop(key, None)
+        if self.promises and not key[1].startswith(HERDR):  # The work list names T3 threads only.
+            self.promises(*key, why)
+
+    def note_build_send(self, machine, thread):
+        """Rook sent to a build thread: start a fresh quiet spell even if the run finishes or fails before the next poll."""
+        if entry := self.entries.get((machine, thread)):
+            entry.pop("idle_since", None)
+            entry.pop("quiet_told", None)
+
+    def build_quiet(self, key, entry, state, now, run=None):
+        """A build thread that has run nothing for QUIET_SECONDS is quiet: an open promise on its work entries reaches
+        Rook once per quiet spell."""
+        changed_run = run is not None and entry.get("quiet_run") is not None and run != entry["quiet_run"]
+        if run is not None:
+            entry["quiet_run"] = run
+        if state == "busy" or changed_run:
+            entry.pop("idle_since", None)
+            entry.pop("quiet_told", None)
+            if state == "busy":
+                return
+        entry["idle_since"] = entry.get("idle_since") or now
+        if now - entry["idle_since"] >= QUIET_SECONDS and not entry.get("quiet_told") and self.promises:
+            entry["quiet_told"] = True
+            self.promises(*key, f"The build thread has run nothing for {QUIET_SECONDS // 60} minutes and shows {state}.")
 
     def keep_work(self, step, *args):
         """Keep Rook's work list in step with a thread. The list is data only: a failure is logged once and never
@@ -570,7 +641,7 @@ class Watcher:
                 self.watch_needs(machine, thread, f"The {name.capitalize()} build thread", scanned=False)
         for key, entry in list(self.entries.items()):
             if entry.get("needs_only") and not entry.get("scanned") and key not in wanted:
-                del self.entries[key]
+                self.drop(key, "The settings no longer name it a build thread, so Rook's watcher let it go.")
 
     def note_settled(self, machine, thread):
         """Rook settled the thread: its routine finishes are no longer news. A wait on the owner still is."""
@@ -773,7 +844,7 @@ class Watcher:
         if entry["sends"] <= 0 and not entry.get("subagents") and not entry.get("busy"):
             # Every run Rook started has been reported. The owner's own runs are not news. While a subagent or
             # background task is out, or a run is at work, the thread may still end a run that continues Rook's.
-            del self.entries[key]
+            self.drop(key, "Every run Rook started there was reported, so Rook's watcher let it go.")
 
     async def herdr(self, machine, *args, raw=False):
         """Return (one herdr call's result, None) or (None, an error), like show."""
@@ -1013,7 +1084,7 @@ class Watcher:
             # A needs-only watch outlives a dead link: it watches for a wait that must never be missed.
             if gone or not entry.get("needs_only") and now - entry["failed_since"] > UNREACHABLE_SECONDS:
                 self.log("watch_dropped", thread=entry["thread"], machine=entry["machine"], error=error)
-                self.entries.pop(key, None)
+                self.drop(key, f"Rook's watcher let it go, since it cannot be read: {error}")
             return
         entry["failed_since"] = None
         thread = detail.get("thread") or {}
@@ -1042,7 +1113,9 @@ class Watcher:
             if entry.pop("asked", None):  # The wait ended, so the work entry that waited on it runs again.
                 self.keep_work(work.thread_news, *(parent[:2] if parent else key), "busy", None, None)
             if entry.get("scanned"):
-                self.entries.pop(key, None)
+                self.drop(key, f"Its wait on {OWNER} ended, so Rook's watcher let it go. It shows {state}.")
+            else:
+                self.build_quiet(key, entry, state, now, run=run)
             return
         if state == "needs":
             # Until the thread runs again, Rook sends to it, or a user message follows, the question is open.
@@ -1238,7 +1311,8 @@ class Watcher:
             entry["finished_at"] = entry.get("finished_at") or now
             if (now - entry["finished_at"] > KEEP_SECONDS and not entry.get("subagents")
                     and not any(q[:2] == key for q in self.queued)):
-                del self.entries[key]
+                self.drop(key, f"It finished and showed nothing new for {KEEP_SECONDS // 60} minutes, so Rook's "
+                               "watcher let it go.")
 
     def milestone(self, entry, thread, messages, now):
         """Debug mode, thread_milestones on: tell a busy thread's new "For Rook:" messages from Rook's runs, a waiting
