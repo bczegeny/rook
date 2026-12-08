@@ -349,10 +349,11 @@ def build_send_array_3d(grains: int, rng: random.Random):
 # teardown has nothing left to undo.
 # ---------------------------------------------------------------------------
 GENESIS_BALL = 13.0             # The ball's radius, px, before its last breath in.
-GENESIS_SHELL = (72.0, 90.0)    # How far the burst throws a grain, px: a ring, inside the planets' orbit.
-GENESIS_OUT = 0.55              # Seconds the burst takes to reach its shell.
-GENESIS_BACK = (0.5, 0.8)       # A grain turns for home between these seconds after the fire, ...
-GENESIS_FALL = 1.0              # ... and takes this long to fall onto its place on the loop: one implosion.
+GENESIS_REACH = (18.0, 56.0)    # How far the burst throws a grain, px: a full burst of light, not a ring. Its
+                                # wave runs on out to the orbit on the stage (familiars.wave_rows).
+GENESIS_OUT = 0.45              # Seconds the burst takes to reach its reach.
+GENESIS_BACK = (0.2, 0.45)      # A grain turns for home between these seconds after the fire, ...
+GENESIS_FALL = 0.8              # ... and takes this long to fall onto its place on the loop: one implosion.
 GENESIS_CHARGE = 0.5            # The ball's last breath in before the fire, s.
 GENESIS_DRAW = 0.84             # A send to a live thread: how far the loop draws in before it lets go.
 GENESIS_PORT = 54.0             # Where the strands leave once the loop is back: its lobes' outer ends.
@@ -450,7 +451,7 @@ def _eval_genesis(points, now, form_at, fire_at, gather, burst, y_off):
             if age >= 0.0:  # The burst: out along the grain's own bearing from the centre, then home onto the loop.
                 e = 1.0 - (1.0 - min(1.0, age / GENESIS_OUT)) ** 2.5  # Sudden, yet no target jumps a frame.
                 th = bearings[i]
-                reach = GENESIS_SHELL[0] + (GENESIS_SHELL[1] - GENESIS_SHELL[0]) * d
+                reach = GENESIS_REACH[0] + (GENESIS_REACH[1] - GENESIS_REACH[0]) * d
                 sx, sy = 1.18 * reach * cos(th), 0.82 * reach * sin(th)
                 gx, gy = gx + (sx - gx) * e, gy + (sy - gy) * e
                 b = 0.42 + (1.2 - 0.42) * math.exp(-age / 0.16)
