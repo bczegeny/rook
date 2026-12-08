@@ -2058,7 +2058,12 @@ def status_command(argv):
 def health_lines(answer, now):
     """Item 10: each agent's health and quota facts, as the running Rook keeps them in memory."""
     def when(at):
-        return time.strftime("%H:%M", time.localtime(at)) if isinstance(at, (int, float)) else "never"
+        if isinstance(at, (int, float)) and not isinstance(at, bool):
+            try:
+                return time.strftime("%H:%M", time.localtime(at))
+            except (ValueError, OverflowError, OSError):
+                return "unknown"
+        return "never"
     lines = [f"Agent: {answer.get('agent')}" + (f", after a fallback: {answer['fallback']}" if answer.get("fallback")
                                                 else "") + "."]
     for name, fact in sorted((answer.get("health") or {}).items()):

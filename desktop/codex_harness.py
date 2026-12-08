@@ -607,8 +607,10 @@ def failure_kind(info):
 
 def quota(limits):
     """account/rateLimits as Rook's quota message: each of primary and secondary with usedPercent, 0 to 100."""
+    if not isinstance(limits, dict):
+        return []
     windows = [{"name": name, "percent": float(window["usedPercent"]), "resets_at": window.get("resetsAt")}
-               for name in ("primary", "secondary") if isinstance(window := (limits or {}).get(name), dict)
+               for name in ("primary", "secondary") if isinstance(window := limits.get(name), dict)
                and isinstance(window.get("usedPercent"), (int, float)) and not isinstance(window["usedPercent"], bool)]
     return [{"type": "quota", "windows": windows}] if windows else []
 

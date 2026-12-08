@@ -4011,7 +4011,7 @@ class Companion:
             setup += "\n\nThen reply ready."
         self.warming = True
         self.harness.begin(self.agent, self.session, str(uuid4()), setup)
-        if self.agent_name != "claude" or self.resuming:  # One deadline covers a resume, on every agent.
+        if self.agent_name != "claude" or self.fallback_names() or self.resuming:  # One deadline covers fallback or resume.
             self.loop.create_task(self.setup_deadline(self.agent))
 
     def warm_or_cold(self, fixed):
@@ -4149,13 +4149,21 @@ class Companion:
             self.log("resume_timeout", agent=self.agent_name, seconds=round(time.monotonic() - started, 1))
             with contextlib.suppress(ProcessLookupError):
                 agent.kill()
-        elif agent is self.agent and self.warming and self.agent_name != "claude":
+        elif agent is self.agent and self.warming and (self.agent_name != "claude" or self.fallback_names()):
             if hasattr(self.harness, "setup_limit") and time.monotonic() < started + limit:  # Its agent went quiet.
-                self.fall_back(f"{self.harness.name} sent nothing for {quiet} seconds during its setup turn.")
+                problem = f"{self.harness.name} sent nothing for {quiet} seconds during its setup turn."
             else:
-                self.fall_back(f"{self.harness.name} gave no answer to its setup turn within {limit} seconds.")
+                problem = f"{self.harness.name} gave no answer to its setup turn within {limit} seconds."
+            if self.switching:
+                if self.switch_problem is None:
+                    self.switch_problem = problem
+            else:
+                failed_agent = self.agent_name
+                self.fall_back(problem)
+                self.note_health(failed_agent, problem, tell=False)
+            self.stall_cut = "stop"  # Already handled above; read_agent must not trigger a second fallback.
             try:
-                agent.kill()  # Its reader ends it, and the next turn starts Claude Code.
+                agent.kill()
             except ProcessLookupError:
                 pass
 
@@ -4174,6 +4182,8 @@ class Companion:
     def use_agent(self, name, runner):
         """Make runner, the harness of the agent name, the one the next launch starts."""
         self.harness, self.agent_name = runner, name
+        self.agent_deaths = []
+        self.stalled_at = None
         self.harness.narrate_thoughts = self.speak_thoughts in ("thoughts", "both")
         self.harness.narrate_beats = self.beats_started
 
@@ -4257,10 +4267,13 @@ class Companion:
             elif key not in self.quota_told:
                 self.quota_told = self.quota_told | {key}
                 resets = window.get("resets_at")
+                reset_str = ""
+                if isinstance(resets, (int, float)) and not isinstance(resets, bool):
+                    with contextlib.suppress(ValueError, OverflowError, OSError):
+                        reset_str = f". It resets at {time.strftime('%H:%M', time.localtime(resets))}"
                 self.inbox.put_nowait(("status", relay.settings.render(
                     f"Your agent's {label} quota is {percent:g} percent used, past the {QUOTA_WARN_PERCENT} percent "
-                    f"mark" + (f". It resets at {time.strftime('%H:%M', time.localtime(resets))}"
-                               if isinstance(resets, (int, float)) else "")
+                    f"mark{reset_str}"
                     + f". If it matters to {OWNER}, tell {pn('him')} in one short sentence, and offer a switch with "
                     "relay.py agent use NAME when another agent would help.")))
 
@@ -4280,7 +4293,9 @@ class Companion:
                                           "an effort of that agent."}
         if self.switch_task and not self.switch_task.done():
             return {"ok": False, "error": "A switch of the agent already waits or runs. Try again when it ends."}
-        if name == self.agent_name and len(choice) == 1 and not self.fallback:
+        if (name == self.agent_name and not self.fallback
+                and choice.get("agent_model") == self.agent_choice.get("agent_model")
+                and choice.get("agent_effort") == self.agent_choice.get("agent_effort")):
             return {"ok": True, "said": f"Rook already runs on {self.harness.name}."}
         runner, problem = await asyncio.to_thread(self.pick_agent, name, choice.get("agent_model"),
                                                   choice.get("agent_effort"))
@@ -4313,8 +4328,10 @@ class Companion:
         except Exception as exc:
             return f"{self.harness.name} could not start: {exc!r}."
         end = time.monotonic() + getattr(self.harness, "setup_limit", SETUP_SECONDS)
-        while self.warming and time.monotonic() < end:
+        while self.warming and not self.exit.is_set() and time.monotonic() < end:
             await asyncio.sleep(0.05)
+        if self.exit.is_set():
+            return "Rook is stopping."
         if self.switch_problem or self.warming or not self.agent or self.agent.returncode is not None:
             return (self.switch_problem or getattr(self.harness, "setup_problem", None)
                     or f"{self.harness.name} did not answer its setup turn.")
@@ -4327,23 +4344,43 @@ class Companion:
         stops as at a stop. The new one starts cold, with the recent conversation from the journal, never another
         agent's session. One status item tells Rook the result. When no new agent answers, the old one starts again
         and the setting stays."""
-        while not self.exit.is_set() and not self.idle():
-            await asyncio.sleep(0.25)
+        lock = getattr(self, "turn_lock", None)
+        while not self.exit.is_set():
+            if not self.idle() or (lock is not None and lock.locked()):
+                await asyncio.sleep(0.25)
+                continue
+            if lock is not None:
+                async with lock:
+                    if self.exit.is_set():
+                        return
+                    if not self.idle():
+                        continue
+                    self.switching = True
+                    break
+            else:
+                self.switching = True
+                break
         if self.exit.is_set():
+            self.switching = False
             return
         old, problems = (self.harness, self.agent_name, self.fallback), []
-        self.switching = True
         render = relay.settings.render  # Rook's own words fill in. An agent's error passes as it came.
         try:
             await self.stop_agent()
+            if self.exit.is_set():
+                return
             if not name:
                 self.tried_agents = self.tried_agents | {old[1]}
             for wanted in [name] if name else self.fallback_names():
+                if self.exit.is_set():
+                    return
                 runner, problem = self.pick_agent(wanted, *(
                     (choice.get("agent_model"), choice.get("agent_effort")) if name else ()))
                 if not problem:
                     self.use_agent(wanted, runner)
                     problem = await self.start_switched()
+                if self.exit.is_set():
+                    return
                 if not problem:
                     self.fallback = why
                     if name:
@@ -4362,8 +4399,12 @@ class Companion:
                 if not name:
                     self.tried_agents = self.tried_agents | {wanted}
                 await self.stop_agent()
+            if self.exit.is_set():
+                return
             self.harness, self.agent_name, self.fallback = old
             back = await self.start_switched()
+            if self.exit.is_set():
+                return
             self.log("agent_switch_failed", agent=name, previous=old[1], problems=problems, restarted=back is None)
             self.inbox.put_nowait(("status", render(
                 (f"No other agent could take over after this: {why} " if why else
@@ -4599,6 +4640,30 @@ class Companion:
         else:
             self.emit_turn_timing(timing)
 
+    async def wait_agent_ready(self):
+        """Wait for any live switch, launch the agent when closed, and wait out its warm-up, looping if a switch or
+        close intervenes. Return warm_ms for the initial warm-up wait."""
+        exiting = getattr(self, "exit", None)
+        was_warming, waited = self.warming, time.monotonic()
+        for _ in range(3):
+            while self.switching and not (exiting and exiting.is_set()):
+                await asyncio.sleep(0.05)
+            if exiting and exiting.is_set():
+                break
+            if not self.agent or self.agent.returncode is not None:
+                await self.launch_agent()
+            w_start = time.monotonic()
+            self.warm_waits += 1
+            try:
+                while (self.warming and not self.switching and not (exiting and exiting.is_set())
+                       and time.monotonic() - w_start < 15):
+                    await asyncio.sleep(0.05)
+            finally:
+                self.warm_waits -= 1
+            if not self.switching and self.agent and self.agent.returncode is None and not self.warming:
+                break
+        return round((time.monotonic() - waited) * 1000) if was_warming else 0
+
     async def submit(self, text, label="Images: none.", shots=(), source=None, note=None, timing=None,
                      inbox_entries=(), turn=None, client=None, listed=LIST_UNREAD, recap_turn=False):
         """Send one turn to Claude. source names who it came from, and the replay labels it by that alone: only
@@ -4649,28 +4714,7 @@ class Companion:
                                                       MAILBOX_SECONDS)
         if seen.get("mail") and not seen["mail"][0]:  # The focus ended, maybe outside Rook: its mark goes.
             self.clear_held_notice("focus")
-        while self.switching:  # Item 10: a live switch stops one agent and starts the next. The turn waits for it.
-            await asyncio.sleep(0.05)
-        if not self.agent or self.agent.returncode is not None:
-            await self.launch_agent()
-        # A question sent during the warm-up can be folded into it and lost. Wait for it to end.
-        was_warming, waited = self.warming, time.monotonic()
-        self.warm_waits += 1
-        try:
-            while self.warming and time.monotonic() - waited < 15:
-                await asyncio.sleep(0.05)
-        finally:
-            self.warm_waits -= 1
-        if not self.agent or self.agent.returncode is not None:
-            await self.launch_agent()
-            waited2 = time.monotonic()
-            self.warm_waits += 1
-            try:
-                while self.warming and time.monotonic() - waited2 < 15:
-                    await asyncio.sleep(0.05)
-            finally:
-                self.warm_waits -= 1
-        warm_ms = round((time.monotonic() - waited) * 1000) if was_warming else 0
+        warm_ms = await self.wait_agent_ready()
         owed_read = None
         if self.held_note is not None and source in ("spoken", "typed") and not self.dark and not client:
             owed_read = await self.owed()  # Before the report is taken: no await may come between the two.
@@ -4690,11 +4734,9 @@ class Companion:
         if ("call" in seen and (seen["call"] or seen["call"] is None) and self.voice and self.voice.returncode is None
                 and not self.dark):
             seen["work"] = await asyncio.to_thread(self.unheard_by_thread)
-        if self.switching:  # Item 10: a live switch began during the reads above. The turn goes to the agent after it.
-            while self.switching:
-                await asyncio.sleep(0.05)
-            if not self.agent or self.agent.returncode is not None:
-                await self.launch_agent()
+        if self.switching or not self.agent or self.agent.returncode is not None or self.warming:
+            # Item 10: a live switch or agent close happened during the reads above; wait until ready and warmed.
+            await self.wait_agent_ready()
         if self.cut_at > asked and source in ("spoken", "typed") and not client:  # A stop came while it waited.
             self.prefs_stamp = prefs_before if prefs_update else self.prefs_stamp
             self.log("stop_dropped", source=source)
@@ -5074,6 +5116,7 @@ class Companion:
                 if not message.get("turn_goes_on"):  # The agent's turn ended: every call of it is over, but those
                     self.names_unanswered(message.get("running") or ())  # the agent says still run.
                 completed = message.get("user_message_uuids") or [message.get("user_message_uuid")]
+                was_cut = bool(self.cut_waiting)
                 if self.cut_waiting:  # The agent answered after the cut: its cancel took, whichever ids it names.
                     self.cut_waiting = frozenset()
                 if self.warming:
@@ -5122,10 +5165,16 @@ class Companion:
                                                                   answer)
                 if failed and SIGNIN_ERROR.search(answer):
                     answer = failed
-                if (failed and self.latest_turn in completed and self.capture_finished.is_set()
+                if (failed and not was_cut and self.silenced_turn not in completed
+                        and not (getattr(self, "exit", None) and self.exit.is_set())
+                        and not (hasattr(self, "stopping") and self.stopping())
+                        and self.latest_turn in completed and self.capture_finished.is_set()
                         and (again := self.retry_entries(message, completed))):
                     failed = RETRY_AGAIN  # Said instead of the failure, as a stall says STALL_AGAIN.
-                    asyncio.create_task(self.resubmit(again))
+                    retry_waiters = {entry[0]: w for entry in again if (w := self.waiters.pop(entry[0], None))}
+                    asyncio.create_task(self.resubmit(again, waiters=retry_waiters))
+                if not self.pending_turns:
+                    self.turn_given = ()
                 if not message.get("is_error"):
                     answer = self.strip_pass(answer)
                 # The owner's own request that spoke between tools and then closed on PASS: what it spoke is the answer.
@@ -5531,8 +5580,10 @@ class Companion:
         if message.get("is_error") and not self.cut_waiting:
             error = (message.get("result") or "\n".join(message.get("errors") or [])
                      or f"{self.harness.name} could not finish a turn.")
-            if self.switching and self.warming:
-                self.switch_problem = error
+            if self.switching:
+                if self.warming and self.switch_problem is None:
+                    self.switch_problem = error
+                return
             switching = (message.get("failure_kind") == "quota"
                          and self.cannot_answer(f"{self.harness.name} hit its usage limit."))
             self.note_health(name, error, tell=not switching)
@@ -5585,6 +5636,7 @@ class Companion:
         self.names_unanswered()
         self.turn_clients = {}  # No turn runs, so no device is in use.
         self.silent_turns = ()
+        self.turn_given = ()
         self.stream_text = None
         self.finish_deferred(heard=False)
         # A warm-up that never finished must not hold back typed and unprompted turns. The next turn
@@ -5620,13 +5672,17 @@ class Companion:
                     self.warming = False
                     self.log("resume_fallback_failed", agent=self.agent_name, error=repr(exc)[:200])
                 return
+            problem = ((getattr(self.harness, "setup_problem", None) if warming else None)
+                       or (f"{name} stalled." if stall else f"{name} closed before it answered."))
+            if self.switching:
+                if not stopped and self.switch_problem is None:
+                    self.switch_problem = problem
+                return
             if stall and not stopped:
                 self.say_stalled(*stall, gone=CARDS_GONE if lost else "")
             elif not stall:
                 self.show("error", details=f"{name} closed. Ask again to start a new conversation."
                                            + (f" {CARDS_GONE}" if lost else ""))
-            problem = ((getattr(self.harness, "setup_problem", None) if warming else None)
-                       or (f"{name} stalled." if stall else f"{name} closed before it answered."))
             if stall and not stopped and self.fallback_names():  # A second stall soon gives way to the next agent.
                 now, before = time.monotonic(), self.stalled_at
                 self.stalled_at = now
@@ -5758,17 +5814,32 @@ class Companion:
         if again:
             asyncio.create_task(self.resubmit(again))
 
-    async def resubmit(self, stuck):
-        """Give a stalled agent's silent requests to a new agent, through submit like any request, with a new turn."""
-        for _, text, label, shots, source, note, _, report, startup, _ in stuck:
+    async def resubmit(self, stuck, waiters=None):
+        """Give a stalled or transiently failed agent's requests to the agent, through submit like any request, with a
+        new turn. Re-binds any typed-request waiter so relay.py ask waits for the retry instead of failing early."""
+        waiters = dict(waiters) if waiters else {}
+        for old_turn, text, label, shots, source, note, _, report, startup, _ in stuck:
             # Before anything changes for this turn: resubmit has no delivery check, and submit may launch the agent.
             listed = LIST_UNREAD if source in ("spoken", "typed") else await self.list_read()
             turn = str(uuid4())
             self.redone = self.redone | {turn}
+            waiter = waiters.pop(old_turn, None)
+            if waiter and not waiter.done():
+                self.waiters[turn] = waiter
             if report is not None and self.held_note is None:  # The held report goes along as it did, not as words.
                 self.held_note = report
-            await self.submit(text, label, shots, source=source, note=note or None, turn=turn, listed=listed,
-                              recap_turn=startup)
+            try:
+                outcome = await self.submit(text, label, shots, source=source, note=note or None, turn=turn,
+                                            listed=listed, recap_turn=startup)
+            except Exception as exc:
+                w = self.waiters.pop(turn, waiter)
+                if w and not w.done():
+                    w.set_result({"ok": False, "error": str(exc)})
+                raise
+            if outcome == "stopped":
+                w = self.waiters.pop(turn, waiter)
+                if w and not w.done():
+                    w.set_result({"ok": False, "error": STOP_ANSWER})
 
     def answer_permission(self, allowed, answers=None, card=None):
         """Answer the shown card. card is the id of the card the answer was given to, on every client: an answer
@@ -11868,6 +11939,9 @@ class Companion:
             await self.shutdown_media_duck()
             for device in list(devices.values()):
                 drop(device)
+            if self.switch_task and not self.switch_task.done():
+                self.switch_task.cancel()
+                await asyncio.gather(self.switch_task, return_exceptions=True)
             await asyncio.gather(*(self.stop_child(process) for process in
                                    (self.overlay, getattr(self, "mac_helper", None), self.voice, self.agent) if process))
             await self.leave_session_record(grant)

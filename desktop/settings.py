@@ -234,9 +234,9 @@ def valid(data):
             found[key] = value
         elif key in ("owner_name", "assistant_name") and isinstance(value, str) and re.fullmatch(OWNER_NAME_RULE, value.strip()):
             found[key] = value.strip()
-        elif key == AGENT_FALLBACKS and isinstance(value, list) and all(name in AGENTS for name in value):
+        elif key == AGENT_FALLBACKS and isinstance(value, list) and all(isinstance(name, str) and name in AGENTS for name in value):
             found[key] = list(dict.fromkeys(value))
-        elif key == "talk_keys" and isinstance(value, list) and all(name in TALK_KEY_NAMES for name in value):
+        elif key == "talk_keys" and isinstance(value, list) and all(isinstance(name, str) and name in TALK_KEY_NAMES for name in value):
             found[key] = list(dict.fromkeys(value))
         elif (key == "orchestrator" and value in ORCHESTRATORS or key == "screenshots" and value in SCREENSHOTS
               or key == "recogniser_model" and value in RECOGNISER_MODELS):

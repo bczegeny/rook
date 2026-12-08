@@ -3347,6 +3347,36 @@ def check_agent():
                 await until(lambda: len(lines) == 2)
                 await asyncio.sleep(0.05)
                 assert len(sent) == 2 and lines[1] != RETRY_AGAIN and c.health["claude"]["failures"] == 2, lines
+                assert not c.turn_given, "turn_given must clear after turn ends so screenshot bytes are not retained"
+                # A stopped turn returning a transient error is NOT retried; a typed waiter re-binds across retry.
+                c, procs, sent, lines, rows = await silent_session(bound=30)
+                await c.submit("Stop me.", source="spoken")
+                c.cut_waiting = frozenset(c.pending_turns)
+                procs[0].feed({**transient, "user_message_uuids": [sent[-1][1]]})
+                await until(lambda: not c.pending_turns)
+                await asyncio.sleep(0.05)
+                assert len(sent) == 1, f"stopped turn must not retry: {sent}"
+                waiter = asyncio.get_running_loop().create_future()
+                await c.submit("Typed ask.", source="typed")
+                c.waiters[sent[-1][1]] = waiter
+                procs[0].feed({**transient, "user_message_uuids": [sent[-1][1]]})
+                await until(lambda: len(sent) == 3)
+                assert not waiter.done(), "typed waiter must wait for the retried turn"
+                procs[0].feed({"type": "result", "user_message_uuids": [sent[-1][1]], "result": "Retried OK.",
+                               "terminal_reason": "completed"})
+                assert (await asyncio.wait_for(waiter, 2))["ok"] is True
+                # Malformed provider/settings payloads never crash read_stream, note_quota, or settings.valid.
+                assert harness.claude_windows("bad") == [] and harness.claude_windows({"unifiedWindows": []}) == []
+                assert relay.settings.valid({"agent_fallbacks": [{}]}) == {}
+                c.note_quota("claude", [{"name": "seven_day", "percent": 90, "resets_at": True},
+                                        {"name": "daily", "percent": 91, "resets_at": 1e20}])
+                assert c.health["claude"]["quota"]["seven_day"]["percent"] == 90
+                # Resetting non-default agent_model back to default does not short-circuit as "already running".
+                c.agent_name, c.fallback, c.switch_task = "claude", None, None
+                c.agent_choice = {"agent": "claude", "agent_model": "claude-opus-5-5"}
+                c.pick_agent = lambda *a, **k: (None, "stub refusal")
+                reset_res = await c.agent_use_request(["claude"], "{}")
+                assert not reset_res["ok"] and "stub refusal" in reset_res["error"], reset_res
                 # Review 40, point 7: a request given again goes as it was first given. Its mailbox lines are read
                 # afresh, never carried twice, and a held start-up report goes back to wait, not into its words.
                 c, procs, sent, lines, rows = await silent_session()

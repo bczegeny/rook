@@ -666,11 +666,13 @@ class Claude(Harness):
         refused = kind = None
         async for message in messages:
             if message.get("type") == "rate_limit_event":
-                info = message.get("rate_limit_info") or {}
-                refused = info.get("status") == "rejected"
+                raw_info = message.get("rate_limit_info")
+                info = raw_info if isinstance(raw_info, dict) else {}
+                if info.get("status") == "rejected":
+                    refused = True
                 if windows := claude_windows(info):
                     yield {"type": "quota", "windows": windows}
-            elif message.get("type") == "assistant" and message.get("error"):
+            elif message.get("type") == "assistant" and isinstance(message.get("error"), str):
                 kind = CLAUDE_FAILURES.get(message["error"])
             elif message.get("type") == "result":
                 if message.get("is_error") and (refused or kind):
@@ -687,7 +689,10 @@ CLAUDE_FAILURES = {"rate_limit": "quota", "billing_error": "quota", "server_erro
 def claude_windows(info):
     """Claude Code's rate_limit_info as quota windows: each of unifiedWindows, and the top-level utilization under its
     rateLimitType. Utilization is 0 to 1."""
-    found = [(name, window) for name, window in (info.get("unifiedWindows") or {}).items() if isinstance(window, dict)]
+    if not isinstance(info, dict):
+        return []
+    unified = info.get("unifiedWindows")
+    found = [(name, window) for name, window in unified.items() if isinstance(window, dict)] if isinstance(unified, dict) else []
     if "utilization" in info:
         found.append((info.get("rateLimitType") or "current", info))
     return [{"name": str(name), "percent": round(window["utilization"] * 100, 1), "resets_at": window.get("resetsAt")}
