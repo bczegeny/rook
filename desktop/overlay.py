@@ -5262,6 +5262,7 @@ class FlightsState:
         head and name give way to it; else it condenses there. Hidden, it simply takes its seat."""
         if not self.visible():
             return self._add(f, now)
+        self._wave(scene, now)  # Its send's wave is due before the planet's bang is timed to it.
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         row = next((r for r in ds.rows if r.get("flight") == f["id"] and not r["more"]), None) if ds else None
         if row is not None:
@@ -5278,6 +5279,19 @@ class FlightsState:
         if self.flock.shocked(now):  # A send just burst the loop for it: it is born in a big bang.
             self.flock.bang(f["id"], now)
         return b
+
+    def _wave(self, scene, now):
+        """The genesis wave: due at its send's fire while the loop bursts for a new thread with the fan at the loop
+        (from the message that brings the send, before the form turns). No other wave is left to come: a send torn
+        down, or one a later send's fire replaced."""
+        genesis = scene.form == "send_genesis" or (scene.form not in devs_pack.SEND_FORMS
+                                                   and SEND_CYCLE[1 % len(SEND_CYCLE)] == "send_genesis")
+        fire = (scene.send_clock(now)[0] if genesis and scene.send_burst >= 1.0 and scene.dispatch is not None
+                and self._fan_at_loop(scene, now) else None)
+        if any(s > now and s != fire for s in self.flock.shocks):
+            self.flock.shocks = [s for s in self.flock.shocks if s <= now or s == fire]
+        if fire is not None:
+            self.flock.shock(fire)  # The loop bursts for a new thread: its wave runs out.
 
     def _aim(self, scene, now):
         """On the stage, a send to a planet in flight runs its strand from the loop into that planet, not to a name:
@@ -5399,11 +5413,7 @@ class FlightsState:
         self.give_p = ease(self.give_p, give, REST_IN, REST_OUT)
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
         self.flock.open_k = self.out
-        if (scene.form == "send_genesis" and scene.send_burst >= 1.0 and scene.dispatch is not None
-                and self._fan_at_loop(scene, now)):
-            self.flock.shock(scene.send_clock(now)[0])  # The loop bursts for a new thread: its wave runs out.
-        elif self.flock.shocks and self.flock.shocks[-1] > now:  # A send torn down before its burst: no wave.
-            self.flock.shocks = [s for s in self.flock.shocks if s <= now]
+        self._wave(scene, now)
         if want is not self.flock.stage and not self.visible():
             self._rebuild(now, want)
         if not self.visible():
