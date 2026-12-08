@@ -2134,6 +2134,10 @@ def check_agent():
         assert ids == [1] and told.startswith("The export is fixed.\n\n") and "fix the export. Live since" in told, told
         assert await c.with_work("timer", "Tea.", []) == ("Tea.", None)  # Nothing read, so nothing awaited.
         assert await c.with_work("inbox", "Again.", [{"machine": here, "thread": "t-a"}], ids) == ("Again.", [])
+        # A promise on each: the one whose entry the owner hears closes with it, the other stays open.
+        c.journal = journal.Journal(STATE / "promises/mailbox.db").open()
+        journal.with_sends(c.journal.file, journal.add_promise, 1, "Tell when the export lands.")
+        journal.with_sends(c.journal.file, journal.add_promise, 2, "Say when the chart is drawn.")
         c.stamp, c.pending_turns, c.latest_turn, c.voice_id = None, {"t9"}, "t9", None
         c.carry((), work_ids=[2])
         c.settle_stamp({"t9"}, False)  # PASS, or speech the owner did not hear.
@@ -2142,6 +2146,27 @@ def check_agent():
         c.heard_check()
         listed = work.load(STATE / "work.json")
         assert (work.find(listed, 1)["closed_by"], work.find(listed, 2).get("closed")) == ("heard", None)
+        assert [row[1] for row in c.journal.open_promises([1, 2])] == [2]
+        # The watcher lets the chart's thread go: its open promise reaches Rook once, with the facts, to judge.
+        items, real_loop, real_inbox = [], c.__dict__.get("loop"), c.__dict__.get("inbox")
+        c.loop = SimpleNamespace(call_soon_threadsafe=lambda step, *args: step(*args))
+        c.inbox = SimpleNamespace(put_nowait=items.append)
+        c.promise_item(here, "t-a", "Gone.")  # Its only promise closed when the owner heard it.
+        c.promise_item(here, "t-b", "Every run Rook started there was reported, so Rook's watcher let it go.")
+        assert len(items) == 1 and items[0][0] == "status" and "let it go.\n- " in items[0][1] and (
+            "Rook promised: Say when the chart is drawn.\n" in items[0][1]), items
+        c.loop, c.inbox = real_loop, real_inbox
+        # A build thread that has run nothing for the quiet spell raises its promises once, until it runs again.
+        raised, quiet = [], {}
+        c.watcher.promises = lambda *found: raised.append(found)
+        for state, at in (("idle", 1000), ("idle", 1000 + watch.QUIET_SECONDS), ("idle", 9e9), ("busy", 9e9),
+                          ("idle", 1e10), ("idle", 1e10 + watch.QUIET_SECONDS)):
+            c.watcher.build_quiet((here, "t-q"), quiet, state, at)
+        c.watcher.drop((here, "t-z"), "Gone.")
+        c.watcher.drop((here, "herdr:p1"), "Gone.")
+        assert [found[:2] for found in raised] == [(here, "t-q"), (here, "t-q"), (here, "t-z")], raised
+        c.watcher.promises = None
+        c.journal.conn.close()
         c.journal = None
         # The whole path of a build handoff: the send, the thread marks it done and tells Rook, the owner hears the
         # tell, the thread marks it live, and the next start says nothing more about it.

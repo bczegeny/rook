@@ -287,10 +287,43 @@ def unheard(data, machine=None, thread=None):
 
 def heard(data, ids, now):
     """The owner heard a turn that carried these entries' outcomes to its end: each one still finished closes. Closing
-    keeps the entry in the file, and changes no state."""
+    keeps the entry in the file, and changes no state. Return the ids it closed."""
+    closed = []
     for entry in data["entries"]:
         if entry["id"] in ids and entry["state"] in FINISHED and not entry.get("closed"):
             entry["closed"], entry["closed_by"] = now, "heard"
+            closed.append(entry["id"])
+    return closed
+
+
+def landing_line(entry):
+    """One line for an entry that went live: its project, what landed and its commit."""
+    about = entry.get("name") or entry.get("wish")
+    text = f"Landed in {where(entry)}: {sentence(about)}" if about else f"Landed in {where(entry)}."
+    return text + (f" Commit {entry['commit']}." if entry.get("commit") else "")
+
+
+def landings(data, project, since):
+    """The project's entries that went live since then, oldest first."""
+    return sorted((e for e in data["entries"] if e["state"] == "live" and e.get("project") == project
+                   and (e.get("live_at") or e["changed"]) >= since), key=lambda e: e.get("live_at") or e["changed"])
+
+
+def with_commit(data, machine, thread, number=None):
+    """The entry a send to a thread resumes, when it carries a commit: the entry the brief names, else the thread's
+    newest entry with a commit. None without one."""
+    named = find(data, number) if number is not None else None
+    if named and named.get("commit"):
+        return named
+    return next((e for e in reversed(data["entries"]) if e.get("commit") and thread
+                 and (e["machine"], e["thread"]) == (machine, thread)), None)
+
+
+def overlap_line(entry, commits):
+    """The line a resume carries: the later commits on the default branch that touch the files the entry's commit
+    changed, by subject. It claims nothing more."""
+    return (f"Later commits on the default branch of {where(entry)} touch files that commit {entry['commit']} changed: "
+            + "; ".join(commits) + ". A branch commit is not a landing, and a squash merge lists the thread's own change.")
 
 
 def thread_sent(data, machine, thread, title, delivery, now, number=None):
@@ -685,7 +718,7 @@ def check():
     change(second, {"state": "live"}, "thread t-5", now + 2)
     change(retry, {"state": "running"}, "watcher", now + 2)
     assert unheard(data) == [second] and unheard(data, "oak", "t-6") == []
-    heard(data, {second["id"], retry["id"]}, now + 3)
+    assert heard(data, {second["id"], retry["id"]}, now + 3) == [second["id"]]
     assert (second["state"], second["closed"], second["closed_by"]) == ("live", now + 3, "heard") and not retry.get("closed")
     change(retry, {"state": "done"}, "watcher", now + 4)
     change(named_one, {"state": "done"}, "watcher", now + 4)
@@ -712,6 +745,14 @@ def check():
     heard(data, {kept["id"]}, now + 8)
     change(kept, {"state": "live"}, "thread t-7", now + 9)
     assert kept["closed"] == now + 8 and kept not in unheard(data)
+    # Landings and the entry a resume continues: a live entry of the project, and the thread's newest with a commit.
+    change(kept, {"commit": "abc1234"}, "thread t-7", now + 9)
+    assert landings(data, kept["project"], now + 9) == [kept] and landings(data, "elsewhere", 0) == []
+    assert landing_line(kept) == f"Landed in {where(kept)}: {sentence(kept['name'])} Commit abc1234."
+    assert with_commit(data, "oak", "t-7") is kept and with_commit(data, "oak", "t-7", again["id"]) is kept
+    assert with_commit(data, "oak", "t-6") is None and with_commit(data, "oak", None) is None
+    assert overlap_line(kept, ["d1 Fix it", "e2 Tidy"]).startswith(f"Later commits on the default branch of {where(kept)} "
+                                                                   "touch files that commit abc1234 changed: d1 Fix it; e2 Tidy.")
     told = "Intro.\n\n" + settings.render(catch_up(data, now, now + 7)) + "\n\nTell them."
     assert finished_ids(told) == [named_one["id"]] and finished_ids("No list.") == [], told
     with tempfile.TemporaryDirectory() as folder:

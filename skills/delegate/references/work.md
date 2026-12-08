@@ -19,6 +19,7 @@ Rook then marks the entry sent or running, and the watcher marks it waiting on �
 - Update an entry when you learn something the watcher cannot see, such as `--waits "a reviewer's approval"`, `--news`, or `--link` with a pull request.
 - Rook closes a finished entry once ⟦owner⟧ has heard its outcome to the end. Run `work drop N` when ⟦verb:he gives|they give⟧ the wish up.
 - Never close or drop an entry without ⟦owner⟧'s word or ⟦his⟧ hearing the outcome.
+- When you promise ⟦owner⟧ news of a piece of work, such as "I'll tell you when it lands", keep the promise in the same turn with `/usr/bin/python ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py notify N "<what you promised>"`. It closes once ⟦owner⟧ hears how that work ended. If its thread is let go or goes quiet first, it comes back to you.
 
 ## Answering from the list
 

@@ -3232,6 +3232,7 @@ class Companion:
             lambda text, delivered, source=None: self.watch_news(text, delivered, source),
             self.log)
         self.watcher.capture = self.capture_item
+        self.watcher.promises = lambda machine, thread, why: self.work_job(self.promise_item, machine, thread, why)
         # Every open thread and agent, kept across restarts. The agent gets its directory once per conversation, then
         # only its changes: roster_given is (conversation, the directory as last given).
         self.roster = watch.Roster(roster_rows, lambda puts, drops: self.journal_write("roster_save", puts, drops))
@@ -9667,10 +9668,18 @@ class Companion:
         found = []
         thread = args.get("threadId")
         build = bool(thread) and thread in relay.active_build_threads().values()
-        self.keep_work(lambda data, now: found.append(work.for_send(
-            data, tool, machine, thread, args.get("title") if tool == "t3_thread_launch" else None,
-            str(args.get("message") or ""), key, "rook", now, "rook" if build else project)))
+        message = str(args.get("message") or "")
+
+        def step(data, now):
+            found.append(work.for_send(data, tool, machine, thread, args.get("title") if tool == "t3_thread_launch"
+                                       else None, message, key, "rook", now, "rook" if build else project))
+            resumed = (tool == "t3_thread_send" and thread
+                       and work.with_commit(data, machine, thread, found[-1] and found[-1]["id"]))
+            found.append(dict(resumed) if resumed else None)
+        self.keep_work(step)
         number = found[0]["id"] if found and found[0] else None
+        if len(found) > 1 and found[1]:  # git may take seconds: never on the record's worker.
+            threading.Thread(target=self.overlap_note, args=(found[1], message), daemon=True).start()
         self.__dict__.setdefault("send_works", {})[key] = number
         if intent and getattr(self, "journal", None):
             self.recorded("send_intent", (*intent, number))
@@ -9701,8 +9710,44 @@ class Companion:
         self.sent_work(key, machine, thread, title, delivery)
 
     def close_heard(self, ids):
-        """On the record's worker: the owner heard a turn that carried these finished entries to its end."""
-        self.keep_work(lambda data, now: work.heard(data, set(ids), now))
+        """On the record's worker: the owner heard a turn that carried these finished entries to its end. Each entry
+        that closes closes its open promises too."""
+        closed = []
+        self.keep_work(lambda data, now: closed.extend(work.heard(data, set(ids), now)))
+        if closed and getattr(self, "journal", None):
+            self.recorded("close_promises", (closed,))
+
+    def promise_item(self, machine, thread, why):
+        """On the record's worker: the watcher let a thread go, or a build thread went quiet. Each open promise on the
+        thread's work entries goes to Rook in one item, with the facts, and Rook judges what to do."""
+        try:
+            entries = {e["id"]: e for e in work.load(STATE / "work.json")["entries"]
+                       if (e["machine"], e["thread"]) == (machine, thread)}
+        except (work.Unreadable, OSError):
+            return
+        rows = entries and getattr(self, "journal", None) and self.recorded("open_promises", (list(entries),))
+        if not rows or rows is True:
+            return
+        now = time.time()
+        lines = "\n".join(f"- {work.line(entries[number], now)} Rook promised: {work.sentence(text)}"
+                          for _, number, text, _ in rows)
+        text = relay.settings.render(
+            f"Rook holds an open promise to {OWNER} about work in the thread on {machine}, {thread}. {why}\n{lines}\n"
+            f"A promise stays open until {OWNER} hears how that work ended. Judge whether to tell {OWNER} anything or "
+            "to look at the thread. Otherwise answer PASS.")
+        self.loop.call_soon_threadsafe(self.inbox.put_nowait, ("status", text))
+
+    def overlap_note(self, entry, message):
+        """On a thread of its own: a send resumed a thread whose work entry has a commit. When later commits on the
+        default branch touch the files it changed, Rook gets one turn note that names them. A brief that already
+        carries the same line, as a framed handoff does, gets none, and so does a line given before."""
+        commits = watch.overlap(entry["machine"], entry.get("project"), entry["commit"])
+        text = work.overlap_line(entry, commits) if commits else ""
+        told = self.__dict__.setdefault("overlaps_told", {})
+        key = (entry["machine"], entry["thread"])
+        if text and text not in message and told.get(key) != text:
+            told[key] = text
+            self.journal_write("add_turn_line", text, "overlap")
 
     def unheard_work(self, machine, thread):
         """The finished entries of one thread the owner has not heard, or [] when the list cannot be read."""

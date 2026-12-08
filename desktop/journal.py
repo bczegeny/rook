@@ -299,6 +299,11 @@ HANDSOFF_TABLES = (
     "at REAL NOT NULL, PRIMARY KEY (handsoff_id, item_id))",
 )
 LINE_TABLES += HANDSOFF_TABLES
+# promises: what Rook promised the owner about a work entry, from relay.py notify. A row closes only when the owner
+# hears that entry's outcome, by the path that closes the entry. New table only, so an older Rook ignores it.
+PROMISES = ("CREATE TABLE IF NOT EXISTS promises (id INTEGER PRIMARY KEY AUTOINCREMENT, work INTEGER NOT NULL, "
+            "text TEXT NOT NULL, made REAL NOT NULL, closed REAL)")
+LINE_TABLES += (PROMISES,)
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
@@ -397,6 +402,14 @@ def add_line(conn, text, source, made=None, line=None):
     conn.execute("INSERT INTO turn_lines (id, text, source, made, state) VALUES (?, ?, ?, ?, 'owed')",
                  (line, str(text).strip(), str(source or "unknown")[:80], time.time() if made is None else made))
     return line
+def add_promise(conn, work, text, made=None):
+    """Keep one promise on work entry work, on conn, and return its id. It makes the table when an older Rook's open
+    did not. A blank text is refused."""
+    if not str(text).strip():
+        raise ValueError("a promise needs words")
+    conn.execute(PROMISES)
+    return conn.execute("INSERT INTO promises (work, text, made) VALUES (?, ?, ?)",
+                        (int(work), str(text).strip(), time.time() if made is None else made)).lastrowid
 EVENT_KEEP_SECONDS = 7 * 24 * 3600  # Events older than this are pruned at each start, a batch at a time.
 COMMAND_KEEP_SECONDS = 24 * 3600  # A device's command row, kept long past any retry of it.
 EVENT_PRUNE_BATCH = 500
@@ -643,6 +656,21 @@ class Journal:
         """Leave one line for Rook's next turn. Return its id."""
         with self.lock, self.transaction():
             return add_line(self.conn, text, source, line=line)
+
+    def open_promises(self, works):
+        """The open promises on these work entries, oldest first, as (id, work, text, made) rows."""
+        works = [int(work) for work in works]
+        return [tuple(row) for row in self.read(
+            f"SELECT id, work, text, made FROM promises WHERE closed IS NULL AND work IN ({','.join('?' * len(works))}) "
+            "ORDER BY made, id", works)] if works else []
+
+    def close_promises(self, works, now=None):
+        """The owner heard the outcome of these work entries: their open promises close."""
+        works = [int(work) for work in works]
+        if works:
+            with self.lock, self.transaction():
+                self.conn.execute(f"UPDATE promises SET closed = ? WHERE closed IS NULL AND work IN "
+                                  f"({','.join('?' * len(works))})", (time.time() if now is None else now, *works))
 
     def save_handoff(self, stop_id, text, made=None):
         """Keep the agent's handoff for the start after the stop stop_id. Return its id."""
@@ -1677,6 +1705,13 @@ def check():
         lines.take_turn_lines("l3", [owed[1].id])
         lines.settle_start("s2", [], lambda row: None)  # A restart: what a turn of the last run carried is owed again.
         assert [line.id for line in lines.owed_turn_lines()] == [owed[1].id]
+        # Promises: open until closed for their work entry, whatever else happens.
+        first = with_sends(lines.file, add_promise, 7, " Tell when it lands. ")  # relay.py notify's own write.
+        with_sends(lines.file, add_promise, 8, "Say when the review ends.")
+        assert [row[1:3] for row in lines.open_promises([7, 8, 9])] == [(7, "Tell when it lands."),
+                                                                        (8, "Say when the review ends.")]
+        lines.close_promises([8])
+        assert [row[0] for row in lines.open_promises([7, 8])] == [first] and lines.open_promises([]) == []
         # Usage: numbers only, the latest first. Links: ids and times only.
         import usage
         lines.record_usage("l2", usage.TurnUsage(10, 200, 5, 30, 245, 12.0, 1.5), at=time.time() - 5)

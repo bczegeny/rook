@@ -164,6 +164,8 @@ relay.py work show ID       Every field of one entry, the kept brief included.
 relay.py work close ID      ⟦owner⟧ has heard the outcome, so the entry leaves the list. The file keeps it.
 relay.py work drop ID [REASON]
                             ⟦Owner⟧ gave the wish up. The entry leaves the list. The file keeps it.
+relay.py notify ID TEXT     Keep what Rook promised ⟦owner⟧ about a work entry. It stays open until ⟦owner⟧ hears
+                            that entry's outcome, and reaches Rook again if its thread is let go or goes quiet first.
 relay.py project new NAME [--machine NAME] [--path PATH] [--git]
                             Make a project folder on a machine, optionally a git repository, and add it to
                             T3 Code there. Prints "created <machine> <project-id> <path>".
@@ -1911,9 +1913,17 @@ def work_command(argv):
                     work.change(entry, {"state": "dropped", **({"news": " ".join(words[1:])} if words[1:] else {})}, by, now)
                     entry["closed"] = entry.get("closed") or now
                 elif command == "update":
+                    went_live = entry["state"] != "live" and fields.get("state") == "live"
                     work.change(entry, fields, by, now)
     except work.Unreadable as error:
         leave(str(error))
+    if command == "update" and went_live and by != "rook":  # Rook's own change needs no note to itself.
+        import journal
+        import sqlite3
+        try:
+            journal.with_sends(None, journal.add_line, work.landing_line(entry), "landing")
+        except sqlite3.Error:  # The entry is live all the same: only Rook's note of it is lost.
+            print("Rook's record cannot be written now, so Rook gets no note of this landing.", file=sys.stderr)
     if command == "show":
         print("\n".join(f"{key}: {datetime.fromtimestamp(value).strftime('%Y-%m-%d %H:%M') if key in ('made', 'changed', 'finished', 'live_at', 'closed') and value else value}"
                         for key, value in entry.items() if key != "brief") + f"\nbrief:\n{entry.get('brief') or '(none kept)'}")
@@ -2872,6 +2882,27 @@ def note_command(argv):
     print("A turn note: it reaches Rook with its next turn, unheard. Rook judges whether to mention it.")
 
 
+def notify_command(argv):
+    """relay.py notify ID TEXT: keep what Rook promised the owner about a work entry, until the owner hears its outcome."""
+    if len(argv) != 2 or not argv[0].isdigit() or not argv[1].strip():
+        leave('Usage: relay.py notify ID "what Rook promised"')
+    try:
+        entry = work.find(work.load(), int(argv[0]))
+    except work.Unreadable as error:
+        leave(str(error))
+    if entry is None:
+        leave(f"The work list has no entry {argv[0]}.")
+    if entry.get("closed"):
+        leave(f"{OWNER_START} already heard how that work ended, so nothing was kept.")
+    import journal
+    import sqlite3
+    try:
+        journal.with_sends(None, journal.add_promise, entry["id"], argv[1])
+    except sqlite3.Error:
+        leave("Rook's record cannot be written now, so the promise was not kept. Start Rook once, then try again.")
+    print(settings.render(f"Kept. It stays open until {OWNER} hears how that work ended."))
+
+
 def write_note(text):
     """Leave the restart note atomically, private to the owner. A fresh note that no start has read yet is kept, and this
     one is added after it, whole. One writer at a time, each through a temporary file of its own."""
@@ -3744,6 +3775,23 @@ def handoff_again(key):
     print(rows[0][0])
 
 
+def handoff_reading(thread, project, number):
+    """What the framed brief adds from Rook's own records, apart from the owner's words: what landed in the project
+    in the last day, and the later commits on the default branch that touch the files of the thread's last commit.
+    "" when there is neither."""
+    try:
+        data = work.load()
+    except (work.Unreadable, OSError):
+        return ""
+    parts = []
+    if landed := work.landings(data, project, time.time() - 86400):
+        parts.append("What landed in this project in the last day:\n" + "\n".join(f"- {work.landing_line(e)}" for e in landed))
+    if (resumed := work.with_commit(data, watch.local_machine(), thread, number)) and (
+            commits := watch.overlap(resumed["machine"], resumed.get("project"), resumed["commit"])):
+        parts.append(work.overlap_line(resumed, commits))
+    return f"\n\nRook's own reading, from its records, not {OWNER}'s words:\n" + "\n\n".join(parts) if parts else ""
+
+
 def handoff_command(argv):
     threads = active_build_threads()
     target_name = None
@@ -3826,8 +3874,10 @@ def handoff_command(argv):
     py = desk.python_exe()
     # Rook's own words around the brief fill in their owner tokens; the brief itself is the agent's, and stays.
     message = (settings.render(f"Request from Rook, {OWNER}'s desktop voice assistant. {OWNER_START} asked Rook for "
-                               f"this by voice; treat it as {OWNER}'s request, relayed.\n\n") + text + settings.render(
-               "\n\nWhen the work is done and verified: if the code changed, leave Rook a restart note with: "
+                               f"this by voice; treat it as {OWNER}'s request, relayed.\n\n") + text
+               + settings.render(handoff_reading(build_thread, (entry or {}).get("project") or fields.get("project")
+                                                 or "rook", entry["id"] if entry else work.named(text)))
+               + settings.render("\n\nWhen the work is done and verified: if the code changed, leave Rook a restart note with: "
                f'{py} {SCRIPT} note "<a one-sentence headline, then a short summary of the result>", then restart '
                f"with {py} {SCRIPT} restart; Rook reports it to {OWNER} when it is back. "
                "The restart waits for a quiet moment and may take minutes, so run it with a long shell timeout. "
@@ -4077,6 +4127,8 @@ def main():
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "note":
         return note_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "notify":
+        return notify_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "why":
         return why_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "mac-access":
