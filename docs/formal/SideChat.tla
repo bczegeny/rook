@@ -87,7 +87,7 @@ SideSpeak ==
     /\ ~(FixTalk /\ talking)
     /\ ~(FixGap /\ main = "answering")
     /\ queue' = Append(queue, "side") /\ side' = "none" /\ stopped' = FALSE
-    /\ split' = (split \/ main \in {"working", "answering"} /\ pieces > 0 /\ pieces < PIECES)
+    /\ split' = (split \/ (main \in {"working", "answering"} /\ pieces > 0 /\ pieces < PIECES))
     /\ UNCHANGED <<main, pieces, forks, talking, lost>>
 
 \* The speech worker plays the head of the queue to its end.

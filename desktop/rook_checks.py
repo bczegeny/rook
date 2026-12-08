@@ -4700,8 +4700,9 @@ print(json.dumps({{"type": "result", "is_error": "FAIL" in text, "result": "Fork
                 pending_turns={"m1"}, latest_turn="m1", loop=asyncio.get_running_loop(), exit=asyncio.Event(),
                 turn_given=[("m1", "Refactor the parser.", "", [], "spoken", None, None, None, False,
                              time.monotonic() - 42)], turn_spoken=["I am on it."],
-                stream_text="Reading the parser now", turn_started=time.monotonic() - 5, turn_answer_started=False,
-                recording=False, talking=lambda: False, voice_texts={}, voice_id=None, last_request=0.0,
+                stream_text="Reading the parser now", stream_prefix=None, turn_started=time.monotonic() - 5,
+                turn_answer_started=False, recording=False, talking=lambda: False, voice_texts={}, playing=set(),
+                voice_id=None, last_request=0.0,
                 voice=SimpleNamespace(returncode=None, stdout=voice,
                                       stdin=SimpleNamespace(write=lambda line: sent.append(json.loads(line)))),
                 log=lambda event, **fields: rows.append((event, fields)),
@@ -4769,11 +4770,15 @@ print(json.dumps({{"type": "result", "is_error": "FAIL" in text, "result": "Fork
             await asyncio.wait_for(reader, 3)
             assert not writes and not c.side_items and not c.voice_texts, (writes, c.side_items)
 
-            # One voice: the answer waits while the main turn streams its answer, and while speech still plays.
+            # One voice: the answer waits while the main turn streams its answer (both stream_prefix before the
+            # paragraph ends and turn_answer_started), and while speech still plays.
             c, rows, writes, sent, *_ = companion()
-            c.turn_answer_started = True  # The main answer streams, in the gap between two of its pieces.
+            c.stream_prefix = "First sentence."  # Sentence 1 played before paragraph ended: turn_answer_started False.
             task = c.start_side("Quick one?")
             c.harness.gate.set()
+            await asyncio.sleep(0.3)
+            assert not sent and not task.done()
+            c.stream_prefix, c.turn_answer_started = None, True
             await asyncio.sleep(0.3)
             assert not sent and not task.done()
             c.voice_texts = {"main-piece": "The main answer."}
@@ -4783,6 +4788,15 @@ print(json.dumps({{"type": "result", "is_error": "FAIL" in text, "result": "Fork
             c.voice_texts.clear()  # Its answer played to its end.
             await asyncio.wait_for(task, 3)
             assert [m["text"] for m in sent] == ["Side answer."]
+
+            # Silence gesture (empty talk-key tap) cuts an in-flight side fork too, so it never speaks after silence.
+            c, rows, writes, sent, *_ = companion()
+            c.__dict__.update(stop_voice=lambda: None, stamp=None, silenced_turn=None, silenced_at=None)
+            task = c.start_side("Silent test?")
+            await asyncio.sleep(0.05)
+            c.silence(False)
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+            assert task.cancelled() and c.harness.cut == 1 and not sent and c.silenced_turn == "m1"
 
             # Stop cuts both: the Stop button cuts the main turn and kills the side fork, and its answer is dropped.
             c, rows, writes, sent, *_ = companion()

@@ -4254,7 +4254,7 @@ class Companion:
         fact["last_error"] = error
         if fact["failures"] == 1:
             fact["first_failure"] = time.time()
-            if tell:  # Rook's own words fill in. The error passes as it came.
+            if tell and getattr(self, "inbox", None):  # Rook's own words fill in. The error passes as it came.
                 self.inbox.put_nowait(("status", relay.settings.render(
                     f"Your agent, {name}, was healthy and now fails. If it matters to {OWNER}, tell "
                     f"{pn('him')} in one short sentence, and offer a switch with relay.py agent use NAME when another "
@@ -6008,6 +6008,7 @@ class Companion:
         on: its tool calls still run, and its written answer still reaches the panel. Nothing goes to Claude now;
         its next turn says the owner silenced it. spoke is whether Rook was speaking when the owner pressed."""
         began = bool(self.stamp and self.stamp.get("began"))  # Before stop_voice() clears it.
+        self.cut_side("silenced")
         self.stop_voice()
         if self.latest_turn in self.pending_turns:
             self.silenced_turn = self.latest_turn
@@ -6092,8 +6093,10 @@ class Companion:
     def side_waits(self):
         """Whether a side answer waits before it speaks: the owner talks, speech is queued or playing, or the main
         turn streams its answer. One voice speaks at a time, and the answers never mix."""
-        return bool(self.talking() or self.recording or self.voice_texts
-                    or self.latest_turn in self.pending_turns and self.turn_answer_started)
+        return bool(self.talking() or self.recording or not self.capture_finished.is_set()
+                    or self.voice_texts or self.playing
+                    or self.latest_turn in self.pending_turns
+                    and (self.turn_answer_started or self.stream_prefix is not None))
 
     def say_side(self, spoken):
         """Queue a side answer in the one speech queue. Its ids belong to no turn: they mark no stamp, no answer piece

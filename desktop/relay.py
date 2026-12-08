@@ -975,6 +975,8 @@ def settings_command(argv):
                     held = [k for k in held if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
                 fit = held + fit if change == "+" else [k for k in held if k not in fit]
             value = list(dict.fromkeys(fit))
+        if desk.IS_MAC and key == "side_keys" and value:
+            leave("Side keys are not supported on a Mac yet.")
         if desk.IS_MAC and key == "talk_keys":  # The list saved, previous included, is the list RookHelper arms.
             if not value:
                 leave("A Mac keeps at least one talk key.")
