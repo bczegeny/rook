@@ -2155,16 +2155,29 @@ def check_agent():
         c.promise_item(here, "t-b", "Every run Rook started there was reported, so Rook's watcher let it go.")
         assert len(items) == 1 and items[0][0] == "status" and "let it go.\n- " in items[0][1] and (
             "Rook promised: Say when the chart is drawn.\n" in items[0][1]), items
+        # A closed entry never fires a zombie promise even if its promise row was still open.
+        journal.with_sends(c.journal.file, journal.add_promise, 1, "Zombie promise on closed entry.")
+        c.promise_item(here, "t-a", "Gone again.")
+        assert len(items) == 1 and not c.journal.open_promises([1]), (items, c.journal.open_promises([1]))
         c.loop, c.inbox = real_loop, real_inbox
-        # A build thread that has run nothing for the quiet spell raises its promises once, until it runs again.
+        # A build thread that has run nothing for the quiet spell raises its promises once, until it runs again,
+        # changes run id (fast/failed run never polled busy), or gets a new build send.
         raised, quiet = [], {}
+        c.watcher.entries[(here, "t-q")] = quiet
         c.watcher.promises = lambda *found: raised.append(found)
-        for state, at in (("idle", 1000), ("idle", 1000 + watch.QUIET_SECONDS), ("idle", 9e9), ("busy", 9e9),
-                          ("idle", 1e10), ("idle", 1e10 + watch.QUIET_SECONDS)):
-            c.watcher.build_quiet((here, "t-q"), quiet, state, at)
+        for state, at, run_id in (("idle", 1000, "r1"), ("idle", 1000 + watch.QUIET_SECONDS, "r1"),
+                                  ("idle", 9e9, "r1"), ("busy", 9e9, "r2"),
+                                  ("idle", 1e10, "r2"), ("idle", 1e10 + watch.QUIET_SECONDS, "r2"),
+                                  ("idle", 2e10, "r3"), ("idle", 2e10 + watch.QUIET_SECONDS, "r3")):
+            c.watcher.build_quiet((here, "t-q"), quiet, state, at, run=run_id)
+        c.watcher.note_build_send(here, "t-q")
+        c.watcher.build_quiet((here, "t-q"), quiet, "idle", 3e10, run="r3")
+        c.watcher.build_quiet((here, "t-q"), quiet, "idle", 3e10 + watch.QUIET_SECONDS, run="r3")
+        c.watcher.entries.pop((here, "t-q"), None)
         c.watcher.drop((here, "t-z"), "Gone.")
         c.watcher.drop((here, "herdr:p1"), "Gone.")
-        assert [found[:2] for found in raised] == [(here, "t-q"), (here, "t-q"), (here, "t-z")], raised
+        assert [found[:2] for found in raised] == [
+            (here, "t-q"), (here, "t-q"), (here, "t-q"), (here, "t-q"), (here, "t-z")], raised
         c.watcher.promises = None
         c.journal.conn.close()
         c.journal = None
@@ -3925,7 +3938,7 @@ def check_agent():
                     assert "reversible, and small. Extra confirmation {braces}. Before anything " in filled_plain
                     assert (" you to look at something." + SECRET_LINE
                             + " Extra safety input {k}.\n\nClaim only what you checked.") in filled_plain
-                    assert f" it in T3 Code.\n\nDelegation slot {py_s}.\n\nYou do not change yourself." in filled_plain
+                    assert f"Never interrupt a thread at night.\n\nDelegation slot {py_s}.\n\nYou do not change yourself." in filled_plain
                     assert ".\n\nThread messages slot.\n\nMessages that had to wait," in filled_plain
                     assert "went off since your last turn. Extra unspoken note.\n\nExtra mode paragraph {brace}.\n\nTo show " in filled_plain
                     assert "follow it for that request.\n\nExtra skills paragraph.\n\nRequests arrive through speech recognition" in filled_plain

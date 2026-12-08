@@ -2726,6 +2726,20 @@ def check():
             assert [tuple(row) for row in record.read("SELECT text, source FROM turn_lines")] == [
                 ("Landed in rook: dim the glow. Commit c0ffee1.", "landing")]
             record.conn.close()
+            # A flag-like commit cannot inject git options or write files.
+            pwn = Path(folder) / "git-inject-pwned"
+            with work.changing(land_state / "rook/work.json") as data:
+                work.change(work.find(data, landed["id"]), {"commit": f"--output={pwn}"}, "thread x", time.time())
+            safe_land = run_cli(land_state, ["handoff", "--print", "-"], "Fix the glow.\n", cfg_dir=land_cfg)
+            assert safe_land.returncode == 0 and not pwn.exists() and "Later commits" not in safe_land.stdout
+            # Explicit work close/drop closes open promises; a live update does not.
+            kept2 = run_cli(land_state, ["notify", str(pending["id"]), "Tell when dim glow ships."], cfg_dir=land_cfg)
+            assert kept2.returncode == 0, kept2.stderr
+            closed_res = run_cli(land_state, ["work", "close", str(landed["id"])], cfg_dir=land_cfg)
+            assert closed_res.returncode == 0, closed_res.stderr
+            record = journal.Journal(land_state / "rook/mailbox.db").open()
+            assert [row[0] for row in record.read("SELECT work FROM promises WHERE closed IS NULL")] == [pending["id"]]
+            record.conn.close()
             # Old handoff --print without --work writes no work entry and prints only the framed brief.
             plain_state = Path(folder) / "plain"
             plain_res = run_cli(plain_state, ["handoff", "--print", "-"], numbered_brief, cfg_dir=test_cfg)

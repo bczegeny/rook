@@ -152,7 +152,10 @@ def overlap(machine, project, commit):
     "hash subject" lines, oldest last as git logs them. The repository is the project's folder on machine, from the
     owner's projects table. [] when the commit, the folder or git is missing or fails, or the machine is another one.
     It only reads."""
-    if not (commit and project) or machine != local_machine():
+    if not (isinstance(commit, str) and commit.strip() and project) or machine != local_machine():
+        return []
+    raw = commit.strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{4,64}", raw):
         return []
     import agent_inbox  # Here: the owner's projects table, read only for a resume to a thread with a commit.
     path = next((folder for title, folder in agent_inbox.projects_by_machine().get(machine.lower(), ())
@@ -161,16 +164,24 @@ def overlap(machine, project, commit):
         return []
 
     def git(*args):
-        return subprocess.run(["git", "-C", path, "-c", "core.quotepath=off", *args], stdin=subprocess.DEVNULL,
+        return subprocess.run(["git", "--no-optional-locks", "--literal-pathspecs", "-C", path,
+                               "-c", "core.quotepath=off", *args], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=GIT_SECONDS, check=True).stdout
     try:
-        files = git("diff", "--name-only", f"{commit}^", commit).splitlines()
+        sha = git("rev-parse", "--verify", "--quiet", "--end-of-options", f"{raw}^{{commit}}").strip()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+            return []
+        files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "--root", sha).splitlines()
+        if not files:
+            return []
         try:
             branch = git("rev-parse", "--abbrev-ref", "origin/HEAD").strip()
         except subprocess.CalledProcessError:  # No remote default: the checkout's own branch.
             branch = "HEAD"
-        made = git("log", "-1", "--format=%ct", commit).strip()
-        return git("log", f"--since={made}", "--format=%h %s", f"{commit}..{branch}", "--", *files).splitlines() if files else []
+        made = git("log", "-1", "--format=%ct", "--end-of-options", sha).strip()
+        if not made.isdigit():
+            return []
+        return git("log", f"--since={made}", "--format=%h %s", "--end-of-options", f"{sha}..{branch}", "--", *files).splitlines()
     except (OSError, subprocess.SubprocessError):
         return []
 
@@ -556,13 +567,23 @@ class Watcher:
         if self.promises and not key[1].startswith(HERDR):  # The work list names T3 threads only.
             self.promises(*key, why)
 
-    def build_quiet(self, key, entry, state, now):
-        """A build thread that has run nothing for QUIET_SECONDS is quiet: an open promise on its work entries reaches
-        Rook once per quiet spell."""
-        if state == "busy":
+    def note_build_send(self, machine, thread):
+        """Rook sent to a build thread: start a fresh quiet spell even if the run finishes or fails before the next poll."""
+        if entry := self.entries.get((machine, thread)):
             entry.pop("idle_since", None)
             entry.pop("quiet_told", None)
-            return
+
+    def build_quiet(self, key, entry, state, now, run=None):
+        """A build thread that has run nothing for QUIET_SECONDS is quiet: an open promise on its work entries reaches
+        Rook once per quiet spell."""
+        changed_run = run is not None and entry.get("quiet_run") is not None and run != entry["quiet_run"]
+        if run is not None:
+            entry["quiet_run"] = run
+        if state == "busy" or changed_run:
+            entry.pop("idle_since", None)
+            entry.pop("quiet_told", None)
+            if state == "busy":
+                return
         entry["idle_since"] = entry.get("idle_since") or now
         if now - entry["idle_since"] >= QUIET_SECONDS and not entry.get("quiet_told") and self.promises:
             entry["quiet_told"] = True
@@ -1094,7 +1115,7 @@ class Watcher:
             if entry.get("scanned"):
                 self.drop(key, f"Its wait on {OWNER} ended, so Rook's watcher let it go. It shows {state}.")
             else:
-                self.build_quiet(key, entry, state, now)
+                self.build_quiet(key, entry, state, now, run=run)
             return
         if state == "needs":
             # Until the thread runs again, Rook sends to it, or a user message follows, the question is open.

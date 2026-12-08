@@ -1917,6 +1917,13 @@ def work_command(argv):
                     work.change(entry, fields, by, now)
     except work.Unreadable as error:
         leave(str(error))
+    if command in ("close", "drop"):  # Explicit close or drop ends open promises on that entry; thread finishes do not.
+        import journal
+        import sqlite3
+        try:
+            journal.with_sends(None, journal.close_promises, [entry["id"]], now)
+        except sqlite3.Error:
+            pass
     if command == "update" and went_live and by != "rook":  # Rook's own change needs no note to itself.
         import journal
         import sqlite3

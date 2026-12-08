@@ -410,6 +410,16 @@ def add_promise(conn, work, text, made=None):
     conn.execute(PROMISES)
     return conn.execute("INSERT INTO promises (work, text, made) VALUES (?, ?, ?)",
                         (int(work), str(text).strip(), time.time() if made is None else made)).lastrowid
+
+
+def close_promises(conn, works, now=None):
+    """Close open promises on works, on conn."""
+    works = [int(work) for work in works]
+    if not works:
+        return
+    conn.execute(PROMISES)
+    conn.execute(f"UPDATE promises SET closed = ? WHERE closed IS NULL AND work IN ({','.join('?' * len(works))})",
+                 (time.time() if now is None else now, *works))
 EVENT_KEEP_SECONDS = 7 * 24 * 3600  # Events older than this are pruned at each start, a batch at a time.
 COMMAND_KEEP_SECONDS = 24 * 3600  # A device's command row, kept long past any retry of it.
 EVENT_PRUNE_BATCH = 500
