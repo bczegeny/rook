@@ -5285,9 +5285,7 @@ class FlightsState:
         """On the stage, a send to a planet in flight draws no strand and no name: as its strand would leave, the loop
         throws a comet into that planet, and the planet glows as it lands (Familiars.throw)."""
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
-        if ds is None:
-            return
-        for row in ds.rows:
+        for row in ds.rows if ds is not None and self.visible() else ():
             if row["familiar"] or row["more"] or not row.get("flight") or now > ds.t0 + row["begin"]:
                 continue  # Thrown already, a new planet's, folded, or its strand has left for its name.
             b = self.flock.bodies.get(row["flight"])
@@ -5296,6 +5294,10 @@ class FlightsState:
                 continue  # Not a planet in flight: the strand keeps its name.
             row["familiar"] = row["thrown"] = True
             self.flock.throw(b.tid, ds.t0 + row["begin"])
+        # No other throw is left to come: a send torn down, or one a later send replaced.
+        due = {(r["flight"], ds.t0 + r["begin"]) for r in ds.rows if r.get("thrown")} if ds is not None else set()
+        if any(th[1] > now and th not in due for th in self.flock.throws):
+            self.flock.throws = [th for th in self.flock.throws if th[1] <= now or th in due]
 
     @staticmethod
     def _fan_at_loop(scene, now):
@@ -5400,6 +5402,7 @@ class FlightsState:
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
         self.flock.open_k = self.out
         self._wave(scene, now)
+        self._throw(scene, now)
         if want is not self.flock.stage and not self.visible():
             self._rebuild(now, want)
         if not self.visible():
@@ -5429,7 +5432,6 @@ class FlightsState:
         self.measured = True  # The view shows: names added unseen are measured now (see Familiars._cut).
         before = len(self.flock.bodies)
         self.flock.step(now)
-        self._throw(scene, now)
         if len(self.flock.bodies) < before:  # A flight that came back while it poured home is born again.
             for f in [f for fid, f in self.known.items() if f["state"] != "landed" and fid not in self.flock.bodies]:
                 self._born(f, now, scene)

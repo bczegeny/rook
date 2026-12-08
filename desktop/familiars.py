@@ -1218,7 +1218,6 @@ class Body:
         self.merged = False  # A finished planet's first dust has reached the loop: its shimmer and ripple have left.
         self.feed = None  # (strand, at): born from a send, its grains pour along that strand from the send form.
         self.bang_at = None  # Born in a big bang at its seat at this time (see Familiars.bang).
-        self.receive_at = None  # When a send's strand reaches it: it glows as the light lands (see Familiars.receive).
         self.entry = None  # Finishing: the loop parameter where its dust pours in (see Familiars.finish).
         self.attend = []  # Times it was spoken to (a send): nothing new draws for these.
         self.flare = None  # (angle, at): the limb on that side rises as a pulse leaves (see Familiars.beam).
@@ -1407,7 +1406,7 @@ class Familiars:
         self.open_k = 1.0  # API: how far the view has opened, 0 to 1: the orbit's line opens out of the loop with it.
         self.ripples = []  # (orbit angle, at): a finished planet's ripple, running both ways round the orbit's line.
         self.shocks = []  # When genesis bursts: its wave runs out from the loop across the orbit (see shock).
-        self.throws = []  # (tid, at, a): Rook's sends thrown as comets from the loop into planets in flight (see throw).
+        self.throws = []  # (tid, at): Rook's sends thrown as orbs from the loop into planets in flight (see throw).
         self._ring = None  # (spread, the orbit's line sampled for the genesis wave): see wave_rows.
         self.trace_slot = None  # The orbit's line, in slots of its own (taken on first use).
         self.trace_spread = 1.0  # The orbit line's width, eased as the planets' is.
@@ -1596,15 +1595,14 @@ class Familiars:
         self.ripples.append((self._orbit_angle(x, y), at + BANG_SEED))
 
     def throw(self, tid, at):
-        """API: Rook's send to tid's planet in flight leaves the loop at at: a comet flies from the loop's nearest point
-        into the planet's limb (see pulse_rows), and the planet glows as it lands."""
+        """API: Rook's send to tid's planet in flight leaves the loop at at: an orb of energy flies from the loop's lobe
+        into the planet's limb (see _throw_rows), and the planet glows as it lands (see _body_rows)."""
         self._flush()
         b = self.bodies.get(tid)
         if b is None or b.finish_at is not None:
             return
-        x, y = (b.last[0], b.last[1]) if b.last else b.place(at)[:2]
-        self.throws = [th for th in self.throws if at < th[1] + THROW_TIME + 0.4] + [(tid, at, self._hit(x, y))]
-        b.receive_at = at + THROW_TIME
+        if (tid, at) not in self.throws:  # Spent ones go here too: step prunes only while the view shows.
+            self.throws = [th for th in self.throws if at < th[1] + THROW_HELD + SEND_LEAD] + [(tid, at)]
 
     def _shock_lift(self, now):
         """How brightly the genesis wave lights the orbit now, 0 to about 1: a flash as it meets the orbit,
@@ -1791,7 +1789,7 @@ class Familiars:
             b.attend = [at for at in b.attend if now - at < 2.6]
         self.beams = [bm for bm in self.beams if now < bm[1] + 1.5 * bm[3] + 0.1]  # Its tail is absorbed after.
         if self.throws:
-            self.throws = [th for th in self.throws if now < th[1] + THROW_TIME + 0.4]
+            self.throws = [th for th in self.throws if now < th[1] + THROW_HELD]
         self.hits = [h for h in self.hits if now < h[1] + SHIMMER_TIME]
         self.ripples = [r for r in self.ripples if now < r[1] + RIPPLE_TIME]
         self.shocks = [at for at in self.shocks if now < at + SHOCK_LINK]
@@ -2099,9 +2097,10 @@ class Familiars:
             light *= (1.0 + self._ripple_lift(x, y, now)) ** SCREEN_GAMMA
             if self.shocks:  # So does the genesis wave as it meets the orbit.
                 light *= (1.0 + SHOCK_BODY * self._shock_lift(now)) ** SCREEN_GAMMA
-            if b.receive_at is not None and now >= b.receive_at:  # A send's light lands: it glows, and settles.
-                k = now - b.receive_at
-                light *= (1.0 + RECEIVE_LIFT * smooth(k / 0.12) * exp(-k / RECEIVE_TIME)) ** SCREEN_GAMMA
+            for tid, at in self.throws:  # A send's orb lands: the planet glows, and settles.
+                k = now - at - THROW_TIME
+                if tid == b.tid and k >= 0.0:
+                    light *= (1.0 + RECEIVE_LIFT * smooth(k / 0.12) * exp(-k / RECEIVE_TIME)) ** SCREEN_GAMMA
         if breath == 1.0 and self.quiet:  # Another planet asks: this one settles.
             light *= (1.0 - (1.0 - QUIET) * self.quiet) ** SCREEN_GAMMA
         flare = None
@@ -3006,6 +3005,8 @@ BANG_LIGHT = 0.95  # A grain's light in the burst, against the loop's rest grain
 IGNITE_LIFT, IGNITE_SIGMA = 3.0, 26.0  # How the orbit's line gathers light at a seat about to be lit, and how widely.
 RECEIVE_LIFT, RECEIVE_TIME = 1.2, 0.7  # A planet's glow as a send's light lands on it, and its fade's time constant.
 THROW_TIME = 0.75  # Seconds a send's comet takes from the loop to the planet: thrown, it slows into the planet.
+THROW_HELD = THROW_TIME + 5.0 * RECEIVE_TIME  # Seconds a throw is kept: its flight, then its planet's glow.
+SEND_LEAD = 3.0  # A throw is set at most this many seconds before it leaves (the send form's fire).
 THROW_HEAD = 2.4  # The thrown orb's light, against the loop's rest grain.
 THROW_ORB = 24  # Grains in the orb of energy at its head, ...
 THROW_TRAIL = 48  # ... and in its unbroken tail.
@@ -3255,7 +3256,7 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
         x0, y0 = x + ux * size, y + uy * size  # It leaves the limb.
         _comet(out, x0, y0, (x0 + lx) / 2.0 - uy * bow, (y0 + ly) / 2.0 + ux * bow, lx, ly, t, flight, rad,
                BEAM_HEAD)
-    for tid, at, _ in flock.throws:  # Rook's sends to planets in flight: thrown from the loop into the planet.
+    for tid, at in flock.throws:  # Rook's sends to planets in flight: thrown from the loop into the planet.
         b = flock.bodies.get(tid)
         t = now - at
         if b is None or b.last is None or t < 0.0 or t > THROW_TIME + THROW_TAIL + 0.1:
