@@ -1564,7 +1564,7 @@ class Familiars:
 
     def shock(self, at):
         """API: the loop burst at at for a send that starts a thread (devs_pack's genesis form): its wave runs out
-        in the orbit's own shape and meets all of it at once, WAVE_TRAVEL s later: the line flashes and rings out (see
+        in the orbit's own shape and meets all of it at once, WAVE_TRAVEL s later: the line flashes where it is, on the planets' own orbit (see
         _shock_lift and wave_rows). A
         planet born on screen soon after is born in a big bang (see bang)."""
         if at not in self.shocks:
@@ -2220,10 +2220,8 @@ class Familiars:
                 if abs(y - ny) < 12.0 and abs(x - bx) < b.half + 10.0:
                     v *= smooth((abs(x - bx) - b.half - 4.0) / 6.0)
             v *= 1.0 + self._ripple_lift(x, y, now, TRACE_RIPPLE)
-            if hit > 0.0:  # The genesis wave meets the line: all of it flashes and rings out a little.
-                d = math.hypot(x, y - ly) or 1.0
-                v *= 1.0 + SHOCK_LIFT * hit
-                x, y = x + SHOCK_PUSH * hit * x / d, y + SHOCK_PUSH * hit * (y - ly) / d
+            # The genesis wave meets the line: all of it flashes. Nothing moves, so it stays on the planets' orbit.
+            v *= 1.0 + SHOCK_LIFT * hit
             for bx, by, sb in ignite:  # Where a planet is about to be born, the line gathers light.
                 v *= 1.0 + IGNITE_LIFT * sb * exp(-0.5 * (math.hypot(x - bx, y - by) / IGNITE_SIGMA) ** 2)
             out.extend((x, y, v ** SCREEN_GAMMA if v > 0.0 else 0.0, 0.45 * z, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
@@ -2993,7 +2991,6 @@ WAVE_LIGHT = 1.4  # The wave's light at the burst, against the loop's rest grain
 WAVE_GLOW = 0.9  # The time constant, s, of the orbit's flash fading once the wave has met it.
 SHOCK_LIFT = 5.0  # How much brighter the orbit's line glows as the wave meets it, times its own light.
 SHOCK_BODY = 0.45  # And each planet in orbit.
-SHOCK_PUSH = 7.0  # px the wave pushes the orbit's line outward as it meets it: the ring rings out and settles.
 SHOCK_LINK = 14.0  # A planet born on screen within this many seconds of a wave is that send's: born in a big bang.
 BANG_SEED = 0.45  # Seconds the point of light swells at the seat before it bursts.
 BANG_OUT = 0.45  # Seconds the burst takes to throw the grains out.
