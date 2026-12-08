@@ -38,7 +38,8 @@ DAY = 24 * 3600  # The window reaches at least this far back: the owner's design
 WEEK = 7 * DAY  # The short view covers the seven days before the window: the owner's design.
 PROMPT = memory.ROOT / "prompts/reflect.md"
 WORK_TIMES = ("made", "changed", "finished", "live_at", "closed", "quiet_since")  # A work entry's times, in seconds.
-EXPORT = ("day.md", "week.md", "tallies.md", "work.md", "skills")  # Present only while a pass runs.
+EXPORT = ("day.md", "week.md", "tallies.md", "work.md", "relay.md", "skills")  # Present only while a pass runs.
+RELAY = Path(_HERE) / "relay.py"
 
 
 def folder():
@@ -192,7 +193,8 @@ def _day_md(rows, start, end, calls):
         state = row["state"] + (f", reason: {row['reason']}" if row["reason"] else "")
         answer = row["answer"] if row["answer"] is not None else "(no answer)"
         draft = "\n\n(This answer is a draft: the turn ended before its final answer.)" if row["draft"] else ""
-        out.append(f"## {when(row['at'])} · {row['source']} · {state}\n\nRequest:\n\n{row['text']}\n\n"
+        out.append(f"## {when(row['at'])} · turn {row['turn']} · {row['source']} · {state}\n\n"
+                   f"Request:\n\n{row['text']}\n\n"
                    f"{_calls_lines(turn_calls) if turn_calls else _tools_line(row)}\n\nAnswer:\n\n{answer}{draft}\n")
     return "\n".join(out)
 
@@ -219,6 +221,91 @@ def _repeats(title, calls, key_of):
     lines = [f"- {count[key]} calls in {len(turns[key])} turn{'' if len(turns[key]) == 1 else 's'}: {_item(key)}"
              for key in keys] or ["- none"]
     return f"## {title}\n\n" + "\n".join(lines) + "\n"
+
+
+def _chains(calls):
+    """Every in-turn sequence of two or more steps that came twice or more, by count. A step is a shell call's command
+    head, or another call's tool name. A steered run that wrote the same call ids to several turns counts once. A chain
+    inside a longer chain with the same count is left out."""
+    occ, turns = {}, {}
+    for turn, turn_calls in calls.items():
+        seen, ids, steps = set(), [], []
+        for call, tool, target in turn_calls:
+            if call not in seen:  # A call told twice in one turn is one step.
+                seen.add(call)
+                ids.append(call)
+                steps.append(command_head(target) or tool if tool == "Bash" and target else tool)
+        for size in range(2, len(steps) + 1):
+            for at in range(len(steps) - size + 1):
+                chain = tuple(steps[at:at + size])
+                key = tuple(ids[at:at + size])
+                if key not in occ.setdefault(chain, set()):
+                    occ[chain].add(key)
+                    turns.setdefault(chain, set()).add(turn)
+    count = {chain: len(keys) for chain, keys in occ.items() if len(keys) >= 2}
+    kept = set(count)
+    subsumed = {sub for longer in kept if len(longer) > 2
+                for sub in (longer[1:], longer[:-1]) if count.get(sub) == count[longer]}
+    kept -= subsumed
+    lines = [f"- {count[c]} times in {len(turns[c])} turn{'' if len(turns[c]) == 1 else 's'}: {' -> '.join(c)}"
+             for c in sorted(kept, key=lambda c: (-count[c], -len(c), c))] or ["- none"]
+    return "## In-turn chains of two or more steps that came twice or more\n\n" + "\n".join(lines) + "\n"
+
+
+def _responses(since, until):
+    """Each response row of turns.jsonl with since <= at < until, slowest first. A missing file gives none."""
+    found = []
+    try:
+        with (desk.state_dir() / "rook/turns.jsonl").open(errors="replace") as handle:
+            for line in handle:
+                if '"response"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                    raw_at = row.get("at")
+                    if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool):
+                        at = float(raw_at)
+                    else:
+                        at = datetime.fromisoformat(str(raw_at or "")).timestamp()
+                except (ValueError, TypeError, AttributeError):
+                    continue
+                seconds = row.get("seconds")
+                if (row.get("event") == "response" and since <= at < until
+                        and isinstance(seconds, (int, float)) and not isinstance(seconds, bool)):
+                    found.append(row)
+    except OSError:
+        return []
+    return sorted(found, key=lambda row: -row["seconds"])
+
+
+def _slow_section(responses, rows):
+    """The window's turns by time taken, slowest first, from the turn log's own seconds and tool names."""
+    sources = {row["turn"]: row["source"] for row in rows}
+    lines = []
+    for row in responses:
+        ids = [str(turn) for turn in row.get("turns") or []] if isinstance(row.get("turns"), list) else []
+        tools = row.get("tools") if isinstance(row.get("tools"), list) else []
+        source = ", ".join(sorted({sources.get(turn, "unknown") for turn in ids})) or "unknown"
+        lines.append(f"- {', '.join(ids) or 'no turn'}: {row['seconds']} seconds, {len(tools)} tool calls, {source}")
+    return "## Turns in the window by time taken, slowest first\n\n" + "\n".join(lines or ["- none"]) + "\n"
+
+
+def _relay_md():
+    """relay.py's commands, read from its source and never run: the names main() dispatches, then its usage."""
+    import ast
+    tree = ast.parse(RELAY.read_text())
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    names = []
+    for node in ast.walk(main):
+        if isinstance(node, ast.Compare) and "sys.argv" in ast.unparse(node.left):
+            for value in node.comparators:
+                words = ([ast.literal_eval(value)] if isinstance(value, ast.Constant)
+                         else [ast.literal_eval(e) for e in value.elts] if isinstance(value, ast.Tuple)
+                         else [" ".join(ast.literal_eval(value))] if isinstance(value, ast.List) else [])
+                names += [w for w in words if isinstance(w, str) and w and not w.startswith("-") and w not in names]
+    return (f"# The relay.py commands that exist\n\n{', '.join(sorted(names))}\n\n"
+            "Plugins may add more. Its usage, as written in relay.py:\n\n"
+            f"```\n{settings.render(ast.get_docstring(tree) or '')}\n```\n")
 
 
 def _duplicate_sends(since, until):
@@ -297,7 +384,8 @@ def _searches_section(day_searches, week_searches):
     return "## Memory searches\n\n" + "\n".join(lines) + "\n"
 
 
-def _tallies_md(day_rows, week_rows, calls, day_dups=(), week_dups=(), day_searches=(), week_searches=()):
+def _tallies_md(day_rows, week_rows, calls, day_dups=(), week_dups=(), day_searches=(), week_searches=(),
+                responses=()):
     def table(title, key_of, sort=None):
         day, week = Counter(), Counter()
         for rows, count in ((day_rows, day), (week_rows, week)):
@@ -316,6 +404,7 @@ def _tallies_md(day_rows, week_rows, calls, day_dups=(), week_dups=(), day_searc
         table("Stops and failures by state and reason",
               lambda r: [f"{r['state']}, reason {r['reason'] or 'none'}"] if r["state"] != "closed" or r["reason"]
               else []),
+        _slow_section(responses, day_rows),
         _duplicate_section(day_dups, week_dups),
         _searches_section(day_searches, week_searches),
         "# Repeated calls over the window and the week before it, together\n\n"
@@ -326,6 +415,7 @@ def _tallies_md(day_rows, week_rows, calls, day_dups=(), week_dups=(), day_searc
                  lambda tool, target: command_head(target) if tool == "Bash" and target else None),
         _repeats("Files and folders touched in two or more calls", calls,
                  lambda tool, target: target if tool != "Bash" and target else None),
+        _chains(calls),
     ])
 
 
@@ -510,8 +600,10 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
         memory._write_private_atomic(where / "day.md", _day_md(day_rows, start, now, calls))
         memory._write_private_atomic(where / "week.md", _week_md(week_rows, start - WEEK, start))
         memory._write_private_atomic(where / "tallies.md", _tallies_md(day_rows, week_rows, calls, day_dups, week_dups,
-                                                                     day_searches, week_searches))
+                                                                     day_searches, week_searches,
+                                                                     _responses(start, now)))
         memory._write_private_atomic(where / "work.md", _work_md(start))
+        memory._write_private_atomic(where / "relay.md", _relay_md())
         _skills(where / "skills")
         before = _version(brief)
         try:
@@ -681,6 +773,7 @@ def check():
     assert (f"Tool calls (7):\n\n- Bash: {long_command}\n- Bash: git status\n- Read: {readme}\n"
             "- Bash: git status --short\n- Bash: cat <<'EOF'\n  line two\n  EOF\n- Bash: " + long_command
             + "\n- Bash: make lint\n") in day, day
+    assert "· turn t1 · spoken · closed\n" in day, day
     assert "Tools (1): Read" in day and "Tools (3)" not in day  # A turn from before the calls table keeps its names.
     assert "Turn twenty-three hours ago." in day and "Turn thirty hours ago." not in day
     assert "Turn thirty hours ago." in week and "Turn three days ago." in week and "Turn nine days ago." not in week
@@ -694,7 +787,16 @@ def check():
             "- 2 calls in 1 turn: build.py\n\n") in repeats, repeats
     assert f"## Files and folders touched in two or more calls\n\n- 2 calls in 2 turns: {readme}\n" in repeats
     assert "--short" not in repeats and "line two" not in repeats and "t3_thread_send" not in repeats, repeats
-    assert "make" not in repeats, repeats  # One call, marked on two turns and told twice.
+    assert "make" not in repeats.split("# In-turn chains")[0], repeats  # One call, marked on two turns, told twice.
+    assert ("## In-turn chains of two or more steps that came twice or more\n\n"
+            "- 2 times in 2 turns: git status -> Read\n") in tallies, tallies
+    assert "## Turns in the window by time taken, slowest first\n\n- none\n" in tallies, tallies  # No turn log.
+    relay_md = text("relay.md")
+    names = relay_md.split("\n\n")[1].split(", ")
+    assert all(name in names for name in ("status", "why", "deploy", "note", "refresh", "work", "mailbox", "handoff",
+                                          "reload overlay", "daily-restart", "set", "watching")), names
+    assert "--check" not in relay_md.split("```")[0] and "relay.py handoff" in relay_md, relay_md
+    assert "\u27e6" not in relay_md, relay_md  # The usage is rendered.
     for command, head in (('python3 -c "import json, sys; print(1/2)"', "python3 -c"),
                           ('bash -c "cd /home/alice/repo && git status"', "bash -c"),
                           ("bash -euo pipefail /opt/rook/scripts/release-checks journal", "release-checks journal"),
@@ -942,7 +1044,35 @@ def check():
     assert "count: window 2, week before 1" in tallies_dups, tallies_dups
     assert "2 targets, cross-project yes, 118 chars (a:p1, b:p2)" in tallies_dups, tallies_dups
     assert "0 targets, cross-project no, 0 chars" in tallies_dups, tallies_dups
+    # The slow-turns table reads each response's own seconds and tool names, never gaps between calls.
+    with tlog.open("a") as log:
+        for row in ({"at": dup_at, "event": "response", "turns": ["t1"], "seconds": 42.5, "tools": ["Bash", "Read"]},
+                    {"at": dup_at, "event": "response", "turns": ["t2", "tx"], "seconds": 80, "tools": []},
+                    {"at": old_dup_at, "event": "response", "turns": ["t3"], "seconds": 99.0, "tools": ["Read"]},
+                    {"at": dup_at, "event": "response", "turns": ["t4"], "tools": ["Read"]},
+                    {"at": dup_at, "event": "response", "turns": ["t5"], "seconds": True, "tools": ["Read"]},
+                    {"at": dup_at, "event": "request", "turns": ["t1"], "seconds": 500}):
+            log.write(json.dumps(row) + "\n")
+    assert _slow_section(_responses(now - DAY, now), _turns(now - DAY, now)) == (
+        "## Turns in the window by time taken, slowest first\n\n- t2, tx: 80 seconds, 0 tool calls, typed, unknown\n"
+        "- t1: 42.5 seconds, 2 tool calls, spoken\n"), _responses(now - DAY, now)
     tlog.unlink()
+
+    assert _responses(now - DAY, now) == []  # No turn log.
+
+    # A chain counts each distinct run of a step sequence, once per told call, and a longer chain hides its parts.
+    # Steered/batched turns that share the same call ids count as one run, not a repeat.
+    steps1 = [("a1", "Bash", "git status"), ("b1", "Read", "x"), ("c1", "Bash", "make lint"), ("c1", "Bash", "make lint")]
+    steps2 = [("a2", "Bash", "git status"), ("b2", "Read", "x"), ("c2", "Bash", "make lint")]
+    assert _chains({"t1": steps1, "t2": steps2}).endswith(
+        "\n\n- 2 times in 2 turns: git status -> Read -> make lint\n"), _chains({"t1": steps1, "t2": steps2})
+    assert _chains({"t1": steps1, "t2": steps1}).endswith("\n\n- none\n"), _chains({"t1": steps1, "t2": steps1})
+    twice = [("a", "Bash", "ls"), ("b", "Grep", None), ("c", "Bash", "ls -l"), ("d", "Grep", None)]
+    assert _chains({"t1": twice}).endswith("\n\n- 2 times in 1 turn: ls -> Grep\n"), _chains({"t1": twice})
+    assert _chains({}).endswith("\n\n- none\n")
+    prompt = PROMPT.read_text()
+    assert '"new relay command"' in prompt and "At most three pitches a night" in prompt, "the brief's marks"
+    assert "relay.md" in prompt and "skills/extend" in prompt and "build thread" in prompt
 
     # Memory searches from recall.py's log surface in tallies.md: each one in the window, and counts for the week.
     recall.log_path().write_text("\n".join([
