@@ -240,8 +240,10 @@ def snapshot(path, recipients=(), plain=False):
             with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
                 file.write(blob)
         else:
+            if any(not isinstance(r, str) or not r or r.startswith("-") for r in recipients):
+                raise SnapshotError("An age recipient must not be empty or start with '-'.")
             keys = [arg for r in recipients for arg in ("-r", r)] or ["-p"]
-            done = subprocess.run([age, *keys, "-o", str(temp)], input=blob, stdout=subprocess.DEVNULL)
+            done = subprocess.run([age, *keys, "-o", os.path.abspath(temp)], input=blob, stdout=subprocess.DEVNULL)
             if done.returncode:
                 raise SnapshotError(f"age stopped with exit {done.returncode}, so no snapshot was written.")
             temp.chmod(0o600)
@@ -255,8 +257,8 @@ def open_snapshot(path, identity=None, plain=False):
     """The manifest and each entry's bytes, every one checked. Raise SnapshotError on anything else in the file."""
     raw = Path(path).read_bytes()
     if raw.startswith(AGE_MAGIC):
-        keys = ["-i", str(identity)] if identity else []
-        done = subprocess.run([age_bin(), "-d", *keys, str(path)], stdout=subprocess.PIPE)
+        keys = ["-i", os.path.abspath(identity)] if identity else []
+        done = subprocess.run([age_bin(), "-d", *keys, "--", os.path.abspath(path)], stdout=subprocess.PIPE)
         if done.returncode:
             raise SnapshotError(f"age could not decrypt {path} (exit {done.returncode}). Nothing was changed.")
         raw = done.stdout
@@ -384,7 +386,7 @@ def restore(path, include_executable=False, force=False, identity=None, plain=Fa
             staged.write_bytes(data)
             if (entry.area, entry.relpath) == ("state", "mailbox.db"):
                 lines += settle_mailbox(staged, now)
-            staged.chmod(0o700 if entry.mode & 0o100 else 0o600)
+            staged.chmod(0o700 if entry.cls == "executable" and (entry.mode & 0o100) else 0o600)
             expected.append((entry, place, staged, sha256(staged.read_bytes())))
         # Keep a copy of all the restore replaces or removes: each target, and the mailbox's WAL side files, which
         # belong to the old file and would spoil the new one.
