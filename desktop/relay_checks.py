@@ -1246,6 +1246,33 @@ def check_settings():
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
             assert "Fn is not a talk key" in run_cli("set", "talk_keys", "Fn").stderr
+            # Item 10: agent_fallbacks is an ordered list of known agents, each once. relay.py agent use refuses a bad
+            # agent, model or effort before it asks Rook, and passes Rook's own refusal on.
+            told = run_cli("set", "agent_fallbacks", "Codex, pi, codex")
+            assert told.returncode == 0 and json.loads(settings_path.read_text())["agent_fallbacks"] == ["codex", "pi"], \
+                (told.stdout, told.stderr)
+            assert "nope is not an agent" in run_cli("set", "agent_fallbacks", "codex,nope").stderr
+            assert run_cli("set", "agent_fallbacks", "none").returncode == 0
+            assert json.loads(settings_path.read_text())["agent_fallbacks"] == []
+            assert valid({"agent_fallbacks": ["pi", "gpt"]}) == {} and valid({"agent_fallbacks": "pi"}) == {}
+            assert "Usage: relay.py agent use" in run_cli("agent", "use").stderr
+            assert "nope is not an agent" in run_cli("agent", "use", "nope").stderr
+            assert "not a model id for codex" in run_cli("agent", "use", "codex", "--model", "claude-x").stderr
+            assert "--effort must be" in run_cli("agent", "use", "codex", "--effort", "huge").stderr
+            told = run_cli("agent", "use", "codex", "--effort", "high")
+            assert told.returncode and told.stderr == "bad\n" and asked[-1] == (
+                "agent use codex", '{"model": null, "effort": "high"}'), (told.stderr, asked[-1])
+            now = time.time()
+            lines = health_lines({"agent": "Codex", "fallback": None, "health": {
+                "codex": {"last_good": None, "failures": 2, "first_failure": now, "last_error": "Usage limit. Raw.",
+                          "quota": {"primary": {"percent": 87.5, "resets_at": now}, "secondary": {"percent": 3.0}}},
+                "claude": {"last_good": now, "failures": 0, "first_failure": None, "last_error": "Old.", "quota": {}}}},
+                now)
+            at = time.strftime("%H:%M", time.localtime(now))
+            assert lines == ["Agent: Codex.", f"claude: healthy. Last good turn: {at}.",
+                             f"codex: failing, 2 in a row since {at}. Last good turn: never. Last error: Usage limit. "
+                             f"Raw. Quota primary: 87.5 percent used, resets {at}. Quota secondary: 3 percent used."
+                             ], lines
             # A Mac refuses Caps Lock, keys its keyboard lacks, and no key at all, each with a plain sentence, and
             # leaves the settings file as it was. Dropping a key it refuses, such as -CapsLock, stays allowed.
             assert settings.mac_key_refusal("RightMeta") is None

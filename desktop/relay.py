@@ -148,8 +148,14 @@ relay.py work add WISH --project NAME [--machine NAME] [--thread ID] [--title TI
                             same title. Prints the entry's number. A thread's own add needs no --thread. --role
                             also prints the model to launch with, as relay.py models pick does.
 relay.py status             What is in flight, in one call, from Rook's own records: what runs, what finished that
-                            ⟦owner⟧ has not heard, what waits on ⟦him⟧, what Rook holds for delivery, and the watch
-                            jobs. Each part always prints. It reads no thread and no pull request: inbox does that.
+                            ⟦owner⟧ has not heard, what waits on ⟦him⟧, what Rook holds for delivery, the watch
+                            jobs, and each agent's health and quota. Each part always prints. It reads no thread and
+                            no pull request: inbox does that.
+relay.py agent use NAME [--model ID] [--effort LEVEL]
+                            Switch Rook's main agent now, in the running Rook, at its next idle moment: claude,
+                            antigravity, codex or pi, with that agent's default model and effort unless named. The
+                            new agent starts afresh with the recent conversation, and Rook tells the result itself.
+                            A switch that works is saved as the agent settings. One that fails keeps the old agent.
 relay.py work update [ID|NAME] [--state STATE] [--waits TEXT] [--news TEXT] [--link URL] [--commit HASH] [--try TEXT]
                          [--thread ID] [--title TITLE] [--thread-link TEXT] [--done LINE]
                             Change an entry. States: drafted, sent, running, waiting (on ⟦owner⟧, or on --waits),
@@ -924,6 +930,12 @@ def settings_command(argv):
         value = os.path.abspath(os.path.expanduser(value))
         if not os.path.isdir(value):
             leave(f"{value} is not a folder on this machine.")
+    elif key == settings.AGENT_FALLBACKS:
+        if not from_previous:  # A comma list of agent names in order, or none for Claude Code alone.
+            value = [] if value.lower() == "none" else [name.strip().lower() for name in value.split(",") if name.strip()]
+            if bad := next((name for name in value if name not in AGENTS), None):
+                leave(f"{bad} is not an agent Rook knows. Choose from {', '.join(AGENTS)}, or none.")
+            value = list(dict.fromkeys(value))
     elif key == "talk_keys":
         if not from_previous:  # A comma list of key names, or none for no talk key. +Key adds keys, -Key drops them.
             change, value = (value[0], value[1:]) if value[:1] in ("+", "-") else ("", value)
@@ -1047,6 +1059,9 @@ def settings_command(argv):
         left_note = screen_note + left_note
     if key == "context_trigger_tokens":  # Rook reads it after each turn. Nothing to apply now.
         utter(f"Saved context_trigger_tokens = {shown}. Rook reads it after each turn.{left_note}")
+        return
+    if key == settings.AGENT_FALLBACKS:  # Rook reads it each time its agent cannot answer. Nothing to apply now.
+        utter(f"Saved agent_fallbacks = {shown}. Rook reads it each time its agent cannot answer.{left_note}")
         return
     if key == "orchestrator":  # Rook's prompt reads it at its next start, where the herdr plugin is on. Nothing to apply now.
         utter(f"Saved orchestrator = {shown}. Rook uses it from its next start.{left_note}")
@@ -2036,6 +2051,48 @@ def status_command(argv):
         import usage
         if record := usage.from_dict(answer["usage"]):
             utter(record.line())
+    if (answer := ask_rook("health", wait=5)) and answer.get("ok"):
+        utter("\n".join(health_lines(answer, now)))
+
+
+def health_lines(answer, now):
+    """Item 10: each agent's health and quota facts, as the running Rook keeps them in memory."""
+    def when(at):
+        return time.strftime("%H:%M", time.localtime(at)) if isinstance(at, (int, float)) else "never"
+    lines = [f"Agent: {answer.get('agent')}" + (f", after a fallback: {answer['fallback']}" if answer.get("fallback")
+                                                else "") + "."]
+    for name, fact in sorted((answer.get("health") or {}).items()):
+        if fact.get("failures"):
+            line = (f"{name}: failing, {fact['failures']} in a row since {when(fact.get('first_failure'))}. "
+                    f"Last good turn: {when(fact.get('last_good'))}. Last error: {fact.get('last_error')}")
+        else:
+            line = f"{name}: healthy. Last good turn: {when(fact.get('last_good'))}."
+        for window, quota in sorted((fact.get("quota") or {}).items()):
+            line += f" Quota {window}: {quota.get('percent'):g} percent used" + (
+                f", resets {when(quota['resets_at'])}." if quota.get("resets_at") else ".")
+        lines.append(line)
+    return lines
+
+
+def agent_command(argv):
+    """relay.py agent use NAME [--model ID] [--effort LEVEL]: the running Rook switches its main agent at its next idle
+    moment."""
+    if argv[:1] != ["use"] or len(argv) % 2 or any(flag not in ("--model", "--effort") for flag in argv[2::2]):
+        leave("Usage: relay.py agent use NAME [--model ID] [--effort LEVEL]")
+    name, flags = argv[1].lower(), dict(zip(argv[2::2], argv[3::2]))
+    model, effort = flags.get("--model"), (flags.get("--effort") or "").lower() or None
+    if name not in AGENTS:
+        leave(f"{name} is not an agent Rook knows. Choose from {', '.join(AGENTS)}.")
+    if model and "agent_model" not in valid({"agent": name, "agent_model": model}):
+        leave(f"{model} is not a model id for {name}. Its model ids start with {AGENTS[name]}.")
+    if effort and effort not in EFFORTS:
+        leave(f"--effort must be {', '.join(EFFORTS)}. {effort} is not one of them.")
+    answer = ask_rook(f"agent use {name}", json.dumps({"model": model, "effort": effort}), wait=30)
+    if answer is None:
+        leave(f"Rook is not running: nothing answers at {INBOX}. relay.py set agent {name} saves it for its next start.")
+    if not answer.get("ok"):
+        leave(answer.get("error") or "Rook did not take the switch.")
+    utter(answer.get("said") or "")
 
 
 SMART_TURN_FETCH_SECONDS = 120  # The most the switch-on download may take.
@@ -4091,6 +4148,8 @@ def main():
         return work_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "status":
         return status_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "agent":
+        return agent_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "ask":
         return ask_command(sys.argv[1:])
     if len(sys.argv) >= 2 and sys.argv[1] == "show":

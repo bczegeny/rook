@@ -21,6 +21,8 @@ below, and Rook reads nothing else. A key marked "required" is read with [] and 
 | {"type": "control_cancel_request", "request_id"} | request_id | Drops the card of that ask. |
 | {"type": "system", "subtype": "compact_boundary"} | none | The agent compacted its history, so earlier screenshots may be gone: the next one goes again. |
 | {"type": "thought", "text"} | text | Optional opt-in live thought chunk (never answer text). Spoken only when `speak_thoughts` enables thought narration on an owner-initiated turn. |
+| {"type": "quota", "windows": [{"name", "percent", "resets_at"}]} | windows: percent used, 0 to 100; resets_at in epoch seconds or None | Item 10: Rook keeps each window as a quota fact of this agent, for relay.py status, and queues one status item when a window passes 85 percent. |
+| A result's failure_kind | "quota" or "transient", only on a result with is_error, and only when the provider said so in its own fields | quota: the agent cannot answer at all, so Rook takes the next agent of agent_fallbacks. transient: an owner's turn in which no tool ran is given again once. |
 | The end of the stream | | The agent closed: Rook ends its turns and starts a new agent at the next turn. |
 
 Tool names must reach Rook as Claude names them: Bash (with input.command and input.run_in_background),
@@ -657,9 +659,40 @@ class Claude(Harness):
         send(process, {"type": "control_response", "response": {
             "subtype": "success", "request_id": ask["request_id"], "response": decision}})
 
-    def read(self, messages):
-        """Rook's messages from the agent's parsed stdout. Claude's stream is the contract, so it passes through."""
-        return messages
+    async def read(self, messages):
+        """Rook's messages from the agent's parsed stdout. Claude's stream is the contract, so it passes through. Item 10
+        adds two facts: each rate_limit_event also comes as a quota message, and a failed result names its failure_kind
+        when the stream said it, by the rate limit's status or the assistant message's error field. No text is read."""
+        refused = kind = None
+        async for message in messages:
+            if message.get("type") == "rate_limit_event":
+                info = message.get("rate_limit_info") or {}
+                refused = info.get("status") == "rejected"
+                if windows := claude_windows(info):
+                    yield {"type": "quota", "windows": windows}
+            elif message.get("type") == "assistant" and message.get("error"):
+                kind = CLAUDE_FAILURES.get(message["error"])
+            elif message.get("type") == "result":
+                if message.get("is_error") and (refused or kind):
+                    message = {**message, "failure_kind": "quota" if refused else kind}
+                refused = kind = None
+            yield message
+
+
+# Item 10. The assistant message's error field, as the Agent SDK names it, by Rook's failure_kind. Other errors, such
+# as a sign-in or a bad request, are neither: a retry or another agent would not help.
+CLAUDE_FAILURES = {"rate_limit": "quota", "billing_error": "quota", "server_error": "transient"}
+
+
+def claude_windows(info):
+    """Claude Code's rate_limit_info as quota windows: each of unifiedWindows, and the top-level utilization under its
+    rateLimitType. Utilization is 0 to 1."""
+    found = [(name, window) for name, window in (info.get("unifiedWindows") or {}).items() if isinstance(window, dict)]
+    if "utilization" in info:
+        found.append((info.get("rateLimitType") or "current", info))
+    return [{"name": str(name), "percent": round(window["utilization"] * 100, 1), "resets_at": window.get("resetsAt")}
+            for name, window in found if isinstance(window.get("utilization"), (int, float))
+            and not isinstance(window["utilization"], bool)]
 
 
 # Each agent by its name in the agent setting. A "module.Class" string loads only when that agent is chosen, and only

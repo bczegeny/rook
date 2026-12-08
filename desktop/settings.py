@@ -46,6 +46,9 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PERMISSION_MODES = ("inherit", "careful", "automatic", "full", "rook")
 PERMISSION_MODE = "full"
 AGENT_SETTINGS = ("agent", "agent_model", "agent_effort", "permission_mode")
+# The agents Rook may take, in order, when its main agent cannot answer at all (D13): a quota refusal, a failed start,
+# a crash or a second stall. Empty, the default, keeps Claude Code as the only fallback.
+AGENT_FALLBACKS = "agent_fallbacks"
 # The person Rook works for, by the name Rook calls them, and the pronouns Rook uses for them. Both take effect at
 # Rook's next start. Without a name, Rook says PERSON.
 OWNER_NAME_RULE = r"[^\W\d_][\w .'-]{0,39}"
@@ -153,7 +156,7 @@ DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
             "thread_milestones", "debug_replay", "flights_view", "update_check", "nightly_reflection", "memory", "speak_thoughts",
-            "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS,
+            "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model")
 CONFIG_SETTINGS = ("medium_voice_url", "github_user", "build_threads", "plugins")
@@ -231,6 +234,8 @@ def valid(data):
             found[key] = value
         elif key in ("owner_name", "assistant_name") and isinstance(value, str) and re.fullmatch(OWNER_NAME_RULE, value.strip()):
             found[key] = value.strip()
+        elif key == AGENT_FALLBACKS and isinstance(value, list) and all(name in AGENTS for name in value):
+            found[key] = list(dict.fromkeys(value))
         elif key == "talk_keys" and isinstance(value, list) and all(name in TALK_KEY_NAMES for name in value):
             found[key] = list(dict.fromkeys(value))
         elif (key == "orchestrator" and value in ORCHESTRATORS or key == "screenshots" and value in SCREENSHOTS
