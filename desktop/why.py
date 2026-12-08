@@ -83,7 +83,9 @@ def read_only(path):
     if not target.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True, timeout=0.25)
+        # Not Path.as_uri(): on Python 3.14 it imports urllib.request (see recall._open_journal).
+        uri = str(target.resolve()).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+        conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=0.25)
         conn.row_factory = sqlite3.Row
         return conn
     except (OSError, sqlite3.Error):

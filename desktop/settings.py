@@ -14,7 +14,6 @@ import subprocess
 import tempfile
 import unicodedata
 from urllib.parse import urlparse
-import urllib.request
 
 import desk
 
@@ -596,6 +595,7 @@ def medium_voice(path, timeout=3):
     base = medium_voice_url()
     if not base:
         return None
+    import urllib.request  # Here, not at the top: it costs every process that imports settings about 10 ms.
     request = urllib.request.Request(base + path, data=None if path == "/health" else b"")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as answer:

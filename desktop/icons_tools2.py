@@ -47,10 +47,17 @@ class _Pose:
 
     def put(self, x, y, z, b, gate=False, back=1.0):
         """back: the share of brightness a grain keeps on the far side of the form."""
+        # dp._rot_yx and dp._depth_shade inline, in their own order of operations, so every target is the same.
         k = self.k
-        x1, y2, z2 = dp._rot_yx(x * k, y * k, z * k, *self.v)
+        cy, sy, cp, sp = self.v
+        x, y, z = x * k, y * k, z * k
+        x1 = x * cy + z * sy
+        z1 = z * cy - x * sy
+        y2 = y * cp - z1 * sp
+        z2 = y * sp + z1 * cp
         p = 1.0 / (1.0 - z2 / self.persp)
-        bd, zn = dp._depth_shade(z2, self.span)
+        zn = max(-1.0, min(1.0, z2 / self.span))
+        bd = 0.30 + 1.08 * ((0.5 + 0.5 * zn) ** 1.25)
         gx, gy = x1 * p, y2 * p
         if back < 1.0:
             b *= back + (1.0 - back) * _smooth(0.5 + z2 / (12.0 * k))
