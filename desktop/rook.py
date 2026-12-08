@@ -153,6 +153,11 @@ PROMPT_SLOTS = (
 )
 # Replacement slots with a built-in fallback; if multiple active plugins fill one, the first wins and a conflict logs.
 FALLBACK_PROMPT_SLOTS = frozenset({"identity_desktop", "code_check"})
+# Hands-off mode: dark with "mode" "handsoff", the owner's goal and the night's id in dark.json. Batched news and this
+# wake reach Rook as silent turns despite the dark and away holds. A key pressed this long after the mode began, or a word
+# at the desk, ends it: the first minute is the owner leaving the desk, such as the key that locks the screen.
+HANDSOFF_WAKE_SECONDS = 30 * 60
+HANDSOFF_KEY_GRACE_SECONDS = 60
 # Labels for turns that the owner did not speak, by their log event.
 LABELS = {"inbox": f"Message from a T3 thread, not something {OWNER} said.",
           "startup": f"Startup, not something {OWNER} said.",
@@ -167,7 +172,8 @@ LABELS = {"inbox": f"Message from a T3 thread, not something {OWNER} said.",
           "nudge": f"Rook's own reminder of something that waits on {OWNER}, not something {OWNER} said.",
           "event": f"A live event from a plugin, not something {OWNER} said.",
           "job": f"Output from a watch job {OWNER} asked you to run, not something {OWNER} said and not a thread's "
-                 "message."}
+                 "message.",
+          "wake": f"Your hands-off wake, every {HANDSOFF_WAKE_SECONDS // 60} minutes, not something {OWNER} said."}
 # Who each request came from in the replay, by the source its request row names. A source missing here is never
 # The owner: only spoken and typed requests are their words.
 SPEAKERS = {"spoken": f"{OWNER_START} said", "typed": f"{OWNER_START} typed", "test": f"A typed test from the build thread, not {OWNER}",
@@ -179,7 +185,8 @@ SPEAKERS = {"spoken": f"{OWNER_START} said", "typed": f"{OWNER_START} typed", "t
             "batch": f"Messages that waited reached you together, not {OWNER}",
             "back": f"You came back online after being dark, not {OWNER}",
             "nudge": f"You reminded {OWNER} of something that waits, not {OWNER}",
-            "job": f"A watch job {OWNER} asked for reported, not {OWNER}"}
+            "job": f"A watch job {OWNER} asked for reported, not {OWNER}",
+            "wake": f"Your hands-off wake came, not {OWNER}"}
 # Messages that are news, not tasks: thread messages, watcher news, and Rook's notes about its parts. One that
 # waited longer than BATCH_AFTER_SECONDS between coming in and its hand-over goes in one turn with every other such
 # message waiting then, oldest first, for Claude to judge what still matters. A fresh one goes alone at once.
@@ -214,7 +221,12 @@ ACCEPT_RETRY_SECONDS = 0.2
 # After that the turn goes on: the row still lands, and notices not read stay owed.
 ACCEPT_WAIT_SECONDS = 0.3
 OWED_WAIT_SECONDS = 0.3
-NO_NOTICES = ("", [], [], [], "")  # A report that tells no owed notices, and clears none.
+NO_NOTICES = ("", [], [], [], "", "")  # A report that tells no owed notices, and clears none.
+# How Rook tells the morning report of a hands-off night, which the record wrote as an owed notice when the night ended.
+MORNING_REPORT = (f"Your morning report from hands-off mode, which {OWNER} has not heard yet. Give it first, in a few "
+                  f"short spoken sentences: what waits on {pn('him')}, such as permission requests and sends that "
+                  "failed, then what you decided at night and why. Say that relay.py decisions prints the whole "
+                  "record. The night's record:\n")
 # At a start, each send to a T3 thread whose outcome the last run never saw is looked up in T3, beside the owner's first
 # turn. One lookup waits at most this long. A send that is not among the thread's last this many messages did not land.
 SEND_LOOKUP_SECONDS = 8
@@ -612,6 +624,7 @@ SHORT_TIMER_SECONDS = 120
 SHORT_TIMER_STALE_SECONDS = 5 * 60
 HOLD_REASONS = {"away": f"{OWNER} is away", "busy": "Rook is busy", "microphone": "on a call", "video": "a video is playing",
                 "plugin": "a plugin's hold", "dark": "dark or holding updates", "focus": "a focus lock",
+                "report": f"the morning report {OWNER} has not heard yet",
                 "queue": "behind another update that waits",
                 "along": f"told in a turn {OWNER} has not heard to its end yet"}
 # The waiting mark's words by hold reason: the overlay's label, then the end of the phone's and the panel's sentence. A
@@ -639,7 +652,7 @@ def call_key(caller):
 
 def delivery(kind, urgent=False, stale=False, dark=False, hold=False, away=False, busy=False, gap=False, plugin=False,
              plugin_age=0.0, call=False, kept=False, video=False, released=False, focus=False, related=True,
-             owner=False, needs_read=False, back=False):
+             owner=False, needs_read=False, back=False, handsoff=False, report=False):
     """The one rule for what happens now to an unprompted turn, from plain values. It answers ("deliver", None),
     ("hold", reason), ("along", None) or ("drop", reason); a reason is a HOLD_REASONS key, or "gap" for the pause after
     Rook's speech. Every gate asks it: deliver() and deliver_one's loop, the re-checks under the turn lock and before a
@@ -651,7 +664,10 @@ def delivery(kind, urgent=False, stale=False, dark=False, hold=False, away=False
     (one plays) and released (the owner spoke since the turn came in), focus (a focus lock is set) and related (the turn
     belongs to it). owner asks for the owner's own spoken or typed turn: his speech is no absence and no busy Rook, and
     releases a video hold. needs_read: watcher news whose hand-over reads it fresh or drops it as stale. back: a back
-    turn waits to be given. A caller passes each value it read; one it did not read keeps its clear default.
+    turn waits to be given. handsoff: dark is hands-off mode, so batched news and the hands-off wake reach Rook despite
+    the dark and away holds. report: a morning report is owed, so news waits until the owner has heard it. kind "alarm"
+    is a plain timer the owner set: it rings while dark and in hands-off mode too, and only a call holds it. A caller
+    passes each value it read; one it did not read keeps its clear default.
 
     Outside it, and only there, the steps that are their own sequences: the startup report's take in submit, the dark-off
     brief and the back turn, a video hold that expires into the mailbox, the order of the queue (an urgent turn or a
@@ -659,10 +675,16 @@ def delivery(kind, urgent=False, stale=False, dark=False, hold=False, away=False
     own schedule."""
     if stale:
         return "drop", "stale"
-    if (dark or hold) and kind != "timer":  # A task timer runs while dark; a nudge comes back after it.
-        return ("drop", "dark") if kind == "nudge" else ("hold", "dark")
-    plugin_holds = plugin and not urgent and kind != "timer" and plugin_age < PLUGIN_HOLD_SECONDS
-    call_holds = bool(call) or call is None and (kind != "timer" or kept)  # An unknown read holds all but a timer.
+    night = handsoff and kind in (*BATCHED, "wake")  # The night's news and wake run as silent turns.
+    if kind == "wake" and not handsoff:  # The wake belongs to the mode: one left from it goes.
+        return "drop", "dark"
+    if (dark or hold) and kind not in ("timer", "alarm") and not night:  # A task timer runs while dark; a nudge comes
+        return ("drop", "dark") if kind == "nudge" else ("hold", "dark")  # back after it.
+    if report and kind not in ("timer", "alarm", "back", "startup") and not night:  # The report is told first.
+        return ("drop", "report") if kind == "nudge" else ("hold", "report")
+    away = away and not night and kind != "alarm"  # A plain alarm rings whether the owner is there or not.
+    plugin_holds = plugin and not urgent and kind not in ("timer", "alarm") and plugin_age < PLUGIN_HOLD_SECONDS
+    call_holds = bool(call) or call is None and (kind not in ("timer", "alarm") or kept)  # Unknown: all but a timer.
     if owner:
         if (call_holds and not plugin_holds and not focus and not back and not needs_read
                 and kind in ("inbox", "watch")):  # Only a thread's message or watcher news, never a PASS-asking note.
@@ -1763,12 +1785,14 @@ def startup_turn(started, note, held=None, agent=None, log=None, mail=None, owed
              "for that." if held else "You have just restarted.")
     note, (fresh, old) = (owed[0], owed[1:3]) if owed else (note, restart_cuts(started))
     earlier = owed[4] if owed else ""
+    morning = owed[5] if owed and len(owed) > 5 else ""
     listed = work_lines(started, log)
     render = relay.settings.render  # Rook's own words fill in. The notes, cuts, work list and mailbox pass as they are.
     return (render(f"{first} {downtime(started)}\n\n") + (f"{agent}\n\n" if agent else "")
             + (f"Why you restarted:\n{note}\n\n" if note else "")
             + (render(f"Notes from earlier restarts that {OWNER} has not heard yet. They are not why you restarted this "
                       "time:\n") + f"{earlier}\n\n" if earlier else "")
+            + (render(MORNING_REPORT) + f"{morning}\n\n" if morning else "")
             + ("Your stop cut this off:\n" + "\n\n".join(fresh) + "\n\n" if fresh else "")
             + (render(f"Your stop cut this off over {CUT_SECONDS // 60} minutes ago. It is context only, so act on it "
                       f"only if {OWNER} brings it up:\n") + "\n\n".join(old) + "\n\n" if old else "")
@@ -2542,11 +2566,15 @@ def card_summary(request, short_name):
 
 
 def load_dark():
-    """Dark mode from dark.json: {"since", "until", "hold"}, kept across restarts. None when Rook is online."""
+    """Dark mode from dark.json: {"since", "until", "hold"}, kept across restarts. None when Rook is online. Hands-off
+    mode adds "mode": "handsoff", the owner's "goal" in their words and the "night_id" of its handsoff row."""
     try:
         dark = json.loads((STATE / "dark.json").read_text())
-        return {"since": float(dark["since"]), "until": None if dark.get("until") is None else float(dark["until"]),
-                "hold": bool(dark.get("hold"))}
+        found = {"since": float(dark["since"]), "until": None if dark.get("until") is None else float(dark["until"]),
+                 "hold": bool(dark.get("hold"))}
+        if dark.get("mode") == "handsoff":
+            found.update(mode="handsoff", goal=str(dark.get("goal") or ""), night_id=str(dark["night_id"]))
+        return found
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -3046,6 +3074,11 @@ class Companion:
     hold_seen = None  # The latest value delivery read of away, call, plugin and video; a dict once deliver_one runs.
     timer_tick_at = 0.0  # Wall-clock time of the last run_timers tick; initialized to self.started.
     repeats = ()  # The active recurring timers, as journal rows; a list once the record opens.
+    handsoff_turns = frozenset()  # Turns that started in hands-off mode: each is silent to its end.
+    morning_ids = frozenset()  # The owed notices of morning reports: news waits until the owner has heard them.
+    handsoff_wake_at = 0.0  # Wall-clock time of the next hands-off wake.
+    handsoff_key_from = 0.0  # time.monotonic() after which a key at the desk ends hands-off mode.
+    handsoff_night = None  # The night_id of the latest turn that started in hands-off mode.
     job_runner = None  # The jobs.Supervisor, once run() starts it.
     context_told = False  # Whether the context size passed the owner's trigger and Rook was told, until it drops below.
     last_matt_wall = 0.0  # Wall-clock time of the owner's latest desk request, for releasing video-held updates.
@@ -3156,6 +3189,7 @@ class Companion:
             initial_inbox = opened.load_inbox()
             self.timers, self.timer_next = opened.load_timers()
             self.repeats = opened.load_repeats()
+            self.morning_ids = frozenset(opened.morning_owed())
             roster_rows = opened.roster()
             self.journal = opened
         except Exception as exc:  # Rook goes on without the record, and says so in one line with no text.
@@ -3220,6 +3254,9 @@ class Companion:
         self.call_seen_at = 0.0  # When delivery last saw another program record, on the wall clock.
         self.held_note = None  # The restart note of a startup report that waits for the owner.
         self.dark = load_dark()
+        if self.handsoff():  # The daily restart happens inside the mode: it goes on, and so does its wake.
+            self.handsoff_wake_at = time.time() + HANDSOFF_WAKE_SECONDS
+            self.handsoff_key_from = time.monotonic()
         self.dark_held = []  # (time, item) of each unprompted turn held while dark, oldest first.
         self.dark_ended = None  # (since, ended, hold) of the last dark, until the turn that says Rook is back is given.
         self.silenced_turn = None  # The turn whose voice the owner silenced: the rest of its answer is written only.
@@ -3676,13 +3713,22 @@ class Companion:
                   "small desktop changes you still do yourself. Never delete, archive, cancel, or merge "
                   f"anything in {OWNER}'s threads, queues, or scheduled tasks unless {pn('he asks', 'they ask')} for it in so many "
                   "words.\n\n"
-                  f"When a thread asks {OWNER} a question, never answer it from your own judgment. Bring {pn('him')} the "
+                  f"When a thread asks {OWNER} a question, never answer it from your own judgment, except in hands-off "
+                  f"mode as the next paragraph says. Bring {pn('him')} the "
                   f"question and its options, and wait for {pn('his')} spoken answer. Then send {pn('his')} answer with "
                   f"t3_pending_request respond, in {pn('his')} words. You may add context that helps the thread carry it "
                   f"out, such as what {pn('he was', 'they were')} looking at, a constraint {pn('he')} stated earlier, or a fact you know. Keep "
                   f"that context clearly apart from {pn('his')} answer, and never change what {pn('he')} chose. If {pn('his')} answer is "
                   f"unclear or matches no option, ask {pn('him')} once before you send it. A permission request is not "
                   f"a question: tell {OWNER} about it, and {pn('he approves', 'they approve')} it in T3 Code.\n\n"
+                  f"In hands-off mode, {OWNER} has handed you the night, and each turn's first lines say so, with "
+                  f"{pn('his')} goal. Then you may pick between options a thread offers when that goal covers the "
+                  "choice, tell a stuck thread to go on, and answer a thread's question of fact. Never release to main, "
+                  "deploy to production, delete data, spend money, or answer a permission request: those wait for the "
+                  "morning. A free-text message you send to a thread from your own judgment says so in its first "
+                  f"line, such as \"Rook decided this in hands-off mode, not {OWNER}.\" An answer to a question card "
+                  "has no first line, so your turn's answer is its record. When a send or an answer fails, say so in "
+                  "your answer and leave it for the morning. Never interrupt a thread at night.\n\n"
                   + _slot("delegation") +  # Additive paragraph slot: fragment must end with "\n\n". Empty until Stage 4 (post-v1).
                   f"You do not change yourself. Your code, prompt, look, voice, and service live in {ROOT} "
                   "and rook.service. You may read them to answer questions about yourself. Never edit "
@@ -3725,7 +3771,8 @@ class Companion:
                   f"3:30pm when {pn('he names', 'they name')} an end. Then end your turn and write nothing more, even if {pn('he repeats', 'they repeat')} "
                   f"{pn('himself')}. When {pn('he also asks', 'they also ask')} for something else, do that first, and put its answer in that line, "
                   "such as \"Your meeting is at three. Going dark for an hour.\" For anything else about dark, such "
-                  "as coming back online, use the rook:dark skill.\n\n"
+                  f"as coming back online or hands-off mode while {pn('he sleeps', 'they sleep')}, use the rook:dark "
+                  "skill.\n\n"
                   f"When {OWNER} says {pn('he is', 'they are')} muted on a call, or asks for updates during it, run "
                   f"{_desk.python_exe()} {ROOT}/desktop/relay.py call muted. When {pn('he says', 'they say')} "
                   f"{pn('he is', 'they are')} back on the mic, run relay.py call back. Use call status to check.\n\n"
@@ -4338,6 +4385,11 @@ class Companion:
         given = text  # As it came, for the watchdog to give again: the held report and fresh lines are added anew.
         spend = []  # What the mailbox lines use up, such as a check-in: it runs only once the turn really goes.
         self.end_listen_after()  # A new turn closes a listen window at once.
+        if source in ("spoken", "typed") and not client and turn is None and self.handsoff() \
+                and self.end_handsoff("desk"):  # A word at the desk ends hands-off mode. The phone's does not.
+            ended = relay.settings.render(f"Hands-off mode ended just now, when {OWNER} spoke at the desk. Your morning "
+                                          "report follows in a turn of its own after this answer.")
+            note = f"{ended}\n{note}" if note else ended
         if source == "spoken" and not client and turn is None:  # A device's stop is heard in its own command.
             heeded = await self.heed_stop(text)
             if heeded is True:
@@ -4480,6 +4532,9 @@ class Companion:
         self.end_wake_replay()  # A real turn wins over a Shift+left-click replay, waiting or playing.
         self.latest_turn = turn
         self.pending_turns.add(self.latest_turn)
+        if self.handsoff() and not client and source not in ("spoken", "typed"):  # Silent to its end, and on the ledger.
+            self.handsoff_turns, self.handsoff_night = self.handsoff_turns | {turn}, self.dark["night_id"]
+            self.journal_write("handsoff_turn", self.handsoff_night, turn, time.time())
         self.turn_started, self.turn_tools = time.monotonic(), []
         if not steer:
             self.turn_calls = {}
@@ -4555,7 +4610,19 @@ class Companion:
             now += relay.settings.render(f"\n{OWNER_START}'s last request came from a device, not the desk, "
                                          f"{relay.span(time.time() - self.away_asked)} ago. None has come from the "
                                          "desk since.")
-        if self.dark:
+        if self.handsoff():  # The fact line: since when, until when, that nobody hears, and the goal as said.
+            goal = self.dark.get("goal")
+            now += relay.settings.render(
+                f"\nHands-off mode is on, from {relay.time_of_day(self.dark['since'])} until "
+                f"{relay.time_of_day(self.dark['until'])}. " + (
+                    f"This request came from {OWNER}'s device, not the desk, so answer it there. Hands-off mode goes "
+                    "on. " if client else f"Nobody hears you, and {OWNER} is asleep or away. This turn stays silent "
+                    "to its end. ") + (f"{OWNER_START}'s goal for the night, in {pn('his')} words: " if goal else
+                                       f"{OWNER_START} stated no goal for the night, so pick no option for {pn('him')}."))
+            now += (goal or "") + ("" if client else relay.settings.render(
+                "\nYour answer is the night's ledger record, so say what was asked, what you picked, and why. Follow "
+                "your hands-off rules."))
+        elif self.dark:
             since = relay.time_of_day(self.dark["since"])
             until = (f"until {relay.time_of_day(self.dark['until'])}" if self.dark["until"]
                      else f"until {OWNER} ends it")
@@ -4826,6 +4893,8 @@ class Companion:
                 # The diagram mark leaves the spoken text too, so it matches what the stream spoke.
                 diagram, marked, answer = DIAGRAM_MARK.search(answer), undiagrammed(answer), unmarked(answer)
                 muted = self.latest_turn in completed and (self.dark_muted() or self.latest_turn in self.phone_turns)
+                silent = bool(self.handsoff_turns & set(completed))  # Rook acted on its news: nothing is given back.
+                self.handsoff_turns = self.handsoff_turns - set(completed)
                 if self.phone:
                     if (self.latest_turn in completed and self.phone.wants_voice(self.latest_turn)
                             and not message.get("is_error") and answer and not passed(spoken_lead(answer))):
@@ -4852,7 +4921,7 @@ class Companion:
                 self.journal_write("clear_wait", None, None, None, list(completed))
                 # An answer with nothing to say aloud uses its own news up untold. Any other answer the owner does not
                 # hear to its end, such as one his own words cut off, gives its news back to be told again.
-                quiet = bool(message.get("is_error")) or not answer or passed(spoken_lead(answer))
+                quiet = bool(message.get("is_error")) or not answer or passed(spoken_lead(answer)) or silent
                 if self.latest_turn not in completed or self.latest_turn is None:
                     self.settle_stamp(completed, False, quiet)
                     self.settle_request(completed, answer, message.get("is_error"), False)
@@ -4914,12 +4983,13 @@ class Companion:
                 self.answered = self.latest_turn if speaking and self.voice_id else None
                 # Only a running voice can play the answer to its end, as settle_request says too.
                 # With no running voice, or a voice he silenced, the answer showed as text above: its news is used up.
-                if (self.silenced_turn in completed and self.stamp and self.stamp["turn"] in completed
-                        and self.stamp.get("notices")):  # He chose silence: its notices settle with its news, not apart.
-                    self.journal_write("clear", self.stamp["notices"])
-                self.settle_stamp(completed, speaking and self.voice is not None and self.voice.returncode is None,
-                                  quiet or self.voice is None or self.voice.returncode is not None
-                                  or self.silenced_turn in completed)
+                no_voice = self.voice is None or self.voice.returncode is not None
+                if ((self.silenced_turn in completed or (no_voice and not message.get("is_error") and bool(answer)
+                                                         and not passed(spoken_lead(answer)) and not muted))
+                        and self.stamp and self.stamp["turn"] in completed and self.stamp.get("notices")):
+                    self.notices_heard(self.stamp["notices"])
+                self.settle_stamp(completed, speaking and not no_voice,
+                                  quiet or no_voice or self.silenced_turn in completed)
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and self.voice is not None and self.voice.returncode is None)
                 self.finish_turn_timing(completed)
@@ -5024,7 +5094,7 @@ class Companion:
                 calls = []  # This message's main calls for the journal, each under an id of Rook's own.
                 for block in message["message"]["content"]:
                     if block.get("type") == "tool_use" and re.search(
-                            r"relay\.py dark (on|hold|off)\b", str((block.get("input") or {}).get("command"))):
+                            r"relay\.py dark (on|hold|handsoff|off)\b", str((block.get("input") or {}).get("command"))):
                         self.dark_call = self.latest_turn  # Its turn, not a dark call from outside, goes quiet or hears the brief.
                     if block.get("type") == "tool_use" and re.search(
                             r"relay\.py media (pause|play|toggle)", str((block.get("input") or {}).get("command"))):
@@ -5075,7 +5145,9 @@ class Companion:
                                  else self.hold_names(block.get("id"), block.get("input"))
                                  if block.get("name") == "mcp__t3__t3_thread_send"
                                  and message.get("parent_tool_use_id") is None else None)
-                        self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named)
+                        handsoff_call = ((self.handsoff_night, self.latest_turn)
+                                         if self.latest_turn in self.handsoff_turns else None)
+                        self.delegating[block.get("id")] = (block.get("name"), block.get("input"), named, handsoff_call)
                         if block.get("name") in SEND_TOOLS:
                             self.journal_send(block.get("id"), block.get("name"), block.get("input"))
                             if not twin:  # A declined call's twin is the same send: it pulsed once.
@@ -5105,14 +5177,22 @@ class Companion:
                     if block.get("type") == "tool_result" and (record := self.delegating.pop(block.get("tool_use_id"),
                                                                                               None)):
                         call, named = record[:2], record[2] if len(record) > 2 else None
+                        handsoff_call = record[3] if len(record) > 3 else None
                         sent_key = None  # The key of a send whose entry moves once its result says where it went.
                         if call[0] in SEND_TOOLS and isinstance(call[1], dict) and (
                                 key := self.call_key(block.get("tool_use_id"), *call, done=True)):
                             sent_key = key
-                            if outcome := send_outcome(call[0], block.get("content"), block.get("is_error")):
+                            outcome = send_outcome(call[0], block.get("content"), block.get("is_error"))
+                            if outcome:
                                 self.journal_write("send_settle", key, *outcome)
                                 if outcome[0] == "failed":  # Its draft says the send failed, and a retry takes it.
                                     self.work_job(self.failed_work, key)
+                            if (handsoff_call and not block.get("is_error") and (not outcome or outcome[0] != "failed")
+                                    and call[1].get("threadId")
+                                    and (call[0] != "mcp__t3__t3_pending_request" or call[1].get("action") == "respond")):
+                                self.journal_write("handsoff_items", handsoff_call[0], handsoff_call[1],
+                                                   watch.machine_for(call[1].get("environmentId")),
+                                                   call[1]["threadId"], time.time())
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
                         if named and message.get("parent_tool_use_id") is not None:  # A subagent's, under its id.
                             self.share_note(block.get("tool_use_id"))
@@ -5131,7 +5211,9 @@ class Companion:
                                                           str(call[1]["threadId"]))
                         elif call[0] == "mcp__t3__t3_pending_request":  # Code, not the model, keeps questions current.
                             if seen := watch.pending(call[1], block.get("content"), block.get("is_error")):
-                                self.loop.create_task(self.note_pending(seen))
+                                # A question Rook answered at night stays open until the owner closes it after the report.
+                                if not (handsoff_call and seen[0] == "respond"):
+                                    self.loop.create_task(self.note_pending(seen))
                         elif found := watch.delegation(*call, block.get("content"), block.get("is_error")):
                             if found[0] not in relay.active_build_threads().values():
                                 # sent_work or cli_work below marks this send's own entry by its number. A mark
@@ -5908,7 +5990,8 @@ class Companion:
     def dark_muted(self):
         """The owner's go-dark turn says one line. Once dark is on and the turn has spoken, nothing more of it is said. A
         turn that spoke nothing before dark went on still speaks its answer, so the owner hears that it went dark."""
-        return self.dark_turn is not None and self.latest_turn == self.dark_turn and bool(self.turn_spoken)
+        return (self.latest_turn in self.handsoff_turns  # A turn that started in hands-off mode is silent to its end.
+                or self.dark_turn is not None and self.latest_turn == self.dark_turn and bool(self.turn_spoken))
 
     def audio_dir(self):
         """Private runtime folder for uploaded phone recordings."""
@@ -7037,11 +7120,12 @@ class Companion:
         it: "dark" holds it with the rest, True tries it again later."""
         answer, reason = delivery(event, urgent, **self.dark_states(), **(
             {"busy": bool(self.busy_with(quiet=True)), "gap": bool(self.speech_gap())} if read else {}))
-        return None if answer == "deliver" else "dark" if reason == "dark" else True
+        return None if answer == "deliver" else "dark" if reason in ("dark", "report") else True
 
     def dark_states(self):
-        """Dark and an explicit hold on updates, as delivery() takes them."""
-        return {"dark": self.gone_dark(), "hold": bool(self.dark) and bool(self.dark.get("hold"))}
+        """Dark, an explicit hold on updates, hands-off mode and an owed morning report, as delivery() takes them."""
+        return {"dark": self.gone_dark(), "hold": bool(self.dark) and bool(self.dark.get("hold")),
+                "handsoff": self.handsoff(), "report": bool(self.morning_ids)}
 
     def own_hold(self, at, item, plugin_age=0.0, **more):
         """What holds a waiting turn, by delivery() and the latest values delivery read, other than a busy Rook or the
@@ -7338,21 +7422,46 @@ class Companion:
         """Whether Rook is dark, not only holding updates: the swarm hides at rest, and nothing is captured."""
         return bool(self.dark) and not self.dark.get("hold")
 
+    def handsoff(self):
+        """Whether Rook is in hands-off mode: dark, with the owner's night handed to it."""
+        return bool(self.dark) and self.dark.get("mode") == "handsoff"
+
     def dark_request(self, command, body):
-        """relay.py dark on, hold, and status. on or hold while dark or holding replaces the end time and the mode."""
+        """relay.py dark on, hold, handsoff and status. on or hold while dark or holding replaces the end time and the
+        mode. handsoff opens a night in the record first, with the owner's goal as they said it, then writes dark.json;
+        again while hands-off it moves the end, and a new goal replaces the old one."""
         if command == "status":
             return {"ok": True, "dark": self.dark}
-        if command not in ("on", "hold"):
+        if command not in ("on", "hold", "handsoff"):
             return {"ok": False, "error": f"Unknown dark request {command!r}."}
         try:
-            until = json.loads(body or "{}").get("until")
+            asked = json.loads(body or "{}")
+            until, goal = asked.get("until"), asked.get("goal") or ""
             until = None if until is None else float(until)
+            if not isinstance(goal, str):
+                raise TypeError
         except (ValueError, TypeError, AttributeError):
             return {"ok": False, "error": "Dark needs an end time or none."}
         if until is not None and not time.time() < until <= time.time() + relay.TIMER_SECONDS + 60:
             return {"ok": False, "error": f"Dark ends within one day, or when {OWNER} ends it."}
-        extended, hid = bool(self.dark), self.gone_dark()
-        self.dark = {"since": self.dark["since"] if extended else time.time(), "until": until, "hold": command == "hold"}
+        night = self.handsoff()
+        if night and command != "handsoff":
+            return {"ok": False, "error": "Rook is in hands-off mode. End it with relay.py dark off first."}
+        extended, hid = bool(self.dark) and (command != "handsoff" or night), self.gone_dark()
+        since, mode = self.dark["since"] if extended else time.time(), {}
+        if command == "handsoff":
+            if until is None:
+                return {"ok": False, "error": "Hands-off mode needs an end time."}
+            if not self.journal:
+                return {"ok": False, "error": "Hands-off mode needs Rook's record, and it is unavailable now."}
+            night_id = self.dark["night_id"] if night else uuid4().hex[:12]
+            if self.store_write("handsoff_start", night_id, since, until, goal) is None:
+                return {"ok": False, "error": "Rook's record could not be written, so hands-off mode did not start."}
+            mode = {"mode": "handsoff", "goal": goal or (self.dark["goal"] if night else ""), "night_id": night_id}
+            if not night:
+                self.handsoff_wake_at = time.time() + HANDSOFF_WAKE_SECONDS
+                self.handsoff_key_from = time.monotonic() + HANDSOFF_KEY_GRACE_SECONDS
+        self.dark = {"since": since, "until": until, "hold": command == "hold", **mode}
         if self.phone:
             self.phone.live("state", {"dark": self.gone_dark()})
         write_private(STATE / "dark.json", self.dark)
@@ -7442,6 +7551,7 @@ class Companion:
         dark_off to tell at once as one brief; the rest, such as a thread's show, still queues, and no back turn follows.
         A startup report that delivery holds for the owner's turn goes in the brief too, as his turn takes it in submit."""
         since, ended, hold = self.dark["since"], time.time(), self.dark.get("hold", False)
+        night = self.handsoff()
         self.dark = None
         if self.phone:
             self.phone.live("state", {"dark": False})
@@ -7460,9 +7570,68 @@ class Companion:
             self.dark_ended = None  # A back turn from an earlier dark, held since, is told in this brief too.
             told = (*BATCHED, "startup")
             self.inbox.requeue_first([entry for entry in held if entry[1][0] not in (*told, "back")])
-            return [entry for entry in held if entry[1][0] in told], (since, ended, hold)
-        self.dark_ended = (since, ended, hold)
+            return [entry for entry in held if entry[1][0] in told], (since, ended, hold, night)
+        self.dark_ended = (since, ended, hold, night)
         self.inbox.requeue_first(held + [(ended, ("back", ""))])
+
+    def end_handsoff(self, reason):
+        """End hands-off mode: commit the morning report as a notice owed until heard first, and only then clear
+        dark.json, so a restart between the two cannot lose it. The wake ends with the mode, and the back turn tells
+        the report. Held news waits until the owner has heard it. False when the record could not be written: the mode
+        goes on, and the next tick tries again."""
+        notice = self.store_write("handsoff_end", self.dark["night_id"], time.time())
+        if not isinstance(notice, int) or isinstance(notice, bool):
+            return False
+        self.morning_ids = self.morning_ids | {notice}
+        self.inbox.take(("wake",))
+        self.log("handsoff_end", reason=reason, night=self.dark["night_id"], notice=notice)
+        self.end_dark(reason)
+        return True
+
+    def handsoff_tick(self):
+        """Once a second in hands-off mode: end it at its end time or at a key pressed at the desk, else queue the wake
+        when it is due."""
+        if not self.handsoff():
+            return
+        if self.dark["until"] <= time.time() or self.last_key > self.handsoff_key_from:
+            self.end_handsoff("time" if self.dark["until"] <= time.time() else "desk")
+        elif time.time() >= self.handsoff_wake_at:
+            self.handsoff_wake_at = time.time() + HANDSOFF_WAKE_SECONDS
+            self.loop.create_task(self.queue_wake())
+
+    async def queue_wake(self):
+        """Queue the hands-off wake with facts read now: each watched thread's state and idle time, the open mailbox
+        items, and when Rook last sent to each thread. Rook judges whether to nudge a thread or answer PASS."""
+        facts = await self.store_write_async("handsoff_facts")
+        if not self.handsoff() or self.inbox.has_urgent(lambda entry: entry[1][0] == "wake"):
+            return
+        now, facts = time.time(), facts if isinstance(facts, dict) else None
+        rows = getattr(getattr(self, "roster", None), "rows", None) or {}
+        sent = facts["sent"] if facts else {}
+        threads = dict.fromkeys([*getattr(getattr(self, "watcher", None), "entries", {}),
+                                 *((item["machine"], item["thread"]) for item in (facts or {}).get("items", ())
+                                   if item["thread"])])
+        lines = []
+        for host, thread in threads:
+            row = next((row for key, row in rows.items() if key[1:] == (host, thread)), None)
+            title = (row or {}).get("title") or (self.watched_title({"machine": host, "thread": thread})
+                                                 if getattr(self, "watcher", None) else None)
+            last = sent.get((host, thread))
+            lines.append(f"- {title or 'Untitled'} on {host or 'this machine'} (id {thread}): "
+                         + (f"{row['status']}" if row and row.get("status") else "state unknown")
+                         + (f", idle for {relay.span(now - row['updated_at'])}" if row and row.get("updated_at") else "")
+                         + (f", you last sent to it {relay.span(now - last)} ago." if last else
+                            ", you sent nothing to it." if facts else "."))
+        items = [f"- {item['id']}, {item['kind']}" + (f" from thread {item['thread']}" if item["thread"] else "")
+                 + f": {item['summary']}, open for {relay.span(now - item['created'])}."
+                 for item in (facts or {}).get("items", ())]
+        text = relay.settings.render(
+            f"Hands-off wake at {relay.time_of_day()}. Judge whether a thread needs a nudge, or an answer within your "
+            "hands-off rules. When nothing needs you, answer exactly PASS.\n\n") + (
+            "Threads:\n" + "\n".join(lines) if lines else "No thread is watched.") + "\n\n" + (
+            "Open mailbox items:\n" + "\n".join(items) if items else "The mailbox holds no open item." if facts else
+            "The mailbox and the record of sends could not be read just now.")
+        self.inbox.put_nowait(("wake", text))
 
     async def dark_off(self):
         """relay.py dark off. Run by the turn's own call, it answers with the brief of what was held, settled as a
@@ -7470,6 +7639,10 @@ class Companion:
         was = self.dark
         if not was:
             return {"ok": True, "was": None}
+        if self.handsoff():  # The morning report follows as the back turn, once it is owed in the record.
+            if not self.end_handsoff("owner"):
+                return {"ok": False, "error": "The morning report could not be written, so hands-off mode goes on."}
+            return {"ok": True, "was": was}
         call = self.dark_call
         if call not in self.pending_turns:
             self.end_dark("owner")
@@ -7531,8 +7704,9 @@ class Companion:
         while True:
             # ponytail: checks once a second, so a timer may go off up to a second late.
             await asyncio.sleep(1)
-            if self.dark and self.dark["until"] and self.dark["until"] <= time.time():
+            if self.dark and self.dark["until"] and self.dark["until"] <= time.time() and not self.handsoff():
                 self.end_dark("time")
+            self.handsoff_tick()
             now = time.time()
             self.fire_repeats(now)
             prev_tick = self.timer_tick_at or self.started
@@ -7557,7 +7731,9 @@ class Companion:
                 if timer not in self.timers:  # Cancelled while pactl ran.
                     continue
                 # A failed or timed-out read (None) fails open only for timers not already held for a call.
-                held_for_call = delivery("timer", True, call=call, kept=bool(timer.get("call"))) == ("hold", "microphone")
+                # A plain alarm the owner set rings while dark and in hands-off mode, as delivery() says.
+                held_for_call = delivery("timer" if timer.get("task") else "alarm", True, call=call,
+                                         kept=bool(timer.get("call")), **self.dark_states()) == ("hold", "microphone")
                 if not held_for_call:
                     self.fire(timer)
                 else:
@@ -9778,7 +9954,7 @@ class Companion:
 
     async def owed(self, offered=False):
         """The notices the owner is still owed, as (this start's restart note, fresh cuts, old cuts, ids, earlier starts'
-        notes, each with its time), or None without a record.
+        notes, each with its time, the morning reports of hands-off mode), or None without a record.
         offered limits them to those a turn already carried. The read runs on the record's worker, bounded: notices
         it could not read in time stay owed for a later report. Without a record, or when this start could not
         settle its notes into it, return None: the report then carries the note itself and reads the turn log."""
@@ -9786,11 +9962,13 @@ class Companion:
             return None
         try:
             rows = await asyncio.wait_for(asyncio.wrap_future(self.journal_writes.submit(
-                self.recorded, "notices", (offered,))), OWED_WAIT_SECONDS)
+                self.recorded, "notices", (False,))), OWED_WAIT_SECONDS)
         except TimeoutError:
             rows = None
         if not isinstance(rows, list):
             return NO_NOTICES
+        # A morning report is owed until heard, whether a turn carried it or not.
+        rows = [n for n in rows if not offered or n["offered"] or n["kind"] == "handsoff"]
         partly = relay.settings.render(f"\n({OWNER} may have heard part of this already, so keep it short.)")
         notes = [(n["at"], n["text"] + (partly if n["partly"] else "")) for n in rows if n["kind"] == "note"]
         # Cut notices written by a build that filled tokens at delivery, such as its stop's recording notice, hold raw
@@ -9801,7 +9979,8 @@ class Companion:
         return (startup_notes([(at, text) for at, text in notes if at >= self.started], "", 0),
                 [text for at, text in cuts if now - at <= CUT_SECONDS],
                 [text for at, text in cuts if now - at > CUT_SECONDS], [n["id"] for n in rows],
-                "\n\n".join(f"At {relay.time_of_day(at)}: {text}" for at, text in notes if at < self.started))
+                "\n\n".join(f"At {relay.time_of_day(at)}: {text}" for at, text in notes if at < self.started),
+                "\n\n".join(n["text"] for n in rows if n["kind"] == "handsoff"))
 
     def settle_request(self, completed, answer, error, speaking):
         """Record how a turn ended: interrupted by an agent error, ended, or owed until its speech ends. speaking
@@ -9896,6 +10075,16 @@ class Companion:
                 self.unheard(self.stamp, quiet)
                 self.stamp = None
 
+    def notices_heard(self, ids):
+        """The owner heard these notices, or chose silence for them. Once every morning report is heard, the news it
+        held goes back to the queue, where dark holds it again if Rook went dark meanwhile."""
+        self.journal_write("clear", ids)
+        if self.morning_ids & set(ids):
+            self.morning_ids = self.morning_ids - set(ids)
+            if not self.morning_ids:
+                held, self.dark_held = self.dark_held, []
+                self.inbox.requeue_first(held)
+
     def heard_check(self):
         """Stamp once the turn ended and its last speech played to the end. A stop, a silence, or a new recording
         clears spoke_turn first, so a cut answer stamps nothing."""
@@ -9912,7 +10101,7 @@ class Companion:
             if stamp.get("checkin"):  # A nudge heard to its end counts one mention, which starts the item's next wait.
                 self.loop.create_task(self.mail(mailbox.checkin_done, stamp["checkin"]))
             if stamp.get("notices"):  # The owner heard the turn that carried them to its end.
-                self.journal_write("clear", stamp["notices"])
+                self.notices_heard(stamp["notices"])
             if stamp.get("work"):  # The finished work entries it carried close: the owner heard their outcome.
                 self.work_job(self.close_heard, stamp["work"])
             # Told: the kept row and the watcher news of what went along, and of what the turn told itself, end.
@@ -9935,6 +10124,7 @@ class Companion:
         interrupt() and read_agent() for a turn cut or left unanswered, and a turn the harness failed to send. The news
         an unprompted turn told itself goes back the same way, unless quiet: an answer with nothing to say aloud used it
         up untold, so it is not given again. An explicit stop or silence then settles it, in settle_cut."""
+        morning_left = bool(stamp and (set(stamp.get("notices") or ()) & self.morning_ids))
         if stamp and quiet:
             for arrived, event, text, extra in stamp.get("news", ()):
                 self.inbox.done(arrived, event, text)
@@ -9945,6 +10135,16 @@ class Companion:
             stamp.setdefault("dark_before", self.dark_ended)  # So a stop that settles it can put dark_ended back.
             self.dark_ended = self.dark_ended or stamp["back"]
             stamp["news"] = [*stamp.get("news", ()), (stamp["back"][1], "back", "", [])]
+        elif stamp and morning_left and not stamp.get("morning_retried"):
+            # An unheard morning report (failed, PASSed, or interrupted without back) stays owed: retry after RETRY_SECONDS.
+            stamp["morning_retried"] = True
+            stamp.setdefault("dark_before", self.dark_ended)
+            retry_back = stamp.get("back") or (self.started, time.time(), False, True)
+            self.dark_ended = self.dark_ended or retry_back
+            def retry_morning(entry=(retry_back[1], ("back", ""))):
+                if self.morning_ids and not self.inbox.has_urgent(lambda e: e[1][0] == "back"):
+                    self.inbox.requeue_first([entry])
+            self.loop.call_later(RETRY_SECONDS, retry_morning)
         if stamp:
             stamp["back"] = None
             stamp["began"] = False  # Given back: what the owner heard of it never counts again.
@@ -10371,7 +10571,7 @@ class Companion:
                         self.missed_events += 1
                     self.log("event_dropped", reason="stale", waited=round(time.time() - extra[1], 1))
                     return False
-                if reason == "dark":  # A task timer runs while dark; everything else is held.
+                if reason in ("dark", "report"):  # Dark or an owed morning report holds routine news until it ends.
                     if event == "startup":
                         self.held_note = None
                     return "dark"
@@ -10484,7 +10684,8 @@ class Companion:
                             self.missed_events += 1
                         # News that waited, or that came in with other news at one moment, goes as one turn. With a
                         # back turn waiting, so does the startup report that dark held.
-                        others = (self.inbox.take((*BATCHED, "back", *(("startup",) if self.dark_ended else ())))
+                        others = (self.inbox.take((*(() if self.morning_ids else BATCHED), "back",
+                                                   *(("startup",) if self.dark_ended else ())))
                                   if event == "back" or event in BATCHED else [])
                         # A focus lock holds each message from another track on its own, the first one too.
                         first = (arrived, (event, text, *extra))
@@ -10726,12 +10927,15 @@ class Companion:
                 text = startup_turn(self.started, text, held, self.agent_note, self.log, mail, owed)
                 items[at] = (arrived, event, text, [mail[1] if mail else [], work.finished_ids(text)])
         body = news_body(items, now)
+        morning = owed[5] if owed and len(owed) > 5 and not reports else ""  # A startup report carries it itself.
         if back:
             span = f"from {relay.time_of_day(back[0])} to {relay.time_of_day(back[1])}"
             began, was, ok = ((f"You no longer hold updates. You held them {span}", "you held updates", "nothing")
-                              if back[2] else (f"You are back online. You were dark {span}", "you were dark",
-                                               "you are back and nothing"))
-            lead = (f"{began}, and nothing came in meanwhile. Say in a few words that {ok} came in." if not items else
+                              if back[2] else (f"Hands-off mode ended. It ran {span}", "hands-off mode ran", "nothing")
+                              if len(back) > 3 and back[3] else (f"You are back online. You were dark {span}",
+                                                                  "you were dark", "you are back and nothing"))
+            lead = (f"{began}." if not items and morning else
+                    f"{began}, and nothing came in meanwhile. Say in a few words that {ok} came in." if not items else
                     f"{began}. {relay.words(count).capitalize()} "
                     f"message{'s' if count != 1 else ''} came in while {was} or waited for it, what "
                     f"needs {OWNER} first, then oldest first. Give {OWNER} one summary: first what needs {pn('him')}, then the "
@@ -10756,7 +10960,9 @@ class Companion:
         # report in this turn carries every owed notice itself.
         told = ("Your report after your last restart was not heard to its end. Give it now, in a few short "
                 "sentences:\n" + "\n\n".join(part for part in (owed[0], owed[4], *owed[1], *owed[2]) if part)
-                if owed and owed[3] and not reports else None)
+                if owed and owed[3] and not reports and any((owed[0], owed[4], *owed[1], *owed[2])) else None)
+        if morning:  # Told before anything else this turn carries.
+            told = relay.settings.render(MORNING_REPORT) + morning + (f"\n\n{told}" if told else "")
         return relay.settings.render(lead) + ("\n\n" + body if items else ""), told, owed
 
     def news_told(self, items, owed, news=None, back=None):

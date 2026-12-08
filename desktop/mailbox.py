@@ -1806,23 +1806,32 @@ def sync(
                     )
                     upserted_ids.append(updated["id"])
 
+            has_handsoff = bool(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handsoff_items'").fetchone())
+            handsoff_protected = ({row["item_id"] for row in conn.execute(
+                "SELECT DISTINCT item_id FROM handsoff_items").fetchall()} if has_handsoff else set())
+
             # Authoritative closure for needs: explicit pendingRequestCount == 0, or a complete pending snapshot that
             # proves no permission request remains open on that thread. A needs row is provisional and holds nothing
-            # the owner decided, so it goes, whatever its state. A later wait on the thread is a new row.
+            # the owner decided, so it goes, whatever its state, unless Rook answered it in hands-off mode and it is
+            # still open or snoozed for the owner's review. A later wait on the thread is a new row.
             clear_needs_keys = {key for key, count in explicit_counts.items() if count == 0}
             clear_needs_keys.update(tuple(key) for key in (clear_permissions or ()) if len(key) == 2)
             for key in clear_needs_keys:
                 gone = [row["id"] for row in conn.execute(
-                    "SELECT id FROM items WHERE kind = 'needs' AND machine = ? AND thread = ? AND observed_at <= ?",
-                    (*key, sync_at)).fetchall()]
-                conn.execute(
-                    "DELETE FROM items WHERE kind = 'needs' AND machine = ? AND thread = ? AND observed_at <= ?",
-                    (*key, sync_at))
+                    "SELECT id, state FROM items WHERE kind = 'needs' AND machine = ? AND thread = ? AND observed_at <= ?",
+                    (*key, sync_at)).fetchall()
+                    if not (row["id"] in handsoff_protected and row["state"] in ("open", "snoozed"))]
+                for item_id in gone:
+                    conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
                 closed_ids.extend(gone)
 
             # Authoritative closure for question: complete fresh question list omits its request id, or the
-            # thread's explicit pending count is zero.
+            # thread's explicit pending count is zero. Items answered by Rook in hands-off mode stay open until the
+            # owner closes them after the morning report.
             for item in existing_questions:
+                if item["id"] in handsoff_protected:
+                    continue
                 key = (item["machine"], item["thread"])
                 if explicit_counts.get(key) == 0:
                     cur = conn.execute(

@@ -1,7 +1,7 @@
 ---
 name: dark
-description: "Turn Rook dark, as if ⟦owner⟧ turned it off for a while, hold updates without going dark, and bring it back online. While dark, the swarm is gone, Rook takes no screenshots, and every message waits until Rook comes back. Use when ⟦owner⟧ asks Rook to go dark or quiet, to stay dark longer, to wake up or come back online, to hold or release updates, such as \"go dark for an hour\", \"go quiet until three\", \"stay dark for another hour\", \"wake up\", \"good morning, I'm up\", \"come back online\", \"hold updates for half an hour\", \"release updates\", \"what came in\" or \"are you dark\"."
-allowed-tools: Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dark *)
+description: "Turn Rook dark, as if ⟦owner⟧ turned it off for a while, hold updates without going dark, and bring it back online. While dark, the swarm is gone, Rook takes no screenshots, and every message waits until Rook comes back. Use when ⟦owner⟧ asks Rook to go dark or quiet, to stay dark longer, to wake up or come back online, to hold or release updates, such as \"go dark for an hour\", \"go quiet until three\", \"stay dark for another hour\", \"wake up\", \"good morning, I'm up\", \"come back online\", \"hold updates for half an hour\", \"release updates\", \"what came in\", \"are you dark\" or \"I'm going to bed, keep things moving\"."
+allowed-tools: Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dark *), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py decisions*)
 ---
 
 # Going dark
@@ -19,6 +19,8 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/
 | "hold updates for half an hour", "hold updates until three" | `relay.py dark hold --for 30m` or `--until 15:00` |
 | "release updates", "what came in", "okay, go ahead" | `relay.py dark off` |
 | "are you dark", "are you holding updates" | `relay.py dark status` |
+| "I'm going to bed, keep things moving", "hands-off until seven" | `relay.py dark handsoff --until 07:00 --goal "<⟦his⟧ goal, word for word>"` |
+| "what did you decide last night" | `relay.py decisions` |
 
 Durations are written as for timers: 30m, 1h, 1h30m, up to 24h. A clock time is 12-hour with am or pm, such as 3 pm or 3:30 pm, or 24-hour, such as 15:30.
 
@@ -47,6 +49,16 @@ Durations are written as for timers: 30m, 1h, 1h30m, up to 24h. A clock time is 
 - Say one short line first, such as "Holding updates for thirty minutes." Then run the command and end the turn.
 - Dark while holding, or hold while dark, switches to the new one. Held messages stay held.
 - The release comes with the brief in its output, as when you come back. Give it at once.
+
+## Hands-off mode
+
+- Hands-off mode is dark, but you keep ⟦owner⟧'s threads moving while ⟦verb:he sleeps|they sleep⟧. Your delegate skill's hands-off rules say what you may decide.
+- Say one short line first, such as "Hands-off until seven. I'll keep things moving." Then run the command and end the turn.
+- Pass ⟦his⟧ goal after `--goal` in ⟦his⟧ own words, never a summary. Without an end time, it lasts until the next 08:00.
+- If its output says a permission card may wait for nobody, say that fact in the same line. Never ask ⟦him⟧ to change it.
+- Thread news and a wake every 30 minutes reach you as silent turns. Nobody hears them. Your answer is the night's record.
+- A request from ⟦his⟧ phone gets its answer, and the mode goes on. A key or a word at the desk ends it, and so does its end time.
+- When it ends, a turn gives you the morning report. Give it first. Held news follows once ⟦verb:he has|they have⟧ heard it.
 
 ## Coming back
 
