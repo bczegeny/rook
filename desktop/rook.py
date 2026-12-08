@@ -3017,6 +3017,7 @@ class Companion:
     cut_note = None  # What the owner heard of the answer at the last cut or failure, for the owner's next turn.
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
     recording_released = None  # The event that ends the running key recording, for the stuck-recording watchdog.
+    _mac_input_device = None  # Last observed macOS CoreAudio default input AudioDeviceID for PortAudio refresh.
     level_at = 0.0  # When the microphone last sent a level.
     recording_gen = 0  # Counts recordings, so a stale recording's cleanup never resets a newer one's state.
     agent_heard_at = 0.0  # When the agent last sent any message, or was handed a turn.
@@ -3456,7 +3457,18 @@ class Companion:
                     self.log("watchdog_error", error=f"{type(exc).__name__}:{exc}")
 
     def _start_recording(self):
-        """Start recording, refreshing PortAudio once on macOS if a headset/device switch invalidated CoreAudio."""
+        """Start recording, refreshing PortAudio on macOS when the default input device changed (e.g. dock/undock)
+        or when a device switch triggers PortAudioError."""
+        if _desk.IS_MAC:
+            current_dev = _desk.mac_default_input_device()
+            if current_dev is not None:
+                if self._mac_input_device is not None and current_dev != self._mac_input_device:
+                    import sounddevice as sd
+                    print(f"rook: macOS default input changed ({self._mac_input_device} -> {current_dev}); "
+                          "re-initializing sounddevice", file=sys.stderr)
+                    sd._terminate()
+                    sd._initialize()
+                self._mac_input_device = current_dev
         try:
             return self.pipeline.start_recording()
         except Exception as exc:
@@ -3466,6 +3478,7 @@ class Companion:
             print(f"rook: PortAudio error on macOS ({exc}); re-initializing sounddevice", file=sys.stderr)
             sd._terminate()
             sd._initialize()
+            self._mac_input_device = _desk.mac_default_input_device()
             return self.pipeline.start_recording()
 
     async def open_capture(self):
