@@ -5150,7 +5150,7 @@ class FlightsState:
         they move at once. Shown, the orbit's centre rides the grains' own spring (Scene._move), at their mean pull: when
         the turn ends it rises with the loop's grains from their mean start, and folds into the loop as they go home."""
         goal = scene.dispatch_y_offset() if fan else scene.rest_y_offset()
-        if self.y_anchor is None or not self.visible():
+        if self.staged or self.y_anchor is None or not self.visible():  # The companion stage: always about its loop.
             self.y_anchor, self.y_vel = goal, 0.0
             return
         if not fan and (scene.form != "loop" or now - scene.form_at < 0.15 * scene.delay_scale):
@@ -5392,6 +5392,7 @@ class FlightsState:
         if staged != self.staged:
             self.staged = staged
             self.hover_on, self.hover_until = False, -math.inf
+            self.y_anchor, self.y_vel, self.fan_k = None, 0.0, 0.0  # The new surface's own place, at once.
             self._rebuild(now, self._stage(False))
         self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
         hovered = self.hover_on or now < self.hover_until
@@ -5410,7 +5411,7 @@ class FlightsState:
             (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now))
         if not self.flock.bodies and not (self.staged and self.flock.landed):
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
-        if not give or scene.flights_hidden:
+        if not give or fan or scene.flights_hidden:  # A send's orbit takes no pointer: its names have given way.
             self.hover_on, self.hover_until = False, -math.inf  # Giving way, or hidden: no leave may follow.
             self.flock.hover(None)  # Nor may its body stay hovered once the give-way ends.
 
@@ -5459,7 +5460,7 @@ class FlightsState:
                 self._born(f, now, scene)
         self.name_spots(now)
         # Closing (a cleared hover, the grace's end, a give-way) or hiding: no box, at once, while the view eases out.
-        self.boxes = self.body_boxes() if out and give and not scene.flights_hidden else []
+        self.boxes = self.body_boxes() if out and give and not fan and not scene.flights_hidden else []
 
     def gl_rows(self, now, y_off):
         """Every flights grain this frame as the dust engine's rows, about the working centre; [] while hidden."""

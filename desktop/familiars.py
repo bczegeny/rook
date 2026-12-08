@@ -2501,7 +2501,7 @@ class Familiars:
                 del self.landed[fid]
         if self.fold is not None and self.fold.gone is not None and now > self.fold.gone + 0.5:
             self.fold = None
-        if st.box is None or not st.names or st.rings:  # The main overlay draws no landed lines.
+        if st.box is None or not st.names or st.rings or st is ORRERY:  # The main overlay draws no landed lines.
             return []
         self._fold(now)
         hw, top, bottom = st.box
@@ -2584,7 +2584,7 @@ class Familiars:
         """Each stack's room, (x0, y0, x1, y1), held from the start whether or not a line shows, so no seat, name or
         detail line ever depends on how many have landed. Empty on a stage that shows none."""
         st = self.stage
-        if st.box is None or not st.names or st.rings:
+        if st.box is None or not st.names or st.rings or st is ORRERY:
             return ()
         hw, top, bottom = st.box
         boxes = []
