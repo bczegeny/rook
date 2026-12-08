@@ -94,7 +94,10 @@ PROMPT = [
     ("a full Claude Code session", "a full Codex session"),
     (MEMORY_PHRASE, "that the session start lines at the end of this prompt name"),
 ]
-SETUP = [(" When a tool you used before is missing, search for it again.", "")]
+# The model is told of the watchdog above, so it can bound a long command.
+SETUP = [(" When a tool you used before is missing, search for it again.",
+          " Rook ends a turn after 10 minutes in which you send nothing, so give a command that may run that long a "
+          "timeout, or hand that work to a thread.")]
 CLAUDE_ONLY = ("${CLAUDE_", "mcp__", "ToolSearch")
 
 _TOML_ESCAPES = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}

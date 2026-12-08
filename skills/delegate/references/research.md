@@ -45,8 +45,8 @@ You settle only threads in the research project. Never settle one that is runnin
 A dive is a research run you start on your own, as the system prompt says. ⟦Owner⟧ has already heard your answer.
 
 1. **Skip the tidy-up.** You tidy up when you hear back.
-2. **Check for a running dive.** Load `t3_thread_list` and `t3_thread_launch` together. Call `t3_thread_list` with the `environmentId`, the `projectId`, `titleContains: "Dive: "`, `statuses: ["preparing", "queued", "starting", "running", "waiting"]`, `includeSubagents: false`, and `limit: 1`. When it returns a thread, start no dive and say nothing about it. Still write the repeat in step 4.
+2. **Check for a running dive.** Load `t3_thread_list` and `t3_thread_launch` together. Call `t3_thread_list` with the `environmentId`, the `projectId`, `titleContains: "Dive: "`, `statuses: ["preparing", "queued", "starting", "running", "waiting"]`, `includeSubagents: false`, and `limit: 1`. When it returns a thread, start no dive and say nothing about it.
 3. **Launch** as in step 2 of Starting a run. The title starts with `Dive: `, then three to six words that name the topic. In the brief's Goal, the question is how to improve your suggestion. Give ⟦owner⟧'s words and your suggestion. A good answer contains "a better suggestion with the two or three facts behind it, or no better idea, with the reason". The Constraints stay as they are.
-4. **After the check or the launch,** write the repeat of your spoken paragraph that the system prompt asks for. Say nothing more.
+4. **After the check or the launch,** write nothing more. Your whole answer came before your first tool call.
 
 When the watcher reports a dive, follow Hearing back with one change. In step 2, speak only if the report gives ⟦owner⟧ a real improvement or something new. Otherwise answer PASS, which is silence. When ⟦owner⟧ has moved on, answer PASS too. Then do the tidy-up from step 1 of Starting a run.

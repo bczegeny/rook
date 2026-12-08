@@ -3147,6 +3147,10 @@ class Companion:
     pending_thought = None  # At most one latest clean thought waiting for current speech to finish.
     turn_thoughts = ()  # Cleaned thoughts already spoken in this turn; a list in __init__.
     turn_answer_started = False  # True once the real answer paragraph has flushed in this turn.
+    # The whole reply when it came before a tool call, as a dive's does. Text after the calls joins its written part.
+    turn_reply = None
+    block_text = ""  # The current top-level text block's words so far, spoken or not.
+    answer_block = None  # The first complete answer block of this turn, preserved across later text blocks.
 
     def __init__(self, args):
         self.args = args
@@ -3748,8 +3752,7 @@ class Companion:
                   "such as a password, token, key or pairing code; say only that you have it or where it is."
                   + (self.game.NO_INPUT if self.game else "")
                   + _slot("safety_inputs") + "\n\n"  # Additive inline sentence slot: fragment must start with " ".
-                  "Claim only what you checked. After any change, check the result with a command and "
-                  "report what the check showed, as in \"I changed this, and the check shows that.\" Never "
+                  "Claim only what you checked. Never "
                   "say something works, is fixed, or is back because you ran a command. When you state a "
                   "cause, say whether you confirmed it or are inferring it. If an earlier claim of yours "
                   "was wrong, say so first. Search the web before you answer about a named product, a release, "
@@ -3757,32 +3760,19 @@ class Companion:
                   + (_slot("code_check") or (self.game.CODE_CHECK if self.game else " or keys"))
                   + " behave, read the code first, or say \"I have not checked\". Bound every network command: use "
                   "ssh -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2, curl --max-time 10, or "
-                  "wrap remote commands in timeout 60.\n\n"
+                  f"wrap remote commands in timeout 60. A hung network command holds {OWNER}'s voice turn until it ends.\n\n"
                   "Use the rook:delegate skill for every handoff to a T3 Code thread and for every question "
-                  f"about one, such as how it is going or what needs {OWNER}. When {OWNER} names another agent, "
-                  "thread, or model, hand the work over and do not do it yourself, even when you could. If "
-                  "you cannot reach it, say so, and do not quietly do the work yourself. Coding work, a "
-                  "diagnosis of a system, and anything that takes more than a minute or two go to a thread "
-                  "too. Never wait for a thread to finish before you answer. Quick questions, scripts, and "
-                  "small desktop changes you still do yourself. Never delete, archive, cancel, or merge "
-                  f"anything in {OWNER}'s threads, queues, or scheduled tasks unless {pn('he asks', 'they ask')} for it in so many "
+                  f"about one, such as how it is going or what needs {OWNER}. It says what you do yourself and what "
+                  "goes to a thread. Never delete, archive, cancel, or merge anything in "
+                  f"{OWNER}'s threads, queues, or scheduled tasks unless {pn('he asks', 'they ask')} for it in so many "
                   "words.\n\n"
                   f"When a thread asks {OWNER} a question, never answer it from your own judgment, except in hands-off "
-                  f"mode as the next paragraph says. Bring {pn('him')} the "
-                  f"question and its options, and wait for {pn('his')} spoken answer. Then send {pn('his')} answer with "
-                  f"t3_pending_request respond, in {pn('his')} words. You may add context that helps the thread carry it "
-                  f"out, such as what {pn('he was', 'they were')} looking at, a constraint {pn('he')} stated earlier, or a fact you know. Keep "
-                  f"that context clearly apart from {pn('his')} answer, and never change what {pn('he')} chose. If {pn('his')} answer is "
-                  f"unclear or matches no option, ask {pn('him')} once before you send it. A permission request is not "
-                  f"a question: tell {OWNER} about it, and {pn('he approves', 'they approve')} it in T3 Code.\n\n"
+                  f"mode: carry {pn('his')} answer, as the rook:delegate skill says. A permission request is not a "
+                  f"question, and {pn('he approves', 'they approve')} it in T3 Code.\n\n"
                   f"In hands-off mode, {OWNER} has handed you the night, and each turn's first lines say so, with "
-                  f"{pn('his')} goal. Then you may pick between options a thread offers when that goal covers the "
-                  "choice, tell a stuck thread to go on, and answer a thread's question of fact. Never release to main, "
-                  "deploy to production, delete data, spend money, or answer a permission request: those wait for the "
-                  "morning. A free-text message you send to a thread from your own judgment says so in its first "
-                  f"line, such as \"Rook decided this in hands-off mode, not {OWNER}.\" An answer to a question card "
-                  "has no first line, so your turn's answer is its record. When a send or an answer fails, say so in "
-                  "your answer and leave it for the morning. Never interrupt a thread at night.\n\n"
+                  f"{pn('his')} goal. The rook:delegate skill's hands-off rules say what you may then decide for "
+                  f"{pn('him')}. In that mode, never release to main, deploy to production, delete data, spend money, answer a "
+                  "permission request, or interrupt a thread at night: those wait for the morning.\n\n"
                   + _slot("delegation") +  # Additive paragraph slot: fragment must end with "\n\n". Empty until Stage 4 (post-v1).
                   f"You do not change yourself. Your code, prompt, look, voice, and service live in {ROOT} "
                   "and rook.service. You may read them to answer questions about yourself. Never edit "
@@ -3803,8 +3793,7 @@ class Companion:
                   "silence. Never answer only to say that a message is old or late. PASS is only for news: never "
                   f"answer PASS to a request {OWNER} spoke or typed.\n\n"
                   f"Your mailbox keeps what needs {OWNER} until it is settled, across tangents and restarts. Use the "
-                  f"rook:delegate skill's mailbox steps for it. They cover what needs {pn('him')}, {pn('his')} answers, reminders, and "
-                  "staying on one track. A line in a request may name items that still wait, or a focus lock. Follow "
+                  f"rook:delegate skill's mailbox steps for it. A line in a request may name items that still wait, or a focus lock. Follow "
                   f"what it says. Never say a work number or a mailbox id to {OWNER}, and use bracketed ids for commands "
                   "only. Name each item by its project and what it is.\n\n"
                   f"You always see what needs {OWNER}. Every turn carries the mailbox list, and the newest turn's list "
@@ -3916,10 +3905,9 @@ class Companion:
                   "would likely improve your suggestion, you may start a dive: a research thread that digs into it. "
                   f"Start one only in a turn {OWNER} spoke or typed, and never while you are dark. Never start one for a "
                   "fact you can check in seconds, or for work that changes code or files. For a dive, write your "
-                  "whole spoken answer before your first tool call, and do not mention the dive. Then follow the "
-                  "dive steps in the rook:delegate skill's research reference. After the check or the launch, write that same "
-                  "paragraph again, word for word, so your voice does not say it twice. Then add the written part. "
-                  f"If {OWNER} speaks before you finish, skip the repeat and answer {pn('him')}. "
+                  "whole answer before your first tool call, the spoken paragraph and then the written part, and do "
+                  "not mention the dive. Then follow the dive steps in the rook:delegate skill's research reference, "
+                  f"and write nothing after them. If {OWNER} speaks before you finish, answer {pn('him')}. "
                   "When the watcher reports a dive, write nothing until you have read its report. Speak only if it "
                   f"gives {OWNER} a real improvement or something new, briefly, such as \"I dug into that. Here's a "
                   "better idea.\" Otherwise answer PASS. Settle the thread either way.\n\n"
@@ -4821,7 +4809,7 @@ class Companion:
             note = f"{line}\n{note}" if note else line
         prior_tools = len(self.turn_tools) if steer else 0
         if steer and source in ("spoken", "typed"):  # What the run said before these words is not their answer.
-            self.spoken_from = len(self.turn_spoken)
+            self.spoken_from, self.turn_reply = len(self.turn_spoken), None
         self.finish_deferred(heard=False)
         turn = turn or str(uuid4())
         inbox_ids = self.inbox.ids_for(inbox_entries) if inbox_entries else ()
@@ -4864,13 +4852,14 @@ class Companion:
             owner = source in ("spoken", "typed") and not client
             self.replay_rec = ({"at": time.monotonic(), "events": [], "owner": owner}
                                if owner or self.debug_replay_on else None)
-            self.turn_spoken, self.spoken_from = [], 0
+            self.turn_spoken, self.spoken_from, self.turn_reply = [], 0, None
             self.turn_thoughts = []
             self.reply_said = {}  # A new reply: a note holds the pieces of one reply only.
             self.unheard(self.stamp)
             self.stamp = None
         self.first_speech, self.stream_text, self.stream_prefix, self.stream_ended = None, None, None, None
         self.thought_buf, self.pending_thought, self.turn_answer_started = "", None, False
+        self.block_text, self.answer_block = "", None
         self.scene_steps = 0
         self.diagram_names, self.diagram_seen = (), frozenset()
         self.show("thinking")
@@ -5205,10 +5194,19 @@ class Companion:
                     self.turn_given = ()
                 if not message.get("is_error"):
                     answer = self.strip_pass(answer)
-                # The owner's own request that spoke between tools and then closed on PASS: what it spoke is the answer.
-                if (self.matt_turn and self.latest_turn in completed and not message.get("is_error") and answer
-                        and passed(spoken_lead(answer)) and self.turn_spoken[self.spoken_from:]):
-                    answer = self.turn_spoken[-1]
+                # A reply written whole before a tool call, as a dive's, is the answer, and text after its calls joins
+                # its written part. The owner's own request that spoke between tools and then closed on PASS, or on
+                # nothing: what it spoke is the answer. A go-dark turn closes on nothing by design, and stays so.
+                if self.latest_turn in completed and not message.get("is_error"):
+                    if self.turn_reply:
+                        if spoken_lead(unmarked(answer)) != spoken_lead(unmarked(self.turn_reply)):
+                            answer = self.turn_reply + (
+                                "\n\n" + answer if answer and not passed(spoken_lead(unmarked(answer))) else "")
+                        elif "\n\n" not in answer.strip():
+                            answer = self.turn_reply
+                    elif (self.matt_turn and self.turn_spoken[self.spoken_from:]
+                          and (passed(spoken_lead(answer)) if answer else not self.dark_muted())):
+                        answer = self.turn_spoken[-1]
                 # The diagram mark leaves the spoken text too, so it matches what the stream spoke.
                 diagram, marked, answer = DIAGRAM_MARK.search(answer), undiagrammed(answer), unmarked(answer)
                 muted = self.latest_turn in completed and (self.dark_muted() or self.latest_turn in self.phone_turns)
@@ -5330,6 +5328,8 @@ class Companion:
             elif kind == "stream_event" and message.get("parent_tool_use_id") is None:
                 # Only top-level text blocks are spoken: thinking, tool input, and subagent text never are.
                 event = message.get("event") or {}
+                if event.get("type") == "content_block_delta" and (event.get("delta") or {}).get("type") == "text_delta":
+                    self.block_text += event["delta"]["text"]
                 match event.get("type"):
                     case "content_block_start":
                         self.finish_deferred(heard=False)
@@ -5340,9 +5340,17 @@ class Companion:
                         elif block.get("type") == "tool_use" and self.thought_buf.strip():
                             buffered, self.thought_buf = self.thought_buf, ""
                             self.emit_thought(buffered)
-                        self.stream_text = "" if block.get("type") == "text" else None
+                        if block.get("type") == "tool_use" and self.turn_answer_started and self.turn_reply is None:
+                            candidate = self.answer_block or self.strip_pass(self.block_text).strip()
+                            if candidate and not passed(spoken_lead(unmarked(candidate))):
+                                self.turn_reply = candidate  # The reply came before this call.
+                        if block.get("type") == "text":
+                            self.block_text = ""
+                        # Once the reply is whole, later text is its written part, never spoken.
+                        self.stream_text = "" if block.get("type") == "text" and self.turn_reply is None else None
                         self.stream_prefix = None
-                        if block.get("type") == "tool_use" and self.stamp and self.stamp["turn"] in self.pending_turns:
+                        if (block.get("type") == "tool_use" and self.turn_reply is None
+                                and self.stamp and self.stamp["turn"] in self.pending_turns):
                             self.unmark()  # Words before a tool call are seldom the news: the answer must sound.
                         if block.get("type") == "tool_use":  # Its name comes before its input: the tool runs later.
                             for turn in self.pending_turns:  # Every turn the run carries, steered ones too.
@@ -5375,8 +5383,13 @@ class Companion:
                             self.speak_stream(answer=True)
                         elif self.stream_prefix is None:
                             self.speak_first()
-                    case "content_block_stop" if self.stream_text:
-                        self.speak_stream(answer=False)
+                    case "content_block_stop":
+                        if self.stream_text:
+                            self.speak_stream(answer=False)
+                        if self.turn_answer_started and self.answer_block is None:
+                            candidate = self.strip_pass(self.block_text).strip()
+                            if candidate and not passed(spoken_lead(unmarked(candidate))):
+                                self.answer_block = candidate
             elif kind == "assistant":
                 self.turn_tools += [block.get("name") for block in message["message"]["content"]
                                     if block.get("type") == "tool_use"]
@@ -6594,15 +6607,17 @@ class Companion:
         """Speak the first paragraph of the current text block, at most once per block. A paragraph
         followed by more text is the answer; one ended by the block may precede a tool call."""
         self.clear_thought_state()
-        if answer:
-            self.turn_answer_started = True
         written, self.stream_text = self.strip_pass(self.stream_text).strip(), None
         prefix, self.stream_prefix = self.stream_prefix, None
         ended, self.stream_ended = self.stream_ended, None
+        text = spoken_lead(written)
+        lead = unmarked(text)
+        if answer and lead and not passed(lead):
+            self.turn_answer_started = True
         desk = self.can_speak_stream()
         phone = not desk and self.can_phone_voice()
-        if (not (desk or phone) or not unmarked(text := spoken_lead(written))
-                or passed(unmarked(text)) or text in self.turn_spoken):  # PASS and dive repeats.
+        if (not (desk or phone) or not lead
+                or passed(lead) or text in self.turn_spoken):  # PASS and dive repeats.
             if ended is not None:
                 self.finish_speech(ended, heard=False)
             return
