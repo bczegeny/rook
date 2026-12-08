@@ -11641,11 +11641,19 @@ def check_journal():
         assert "- The halo skill changed." in sent[-1] and line_state() == ["owed"], sent[-1]
         await c.submit("And the date?", source="typed")
         assert "- The halo skill changed." in sent[-1]
+        # Warm-up output must not settle a queued turn's lines or stamp its context/first-output time.
+        c.warming = True
+        c.note_output({"type": "assistant", "message": {"content": [{"type": "text", "text": "Ready."}], "usage": {
+            "input_tokens": 99, "output_tokens": 1}}})
+        c.warming = False
+        assert line_state() == ["carried"] and c.usage_context is None and c.usage_mark[2] is None
 
         def answered_with_usage():
             yield {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}], "usage": {
                 "input_tokens": 3, "cache_read_input_tokens": 41000, "cache_creation_input_tokens": 120,
                 "output_tokens": 9}}}
+            yield {"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"content": [], "usage": {
+                "input_tokens": 999999, "output_tokens": 1}}}
             yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": "Done.",
                    "terminal_reason": "completed", "usage": {"input_tokens": 5, "cache_read_input_tokens": 82000,
                                                              "cache_creation_input_tokens": 240, "output_tokens": 20}}

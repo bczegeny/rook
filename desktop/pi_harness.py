@@ -229,6 +229,7 @@ class Pi(Harness):
         self.running, self.steered, self.queue = None, [], []
         self.asks, self.dropped, self.statuses, self.servers_told = {}, [], {}, False
         self.texting, self.answer, self.error = False, "", None
+        self.steps = []
         self.start(uuid, text, [])
 
     def start(self, uuid, text, images):

@@ -18,7 +18,6 @@ import time
 # Turn log rows that tell how a queued item waited and went, and the row an unprompted turn's hand-over leaves.
 HOLD_ROWS = ("turn_waiting", "turn_held", "turn_released", "hold_visible", "turn_wait_ended")
 HANDED_ROWS = ("watch", "inbox", "status", "show", "nudge", "timer", "startup")
-TOLD_FIELDS = ("text", "spoken", "heard", "unheard")  # Long fields of a response row: never printed whole.
 
 
 @dataclass(frozen=True)
@@ -43,8 +42,10 @@ def state_dir():
 
 def parse(argv):
     """The Target argv names, or None when it names none."""
-    if len(argv) == 2 and argv[0] in ("--turn", "--text") and argv[1].strip():
-        return Target(argv[0][2:], argv[1].strip())
+    if len(argv) == 2 and argv[0] == "--turn" and argv[1].strip():
+        return Target("turn", argv[1].strip())
+    if len(argv) >= 2 and argv[0] == "--text" and (words := " ".join(argv[1:]).strip()):
+        return Target("text", words)
     if len(argv) == 1 and argv[0].strip() and not argv[0].startswith("--"):
         word = argv[0].strip()
         return Target("work" if word.isdigit() else "thread", word)
@@ -77,12 +78,16 @@ def short(text, limit=80):
 
 
 def read_only(path):
-    """A read-only connection to the mailbox file, or None when there is none. mode=ro can write nothing."""
-    if not Path(path).is_file():
+    """A read-only connection to the mailbox file, or None when there is none or it cannot open. mode=ro writes nothing."""
+    target = Path(path)
+    if not target.is_file():
         return None
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.25)
-    conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True, timeout=0.25)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except (OSError, sqlite3.Error):
+        return None
 
 
 def rows(conn, sql, args=()):
@@ -121,6 +126,14 @@ def work_entry(value, entries):
                                                      for key in ("name", "title", "wish"))), None)
 
 
+def has_thread(value, db, log):
+    """Whether any record names value as a thread id."""
+    if any(rows(db, f"SELECT 1 FROM {table} WHERE thread = ? LIMIT 1", (value,))
+           for table in ("items", "sends", "item_turns")):
+        return True
+    return any(row.get("thread") == value and str(row.get("event", "")).startswith("watch_") for row in log)
+
+
 def trace(target, db, log, entries, held, now=None):
     """The timeline for target, as (title, [Moment], notes). db is a read-only connection or None, log the turn log's
     rows, entries the work list's entries, and held the running Rook's held answer or None."""
@@ -128,15 +141,14 @@ def trace(target, db, log, entries, held, now=None):
     moments, notes, threads, turns, arrivals = [], [], set(), set(), set()
     title = {"thread": "thread", "work": "work entry", "turn": "turn", "text": "requests with the words"}[target.kind]
     title = f"Why: {title} {target.value}"
-    if target.kind == "thread":
-        threads.add(target.value)
-    elif target.kind == "turn":  # A whole id, or the first characters this trace prints.
-        turns.update([r["turn"] for r in rows(db, "SELECT turn FROM requests WHERE turn LIKE ?", (target.value + "%",))]
-                     or [target.value])
-    elif target.kind == "work":
+    entry = None
+    if target.kind == "work":
         entry = work_entry(target.value, entries)
         if entry is None:
             return title, [], ["No work entry has that number or name."]
+    elif target.kind == "thread" and not has_thread(target.value, db, log):
+        entry = work_entry(target.value, entries)
+    if entry is not None:
         title = f"Why: work entry {entry['id']}, {short(entry.get('name') or entry.get('title') or entry.get('wish'), 60)}"
         if entry.get("thread"):
             threads.add(entry["thread"])
@@ -146,6 +158,11 @@ def trace(target, db, log, entries, held, now=None):
                 by = f" ({entry['closed_by']})" if key == "closed" and entry.get("closed_by") else ""
                 moments.append(Moment(entry[key], f"{said}{by}."))
         moments.append(Moment(entry["changed"], f"Its state now: {entry['state']}."))
+    elif target.kind == "thread":
+        threads.add(target.value)
+    elif target.kind == "turn":  # A whole id, or the first characters this trace prints.
+        turns.update([r["turn"] for r in rows(db, "SELECT turn FROM requests WHERE turn LIKE ?", (target.value + "%",))]
+                     or [target.value])
     else:
         words = f"%{target.value}%"
         turns.update(r["turn"] for r in rows(db, "SELECT turn FROM requests WHERE text LIKE ?", (words,)))

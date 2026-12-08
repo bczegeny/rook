@@ -1959,7 +1959,8 @@ def status_command(argv):
         utter("The thread roster lives in the running Rook, so no thread status shows now.")
     if (answer := ask_rook("usage", wait=5)) and answer.get("ok") and isinstance(answer.get("usage"), dict):
         import usage
-        utter(usage.TurnUsage(**answer["usage"]).line())
+        if record := usage.from_dict(answer["usage"]):
+            utter(record.line())
 
 
 SMART_TURN_FETCH_SECONDS = 120  # The most the switch-on download may take.

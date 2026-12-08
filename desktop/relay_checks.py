@@ -3174,15 +3174,22 @@ def check():
             {"at": datetime.fromtimestamp(base + 2).astimezone().isoformat(), "event": "turn_waiting",
              "item": "watch", "reason": "busy", "arrived": round(base + 1)},
             {"at": datetime.fromtimestamp(base + 4).astimezone().isoformat(), "event": "turn_waiting",
-             "item": "watch", "reason": "microphone", "arrived": round(base + 1)})) + "\n")
+             "item": "watch", "reason": "microphone", "arrived": round(base + 1)},
+            {"at": datetime.fromtimestamp(base + 5).astimezone().isoformat(), "event": "turn_released",
+             "item": "watch", "held": 4, "arrived": round(base + 1)})) + "\n")
+        (why_state / "rook/work.json").write_text(json.dumps({"next_id": 2, "entries": [{
+            "id": 1, "name": "halo-build", "wish": "Fix the halo build.", "state": "done",
+            "machine": "desk", "thread": "thread-w", "made": base - 10, "changed": base + 10,
+            "finished": base + 10}]}))
         before = db_path.read_bytes()
-        for argv in (["thread-w"], ["--text", "halo build"], ["--turn", "turn-w1"], ["--turn", "turn-w"]):
+        for argv in (["thread-w"], ["halo-build"], ["--text", "halo", "build"], ["--turn", "turn-w1"], ["--turn", "turn-w"]):
             out = run_cli(why_state, ["why", *argv])
             assert out.returncode == 0, (argv, out)
             told = out.stdout
             assert "Rook is not running, so what it holds now is unknown." in told, told
             if argv[0] != "--turn":
                 assert "It waited: busy." in told and "It waited: microphone." in told, told
+                assert "The hold ended after 4 s." in told, told
                 assert "Turn turn-w2 began, from typed" in told and "Asked for the test log" in told, told
             assert "It went into turn turn-w1." in told and "The owner heard it to its end." in told, told
             lines = told.splitlines()

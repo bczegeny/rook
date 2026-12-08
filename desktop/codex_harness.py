@@ -692,6 +692,7 @@ class Codex(Harness):
         self.init_emitted = False
         self.last_error = None
         self.usage = {}
+        self.counted_total = None
         self.context = 0
         self.began = self.heard = self.turn_began = time.monotonic()
         self.first_words = None

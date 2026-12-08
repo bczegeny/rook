@@ -7,7 +7,7 @@ the last assistant message of the turn. Rook adds the seconds the agent sat idle
 first output, keeps the last record in memory for relay.py status, and writes the numbers, never any text, to the
 record's usage table. Standard library only. Each harness checks its own parser on a recorded stream line.
 """
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,20 @@ class TurnUsage:
 
     def as_dict(self):
         return asdict(self)
+
+
+def _seconds(value):
+    return round(float(value), 1) if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else None
+
+
+def from_dict(data):
+    """Build a TurnUsage from a socket dict, ignoring unknown keys so versions stay compatible."""
+    if not isinstance(data, dict):
+        return None
+    known = {field.name for field in fields(TurnUsage)}
+    cleaned = {key: (_seconds(value) if key.endswith("_seconds") else _number(value))
+               for key, value in data.items() if key in known}
+    return TurnUsage(**cleaned)
 
 
 def _number(value):

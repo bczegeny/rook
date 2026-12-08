@@ -4036,7 +4036,10 @@ class Companion:
     def note_output(self, message):
         """What one message of the agent's stream settles: the turn lines its turns carried, once the agent produced
         output, and the turn's first output time and context size for its usage record."""
-        if message.get("type") == "assistant" and (context := usage.step_context(message)):
+        if self.warming:
+            return
+        if (message.get("type") == "assistant" and message.get("parent_tool_use_id") is None
+                and (context := usage.step_context(message))):
             self.usage_context = context
         if not agent_output(message):
             return
@@ -4453,6 +4456,7 @@ class Companion:
         if not steer:
             self.usage_mark = (time.monotonic(), None if self.agent_done_at is None
                                else time.monotonic() - self.agent_done_at, None)
+            self.usage_context = None
             self.silent_turns = [silent]
             asyncio.get_running_loop().call_later(self.first_output_seconds, self.watch_first_output, self.latest_turn)
         elif self.silent_turns:  # It joined a turn that has said nothing yet: they stall together.
@@ -4559,6 +4563,10 @@ class Companion:
                             self.last_reply = {"spoken": failed, "details": error}
                             self.speak(answer=False)
                         continue
+                    if not message.get("is_error") and (message.get("result") or "").strip():
+                        if carried := self.line_turns & set(completed):
+                            self.journal_write("settle_turn_lines", sorted(carried))
+                            self.line_turns -= carried
                 self.pending_turns.difference_update(completed)
                 if completed == [None] and len(self.pending_turns) == 1:
                     completed = list(self.pending_turns)
@@ -4986,6 +4994,7 @@ class Companion:
         if self.stamp and self.stamp["turn"] in self.pending_turns:  # Its turn ended unanswered, so it is never heard.
             self.unheard(self.stamp)
         self.pending_turns.clear()
+        self.usage_mark, self.usage_context, self.line_turns = None, None, frozenset()
         self.names_unanswered()
         self.turn_clients = {}  # No turn runs, so no device is in use.
         self.silent_turns = ()
@@ -9875,7 +9884,7 @@ class Companion:
             if not hold_surfaced and waited >= bound:
                 hold_surfaced = True
                 print(f"rook: held {event} for {round(waited)} s ({reason})", file=sys.stderr)
-                self.log("hold_visible", item=event, reason=reason, seconds=round(waited))
+                self.log("hold_visible", item=event, reason=reason, seconds=round(waited), arrived=round(arrived))
 
         try:
             while True:
@@ -9889,7 +9898,7 @@ class Companion:
                 if self.deliver_head is None:  # The owner's own turn took it along while this slept: no read for it.
                     if why:
                         self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
-                                 along=True)
+                                 along=True, arrived=round(arrived))
                     return "along"
                 # delivery() decides from the values read so far. Each value is read only while it could change the
                 # answer, so no read runs for a turn that already waits. hold_seen keeps the latest of each.
@@ -9904,7 +9913,7 @@ class Companion:
                 if clear() and held_since is not None:
                     held += time.monotonic() - held_since
                     held_since, self.holding, self.back_at = None, False, time.time()
-                    self.log("turn_released", item=event, held=round(held))
+                    self.log("turn_released", item=event, held=round(held), arrived=round(arrived))
                 if clear():
                     facts["busy"] = busy = self.busy_with(quiet=True)
                 if clear():
@@ -9938,7 +9947,7 @@ class Companion:
                 if self.deliver_head is None:  # The owner's own turn took it along while it waited, in submit.
                     if why:
                         self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
-                                 along=True)
+                                 along=True, arrived=round(arrived))
                     return "along"
                 if answer == "drop" and reason != "stale":  # A nudge: the next quiet moment brings it again.
                     return False
@@ -10033,14 +10042,15 @@ class Companion:
                         aborted = True  # Re-check media outside turn_lock if ensure_agent took long.
                     else:
                         if why:
-                            self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started))
+                            self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
+                                     arrived=round(arrived))
                         # Time the owner was away, which no staleness limit counts: this turn's own holds, or the last absence
                         # it waited through in the queue.
                         away = max(held, min(time.time(), self.back_at) - max(arrived, self.away_from) if self.back_at > arrived else 0)
                         note = None
                         if event != "startup" and away > 0:  # It came in while the owner was away.
                             if not held:  # It waited behind a held turn, so it was held too.
-                                self.log("turn_released", item=event, held=round(away))
+                                self.log("turn_released", item=event, held=round(away), arrived=round(arrived))
                             behind = self.inbox.qsize()
                             note = relay.settings.render(
                                 f"This came in at {relay.time_of_day(arrived, seconds=True)}, while {OWNER} was away."
