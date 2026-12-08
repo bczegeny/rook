@@ -523,7 +523,9 @@ LISTEN_CYCLE = []
 # Each send takes the next send form in SEND_CYCLE. A send steps the cycle as its form starts. A send form shows only
 # while its fan does; the send tools' entries in ACTIVITY_FORMS name
 # the cycle for the labels and the contact sheet, and their turn shows the thinking forms until the fan.
-SEND_CYCLE = ["send_array"]  # The satellite only: the owner dropped the turbine with the planets (2026-12-06).
+# Genesis only (2026-12-07): the owner's loop that closes into a ball of energy and bursts for a new thread, and
+# breathes out to a thread in flight. The satellite and the turbine stay in devs_pack, out of the cycle.
+SEND_CYCLE = ["send_genesis"]
 # Where ripples start on the listening orb: facing the viewer, a little up and to the right.
 EAR_POLE = (0.26, -0.22, 0.94)
 # While Rook speaks, each syllable sends one wave over the globe, from EAR_POLE to the far side.
@@ -4433,7 +4435,18 @@ class DispatchState:
                 3.0 * m * m * (c1y - sy) + 6.0 * m * u * (c2y - c1y) + 3.0 * u * u * (ey - c2y))
 
     def row_path(self, row):
-        """A row's strand curve: from the send form's port on its side when the form has ports, else the default."""
+        """A row's strand curve: from the send form's port on its side when the form has ports, else the default. A
+        row aimed at a planet (FlightsState._aim) leaves the port nearest it and bows gently into its limb."""
+        aim = row.get("aim")
+        if aim is not None:
+            ax, ay, r = aim
+            px, py = self.ports[1 if ax >= 0 else -1] if self.ports else row["path"][:2]
+            dx, dy = ax - px, ay - py
+            d = math.hypot(dx, dy) or 1.0
+            ex, ey = ax - dx / d * r, ay - dy / d * r
+            bow = 0.1 * (1 if ax >= 0 else -1)
+            return (px, py, px + 0.33 * dx - bow * dy, py + 0.33 * dy + bow * dx,
+                    px + 0.7 * dx - 0.6 * bow * dy, py + 0.7 * dy + 0.6 * bow * dx, ex, ey)
         if self.ports is None:
             return row["path"]
         px, py = self.ports[1 if row["side"] > 0 else -1]
@@ -4500,7 +4513,8 @@ class DispatchState:
                     rows_out.extend((gx, gy, a * fade_out * 1.15, 0.35, vx * vs, vy * vs, rad, b_val, 1.0,
                                      float(tone_i), 1.0))
             u_h = head * (1.0 - out)
-            if head < 1.0 and u_h > 0.0 and not row.get("familiar"):  # A send that becomes a flight has no lit head.
+            # A send that becomes a flight has no lit head; one aimed into a planet in flight keeps it, to land there.
+            if head < 1.0 and u_h > 0.0 and (not row.get("familiar") or row.get("aim")):
                 # The head fades as it slows into the strand's end, so it hands over to the name's reveal: no pop. A
                 # teardown in flight draws it back with the strand.
                 land = 1.0 - _smooth((t - begin - DISPATCH_TRAVEL + DISPATCH_LAND) / DISPATCH_LAND)
@@ -5243,30 +5257,59 @@ class FlightsState:
         self.known = {f["id"]: f for f in flights}
 
     def _born(self, f, now, scene):
-        """A new flight. Shown, it condenses at the seat nearest the far end of its send's strand when the fan shows
-        that send, and that row's head and name give way to it; else it condenses at its own seat. Hidden, it simply
-        takes its seat."""
+        """A new flight. Shown, it takes its own seat: when the fan shows its send, or a send's genesis burst just
+        left, it is born there in a big bang as the burst's wave reaches it, and that row's strand draws back and its
+        head and name give way to it; else it condenses there. Hidden, it simply takes its seat."""
         if not self.visible():
             return self._add(f, now)
+        self._wave(scene, now)  # Its send's wave is due before the planet's bang is timed to it.
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         row = next((r for r in ds.rows if r.get("flight") == f["id"] and not r["more"]), None) if ds else None
         if row is not None:
-            path = ds.row_path(row)
-            (ex, ey), (bx, by) = ds._at3(path, 1.0), ds._at3(path, 0.9)
-            d = math.hypot(ex - bx, ey - by) or 1.0
-            y = ey + scene.dispatch_y_offset() - scene.rest_y_offset()
-            b = self._add(f, now, (ex - 4.0 * (1 if ex > 0 else -1), y))
-            b.back = ((bx - ex) / d, (by - ey) / d)
+            b = self._add(f, now)
+            b.origin = (0.0, 0.0)
             row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
-            # The new planet's own grains pour out of the send form's port nearest its seat (familiars._pour): this
-            # strand's port and its twin on the other side. This send's strand draws back as they go.
-            shift = scene.dispatch_y_offset() - scene.rest_y_offset()
-            self.flock.pour(f["id"], {1: (abs(path[0]), path[1] + shift), -1: (-abs(path[0]), path[1] + shift)}, now)
+            # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang). This
+            # send's strand draws back into its port as it lights.
+            self.flock.bang(f["id"], now)
             row["poured"] = now - ds.t0
             return b
         b = self._add(f, now)
         b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
+        if self.flock.shocked(now):  # A send just burst the loop for it: it is born in a big bang.
+            self.flock.bang(f["id"], now)
         return b
+
+    def _wave(self, scene, now):
+        """The genesis wave: due at its send's fire while the loop bursts for a new thread with the fan at the loop
+        (from the message that brings the send, before the form turns). No other wave is left to come: a send torn
+        down, or one a later send's fire replaced."""
+        genesis = scene.form == "send_genesis" or (scene.form not in devs_pack.SEND_FORMS
+                                                   and SEND_CYCLE[1 % len(SEND_CYCLE)] == "send_genesis")
+        fire = (scene.send_clock(now)[0] if genesis and scene.send_burst >= 1.0 and scene.dispatch is not None
+                and self._fan_at_loop(scene, now) else None)
+        if any(s > now and s != fire for s in self.flock.shocks):
+            self.flock.shocks = [s for s in self.flock.shocks if s <= now or s == fire]
+        if fire is not None:
+            self.flock.shock(fire)  # The loop bursts for a new thread: its wave runs out.
+
+    def _aim(self, scene, now):
+        """On the stage, a send to a planet in flight runs its strand from the loop into that planet, not to a name:
+        the planet is its mark, and it glows as the strand's light lands (Familiars.receive)."""
+        ds = scene.dispatch if self._fan_at_loop(scene, now) else None
+        if ds is None:
+            return
+        shift = scene.dispatch_y_offset() - scene.rest_y_offset()
+        for row in ds.rows:
+            b = self.flock.bodies.get(row.get("flight")) if row.get("flight") else None
+            if b is None or b.last is None or (b.bang_at is not None and now < b.bang_at + familiars.BANG) or row.get("poured") is not None or (
+                    b.finish_at is not None and "aim" not in row):
+                continue  # Not a planet in flight when its strand left: the strand keeps its name.
+            x, y, _, size, _ = b.last
+            row["aim"] = (x, y - shift, 0.9 * size)
+            if not row["familiar"]:
+                row["familiar"] = True
+                self.flock.receive(b.tid, ds.t0 + row["begin"] + DISPATCH_TRAVEL)
 
     @staticmethod
     def _fan_at_loop(scene, now):
@@ -5370,6 +5413,7 @@ class FlightsState:
         self.give_p = ease(self.give_p, give, REST_IN, REST_OUT)
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
         self.flock.open_k = self.out
+        self._wave(scene, now)
         if want is not self.flock.stage and not self.visible():
             self._rebuild(now, want)
         if not self.visible():
@@ -5399,6 +5443,7 @@ class FlightsState:
         self.measured = True  # The view shows: names added unseen are measured now (see Familiars._cut).
         before = len(self.flock.bodies)
         self.flock.step(now)
+        self._aim(scene, now)
         if len(self.flock.bodies) < before:  # A flight that came back while it poured home is born again.
             for f in [f for fid, f in self.known.items() if f["state"] != "landed" and fid not in self.flock.bodies]:
                 self._born(f, now, scene)
@@ -5682,6 +5727,7 @@ class Scene:
         self.dispatch_hold = DISPATCH_HOLD
         self.monitor_width = 2000.0
         self.fanned_at = None  # The activity_at of the activity whose send fan has shown; after it, no send form.
+        self.send_burst = 1.0  # Genesis: 1 bursts for a send that starts a thread, 0 breathes out to one in flight.
         # The companion stage (see CompanionStage): an acceleration every grain feels while the stage carries the presence, so it
         # travels as a body that trails a little; and the room a diagram lays out in there, or None for WIDTH_MAX.
         self.push = (0.0, 0.0)
@@ -5712,6 +5758,14 @@ class Scene:
             return self.form_at + devs_pack.SEND_FIRE, 0.0
         gather = 0.0 if ds.hold == 0.0 else min(1.0, max(0.0, (now - ds.t0 - ds.end_at) / DISPATCH_OUT))
         return ds.t0 + ds.rows[0]["begin"], gather
+
+    def _send_new(self):
+        """Whether this send starts a thread: a row with no planet in flight behind it (a launch, whose thread has no
+        id yet, or a thread that is not in flight)."""
+        fl = self.flights
+        live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
+        rows = [r for r in self.dispatch.rows if not r["more"]] if self.dispatch is not None else []
+        return not rows or any(r.get("flight") not in live or live[r["flight"]].finish_at is not None for r in rows)
 
     def dispatch_leaving(self, now=None):
         if self.dispatch is None:
@@ -6300,11 +6354,18 @@ class Scene:
                 if not outcome_only:
                     # The strands wait for the send form to assemble; Nova's baked fan keeps its own timing.
                     lead = DISPATCH_FORM
+                    riding = self.form == "send_genesis" and now < self.form_at + devs_pack.SEND_FIRE
                     if not (self.pack_kind == "flipbook" and pack_player.has_dispatch_bake(self.pack)):
+                        if self.form == "send_genesis" and not riding:
+                            # A send after the genesis burst: the loop closes and fires again for it, from the loop.
+                            self.prev, self.prev_at, self.form_at = self.form, self.form_at, now
                         start = self.form_at if self.form in devs_pack.SEND_FORMS else now
                         lead = max(DISPATCH_FORM, start + devs_pack.SEND_FIRE - now)
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
+                    if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
+                        new = 1.0 if self._send_new() else 0.0
+                        self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
         if msg.get("flights_view") in FLIGHT_VIEWS:
             self.flights_view = msg["flights_view"]
             if self.flights_view == "off":
@@ -6637,7 +6698,8 @@ class Scene:
                 self.loose_until = [-math.inf] * len(self.x)
                 self.spring_unloose = True  # The chip's grains let go of their loose springs too (see _DustGL.step_springs).
             if self.dispatch is not None:  # The strands leave the send form's ports as the form turns.
-                self.dispatch.ports = (devs_pack.send_ports(form, now - self.form_at, self.send_clock(now)[1])
+                self.dispatch.ports = (devs_pack.send_ports(form, now - self.form_at, self.send_clock(now)[1],
+                                                            burst=self.send_burst)
                                        if form in devs_pack.SEND_FORMS else None)
             if self.form_start is not None and (self.dark or self.flights_panel or self.view is not None
                                                 or icons_wow2.built(self.form, now - self.form_at)):
@@ -17822,8 +17884,9 @@ def _check_render():
 
     # The send forms: each builds with GRAINS grains; sends take them in turn; the strands leave their ports; and a
     # frame of either costs well under 1.5 ms of Python. The whole send: from a thinking form a clean flight into the
-    # loop, the staged assembly, the strands with the device until the teardown, the gather into the centre, then the
-    # next form, never the loop or a lone device. The device stays on the presence's centre, and nothing jumps.
+    # loop, the staged assembly (genesis: the loop closes into its ball and bursts), the strands with the form until
+    # the teardown, the gather, then the next form, never the loop or a lone device. The form stays on the presence's
+    # centre, and nothing jumps.
     assert devs_pack.SEND_LOOP_FLOW == 2 * math.pi / LOOP_PERIOD
     assert set(devs_pack.ICONS["cascade"]["cycle"]) == set(devs_pack.SEND_FORMS) >= set(SEND_CYCLE)
     three = [{"id": f"x{i}", "name": name, "outcome": "pending"} for i, name in enumerate(("Lark", "Harbor", "Ferns"))]
@@ -17854,7 +17917,7 @@ def _check_render():
         ss.handle({"state": "thinking", "activity": "t3_thread_send"}, t_f)
         ss.handle({"send": [dict(row, id=f"{row['id']}-{n_send}") for row in three]}, t_f)
         assert {r["side"] for r in ss.dispatch.rows} == {1.0, -1.0}, "The targets do not show on both sides."
-        frames, t_go, looped, fired = [], t_f, 0, None
+        frames, t_go, looped, fired, ball, burst = [], t_f, 0, None, False, False
         last_x, last_y, last_t = list(ss.x), list(ss.y), None
         while t_f < t_go + 3.9:
             t_f += 1 / 60
@@ -17873,8 +17936,12 @@ def _check_render():
                     a = rec[0] + T * devs_pack.SEND_LOOP_FLOW
                     assert abs(tx_s[i] - 60.0 * math.sin(a)) < 1e-6, (form, "not on the loop before the assembly")
                     assert abs(ty_s[i] - y_off - 52.0 * math.sin(a) * math.cos(a)) < 1e-6, form
-            dcx, dcy = device_centre(form, t_f)
-            assert math.hypot(dcx, dcy) < 1.0, (form, T, dcx, dcy)  # On the presence's centre, the whole send.
+            if form == "send_genesis":  # The ball, then the burst's ring, each about the presence's centre.
+                mid = sorted(math.hypot(x, y - y_off) for x, y in zip(tx_s, ty_s))[GRAINS // 2]
+                ball, burst = ball or mid < devs_pack.GENESIS_BALL, burst or mid > devs_pack.GENESIS_SHELL[0] * 0.9
+            else:
+                dcx, dcy = device_centre(form, t_f)
+                assert math.hypot(dcx, dcy) < 1.0, (form, T, dcx, dcy)  # On the presence's centre, the whole send.
             if T > devs_pack.SEND_LOCK + 0.2:  # Every grain has arrived: what is drawn sits on the centre too.
                 assert math.hypot(sum(tx_s) / GRAINS, sum(ty_s) / GRAINS - y_off) < 1.0, (form, T)
             jump = max(math.hypot(ss.x[i] - last_x[i], ss.y[i] - last_y[i]) for i in range(GRAINS))
@@ -17887,7 +17954,7 @@ def _check_render():
                 fired = fired or T
             elif fired:
                 raise AssertionError(f"{form}: the device showed without its strands at {T:.2f} s")
-        assert looped >= 5 and fired, (looped, fired)
+        assert looped >= 5 and fired and (form != "send_genesis" or ball and burst), (looped, fired, ball, burst)
         sent.append(form)
         cost.setdefault(form, []).extend(frames)
         # Held: each strand starts at its side's port, and the port is the centre of the drawn nozzle mouth or emitter.
@@ -17897,7 +17964,7 @@ def _check_render():
             assert ss.dispatch.row_path(row)[:2] == ports[1 if row["side"] > 0 else -1]
         y_off = ss.dispatch_y_offset()
         recs = devs_pack._phased(_form(form), ss.form_at)  # The record each grain carries.
-        for side in (1, -1):
+        for side in (1, -1) if form != "send_genesis" else ():
             if form == "send_turbine":
                 mouth = [i for i, rec in enumerate(recs) if rec[3] == 1 and rec[5] == side * 14.0]
             else:
@@ -17905,6 +17972,8 @@ def _check_render():
             mx = sum(tx_s[i] for i in mouth) / len(mouth)
             my = sum(ty_s[i] - y_off for i in mouth) / len(mouth)
             assert math.hypot(mx - ports[side][0], my - ports[side][1]) < 1.5, (form, side, mx, my, ports[side])
+        if form == "send_genesis":  # Its strands leave the re-formed loop's two lobes.
+            assert ports == {1: (devs_pack.GENESIS_PORT, 0.0), -1: (-devs_pack.GENESIS_PORT, 0.0)}, ports
         # Every send lands and the fan leaves while the turn still thinks on the send activity. The strands draw back
         # into the ports as the ports and the device gather into the centre; then the turn's thinking form follows.
         ss.handle({"send": [{"id": f"{row['id']}-{n_send}", "outcome": "landed"} for row in three]}, t_f)

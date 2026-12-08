@@ -769,6 +769,43 @@ def _pour(pts, orders, strand, cx, cy, r, t):
     return out
 
 
+def _bang(pts, orders, cx, cy, r, t):
+    """pts (a planet's rows about (cx, cy), r px its radius) as they are t s into a big-bang birth. Every grain starts
+    on one small point of light at the centre, which swells for BANG_SEED s; then it bursts, each grain thrown out on
+    its own rail's bearing past the planet, and falls back in onto its rail, the limb first and the rings last, with a
+    small turn. One ease per stage, each from where the last left the grain, so no grain jumps."""
+    if t >= BANG:
+        return pts
+    out = list(pts)
+    seed = smooth(t / BANG_SEED)
+    e = t - BANG_SEED
+    e = 0.0 if e <= 0.0 else 1.0 - (1.0 - min(1.0, e / BANG_OUT)) ** 3
+    for n in range(0, len(pts), 11):
+        j = n // 11
+        ang, f = _cloud(j)
+        tx, ty = pts[n] - cx, pts[n + 1] - cy
+        rt = math.hypot(tx, ty)
+        a = (math.atan2(ty, tx) if rt > 1e-6 else ang) + 0.4 * (f - 0.5)
+        r0 = r * 0.16 * (0.35 + 0.65 * f) * (0.25 + 0.75 * seed)  # The point: a small ball of the grains.
+        rr = r0 + (r * (BANG_REACH[0] + (BANG_REACH[1] - BANG_REACH[0]) * f) - r0) * e
+        x, y = cx + rr * cos(a), cy + rr * sin(a)
+        v = BANG_LIGHT * (0.1 + 0.22 * seed * seed + 0.7 * e * exp(-(t - BANG_SEED) / 0.5)) * (0.75 + 0.25 * f)
+        g = smoother((t - BANG_SEED - 0.4 * BANG_OUT - BANG_SPREAD * (0.75 * orders[j] + 0.25 * f)) / BANG_IN)
+        end = pts[n + 2]
+        if g > 0.0:
+            turn = 0.5 * (1.0 - g)
+            px, py = cx + tx * cos(turn) - ty * sin(turn), cy + tx * sin(turn) + ty * cos(turn)
+            x, y = x + (px - x) * g, y + (py - y) * g
+            if end <= 0.0:  # A grain on the far side gives its light back as it arrives.
+                v *= 1.0 - g
+            else:
+                v += (end - v) * g
+        out[n], out[n + 1] = x, y
+        out[n + 2] = v * (smooth(t / 0.1) if t < 0.1 else 1.0)
+        out[n + 3] = pts[n + 3] * g
+    return out
+
+
 _LENGTHS = {}
 
 
@@ -1180,6 +1217,8 @@ class Body:
         self.finish_at = None
         self.merged = False  # A finished planet's first dust has reached the loop: its shimmer and ripple have left.
         self.feed = None  # (strand, at): born from a send, its grains pour along that strand from the send form.
+        self.bang_at = None  # Born in a big bang at its seat at this time (see Familiars.bang).
+        self.receive_at = None  # When a send's strand reaches it: it glows as the light lands (see Familiars.receive).
         self.entry = None  # Finishing: the loop parameter where its dust pours in (see Familiars.finish).
         self.attend = []  # Times it was spoken to (a send): nothing new draws for these.
         self.flare = None  # (angle, at): the limb on that side rises as a pulse leaves (see Familiars.beam).
@@ -1367,6 +1406,7 @@ class Familiars:
         self.landed = {}  # {flight id: Landed}: finished work, shown as quiet lines on the companion stage.
         self.open_k = 1.0  # API: how far the view has opened, 0 to 1: the orbit's line opens out of the loop with it.
         self.ripples = []  # (orbit angle, at): a finished planet's ripple, running both ways round the orbit's line.
+        self.shocks = []  # When genesis bursts: its wave runs out from the loop across the orbit (see shock).
         self.trace_slot = None  # The orbit's line, in slots of its own (taken on first use).
         self.trace_spread = 1.0  # The orbit line's width, eased as the planets' is.
         self.ring_w = [0.0] * len(stage.rings or ())  # Each ring line's light, eased (see _orbit_at).
@@ -1520,6 +1560,54 @@ class Familiars:
             return total
         return SHIMMER_PEAK + (SHIMMER_MOST - SHIMMER_PEAK) * math.tanh((total - SHIMMER_PEAK) /
                                                                          (SHIMMER_MOST - SHIMMER_PEAK))
+
+    def shock(self, at):
+        """API: the loop burst at at for a send that starts a thread (devs_pack's genesis form): its wave runs out
+        across the stage and lights the orbit's line, pushing it out a little, as it crosses (see _shock_lift). A
+        planet born on screen soon after is born in a big bang (see bang)."""
+        if at not in self.shocks:
+            self.shocks = [s for s in self.shocks if at < s + SHOCK_LINK] + [at]
+
+    def shocked(self, now):
+        """API: whether a genesis wave left in the last SHOCK_LINK s (or is due): a birth now is that send's planet."""
+        return any(now - s < SHOCK_LINK for s in self.shocks)
+
+    def bang(self, tid, at):
+        """API: tid's new planet is born at its seat in a small big bang (see _bang): a point of light swells there,
+        bursts outward and falls back in onto the planet's rails, and a ripple leaves its seat both ways round the
+        orbit as it bursts. It takes its seat at once, with no glide. Its name waits until it has formed."""
+        self._flush()
+        b = self.bodies.get(tid)
+        if b is None or b.finish_at is not None:
+            return
+        b.seat_from, b.theta, b.xy_from = b.seat, b.seat, b.xy
+        x, y = b.place(at)[:2]
+        if self.shocks:  # Its seat lights as the wave reaches it, never before.
+            at = max(at, max(self.shocks) + math.hypot(x, y - self.loop_y) / SHOCK_SPEED - 0.5 * BANG_SEED)
+        if b.origin is None:
+            b.origin = (x, y)
+        b.bang_at, b.feed = at, None
+        b.born = at + BANG - CONDENSE  # Its name shows as the last of its grains find their rails.
+        b.joined = at - SEAT_WAIT  # Its seat is chosen: it never waits for room.
+        b.name_at, b.name_a = None, 0.0
+        self.ripples.append((self._orbit_angle(x, y), at + BANG_SEED))
+
+    def receive(self, tid, at):
+        """API: a send's strand from the loop reaches tid's planet at at: the planet glows as the light lands."""
+        b = self.bodies.get(tid)
+        if b is not None and b.finish_at is None:
+            b.receive_at = at
+
+    def _shock_lift(self, d, now):
+        """How strongly the genesis wave lights a thing d px from the loop's centre now, 0 to about 1."""
+        lift = 0.0
+        for at in self.shocks:
+            age = now - at
+            if 0.0 <= age < SHOCK_TIME:
+                front = SHOCK_SPEED * age
+                lift += smooth(age / 0.1) * (1.0 - age / SHOCK_TIME) ** 1.5 * exp(
+                    -0.5 * ((d - front) / SHOCK_WIDTH) ** 2)
+        return lift
 
     def finish(self, tid, at):
         self._flush()  # A due body has no place yet, and once finishing it would never be seated.
@@ -1697,6 +1785,7 @@ class Familiars:
         self.beams = [bm for bm in self.beams if now < bm[1] + 1.5 * bm[3] + 0.1]  # Its tail is absorbed after.
         self.hits = [h for h in self.hits if now < h[1] + SHIMMER_TIME]
         self.ripples = [r for r in self.ripples if now < r[1] + RIPPLE_TIME]
+        self.shocks = [at for at in self.shocks if now < at + SHOCK_LINK]
         self.trace_phase = getattr(self, "trace_phase", 0.0) + ORBIT * dt
         live = any(b.finish_at is None for b in self.bodies.values())
         self.trace_a = min(1.0, max(0.0, getattr(self, "trace_a", 0.0) + (dt if live else -dt) / 0.8))
@@ -1726,6 +1815,8 @@ class Familiars:
             b.rate = (1.0 - ask) * (1.0 - fin)  # Asking, it stops its spin and its moonlets hold: stillness.
             if b.feed is not None:  # Pouring in, it holds its spin so no rail runs round under its arriving grains,
                 b.rate *= smooth((now - b.feed[1] - POUR + 0.3) / 0.9)  # then spins up as the last ones settle.
+            if b.bang_at is not None:  # Born in a big bang, likewise.
+                b.rate *= smooth((now - b.bang_at - BANG + 0.5) / 0.9)
             b.phase += dt * b.rhythm * b.rate
             if b.rate < MOON_CREEP and self._level(b, now):
                 b.moon_lead += dt * b.rhythm * (MOON_CREEP - b.rate)
@@ -1997,6 +2088,11 @@ class Familiars:
         light = LOOP_REST * self.stage.dim * (1.0 - 0.45 * smooth(b.behind))
         if b.finish_at is None:  # The ripple lifts the planets still in orbit, not the one going home.
             light *= (1.0 + self._ripple_lift(x, y, now)) ** SCREEN_GAMMA
+            if self.shocks:  # So does the genesis wave as it passes.
+                light *= (1.0 + SHOCK_BODY * self._shock_lift(math.hypot(x, y - self.loop_y), now)) ** SCREEN_GAMMA
+            if b.receive_at is not None and now >= b.receive_at:  # A send's light lands: it glows, and settles.
+                k = now - b.receive_at
+                light *= (1.0 + RECEIVE_LIFT * smooth(k / 0.12) * exp(-k / RECEIVE_TIME)) ** SCREEN_GAMMA
         if breath == 1.0 and self.quiet:  # Another planet asks: this one settles.
             light *= (1.0 - (1.0 - QUIET) * self.quiet) ** SCREEN_GAMMA
         flare = None
@@ -2017,9 +2113,11 @@ class Familiars:
                 fade = k
         pts = _planet_shape(b.grains, mats, x, y, size, light * fade, breath, rad, flare)
         orders = [g[7] for g in b.grains]
-        if b.feed is not None and now - b.feed[1] < POUR:
+        if b.bang_at is not None and now - b.bang_at < BANG:
+            pts = _bang(pts, orders, x, y, size, now - b.bang_at)
+        elif b.feed is not None and now - b.feed[1] < POUR:
             pts = _pour(pts, orders, b.feed[0], x, y, size, now - b.feed[1])
-        elif b.origin is not None and b.feed is None and now - b.born < CONDENSE:
+        elif b.origin is not None and b.feed is None and b.bang_at is None and now - b.born < CONDENSE:
             pts = _condense(pts, orders, x, y, size, now - b.born)
         if b.finish_at is not None and now > b.finish_at:
             a = b.entry if b.entry is not None else 0.0
@@ -2094,6 +2192,13 @@ class Familiars:
         rad = st.grain_rad * 0.95
         keep = [(b.last[0], b.last[1], b.last[3] * reach(b.plan) * 1.25, b) for b in self.bodies.values()
                 if b.last is not None and b.finish_at is None]
+        ignite = []  # (x, y, strength) of each seat a big bang is about to light, and lights, then lets go.
+        for b in self.bodies.values():
+            if b.bang_at is not None and b.last is not None and -0.1 < now - b.bang_at < BANG_SEED + 1.0:
+                k = now - b.bang_at
+                ignite.append((b.last[0], b.last[1], smooth(k / BANG_SEED) * (1.0 - smooth((k - BANG_SEED) / 1.0))))
+        keep = [(bx, by, r * (1.0 - 0.8 * smooth(0.6 - (now - b.bang_at))) if b.bang_at is not None else r, b)
+                for bx, by, r, b in keep]  # The line runs through a seat being lit, and parts as the planet forms.
         out = []
         for i in range(n):
             x, y, z, share = self._orbit_at(i, n, self.trace_spread)
@@ -2106,6 +2211,14 @@ class Familiars:
                 if abs(y - ny) < 12.0 and abs(x - bx) < b.half + 10.0:
                     v *= smooth((abs(x - bx) - b.half - 4.0) / 6.0)
             v *= 1.0 + self._ripple_lift(x, y, now, TRACE_RIPPLE)
+            if self.shocks:  # The genesis wave lights the line and pushes it out a little as it crosses.
+                d = math.hypot(x, y - ly)
+                k = self._shock_lift(d, now)
+                if k > 0.0:
+                    v *= 1.0 + SHOCK_LIFT * k
+                    x, y = x + SHOCK_PUSH * k * x / (d or 1.0), y + SHOCK_PUSH * k * (y - ly) / (d or 1.0)
+            for bx, by, sb in ignite:  # Where a planet is about to be born, the line gathers light.
+                v *= 1.0 + IGNITE_LIFT * sb * exp(-0.5 * (math.hypot(x - bx, y - by) / IGNITE_SIGMA) ** 2)
             out.extend((x, y, v ** SCREEN_GAMMA if v > 0.0 else 0.0, 0.45 * z, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
         return out
 
@@ -2862,6 +2975,25 @@ POUR = POUR_SPREAD + POUR_TRAVEL
 POUR_WIDTH = 3.0  # The stream's half width at its widest, in px.
 POUR_SWIRL = 1.1  # Radians each grain winds round the planet's centre as it settles onto its rail.
 POUR_LIGHT = 0.62  # A grain's light in the stream, in dust rows (the loop's rest grain is LOOP_REST).
+# Genesis (the owner, 2026-12-07): a send that starts a thread bursts the loop (devs_pack's genesis form). The burst's
+# wave runs out across the stage and lights the orbit's line as it crosses it, and the new planet is born at its seat
+# in a small big bang: a point of light swells there, bursts outward, and falls back in onto the planet's rails.
+SHOCK_SPEED = 420.0  # px a second the wave runs out from the loop's centre.
+SHOCK_WIDTH = 40.0  # The wave front's sigma, px.
+SHOCK_LIFT = 5.0  # How much brighter the orbit's line glows as the front crosses it, times its own light.
+SHOCK_BODY = 0.45  # And each planet in orbit.
+SHOCK_PUSH = 7.0  # px the front pushes the orbit's line outward as it crosses: the ring ripples.
+SHOCK_TIME = 2.0  # Seconds a wave lives.
+SHOCK_LINK = 14.0  # A planet born on screen within this many seconds of a wave is that send's: born in a big bang.
+BANG_SEED = 0.45  # Seconds the point of light swells at the seat before it bursts.
+BANG_OUT = 0.45  # Seconds the burst takes to throw the grains out.
+BANG_SPREAD = 0.4  # Seconds between the limb's grains turning back and the rings'.
+BANG_IN = 1.0  # Seconds each grain takes to fall back in onto its rail.
+BANG = BANG_SEED + 0.4 * BANG_OUT + BANG_SPREAD + BANG_IN
+BANG_REACH = (1.5, 2.4)  # How far the burst throws a grain, in planet radii.
+BANG_LIGHT = 0.95  # A grain's light in the burst, against the loop's rest grain.
+IGNITE_LIFT, IGNITE_SIGMA = 3.0, 26.0  # How the orbit's line gathers light at a seat about to be lit, and how widely.
+RECEIVE_LIFT, RECEIVE_TIME = 0.8, 0.7  # A planet's glow as a send's light lands on it, and its fade's time constant.
 LOOP_REST = 1.0  # The loop's rest grain's brightness in dust rows: a limb's lit arc matches it.
 QUIET = 0.8  # The other planets' light while one asks.
 ASK_BREATH, ASK_RISE, ASK_LOW, ASK_HIGH = 2.0, 0.6, 0.55, 1.35  # An asking planet's breath: period, first rise, range.
@@ -2880,6 +3012,8 @@ BEAM_HEAD = 1.6  # A pulse's head's light, against the loop's rest grain.
 BEAM_GRAINS = 22  # Grains in a pulse: its head and its tail.
 BEAM_LAG = 0.011  # Seconds each tail grain runs behind the one before it, on the head's own path: the tail is the
 # head's recent past, so it bends with the curve and never kinks.
+BEAM_KNOT = 5  # The grains that ride together as a pulse's bright head (the owner, 2026-12-07: a comet, not dots).
+BEAM_STREAK = 50.0  # How far the shader draws a pulse's head along its way, as the send strands' heads are.
 BEAM_BOW = 0.12  # How far the pulse's curve bows from the straight way, as a share of its length.
 SHIMMER_TIME, SHIMMER_SIGMA = 1.2, 0.06  # The loop's shimmer: how long it runs, and its bump's sigma (path share).
 SHIMMER_PEAK, SHIMMER_MOST = 0.55, 0.7  # One hit's bump, and the most that overlapping hits add up to.
@@ -3003,7 +3137,9 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
         bow = BEAM_BOW * (d - size) * (1.0 if x * uy - y * ux > 0.0 else -1.0)  # It bows with the orbit's turn.
         mx, my = (x0 + lx) / 2.0 - uy * bow, (y0 + ly) / 2.0 + ux * bow
         for j in range(BEAM_GRAINS):  # Always BEAM_GRAINS rows, so the rows after keep their instance numbers.
-            tj = (t - j * BEAM_LAG) / flight
+            # The first BEAM_KNOT grains ride close together as the comet's bright head; the rest trail it.
+            lag = BEAM_LAG * (0.25 * j if j < BEAM_KNOT else 0.25 * BEAM_KNOT + 0.65 * (j - BEAM_KNOT))
+            tj = (t - lag) / flight
             if tj <= 0.0 or tj >= 1.0:
                 out.extend((lx, ly, 0.0, 0.3, 0.0, 0.0, rad, 0.6, 1.0, 2.0, 1.0))
                 continue
@@ -3011,11 +3147,17 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
             h = p * p * (2.2 - 1.2 * p)  # Out of the limb from rest; into the loop at most of its speed.
             m = 1.0 - h
             gx, gy = m * m * x0 + 2.0 * m * h * mx + h * h * lx, m * m * y0 + 2.0 * m * h * my + h * h * ly
-            sway = ((j * 0.754878 + 0.31) % 1.0 - 0.5) * 0.35 * j  # The tail sheds a little sideways as it thins.
+            tail = max(0, j - BEAM_KNOT)
+            sway = ((j * 0.754878 + 0.31) % 1.0 - 0.5) * (0.35 * tail if tail else 1.4)  # The tail sheds sideways.
             gx, gy = gx - uy * sway, gy + ux * sway
-            v = BEAM_HEAD * LOOP_REST * (1.0 - j / BEAM_GRAINS) ** 1.6
-            v *= smooth((t - j * BEAM_LAG) / 0.12) * (1.0 - smooth((p - 0.75) / 0.25))  # Out of the limb; into the loop.
-            out.extend((gx, gy, v, 0.3, 0.0, 0.0, rad * (1.1 if j == 0 else 1.0), 0.6, 1.0, 2.0, 1.0))
+            if tail:
+                v = 0.7 * BEAM_HEAD * LOOP_REST * (1.0 - tail / (BEAM_GRAINS - BEAM_KNOT)) ** 1.6
+            else:
+                v = BEAM_HEAD * LOOP_REST * (1.0 - 0.08 * j)
+            v *= smooth((t - lag) / 0.12) * (1.0 - smooth((p - 0.75) / 0.25))  # Out of the limb; into the loop.
+            tx, ty = 2.0 * m * (mx - x0) + 2.0 * h * (lx - mx), 2.0 * m * (my - y0) + 2.0 * h * (ly - my)
+            q = (BEAM_STREAK * (1.0 - tail / BEAM_GRAINS)) / (math.hypot(tx, ty) or 1.0)  # Streaked along its way.
+            out.extend((gx, gy, v, 0.3, tx * q, ty * q, rad * (1.1 if j == 0 else 1.0), 0.6, 1.0, 2.0, 1.0))
     for i in range(2, len(out), 11):
         gid = flock.gid0 + start + i // 11
         if ((gid * 2654435761) & 0xFFFFFFFF) % 100 < 12:
