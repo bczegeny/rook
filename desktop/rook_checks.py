@@ -1166,10 +1166,21 @@ def check_restart():
                 assert not d_rec["granted"] and "a recording" in d_rec["busy"], d_rec
                 c.recording = False
                 assert c.inbox.empty() and not c.delivering
-                dc, dout, derr = await asyncio.wait_for(run_relay("daily-restart"), 10)
+                real_turn = c.harness.turn
+
+                def daily_turn(agent, session, turn_id, text, *rest):
+                    real_turn(agent, session, turn_id, text, *rest)
+                    if c.handoff and c.handoff[0] == turn_id:
+                        c.handoff_output({"type": "result", "user_message_uuids": [turn_id], "result": "Daily handoff."})
+                c.harness.turn = daily_turn
+                try:
+                    dc, dout, derr = await asyncio.wait_for(run_relay("daily-restart"), 10)
+                finally:
+                    c.harness.turn = real_turn
                 assert dc == 0 and "Restarted Rook for the day." in dout, (dc, dout, derr)
                 assert any(line == "--user try-restart rook.service" for line in sys_log.read_text().splitlines())
                 assert c.stopping() and c.start_talk(asyncio.Event()) is None
+                assert c.journal.take_handoff(c.restart_grant["id"]) == "Daily handoff."
                 c.release_restart()
 
                 # 9b. A turn whose agent sent nothing past the first-output bound is no work: a restart does not wait
@@ -1983,13 +1994,20 @@ def check_agent():
         assert rows[-1] == ("agent_fallback", {"agent": "antigravity", "reason": "Stand-in closed three times in one minute."})
         assert notes == [("status", "Stand-in closed three times in one minute. " + relay.settings.render(
             f"You run on Claude Code for now. Tell {OWNER} that in one short sentence."))], notes
-        # B2b: a resume that fails in its setup turn gives way to a fresh session on the same agent at the next turn,
+        # B2b: a resume that fails in its setup turn immediately launches a fresh cold session on the same agent,
         # once: no fallback to Claude Code, and no card when nobody asked. A fresh session that fails falls back.
         c, rows[:], cards[:] = companion(), [], []
+        relaunched = []
+
+        async def fake_relaunch():
+            relaunched.append(1)
+            c.warming = False
+        c.launch_agent = fake_relaunch
         c.resuming, c.harness.setup_problem = True, "Antigravity refused a session: Unknown session."
         await close(c, warming=True)
         assert rows[-1] == ("resume_failed", {"agent": "antigravity",
                                               "reason": "Antigravity refused a session: Unknown session."}), rows
+        assert relaunched == [1] and c.agent is None
         assert type(c.harness) is Standin and not c.resuming and not cards and c.harness.setup_problem is None
         await close(c, warming=True)
         assert rows[-1][0] == "agent_fallback" and type(c.harness) is harness.Claude, rows
@@ -2760,15 +2778,16 @@ def check_agent():
                     assert h.handoff_output({"type": "result", "user_message_uuids": [ask["uuid"]],
                                              "result": " Watch the build thread. "})
                     assert await asking == {"ok": True, "saved": True} and h.handoff is None
+                    assert h.restart_grant.get("cold") is True and not h.keeps_session(h.restart_grant)
                     assert stored == [("save_handoff", ("grant-6", "Watch the build thread."))], stored
                     assert h.restart_grant["until"] <= time.monotonic() + RESTART_GRANT_SECONDS
                     globals()["HANDOFF_SECONDS"] = 0.05  # No answer in time: no handoff, the agent is stopped, and
-                    stored[:] = []  # its late output is still dropped while the grant holds, and no longer after.
+                    stored[:] = []  # its late output is still dropped while the grant holds, and cleared on release.
                     assert await h.write_handoff(json.dumps({"id": "grant-6"})) == {"ok": True, "saved": False}
                     assert written[-1]["request"]["subtype"] == "interrupt" and not stored and h.handoff
                     assert h.handoff_output({"type": "stream_event", "event": {"type": "content_block_stop"}})
-                    h.restart_grant = None
-                    assert not h.handoff_output({"type": "result", "result": "late"}) and h.handoff is None
+                    h.release_restart("grant-6")
+                    assert h.handoff is None and h.restart_grant is None
                 finally:
                     session_record.is_ram_dir = real_ram
                     globals().update(recent_exchanges=real_replay, HANDOFF_SECONDS=real_handoff_wait)

@@ -310,8 +310,8 @@ RESUMED_SETUP = (" Rook restarted and resumed this conversation, so you keep all
 # request runs inside the restart grant, never spoken, never an owner turn, and waits at most HANDOFF_SECONDS.
 HANDOFF_SECONDS = 20
 HANDOFF_ASK = (f"Handoff, not a request from {OWNER}, and nobody hears it. Rook restarts in a moment, and your next "
-               "session starts without this conversation. Write a short note to that session in plain text, at most "
-               f"150 words, with no tool calls: what is open, what you promised {OWNER}, and what to watch.")
+               "session starts without this conversation. Write a concise note to that session in plain text, with "
+               f"no tool calls: what is open, what you promised {OWNER}, and what to watch.")
 HANDOFF_SETUP = "\n\nBefore the restart, your last session wrote this handoff for you. It is your own note:\n\n"
 # A turn whose agent has sent nothing at all this long after its prompt has stalled: Rook ends that agent. The
 # slowest healthy first output in the journal from 2026-11-15 to 11-24 was 26.7 s, and agy's compaction turns took
@@ -4355,6 +4355,15 @@ class Companion:
                 await asyncio.sleep(0.05)
         finally:
             self.warm_waits -= 1
+        if not self.agent or self.agent.returncode is not None:
+            await self.launch_agent()
+            waited2 = time.monotonic()
+            self.warm_waits += 1
+            try:
+                while self.warming and time.monotonic() - waited2 < 15:
+                    await asyncio.sleep(0.05)
+            finally:
+                self.warm_waits -= 1
         warm_ms = round((time.monotonic() - waited) * 1000) if was_warming else 0
         owed_read = None
         if self.held_note is not None and source in ("spoken", "typed") and not self.dark and not client:
@@ -5171,11 +5180,19 @@ class Companion:
         except Exception as exc:
             self.log("agent_read_failed", error=repr(exc))
             if agent.returncode is None:
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     agent.kill()
-                except ProcessLookupError:
-                    pass
-            await agent.wait()
+                if hasattr(agent, "wait"):
+                    await agent.wait()
+        if not self.exit.is_set():
+            if agent.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    agent.kill()
+                if hasattr(agent, "wait"):
+                    await agent.wait()
+            if self.agent is agent:
+                self.agent = None
+        self.clear_handoff()
         stall, self.stall_cut = self.stall_cut, None
         stopped = stall == "stop"  # Ended after a stop it never answered: the owner asked for the quiet.
         if self.pending_turns and not self.exit.is_set():  # The owner sees the error card for these.
@@ -5207,14 +5224,21 @@ class Companion:
             self.journal_write("clear_wait")
             self.log("agent_closed", turn=self.latest_turn)
             self.session = str(uuid4())
-            if warming and self.resuming:  # The resume failed: the next turn starts a fresh session on this agent.
+            if warming and self.resuming:  # The resume failed: start a fresh cold session on this agent once.
                 self.resuming = False
                 self.log("resume_failed", agent=self.agent_name,
                          reason=getattr(self.harness, "setup_problem", None) or "the agent closed")
                 self.harness.setup_problem = None
+                session_record.wipe(_desk.runtime_dir())
                 if asked or lost:
                     self.show("error", details=f"{name} closed. Ask again to start a new conversation."
                                                + (f" {CARDS_GONE}" if lost else ""))
+                self.warming = True
+                try:
+                    await self.launch_agent()
+                except Exception as exc:
+                    self.warming = False
+                    self.log("resume_fallback_failed", agent=self.agent_name, error=repr(exc)[:200])
                 return
             if stall and not stopped:
                 self.say_stalled(*stall, gone=CARDS_GONE if lost else "")
@@ -7599,6 +7623,7 @@ class Companion:
         grant = self.restart_grant
         if grant is not None and now >= grant["until"]:
             self.restart_grant = None
+            self.clear_handoff()
             if self.restart_wait is None:  # Its caller never restarted: the requests that joined it wait on.
                 self.restart_wait = self.pass_lead(grant)
         wait = self.restart_wait
@@ -7638,6 +7663,7 @@ class Companion:
             token = None
         if not (token and self.stopping() and self.restart_grant["id"] == token):
             return {"ok": False, "error": "A handoff runs only inside its own restart grant."}
+        self.restart_grant["cold"] = True
         if (not self.agent or self.agent.returncode is not None or self.warming or self.pending_turns
                 or self.handoff or not self.journal):
             return {"ok": True, "saved": False, "why": "no idle agent"}
@@ -7700,10 +7726,19 @@ class Companion:
         except SystemExit as error:  # The stop goes on: the note is lost, and the log row says so.
             self.log("restart_note_failed", error=str(error))
 
+    def clear_handoff(self):
+        """Drop any pending quiet handoff and resolve its waiter cleanly."""
+        if self.handoff:
+            _, done = self.handoff
+            self.handoff = None
+            if not done.done():
+                done.set_result("")
+
     def release_restart(self, token=None):
         """Release a held restart grant when token matches or is omitted."""
         if self.stopping() and (token is None or self.restart_grant["id"] == token):
             self.restart_grant = None
+            self.clear_handoff()
 
     def arm_talk_keys(self, saved):
         """Fill the talk key sets in place from the talk_keys setting, else --hold-key, so the key reader uses them at
@@ -7804,6 +7839,7 @@ class Companion:
             if token:  # One request leaves. A leader that leaves passes the lead on.
                 if self.stopping() and self.restart_grant["id"] == token:
                     was, self.restart_grant = dict(self.restart_grant), None
+                    self.clear_handoff()
                     if self.restart_wait is None:
                         self.restart_wait = self.pass_lead(was)
                 if (wait := self.active_restart_wait()) and wait["id"] == token:
@@ -7818,6 +7854,7 @@ class Companion:
                     was = was or dict(pending)
                     self.restart_cancelled.update([pending["id"], *pending.get("joined", {})])
             self.restart_wait = self.restart_grant = None
+            self.clear_handoff()
             if len(self.restart_cancelled) > 32:
                 self.restart_cancelled = set(list(self.restart_cancelled)[-16:])
             if was:
@@ -11168,9 +11205,10 @@ class Companion:
             await self.leave_session_record(grant)
 
     def keeps_session(self, grant):
-        """B2b: whether this stop keeps the agent's session for a warm start: a granted restart, not the daily one,
+        """B2b: whether this stop keeps the agent's session for a warm start: a granted restart, not daily or cold,
         with a session kept in RAM, every turn settled and no silent turn or handoff pending."""
-        return bool(grant and grant["kind"] == "restart" and self.harness.keep_sessions and self.harness.resume_id
+        return bool(grant and grant["kind"] == "restart" and not grant.get("cold") and self.harness.keep_sessions
+                    and self.harness.resume_id
                     and not (self.pending_turns or self.silent_turns or self.warming or self.handoff))
 
     async def leave_session_record(self, grant):
