@@ -3821,10 +3821,14 @@ def check_agent():
                         return next(f for f in [m["flights"] for m in heard if "flights" in m][-1] if f["id"] == "host-b/tl")
                     await asyncio.sleep(0.06)
                     assert (far()["state"], far()["model"], far()["machine"]) == ("working", "claude-opus-5-5", "host-b")
-                    c.roster.flights["host-b"] = (time.monotonic() + watch.LIST_SECONDS + 1, [])
+                    c.roster.flights["host-b"] = (time.monotonic(), [])
+                    await asyncio.sleep(0.06)
+                    assert far()["state"] == "working", far()  # A read that began before the launch says nothing of it.
+                    c.roster.flights_begun["host-b"] = time.monotonic()
                     await asyncio.sleep(0.06)
                     assert far()["state"] == "landed" and not c.launched, (far(), c.launched)
                     c.roster.flights.clear()
+                    c.roster.flights_begun.clear()
                     del c.show
                     # The setting, on send_font's path: the overlay hears it, and off stops the reads.
                     settings_file = relay.settings.CONFIG

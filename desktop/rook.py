@@ -10402,6 +10402,7 @@ class Companion:
                 flights = {}  # What ends while nothing shows never lands late as fresh news.
                 await self.flights_wake.wait()
             else:
+                begun = time.monotonic()
                 found, why, names, here = await asyncio.to_thread(self.read_flights, names)
                 if why != problem and why:
                     self.log("flights_unknown", machine=here, why=why)
@@ -10418,10 +10419,9 @@ class Companion:
                 for fid, (at, flight) in list((self.launched or {}).items()):
                     # A launch's planet is born with its send's burst, though another machine's threads are read only
                     # each ROSTER_SECONDS. It holds until a read that began after the launch says whether it still runs.
-                    read = (time.monotonic() if flight["machine"] == here
-                            else self.roster.flights.get(flight["machine"], (-math.inf,))[0])
-                    if (flights.get(fid, {}).get("state") in ("working", "asking")
-                            or read - at > watch.LIST_SECONDS or time.monotonic() - at > fresh):
+                    read = begun if flight["machine"] == here else self.roster.flights_begun.get(flight["machine"], -math.inf)
+                    if (flights.get(fid, {}).get("state") in ("working", "asking") or read > at
+                            or time.monotonic() - at > fresh):
                         del self.launched[fid]
                     else:
                         flights[fid] = flight
