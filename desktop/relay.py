@@ -148,8 +148,8 @@ relay.py work add WISH --project NAME [--machine NAME] [--thread ID] [--title TI
                             same title. Prints the entry's number. A thread's own add needs no --thread. --role
                             also prints the model to launch with, as relay.py models pick does.
 relay.py status             What is in flight, in one call, from Rook's own records: what runs, what finished that
-                            ⟦owner⟧ has not heard, what waits on ⟦him⟧, and what Rook holds for delivery. Each part
-                            always prints. It reads no thread and no pull request: inbox does that.
+                            ⟦owner⟧ has not heard, what waits on ⟦him⟧, what Rook holds for delivery, and the watch
+                            jobs. Each part always prints. It reads no thread and no pull request: inbox does that.
 relay.py work update [ID|NAME] [--state STATE] [--waits TEXT] [--news TEXT] [--link URL] [--commit HASH] [--try TEXT]
                          [--thread ID] [--title TITLE] [--thread-link TEXT] [--done LINE]
                             Change an entry. States: drafted, sent, running, waiting (on ⟦owner⟧, or on --waits),
@@ -195,7 +195,18 @@ relay.py timer set DURATION|--at TIME [LABEL] [--task TEXT]
                             Have the running Rook set a timer, such as 10m, 90s, 1h30m, --at 3:30 pm, or --at 15:30.
                             When it is due, Rook says so aloud by itself. With --task, Rook instead gets
                             TEXT as a turn when it is due, and carries it out as ⟦owner⟧'s request.
-relay.py timer list         List the timers Rook keeps.
+relay.py timer every DURATION [LABEL] [--task TEXT]
+relay.py timer daily TIME [--days mon,tue,...] [LABEL] [--task TEXT]
+                            A recurring timer: every 10m up to 24h, or daily at a clock time, on the given
+                            weekdays only. A daily one keeps its clock time across a clock change. Runs missed
+                            while Rook was down go off once. A task waits for ⟦owner⟧ as any task timer does.
+relay.py timer list         List the timers Rook keeps, recurring ones too.
+relay.py job add NAME --wish TEXT [--turn ID] (--script PATH | -)
+relay.py job list|pause NAME|resume NAME|remove NAME|repair NAME (--script PATH | -)
+relay.py job fire NAME --id ID TEXT|-
+                            A watch job: a script ⟦owner⟧ asked for, which Rook runs until it exits 0. A fire
+                            commits before it exits 0, and a repeated id is dropped. Three failed runs in a row,
+                            or more than six fires in an hour, pause it. Only resume starts a paused job again.
 relay.py daily-restart      Restart the running Rook once Rook is idle and the nightly dream is done. It tries
                             again every five minutes and gives up after two hours. rook-daily.service runs it.
                             In own-memory mode, it runs relay.py dream first instead of waiting for agent-dream.
@@ -271,7 +282,7 @@ relay.py refresh
                             the next request which skills or files changed. Use it after adding or editing a
                             skill. No restart, and nothing is spoken.
 relay.py timer cancel ID|LABEL|all
-                            Cancel one timer, or every timer with all.
+                            Cancel one timer or recurring timer, or every timer with all.
 relay.py dark on [--for DURATION | --until TIME]
                             Turn Rook dark: no swarm at rest, no screenshots, and every message held until dark
                             ends. Without an end, dark lasts until relay.py dark off. On again while dark replaces
@@ -982,6 +993,12 @@ def settings_command(argv):
             if not low <= parsed <= high:
                 leave(f"smart_turn_threshold takes a number from {low:g} to {high:g}, not {value}.")
             value = round(parsed, 4)
+    elif key == "context_trigger_tokens":
+        if not from_previous:
+            value = value.lower().replace(",", "").replace("_", "")
+            if value != "off" and not (re.fullmatch(r"[0-9]+", value) and int(value) > 0):
+                leave(f"context_trigger_tokens takes a whole number of tokens, or off, not {value}.")
+            value = value if value == "off" else int(value)
     elif key == "recording_minutes":
         if not from_previous:
             low, high = RECORDING_MINUTES_RANGE
@@ -1009,6 +1026,9 @@ def settings_command(argv):
     screen, screen_note = companion_screen_said(value) if key == "companion_screen" else (None, "")
     if key == "companion_screen" and (running is None or key not in running["settings"]):
         left_note = screen_note + left_note
+    if key == "context_trigger_tokens":  # Rook reads it after each turn. Nothing to apply now.
+        utter(f"Saved context_trigger_tokens = {shown}. Rook reads it after each turn.{left_note}")
+        return
     if key == "orchestrator":  # Rook's prompt reads it at its next start, where the herdr plugin is on. Nothing to apply now.
         utter(f"Saved orchestrator = {shown}. Rook uses it from its next start.{left_note}")
         return
@@ -1974,6 +1994,8 @@ def status_command(argv):
     utter(status_lines(data, items, roster, set(watch.load()), set(active_build_threads().values()), held, now))
     if roster is None:
         utter("The thread roster lives in the running Rook, so no thread status shows now.")
+    import jobs
+    utter("\n".join(jobs.status_lines()))
     if (answer := ask_rook("usage", wait=5)) and answer.get("ok") and isinstance(answer.get("usage"), dict):
         import usage
         if record := usage.from_dict(answer["usage"]):
@@ -2224,8 +2246,34 @@ def timer_command(argv):
             timer["seconds"], args = seconds, args[1:]
         timer["label"] = timer_label(" ".join(args))
         answer = ask_rook("timer set", json.dumps(timer))
+    elif command in ("every", "daily") and args:
+        repeat = {}
+        if "--task" in args:
+            at = args.index("--task")
+            repeat["task"], args = " ".join(args[at + 1:]).strip(), args[:at]
+            if not repeat["task"] or not args:
+                sys.exit(f"Give the task after --task, and the {'duration' if command == 'every' else 'time'} before it.")
+        if command == "every":
+            parts = DURATION.fullmatch(args[0].lower())
+            seconds = sum(int(n or 0) * unit for n, unit in zip(parts.groups(), (3600, 60, 1))) if parts else 0
+            if not 60 <= seconds <= TIMER_SECONDS:
+                sys.exit(f"{args[0]!r} is not a period Rook can repeat. Use 10m, 1h or 1h30m, from 1m up to 24h.")
+            repeat["rule"], args = f"every {seconds}", args[1:]
+        else:
+            _, clock, args = clock_time(args)
+            days = ""
+            if args[:1] == ["--days"] and len(args) > 1:
+                days = ",".join(day.strip().lower()[:3] for day in args[1].split(",") if day.strip())
+                if not days or any(day not in ("mon", "tue", "wed", "thu", "fri", "sat", "sun") for day in days.split(",")):
+                    sys.exit(f"{args[1]!r} is not a list of weekdays. Use mon,tue,wed,thu,fri, for example.")
+                args = args[2:]
+            repeat["rule"] = f"daily {clock} {days}".strip()
+        repeat["label"] = timer_label(" ".join(args))
+        answer = ask_rook("timer repeat", json.dumps(repeat))
     else:
-        sys.exit("Usage: relay.py timer set DURATION|--at TIME [LABEL] [--task TEXT], timer list, or timer cancel ID|LABEL|all")
+        sys.exit("Usage: relay.py timer set DURATION|--at TIME [LABEL] [--task TEXT], timer every DURATION [LABEL] "
+                 "[--task TEXT], timer daily TIME [--days mon,tue,...] [LABEL] [--task TEXT], timer list, or timer "
+                 "cancel ID|LABEL|all")
     if answer is None:
         sys.exit(f"Rook is not running, so it cannot keep a timer: nothing answers at {INBOX}.")
     if not answer.get("ok"):
@@ -2242,8 +2290,25 @@ def timer_command(argv):
                 + f" goes off at {time_of_day(due)}, in {span(max(0, due - time.time()))}"
                 + (f". Task: {timer['task']}" if timer.get("task") else ""))
 
+    def repeating(repeat):
+        kind, *rest = repeat["rule"].split()
+        when = (f"every {span(int(rest[0]))}" if kind == "every" else
+                f"daily at {rest[0]}" + (f" on {rest[1].replace(',', ', ')}" if len(rest) > 1 else ""))
+        return (f"Recurring timer {repeat['id']}" + (f" ({repeat['label']})" if repeat.get("label") else "")
+                + f" goes off {when}, next at {time_of_day(repeat['next_due'])}"
+                + (f" on {time.strftime('%A', time.localtime(repeat['next_due']))}"
+                   if repeat["next_due"] - time.time() > 20 * 3600 else "")
+                + (f". Task: {repeat['task']}" if repeat.get("task") else ""))
+
     if command == "list":
-        print("\n".join(describe(timer) + "." for timer in answer["timers"]) or "No timers are set.")
+        lines = [describe(timer) + "." for timer in answer["timers"]]
+        lines += [repeating(repeat) + "." for repeat in answer.get("repeats") or ()]
+        print("\n".join(lines) or "No timers are set.")
+    elif "repeat" in answer and command != "cancel":
+        print(f"Set. {repeating(answer['repeat'])}.")
+    elif "repeat" in answer:
+        repeat = answer["repeat"]
+        print(f"Cancelled recurring timer {repeat['id']}" + (f" ({repeat['label']})." if repeat.get("label") else "."))
     elif "cancelled" in answer:
         count = len(answer["cancelled"])
         print(f"Cancelled {words(count)} timer{'s' if count != 1 else ''}." if count else "No timers were set.")
@@ -3867,6 +3932,9 @@ def main():
         return call_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "timer":
         return timer_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "job":
+        import jobs  # Loads only for its own commands.
+        return jobs.command(sys.argv[2:], ask_rook)
     if len(sys.argv) >= 2 and sys.argv[1] == "project":
         return project_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "models":

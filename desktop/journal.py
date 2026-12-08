@@ -265,7 +265,92 @@ LINE_TABLES = (
     "CREATE INDEX IF NOT EXISTS idx_item_turns_turn ON item_turns (turn)",
     "CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, stop_id TEXT, text TEXT NOT NULL, made REAL NOT NULL, "
     "used REAL)",
+    # A recurring timer. rule is "every SECONDS" or "daily HH:MM" with an optional comma list of weekdays, read in the
+    # wall clock of tz. Each occurrence becomes a one-shot timer row, r<id>.<count>, in the transaction that moves
+    # next_due. An older Rook ignores this table, so after a rollback a recurring timer pauses and nothing breaks.
+    """
+    CREATE TABLE IF NOT EXISTS timer_repeats (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL,
+        task TEXT,
+        rule TEXT NOT NULL,
+        tz TEXT NOT NULL DEFAULT '',
+        next_due REAL NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        made REAL NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1
+    )
+    """,
 )
+# One row per receipted job fire: a repeated (job, fire) is dropped. jobs.py writes it with the fire's inbox row.
+JOB_FIRES = ("CREATE TABLE IF NOT EXISTS job_fires (job TEXT NOT NULL, fire TEXT NOT NULL, at REAL NOT NULL, "
+             "PRIMARY KEY (job, fire))")
+LINE_TABLES += (JOB_FIRES,)
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def zone(tz=""):
+    """The time zone named tz, or this machine's own zone, read from TZ or /etc/localtime, for wall-clock rules."""
+    from zoneinfo import ZoneInfo
+    for name in (tz, os.environ.get("TZ", "").lstrip(":")):
+        if name:
+            try:
+                return ZoneInfo(name)
+            except (ValueError, OSError):
+                pass
+    try:
+        with open("/etc/localtime", "rb") as file:
+            return ZoneInfo.from_file(file)
+    except (OSError, ValueError):
+        from datetime import timezone
+        return timezone.utc
+
+
+def zone_name():
+    """The name of this machine's zone, to store with a daily rule, or "" when only the file says it."""
+    name = os.environ.get("TZ", "").lstrip(":")
+    if not name:
+        target = os.path.realpath("/etc/localtime")
+        name = target.split("zoneinfo/", 1)[1] if "zoneinfo/" in target else ""
+    try:
+        zone_ok = bool(name) and zone(name).key == name
+    except AttributeError:
+        zone_ok = False
+    return name if zone_ok else ""
+
+
+def wall_time(day, hour, minute, tz):
+    """The timestamp of HH:MM on a date in tz. A time a clock change skips moves to the next minute that exists. A
+    time that happens twice is its first."""
+    from datetime import datetime, timedelta, timezone
+    naive = datetime(day.year, day.month, day.day, hour, minute)
+    while True:
+        aware = naive.replace(tzinfo=tz)
+        if aware.astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None) == naive:
+            return aware.timestamp()
+        naive += timedelta(minutes=1)
+
+
+def repeat_due(rule, tz, after, last=None):
+    """The first due time of rule later than after. An every rule counts whole periods on from last, its last due
+    time, or from after for a new one. A daily rule finds the next allowed day's wall-clock time."""
+    from datetime import datetime, timedelta
+    kind, *rest = rule.split()
+    if kind == "every":
+        seconds = int(rest[0])
+        if last is None:
+            return after + seconds
+        return last + seconds * (int(max(0.0, after - last) // seconds) + 1)
+    hour, minute = map(int, rest[0].split(":"))
+    days = set(rest[1].split(",")) if len(rest) > 1 else set(WEEKDAYS)
+    zone_now = zone(tz)
+    today = datetime.fromtimestamp(after, zone_now).date()
+    for offset in range(9):
+        day = today + timedelta(days=offset)
+        if WEEKDAYS[day.weekday()] in days and (due := wall_time(day, hour, minute, zone_now)) > after:
+            return due
+    raise ValueError(f"no due time for {rule!r}")
 
 
 @dataclass(frozen=True)
@@ -748,6 +833,57 @@ class Journal:
 
     def mark_timer_call(self, timer_id):
         self.write("UPDATE timers SET called = 1 WHERE id = ?", (str(timer_id),))
+
+    def load_repeats(self):
+        """The active recurring timers, as dicts, by next due time."""
+        return [dict(row) for row in self.read("SELECT * FROM timer_repeats WHERE active = 1 ORDER BY next_due, id")]
+
+    def add_repeat(self, label, kind, task, rule, tz, now=None):
+        """Store a new recurring timer, with its first due time and the next free id r<n>, and return it."""
+        now = time.time() if now is None else now
+        with self.lock, self.transaction():
+            taken = [int(row[0][1:]) for row in self.conn.execute("SELECT id FROM timer_repeats")
+                     if row[0][1:].isdigit()]
+            repeat = {"id": f"r{max(taken, default=0) + 1}", "label": label, "kind": kind, "task": task,
+                      "rule": rule, "tz": tz, "next_due": repeat_due(rule, tz, now), "count": 0, "made": now,
+                      "active": 1}
+            self.conn.execute("INSERT INTO timer_repeats (id, label, kind, task, rule, tz, next_due, count, made, "
+                              "active) VALUES (:id, :label, :kind, :task, :rule, :tz, :next_due, :count, :made, "
+                              ":active)", repeat)
+        return repeat
+
+    def cancel_repeat(self, repeat_id):
+        """Stop a recurring timer. Its occurrences already queued stay. Return whether one was active."""
+        with self.lock:
+            return bool(self.conn.execute("UPDATE timer_repeats SET active = 0 WHERE id = ? AND active = 1",
+                                          (str(repeat_id),)).rowcount)
+
+    def fire_repeat(self, repeat_id, due, now=None):
+        """Queue the occurrence of a recurring timer that came due at due, as a one-shot timer row r<id>.<count>, and
+        move next_due past now, in one transaction. Runs missed while Rook was down make one occurrence. A call for a
+        due time already moved on, such as a retry of a write that landed late, queues nothing again. Return
+        {"repeat": row, "timer": the occurrence's timer or None}, or None when the repeat is gone or stopped."""
+        now = time.time() if now is None else now
+        with self.lock, self.transaction():
+            row = self.conn.execute("SELECT * FROM timer_repeats WHERE id = ? AND active = 1",
+                                    (str(repeat_id),)).fetchone()
+            if row is None:
+                return None
+            if row["next_due"] == due:
+                count = row["count"] + 1
+                timer_id = f"{row['id']}.{count}"
+                rule = row["rule"].split()
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO timers (id, label, due, seconds, clock, kind, task, set_at, called) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    (timer_id, row["label"], due, int(rule[1]) if rule[0] == "every" else None,
+                     rule[1] if rule[0] == "daily" else None, row["kind"], row["task"], row["made"]))
+                self.conn.execute("UPDATE timer_repeats SET next_due = ?, count = ? WHERE id = ?",
+                                  (repeat_due(row["rule"], row["tz"], max(now, due), due), count, row["id"]))
+                row = self.conn.execute("SELECT * FROM timer_repeats WHERE id = ?", (row["id"],)).fetchone()
+            timer = self.conn.execute("SELECT * FROM timers WHERE id = ?",
+                                      (f"{row['id']}.{row['count']}",)).fetchone()
+        return {"repeat": dict(row), "timer": self._timer_row(timer) if timer else None}
 
     def fire_task_timer(self, timer_id, event, text, arrived):
         """Remove a due task timer and insert its kept inbox entry in one transaction. Return the inbox row id. The

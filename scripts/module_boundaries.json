@@ -33,7 +33,8 @@
       "desktop/why.py",
       "desktop/baseline.py",
       "desktop/deploy.py",
-      "desktop/session_record.py"
+      "desktop/session_record.py",
+      "desktop/jobs.py"
     ],
     "platform": [
       "desktop/desk.py"

@@ -12944,6 +12944,75 @@ def check_journal():
         assert all(text.count(part) == 1 for part in told), text
         assert [text.index(part) for part in told] == sorted(text.index(part) for part in told), text
         assert len(text) < 4000, len(text)
+        # Recurring timers keep their wall-clock time across clock changes. 2026-03-08 springs forward and
+        # 2026-11-01 falls back in New York.
+        ny = "America/New_York"
+
+        def at(*parts, fold=0):
+            return datetime(*parts, tzinfo=journal.zone(ny), fold=fold).timestamp()
+        due = journal.repeat_due("daily 09:00", ny, at(2026, 3, 7, 10, 0))
+        assert due == at(2026, 3, 8, 9, 0) and journal.repeat_due("daily 09:00", ny, due) == at(2026, 3, 9, 9, 0)
+        assert due - at(2026, 3, 7, 9, 0) == 23 * 3600, "the day of the change is an hour short, and 9:00 stays 9:00"
+        # A time the change skips goes off at the next minute that exists, once.
+        skipped = journal.repeat_due("daily 02:30", ny, at(2026, 3, 8, 0, 0))
+        assert skipped == at(2026, 3, 8, 3, 0) and journal.repeat_due("daily 02:30", ny, skipped) == at(2026, 3, 9, 2, 30)
+        # A time that happens twice goes off once, at its first.
+        twice = journal.repeat_due("daily 01:30", ny, at(2026, 10, 31, 12, 0))
+        assert twice == at(2026, 11, 1, 1, 30) < at(2026, 11, 1, 1, 30, fold=1)
+        assert journal.repeat_due("daily 01:30", ny, twice + 1) == at(2026, 11, 2, 1, 30)
+        # Weekdays only: from Friday evening the next is Monday. Every: whole periods on from the last due time.
+        assert journal.repeat_due("daily 09:00 mon,tue,wed,thu,fri", ny, at(2026, 12, 4, 18, 0)) == at(2026, 12, 7, 9, 0)
+        assert journal.repeat_due("every 600", "", 1000.0, last=0.0) == 1200.0
+        fresh("repeats")
+        c = await start()
+        brief = c.journal.add_repeat("brief", "task", "Brief me.", "daily 09:00", ny, now=at(2026, 12, 1, 8, 0))
+        assert brief["id"] == "r1" and brief["next_due"] == at(2026, 12, 1, 9, 0)
+        # Down for three days: the missed runs make one occurrence, and the next due time moves past now, in one write.
+        fired = c.journal.fire_repeat("r1", brief["next_due"], at(2026, 12, 4, 10, 0))
+        assert fired["timer"]["id"] == "r1.1" and fired["timer"]["due"] == brief["next_due"], fired
+        assert fired["timer"]["kind"] == "task" and fired["timer"]["clock"] == "09:00", fired
+        assert fired["repeat"]["next_due"] == at(2026, 12, 5, 9, 0) and fired["repeat"]["count"] == 1, fired
+        # The same write again, as a retry of one that landed late: it queues nothing twice.
+        assert c.journal.fire_repeat("r1", brief["next_due"], at(2026, 12, 4, 10, 0)) == fired
+        assert [row["id"] for row in c.journal.read("SELECT id FROM timers WHERE id LIKE 'r1.%'")] == ["r1.1"]
+        assert c.journal.cancel_repeat("r1") and c.journal.fire_repeat("r1", fired["repeat"]["next_due"]) is None
+        # Through Rook: relay.py timer every, its occurrence as a timer once, a retry from stale memory, a restart.
+        answer = c.timer_request("repeat", json.dumps({"rule": "every 600", "label": "stretch"}))
+        assert answer["ok"] and answer["repeat"]["id"] == "r2", answer
+        assert not c.timer_request("repeat", json.dumps({"rule": "every 30"}))["ok"]
+        assert not c.timer_request("repeat", json.dumps({"rule": "daily 25:00"}))["ok"]
+        first = c.repeats[0]["next_due"]
+        c.fire_repeats(first + 1)
+        c.fire_repeats(first + 2)
+        assert [t["id"] for t in c.timers if t["id"].startswith("r2.")] == ["r2.1"] and c.repeats[0]["count"] == 1
+        c.repeats[0].update(next_due=first, count=0)  # As if the write timed out and landed late.
+        c.fire_repeats(first + 3)
+        assert [t["id"] for t in c.timers if t["id"].startswith("r2.")] == ["r2.1"]
+        assert c.repeats[0]["next_due"] == first + 600 and c.repeats[0]["count"] == 1, c.repeats
+        listed = c.timer_request("list", "")
+        assert [r["id"] for r in listed["repeats"]] == ["r2"] and any(t["id"] == "r2.1" for t in listed["timers"])
+        stop(c)
+        c = await start()
+        assert [r["id"] for r in c.repeats] == ["r2"] and any(t["id"] == "r2.1" for t in c.timers), c.timers
+        assert c.timer_request("cancel", "stretch")["repeat"]["id"] == "r2"
+        assert not c.repeats and not c.journal.load_repeats()
+        # The context size as a trigger: nothing without a size set; once when the size passes it, again only after
+        # it dropped below.
+        def statuses():
+            return [item[1] for _, item in c.inbox.entries() if item[0] == "status" and "tokens now" in item[1]]
+        c.context_trigger(900_000)
+        assert not statuses() and relay.settings.context_trigger_in_force({}) is None
+        saved = relay.read_settings()[0]
+        relay.settings.atomic_write_text(relay.settings.CONFIG, json.dumps({**saved, "context_trigger_tokens": 100_000}))
+        for size in (90_000, 120_000, 130_000):
+            c.context_trigger(size)
+        assert statuses() == [f"Your session's context is 120,000 tokens now, past the 100,000 tokens "
+                              f"{relay.settings.render(OWNER)} set as a trigger."], statuses()
+        c.context_trigger(20_000)
+        c.context_trigger(150_000)
+        assert len(statuses()) == 2 and "150,000" in statuses()[1]
+        relay.settings.atomic_write_text(relay.settings.CONFIG, json.dumps(saved))
+        stop(c)
         # The life of mailbox items: filing, single asks, later, the named close tied to a landed send, and starts.
         fresh("item-walk")
         c = await start()
