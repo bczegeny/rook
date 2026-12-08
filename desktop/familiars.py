@@ -1103,6 +1103,21 @@ COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=24.0 * STAGE_WORLD, name_sc
 ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
                grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
                hint=HINT_BOX, rooms=NAME_ROOMS)
+# The main overlay's orbit: a whole flat round about the resting loop, turning left to right in front, its far side
+# passing behind the loop. Its view opens on a ripple (see fold and wave_rows).
+ORRERY = Stage(rx=250.0, ry=66.0, cy=24.0, size=15.0, name_scale=1.0, grain_rad=1.12, trace=TRACE, grains=160,
+               warp=-0.22, box=(370.0, -67.0, 303.0), hint=HINT_BOX)
+HOVER_LIFT = 0.16  # On the orrery a hovered planet rises toward you by this share of its size,
+HOVER_DIM = 0.45  # the others dim by this share, and the orbit eases to a stop while the pointer rests on it.
+
+
+def _dimmed(data, dim):
+    """One planet's rows with every grain's light scaled by dim."""
+    out = list(data)
+    out[2::11] = [v * dim for v in out[2::11]]
+    return out
+
+
 LOOP_BOX = (70.0, 32.0)  # The loop's half extent, grains and all, about its centre.
 HINT_CLEAR, LOOP_CLEAR, EDGE_CLEAR = 16.0, 20.0, 20.0  # The least gap from a seat's boxes to the hint, loop, edges.
 NAME_FLOOR = 120.0  # The least room a name has, in px, wherever it sits.
@@ -1310,7 +1325,7 @@ class Body:
         its seat: nothing travels."""
         st = self.stage
         x, y, z = self.home(now)
-        size = self.size(z)
+        size = self.size(z) * (1.0 + HOVER_LIFT * getattr(self, "lift_k", 0.0))
         if st.box is not None:
             # The orbit gives way at the stage's edge: the planet and its moonlets stay 24 px inside. Its name never
             # pulls it: the name slides inward under it instead (see name_span).
@@ -1413,6 +1428,7 @@ class Familiars:
         self.ring_w = [0.0] * len(stage.rings or ())  # Each ring line's light, eased (see _orbit_at).
         self.landed_t, self.fold = None, None  # When the landed layout last ran (its glide); the fold line.
         self.hovered, self.hover_a = None, 0.0  # The body under the pointer, and its detail line's alpha.
+        self.hover_k = 0.0  # How far the orbit has stopped and the others dimmed for a hovered planet (main orbits).
         self._wraps = (None, {})  # The hovered body's wraps, kept while its texts and the lettering hold (see details).
         self.gid0 = gid0
         self.light = False  # Set for the light theme: ink-gold rows.
@@ -1692,6 +1708,10 @@ class Familiars:
                 ths = sorted(o.theta % TAU for o in old)
                 gaps = [((ths[(i + 1) % len(ths)] - t) % TAU or TAU, t) for i, t in enumerate(ths)]
                 gap, t = max(gaps)
+                if st is ORRERY:  # A newborn takes the widest gap in front, where its birth shows, if one is wide enough.
+                    front = [g for g in sorted(gaps, reverse=True) if g[0] / 2.0 >= max(0.5 * TAU / len(live), need)
+                             and st.at(g[1] + g[0] / 2.0)[2] > 0.3]
+                    gap, t = front[0] if front else (gap, t)
                 if gap / 2.0 >= max(0.5 * TAU / len(live), need):
                     b.theta = b.seat = b.seat_from = t + gap / 2.0
                     b.seat_at = now
@@ -1793,7 +1813,11 @@ class Familiars:
         self.hits = [h for h in self.hits if now < h[1] + SHIMMER_TIME]
         self.ripples = [r for r in self.ripples if now < r[1] + RIPPLE_TIME]
         self.shocks = [at for at in self.shocks if now < at + SHOCK_LINK]
-        self.trace_phase = getattr(self, "trace_phase", 0.0) + ORBIT * dt
+        lifts = self.stage is ORRERY
+        self.hover_k += ((1.0 if lifts and self.hovered in self.bodies else 0.0) - self.hover_k) * (
+            1.0 - math.exp(-dt / 0.3))
+        pace = 1.0 - self.hover_k  # The orbit eases to a stop under the pointer, and on again after.
+        self.trace_phase = getattr(self, "trace_phase", 0.0) + ORBIT * pace * dt
         live = any(b.finish_at is None for b in self.bodies.values())
         self.trace_a = min(1.0, max(0.0, getattr(self, "trace_a", 0.0) + (dt if live else -dt) / 0.8))
         if self.stage.rings:  # Each ring's line eases in or out as it starts or stops holding a seat.
@@ -1827,7 +1851,9 @@ class Familiars:
             b.phase += dt * b.rhythm * b.rate
             if b.rate < MOON_CREEP and self._level(b, now):
                 b.moon_lead += dt * b.rhythm * (MOON_CREEP - b.rate)
-            orbit = ORBIT
+            orbit = ORBIT * pace
+            b.lift_k = getattr(b, "lift_k", 0.0) + ((1.0 if lifts and self.hovered == b.tid else 0.0) - getattr(
+                b, "lift_k", 0.0)) * (1.0 - math.exp(-dt / 0.22))
             k = smoother((now - b.seat_at) / GLIDE)
             b.seat += orbit * dt
             b.seat_from += orbit * dt
@@ -2055,7 +2081,11 @@ class Familiars:
                 self.trace_slot = self.pool.alloc(self.stage.trace)
             chunks.append((self.trace_slot, self._trace_rows(now)))
         for b in self.bodies.values():
-            chunks += self._body_rows(b, now)
+            got = self._body_rows(b, now)
+            dim = 1.0 - HOVER_DIM * self.hover_k if self.hovered != b.tid else 1.0
+            if dim < 1.0:
+                got = [(slot, _dimmed(data, dim)) for slot, data in got]
+            chunks += got
         pieces = []
         for slot, data in chunks:
             if isinstance(slot, int):
@@ -2092,7 +2122,7 @@ class Familiars:
         x, y, z, size = b.place(now)
         mats = b.mats()
         breath = b.breath(now)
-        light = LOOP_REST * self.stage.dim * (1.0 - 0.45 * smooth(b.behind))
+        light = LOOP_REST * self.stage.dim * (1.0 - (0.85 if self.stage is ORRERY else 0.45) * smooth(b.behind))
         if b.finish_at is None:  # The ripple lifts the planets still in orbit, not the one going home.
             light *= (1.0 + self._ripple_lift(x, y, now)) ** SCREEN_GAMMA
             if self.shocks:  # So does the genesis wave as it meets the orbit.
@@ -2368,6 +2398,9 @@ class Familiars:
             reveal = now - b.name_at
             a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a * max(0.0, 1.0 - 2.0 * b.swap)  # Out, then the detail in.
             a *= NAME_LIGHT + (1.0 - NAME_LIGHT) * (self.hover_a if self.hovered == b.tid else 0.0)  # Hovered: full.
+            a *= 1.0 - HOVER_DIM * self.hover_k if self.hovered != b.tid else 1.0
+            if self.stage is ORRERY and self.hovered != b.tid:  # Behind the loop a planet shows no name, unless pointed.
+                a *= smooth((z + 0.25) / 0.4)
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
             k = 1.0 if b.was is None else smooth((now - b.was_at) / 0.4)  # A changed text cross-fades.
@@ -2468,7 +2501,7 @@ class Familiars:
                 del self.landed[fid]
         if self.fold is not None and self.fold.gone is not None and now > self.fold.gone + 0.5:
             self.fold = None
-        if st.box is None or not st.names or st.rings:  # The main overlay draws no landed lines.
+        if st.box is None or not st.names or st.rings or st is ORRERY:  # The main overlay draws no landed lines.
             return []
         self._fold(now)
         hw, top, bottom = st.box
@@ -2551,7 +2584,7 @@ class Familiars:
         """Each stack's room, (x0, y0, x1, y1), held from the start whether or not a line shows, so no seat, name or
         detail line ever depends on how many have landed. Empty on a stage that shows none."""
         st = self.stage
-        if st.box is None or not st.names or st.rings:
+        if st.box is None or not st.names or st.rings or st is ORRERY:
             return ()
         hw, top, bottom = st.box
         boxes = []
@@ -3098,11 +3131,15 @@ def fold(flock, rows, now, k):
     back. Nothing travels from the loop. rows is flock.rows' output, changed in place."""
     if k >= 1.0 or not rows:
         return rows
-    t = k * CONDENSE
+    st = flock.stage
     for b in flock.bodies.values():
         if b.last is None:
             continue
         x, y, _, size, _ = b.last
+        kb = k
+        if st is ORRERY:  # The wave runs out first (see wave_rows); then the planets form, left to right.
+            kb = smooth((k - 0.4 - 0.4 * (0.5 + 0.5 * x / st.rx)) / 0.2)
+        t = kb * CONDENSE
         sets = [(b.slot, b.grains, x, y, size, [g[7] for g in b.grains], CONDENSE, t)]
         if b.old is not None:
             sets.append((b.old[0], b.old[1], x, y, size, [g[7] for g in b.old[1]], CONDENSE, t))
@@ -3200,7 +3237,8 @@ def wave_rows(flock, now, out):
     taken in as it meets it (the line then flashes: see Familiars._shock_lift). A ring stage draws none."""
     st = flock.stage
     live = [at for at in flock.shocks if 0.0 <= now - at < WAVE_TRAVEL + 0.12]
-    if st.rings or not live:
+    opening = st is ORRERY and 0.0 < flock.open_k < 1.0
+    if st.rings or not (live or opening):
         return
     ly, spread, rad = flock.loop_y, getattr(flock, "trace_spread", 1.0), st.grain_rad
     if flock._ring is None or flock._ring[0] != spread:
@@ -3211,6 +3249,14 @@ def wave_rows(flock, now, out):
             nx, ny, _ = st.at(th + 0.02, spread)
             ring.append((ox, oy - ly, z, nx - ox, ny - oy))
         flock._ring = (spread, ring)
+    if opening:  # The view opens (or closes) on a ripple: the orbit's line runs out of the loop to its place.
+        k = flock.open_k
+        s = 0.25 + 0.75 * ease_out(min(1.0, k / 0.55))
+        light = WAVE_LIGHT * LOOP_REST * 0.8 * smooth(k / 0.05) * (1.0 - smooth((k - 0.45) / 0.15))
+        for i, (ox, oy, z, dx, dy) in enumerate(flock._ring[1]):
+            q = (5.0 + 10.0 * s) / (math.hypot(dx, dy) or 1.0)
+            v = light * (0.55 + 0.225 * (1.0 + z)) * (1.0 - 0.4 * (i % 2))
+            out.extend((s * ox, ly + s * oy, v, 0.45 * z, dx * q, dy * q, rad, 0.6, 1.0, 2.0, 1.0))
     for at in live:
         age = now - at
         u = min(1.0, age / WAVE_TRAVEL)

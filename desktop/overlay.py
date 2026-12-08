@@ -5139,14 +5139,32 @@ class FlightsState:
         self.settled = False  # Hidden with nothing left to settle: a hidden step then costs nothing.
         self.measured = False  # Every name measured: unseen, names are measured only once the view first shows.
         self.last = None
+        self.y_anchor, self.y_vel = None, 0.0  # Where the flights draw about the working centre, and its speed (see _ride).
+        self.fan_k = 0.0  # How far a send on the main overlay holds the view (its names give way to the fan's).
         self._geometry = {}
         self._widths = {}  # Ink widths for the model's measures (see width).
 
     # ---- the model ----
+    def _ride(self, scene, now, dt, fan):
+        """Where the flights draw about the working centre: about the resting loop, or about a send's presence. Hidden,
+        they move at once. Shown, the orbit's centre rides the grains' own spring (Scene._move), at their mean pull: when
+        the turn ends it rises with the loop's grains from their mean start, and folds into the loop as they go home."""
+        goal = scene.dispatch_y_offset() if fan else scene.rest_y_offset()
+        if self.staged or self.y_anchor is None or not self.visible():  # The companion stage: always about its loop.
+            self.y_anchor, self.y_vel = goal, 0.0
+            return
+        if not fan and (scene.form != "loop" or now - scene.form_at < 0.15 * scene.delay_scale):
+            return  # The turn goes on, or the grains have not left yet: the orbit folds where it is.
+        w = 8.75 * scene.cohesion * scene.pace  # The mean of Scene.omega's draw.
+        for _ in range(4):
+            h = dt / 4
+            self.y_vel += (w * w * (goal - self.y_anchor) - 1.1 * w * self.y_vel) * h
+            self.y_anchor += self.y_vel * h
+
     def _stage(self, hovered):
         if self.staged:
             return familiars.COMPANION
-        return familiars.ALWAYS if self.view == "always" and not hovered else familiars.OVERLAY
+        return familiars.ALWAYS if self.view == "always" and not hovered else familiars.ORRERY
 
     def _flock(self, stage=None):
         if self.flock is None:
@@ -5301,10 +5319,10 @@ class FlightsState:
 
     @staticmethod
     def _fan_at_loop(scene, now):
-        """A send fan shows at the resting loop's height (as on the companion stage), so a flight may be born from
-        its strand. Where a turn takes the presence down (the main overlay), flights give way to the fan instead."""
-        return (scene.flights_staged and scene.dispatch_active(now)
-                and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0)
+        """A send fan holds the flights, so a flight may be born from its strand: on the companion stage where it
+        shows at the resting loop's height, and on the main overlay always, its orbit coming round the presence."""
+        return scene.dispatch_active(now) and (
+            not scene.flights_staged or abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0)
 
     def _finish(self, fid, now, scene):
         if self.visible():
@@ -5374,12 +5392,15 @@ class FlightsState:
         if staged != self.staged:
             self.staged = staged
             self.hover_on, self.hover_until = False, -math.inf
+            self.y_anchor, self.y_vel, self.fan_k = None, 0.0, 0.0  # The new surface's own place, at once.
             self._rebuild(now, self._stage(False))
         self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
         hovered = self.hover_on or now < self.hover_until
-        want = self._stage(hovered)
+        fan = not staged and self._fan_at_loop(scene, now)  # A send on the main overlay: the orrery comes round it.
+        want = self._stage(hovered or fan)
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
-        out = (staged or hovered or (self.view == "always" and scene.game_origin is None)) and want is self.flock.stage
+        out = (staged or hovered or fan or (self.view == "always" and scene.game_origin is None)
+               ) and want is self.flock.stage
         # Only the GL dust frame draws flights: while Cairo draws the swarm (no GL, a flipbook pack, the reading surface,
         # a flight home after a drag) they ease out and then cost nothing.
         resting = scene.home and scene.form == "loop" and not scene.dispatch_active(now)
@@ -5390,7 +5411,7 @@ class FlightsState:
             (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now))
         if not self.flock.bodies and not (self.staged and self.flock.landed):
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
-        if not give or scene.flights_hidden:
+        if not give or fan or scene.flights_hidden:  # A send's orbit takes no pointer: its names have given way.
             self.hover_on, self.hover_until = False, -math.inf  # Giving way, or hidden: no leave may follow.
             self.flock.hover(None)  # Nor may its body stay hovered once the give-way ends.
 
@@ -5400,6 +5421,8 @@ class FlightsState:
         self.out_p = ease(self.out_p, out, DISPATCH_TRAVEL, DISPATCH_OUT)
         self.give_p = ease(self.give_p, give, REST_IN, REST_OUT)
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
+        self.fan_k += ((1.0 if fan else 0.0) - self.fan_k) * (1.0 - math.exp(-dt / 0.25))
+        self._ride(scene, now, dt, fan)
         self.flock.open_k = self.out
         self._wave(scene, now)
         self._throw(scene, now)
@@ -5437,7 +5460,7 @@ class FlightsState:
                 self._born(f, now, scene)
         self.name_spots(now)
         # Closing (a cleared hover, the grace's end, a give-way) or hiding: no box, at once, while the view eases out.
-        self.boxes = self.body_boxes() if out and give and not scene.flights_hidden else []
+        self.boxes = self.body_boxes() if out and give and not fan and not scene.flights_hidden else []
 
     def gl_rows(self, now, y_off):
         """Every flights grain this frame as the dust engine's rows, about the working centre; [] while hidden."""
@@ -5500,7 +5523,7 @@ class FlightsState:
         """This frame's names, the pointed body's detail line and the stage's landed lines, as the model places them,
         faded in once the view has nearly opened."""
         self.spots = []
-        fade = self.give * _smooth((self.out - 0.7) / 0.3)
+        fade = self.give * _smooth((self.out - 0.7) / 0.3) * (1.0 - self.fan_k)
         if fade <= 0.004:
             return self.spots
         flock, grow = self.flock, self.flock.stage.name_scale
@@ -5769,6 +5792,11 @@ class Scene:
         """Vertical offset (logical px) from working centre to the resting loop anchor (0 when lift <= 0)."""
         return (self.rest_pad - self.lift - ORB / 2) if self.lift > 0 else 0.0
 
+    def flights_y_offset(self):
+        """Where the flights draw about the working centre: about the resting loop, or about a send's presence."""
+        fl = self.flights
+        return fl.y_anchor if fl is not None and fl.y_anchor is not None else self.rest_y_offset()
+
     def dispatch_y_offset(self):
         if self.pack_kind == "flipbook" and pack_player.has_dispatch_bake(self.pack):
             return self.rest_y_offset()
@@ -5792,7 +5820,7 @@ class Scene:
         reveal = self.reveal_gl_rows(t)
         if self.flights is not None:
             try:
-                if flights := self.flights.gl_rows(t, self.rest_y_offset()):
+                if flights := self.flights.gl_rows(t, self.flights_y_offset()):
                     reveal = flights + reveal
             except Exception as error:  # A picture only: a fault turns the flights off, never the overlay.
                 self.flights_fault("draw", error)
@@ -13025,7 +13053,7 @@ class Overlay(Gtk.Application):
         if dispatch is not None:
             dispatch.append_gl_overlay(snap, cx, cy + scene.dispatch_y_offset(), w, scene.last,
                                        scene.monitor_width, scale, PALETTE, is_nova=(scene.pack_kind == "flipbook"))
-        self._append_flight_names(snap, cx, cy + scene.rest_y_offset(), scale)
+        self._append_flight_names(snap, cx, cy + scene.flights_y_offset(), scale)
 
     def _caption_dim(self):
         return max(self.card_mix, _ease_out(self.answer_mix) if self.panel_pos is None else 0.0)
@@ -13388,7 +13416,7 @@ class Overlay(Gtk.Application):
             snap.save()
             snap.translate(Graphene.Point().init(bx, by))
             snap.scale(k, k)
-            self._append_flight_names(snap, centre[0], centre[1] + scene.rest_y_offset(), scale * k)
+            self._append_flight_names(snap, centre[0], centre[1] + scene.flights_y_offset(), scale * k)
             snap.restore()
         hud = self._hud
 
