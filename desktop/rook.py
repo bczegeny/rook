@@ -10135,8 +10135,10 @@ class Companion:
             stamp.setdefault("dark_before", self.dark_ended)  # So a stop that settles it can put dark_ended back.
             self.dark_ended = self.dark_ended or stamp["back"]
             stamp["news"] = [*stamp.get("news", ()), (stamp["back"][1], "back", "", [])]
-        elif stamp and quiet and morning_left:
-            # A morning report that failed (error or PASS) stays owed: retry back after RETRY_SECONDS so news unblocks.
+        elif stamp and morning_left and not stamp.get("morning_retried"):
+            # An unheard morning report (failed, PASSed, or interrupted without back) stays owed: retry after RETRY_SECONDS.
+            stamp["morning_retried"] = True
+            stamp.setdefault("dark_before", self.dark_ended)
             retry_back = stamp.get("back") or (self.started, time.time(), False, True)
             self.dark_ended = self.dark_ended or retry_back
             def retry_morning(entry=(retry_back[1], ("back", ""))):

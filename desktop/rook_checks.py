@@ -5033,6 +5033,17 @@ def check_dark():
                 scheduled[0][1](*scheduled[0][2])
                 assert [entry[1][0] for entry in c.inbox.entries()] == ["back"], c.inbox.entries()
                 c.inbox.take(("back",))
+                # An interrupted post-restart startup turn (back=None, quiet=False) also retries once without freezing news.
+                scheduled.clear()
+                c.dark_ended = None
+                cut_stamp = {"turn": "t-cut", "back": None, "notices": list(owed[3]), "news": []}
+                c.unheard(cut_stamp, quiet=False)
+                c.unheard(cut_stamp, quiet=False)  # Second call on same stamp schedules no duplicate timer.
+                assert len(scheduled) == 1 and scheduled[0][0] == RETRY_SECONDS and cut_stamp.get("dark_before") is None
+                scheduled[0][1](*scheduled[0][2])
+                assert [entry[1][0] for entry in c.inbox.entries()] == ["back"], c.inbox.entries()
+                c.inbox.take(("back",))
+                c.dark_ended = saved_dark_ended
             finally:
                 c.loop.call_later = real_call_later
             # Without a running voice, a non-error morning-report turn shown as text settles morning_ids and releases news.
