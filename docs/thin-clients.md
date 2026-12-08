@@ -101,3 +101,23 @@ The registration lives in the device store, so it survives a restart of Rook. Re
 A client that needs Rook to know something new, such as how to draft and send a chat reply through its `type` ability,
 ships a Rook plugin: a folder with a `plugin.json` and its skills (see `desktop/plugin_loader.py`), installed in
 `~/.config/rook/plugins/<id>/`. Plugins never run code in Rook; the client does the work behind its surface.
+
+## Native phone client inputs (specification)
+
+The browser web app is frozen, and a future native phone client uses the same device protocol (`desktop/server.py`).
+No server code changes here until the native app work starts; push delivery is deferred with it.
+
+- **Share to Rook:** uses the existing `POST /image` per file, then `POST /command` with `kind: "ask"` and the `images`
+  count. A share with no caption sends a default sentence, because `ask` refuses empty text. Images live in memory only,
+  so after a `409` or a Rook restart the client uploads every image for that request again before resending `ask`.
+- **Approve:** uses the existing `card` command with the card id. A stale card answers `409`, and the client shows that
+  the card is gone. A question card can be answered at the desk only, so it exposes no Approve action on the phone.
+- **Reply:** sends a new `ask` command (a new turn). It does not answer an open card.
+- **Idempotent command ids:** the client keeps the same `id` across retries of one action, so Rook admits a repeat once.
+- **Dismiss everywhere:** the stored `card` event with `state: "resolved"` already propagates to every connected client.
+- **Push as a hint:** a push payload holds ids only, never content, because push services are third parties. Before
+  acting, the client fetches the live card over its paired connection. A push token registers under a paired device,
+  lives with that device record, and is deleted when the device is revoked. Push key ownership (decision D11) is decided
+  when native app work begins.
+- **Authentication:** a native client sends the paired device cookie and `Origin` header as a browser does, or the
+  server gains an explicit bearer header when native app work starts.
