@@ -245,6 +245,14 @@ relay.py deploy COMMIT [--timeout SECONDS] [--cold]
                             and restarts Rook as it is, with no rollback. --checkout PATH is for checks.
                             A change to a prompt or plugin file, or --cold, restarts it as relay.py restart
                             --cold does.
+relay.py snapshot FILE [-r RECIPIENT]...
+                            Write Rook's state, settings, memory notes, skills and jobs to FILE, encrypted with
+                            age: to each RECIPIENT, or with a passphrase when none is given. Sign-ins, paired
+                            devices and machine routes are never packed.
+relay.py restore FILE [--include-executable] [--force] [-i IDENTITY]
+                            Put a snapshot back while Rook is stopped. Skills, plugins and job scripts come back
+                            only with --include-executable. Jobs come back paused and overdue timers are dropped.
+                            On the machine that made it, newer state is replaced only with --force.
 relay.py update --check     Print the installed version and the newest one on GitHub. It changes nothing.
 relay.py update [TAG|COMMIT]
                             Update an installed Rook: fetch its source, move the checkout to the newest
@@ -3916,6 +3924,9 @@ def main():
         return restart_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "deploy":
         return deploy_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] in ("snapshot", "restore"):
+        import snapshot  # Loads only for its own command.
+        return snapshot.command(sys.argv[1], sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "needs":
         import restart_needs  # Loads only for its own command.
         try:
