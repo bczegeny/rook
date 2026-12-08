@@ -5161,10 +5161,14 @@ class FlightsState:
             self.y_vel += (w * w * (goal - self.y_anchor) - 1.1 * w * self.y_vel) * h
             self.y_anchor += self.y_vel * h
 
-    def _stage(self, hovered):
+    def _stage(self, hovered, away=False):
+        """The stage to show: the companion's; on the main overlay the orrery round a send's presence away from the top
+        (away), else the crescent while hovered or sending, or the always view's ring seats."""
         if self.staged:
             return familiars.COMPANION
-        return familiars.ALWAYS if self.view == "always" and not hovered else familiars.ORRERY
+        if away:
+            return familiars.ORRERY
+        return familiars.ALWAYS if self.view == "always" and not hovered else familiars.CRESCENT
 
     def _flock(self, stage=None):
         if self.flock is None:
@@ -5351,7 +5355,9 @@ class FlightsState:
         closes VIEW_HOVER_GRACE s later. A click does nothing."""
         hit = None
         if at is not None:
-            hit = next((tid for tid, x, y, w, h in self.boxes if x <= at[0] <= x + w and y <= at[1] <= y + h), None)
+            # Boxes may overlap where an orbit crowds (a crescent's ends): the nearest body under the pointer wins.
+            hit = min(((tid, (x + w / 2 - at[0]) ** 2 + (y + h / 2 - at[1]) ** 2) for tid, x, y, w, h in self.boxes
+                       if x <= at[0] <= x + w and y <= at[1] <= y + h), key=lambda c: c[1], default=(None,))[0]
         on = on_loop or hit is not None
         if self.hover_on and not on:
             self.hover_until = now + VIEW_HOVER_GRACE
@@ -5396,8 +5402,9 @@ class FlightsState:
             self._rebuild(now, self._stage(False))
         self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
         hovered = self.hover_on or now < self.hover_until
-        fan = not staged and self._fan_at_loop(scene, now)  # A send on the main overlay: the orrery comes round it.
-        want = self._stage(hovered or fan)
+        fan = not staged and self._fan_at_loop(scene, now)  # A send on the main overlay: the orbit comes round it,
+        away = fan and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) >= 1.0  # whole where it has the room.
+        want = self._stage(hovered or fan, away)
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
         out = (staged or hovered or fan or (self.view == "always" and scene.game_origin is None)
                ) and want is self.flock.stage

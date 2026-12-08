@@ -633,7 +633,7 @@ def check():
     point(sc, t[0], on_loop=True)
     rows = run_for(1.5)
     assert all(b.name_half > 0.0 for b in fl.flock.bodies.values()), "names measured once the view shows"
-    assert fl.out == 1.0 and fl.flock.stage is fm.ORRERY and rows and fl.spots, "the hover opens the view"
+    assert fl.out == 1.0 and fl.flock.stage is fm.CRESCENT and rows and fl.spots, "the hover opens the view"
     boxes = fl.boxes
     assert len(boxes) == 2
     win = types.SimpleNamespace(get_x=lambda: 0, get_y=lambda: 0, get_width=lambda: ov.WIDTH, get_height=lambda: 370)
@@ -689,7 +689,7 @@ def check():
     assert fl.visible() and fl.flock.stage is fm.ALWAYS and not fl.spots, "always: the relaxed stage, no names"
     point(sc, t[0], on_loop=True)
     run_for(ov.DISPATCH_OUT + ov.DISPATCH_TRAVEL + 0.4)
-    assert fl.flock.stage is fm.ORRERY and fl.out == 1.0 and fl.spots, "a hover opens the full view from the loop"
+    assert fl.flock.stage is fm.CRESCENT and fl.out == 1.0 and fl.spots, "a hover opens the full view from the loop"
     point(sc, t[0])
     run_for(ov.VIEW_HOVER_GRACE + ov.DISPATCH_OUT + ov.DISPATCH_TRAVEL + 0.4)
     assert fl.flock.stage is fm.ALWAYS and fl.visible() and not fl.spots, "and folds back to the relaxed stage"
@@ -863,7 +863,7 @@ def check_answers():
     run(1.0)
     opened(sc, clock, run)  # The hover seats every body afresh on the full stage.
     b = sc.flights.flock.bodies["oak/t0"]
-    assert sc.flights.flock.stage is fm.ORRERY and b.asking_at is not None and b.answered_at is None, "still asking"
+    assert sc.flights.flock.stage is fm.CRESCENT and b.asking_at is not None and b.answered_at is None, "still asking"
     assert sc.flights.flock.bodies["oak/t2"].asking_at is not None, "born asking"
 
 
@@ -1102,7 +1102,8 @@ def check_window_height():
     for _, bx, by, bw, bh in fl.boxes:
         assert -ov.WIDTH / 2 <= bx and bx + bw <= ov.WIDTH / 2 and top <= by and by + bh <= bottom, (by + bh, bottom)
     names = [s for s in fl.spots if s[7] == "name"]
-    front = sum(1 for b in fl.flock.bodies.values() if b.last[2] > -0.1)  # Behind the loop a planet shows no name.
+    front = sum(1 for b in fl.flock.bodies.values()  # Behind the loop, at a crescent's end, or with no room: no name.
+                if b.last[2] > -0.1 and fm.whole(fl.flock.stage, b.theta) > 0.1 and (b.fit is None or b.fit >= fm.NAME_FADE))
     assert 0 < front <= len(names) <= 20, (front, len(names))
     for text, x, y, _a, _t, anchor, grow, kind, cut in names:
         geo = fl.geometry(text, grow, kind)
@@ -1153,7 +1154,7 @@ def check_name_cut():
     long, short = "Installersuitesfromataglesscloneandtheparitygateagainstmains", "Docs refresh"
     feed(sc, {"flights": [dict(flight(0), name=long), dict(flight(1), name=short)]}, clock.t)
     opened(sc, clock, run)
-    in_front(sc, run, (-0.5, 1.25))  # The short name on a higher row, clear of the cut one's row.
+    in_front(sc, run, (-0.3, 1.0))  # The short name on a higher row, clear of the cut one's row.
     run(2.0)
     fl, w, h = sc.flights, ov.WIDTH, LIFT + ov.ORB_H
     spots = {s[0]: s for s in fl.spots if s[7] == "name"}
@@ -1423,7 +1424,8 @@ def hover_survey(n, staged, young=None):
             sx, sy = fl.corner(geo, s[1], s[2], s[5])
             box = (sx + geo[0][0], sy + geo[0][1], sx + geo[0][0] + geo[0][2], sy + geo[0][1] + geo[0][3])
             if s[7] == "name" and s[0] != ov._cased(b.shown, "name"):
-                others.append(box + ("name",))
+                cut = box[0] + s[8] if s[8] is not None else box[2]  # A cut name draws only to its cut.
+                others.append((box[0], box[1], min(box[2], cut), box[3], "name"))
             elif s in labels:
                 assert -hw <= box[0] and box[2] <= hw and y0 <= box[1] and box[3] <= y1, ("inside the window", tid, s[0],
                                                                                          box, (hw, y0, y1))
@@ -1484,6 +1486,7 @@ def check_theme_wraps():
                 run(2.0)  # Born and seated.
             if not staged and not sc.flights.hover_on:
                 opened(sc, clock, run)
+                in_front(sc, run)
             point(sc, clock.t, tid=flight(0)["id"])
             run(0.8)
             flock = sc.flights.flock
@@ -1773,12 +1776,14 @@ def check_faults():
 
 
 def in_front(sc, run, angles=None):
-    """Behind the loop a planet on the orrery shows no name: a case about names turns every planet to the front, or to
-    these angles."""
+    """Behind the loop on the orrery, or at a crescent's ends, a planet shows no name: a case about names turns every
+    planet to the front, or to these angles of the drawn orbit (0 straight below the loop)."""
     flock = sc.flights.flock
-    if flock.stage is fm.ORRERY:
+    st = flock.stage
+    if st in fm.MAIN_ORBITS:
         for i, b in enumerate(flock.bodies.values()):
-            b.theta = b.seat = b.seat_from = angles[i] if angles else -1.0 + 2.0 * (i + 0.5) / len(flock.bodies)
+            th = angles[i] if angles else -1.0 + 2.0 * (i + 0.5) / len(flock.bodies)
+            b.theta = b.seat = b.seat_from = 0.5 * fm.math.sin(th) / fm.math.sin(st.arc) * fm.TAU if st.arc else th
         run(1.0)
 
 
