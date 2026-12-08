@@ -2262,11 +2262,15 @@ def timer_command(argv):
         else:
             _, clock, args = clock_time(args)
             days = ""
-            if args[:1] == ["--days"] and len(args) > 1:
-                days = ",".join(day.strip().lower()[:3] for day in args[1].split(",") if day.strip())
+            if "--days" in args:
+                at = args.index("--days")
+                if at + 1 >= len(args):
+                    sys.exit("Give a list of weekdays after --days, such as mon,tue,wed,thu,fri.")
+                raw_days = args[at + 1]
+                days = ",".join(day.strip().lower()[:3] for day in raw_days.split(",") if day.strip())
                 if not days or any(day not in ("mon", "tue", "wed", "thu", "fri", "sat", "sun") for day in days.split(",")):
-                    sys.exit(f"{args[1]!r} is not a list of weekdays. Use mon,tue,wed,thu,fri, for example.")
-                args = args[2:]
+                    sys.exit(f"{raw_days!r} is not a list of weekdays. Use mon,tue,wed,thu,fri, for example.")
+                args = args[:at] + args[at + 2:]
             repeat["rule"] = f"daily {clock} {days}".strip()
         repeat["label"] = timer_label(" ".join(args))
         answer = ask_rook("timer repeat", json.dumps(repeat))

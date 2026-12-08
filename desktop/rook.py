@@ -3167,6 +3167,7 @@ class Companion:
         self.inbox = (Inbox(STATE / "inbox.json", run_write=self.store_write,
                             run_write_async=self.store_write_async, initial=initial_inbox)
                       if self.journal else Inbox(STATE / "inbox.json"))
+        self.loaded_job_rows = {row["id"] for row in (initial_inbox or ()) if row.get("event") == "job"}
         self.delivering = False  # Whether delivery has taken a turn from the inbox and not handed it over yet.
         self.talking = lambda: bool(self.recording_task and not self.recording_task.done())
         self.game = None  # World of Warcraft mode, only with --wow.
@@ -4259,8 +4260,10 @@ class Companion:
         """Queue one status item when the session's context passes the size the owner set, context_trigger_tokens.
         It is told again only after the size drops below, such as in a fresh session. No size is set by default."""
         limit = relay.settings.context_trigger_in_force(relay.read_settings()[0])
-        if not limit or size is None or size < limit:
+        if not limit or (size is not None and size < limit):
             self.context_told = False
+            return
+        if size is None:
             return
         if not self.context_told:
             self.context_told = True
@@ -5247,6 +5250,7 @@ class Companion:
             self.journal_write("clear_wait")
             self.log("agent_closed", turn=self.latest_turn)
             self.session = str(uuid4())
+            self.context_told = False
             if warming and self.resuming:  # The resume failed: start a fresh cold session on this agent once.
                 self.resuming = False
                 self.log("resume_failed", agent=self.agent_name,
@@ -7189,9 +7193,10 @@ class Companion:
                     "repeats": [dict(repeat) for repeat in self.repeats]}
         if command == "repeat":
             return self.repeat_request(body)
-        if command == "cancel" and (repeat := self.cancel_repeat(body)):
-            return repeat
         if command == "cancel" and body.casefold() == "all":
+            repeat_cancelled = self.cancel_repeat("all")
+            if isinstance(repeat_cancelled, dict) and not repeat_cancelled.get("ok"):
+                return repeat_cancelled
             cancelled, self.timers = self.timers, []
             if self.journal:  # Only these timers: a retry under a lock must never take one set after it.
                 self.store_write("delete_timers", [timer["id"] for timer in cancelled], retry=True)
@@ -7209,7 +7214,11 @@ class Companion:
             self.clear_held_notice("call_timers")
             for timer in cancelled:
                 self.log("timer_cancelled", **{k: v for k, v in timer.items() if not k.startswith("_")})
+            if isinstance(repeat_cancelled, dict):
+                cancelled = cancelled + list(repeat_cancelled.get("cancelled") or ())
             return {"ok": True, "cancelled": cancelled}
+        if command == "cancel" and (repeat := self.cancel_repeat(body)):
+            return repeat
         if command == "cancel":
             held_inbox = self._held_inbox_timers()
             found = [(False, timer) for timer in self.timers
@@ -7268,12 +7277,16 @@ class Companion:
         """relay.py job told Rook of a change: queue each job item its fire committed to the record, then start and
         stop the jobs as their records say."""
         if self.journal:
+            if not isinstance(getattr(self, "loaded_job_rows", None), set):
+                self.loaded_job_rows = set()
             rows = await self.store_write_async("load_inbox")
-            # A kept entry whose write landed late may not know its row's id yet: its time and text name it too.
+            # Track loaded job row ids across deliveries so a stale snapshot never re-queues a delivered fire.
             known = {entry.get("id") for entry in self.inbox.kept} | {
                 (entry["arrived"], entry["text"]) for entry in self.inbox.kept}
             for row in rows if isinstance(rows, list) else ():
-                if row["event"] == "job" and row["id"] not in known and (row["arrived"], row["text"]) not in known:
+                if (row["event"] == "job" and row["id"] not in self.loaded_job_rows
+                        and row["id"] not in known and (row["arrived"], row["text"]) not in known):
+                    self.loaded_job_rows.add(row["id"])
                     self.inbox.put_from_db(row["arrived"], ("job", row["text"]), row["id"])
         if self.job_runner:
             await self.job_runner.sync()
@@ -7319,7 +7332,7 @@ class Companion:
                 return {"ok": False, "error": "Rook's record did not take the change. Try again."}
             self.repeats.remove(repeat)
             self.log("timer_repeat_cancelled", repeat=repeat["id"])
-        return None if body.casefold() == "all" else {"ok": True, "repeat": found[0]}
+        return {"ok": True, "cancelled": found} if body.casefold() == "all" else {"ok": True, "repeat": found[0]}
 
     def gone_dark(self):
         """Whether Rook is dark, not only holding updates: the swarm hides at rest, and nothing is captured."""

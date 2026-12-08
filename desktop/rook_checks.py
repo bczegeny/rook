@@ -12996,15 +12996,30 @@ def check_journal():
         assert [r["id"] for r in c.repeats] == ["r2"] and any(t["id"] == "r2.1" for t in c.timers), c.timers
         assert c.timer_request("cancel", "stretch")["repeat"]["id"] == "r2"
         assert not c.repeats and not c.journal.load_repeats()
+        # Cancelling all includes recurring timers even when no one-shot timers exist.
+        assert c.timer_request("repeat", json.dumps({"rule": "every 600", "label": "blink"}))["ok"]
+        c.timers.clear()
+        cancelled_all = c.timer_request("cancel", "all")
+        assert cancelled_all["ok"] and len(cancelled_all["cancelled"]) == 1 and not c.repeats, cancelled_all
+        # jobs_sync never re-queues a job row after submit() has already delivered and forgotten it.
+        while not c.inbox.empty():
+            c.inbox.get_nowait()
+        c.journal.add_inbox("job", "Build green.", time.time())
+        await c.jobs_sync()
+        arrived, job_item = c.inbox.get_nowait()
+        assert job_item == ("job", "Build green."), job_item
+        c.inbox.forget([(arrived, "job", "Build green.")], persist=False)
+        await c.jobs_sync()
+        assert not any(item[0] == "job" for _, item in c.inbox.entries())
         # The context size as a trigger: nothing without a size set; once when the size passes it, again only after
-        # it dropped below.
+        # it dropped below; a turn with context_size=None does not re-arm it.
         def statuses():
             return [item[1] for _, item in c.inbox.entries() if item[0] == "status" and "tokens now" in item[1]]
         c.context_trigger(900_000)
         assert not statuses() and relay.settings.context_trigger_in_force({}) is None
         saved = relay.read_settings()[0]
         relay.settings.atomic_write_text(relay.settings.CONFIG, json.dumps({**saved, "context_trigger_tokens": 100_000}))
-        for size in (90_000, 120_000, 130_000):
+        for size in (90_000, 120_000, None, 130_000):
             c.context_trigger(size)
         assert statuses() == [f"Your session's context is 120,000 tokens now, past the 100,000 tokens "
                               f"{relay.settings.render(OWNER)} set as a trigger."], statuses()
