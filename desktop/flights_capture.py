@@ -633,7 +633,7 @@ def check():
     point(sc, t[0], on_loop=True)
     rows = run_for(1.5)
     assert all(b.name_half > 0.0 for b in fl.flock.bodies.values()), "names measured once the view shows"
-    assert fl.out == 1.0 and fl.flock.stage is fm.OVERLAY and rows and fl.spots, "the hover opens the view"
+    assert fl.out == 1.0 and fl.flock.stage is fm.ORRERY and rows and fl.spots, "the hover opens the view"
     boxes = fl.boxes
     assert len(boxes) == 2
     win = types.SimpleNamespace(get_x=lambda: 0, get_y=lambda: 0, get_width=lambda: ov.WIDTH, get_height=lambda: 370)
@@ -689,7 +689,7 @@ def check():
     assert fl.visible() and fl.flock.stage is fm.ALWAYS and not fl.spots, "always: the relaxed stage, no names"
     point(sc, t[0], on_loop=True)
     run_for(ov.DISPATCH_OUT + ov.DISPATCH_TRAVEL + 0.4)
-    assert fl.flock.stage is fm.OVERLAY and fl.out == 1.0 and fl.spots, "a hover opens the full view from the loop"
+    assert fl.flock.stage is fm.ORRERY and fl.out == 1.0 and fl.spots, "a hover opens the full view from the loop"
     point(sc, t[0])
     run_for(ov.VIEW_HOVER_GRACE + ov.DISPATCH_OUT + ov.DISPATCH_TRAVEL + 0.4)
     assert fl.flock.stage is fm.ALWAYS and fl.visible() and not fl.spots, "and folds back to the relaxed stage"
@@ -863,7 +863,7 @@ def check_answers():
     run(1.0)
     opened(sc, clock, run)  # The hover seats every body afresh on the full stage.
     b = sc.flights.flock.bodies["oak/t0"]
-    assert sc.flights.flock.stage is fm.OVERLAY and b.asking_at is not None and b.answered_at is None, "still asking"
+    assert sc.flights.flock.stage is fm.ORRERY and b.asking_at is not None and b.answered_at is None, "still asking"
     assert sc.flights.flock.bodies["oak/t2"].asking_at is not None, "born asking"
 
 
@@ -877,6 +877,7 @@ def check_long_name():
             sc, clock, run = live(ids=(), staged=staged)
             feed(sc, {"flights": [dict(flight(0), name=text), flight(1)]}, clock.t)
             opened(sc, clock, run)
+            in_front(sc, run)
             fl = sc.flights
             hw = fl.flock.stage.box[0]
             b = fl.flock.bodies["oak/t0"]
@@ -1089,19 +1090,20 @@ def check_stage_foot():
 
 
 def check_window_height():
-    """At 20 threads with the view open, the main overlay's drawing area grows downward until every body's box and
-    name sits inside it; once the view closes, the area and the input region are today's again."""
+    """At 20 threads with the view open, every body's box and name sits inside the main overlay's drawing area, which
+    grows downward if it must; once the view closes, the area and the input region are today's again."""
     sc, clock, run = live(range(20))
     opened(sc, clock, run)
     run(2.0)
     fl = sc.flights
     extra = fl.extra_height()
     top, bottom = -sc.rest_pad, sc.lift + ov.ORB_H + extra - sc.rest_pad  # The drawn area, loop-relative.
-    assert extra > 0 and len(fl.boxes) == 20, (extra, len(fl.boxes))
+    assert extra >= 0 and len(fl.boxes) == 20, (extra, len(fl.boxes))
     for _, bx, by, bw, bh in fl.boxes:
         assert -ov.WIDTH / 2 <= bx and bx + bw <= ov.WIDTH / 2 and top <= by and by + bh <= bottom, (by + bh, bottom)
     names = [s for s in fl.spots if s[7] == "name"]
-    assert len(names) == 20, len(names)
+    front = sum(1 for b in fl.flock.bodies.values() if b.last[2] > -0.1)  # Behind the loop a planet shows no name.
+    assert 0 < front <= len(names) <= 20, (front, len(names))
     for text, x, y, _a, _t, anchor, grow, kind, cut in names:
         geo = fl.geometry(text, grow, kind)
         sx, sy = fl.corner(geo, x, y, anchor)
@@ -1151,6 +1153,7 @@ def check_name_cut():
     long, short = "Installersuitesfromataglesscloneandtheparitygateagainstmains", "Docs refresh"
     feed(sc, {"flights": [dict(flight(0), name=long), dict(flight(1), name=short)]}, clock.t)
     opened(sc, clock, run)
+    in_front(sc, run, (-0.5, 1.25))  # The short name on a higher row, clear of the cut one's row.
     run(2.0)
     fl, w, h = sc.flights, ov.WIDTH, LIFT + ov.ORB_H
     spots = {s[0]: s for s in fl.spots if s[7] == "name"}
@@ -1232,6 +1235,7 @@ def check_name_cut():
     names = [s[0] for s in fl.spots if s[7] == "name"]
     assert cut_spot[0] not in names and ov._cased(b.shown, "name") in names, ("the new text alone", names)
     word_spot = next(s for s in fl.spots if s[0] == ov._cased(b.shown, "name"))
+    foot = b.last[1] + b.low  # Where its name hangs from: on the orrery a hovered planet lifts, and its foot drops.
     # Hovered, that name goes out and its detail, which starts with the whole name, takes its place: drawn once.
     point(sc, clock.t, tid=flight(0)["id"])
     run(0.6)
@@ -1239,7 +1243,8 @@ def check_name_cut():
     assert not [s for s in fl.spots if s[7] == "name" and s[0] == word_spot[0]], "the shortened name is not drawn"
     assert " ".join(s[0] for s in labels).startswith(ov._cased(words, "label")), "the detail starts with the whole name"
     top = [fl.corner(fl.geometry(s[0], s[6], s[7]), s[1], s[2], s[5])[1] for s in (labels[0], word_spot)]
-    assert abs(top[0] - top[1]) < 2.0 and ov._cased(short, "name") in [s[0] for s in fl.spots], "in its place"
+    shift = b.last[1] + b.low - foot
+    assert abs(top[0] - top[1] - shift) < 2.0 and ov._cased(short, "name") in [s[0] for s in fl.spots], "in its place"
 
 
 def check_early_landing():
@@ -1258,7 +1263,7 @@ def check_early_landing():
 
 
 def check_give_way():
-    """Flights give way to the answer panel, and on the main overlay to a send fan, even one from a quiet turn."""
+    """Flights give way to the answer panel; on the main overlay a send fan holds the orrery, even one from a quiet turn."""
     sc, clock, run = live()
     opened(sc, clock, run)
     sc.flights_panel = True
@@ -1270,7 +1275,7 @@ def check_give_way():
     feed(sc, {"state": "thinking"}, clock.t)  # A send as the turn starts: the fan anchors at the resting loop's height.
     feed(sc, {"send": [{"id": "k0", "name": NAMES[0], "flight": "oak/t0", "outcome": "pending"}]}, clock.t)
     run(1.0)
-    assert sc.dispatch.rest_anchor and sc.dispatch_active(clock.t) and not sc.flights.visible(), "a send fan"
+    assert sc.dispatch.rest_anchor and sc.dispatch_active(clock.t) and sc.flights.visible(), "a send fan"
     # The companion stage keeps its planets through a turn, but gives way to a diagram, and to a card or the stage's
     # own panel (Overlay._tick sets flights_panel for those).
     sc, clock, run = live(staged=True)
@@ -1449,7 +1454,7 @@ def check_hover_survey():
     least as many as today show their whole name (the rest keep their name lit), every detail line stays inside the
     window, and none comes within 5 px of another body, any young, a name, the loop, the hint or a landed column."""
     # Some have no honest room (see details).
-    whole = {False: {3: 3, 6: 6, 10: 7, 15: 10}, True: {3: 3, 6: 6, 10: 9}}
+    whole = {False: {3: 3, 6: 6, 10: 7, 15: 6}, True: {3: 3, 6: 6, 10: 9}}  # The main overlay's orrery at 15: 6.
     for staged in (False, True):
         # At 15 the main window has grown. The named check samples one count a surface (the core hovers the stage at
         # 6); the sweep, all.
@@ -1697,7 +1702,7 @@ def check_pulses():
 
 def check_form_shimmer():
     """A report during a send or while Rook speaks brightens that form's own grains, moves none, and draws no loop and
-    no pulse: the flights give way to the turn. Each frame's targets are taken again with no hit live, as the
+    no pulse while Rook speaks: the flights give way to the turn, but a send holds the orrery round it. Each frame's targets are taken again with no hit live, as the
     reference."""
     send = [{"state": "thinking"}, {"activity": "t3_thread_send"},
             {"send": [{"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}]}]
@@ -1707,12 +1712,12 @@ def check_form_shimmer():
             feed(sc, m, clock.t)
         run(1.5)
         flock = sc.flights.flock
-        assert sc.form != "loop" and not sc.flights.visible(), msgs[0]
+        assert sc.form != "loop" and sc.flights.visible() == (msgs is send), msgs[0]
         feed(sc, pulse(0, "in"), clock.t)
         hit, brighter = flock.hits[0][1], 0
         while clock.t < hit + 0.6:
             run(1 / FPS)
-            assert sc.flights.gl_rows(clock.t, 0.0) == [], "no ghost loop and no pulse"
+            assert msgs is send or sc.flights.gl_rows(clock.t, 0.0) == [], "no ghost loop and no pulse"
             tx, ty, tb = sc._targets(sc.form, clock.t)
             assert all(abs(tb[i] - g[2]) < 1e-9 for i, g in goals(sc).items()), "the frame drew these targets"
             hits, flock.hits = flock.hits, []
@@ -1765,6 +1770,16 @@ def check_faults():
     assert sc.flights is None and run(0.1) == [], "the names: contained"
     feed(sc, {"flights": roster([0, 1])}, clock.t)
     assert sc.flights is None, "flights stay off after a fault until the overlay restarts"
+
+
+def in_front(sc, run, angles=None):
+    """Behind the loop a planet on the orrery shows no name: a case about names turns every planet to the front, or to
+    these angles."""
+    flock = sc.flights.flock
+    if flock.stage is fm.ORRERY:
+        for i, b in enumerate(flock.bodies.values()):
+            b.theta = b.seat = b.seat_from = angles[i] if angles else -1.0 + 2.0 * (i + 0.5) / len(flock.bodies)
+        run(1.0)
 
 
 def opened(sc, clock, run):
