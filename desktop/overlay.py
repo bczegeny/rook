@@ -5288,7 +5288,7 @@ class FlightsState:
         shift = scene.dispatch_y_offset() - scene.rest_y_offset()
         for row in ds.rows:
             b = self.flock.bodies.get(row.get("flight")) if row.get("flight") else None
-            if b is None or b.last is None or b.bang_at is not None or row.get("poured") is not None or (
+            if b is None or b.last is None or (b.bang_at is not None and now < b.bang_at + familiars.BANG) or row.get("poured") is not None or (
                     b.finish_at is not None and "aim" not in row):
                 continue  # Not a planet in flight when its strand left: the strand keeps its name.
             x, y, _, size, _ = b.last
@@ -5399,8 +5399,11 @@ class FlightsState:
         self.give_p = ease(self.give_p, give, REST_IN, REST_OUT)
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
         self.flock.open_k = self.out
-        if scene.form == "send_genesis" and scene.send_burst >= 1.0 and scene.dispatch is not None:
+        if (scene.form == "send_genesis" and scene.send_burst >= 1.0 and scene.dispatch is not None
+                and self._fan_at_loop(scene, now)):
             self.flock.shock(scene.send_clock(now)[0])  # The loop bursts for a new thread: its wave runs out.
+        elif self.flock.shocks and self.flock.shocks[-1] > now:  # A send torn down before its burst: no wave.
+            self.flock.shocks = [s for s in self.flock.shocks if s <= now]
         if want is not self.flock.stage and not self.visible():
             self._rebuild(now, want)
         if not self.visible():
@@ -6340,11 +6343,18 @@ class Scene:
                 if not outcome_only:
                     # The strands wait for the send form to assemble; Nova's baked fan keeps its own timing.
                     lead = DISPATCH_FORM
+                    riding = self.form == "send_genesis" and now < self.form_at + devs_pack.SEND_FIRE
                     if not (self.pack_kind == "flipbook" and pack_player.has_dispatch_bake(self.pack)):
+                        if self.form == "send_genesis" and not riding:
+                            # A send after the genesis burst: the loop closes and fires again for it, from the loop.
+                            self.prev, self.prev_at, self.form_at = self.form, self.form_at, now
                         start = self.form_at if self.form in devs_pack.SEND_FORMS else now
                         lead = max(DISPATCH_FORM, start + devs_pack.SEND_FIRE - now)
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
+                    if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
+                        new = 1.0 if self._send_new() else 0.0
+                        self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
         if msg.get("flights_view") in FLIGHT_VIEWS:
             self.flights_view = msg["flights_view"]
             if self.flights_view == "off":
@@ -6670,8 +6680,6 @@ class Scene:
                     # became the old form: most grains still hold the one before it, so it stays the old form.
                     self.prev, self.prev_at = self.form, self.form_at
                 self.form, self.form_at = form, now
-                if form == "send_genesis":
-                    self.send_burst = 1.0 if self._send_new() else 0.0
                 self.form_start = self._start_places(form, now)
                 # Every form takes the scenes' small arrival burst: a full one shakes the grains at their springs' pace
                 # into a cloud. Only the card's fast flights keep the full burst.
