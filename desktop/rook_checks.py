@@ -17508,7 +17508,7 @@ def check_media():
                 media._desk.set_sink_input_volume = ramp_set
                 media._desk.microphone_busy = lambda timeout=0.4: []
                 try:
-                    ramp_ducker = media.Ducker(scratch / "ramp-duck.json", step_seconds=0)
+                    ramp_ducker = media.Ducker(scratch / "ramp-duck.json", step_seconds=0, ratio=0.25)
                     fail_set[0] = 4  # Down: steps 1 to 3 land, the last one fails.
                     assert ramp_ducker.duck(state=ramp_state) and ramp_vols[902] == [17500], ramp_vols
                     fail_set[0] = None

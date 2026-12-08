@@ -14,7 +14,7 @@ import desk as _desk
 
 # Music ducks smoothly to this fraction of its original PipeWire stream volume while Rook speaks
 # and through any follow-up listening window, then returns to the exact original integer values.
-DUCK_RATIO = 0.25
+DUCK_RATIO = 0.5
 DUCK_STEPS = 4
 DUCK_STEP_SECONDS = 0.03
 # PulseAudio/PipeWire raw norm volume is 65536 (100%). Allow ~2% float rounding tolerance when checking
@@ -636,7 +636,7 @@ def audible_streams(timeout=0.4):
     """Names of other programs' streams that make sound now, which a listen window would record from the speakers.
 
     A stream counts when it could be ducked (uncorked, unmuted, not Rook's own pw-play voice, not a system
-    filter) and its loudest channel is above AUDIBLE_FLOOR, so music ducked to 25 percent still counts. A
+    filter) and its loudest channel is above AUDIBLE_FLOOR, so music ducked to half still counts. A
     stream whose MPRIS players are all paused or stopped counts as silent, such as a video Rook paused. A fixed
     stream (a Mac app with no volume of its own) has no such player, so a paused player never silences it. A
     failed stream list counts as silence, as before this check.
