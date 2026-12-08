@@ -15,8 +15,10 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
   questions about the work from it, and speaks only a short version.
   For a long result, pass it on stdin to skip shell quoting: `relay.py tell - <<'EOF'`.
 - When Rook's code changed, first find out what putting it live takes: `relay.py needs <the commit Rook started from>
-  <the commit going live>`. It prints one line, with the reason: nothing, reload overlay, or restart.
+  <the commit going live>`. It prints one line, with the reason: nothing, note, reload overlay, or restart.
   - Nothing: move the live checkout, then tell Rook as above.
+  - Note: move the live checkout, then tell Rook as above. Rook's next request carries a note about each changed
+    skill or file.
   - Reload overlay: move the live checkout, run `relay.py reload overlay`, then tell Rook as above.
   - Restart: leave Rook a restart note, `relay.py note "<the result, as in a tell>"`, move the live
     checkout, then run `relay.py restart`. Rook reports the note when it is back. The restart waits for a quiet moment

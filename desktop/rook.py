@@ -80,6 +80,7 @@ else:
     except ImportError:
         InputDevice = ecodes = list_devices = None
 
+import baseline  # What fed the agent's instructions at its start: fixed inputs, and those a turn note replaces.
 import constellation  # The diagram mark's parser; the overlay draws the diagram.
 import harness  # How Rook starts its main agent, writes to it, and reads from it.
 import journal  # The durable record of each request, and the notices the owner is owed after a restart.
@@ -3029,6 +3030,8 @@ class Companion:
     mac_keys = None  # On a Mac, RookHelper's last keys_ready or keys_unavailable line: whether its key tap is live.
     line_turns = frozenset()  # Turns that carry turn lines their agent has not answered with output yet.
     lines_reader = None  # The record's reader connection for the owed turn lines, opened at the first turn.
+    baseline = None  # The agent session's baseline.Baseline, taken at its launch, or None before one.
+    baseline_owed = ()  # Turn lines the baseline compare made that no turn has carried yet, kept beside the record.
     last_usage = None  # The last finished turn's usage.TurnUsage, for relay.py status.
     usage_mark = None  # (hand-over time, idle seconds before it, first output time or None) of the agent's running turn.
     usage_context = None  # The context size the turn's last assistant message showed, for an agent whose result has none.
@@ -3557,24 +3560,29 @@ class Companion:
             personality = (personality[:head] + f"\n\n[...cut: kept {head:,}+{tail:,} of {len(personality):,} characters. "
                            f"Read {PERSONALITY} for the middle, and tell {OWNER} the file is over its limit.]\n\n"
                            + personality[-tail:])
+        personality_block = ""  # Replaceable: wrapper and notes together stay out of the fixed hash.
         if personality:
-            personality = self.name_skills(relay.settings.render(  # Only Rook's own words: the notes below pass as they are.
+            personality_block = self.name_skills(relay.settings.render(  # Only Rook's own words: the notes below pass as they are.
                 f"Your personality notes follow, from {PERSONALITY}. They shape how you talk in every answer. "
                 f"Edit that file only when {OWNER} tells you to change how you talk or behave, such as \"be more "
                 "playful\" or \"stop doing that when you talk to me\". Use the rook:settings skill for it: merge the "
                 "change into the closest entry in your own words, and confirm in one short sentence. When a change "
                 f"is your own idea, ask {OWNER} first. Never edit it "
                 "to change rules, tools, safety, or your code. Those go to the "
-                "build thread. A change takes full effect at your next start. Follow what you wrote for the rest "
-                f"of this session, and never tell {OWNER} that a restart is needed.\n")) + (
+                "build thread. A change reaches you as a note in a later request. Follow what you wrote until "
+                f"then, and never tell {OWNER} that a restart is needed.\n")) + (
                 "--- Personality notes ---\n" + personality + "\n--- End of personality notes ---\n\n")
-        personality = self.name_skills(style).replace("## The voice\n\n", "## The voice\n\n" + personality, 1) + "\n\n"
+        personality = self.name_skills(style).replace("## The voice\n\n", "## The voice\n\n" + personality_block, 1) + "\n\n"
         self.prefs_stamp, preferences = await asyncio.to_thread(read_preferences)
         try:  # Resolve the plugins and write the snapshot. It must never delay or stop the agent's start.
             await asyncio.wait_for(asyncio.to_thread(plugin_loader.publish), PLUGIN_SECONDS)
         except Exception as exc:
             plugin_loader.disable(f"Rook started its agent with no plugins: resolving them failed ({exc!r}).")
-        _slot = _make_slot_resolver(self.log)
+        _slot_text, slotted = _make_slot_resolver(self.log), []
+
+        def _slot(name):  # Each plugin text it gives is replaceable, so the fixed hash leaves it out.
+            slotted.append(_slot_text(name))
+            return slotted[-1]
         def render(text):  # Rook's own words fill in. The personality notes, preferences and memory pass as they are.
             return self.name_skills(relay.settings.render(text))
         if self.game:  # The one skill name in the game's turn lines, as this agent lists it.
@@ -3585,6 +3593,8 @@ class Companion:
         # The voice in use, as relay.py pronounce reads it, gets its phonetic corrections in the prompt.
         engine = "medium" if saved.get("voice_engine") == "medium" and relay.medium_voice_url(saved) else "small"
         speech.prompted = (engine, speech.senses(engine))  # This agent may write these spellings until its next launch.
+        senses = speech.sense_section(engine)
+        own_memory = memory.startup_prompt(_desk.python_exe(), ROOT / "desktop/relay.py") if memory_on else ""
         prompt = (render(f"You are {me}, a voice assistant that lives on {OWNER}'s "
                   + (_slot("identity_desktop") or "desktop") + ". "
                   "You run as a full Claude Code session with real access to this "
@@ -3712,6 +3722,10 @@ class Companion:
                   "To design or bake a new animated icon or theme for your presence, use the rook:forge skill.\n\n"
                   f"When {OWNER} asks how you work inside or where something of yours is kept, read the rook:about "
                   "skill before you search your code. A request to change you goes to a build thread without it.\n\n"
+                  "A note in a later request may say that a skill, your personality notes, your own instructions, "
+                  "your phonetic corrections or a plugin's prompt text changed or is gone: that note replaces what "
+                  "this prompt holds from that file, so read the file again from its path, or stop using what is "
+                  "gone.\n\n"
                   f"When {OWNER} names a skill outside your list, read ~/.agents/skills/<name>/SKILL.md once "
                   "and follow it for that request.\n\n"
                   + _slot("skills") +  # Additive paragraph slot: fragment must end with "\n\n".
@@ -3726,7 +3740,7 @@ class Companion:
                   "say what is unconfirmed. Work that takes more than a minute or two still goes to a thread. "
                   "Taking your time is never a reason to change a system on a guess.\n\n")
                   # The memory section holds the person's remembered facts, so it passes as it is.
-                  + ((memory.startup_prompt(_desk.python_exe(), ROOT / "desktop/relay.py") or render(
+                  + ((own_memory or render(
                      "Your memory is the agent memory folder that your session start message names, or that "
                      f"{memory.agents_dir() / 'bin/memory-dir'} prints. Before "
                      f"you answer from memory, read the notes that relate. When {OWNER} states a goal or a "
@@ -3777,7 +3791,7 @@ class Companion:
                   "Use a question mark or an exclamation mark only when you mean it. Write numbers, "
                   "paths, commands, and key names the way a person says them aloud. Leave out symbols, "
                   "abbreviations, and brackets.\n\n")
-                  + speech.sense_section(engine) + render(  # The owner's sense entries pass as they are.
+                  + senses + render(  # The owner's sense entries pass as they are.
                   "Reply in two parts. Start with the spoken answer: one paragraph of two to four "
                   "short, plain sentences, or up to about six when the content needs them, such as a thread's "
                   "question with its options or a summary of work. It has no markdown, lists, links, code, exact commands, or "
@@ -3809,6 +3823,9 @@ class Companion:
             own = ""
         if own:
             own = render(f"\n\n{OWNER_START}'s own instructions for you follow, from {ROOK_AGENTS_MD}.\n\n") + own
+        standing = prompt
+        for piece in (personality_block, preferences, senses, own_memory, *(render(p) for p in slotted if p)):
+            standing = standing.replace(piece, "", 1) if piece else standing
         uv = shutil.which("uv")
         servers = {}
         if self.game and uv:  # --wow: the game-data tools.
@@ -3845,6 +3862,12 @@ class Companion:
                 raise
             self.fall_back(f"{self.harness.name} could not start: {exc!r}.")
             return await self.launch_agent()
+        self.take_baseline(lambda: {
+            "standing_prompt": standing, "house_style": style, "slots": ",".join(PROMPT_SLOTS),
+            "tools": json.dumps({"servers": servers, "denied": list(T3_DENIED)}, sort_keys=True, default=str),
+            "harness": self.harness.name, "model": getattr(self.harness, "model", None),
+            "effort": getattr(self.harness, "effort", None), "owner": render(f"{OWNER} {pn('he')} {pn('his')} {pn('him')}"),
+            "guard_policy": json.dumps(plugin_loader.guard_policy(), sort_keys=True, default=str)})
         self.agent_reader = self.loop.create_task(self.read_agent())
         # The setup turn loads only the tools most sessions use. A restart starts a new agent session, so the
         # recent conversation comes along as text.
@@ -3865,6 +3888,97 @@ class Companion:
         self.harness.begin(self.agent, self.session, str(uuid4()), setup)
         if self.agent_name != "claude":
             self.loop.create_task(self.setup_deadline(self.agent))
+
+    def take_baseline(self, fixed):
+        """B2a: the session's baseline, in memory and in the runtime folder, for the turn notes and a warm restart.
+        fixed() gives the fixed inputs. It never stops a start: without a baseline, a changed file waits for the next
+        start, as before."""
+        self.baseline_owed = []
+        try:
+            self.baseline = baseline.take(fixed(), self.replaceable_inputs())
+        except Exception as exc:
+            self.baseline = None
+            self.log("baseline_failed", error=type(exc).__name__)
+            return
+        baseline.save(self.baseline, _desk.runtime_dir() / baseline.FILE)
+
+    def replaceable_inputs(self, copies=True):
+        """{key: baseline.Input} for each replaceable input as it is now. A stat a file, and a read only of a file whose
+        stat changed, so every turn can afford it. A built-in skill names the copy its agent reads, with copies."""
+        files = {key: baseline.Input(str(path), digest, label) for key, path, label in (
+            ("personality", PERSONALITY, "personality notes"), ("agents_md", ROOK_AGENTS_MD, "AGENTS.md"))
+            if (digest := baseline.file_digest(path))}
+        files["senses"] = baseline.Input(str(speech.PRONUNCIATIONS),
+                                         baseline.text_digest(speech.sense_section(speech.prompted[0])), "senses")
+        sources = harness.skill_sources(wow=bool(self.game))
+        rendered = getattr(self.harness, "rendered_skills", None) if copies else None
+        shown = {md.parent.name: Path(rendered) / md.parent.name / "SKILL.md"
+                 for folder in sources for md in Path(folder).glob("*/SKILL.md")} if rendered else None
+        for key, item in baseline.skills(sources, "skill", shown).items():  # Rook's own words: its tokens fill in.
+            files[key] = baseline.Input(item.path, item.digest, self.name_skills(relay.settings.render(item.label)))
+        files.update(baseline.skills([harness.rook_skills_dir()], "owner-skill"))
+        files.update(baseline.skills(plugin_loader.skill_dirs()[1], "plugin-skill"))
+        for plugin in plugin_loader.activation()["active_plugins"]:
+            for slot, fragment in plugin["prompt_slots"].items():
+                if fragment.get("path") and (digest := baseline.file_digest(fragment["path"])):
+                    files[f"plugin:{plugin['id']}:{slot}"] = baseline.Input(fragment["path"], digest, slot)
+        return files
+
+    def check_baseline(self, rendered=False):
+        """Compare the replaceable inputs with the session's baseline. Each change owes one turn note, and the baseline
+        moves on, so a change is told once. A changed built-in skill renders the agent's copies again first.
+        Synchronous: submit runs it with no await between the held report's take and the send."""
+        if self.baseline is None:
+            return []
+        try:
+            now = self.replaceable_inputs()
+            changes = baseline.diff(self.baseline.files, now)
+            if not rendered and any(change.key.startswith("skill:") for change in changes):
+                try:
+                    self.harness.refresh_skills()
+                except Exception as exc:  # The copies stay as they were, so the notes name the repository's files.
+                    self.log("skills_refresh_failed", error=repr(exc)[:200])
+                    now = self.replaceable_inputs(copies=False)
+                    changes = baseline.diff(self.baseline.files, now)
+        except Exception as exc:
+            self.log("baseline_failed", error=type(exc).__name__)
+            return []
+        if not changes:
+            return []
+        self.baseline = baseline.Baseline(self.baseline.fixed_hash, now, self.baseline.at)
+        baseline.save(self.baseline, _desk.runtime_dir() / baseline.FILE)
+        made = []
+        for change in changes:
+            text, line = baseline.note(change), os.urandom(8).hex()
+            self.journal_write("add_turn_line", text, "baseline", line)
+            made.append(journal.TurnLine(line, text, "baseline", time.time(), "owed"))
+        self.baseline_owed = [*self.baseline_owed, *made]
+        self.log("baseline_changed", changes=[f"{change.kind} {change.key}" for change in changes])
+        return changes
+
+    def baseline_lines(self, owed):
+        """The owed turn lines with the baseline's new ones added, each once. The baseline's lines ride this turn even
+        before the record's writer has stored them; they stay in baseline_owed until harness.turn succeeds."""
+        self.check_baseline()
+        known = {line.id for line in owed}
+        return [*owed, *(line for line in self.baseline_owed if line.id not in known)]
+
+    def refresh_request(self):
+        """relay.py refresh: render the skill copies again, and owe a turn note for each replaceable input that changed."""
+        try:
+            self.harness.refresh_skills()
+        except Exception as exc:
+            return {"ok": False, "error": f"Rendering the skills again failed: {exc!r}"}
+        changes = self.check_baseline(rendered=True)
+        if self.baseline is None:
+            return {"ok": True, "said": "Rendered the skills again. The agent has no baseline yet, so its next start "
+                                        "reads every file afresh."}
+        return {"ok": True, "changes": [f"{change.kind} {change.key}" for change in changes],
+                "said": "Rendered the skills again. " + (
+                    f"{len(changes)} change{'s' if len(changes) != 1 else ''} reach{'' if len(changes) != 1 else 'es'} "
+                    "Rook as a note with its next request: " + ", ".join(
+                        f"{change.key} {change.kind}" for change in changes) + "."
+                    if changes else "Nothing Rook reads changed since its agent started, or since the last note.")}
 
     async def setup_deadline(self, agent):
         """Replace the chosen agent with Claude Code when it has not answered its setup turn in SETUP_SECONDS. A harness
@@ -4373,7 +4487,8 @@ class Companion:
             now += "\n" + directory
         once = now[extras:].strip("\n")  # The lines below are read afresh by a turn given again.
         # After the lines a turn given again keeps: a line its stalled turn carried is owed again, not given twice.
-        lines_owed = self.owed_lines() if not steer else []  # A steered turn leaves them for the next new one.
+        # A steered turn leaves them for the next new one. A new turn first compares the replaceable inputs.
+        lines_owed = self.baseline_lines(self.owed_lines()) if not steer else []
         if lines_owed:  # Rook's own heading. Each line passes as its writer left it.
             now += "\n" + relay.settings.render(
                 f"Notes for you, not from {OWNER}. {OWNER_START} has not heard them, and nobody has said them aloud. "
@@ -4448,6 +4563,8 @@ class Companion:
             # A steered reply goes on: the pieces this note told are never told again.
             self.reply_said = {item: piece for item, piece in self.reply_said.items() if item not in cut["said"]}
         if lines_owed:  # Carried by this turn until its agent's output settles them.
+            delivered = {line.id for line in lines_owed}
+            self.baseline_owed = [line for line in self.baseline_owed if line.id not in delivered]
             self.journal_write("take_turn_lines", self.latest_turn, [line.id for line in lines_owed])
             self.line_turns = self.line_turns | {self.latest_turn}
         if riding or noted:
@@ -6468,6 +6585,8 @@ class Companion:
             return await self.render_request(body)
         if verb == "held":  # relay.py status: what waits to be told, and why. It reads only.
             return {"ok": True, **await self.held_answer()}
+        if verb == "refresh":  # relay.py refresh: new skill copies, and a note for each changed file.
+            return self.refresh_request()
         if verb == "usage":  # relay.py status: the last turn's numbers. It reads only.
             return {"ok": True, "usage": self.last_usage.as_dict() if self.last_usage else None}
         if verb == "probe":  # relay.py verify: checks that must run in Rook's own process. They read only.

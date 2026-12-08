@@ -32,6 +32,7 @@ import time
 
 import codex_harness  # Its skill rendering, table edits and session start hook, with Pi's tables.
 import desk
+import harness
 from harness import Harness, _has_skill, image_type, plugin_user_skills, rook_skills_dir, send
 import plugin_loader
 import settings
@@ -163,11 +164,10 @@ def model_unknown(model):
 
 
 def skill_dirs(target, wow):
-    """Render Rook's skills into target, and return every skills folder Pi loads: Rook's, then the person's own
-    Rook skills, the active plugins' user skills and the host skills they allow."""
-    shutil.rmtree(target, ignore_errors=True)
-    target.mkdir(mode=0o700, parents=True)
-    codex_harness.render_skills(target, wow=wow, table=SKILLS, banned=CLAUDE_ONLY)
+    """Render Rook's skills into target, switched whole, and return every skills folder Pi loads: Rook's, then the
+    person's own Rook skills, the active plugins' user skills and the host skills they allow."""
+    harness.swap_folder(target, lambda folder: codex_harness.render_skills(folder, wow=wow, table=SKILLS,
+                                                                          banned=CLAUDE_ONLY))
     folders = [target, *(folder for folder in (rook_skills_dir(), *plugin_user_skills()) if folder.is_dir())]
     for name in plugin_loader.host_skills_allow():
         folders.extend(next(([folder / name] for folder in plugin_loader.host_skill_dirs().values()
@@ -191,8 +191,13 @@ class Pi(Harness):
     def ready(self):
         return None if shutil.which("pi") else "pi is not installed. Install Pi, or ask Rook to use Claude Code."
 
+    def refresh_skills(self):
+        if self.rendered_skills:  # Pi reads the owner's own skills where they are; only Rook's are copies.
+            skill_dirs(Path(self.rendered_skills), wow=getattr(self, "wow", False))
+
     def command(self, prompt, servers, session, plugin, denied):
-        folders = skill_dirs(desk.runtime_dir() / "rook-pi/skills", wow="wow" in servers)
+        self.wow = "wow" in servers
+        folders = skill_dirs(desk.runtime_dir() / "rook-pi/skills", wow=self.wow)
         self.rendered_skills = folders[0]
         home = agent_home(desk.runtime_dir() / "rook-pi/agent")
         own = person_settings()

@@ -284,14 +284,15 @@ def owed_lines(conn, now=None):
         "ORDER BY made, id", (now - NOTE_KEEP_SECONDS,)).fetchall()]
 
 
-def add_line(conn, text, source, made=None):
+def add_line(conn, text, source, made=None, line=None):
     """Insert one owed turn line on conn and return its id. It makes the table when an older Rook's open did not, so
-    relay.py can leave a line for the next turn of any Rook. A blank text is refused."""
+    relay.py can leave a line for the next turn of any Rook. A blank text is refused. line is the id, when the caller
+    already carries the line in a turn it sends before this write runs."""
     if not str(text).strip():
         raise ValueError("a turn line needs words")
     for statement in LINE_TABLES[:2]:
         conn.execute(statement)
-    line = os.urandom(8).hex()
+    line = line or os.urandom(8).hex()
     conn.execute("INSERT INTO turn_lines (id, text, source, made, state) VALUES (?, ?, ?, ?, 'owed')",
                  (line, str(text).strip(), str(source or "unknown")[:80], time.time() if made is None else made))
     return line
@@ -536,10 +537,10 @@ class Journal:
                 self.rolled_back()
                 raise
 
-    def add_turn_line(self, text, source):
+    def add_turn_line(self, text, source, line=None):
         """Leave one line for Rook's next turn. Return its id."""
         with self.lock, self.transaction():
-            return add_line(self.conn, text, source)
+            return add_line(self.conn, text, source, line=line)
 
     def owed_turn_lines(self, now=None):
         """The owed turn lines, as owed_lines gives them, on the record's own connection."""

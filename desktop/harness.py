@@ -261,30 +261,62 @@ def _write_owned_plugin(source, target, files):
     return target / source.name
 
 
+def swap_folder(link, fill):
+    """Make a folder with fill(folder) in link's next numbered sibling, such as skills.3, then point the link at it in
+    one rename. A reader sees the old copy or the new one, never one half built: a rename cannot replace a folder that
+    holds files, so the name a reader uses is a link. The previous copy stays for a reader still inside it, and older
+    ones go. A real folder an older Rook left at link goes just before the first switch. Returns link."""
+    link = Path(link)
+    link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def number(path):
+        tail = path.name[len(link.name) + 1:]
+        return int(tail) if path.name.startswith(link.name + ".") and tail.isdigit() else None
+    copies = sorted((n, path) for path in link.parent.iterdir() if (n := number(path)) is not None)
+    target = link.with_name(f"{link.name}.{copies[-1][0] + 1 if copies else 1}")
+    target.mkdir(mode=0o700)
+    try:
+        fill(target)
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    temp = link.with_name(f".{link.name}.{os.getpid()}.link")
+    temp.unlink(missing_ok=True)
+    temp.symlink_to(target.name)
+    if link.is_dir() and not link.is_symlink():
+        shutil.rmtree(link)
+    os.replace(temp, link)
+    for _, old in copies[:-1]:
+        shutil.rmtree(old, ignore_errors=True)
+    return link
+
+
 def _write_wow_plugin(plugin, runtime_dir=None, wow=True):
     """Build Rook's plugin in its runtime folder: plugin's manifest with skills/, plus wow/skills when --wow is
-    active, and the skills of active bundled plugins, keeping rook:<name> as their names."""
+    active, and the skills of active bundled plugins, keeping rook:<name> as their names and naming the owner. The
+    skills folder is switched whole, so a running agent can read it while Rook renders it again."""
     plugin = Path(plugin)
     sources = skill_sources(wow=wow)
     runtime = claude_runtime_dir() if runtime_dir is None else Path(runtime_dir)
     target = runtime / "rook-plugin"
-    if target.exists():
-        shutil.rmtree(target)
-    (target / ".claude-plugin").mkdir(mode=0o700, parents=True)
+    (target / ".claude-plugin").mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copyfile(plugin / ".claude-plugin/plugin.json", target / ".claude-plugin/plugin.json")
-    for source in sources:
-        for file in sorted(source.rglob("*")):
-            rel = file.relative_to(source)
-            if not file.is_file() or "__pycache__" in rel.parts:
-                continue
-            out = target / "skills" / rel
-            out.parent.mkdir(parents=True, exist_ok=True)
-            if file.suffix == ".md":
-                text = (file.read_text().replace("${CLAUDE_SKILL_DIR}", str(source / rel.parts[0]))
-                        .replace("${CLAUDE_PLUGIN_ROOT}", str(plugin)))
-                out.write_text(text)
-            else:
-                shutil.copy2(file, out)
+
+    def fill(skills):
+        for source in sources:
+            for file in sorted(source.rglob("*")):
+                rel = file.relative_to(source)
+                if not file.is_file() or "__pycache__" in rel.parts:
+                    continue
+                out = skills / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if file.suffix == ".md":
+                    text = (file.read_text().replace("${CLAUDE_SKILL_DIR}", str(source / rel.parts[0]))
+                            .replace("${CLAUDE_PLUGIN_ROOT}", str(plugin)))
+                    out.write_text(settings.render(text))
+                else:
+                    shutil.copy2(file, out)
+    swap_folder(target / "skills", fill)
     return target
 
 
@@ -357,13 +389,18 @@ class Harness(ABC):
                 names.append(name)
         if not bodies:
             return ""
-        loaded = (f"The {names[0]} skill is loaded below. Never load it again." if len(names) == 1 else
-                  f"The {names[0]} and {names[1]} skills are loaded below. Never load either again.")
+        loaded = (f"The {names[0]} skill is loaded below. Do not load it again unless a note says it changed."
+                  if len(names) == 1 else f"The {names[0]} and {names[1]} skills are loaded below. Do not load either "
+                  "again unless a note says it changed.")
         return f"\n\n{loaded}\n\n" + "\n\n".join(bodies)
 
     def ready(self):
         """Return None when the agent can start, or one short sentence on why it cannot."""
         return None
+
+    def refresh_skills(self):
+        """Render the running agent's skill copies again, switched whole, for relay.py refresh and a changed skill. A
+        harness whose agent reads the skill files where they are has no copies, and does nothing."""
 
     def signin_status(self, env=None):
         """Whether the agent is signed in, by the tool's own status command run with env (Rook's own environment when
@@ -478,7 +515,7 @@ class Claude(Harness):
     def command(self, prompt, servers, session, plugin, denied):
         """The argv. servers are Rook's MCP servers by name. denied are T3 tools that must never run."""
         t3 = "t3" in servers
-        plugin_dir = plugin
+        self.wow, plugin_dir = "wow" in servers, plugin
         try:
             settings_path, custom_plugin = write_claude_files()
             plugin_dir = _write_wow_plugin(plugin, wow="wow" in servers)
@@ -514,6 +551,10 @@ class Claude(Harness):
             # Claude Code would otherwise keep every screenshot in its session history.
             "--no-session-persistence", *(["--mcp-config", json.dumps({"mcpServers": servers})] if servers else []),
         ]
+
+    def refresh_skills(self):
+        if self.rendered_skills:  # Only Rook's runtime copy is rendered; a start without one reads the repository.
+            _write_wow_plugin(Path(__file__).resolve().parent.parent / "plugin", wow=getattr(self, "wow", False))
 
     def permission_flags(self):
         """The --permission-mode flag for permission_mode. rook is what Rook forced before: auto, whose classifier

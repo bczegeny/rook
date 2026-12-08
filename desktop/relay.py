@@ -247,12 +247,17 @@ relay.py reload overlay [--timeout DURATION] [--reason TEXT]
                             It gives up without reloading after the limit (9m by default).
                             relay.py needs says which step a change takes.
 relay.py needs [FROM [TO]] | needs --files PATH...
-                            Say in one line what a deploy needs: nothing, reload overlay, or restart, and why.
+                            Say in one line what a deploy needs: nothing, note, reload overlay, or restart, and
+                            why. Note means a turn note tells Rook's agent, so nothing needs to run.
                             FROM is the commit the running Rook started from: by default, the one it recorded as
                             it started. TO is the commit about to go live (HEAD by default). It reads the code at
                             both and finds what each running process loads and uses. With --files, every listed
                             file counts as wholly changed. With no record, or a local game part changed since
                             Rook started, it says restart. It changes nothing. When in doubt, it says restart.
+relay.py refresh
+                            Ask the running Rook to render its skill copies again, and to tell its agent with
+                            the next request which skills or files changed. Use it after adding or editing a
+                            skill. No restart, and nothing is spoken.
 relay.py timer cancel ID|LABEL|all
                             Cancel one timer, or every timer with all.
 relay.py dark on [--for DURATION | --until TIME]
@@ -3318,6 +3323,17 @@ def restart_status_line(answer):
     return f"{head} waits since {since}, {asked_phrase(who)} for {reason}. {blocker}" + members(answer, "it")
 
 
+def refresh_command():
+    """relay.py refresh: the running Rook renders its skill copies again, and its next request carries a note for each
+    skill or file that changed. No restart, and nothing is spoken."""
+    answer = ask_rook("refresh", wait=30)
+    if answer is None:
+        leave("Rook is not running, so there is nothing to refresh. Its next start reads every skill and file afresh.")
+    if not answer.get("ok"):
+        leave(answer.get("error") or "Rook could not refresh its skills.")
+    utter(answer.get("said") or "Rendered the skills again.")
+
+
 def restart_command(argv, note=None):
     """Handle relay.py restart, restart --status, and restart --cancel. note is the restart note of update --install,
     left once the grant holds: that is the one restart Rook's agent may ask for, and only through that command."""
@@ -3760,6 +3776,8 @@ def main():
             leave(str(error))
         utter(f"{step.capitalize()}: {reason}.")
         return
+    if sys.argv[1:] == ["refresh"]:
+        return refresh_command()
     if len(sys.argv) >= 3 and sys.argv[1:3] == ["reload", "overlay"]:
         return reload_overlay_command(sys.argv[3:])
     if sys.argv[1:] == ["daily-restart"]:

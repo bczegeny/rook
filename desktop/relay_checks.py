@@ -3141,6 +3141,28 @@ def check():
         finally:
             globals()["ask_rook"] = real_ask
         assert asked == [("call muted", "")], asked
+        # relay.py refresh asks the running Rook and prints its answer. With no Rook it says so and exits non-zero.
+        asked.clear()
+        said = "Rendered the skills again. 1 change reaches Rook as a note with its next request: skill:x added."
+        for answer, expect in (({"ok": True, "said": said}, said), (None, "Rook is not running"),
+                               ({"ok": False, "error": "Rendering the skills again failed."}, "failed")):
+            globals()["ask_rook"] = lambda cmd, body="", wait=300, answer=answer: asked.append(cmd) or answer
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    refresh_command()
+                out = buf.getvalue()
+            except SystemExit as leaving:
+                out = str(leaving.code)
+                assert answer is None or not answer["ok"], answer
+            finally:
+                globals()["ask_rook"] = real_ask
+            assert expect in out, out
+        assert asked == ["refresh"] * 3, asked
+        # relay.py needs prints the note step as Note:, for a skill alone.
+        needs_out = run_relay(["needs", "--files", "skills/delegate/SKILL.md"], dict(os.environ))
+        assert needs_out.returncode == 0 and needs_out.stdout.startswith("Note: skills/delegate/SKILL.md changed"), (
+            needs_out.stdout, needs_out.stderr)
         # relay.py note: a restart note by default and with --restart, a turn note with --turn, and why reads it all
         # back in one timeline. why only reads: a due snooze stays as it is.
         import journal
