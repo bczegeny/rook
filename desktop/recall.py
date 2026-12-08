@@ -42,7 +42,8 @@ REQUEST_WHOLE = 400  # Characters. A longer request shows as a snippet of REQUES
 REQUEST_TOKENS = 32
 ANSWER_TOKENS = 48
 NOTE_WHOLE = 600  # Characters. A longer note paragraph shows a snippet around its match.
-WHO = {"spoken": "the owner spoke", "typed": "the owner typed"}
+WHO = {"spoken": "the owner spoke", "typed": "the owner typed",
+       "side": "the owner asked a side question, and a one-shot copy of Rook answered"}
 NO_WORDS = "Give one or more words to search for."
 MEMORY_OFF = "Rook's memory is off, so there is nothing to search."
 

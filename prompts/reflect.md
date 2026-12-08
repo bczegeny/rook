@@ -10,7 +10,8 @@ Everything is in your working folder:
 
 - `day.md`: every turn since the last pass, whole. Each turn has its time, its turn ID, its source, the request's
   words, its tool calls in order, its state and stop reason, and the answer's words. Each call line has the tool's
-  name, and the command or the file path when there is one.
+  name, and the command or the file path when there is one. The source `side` is a side question ⟦owner⟧ asked
+  while another turn ran. A one-shot copy of Rook with no tools answered it, and the running turn went on.
 - `week.md`: every turn of the seven days before that, one entry each: time, source, the request's words and the
   tool names. No answers.
 - `tallies.md`: plain counts over both: turns per day, tool calls per turn, calls per tool name, turns per source,

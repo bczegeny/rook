@@ -4570,7 +4570,319 @@ def check_agent():
         harness.HARNESSES["codex"], harness.HARNESSES["pi"] = real_codex, real_pi
         relay.settings.CONFIG = relay.CONFIG = old_cfg
         shutil.rmtree(cfg_dir)
+    check_side_chat()
     print("Agent choice and fallback: all checks passed.")
+
+
+def check_side_chat():
+    """Item 6 and B4: side-chat while busy, with a stand-in claude program and stand-in forks, and no real agent. Part
+    of the rook-agent check."""
+    global log_tail
+    from types import SimpleNamespace
+    import tempfile
+    scratch = Path(tempfile.mkdtemp(dir=os.environ.get("XDG_RUNTIME_DIR")))
+    old_cfg, real_tail, was_mac = relay.CONFIG, log_tail, _desk.IS_MAC
+    relay.settings.CONFIG = relay.CONFIG = scratch / "rook/settings.json"
+    relay.CONFIG.parent.mkdir(parents=True)
+    try:
+        # B4: only Claude Code forks. Every other agent, and the base contract, says no and answers nothing.
+        import agy_harness
+        import codex_harness
+        import pi_harness
+        for other in (agy_harness.Antigravity(), codex_harness.Codex(), pi_harness.Pi()):
+            other.keep_sessions, other.resume_id = True, "s1"
+            assert not other.can_fork and not other.fork_ready(), type(other)
+            assert asyncio.run(other.fork_once("Q")) is None, type(other)
+        assert harness.Claude.can_fork and not harness.Harness.can_fork
+
+        # Claude Code's fork: a kept session in RAM, then claude -p --resume --fork-session with no tools at all.
+        claude = harness.Claude()
+        claude.workspace = str(scratch / "work")
+        (scratch / "work").mkdir()
+        assert not claude.fork_ready()  # No kept session.
+        claude.keep_sessions = True
+        assert claude.link_sessions()
+        folder = claude.sessions_link()[1]
+        (folder / "main-1.jsonl").write_text("the live session\n")
+        assert not claude.fork_ready()  # No running session id yet.
+        claude.resume_id = "main-1"
+        assert claude.fork_ready()
+        _desk.IS_MAC = True
+        assert not claude.fork_ready()  # A Mac keeps no session in RAM, so it never forks.
+        _desk.IS_MAC = was_mac
+        bin_dir = scratch / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "claude").write_text(f"""#!{sys.executable}
+import json, os, sys, time
+argv = sys.argv[1:]
+with open(os.environ["FAKE_ARGV"], "w") as out:
+    json.dump(argv, out)
+sid = argv[argv.index("--session-id") + 1]
+with open(os.path.join(os.environ["FAKE_FOLDER"], sid + ".jsonl"), "w") as copy:
+    copy.write("the copy\\n")
+os.makedirs(os.path.join(os.environ["FAKE_FOLDER"], sid), exist_ok=True)
+text = sys.stdin.read()
+if "HANG" in text:
+    time.sleep(60)
+print(json.dumps({{"type": "result", "is_error": "FAIL" in text, "result": "Fork heard " + str(len(text)),
+                  "session_id": sid}}))
+""")
+        (bin_dir / "claude").chmod(0o700)
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "FAKE_ARGV": str(scratch / "argv.json"),
+               "FAKE_FOLDER": str(folder)}
+        question = "Side? " * 3000  # Long words pass whole: no limit of Rook's own cuts them.
+        assert asyncio.run(claude.fork_once(question, claude.workspace, env)) == f"Fork heard {len(question)}"
+        argv = json.loads((scratch / "argv.json").read_text())
+        fork = argv[argv.index("--session-id") + 1]
+        assert argv[:6] == ["-p", "--model", "claude-opus-5-5", "--effort", "medium", "--resume"], argv
+        assert argv[argv.index("--resume") + 1] == "main-1" and "--fork-session" in argv and fork != "main-1"
+        assert argv[argv.index("--tools") + 1] == "" and "--strict-mcp-config" in argv, argv
+        assert "--disable-slash-commands" in argv and argv[-2:] == ["--output-format", "json"], argv
+        for tool_flag in ("--mcp-config", "--plugin-dir", "--permission-prompt-tool", "--allowedTools",
+                          "--append-system-prompt", "--input-format"):
+            assert tool_flag not in argv, (tool_flag, argv)
+        assert not (folder / f"{fork}.jsonl").exists() and not (folder / fork).exists()  # The copy is gone.
+        assert (folder / "main-1.jsonl").read_text() == "the live session\n"  # The live session is untouched.
+        assert asyncio.run(claude.fork_once("FAIL", claude.workspace, env)) is None  # A failed fork answers nothing.
+
+        async def cut_fork():  # A cut kills the fork, drops its answer and still deletes its copy.
+            task = asyncio.create_task(claude.fork_once("HANG", claude.workspace, env))
+            for _ in range(200):
+                await asyncio.sleep(0.02)
+                if len(list(folder.glob("*.jsonl"))) == 2:
+                    break
+            assert len(list(folder.glob("*.jsonl"))) == 2, "the stand-in fork never started"
+            task.cancel()
+            ended = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+            assert isinstance(ended[0], asyncio.CancelledError), ended
+            assert [path.name for path in folder.iterdir()] == ["main-1.jsonl"], list(folder.iterdir())
+        began = time.monotonic()
+        asyncio.run(cut_fork())
+        assert time.monotonic() - began < 10, "the cut fork was not killed"
+
+        # The settings: side_chat is off until the owner tries it, and side keys are none.
+        assert relay.settings.side_chat_in_force({}) == ("off", "default")
+        assert relay.settings.side_keys_in_force({}) == ([], "default")
+        assert relay.valid({"side_chat": "ON", "side_keys": ["F13", "F13"]}) == {"side_chat": "on", "side_keys": ["F13"]}
+        assert relay.valid({"side_chat": True, "side_keys": ["F99"]}) == {}
+        # A side key is read as a talk key, and a key in both lists stays a talk key only.
+        k = Companion.__new__(Companion)
+        k.__dict__.update(args=SimpleNamespace(hold_key=relay.settings.HOLD_KEYS), talk_keys=set(), chord_keys=set(),
+                          talk_key_names=[])
+        assert k.arm_talk_keys({"talk_keys": ["RightCtrl"], "side_keys": ["F13", "RightCtrl"]}) == ["RightCtrl"]
+        assert k.talk_keys == {ecodes.KEY_RIGHTCTRL, ecodes.KEY_F13} and k.side_codes == {ecodes.KEY_F13}
+        assert k.side_key_names == ["F13"] and k.talk_key_names == ["RightCtrl"]
+
+        class Fork:  # A stand-in agent whose fork answers when the check says so.
+            name = "Stand-in"
+
+            def __init__(self):
+                self.prompts, self.gate, self.cut, self.answer, self.ready = [], asyncio.Event(), 0, None, True
+                self.answer = "Side answer.\n\nThe written part."
+
+            def fork_ready(self):
+                return self.ready
+
+            async def fork_once(self, text, cwd=None, env=None):
+                self.prompts.append(text)
+                try:
+                    await self.gate.wait()
+                except asyncio.CancelledError:
+                    self.cut += 1
+                    raise
+                return self.answer
+
+        def companion():
+            c = Companion.__new__(Companion)
+            rows, writes, sent, accepted, presence, voice = [], [], [], [], [], asyncio.StreamReader()
+            c.__dict__.update(
+                harness=Fork(), agent=SimpleNamespace(returncode=None), warming=False, switching=False,
+                pending_turns={"m1"}, latest_turn="m1", loop=asyncio.get_running_loop(), exit=asyncio.Event(),
+                turn_given=[("m1", "Refactor the parser.", "", [], "spoken", None, None, None, False,
+                             time.monotonic() - 42)], turn_spoken=["I am on it."],
+                stream_text="Reading the parser now", stream_prefix=None, turn_started=time.monotonic() - 5,
+                turn_answer_started=False, recording=False, talking=lambda: False, voice_texts={}, playing=set(),
+                voice_id=None, last_request=0.0,
+                voice=SimpleNamespace(returncode=None, stdout=voice,
+                                      stdin=SimpleNamespace(write=lambda line: sent.append(json.loads(line)))),
+                log=lambda event, **fields: rows.append((event, fields)),
+                journal_write=lambda name, *args: writes.append((name, args)),
+                accept_request=lambda turn, source, text, **_: accepted.append((turn, source, text)),
+                save_presence=lambda: presence.append(1), maybe_restore_media_duck=lambda: None,
+                begin_media_duck=lambda: None, speech_held=None, cut_waiting=frozenset(), replay_task=None,
+                warm_waits=0, capture_finished=asyncio.Event(), stopping=lambda: False)
+            c.capture_finished.set()
+            return c, rows, writes, sent, accepted, presence
+
+        async def flows():
+            # Default off: a side question is an ordinary request, even while a turn runs on an agent that forks.
+            c, *_ = companion()
+            assert not c.side_ready()
+            relay.CONFIG.write_text(json.dumps({"side_chat": "on"}))
+            assert c.side_ready()
+            for change in ({"pending_turns": set()}, {"warming": True}, {"switching": True},
+                           {"agent": SimpleNamespace(returncode=1)}):
+                d, *_ = companion()
+                d.__dict__.update(change)
+                assert not d.side_ready(), change  # No turn runs, or no live agent: an ordinary request.
+            d, *_ = companion()
+            d.harness.ready = False
+            assert not d.side_ready()  # An agent that cannot fork now: an ordinary request.
+
+            # The main turn ends first: the fork still gives its answer, through the one speech queue. The fork gets
+            # the words and three facts, and the whole exchange folds back as one turn note.
+            c, rows, writes, sent, accepted, presence = companion()
+            long_side = "What is the capital of Peru? " + "And more words. " * 400
+            task = c.start_side(long_side)
+            await asyncio.sleep(0.05)
+            prompt = c.harness.prompts[0]
+            assert "Refactor the parser." in prompt and "I am on it.\nReading the parser now" in prompt, prompt
+            assert "has run: 42 seconds." in prompt and prompt.endswith(long_side), prompt[-200:]
+            assert accepted == [(accepted[0][0], "side", long_side)] and presence == [1] and c.last_request > 0
+            assert rows[0] == ("request", {"turn": accepted[0][0], "text": long_side, "screenshots": 0,
+                                           "source": "side"}), rows
+            assert c.busy_with() == ["turn", "side"]  # A side question in flight: Rook is not idle.
+            c.pending_turns.clear()  # The main turn ends.
+            c.harness.gate.set()
+            answer = await asyncio.wait_for(task, 3)
+            assert answer == {"ok": True, "answer": "Side answer.\n\nThe written part.", "spoken": "Side answer."}
+            assert [m["text"] for m in sent] == ["Side answer."] and set(c.voice_texts) == c.side_items
+            assert c.voice_id is None  # The main turn's voice_id is never a side piece.
+            assert rows[-1][0] == "response" and rows[-1][1]["status"] == "success" and rows[-1][1]["turns"] == [
+                accepted[0][0]], rows[-1]
+            assert [name for name, _ in writes] == ["answer", "close", "add_turn_line"], writes
+            note, source = writes[-1][1]
+            assert source == "side" and long_side in note and note.endswith("Side answer.\n\nThe written part.")
+            assert c.side_task is None and not c.busy_with()
+
+            # The side piece plays through read_voice as no turn's: no speech row, no stamp, and its id goes.
+            c.__dict__.update(voice_steps={}, step_loop=None, step_task=None, step_lit=False, speech_rate=0.0,
+                              playing=set(), probes={}, auditions={}, permission=None, last_reply={}, staged=None,
+                              staged_item=None, stamp=None, thought_items=set(), speech_turn=None, scene_steps=0,
+                              show=lambda *args, **fields: None, latest_turn="m2", reply_said={})
+            c.exit.set()
+            reader = asyncio.create_task(c.read_voice(c.voice))
+            item = sent[0]["id"]
+            for event in ({"id": item, "event": "start"}, {"id": item, "seconds": 0.5}):
+                c.voice.stdout.feed_data((json.dumps(event) + "\n").encode())
+            c.voice.stdout.feed_eof()
+            writes.clear()
+            await asyncio.wait_for(reader, 3)
+            assert not writes and not c.side_items and not c.voice_texts, (writes, c.side_items)
+
+            # One voice: the answer waits while the main turn streams its answer (both stream_prefix before the
+            # paragraph ends and turn_answer_started), and while speech still plays.
+            c, rows, writes, sent, *_ = companion()
+            c.stream_prefix = "First sentence."  # Sentence 1 played before paragraph ended: turn_answer_started False.
+            task = c.start_side("Quick one?")
+            c.harness.gate.set()
+            await asyncio.sleep(0.3)
+            assert not sent and not task.done()
+            c.stream_prefix, c.turn_answer_started = None, True
+            await asyncio.sleep(0.3)
+            assert not sent and not task.done()
+            c.voice_texts = {"main-piece": "The main answer."}
+            c.pending_turns.clear()  # The main turn ended, but its answer still plays.
+            await asyncio.sleep(0.3)
+            assert not sent and not task.done()
+            c.voice_texts.clear()  # Its answer played to its end.
+            await asyncio.wait_for(task, 3)
+            assert [m["text"] for m in sent] == ["Side answer."]
+
+            # Silence gesture (empty talk-key tap) cuts an in-flight side fork too, so it never speaks after silence.
+            c, rows, writes, sent, *_ = companion()
+            c.__dict__.update(stop_voice=lambda: None, stamp=None, silenced_turn=None, silenced_at=None)
+            task = c.start_side("Silent test?")
+            await asyncio.sleep(0.05)
+            c.silence(False)
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+            assert task.cancelled() and c.harness.cut == 1 and not sent and c.silenced_turn == "m1"
+
+            # Stop cuts both: the Stop button cuts the main turn and kills the side fork, and its answer is dropped.
+            c, rows, writes, sent, *_ = companion()
+            stopped = []
+            c.__dict__.update(stop_voice=lambda: stopped.append("voice"), end_listen_after=lambda: None,
+                              turn_timing=None, retrying=False, turn_sent_quotes={}, pending_quote_calls={},
+                              staged=None, stamp=None, names_unanswered=lambda *a: None, turn_clients={},
+                              close_cards=lambda *a, **k: None, frame_sent=None)
+            c.harness.interrupt = lambda agent: stopped.append("main")
+            task = c.start_side("Cut me?")
+            await asyncio.sleep(0.05)
+            c.interrupt()
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+            assert task.cancelled() and c.harness.cut == 1 and stopped == ["voice", "main"] and not sent, stopped
+            assert rows[-1][0] == "response" and rows[-1][1]["status"] == "stop" and rows[-1][1]["text"] is None
+            side_turn = rows[0][1]["turn"]
+            assert ("close", ([side_turn], "interrupted", "stop")) in writes, writes
+            assert not [w for w in writes if w[0] in ("answer", "add_turn_line")], writes
+            assert c.side_task is None and not c.pending_turns
+
+            # The stop word after the main turn ended still cuts a side question that runs.
+            c, rows, writes, sent, *_ = companion()
+            c.__dict__.update(stop_voice=lambda: None, settle_cut=lambda: None, show=lambda *a, **k: None,
+                              cut_at=0.0, turn_calls=None)
+            task = c.start_side("Still running?")
+            await asyncio.sleep(0.05)
+            c.pending_turns.clear()
+            assert await c.heed_stop("stop") is True
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+            assert task.cancelled() and c.harness.cut == 1 and not sent
+
+            # One fork at a time: a second side question cuts the first, whose answer is dropped.
+            c, rows, writes, sent, *_ = companion()
+            first = c.start_side("First?")
+            await asyncio.sleep(0.05)
+            second = c.start_side("Second?", owner=False)  # A build thread's test is no presence.
+            await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 3)
+            assert first.cancelled() and c.harness.cut == 1 and c.side_task is second
+            assert ("response", "replaced") in [(event, fields.get("status")) for event, fields in rows]
+            c.harness.gate.set()
+            await asyncio.wait_for(second, 3)
+            assert [m["text"] for m in sent] == ["Side answer."]
+
+            # A failed fork says one short line, and nothing folds back.
+            c, rows, writes, sent, *_ = companion()
+            c.harness.answer = None
+            c.harness.gate.set()
+            assert not (await asyncio.wait_for(c.start_side("Fail?"), 3))["ok"]
+            assert [m["text"] for m in sent] == [SIDE_FAILED] and rows[-1][1]["status"] == "failed"
+            assert [name for name, _ in writes] == ["close"] and writes[0][1][1:] == ("interrupted", "failed")
+
+            # relay.py ask --side: answered at once while a turn runs, and an ordinary request otherwise.
+            c, rows, writes, sent, *_ = companion()
+            c.harness.gate.set()
+            assert (await c.ask("Side via relay?", side=True))["spoken"] == "Side answer."
+            ordinary = []
+
+            async def queued(*args, **kwargs):  # The ordinary path takes the turn lock and waits for idle.
+                ordinary.append(args)
+                return {"ok": True}
+            c.pending_turns.clear()
+            lock = asyncio.Lock()
+            c.turn_lock = lock
+            c.ensure_agent = queued
+            await lock.acquire()  # Held: an ordinary request waits behind it, a side question never does.
+            plain = asyncio.create_task(c.ask("Side with no turn?", side=True))
+            await asyncio.sleep(0.05)
+            assert not plain.done() and len(c.harness.prompts) == 1  # No fork: an ordinary request, queued.
+            plain.cancel()
+            lock.release()
+        asyncio.run(flows())
+
+        # The replay: a side exchange is not the owner's exchange, and the owner's own turns still count.
+        rows = [{"event": "request", "turn": "t1", "source": "spoken", "text": "Hi.", "at": "2026-12-08T10:00:00"},
+                {"event": "response", "turns": ["t1"], "status": "success", "text": "Hello.", "spoken": "Hello."},
+                {"event": "request", "turn": "s1", "source": "side", "text": "Side?", "at": "2026-12-08T10:01:00"},
+                {"event": "response", "turns": ["s1"], "status": "success", "text": "Yes.", "spoken": "Yes."}]
+        log_tail = lambda: [json.dumps(row) for row in rows]
+        replay = recent_exchanges(limit=1, full=1)
+        assert len(replay) == 2 and SPEAKERS["spoken"] in replay[0] and SPEAKERS["side"] in replay[1], replay
+        assert "Side?\nYou answered: Yes." in replay[1]  # With limit 1, a side turn counted as the owner's drops t1.
+    finally:
+        log_tail, _desk.IS_MAC = real_tail, was_mac
+        relay.settings.CONFIG = relay.CONFIG = old_cfg
+        shutil.rmtree(scratch)
+    print("Side chat: all checks passed.")
 
 
 def check_dark():

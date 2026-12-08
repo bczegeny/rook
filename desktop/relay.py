@@ -190,14 +190,16 @@ relay.py starter new ID --project FOLDER [--orchestrator t3|herdr] [--dry-run]
                             model its role picks, with its brief and the model routing block. A starter that exists
                             already, by its T3 title or Herdr name, is not started again. The home folder, the projects
                             folder, and any folder that holds either are refused. Prints the thread id.
-relay.py ask [--no-image] [--test] TEXT|-
+relay.py ask [--no-image] [--test] [--side] TEXT|-
                             Give Rook a typed request, exactly as if ⟦owner⟧ had said it, and print Rook's
                             spoken answer. It has the same power as speaking to Rook, so only ⟦owner⟧'s user
                             can reach Rook's socket, which is mode 0600. No T3 thread and not Rook itself
                             may use it. Only a build thread may, with --test: Rook is told it is a test,
                             not ⟦owner⟧, and the log and the replay say so. These refusals guard against
                             mistakes and injected instructions. They are not a security boundary, since
-                            everything runs as ⟦owner⟧'s user.
+                            everything runs as ⟦owner⟧'s user. --side asks a side question: with side_chat
+                            on and a turn running, a one-shot fork of the agent answers it, and the running
+                            turn is not steered. Otherwise it is an ordinary request.
 relay.py timer set DURATION|--at TIME [LABEL] [--task TEXT]
                             LABEL is spoken when the timer is due, up to 240 characters.
                             Have the running Rook set a timer, such as 10m, 90s, 1h30m, --at 3:30 pm, or --at 15:30.
@@ -617,6 +619,9 @@ def settings_command(argv):
         values["flights_view"] = dict(zip(("value", "source"), settings.flights_view_in_force(saved_file)))
         values["nightly_reflection"] = dict(zip(("value", "source"), settings.nightly_reflection_in_force(saved_file)))
         values["memory"] = dict(zip(("value", "source"), settings.memory_in_force(saved_file)))
+        # Rook reads side_chat at each side question. The side keys are those the running Rook armed, else the file's.
+        values["side_chat"] = dict(zip(("value", "source"), settings.side_chat_in_force(saved_file)))
+        values.setdefault("side_keys", dict(zip(("value", "source"), settings.side_keys_in_force(saved_file))))
         # The daily check reads the file at each look. A developer checkout never checks.
         check, source = update_check.mode(saved_file)
         why = update_check.developer()
@@ -845,6 +850,22 @@ def settings_command(argv):
         utter(f"Saved nightly_reflection = {value}. " + ("The daily restart runs a reflection pass each night."
                                                          if value == "on" else "The daily restart runs no reflection pass."))
         return
+    if key == "side_chat":  # Rook reads the file at each side question, so nothing is applied now.
+        value = value.strip().lower()
+        old = settings.side_chat_in_force(saved)[0]
+        if value == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if value not in settings.SIDE_CHAT_MODES:
+            leave(f"side_chat must be on or off. {value} is not one of them.")
+        save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
+        utter(f"Saved side_chat = {value}. " + (
+            "From the next side question, a question asked with a side key or relay.py ask --side while a turn runs "
+            "gets its own one-shot answer, and the running turn is not steered. Only Claude Code with a kept session "
+            "can answer one. Elsewhere it is an ordinary request." if value == "on" else
+            "A side question is an ordinary request again."))
+        return
     if key == "memory":  # The prompt reads it at Rook's next start; remember, search and the dream read the file at once.
         value = value.strip().lower()
         old = settings.memory_in_force(saved)[0]
@@ -936,7 +957,7 @@ def settings_command(argv):
             if bad := next((name for name in value if name not in AGENTS), None):
                 leave(f"{bad} is not an agent Rook knows. Choose from {', '.join(AGENTS)}, or none.")
             value = list(dict.fromkeys(value))
-    elif key == "talk_keys":
+    elif key in ("talk_keys", "side_keys"):
         if not from_previous:  # A comma list of key names, or none for no talk key. +Key adds keys, -Key drops them.
             change, value = (value[0], value[1:]) if value[:1] in ("+", "-") else ("", value)
             names = [] if value.lower() == "none" else [name.strip() for name in value.split(",") if name.strip()]
@@ -945,13 +966,18 @@ def settings_command(argv):
                 leave(f"{names[fit.index(None)]} is not a talk key Rook knows. Choose from " + (
                     f"{', '.join(settings.MAC_TALK_KEY_NAMES)}." if desk.IS_MAC else
                     f"{', '.join(settings.TALK_KEY_NAMES)}, or none."))
-            if change:
+            if change and key == "side_keys":
+                held = settings.side_keys_in_force(saved)[0]
+                fit = held + fit if change == "+" else [k for k in held if k not in fit]
+            elif change:
                 held = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0]
                 if desk.IS_MAC:  # A change starts from the keys Rook really armed.
                     held = [k for k in held if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
                 fit = held + fit if change == "+" else [k for k in held if k not in fit]
             value = list(dict.fromkeys(fit))
-        if desk.IS_MAC:  # The list saved, previous included, is the list RookHelper arms.
+        if desk.IS_MAC and key == "side_keys" and value:
+            leave("Side keys are not supported on a Mac yet.")
+        if desk.IS_MAC and key == "talk_keys":  # The list saved, previous included, is the list RookHelper arms.
             if not value:
                 leave("A Mac keeps at least one talk key.")
             if why := next(filter(None, map(settings.mac_key_refusal, value)), None):
@@ -1133,6 +1159,11 @@ def settings_command(argv):
         thresh = applied.get("smart_turn_threshold")
         shown_thresh = f"{float(thresh):.2f}" if isinstance(thresh, (int, float)) else thresh
         utter(f"Smart turn threshold is now {shown_thresh}, starting from the next listen window.{left_note}")
+        return
+    if key == "side_keys":
+        keys = applied.get("side_keys") or []
+        utter(f"Rook now takes a side question while {' or '.join(keys)} is held. It goes to a side answer only with "
+              "side_chat on and a turn running." if keys else "Rook now has no side key.")
         return
     if key == "talk_keys":
         keys = applied.get("talk_keys") or []
@@ -2152,7 +2183,7 @@ def fetch_smart_turn_model():
 
 
 def ask_command(argv):
-    flags = [arg for arg in argv[1:] if arg in ("--no-image", "--test")]
+    flags = [arg for arg in argv[1:] if arg in ("--no-image", "--test", "--side")]
     args = [arg for arg in argv[1:] if arg not in flags]
     # A typed request speaks with the owner's authority. Rook's own Claude Code runs with ROOK_AGENT set, and a
     # T3 thread with T3CODE_THREAD_ID: a thread reports with tell. Only the build threads' tests may ask.

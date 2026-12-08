@@ -1213,6 +1213,27 @@ def check_settings():
             assert "nightly_reflection: on (default)" in run_cli("get", "nightly_reflection").stdout
             assert "Saved nightly_reflection = off." in run_cli("set", "nightly_reflection", "Off").stdout
             assert "must be on or off" in run_cli("set", "nightly_reflection", "maybe").stderr
+            # Item 6: side_chat is off until the owner tries it, and Rook reads it at each side question.
+            assert "side_chat: off (default)" in run_cli("get", "side_chat").stdout
+            assert "Saved side_chat = on. From the next side question" in run_cli("set", "side_chat", "On").stdout
+            assert "side_chat: on (settings file)" in run_cli("get", "side_chat").stdout
+            assert "must be on or off" in run_cli("set", "side_chat", "maybe").stderr
+            assert "Saved side_chat = off. A side question is an ordinary request again." in run_cli(
+                "set", "side_chat", "previous").stdout
+            # relay.py ask --side passes the flag to Rook's ask request, with the words as they are.
+            import contextlib
+            import io
+            asked, real_ask = [], globals()["ask_rook"]
+            globals()["ask_rook"] = lambda command, body="", **_: asked.append((command, body)) or {
+                "ok": True, "spoken": "A side answer."}
+            was = {name: os.environ.pop(name, None) for name in ("ROOK_AGENT", "T3CODE_THREAD_ID")}
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as printed:
+                    ask_command(["ask", "--side", "What", "is", "this?"])
+            finally:
+                globals()["ask_rook"] = real_ask
+                os.environ.update({name: value for name, value in was.items() if value is not None})
+            assert asked == [("ask --side", "What is this?")] and printed.getvalue() == "A side answer.\n", asked
             assert "flights_view: hover (" in run_cli("get", "flights_view").stdout  # "previous" saved it earlier.
             assert "must be hover, always, off" in run_cli("set", "flights_view", "maybe").stderr
             # memory: off saves, remember refuses, and each reply says what stops at once and what at the next start.
@@ -1246,6 +1267,15 @@ def check_settings():
             assert keys.returncode == 0 and json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"], \
                 (keys.stdout, keys.stderr)
             assert "Fn is not a talk key" in run_cli("set", "talk_keys", "Fn").stderr
+            # Item 6: the side keys, a list as the talk keys are, none by default. Rook arms them when it applies.
+            assert "side_keys: [] (default)" in run_cli("get", "side_keys").stdout
+            assert run_cli("set", "side_keys", "f13").returncode == 0
+            assert run_cli("set", "side_keys", "+F14").returncode == 0
+            assert json.loads(settings_path.read_text())["side_keys"] == ["F13", "F14"]
+            assert json.loads(settings_path.read_text())["talk_keys"] == ["RightCtrl", "F15"]  # Untouched.
+            assert "Fn is not a talk key" in run_cli("set", "side_keys", "Fn").stderr
+            assert run_cli("set", "side_keys", "none").returncode == 0
+            assert json.loads(settings_path.read_text())["side_keys"] == []
             # Item 10: agent_fallbacks is an ordered list of known agents, each once. relay.py agent use refuses a bad
             # agent, model or effort before it asks Rook, and passes Rook's own refusal on.
             told = run_cli("set", "agent_fallbacks", "Codex, pi, codex")
