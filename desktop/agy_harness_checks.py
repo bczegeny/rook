@@ -416,6 +416,37 @@ def check():
     long = brief("word " * 100)
     assert len(long) <= 203 and long.endswith("word...") and brief("Quota exceeded") == "Quota exceeded"
     assert not signed_out({"code": -32603, "message": "Internal error."})
+    # B2b, warm resume: the kept data folder stays, session/resume goes in place of session/new, the model and effort
+    # go again (a resumed session is back on agy's default), and a refused resume ends agy so Rook starts afresh.
+    (home / APP / "conversations").mkdir(parents=True, exist_ok=True)
+    (home / APP / "conversations/sid-kept.db").write_text("kept")
+    agy = Antigravity(None, "high")
+    assert agy.resumable("sid-kept") and not agy.resumable("sid-gone") and not agy.resumable("../x")
+    agy.resume = "sid-kept"
+    agy.command("PROMPT", {}, "s", None, ())
+    assert (home / APP / "conversations/sid-kept.db").is_file()  # clear() skipped on a warm start.
+    warm = []
+    agy.begin(SimpleNamespace(pid=None, kill=lambda: killed.append(2), stdin=SimpleNamespace(
+        write=lambda line: warm.append(json.loads(line)))), "s", "setup", "Setup.")
+    list(agy.handle({"id": 1, "result": {}}))
+    assert warm[-1]["method"] == "session/resume" and warm[-1]["params"]["sessionId"] == "sid-kept", warm[-1]
+    assert not any(m.get("method") == "session/new" for m in warm)
+    assert warm[-1]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"] == settings.render("PROMPT")
+    list(agy.handle({"id": 2, "result": {}}))
+    assert agy.session == agy.resume_id == "sid-kept"
+    assert [(m["params"]["configId"], m["params"]["value"]) for m in warm if m.get("method") ==
+            "session/set_config_option"][:2] == [("model", "gemini-4-neon"), ("thought_level", "high")]
+    assert warm[-1]["method"] == "session/prompt" and warm[-1]["params"]["sessionId"] == "sid-kept"
+    agy = Antigravity()
+    agy.resume = "sid-kept"
+    agy.command("PROMPT", {}, "s", None, ())
+    agy.begin(SimpleNamespace(pid=None, kill=lambda: killed.append(3), stdin=SimpleNamespace(write=lambda line: None)),
+              "s", "setup", "Setup.")
+    list(agy.handle({"id": 1, "result": {}}))
+    assert not list(agy.handle({"id": 2, "error": {"code": -32602, "message": "Unknown session"}})) and killed[-1] == 3
+    assert agy.setup_problem == "Antigravity refused a session: Unknown session." and agy.resume_id is None
+    Antigravity().command("PROMPT", {}, "s", None, ())  # A cold start clears the kept data folder.
+    assert not (home / APP / "conversations").exists()
     agy = Antigravity(None, "max")
     agy.command("PROMPT", {"render": {"command": "uv", "args": []}, "t3": {"type": "http", "url": "x"}}, "s", None,
                 ("t3_project_delete",))

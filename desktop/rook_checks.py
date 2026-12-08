@@ -1166,10 +1166,21 @@ def check_restart():
                 assert not d_rec["granted"] and "a recording" in d_rec["busy"], d_rec
                 c.recording = False
                 assert c.inbox.empty() and not c.delivering
-                dc, dout, derr = await asyncio.wait_for(run_relay("daily-restart"), 10)
+                real_turn = c.harness.turn
+
+                def daily_turn(agent, session, turn_id, text, *rest):
+                    real_turn(agent, session, turn_id, text, *rest)
+                    if c.handoff and c.handoff[0] == turn_id:
+                        c.handoff_output({"type": "result", "user_message_uuids": [turn_id], "result": "Daily handoff."})
+                c.harness.turn = daily_turn
+                try:
+                    dc, dout, derr = await asyncio.wait_for(run_relay("daily-restart"), 10)
+                finally:
+                    c.harness.turn = real_turn
                 assert dc == 0 and "Restarted Rook for the day." in dout, (dc, dout, derr)
                 assert any(line == "--user try-restart rook.service" for line in sys_log.read_text().splitlines())
                 assert c.stopping() and c.start_talk(asyncio.Event()) is None
+                assert c.journal.take_handoff(c.restart_grant["id"]) == "Daily handoff."
                 c.release_restart()
 
                 # 9b. A turn whose agent sent nothing past the first-output bound is no work: a restart does not wait
@@ -1983,6 +1994,23 @@ def check_agent():
         assert rows[-1] == ("agent_fallback", {"agent": "antigravity", "reason": "Stand-in closed three times in one minute."})
         assert notes == [("status", "Stand-in closed three times in one minute. " + relay.settings.render(
             f"You run on Claude Code for now. Tell {OWNER} that in one short sentence."))], notes
+        # B2b: a resume that fails in its setup turn immediately launches a fresh cold session on the same agent,
+        # once: no fallback to Claude Code, and no card when nobody asked. A fresh session that fails falls back.
+        c, rows[:], cards[:] = companion(), [], []
+        relaunched = []
+
+        async def fake_relaunch():
+            relaunched.append(1)
+            c.warming = False
+        c.launch_agent = fake_relaunch
+        c.resuming, c.harness.setup_problem = True, "Antigravity refused a session: Unknown session."
+        await close(c, warming=True)
+        assert rows[-1] == ("resume_failed", {"agent": "antigravity",
+                                              "reason": "Antigravity refused a session: Unknown session."}), rows
+        assert relaunched == [1] and c.agent is None
+        assert type(c.harness) is Standin and not c.resuming and not cards and c.harness.setup_problem is None
+        await close(c, warming=True)
+        assert rows[-1][0] == "agent_fallback" and type(c.harness) is harness.Claude, rows
         # A send that went out but whose result Rook cannot read: the owner hears that nothing follows it.
         c, notes[:] = companion(), []
         c.delegating, c.turn_tools, c.watcher = {}, [], SimpleNamespace(add=lambda *found, **_: notes.append(found))
@@ -2203,6 +2231,12 @@ def check_agent():
         c.agent, c.warming = SimpleNamespace(returncode=None, kill=lambda: killed.append(1)), True
         await c.setup_deadline(c.agent)  # Heard all along, but no answer: it falls back at the limit.
         assert rows[0][1]["reason"] == "Stand-in gave no answer to its setup turn within 0.3 seconds.", rows
+        for kind in ("antigravity", "claude"):  # One deadline covers a resume on every agent: it ends, never falls back.
+            c, rows[:] = companion(), []
+            c.agent_name, c.resuming = kind, True
+            c.agent, c.warming = SimpleNamespace(returncode=None, kill=lambda: killed.append(2)), True
+            await c.setup_deadline(c.agent)
+            assert killed[-1] == 2 and [event for event, _ in rows] == ["resume_timeout"] and type(c.harness) is Standin
         # Routing preferences: injected at session start under both harnesses, refreshed once on mtime change.
         import tempfile
         import agy_harness
@@ -2229,8 +2263,8 @@ def check_agent():
                 read_calls.append(updated)
                 return real_read(path, updated=updated)
 
-            async def start_session(kind, game=None, log_rows=None, roster=None):
-                launched, written = [], []
+            async def start_session(kind, game=None, log_rows=None, roster=None, extra=None):
+                launched, written, spawned = [], [], []
 
                 class FakeProc:
                     pid = None
@@ -2253,6 +2287,7 @@ def check_agent():
                 async def fake_exec(*argv, **kwargs):
                     proc = FakeProc()
                     launched.append(list(argv))
+                    spawned.append(kwargs)
                     return proc
 
                 asyncio.create_subprocess_exec = fake_exec
@@ -2273,8 +2308,10 @@ def check_agent():
                              else pi_harness.Pi() if kind == "pi" else codex_harness.Codex()))
                 if roster:
                     c.roster = roster
+                c.__dict__.update(extra or {})
                 c.exit.set()
                 await c.launch_agent()
+                c.check_argv, c.check_env = launched[-1], spawned[-1].get("env") or {}
                 c.warming = False
                 if kind in ("claude", "pi"):
                     session_prompt = launched[0][launched[0].index("--append-system-prompt") + 1]
@@ -2617,6 +2654,147 @@ def check_agent():
                     else:
                         personality_md.write_bytes(kept_personality)
                     shutil.rmtree(built_in)
+                # B2b and item 1: the session record, warm and cold starts, the quiet handoff, and the stop path.
+                session_record.check()
+                from dataclasses import replace as but
+                real_ram, real_replay, real_handoff_wait = session_record.is_ram_dir, recent_exchanges, HANDOFF_SECONDS
+                runtime, record_file = _desk.runtime_dir(), _desk.runtime_dir() / session_record.FILE
+                stored = []
+
+                async def fake_store(name, *args, on_late=None):
+                    stored.append((name, args))
+                    return "Watch the build thread." if name == "take_handoff" else True
+
+                async def stop_and_start(record, kind="claude", log_rows=None):
+                    assert session_record.write(record, record_file)
+                    taken = session_record.take(record_file)
+                    assert taken == record and not record_file.exists()  # Read once, deleted before any resume.
+                    return await start_session(kind, log_rows=log_rows,
+                                               extra={"session_record": taken, "store_write_async": fake_store})
+                try:
+                    session_record.is_ram_dir = lambda path, table=None: True
+                    globals()["recent_exchanges"] = lambda: ["The owner said: the replayed words."]
+                    personality_md.write_text("Be brief.\n")
+                    # A cold start in RAM keeps its session there: Claude Code's transcript folder for the working
+                    # folder is a link into the runtime folder. The agent's TMPDIR is a private folder there too.
+                    c, _, _ = await start_session("claude")
+                    link, kept = c.harness.sessions_link()
+                    assert os.readlink(link) == str(kept) and kept.is_dir() and kept.is_relative_to(runtime)
+                    assert "--no-session-persistence" not in c.check_argv and not c.resuming
+                    assert c.check_argv[c.check_argv.index("--session-id") + 1] == "s" == c.harness.resume_id
+                    tmp = runtime / session_record.TMP
+                    assert c.check_env["TMPDIR"] == str(tmp) and tmp.stat().st_mode & 0o777 == 0o700
+                    setup = "\n".join(strings(c.check_setup))
+                    assert "the replayed words" in setup and "--- The rook:delegate skill, from " in setup
+                    # A granted stop with every turn settled keeps the session; anything else keeps none.
+                    assert c.keeps_session({"kind": "restart"}) and not c.keeps_session({"kind": "daily"})
+                    assert not c.keeps_session(None)
+                    c.pending_turns = {"t1"}
+                    assert not c.keeps_session({"kind": "restart"})
+                    c.pending_turns, c.silent_turns = set(), [("t2",)]
+                    assert not c.keeps_session({"kind": "restart"})
+                    c.silent_turns = ()
+                    (kept / "s.jsonl").write_text("{}\n")  # What Claude Code wrote for the session.
+                    c.harness.keep_on_stop, c.agent, c.agent_reader = True, SimpleNamespace(returncode=0), None
+                    await c.leave_session_record({"id": "grant-1", "kind": "restart"})
+                    good = session_record.take(record_file)
+                    assert (good.stop_id, good.resume_id, good.daily, good.harness, good.fixed_hash) == (
+                        "grant-1", "s", False, "Claude Code", c.baseline.fixed_hash) and (kept / "s.jsonl").is_file()
+                    # Warm: same agent, model, effort and fixed inputs, in RAM, with the session kept. It resumes, with
+                    # no replay, no skill bodies and no handoff read, and keeps the baseline it was last told of, so
+                    # a file changed during the restart arrives as a turn note.
+                    personality_md.write_text("Be dry.\n")
+                    w, _, written = await stop_and_start(good)
+                    assert w.resuming and w.session_record is None and "--session-id" not in w.check_argv
+                    assert w.check_argv[w.check_argv.index("--resume") + 1] == "s" and w.harness.resume_id == "s"
+                    setup = "\n".join(strings(w.check_setup))
+                    assert RESUMED_SETUP in setup and "the replayed words" not in setup and "skill, from" not in setup
+                    assert not stored and w.baseline.files["personality"] == c.baseline.files["personality"]
+                    await w.submit("Hello.", "Images: none.", source="spoken")
+                    assert f"Your personality notes changed, at {personality_md}." in \
+                        written[-1]["message"]["content"][-1]["text"]
+                    # Cold, for each reason, with the kept session removed first. A record bound to a stop brings
+                    # that stop's handoff once, ahead of the replay.
+                    for change, reason in ((dict(fixed_hash="other"), "a fixed input changed"),
+                                           (dict(daily=True), "the daily restart"),
+                                           (dict(effort="low"), "the model or effort changed"),
+                                           (dict(harness="Codex"), "the agent changed"),
+                                           (dict(resume_id="gone"), "the kept session is gone"),
+                                           (dict(resume_id=""), "the stop kept no session")):
+                        (kept / "s.jsonl").write_text("{}\n")
+                        rows, stored[:] = [], []
+                        cold, _, _ = await stop_and_start(but(good, **change), log_rows=rows)
+                        assert not cold.resuming and ("agent_cold", {"agent": "claude", "reason": reason}) in rows, rows
+                        assert "--resume" not in cold.check_argv and not (kept / "s.jsonl").exists(), reason
+                        setup = "\n".join(strings(cold.check_setup))
+                        assert stored == [("take_handoff", ("grant-1",))], stored
+                        assert setup.index("your last session wrote this handoff") < setup.index(
+                            "Watch the build thread.") < setup.index("the replayed words"), setup[-600:]
+                    rows, stored[:] = [], []  # A crash leaves no record: cold, with no handoff read.
+                    crash, _, _ = await start_session("claude", log_rows=rows, extra={"store_write_async": fake_store})
+                    assert not crash.resuming and not stored and not [r for r in rows if r[0] == "agent_cold"]
+                    rows = []
+                    session_record.is_ram_dir = lambda path, table=None: False  # A runtime folder on disk, as a Mac's.
+                    off, _, _ = await stop_and_start(good, log_rows=rows)
+                    assert ("agent_cold", {"agent": "claude", "reason": "the runtime folder is not in RAM"}) in rows
+                    assert "--no-session-persistence" in off.check_argv and off.harness.resume_id is None
+                    assert off.check_env.get("TMPDIR") == os.environ.get("TMPDIR")
+                    session_record.is_ram_dir = lambda path, table=None: True
+                    os.unlink(link)  # The person's own transcript folder is never replaced: that start keeps none.
+                    link.mkdir()
+                    (link / "theirs.jsonl").write_text("mine")
+                    own, _, _ = await start_session("claude")
+                    assert "--no-session-persistence" in own.check_argv and not link.is_symlink()
+                    assert (link / "theirs.jsonl").read_text() == "mine" and not own.harness.resumable("theirs")
+                    shutil.rmtree(link)
+                    # The stop path: a daily stop leaves a record for its handoff and keeps no session; a process
+                    # that had to be killed keeps none; a stop with no grant leaves no record.
+                    kept.mkdir(parents=True)
+                    (kept / "s.jsonl").write_text("{}\n")
+                    c.harness.keep_on_stop = False
+                    await c.leave_session_record({"id": "grant-4", "kind": "daily"})
+                    daily = session_record.take(record_file)
+                    assert daily.daily and daily.resume_id == "" and not kept.exists()
+                    c.harness.keep_on_stop, c.agent = True, SimpleNamespace(returncode=-9)
+                    await c.leave_session_record({"id": "grant-5", "kind": "restart"})
+                    assert session_record.take(record_file).resume_id == ""
+                    await c.leave_session_record(None)
+                    assert not record_file.exists()
+                    # The quiet handoff: one request inside its own grant, never through submit, its output dropped
+                    # and never spoken. Its result ends it, and the text is kept for that stop.
+                    h, _, written = await start_session("claude", extra={"store_write_async": fake_store,
+                                                                        "journal": True})
+                    h.restart_grant = {"id": "grant-6", "kind": "restart", "who": "a", "reason": "b", "since": 0,
+                                       "until": time.monotonic() + RESTART_GRANT_SECONDS, "joined": {}}
+                    assert not (await h.write_handoff(json.dumps({"id": "grant-x"})))["ok"]
+                    stored[:] = []
+                    asking = asyncio.ensure_future(h.write_handoff(json.dumps({"id": "grant-6"})))
+                    await asyncio.sleep(0)
+                    ask = written[-1]
+                    assert "Handoff, not a request from" in ask["message"]["content"][-1]["text"] and h.handoff
+                    assert h.restart_grant["until"] > time.monotonic() + HANDOFF_SECONDS  # The grant covers it.
+                    assert h.handoff_output({"type": "stream_event", "event": {"type": "content_block_start",
+                                                                               "content_block": {"type": "text"}}})
+                    assert h.handoff_output({"type": "result", "user_message_uuids": [ask["uuid"]],
+                                             "result": " Watch the build thread. "})
+                    assert await asking == {"ok": True, "saved": True} and h.handoff is None
+                    assert h.restart_grant.get("cold") is True and not h.keeps_session(h.restart_grant)
+                    assert stored == [("save_handoff", ("grant-6", "Watch the build thread."))], stored
+                    assert h.restart_grant["until"] <= time.monotonic() + RESTART_GRANT_SECONDS
+                    globals()["HANDOFF_SECONDS"] = 0.05  # No answer in time: no handoff, the agent is stopped, and
+                    stored[:] = []  # its late output is still dropped while the grant holds, and cleared on release.
+                    assert await h.write_handoff(json.dumps({"id": "grant-6"})) == {"ok": True, "saved": False}
+                    assert written[-1]["request"]["subtype"] == "interrupt" and not stored and h.handoff
+                    assert h.handoff_output({"type": "stream_event", "event": {"type": "content_block_stop"}})
+                    h.release_restart("grant-6")
+                    assert h.handoff is None and h.restart_grant is None
+                finally:
+                    session_record.is_ram_dir = real_ram
+                    globals().update(recent_exchanges=real_replay, HANDOFF_SECONDS=real_handoff_wait)
+                    if kept_personality is None:
+                        personality_md.unlink(missing_ok=True)
+                    else:
+                        personality_md.write_bytes(kept_personality)
                 # Each other agent renders its copies again on refresh. Codex links a new skill of the owner's too.
                 fresh_md = harness.rook_skills_dir() / "fresh-own/SKILL.md"
                 for kind in ("codex", "pi", "antigravity"):
@@ -10711,7 +10889,7 @@ def check_journal():
         def turn(agent, session, turn_id, text, shots, steer):
             if c.journal and not c.journal_down and not late:  # The row is in before the hand-over, in every path.
                 row = c.journal.read("SELECT state, conversation FROM requests WHERE turn = ?", (turn_id,))
-                assert row and row[0]["state"] == "accepted" and row[0]["conversation"] == session, (turn_id, row)
+                assert row and row[0]["state"] == "accepted" and row[0]["conversation"] == c.run_id, (turn_id, row)
             sent.append(text)
         c.__dict__.update(
             agent=SimpleNamespace(returncode=None, stdout=None), turn_tools=[], step_task=None, step_lit=False,
@@ -12086,7 +12264,7 @@ def check_journal():
             {"threadId": relay.BUILD_THREAD, "messageId": f"message:mcp:client:s:thread-send:{key}",
              "runId": "run:ordinal:4", "status": "running", "delivery": "steered"}))
         row = sends(c)[key]
-        assert (row["outcome"], row["brief"], row["conversation"], row["tool"]) == ("landed", None, c.session, "handoff")
+        assert (row["outcome"], row["brief"], row["conversation"], row["tool"]) == ("landed", None, c.run_id, "handoff")
         assert row["result"].endswith(f":thread-send:{key} steered") and row["turn"] in c.pending_turns
         assert work_marked(number) and not (fake / "calls.log").exists()
         # Every sentence the agent reads about a send stays under the house limit of twenty words.

@@ -3298,8 +3298,8 @@ def check_deploy():
             calls.append(command)
             return rook["ready"] if command == "ready" else {"ok": True} if command == "refresh" else None
 
-        def restart(reason):  # A new Rook reads the attempt from the record as it starts, as main() does.
-            calls.append("restart")
+        def restart(reason, cold=False):  # A new Rook reads the attempt from the record as it starts, as main() does.
+            calls.append("restart cold" if cold else "restart")
             if rook.get("refused"):
                 sys.exit("Rook did not grant the restart in time.")
             if rook["good"]:
@@ -3378,6 +3378,11 @@ def check_deploy():
         rook["refused"] = True
         assert run(c4) == 1 and "did not grant" in "\n".join(said), said
         assert git_out("rev-parse", "HEAD") == c3 and deploy.read_record(record).state == "rolled_back"
+        # 8. A prompt file the agent's start bakes in changed: the restart is cold, so the agent writes a handoff.
+        rook["refused"] = False
+        c5 = commit({"prompts/house-style.md": "v2\n"})
+        git_out("checkout", "-q", "--detach", c3)
+        assert run(c5) == 0 and calls.count("restart cold") == 1 and "restart" not in calls, (said, calls)
     print("Relay deploy: all checks passed.")
 
 

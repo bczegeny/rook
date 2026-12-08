@@ -222,6 +222,8 @@ ROSTER_COLUMNS = ("orchestrator", "machine", "id", "project", "title", "status",
 # usage: numbers only, one row per finished agent turn.
 # item_turns: which queued item went into which turn, written at every hand-over, batch and ride-along, for relay.py
 # why. Ids and times only, never the item's words.
+# handoffs: the agent's own note to its next session, written inside a restart grant before a cold start Rook foresaw,
+# bound to that stop's grant id. The next start reads it once, ahead of the replay, and marks it used.
 LINE_TABLES = (
     """
     CREATE TABLE IF NOT EXISTS turn_lines (
@@ -261,6 +263,8 @@ LINE_TABLES = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_item_turns_thread ON item_turns (thread)",
     "CREATE INDEX IF NOT EXISTS idx_item_turns_turn ON item_turns (turn)",
+    "CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, stop_id TEXT, text TEXT NOT NULL, made REAL NOT NULL, "
+    "used REAL)",
 )
 
 
@@ -532,6 +536,7 @@ class Journal:
                                   (now - NOTE_KEEP_SECONDS,))
                 self.conn.execute("DELETE FROM usage WHERE at < ?", (now - NOTE_KEEP_SECONDS,))
                 self.conn.execute("DELETE FROM item_turns WHERE at < ?", (now - NOTE_KEEP_SECONDS,))
+                self.conn.execute("DELETE FROM handoffs WHERE made < ?", (now - NOTE_KEEP_SECONDS,))
                 self.committed()
             except BaseException:
                 self.rolled_back()
@@ -541,6 +546,27 @@ class Journal:
         """Leave one line for Rook's next turn. Return its id."""
         with self.lock, self.transaction():
             return add_line(self.conn, text, source, line=line)
+
+    def save_handoff(self, stop_id, text, made=None):
+        """Keep the agent's handoff for the start after the stop stop_id. Return its id."""
+        handoff = os.urandom(8).hex()
+        with self.lock, self.transaction():
+            self.conn.execute("INSERT INTO handoffs (id, stop_id, text, made) VALUES (?, ?, ?, ?)",
+                              (handoff, stop_id, text, time.time() if made is None else made))
+        return handoff
+
+    def take_handoff(self, stop_id=None, now=None):
+        """The newest unused handoff for the stop stop_id, or of any stop with None, once: it is marked used. "" when
+        there is none. One older than NOTE_KEEP_SECONDS is never given."""
+        now = time.time() if now is None else now
+        with self.lock, self.transaction():
+            row = self.conn.execute("SELECT id, text FROM handoffs WHERE used IS NULL AND made >= ? AND (? IS NULL OR "
+                                    "stop_id = ?) ORDER BY made DESC LIMIT 1",
+                                    (now - NOTE_KEEP_SECONDS, stop_id, stop_id)).fetchone()
+            if row is None:
+                return ""
+            self.conn.execute("UPDATE handoffs SET used = ? WHERE id = ?", (now, row["id"]))
+            return row["text"]
 
     def owed_turn_lines(self, now=None):
         """The owed turn lines, as owed_lines gives them, on the record's own connection."""
@@ -1475,6 +1501,16 @@ def check():
         record.prune_events(now=time.time() + EVENT_KEEP_SECONDS + 60)
         assert not record.read("SELECT * FROM events") and Journal(record.file).open().high == high
         assert read_events(record.file, 1, high) is None and read_events(record.file, high, high) == []
+        # Item 1's handoffs: bound to their stop, read once, never past a week, and pruned at a start.
+        record.save_handoff("stop-1", "Watch the build thread.")
+        record.save_handoff("stop-old", "Too old.", made=time.time() - NOTE_KEEP_SECONDS - 60)
+        assert record.take_handoff("stop-2") == "" and record.take_handoff("stop-old") == ""
+        assert record.take_handoff("stop-1") == "Watch the build thread." and record.take_handoff("stop-1") == ""
+        record.save_handoff("stop-3", "Newest.")
+        assert record.take_handoff() == "Newest." and record.take_handoff() == ""
+        record.settle_start("s12", [], lambda row: None)
+        assert [row["stop_id"] for row in record.read("SELECT stop_id FROM handoffs ORDER BY stop_id")] == [
+            "stop-1", "stop-3"]
     print("Request journal: all checks passed.")
 
 

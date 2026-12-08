@@ -212,7 +212,7 @@ relay.py memory install-shared
 relay.py memory remove-shared
                             Undo Rook's shared memory install from its manifest, leave all notes in place,
                             and copy Rook's notes back to Rook's own memory folder.
-relay.py restart [--timeout DURATION] [--reason TEXT]
+relay.py restart [--timeout DURATION] [--reason TEXT] [--cold]
                             Ask Rook to reserve a quiet moment and restart it for a deploy. Leave the note
                             first. It waits for a quiet moment and may take minutes, so run it with a long
                             shell timeout. It prints blockers at most once a minute and exits non-zero without
@@ -221,8 +221,10 @@ relay.py restart [--timeout DURATION] [--reason TEXT]
                             for while Rook is already stopping joins that stop too. One asked for while Rook is
                             starting waits for it, then asks for its own, unless a later start already runs
                             its commit. On a Mac, which reports neither, it restarts Rook once more. A copy
-                            with no git checkout joins no other restart: it waits, then has its own.
-relay.py deploy COMMIT [--timeout SECONDS]
+                            with no git checkout joins no other restart: it waits, then has its own. A
+                            planned restart resumes Rook's conversation when it can. --cold says the next
+                            session starts fresh, so Rook's agent first writes a handoff to it.
+relay.py deploy COMMIT [--timeout SECONDS] [--cold]
                             Put COMMIT live in this checkout, one deploy at a time. It probes COMMIT from a
                             scratch copy first, and on a failure nothing moves. Then it moves the checkout and
                             does what the change needs: nothing, a note, an overlay reload, or a restart at a
@@ -230,6 +232,8 @@ relay.py deploy COMMIT [--timeout SECONDS]
                             and when it never does, it moves back to the previous commit and restarts Rook once.
                             Run it with a long shell timeout. With no git checkout, give no COMMIT: it probes
                             and restarts Rook as it is, with no rollback. --checkout PATH is for checks.
+                            A change to a prompt or plugin file, or --cold, restarts it as relay.py restart
+                            --cold does.
 relay.py update --check     Print the installed version and the newest one on GitHub. It changes nothing.
 relay.py update [TAG|COMMIT]
                             Update an installed Rook: fetch its source, move the checkout to the newest
@@ -2923,6 +2927,17 @@ def parse_wait_args(argv, usage, default_reason):
     return timeout, reason
 
 
+HANDOFF_WAIT_SECONDS = 30  # Rook waits at most 20 seconds for its agent's handoff, inside the restart grant.
+
+
+def ask_handoff(token):
+    """Item 1: before a cold start Rook can foresee, ask it, inside the grant that token holds, for its agent's own
+    handoff to the next session. The restart goes on with or without one."""
+    answer = ask_rook("restart handoff", json.dumps({"id": token}), wait=HANDOFF_WAIT_SECONDS)
+    utter("Rook's agent wrote a handoff for its next session." if answer and answer.get("saved") else
+          "Rook's agent wrote no handoff, so its next session starts from the recent conversation alone.", flush=True)
+
+
 def daily_restart():
     """Restart the running Rook once, when the dream job is done and Rook is idle. A stopped Rook stays stopped."""
     give_up = time.time() + DAILY_GIVE_UP_SECONDS
@@ -2959,6 +2974,8 @@ def daily_restart():
             print("The dream is still running." if dreaming else "Rook is busy.",
                   f"Trying again in {span(DAILY_RETRY_SECONDS)}.", flush=True)
             time.sleep(DAILY_RETRY_SECONDS)
+        if granted_token:  # The daily restart always starts a fresh session.
+            ask_handoff(granted_token)
         write_note(note)
         # try-restart restarts Rook only while it runs, so a Rook stopped meanwhile stays stopped.
         if desk.IS_MAC:
@@ -3330,7 +3347,8 @@ def deploy_steps(timeout=None, note=None):
     --install's restart note, which lets Rook's agent ask for that one restart."""
     import deploy
     wait = ["--timeout", timeout] if timeout else []
-    return deploy.Steps(ask_rook, lambda reason: restart_command([*wait, "--reason", reason], note=note),
+    return deploy.Steps(ask_rook, lambda reason, cold=False: restart_command(
+                            [*wait, "--reason", reason, *(["--cold"] if cold else [])], note=note),
                         lambda reason: reload_overlay_command([*wait, "--reason", reason]))
 
 
@@ -3342,9 +3360,10 @@ def deploy_command(argv):
     args = list(argv)
     checkout = Path(take_option(args, "--checkout", str(ROOT))).resolve()
     seconds = take_option(args, "--timeout", str(deploy.READY_SECONDS))
+    cold, args = "--cold" in args, [arg for arg in args if arg != "--cold"]
     if not seconds.isdigit() or not 0 < int(seconds) <= 600 or len(args) > 1 or args[:1] and args[0].startswith("-"):
-        leave("Usage: relay.py deploy COMMIT [--timeout SECONDS]")
-    sys.exit(deploy.run(args[0] if args else None, checkout, deploy_steps(), ready_seconds=int(seconds)))
+        leave("Usage: relay.py deploy COMMIT [--timeout SECONDS] [--cold]")
+    sys.exit(deploy.run(args[0] if args else None, checkout, deploy_steps(), ready_seconds=int(seconds), cold=cold))
 
 
 def restart_status_line(answer):
@@ -3422,8 +3441,9 @@ def restart_command(argv, note=None):
         else:
             utter("No restart is waiting.")
         return
+    cold, argv = "--cold" in argv, [arg for arg in argv if arg != "--cold"]
     timeout, reason = parse_wait_args(
-        argv, "Usage: relay.py restart [--timeout DURATION] [--reason TEXT] | --status | --cancel", "a deploy")
+        argv, "Usage: relay.py restart [--timeout DURATION] [--reason TEXT] [--cold] | --status | --cancel", "a deploy")
     active = [None]
     prior_signals = install_stop_signals()
     try:
@@ -3431,6 +3451,8 @@ def restart_command(argv, note=None):
         utter(waited, flush=True)
         if token == "restarted":
             return
+        if cold and token:  # A start that cannot resume: the agent leaves itself a handoff first.
+            ask_handoff(token)
         if note and "noted" not in active:  # A note this request left as Rook stopped is not written twice.
             write_note(note)
         if desk.IS_MAC:

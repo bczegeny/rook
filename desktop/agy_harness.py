@@ -588,14 +588,16 @@ class Antigravity(Harness):
         home = antigravity_home.build(wow="wow" in self.servers)
         self.rendered_skills = home / "config/plugins/rook/skills"
         eager = {spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers()}  # Active plugins' tool servers.
-        clear()
+        if not self.resume:  # A warm start keeps the data folder, its session in it.
+            clear()
         # Rook's servers go in the private mcp_config.json, the one place where agy takes which tools it declares
         # up front (eager) and which it allows: in session/new, agy decides that itself.
         entries = {name: {"command": server["command"], "args": server.get("args", []),
                           "tools": {tool: {"eager": True} for tool in antigravity_home.EAGER_TOOLS.get(name, eager.get(name, ()))}}
                    for name, server in self.servers.items()}
         if self.t3_url:  # The sign-in, by a link: agy reads it there, and nothing else is copied out.
-            (home / APP).mkdir(parents=True)
+            (home / APP).mkdir(parents=True, exist_ok=True)
+            (home / APP / "mcp_oauth_tokens.json").unlink(missing_ok=True)
             (home / APP / "mcp_oauth_tokens.json").symlink_to(T3_TOKENS)
             entries["t3"] = {"url": self.t3_url, "enabledTools": list(antigravity_home.T3_TOOLS),
                              "tools": {name: {"eager": True} for name in antigravity_home.T3_EAGER}}
@@ -614,13 +616,21 @@ class Antigravity(Harness):
         return [*ENV, "agy", "acp", "--gemini-dir", str(home), "--app-data-dir", APP,
                 *(["--dangerously-skip-permissions"] if self.permission_mode == "full" else [])]
 
+    def resumable(self, resume_id):
+        """Whether agy's data folder still holds the session resume_id names."""
+        try:
+            return bool(resume_id and re.fullmatch(r"[\w-]+", resume_id)
+                        and next((antigravity_home.HOME / APP).glob(f"**/*{resume_id}*"), None))
+        except OSError:
+            return False
+
     def setup(self, start, later, wow):
         """The setup turn's text. agy has every tool of the session's servers from the start."""
         return antigravity_home.setup(wow)
 
     def begin(self, process, session, uuid, text):
         """Start the handshake, and queue the setup turn until the session exists."""
-        self.process, self.session = process, None
+        self.process, self.session, self.resume_id = process, None, None
         self.next_id, self.calls, self.outbox, self.open, self.folded = 0, {}, [], [], []
         self.texting, self.answer, self.tools, self.asks, self.declined = False, "", set(), {}, None
         self.tool_names = {}  # Each tool call's name, by its id.
@@ -930,7 +940,7 @@ class Antigravity(Harness):
                 waiting.cancel()
             if self.process is process and not self.setup_done:
                 print(f"antigravity: setup ended unanswered {self.progress()}", file=sys.stderr)
-            if self.process is process:  # Not the files of a newer launch.
+            if self.process is process and not self.keep_on_stop:  # Not the files of a newer launch, or a kept session.
                 clear()
 
     def trace(self, message):
@@ -938,7 +948,8 @@ class Antigravity(Harness):
         at = round(time.monotonic() - self.began, 1)
         kind = message.get("method") or self.calls.get(message.get("id"), (None,))[0]
         update = ((message.get("params") or {}).get("update") or {})
-        stage = ({"initialize": "initialized", "session/new": "session opened", "prompt": "answer"}.get(kind)
+        stage = ({"initialize": "initialized", "session/new": "session opened", "session/resume": "session resumed",
+                  "prompt": "answer"}.get(kind)
                  or {"agent_thought_chunk": "first thought", "agent_message_chunk": "first text"}.get(
                      update.get("sessionUpdate")))
         if stage and "error" in message:  # Such as a missing sign-in: say so, with the error's code only.
@@ -1057,10 +1068,15 @@ class Antigravity(Harness):
                 del self.calls[older]  # Should it still come, handle() drops it as an unknown id.
         if kind == "initialize" and not error:
             append = prepared["append"] if "append" in prepared else self.system_append()
-            self.call("session/new", {"cwd": self.cwd, "_meta": {"antigravity": {"systemPrompt": {"append": append}}},
-                                      "mcpServers": []})  # Rook's servers come from mcp_config.json.
-        elif kind == "session/new" and not error:
-            self.session = message["result"]["sessionId"]
+            # A warm start resumes the kept session: session/resume restores it with no replay, as session/load would.
+            self.call("session/resume" if self.resume else "session/new",
+                      {**({"sessionId": self.resume} if self.resume else {}), "cwd": self.cwd,
+                       "_meta": {"antigravity": {"systemPrompt": {"append": append}}},
+                       "mcpServers": []})  # Rook's servers come from mcp_config.json.
+        elif kind in ("session/new", "session/resume") and not error:
+            # A resumed session is back on agy's default model, so the options below go again.
+            self.session = (message.get("result") or {}).get("sessionId") or self.resume
+            self.resume_id = self.session
             mode = AGY_MODES.get(self.permission_mode)  # None for inherit: the person's own agentMode rules.
             for option, value in (("model", self.model), ("thought_level", EFFORTS.get(self.effort, "low")),
                                   *((("mode", mode),) if mode else ())):
@@ -1071,8 +1087,8 @@ class Antigravity(Harness):
             for uuid, blocks in self.outbox:
                 self.prompt_now(uuid, blocks)
             self.outbox.clear()
-        elif kind in ("initialize", "session/new"):
-            # With no session, agy is no use. Ending it ends the stream before the setup answer, so Rook falls back.
+        elif kind in ("initialize", "session/new", "session/resume"):
+            # With no session, agy is no use. A failed resume ends it too, and Rook starts a fresh session. Ending it ends the stream before the setup answer, so Rook falls back.
             print(f"antigravity: {kind} failed{', not signed in' if signed_out(error) else ''}: {error}",
                   file=sys.stderr)
             self.setup_problem = ("Antigravity is not signed in. Run agy in a terminal and finish the Google sign-in, "
