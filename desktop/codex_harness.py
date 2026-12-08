@@ -421,7 +421,7 @@ def write_skills(link, wow=False, plugin_skills=None, user_rook_skills=None, age
 
 
 def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_skills=None,
-               user_rook_skills=None, agents_dir=None, wow=None, host_skills=None):
+               user_rook_skills=None, agents_dir=None, wow=None, host_skills=None, keep=False):
     """Build Rook's private CODEX_HOME and return its Path.
 
     Starts from the person's full ~/.codex/config.toml and overrides only the keys Rook must own:
@@ -436,11 +436,15 @@ def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_
     agents = AGENTS if agents_dir is None else Path(agents_dir)
     mode = permission_mode() if mode is None else mode
 
-    clear(target)
+    if not keep:  # A warm start keeps the home, and the thread it holds; Rook's own files below are written again.
+        clear(target)
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     target.chmod(0o700)
 
     # Link credentials and user execpolicy rules without copying or inspecting secrets.
+    for name in ("auth.json", ".credentials.json", "rules"):
+        if (target / name).is_symlink():
+            (target / name).unlink()
     for name in ("auth.json", ".credentials.json"):
         src = real_home / name
         if src.exists():
@@ -665,13 +669,22 @@ class Codex(Harness):
         self.servers = dict(servers or {})
         self.denied = tuple(denied or ())
         self.mode = permission_mode()
-        if self.home is not None:
+        if self.home is not None and not self.resume:
             clear(self.home)
-        self.home = build_home(self.servers, denied=self.denied, mode=self.mode)
+        self.home = build_home(self.servers, denied=self.denied, mode=self.mode, keep=bool(self.resume))
         self.rendered_skills = self.home / "skills"
         self.wow = "wow" in self.servers
         return ["env", f"CODEX_HOME={self.home}", f"BROWSER={desk.false_exe()}",
                 "codex", "app-server", "--listen", "stdio://"]
+
+    def resumable(self, resume_id):
+        """Whether the private CODEX_HOME in RAM still holds the thread resume_id names."""
+        if not (self.keep_sessions and resume_id and re.fullmatch(r"[\w-]+", resume_id)):
+            return False
+        try:
+            return bool(next((desk.runtime_dir() / "rook-codex/sessions").glob(f"**/*{resume_id}*.jsonl"), None))
+        except OSError:
+            return False
 
     def refresh_skills(self):
         """Render Rook's skills for Codex again and link any new skill of the owner's, switched whole."""
@@ -684,7 +697,7 @@ class Codex(Harness):
 
     def begin(self, process, session, uuid, text):
         """Start the app-server handshake and queue the setup turn until the ephemeral thread exists."""
-        self.process = process
+        self.process, self.resume_id = process, None
         self.run_id = secrets.token_hex(6)
         self.next_id = 0
         self.calls = {}  # rpc_id -> (kind, payload)
@@ -813,7 +826,7 @@ class Codex(Harness):
                 self._decline_all_asks(process, cancel=True, withdraw=False, ignore_io=True)
             if self.process is process and not self.setup_done:
                 print(f"codex: setup ended unanswered {self.progress()}", file=sys.stderr)
-            if self.process is process and self.home is not None:
+            if self.process is process and self.home is not None and not self.keep_on_stop:
                 clear(self.home)
 
     # ---- internal helpers ----
@@ -924,7 +937,7 @@ class Codex(Harness):
         at = round(time.monotonic() - self.began, 1)
         kind = message.get("method") or self.calls.get(message.get("id"), (None,))[0]
         stage = {"initialize": "initialized", "account/read": "account checked", "thread/start": "thread started",
-                 "mcpServerStatus/list": "mcp checked", "turn/started": "turn started",
+                 "thread/resume": "thread resumed", "mcpServerStatus/list": "mcp checked", "turn/started": "turn started",
                  "item/agentMessage/delta": "first text", "turn/completed": "answer"}.get(kind)
         if stage and "error" in message:
             stage = f"{kind} failed ({(message.get('error') or {}).get('code')})"
@@ -1028,9 +1041,11 @@ class Codex(Harness):
                 self.process.kill()
                 return
             instructions = prepared["instructions"] if "instructions" in prepared else self.developer_instructions()
+            # A kept thread is written to the private CODEX_HOME, in RAM. A warm start resumes it, and Codex keeps its
+            # first developer instructions then.
             params = {
+                **({"threadId": self.resume} if self.resume else {"ephemeral": not self.keep_sessions}),
                 "cwd": self.cwd,
-                "ephemeral": True,
                 "developerInstructions": instructions,
             }
             if self.model:
@@ -1038,16 +1053,17 @@ class Codex(Harness):
             if mapping := PERMISSION_MODES.get(self.mode):
                 params["sandbox"] = mapping["sandbox"]
                 params["approvalPolicy"] = mapping["approvalPolicy"]
-            self.call("thread/start", params)
-        elif kind == "thread/start":
-            if error:
+            self.call("thread/resume" if self.resume else "thread/start", params)
+        elif kind in ("thread/start", "thread/resume"):
+            if error:  # A failed resume ends Codex too, and Rook starts a fresh thread.
                 self._fail_startup(kind, error)
                 return
             thread = result.get("thread") or {}
-            self.thread_id = thread.get("id")
+            self.thread_id = thread.get("id") or (self.resume if kind == "thread/resume" else None)
             if not self.thread_id:
-                self._fail_startup(kind, {"message": "thread/start returned no thread id"})
+                self._fail_startup(kind, {"message": f"{kind} returned no thread id"})
                 return
+            self.resume_id = self.thread_id if self.keep_sessions else None
             self.call("mcpServerStatus/list", {"threadId": self.thread_id})
         elif kind == "mcpServerStatus/list":
             entries = (result.get("data") or []) if not error else []
@@ -2080,6 +2096,40 @@ def check():
                 os.environ.pop("CODEX_HOME", None)
             else:
                 os.environ["CODEX_HOME"] = saved_codex_home
+
+    # B2b: in RAM a thread is kept (ephemeral false) and its id is the resume id; a warm start sends thread/resume with
+    # that id in place of thread/start, and a refused resume ends Codex, so Rook starts a fresh thread.
+    def handshake(cx, thread_answer):
+        sent, killed = [], []
+        cx.mode, cx.prompt = "inherit", "P"
+        cx.begin(SimpleNamespace(pid=None, kill=lambda: killed.append(1),
+                                 stdin=SimpleNamespace(write=lambda b: sent.append(json.loads(b)))), "s", "u", "Setup.")
+        cx.developer_instructions = lambda: "P"
+        list(cx.handle({"id": 1, "result": {}}))
+        list(cx.handle({"id": 2, "result": {"account": {"type": "chatgpt"}}}))
+        asked = sent[-1]
+        list(cx.handle({"id": 3, **thread_answer}))
+        return asked, killed
+    kept = Codex()
+    kept.keep_sessions = True
+    asked, _ = handshake(kept, {"result": {"thread": {"id": "thr-9"}}})
+    assert asked["method"] == "thread/start" and asked["params"]["ephemeral"] is False and kept.resume_id == "thr-9"
+    asked, _ = handshake(Codex(), {"result": {"thread": {"id": "thr-1"}}})
+    assert asked["params"]["ephemeral"] is True and "threadId" not in asked["params"]  # Off RAM: ephemeral, as before.
+    warm = Codex()
+    warm.keep_sessions, warm.resume = True, "thr-9"
+    asked, _ = handshake(warm, {"result": {"thread": {"id": "thr-9"}}})
+    assert asked["method"] == "thread/resume" and asked["params"]["threadId"] == "thr-9", asked
+    assert "ephemeral" not in asked["params"] and warm.thread_id == warm.resume_id == "thr-9"
+    asked, killed = handshake(warm, {"error": {"code": -32600, "message": "no rollout found"}})
+    assert killed and warm.setup_problem == "Codex refused a session: no rollout found." and warm.resume_id is None
+    rollouts = desk.runtime_dir() / "rook-codex/sessions/2026/12/07"
+    rollouts.mkdir(parents=True, exist_ok=True)
+    (rollouts / "rollout-2026-12-07T01-00-00-thr-9.jsonl").write_text("{}\n")
+    try:
+        assert warm.resumable("thr-9") and not warm.resumable("thr-8") and not Codex().resumable("thr-9")
+    finally:
+        clear(desk.runtime_dir() / "rook-codex")
 
     print("Codex harness: all checks passed.")
 

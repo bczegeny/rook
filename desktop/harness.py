@@ -365,6 +365,13 @@ class Harness(ABC):
     heard = 0  # Monotonic timestamp of the last message received from the agent.
     rook_prefix = False  # True when the agent lists Rook's skills as rook:<name>. Otherwise they go by bare name.
     rendered_skills = None  # Rook's skills folder as this agent reads it, set by command().
+    # B2b. Rook sets keep_sessions when its runtime folder is in RAM: the agent then keeps its session there. resume is
+    # the provider's id to resume at this launch, set before command(), else None. resume_id is the running session's
+    # id once known, for the session record. keep_on_stop, set at a planned stop, keeps the session files at the end.
+    keep_sessions = False
+    resume = None
+    resume_id = None
+    keep_on_stop = False
 
     def __init__(self, model=None, effort=None):
         self.model, self.effort = model or self.model, effort or self.effort
@@ -397,6 +404,10 @@ class Harness(ABC):
     def ready(self):
         """Return None when the agent can start, or one short sentence on why it cannot."""
         return None
+
+    def resumable(self, resume_id):
+        """Whether this agent kept the session resume_id names, so a warm start can resume it. None keeps nothing."""
+        return False
 
     def refresh_skills(self):
         """Render the running agent's skill copies again, switched whole, for relay.py refresh and a changed skill. A
@@ -528,6 +539,8 @@ class Claude(Harness):
         # The preloaded skills' allowed-tools: the grant the Skill tool would give, as the agent may never load them.
         grants = skill_grants(*(folder / "SKILL.md" for folder in (
             *([self.rendered_skills / "delegate"] if self.rendered_skills else []), rook_skills_dir() / "workspace")))
+        kept = self.keep_sessions and self.link_sessions()  # Transcripts go to RAM, or nowhere.
+        self.resume_id = (self.resume or session) if kept else None
         return [
             "claude", "-p", "--model", self.model, "--effort", self.effort,
             # The overlay answers every permission request that the mode leaves.
@@ -541,16 +554,56 @@ class Claude(Harness):
             *(["--allowedTools", *(["mcp__t3__t3_pending_request"] if t3 else []), *grants] if t3 or grants else []),
             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages",
-            "--append-system-prompt", prompt, "--session-id", session,
+            "--append-system-prompt", prompt,
+            *(["--resume", self.resume] if kept and self.resume else ["--session-id", session]),
             # Rook's own skills, from skills/ (with rook:wow added only when --wow is active), naming the owner.
             "--plugin-dir", str(owned),
             # The owner's custom skills live in ~/.config/rook/skills and load as rook-user:<name>.
             *(["--plugin-dir", str(custom_plugin)] if custom_plugin else []),
             # Hide user coding skills and plugins while keeping user hooks such as DCG.
             *(["--settings", str(settings_path)] if settings_path else []),
-            # Claude Code would otherwise keep every screenshot in its session history.
-            "--no-session-persistence", *(["--mcp-config", json.dumps({"mcpServers": servers})] if servers else []),
+            # Claude Code would otherwise keep every screenshot in its session history on disk.
+            *([] if kept else ["--no-session-persistence"]),
+            *(["--mcp-config", json.dumps({"mcpServers": servers})] if servers else []),
         ]
+
+    def sessions_link(self):
+        """(link, target): Claude Code's transcript folder for the agent's working folder, and Rook's RAM folder for it.
+        None when the folder name would be cut and hashed, which Rook does not work out."""
+        slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(getattr(self, "workspace", None) or os.getcwd()))
+        if len(slug) > 200:
+            return None
+        return claude_config_dir() / "projects" / slug, desk.runtime_dir() / "rook-claude-sessions" / slug
+
+    def link_sessions(self):
+        """Point Claude Code's transcript folder for the working folder at Rook's RAM folder. A folder or link that is
+        not Rook's stays as it is, and the session keeps no transcript: return False."""
+        pair = self.sessions_link()
+        if not pair:
+            return False
+        link, target = pair
+        try:
+            if link.is_symlink():
+                if not Path(os.readlink(link)).is_relative_to(desk.runtime_dir() / "rook-claude-sessions"):
+                    return False  # The person's own link.
+            elif link.exists():
+                return False  # The person's own folder.
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not link.is_symlink() or os.readlink(link) != str(target):
+                temp = link.with_name(f".{link.name}.{os.getpid()}.link")
+                temp.unlink(missing_ok=True)
+                link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                temp.symlink_to(target)
+                os.replace(temp, link)
+        except OSError as error:
+            print(f"claude: no kept session ({type(error).__name__})", file=sys.stderr)
+            return False
+        return True
+
+    def resumable(self, resume_id):
+        pair = self.sessions_link() if resume_id and self.keep_sessions else None
+        return bool(pair and pair[0].is_symlink() and os.readlink(pair[0]) == str(pair[1])
+                    and (pair[1] / f"{resume_id}.jsonl").is_file())
 
     def refresh_skills(self):
         if self.rendered_skills:  # Only Rook's runtime copy is rendered; a start without one reads the repository.
@@ -577,7 +630,7 @@ class Claude(Harness):
 
     def begin(self, process, session, uuid, text):
         """Send the setup turn. The first result on this process belongs to it."""
-        send(process, {"type": "user", "session_id": session, "parent_tool_use_id": None,
+        send(process, {"type": "user", "session_id": self.resume_id or session, "parent_tool_use_id": None,
                        "uuid": uuid, "message": {"role": "user", "content": text}})
 
     def turn(self, process, session, uuid, text, shots, steer):
@@ -585,7 +638,7 @@ class Claude(Harness):
         content = [{"type": "image", "source": {"type": "base64", "media_type": image_type(shot),
                                                 "data": base64.b64encode(shot).decode()}}
                    for shot in shots] + [{"type": "text", "text": text}]
-        send(process, {"type": "user", "session_id": session, "parent_tool_use_id": None,
+        send(process, {"type": "user", "session_id": self.resume_id or session, "parent_tool_use_id": None,
                        "uuid": uuid, "origin": {"kind": "human"}, "priority": "now" if steer else "next",
                        "message": {"role": "user", "content": content}})
 

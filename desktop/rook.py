@@ -92,6 +92,7 @@ import memory  # Rook's own self-contained memory when the owner's shared hook i
 import plugin_loader  # Which plugins are active, published once per agent launch for relay.py and the harnesses.
 import session  # The session for clients that attach over HTTP, such as the owner's phone.
 import relay  # The settings Rook may change itself, and their rules, shared with relay.py set.
+import session_record  # B2b: the record a planned stop leaves, so the next start can resume the agent's session.
 from render import SCENE_SECONDS  # How long the overlay keeps a scene after its turn.
 import speech  # The prompt's phonetic corrections, and their spellings turned back into words for every reader.
 import t3_state  # What T3 has in flight on this machine, from T3's own state file, read-only.
@@ -302,6 +303,16 @@ AUDITION_SECONDS = 100
 VOICE_RETRY_SECONDS = 600
 # An agent chosen in the settings that has not answered its setup turn by then is replaced by Claude Code.
 SETUP_SECONDS = 30
+# B2b. A warm start's setup turn: the resumed session holds the conversation, so no replay and no skill bodies.
+RESUMED_SETUP = (" Rook restarted and resumed this conversation, so you keep all of it. A note in a later request says "
+                 "what changed meanwhile.")
+# Item 1's handoff: before a cold start that Rook can foresee, the agent writes a note to its next session. The quiet
+# request runs inside the restart grant, never spoken, never an owner turn, and waits at most HANDOFF_SECONDS.
+HANDOFF_SECONDS = 20
+HANDOFF_ASK = (f"Handoff, not a request from {OWNER}, and nobody hears it. Rook restarts in a moment, and your next "
+               "session starts without this conversation. Write a short note to that session in plain text, at most "
+               f"150 words, with no tool calls: what is open, what you promised {OWNER}, and what to watch.")
+HANDOFF_SETUP = "\n\nBefore the restart, your last session wrote this handoff for you. It is your own note:\n\n"
 # A turn whose agent has sent nothing at all this long after its prompt has stalled: Rook ends that agent. The
 # slowest healthy first output in the journal from 2026-11-15 to 11-24 was 26.7 s, and agy's compaction turns took
 # up to 32 s, so this is about three times that. A turn that sends anything keeps the agent's own longer limits.
@@ -2961,6 +2972,13 @@ class Companion:
     listen_heard = False  # Whether the owner began to speak in the listen window, so a talk key sends their words.
     listen_cancelled = False  # Whether what stopped the listen window cancels it, so nothing is sent.
     restart_grant = None  # Active restart or overlay-reload reservation, until monotonic "until".
+    # B2b, three ids. run_id is new at each start of Rook: the journal's conversation key, so a start closes every
+    # earlier run's open rows. session is new at each launch of the agent: cards, the frame and roster keys. The
+    # harness's resume_id is the provider's own session, which a planned restart resumes.
+    run_id = ""
+    session_record = None  # The session record this start read and deleted, until its one launch uses it.
+    resuming = False  # Whether the agent's setup turn resumes a kept session: a failure then starts it afresh.
+    handoff = None  # (setup id, future) of the quiet handoff request in flight, whose output is never spoken.
     first_output_seconds = FIRST_OUTPUT_SECONDS  # Checks set a short bound here.
     silent_turns = ()  # (turn, text, label, shots, source, note, client, report, startup, handed) sent since the agent last spoke.
     stall_cut = None  # (silent turns, give them again) while the first-output watchdog ends a stalled agent.
@@ -3247,7 +3265,10 @@ class Companion:
                 self.media_files.add(str(copy))
             elif copy.is_file() and not copy.is_symlink():
                 copy.unlink(missing_ok=True)
-        shutil.rmtree(AGY_SESSIONS, ignore_errors=True)
+        # Read once and deleted at once, before any resume: a crash or failure never finds it again.
+        self.session_record = session_record.take(_desk.runtime_dir() / session_record.FILE)
+        if not (self.session_record and self.session_record.resume_id):  # A warm start may resume agy's kept session.
+            shutil.rmtree(AGY_SESSIONS, ignore_errors=True)
         shutil.rmtree(RENDER_DIR, ignore_errors=True)
         shutil.rmtree(AUDIO_DIR, ignore_errors=True)
         try:
@@ -3270,6 +3291,7 @@ class Companion:
                 raise
             self.game = Game(self, toplevels)
         self.session = str(uuid4())
+        self.run_id = str(uuid4())
         self.exit = asyncio.Event()
         # The main agent, chosen once per start by the agent settings. With none, it is Claude Code as always.
         saved_settings = relay.read_settings()[0]
@@ -3845,6 +3867,19 @@ class Companion:
         if not workspace.is_dir():
             workspace = Path.home()
         self.harness.workspace = str(workspace)  # The agent's folder, for a harness on a system without /proc.
+
+        def fixed():  # B2a's fixed inputs, of the harness in use: a change to any of them needs a new session.
+            return {
+                "standing_prompt": standing, "house_style": style, "slots": ",".join(PROMPT_SLOTS),
+                "tools": json.dumps({"servers": servers, "denied": list(T3_DENIED)}, sort_keys=True, default=str),
+                "harness": self.harness.name, "model": getattr(self.harness, "model", None),
+                "effort": getattr(self.harness, "effort", None),
+                "owner": render(f"{OWNER} {pn('he')} {pn('his')} {pn('him')}"),
+                "guard_policy": json.dumps(plugin_loader.guard_policy(), sort_keys=True, default=str)}
+        record = self.warm_or_cold(fixed)
+        env = {**os.environ, "ROOK_AGENT": "1"}  # relay.py ask refuses it: Rook does not ask itself.
+        if self.harness.keep_sessions and (tmp := session_record.tmpdir(_desk.runtime_dir())):
+            env["TMPDIR"] = str(tmp)  # In RAM: Codex opens a temporary file at start, in /var/tmp otherwise.
         try:
             argv = self.harness.command(prompt + own, servers, self.session, ROOT / "plugin", T3_DENIED)
             if own and _desk.IS_LINUX and any(len(os.fsencode(str(arg))) >= MAX_ARG_STRLEN for arg in argv):
@@ -3853,9 +3888,7 @@ class Companion:
                 argv = self.harness.command(prompt, servers, self.session, ROOT / "plugin", T3_DENIED)
             self.agent = await asyncio.create_subprocess_exec(
                 *argv,
-                cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                env={**os.environ, "ROOK_AGENT": "1"},  # relay.py ask refuses it: Rook does not ask itself.
-            )
+                cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
         except Exception as exc:
             if self.agent_name == "claude" and isinstance(exc, FileNotFoundError):
                 if self.fallback:  # The person chose another agent: its reason is the one to give.
@@ -3867,37 +3900,63 @@ class Companion:
                 raise
             self.fall_back(f"{self.harness.name} could not start: {exc!r}.")
             return await self.launch_agent()
-        self.take_baseline(lambda: {
-            "standing_prompt": standing, "house_style": style, "slots": ",".join(PROMPT_SLOTS),
-            "tools": json.dumps({"servers": servers, "denied": list(T3_DENIED)}, sort_keys=True, default=str),
-            "harness": self.harness.name, "model": getattr(self.harness, "model", None),
-            "effort": getattr(self.harness, "effort", None), "owner": render(f"{OWNER} {pn('he')} {pn('his')} {pn('him')}"),
-            "guard_policy": json.dumps(plugin_loader.guard_policy(), sort_keys=True, default=str)})
+        self.take_baseline(fixed, carry=self.resuming)
         self.agent_reader = self.loop.create_task(self.read_agent())
-        # The setup turn loads only the tools most sessions use. A restart starts a new agent session, so the
-        # recent conversation comes along as text.
-        replay = recent_exchanges()
+        # The setup turn loads only the tools most sessions use. A cold start begins a new agent session, so the
+        # recent conversation comes along as text, after the handoff the agent wrote before a stop Rook foresaw. A
+        # warm start resumes the session, which holds both already.
+        replay = [] if self.resuming else recent_exchanges()
+        handoff = record and not self.resuming and await self.store_write_async("take_handoff", record.stop_id)
         game = self.game and uv  # --wow
         start = {"t3": T3_START if t3 else (), "wow": WOW_START if game else (),
                  **{spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers() if spec["name"] in servers}}
         later = ((["the render tools show_diagram and clear_scene"] if uv else [])
                  + (["the other T3 tools"] if t3 else []) + (["the other wow game-data tools"] if game else []))
-        preload = self.harness.preload()
+        preload = "" if self.resuming else self.harness.preload()
         setup = self.name_skills(self.harness.setup(start, later, self.game)) + preload
+        if self.resuming:
+            setup += render(RESUMED_SETUP)
+        if isinstance(handoff, str) and handoff:  # The agent's own words, passed as they are.
+            setup += render(HANDOFF_SETUP) + handoff
         if replay:
             setup += (f"\n\nYour recent conversation with {OWNER}, as text, oldest first, for continuity:\n\n"
                       + "\n\n".join(replay) + "\n\nThen reply ready.")
-        elif preload:
+        elif preload or isinstance(handoff, str) and handoff:
             setup += "\n\nThen reply ready."
         self.warming = True
         self.harness.begin(self.agent, self.session, str(uuid4()), setup)
-        if self.agent_name != "claude":
+        if self.agent_name != "claude" or self.resuming:  # One deadline covers a resume, on every agent.
             self.loop.create_task(self.setup_deadline(self.agent))
 
-    def take_baseline(self, fixed):
+    def warm_or_cold(self, fixed):
+        """B2b: set the harness up to resume its kept session, or to start afresh, and return the session record this
+        start read, or None. The record serves one launch only, so a resume that fails is never tried again. A cold
+        launch removes every kept session first, whichever agent kept it."""
+        record, self.session_record = self.session_record, None
+        runtime = _desk.runtime_dir()
+        ram = session_record.is_ram_dir(runtime)
+        self.harness.keep_sessions, self.harness.resume, self.harness.keep_on_stop = ram, None, False
+        try:
+            fixed_hash = baseline.fixed_hash(fixed())
+        except Exception:
+            fixed_hash = None
+        why = session_record.cold_reason(record, self.harness.name, self.harness.model, self.harness.effort,
+                                         fixed_hash, ram, bool(record and self.harness.resumable(record.resume_id)))
+        self.resuming = why is None
+        if self.resuming:
+            self.harness.resume = record.resume_id
+            self.log("agent_resume", agent=self.agent_name, stop=record.stop_id)
+        else:
+            if record:
+                self.log("agent_cold", agent=self.agent_name, reason=why)
+            session_record.wipe(runtime)
+        return record
+
+    def take_baseline(self, fixed, carry=False):
         """B2a: the session's baseline, in memory and in the runtime folder, for the turn notes and a warm restart.
         fixed() gives the fixed inputs. It never stops a start: without a baseline, a changed file waits for the next
-        start, as before."""
+        start, as before. With carry, a resumed session keeps the replaceable inputs it was last told of, so a file
+        changed during the restart reaches it as a turn note."""
         self.baseline_owed = []
         try:
             self.baseline = baseline.take(fixed(), self.replaceable_inputs())
@@ -3905,6 +3964,9 @@ class Companion:
             self.baseline = None
             self.log("baseline_failed", error=type(exc).__name__)
             return
+        if carry and (kept := baseline.load(_desk.runtime_dir() / baseline.FILE)) \
+                and kept.fixed_hash == self.baseline.fixed_hash:
+            self.baseline = kept
         baseline.save(self.baseline, _desk.runtime_dir() / baseline.FILE)
 
     def replaceable_inputs(self, copies=True):
@@ -3997,7 +4059,11 @@ class Companion:
             if wait <= 0:
                 break
             await asyncio.sleep(wait)
-        if agent is self.agent and self.warming and self.agent_name != "claude":
+        if agent is self.agent and self.warming and self.resuming:  # Its reader starts a fresh session next.
+            self.log("resume_timeout", agent=self.agent_name, seconds=round(time.monotonic() - started, 1))
+            with contextlib.suppress(ProcessLookupError):
+                agent.kill()
+        elif agent is self.agent and self.warming and self.agent_name != "claude":
             if hasattr(self.harness, "setup_limit") and time.monotonic() < started + limit:  # Its agent went quiet.
                 self.fall_back(f"{self.harness.name} sent nothing for {quiet} seconds during its setup turn.")
             else:
@@ -4650,6 +4716,8 @@ class Companion:
     async def read_stream(self):
         agent_name = getattr(self, "agent_name", "claude")  # The agent of this stream: a fallback later relabels none.
         async for message in self.harness.read(messages(self.agent.stdout)):
+            if self.handoff and self.handoff_output(message):
+                continue
             self.silent_turns = ()  # The agent is working: the first-output watchdog stands down.
             self.agent_heard_at = time.monotonic()
             self.note_first_output(message)
@@ -5082,7 +5150,7 @@ class Companion:
                         self.phone.activity(turn, "held")
                     tools = ", ".join(dict.fromkeys(
                         name.split("__")[-1] for name in (message.get("tools") or ()) if name))
-                    self.journal_write("set_wait", self.session, "held", f"held-{turn or ''}",
+                    self.journal_write("set_wait", self.run_id, "held", f"held-{turn or ''}",
                                        turn, tools, tools or "a background command")
                 else:
                     self.journal_write("clear_wait", None, turn, "held")
@@ -5115,6 +5183,7 @@ class Companion:
                                "stop" if stopped else "stalled" if stall else "agent")
         if self.stamp and self.stamp["turn"] in self.pending_turns:  # Its turn ended unanswered, so it is never heard.
             self.unheard(self.stamp)
+        asked = bool(self.pending_turns)
         self.pending_turns.clear()
         self.usage_mark, self.usage_context, self.line_turns = None, None, frozenset()
         self.names_unanswered()
@@ -5138,6 +5207,15 @@ class Companion:
             self.journal_write("clear_wait")
             self.log("agent_closed", turn=self.latest_turn)
             self.session = str(uuid4())
+            if warming and self.resuming:  # The resume failed: the next turn starts a fresh session on this agent.
+                self.resuming = False
+                self.log("resume_failed", agent=self.agent_name,
+                         reason=getattr(self.harness, "setup_problem", None) or "the agent closed")
+                self.harness.setup_problem = None
+                if asked or lost:
+                    self.show("error", details=f"{name} closed. Ask again to start a new conversation."
+                                               + (f" {CARDS_GONE}" if lost else ""))
+                return
             if stall and not stopped:
                 self.say_stalled(*stall, gone=CARDS_GONE if lost else "")
             elif not stall:
@@ -5333,7 +5411,7 @@ class Companion:
         request = message["request"]
         self.card_move(request_id, Card.HELD, "asked")
         # Durable at once, so a restart tells of every card that waited. Only the shown card reaches clients.
-        self.journal_write("set_wait", self.session, "card", message["card"], self.latest_turn, request["tool_name"],
+        self.journal_write("set_wait", self.run_id, "card", message["card"], self.latest_turn, request["tool_name"],
                            card_summary(request, getattr(self.harness, "short", "Rook")), None, self.permission is None)
         if self.permission is None:
             self.show_card(message)
@@ -6573,6 +6651,8 @@ class Companion:
                     and time.monotonic() - self.turn_started > IDLE_SECONDS,
                     "busy": self.busy_with(quiet=True) + (["speech"] if self.voice_texts and not self.voice_id else [])
                     + (["scene"] if self.scene_showing() else [])}
+        if verb == "restart" and arg.strip() == "handoff":  # relay.py, inside its own grant, before a cold start.
+            return await self.write_handoff(body)
         if verb == "restart":
             return self.restart_request(arg.strip(), body)
         if verb == "ready":  # relay.py deploy: whether this start is done, for which deploy attempt and commit.
@@ -7546,6 +7626,55 @@ class Companion:
         self.log("restart_lead_passed", who=first["who"], left=left["who"])
         return {"id": lead, "who": first["who"], "reason": first["reason"], "kind": "restart", "since": left["since"],
                 "seen": time.monotonic() if self.restart_now is None else self.restart_now, "joined": joined}
+
+    async def write_handoff(self, body):
+        """Item 1: the agent's own handoff for the cold start after this restart, by one quiet request inside the
+        restart grant. It is no owner turn: it never goes through submit, takes no held news, never steers, and its
+        output is never spoken or shown. The grant covers the wait, at most HANDOFF_SECONDS. A failure or a timeout
+        leaves no handoff, and the restart goes on."""
+        try:
+            token = json.loads(body).get("id") if body.strip() else None
+        except (ValueError, AttributeError):
+            token = None
+        if not (token and self.stopping() and self.restart_grant["id"] == token):
+            return {"ok": False, "error": "A handoff runs only inside its own restart grant."}
+        if (not self.agent or self.agent.returncode is not None or self.warming or self.pending_turns
+                or self.handoff or not self.journal):
+            return {"ok": True, "saved": False, "why": "no idle agent"}
+        grant, turn, done = self.restart_grant, str(uuid4()), self.loop.create_future()
+        grant["until"] = time.monotonic() + HANDOFF_SECONDS + RESTART_GRANT_SECONDS
+        self.handoff, text = (turn, done), ""
+        try:
+            self.harness.turn(self.agent, self.session, turn, relay.settings.render(HANDOFF_ASK), [], False)
+            text = (await asyncio.wait_for(asyncio.shield(done), HANDOFF_SECONDS)).strip()
+        except Exception as exc:  # The late answer is still dropped, while the grant holds.
+            self.log("handoff_failed", error=type(exc).__name__)
+            with contextlib.suppress(Exception):
+                self.harness.interrupt(self.agent)
+        finally:
+            if self.restart_grant is grant:
+                grant["until"] = time.monotonic() + RESTART_GRANT_SECONDS
+        saved = bool(text) and bool(await self.store_write_async("save_handoff", token, text))
+        self.log("handoff", saved=saved, chars=len(text))
+        return {"ok": True, "saved": saved}
+
+    def handoff_output(self, message):
+        """Whether message belongs to the quiet handoff request, which Rook drops. Its result ends it. A card it would
+        raise is declined. Once the grant ends, nothing more is dropped."""
+        turn, done = self.handoff
+        if not self.stopping():
+            self.handoff = None
+            return False
+        kind = message.get("type")
+        if kind == "control_request":
+            with contextlib.suppress(Exception):
+                self.harness.permit(self.agent, message, False, reason="A handoff uses no tools.")
+        elif kind == "result" and (ids := message.get("user_message_uuids") or [message.get("user_message_uuid")]) \
+                and (turn in ids or ids == [None]):
+            self.handoff = None
+            if not done.done():
+                done.set_result("" if message.get("is_error") else str(message.get("result") or ""))
+        return True
 
     def planned_stop(self):
         """The stop row's fields for a stop under a restart grant, or {}. A grant that other requests joined leaves
@@ -8948,7 +9077,7 @@ class Companion:
         began = time.perf_counter()
         # The worker writes it, in order with every other record write. The loop waits a bounded time, so a stalled
         # disk never freezes voice events, the overlay or a new turn: after that the turn goes on, and the row lands.
-        future = self.journal_writes.submit(self.accept_row, (turn, self.session, source, text, None,
+        future = self.journal_writes.submit(self.accept_row, (turn, self.run_id, source, text, None,
                                                               getattr(self.harness, "marks_tools_first", True),
                                                               tuple(inbox_ids), client))
         try:
@@ -9020,7 +9149,7 @@ class Companion:
         if isinstance(args, dict) and (args.get("projectId") if tool == "t3_thread_launch" else args.get("threadId")) \
                 and (key := self.call_key(call_id, name, args)):
             machine = watch.machine_for(args.get("environmentId"))
-            intent = (key, tool, machine, args.get("threadId"), self.session, self.latest_turn,
+            intent = (key, tool, machine, args.get("threadId"), self.run_id, self.latest_turn,
                       args.get("title") or "" if tool == "t3_thread_launch" else "",
                       args.get("message") if tool == "t3_thread_send" else None, args.get("projectId"))
             self.work_job(self.link_send, key, tool, machine, args, self.send_project(tool, machine, args), intent)
@@ -9485,7 +9614,7 @@ class Companion:
         if self.journal and self.journal.created:
             fresh, old = restart_cuts(self.started)
             cuts = [(self.started, text) for text in fresh] + [(self.started - CUT_SECONDS - 1, text) for text in old]
-        return bool(self.journal and self.recorded("settle_start", (self.session, notes, self.describe_cut, cuts,
+        return bool(self.journal and self.recorded("settle_start", (self.run_id, notes, self.describe_cut, cuts,
                                                                     self.describe_wait)))
 
     async def owed(self, offered=False):
@@ -11003,6 +11132,8 @@ class Companion:
         finally:
             # The next start counts the time Rook was down from this row, and reads what the stop cut off.
             planned = self.planned_stop()
+            grant = self.restart_grant if planned and self.restart_grant["kind"] in ("restart", "daily") else None
+            self.harness.keep_on_stop = self.keeps_session(grant)
             cut = self.cut_off()
             self.log("service_stopped", **cut, **planned)
             self.journal_stop(cut)
@@ -11034,6 +11165,33 @@ class Companion:
                 drop(device)
             await asyncio.gather(*(self.stop_child(process) for process in
                                    (self.overlay, getattr(self, "mac_helper", None), self.voice, self.agent) if process))
+            await self.leave_session_record(grant)
+
+    def keeps_session(self, grant):
+        """B2b: whether this stop keeps the agent's session for a warm start: a granted restart, not the daily one,
+        with a session kept in RAM, every turn settled and no silent turn or handoff pending."""
+        return bool(grant and grant["kind"] == "restart" and self.harness.keep_sessions and self.harness.resume_id
+                    and not (self.pending_turns or self.silent_turns or self.warming or self.handoff))
+
+    async def leave_session_record(self, grant):
+        """B2b, at a stop: under a restart grant, write the session record for the next start, with the resume id only
+        when the agent's session was kept and its process ended by itself. Otherwise, and at any other stop, the kept
+        session files go."""
+        kept = self.harness.keep_on_stop
+        if kept and self.agent_reader:  # Its reader ends with the process, so the agent's last writes are in.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(self.agent_reader), 5)
+        kept = kept and self.agent is not None and self.agent.returncode is not None and self.agent.returncode >= 0
+        if grant:
+            record = session_record.Record(
+                grant["id"], self.harness.name, self.harness.model, self.harness.effort,
+                self.harness.resume_id if kept else "", self.baseline.fixed_hash if self.baseline else "",
+                getattr(self.last_usage, "context_size", None), time.time(), grant["kind"] == "daily")
+            written = session_record.write(record, _desk.runtime_dir() / session_record.FILE)
+            self.log("session_record", written=written, kept=bool(record.resume_id), daily=record.daily)
+            kept = kept and written
+        if not kept:
+            session_record.wipe(_desk.runtime_dir())
 
     async def stop_child(self, process):
         """End a child at shutdown. Each child exits at the end of its input. Only one that does not is

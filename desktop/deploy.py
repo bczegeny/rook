@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import asdict, dataclass, replace
 import fcntl
+from fnmatch import fnmatch
 import io
 import json
 import os
@@ -175,6 +176,20 @@ def step_for(checkout: Path, previous: Optional[str], candidate: Optional[str]) 
         return "restart", f"what the change takes is unknown: {error}"
 
 
+# Fixed inputs a deploy may change that Rook can see from the file list: prompt files the agent's start bakes in, and
+# plugins. A change to Rook's standing prompt in rook.py cannot be told from the list: its caller passes --cold.
+FIXED = ("prompts/*", "plugin/*", "plugins/*")
+NOT_FIXED = ("prompts/personality.md", "prompts/memory-writer.md", "prompts/reflect.md")
+
+
+def changes_fixed(checkout: Path, previous: Optional[str], candidate: Optional[str]) -> bool:
+    """Whether the move may change a fixed input of the agent's start, so the next start is cold."""
+    if not (previous and candidate):
+        return False
+    files = git(checkout, "diff", "--name-only", previous, candidate).stdout.split()
+    return any(fnmatch(path, pattern) for path in files if path not in NOT_FIXED for pattern in FIXED)
+
+
 def not_undone(checkout: Path, previous: Optional[str], candidate: Optional[str]) -> list[str]:
     """The changed files that a rollback cannot undo."""
     if not (previous and candidate):
@@ -210,7 +225,7 @@ class Steps:
     """What a deploy does to the running Rook. relay.py gives its own commands; checks give stand-ins. Each raises
     SystemExit with a message on failure, as relay.py's commands do."""
     ask: Ask
-    restart: Callable[[str], None]
+    restart: Callable[..., None]  # (reason, cold=False)
     reload_overlay: Callable[[str], None]
 
 
@@ -268,7 +283,7 @@ def preflight(commit: Optional[str], checkout: Path, steps: Steps, *, python: Op
 def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional[str] = None,
         ready_seconds: float = READY_SECONDS, record_path: Optional[Path] = None, lock: Optional[Path] = None,
         recover: Optional[Path] = None, recover_args: tuple[str, ...] = (), always_restart: bool = False,
-        skip_probe: bool = False, say: Callable[[str], None] = print) -> int:
+        skip_probe: bool = False, say: Callable[[str], None] = print, cold: bool = False) -> int:
     """One deploy. Return the exit code; say() gets each line for the caller. recover_args go to the recovery tool,
     so a check can point it at scratch files. relay.py update asks for always_restart, so Rook always reports a new
     version."""
@@ -345,8 +360,12 @@ def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional
             write_record(record.but(state="ready"), record_path)
             return 0
         error = None
+        label = f"a deploy of {candidate[:7] if candidate else 'this install'}"
         try:
-            steps.restart(f"a deploy of {candidate[:7] if candidate else 'this install'}")
+            if cold or changes_fixed(checkout, previous, candidate):  # The agent writes a handoff first.
+                steps.restart(label, cold=True)
+            else:
+                steps.restart(label)
         except SystemExit as stop:
             error = failed(stop)
         restarted = error is None

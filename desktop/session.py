@@ -642,7 +642,7 @@ class PhoneSession:
         self.expect_images(key, body.get("images", 0))
         fingerprint = hashlib.sha256(json.dumps(["ask", text, mode, voice]).encode()).hexdigest()
         turn = str(uuid4())
-        status, turn, row = await self.admit(device_id, body["id"], fingerprint, "ask", turn, self.c.session, text)
+        status, turn, row = await self.admit(device_id, body["id"], fingerprint, "ask", turn, self.c.run_id, text)
         if status == "conflict":
             raise server.CommandError(409, "That command id was already used for another request.")
         answer = {"ok": True, "turn": turn, "status": status}
@@ -675,7 +675,7 @@ class PhoneSession:
         key = (device_id, command_id)
         self.expect_images(key, images)
         turn = str(uuid4())
-        status, turn, row = await self.admit(device_id, command_id, fingerprint, "speak", turn, self.c.session, "", "spoken")
+        status, turn, row = await self.admit(device_id, command_id, fingerprint, "speak", turn, self.c.run_id, "", "spoken")
         if status == "conflict":
             raise server.CommandError(409, "That command id was already used for another recording.")
         if status == "busy":

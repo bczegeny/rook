@@ -4,7 +4,8 @@ RPC mode is JSONL on stdio: commands go in, and responses and session events com
 events into the Claude Code stream-json shapes that harness.py lists, so Rook's reader, watcher and cards keep their
 code.
 
-Pi runs with --no-session and screenshots travel inline, so no session file is written. Pi itself saves an output
+Pi runs with --no-session and screenshots travel inline, so no session file is written. On a RAM runtime folder Rook
+keeps the session instead, with --session-dir in that folder, and a warm start opens the file again with --session. Pi itself saves an output
 it cuts (a script's or a tool's) in full to a file of its own in the temporary folder, such as /tmp/pi-codemode-*.txt,
 at mode 0600, and never removes it; Rook's private folder cleanup does not touch those files.
 Pi has no flag for tool servers, so pi_extension.ts registers Rook's. Their tools keep Claude Code's names,
@@ -208,15 +209,27 @@ class Pi(Harness):
                   "does not load. If Pi cannot find it, Rook falls back to another agent.", file=sys.stderr)
         prompt = codex_harness.edit(prompt, PROMPT, "Rook's system prompt") + TOOLS_LINE  # Rendered already in rook.py.
         tools = core(servers, denied)
+        # In RAM, Pi keeps its session file in Rook's own folder there, and a warm start opens that file again.
+        sessions = desk.runtime_dir() / "rook-pi-sessions"
+        if self.keep_sessions:
+            sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
+        kept = (["--session-dir", str(sessions), *(["--session", self.resume] if self.resume else [])]
+                if self.keep_sessions else ["--no-session"])
         # mcp__* keeps every server tool callable and keeps Pi's resource tools out. Naming single MCP tools would
         # drop all the others. The extension declares the core ones itself.
         return ["env", f"PI_CODING_AGENT_DIR={home}", f"ROOK_PI_SERVERS={json.dumps(pi_servers(servers, denied))}",
                 f"ROOK_PI_CORE={json.dumps(tools)}", f"BROWSER={desk.false_exe()}",
-                "pi", "--mode", "rpc", "--no-session", "--no-context-files", "--no-approve", "--no-extensions",
+                "pi", "--mode", "rpc", *kept, "--no-context-files", "--no-approve", "--no-extensions",
                 "-e", "builtin:mcp", "-e", str(EXTENSION), "--tools", ",".join([*CORE, "mcp__*"]), "--no-skills",
                 *(arg for folder in folders for arg in ("--skill", str(folder))),
                 *(["--model", self.chosen] if self.chosen else []), *(["--thinking", self.effort] if self.effort else []),
                 "--append-system-prompt", prompt]
+
+    def resumable(self, resume_id):
+        """Whether resume_id names a session file Pi kept in Rook's RAM folder."""
+        folder = desk.runtime_dir() / "rook-pi-sessions"
+        return bool(self.keep_sessions and resume_id and Path(resume_id).is_file()
+                    and Path(os.path.realpath(resume_id)).is_relative_to(os.path.realpath(folder)))
 
     def setup(self, start, later, wow):
         """Claude Code's setup turn, with nothing to load: the core tools are declared, and scripts reach the rest."""
@@ -235,6 +248,9 @@ class Pi(Harness):
         self.asks, self.dropped, self.statuses, self.servers_told = {}, [], {}, False
         self.texting, self.answer, self.error = False, "", None
         self.steps = []
+        self.resume_id = None
+        if self.keep_sessions:  # The session file's path is the resume id.
+            send(process, {"id": "rook-state", "type": "get_state"})
         self.start(uuid, text, [])
 
     def start(self, uuid, text, images):
@@ -343,6 +359,8 @@ class Pi(Harness):
                 yield {"type": "result", "user_message_uuids": [uuid], "result": problem or "", "is_error": bool(problem),
                        "terminal_reason": "error" if problem else "completed", "errors": [problem] if problem else [],
                        "turn_goes_on": True}  # The agent's turn has not ended: its calls still run.
+        elif kind == "response" and event.get("command") == "get_state" and event.get("success"):
+            self.resume_id = (event.get("data") or {}).get("sessionFile") or None
         elif kind == "extension_ui_request":
             yield from self.dialog(event)
         elif kind == "extension_error":
@@ -461,6 +479,23 @@ def check():
         argv = Pi("server-pc/llamacpp", "high").command("a full Claude Code session, that your session start message "
                                                         "names", {}, "s", None, ())
         assert argv[argv.index("--model") + 1] == "server-pc/llamacpp" and argv[argv.index("--thinking") + 1] == "high"
+        # B2b: in RAM the session file goes to Rook's folder there, and a warm start opens it with --session. The file's
+        # path, from get_state, is the resume id.
+        kept = Pi()
+        kept.keep_sessions = True
+        sessions = base / "run/rook-pi-sessions"
+        argv = kept.command("a full Claude Code session, that your session start message names", {}, "s", None, ())
+        assert argv[at + 3:at + 5] == ["--session-dir", str(sessions)] and "--no-session" not in argv, argv
+        assert "--session" not in argv and sessions.is_dir() and sessions.stat().st_mode & 0o777 == 0o700
+        (sessions / "one.jsonl").write_text("{}\n")
+        assert kept.resumable(str(sessions / "one.jsonl")) and not kept.resumable(str(sessions / "two.jsonl"))
+        assert not kept.resumable(str(base / "agent/auth.json")) and not Pi().resumable(str(sessions / "one.jsonl"))
+        kept.resume = str(sessions / "one.jsonl")
+        argv = kept.command("a full Claude Code session, that your session start message names", {}, "s", None, ())
+        assert argv[at + 3:at + 7] == ["--session-dir", str(sessions), "--session", str(sessions / "one.jsonl")], argv
+        list(kept.handle({"type": "response", "command": "get_state", "success": True,
+                          "data": {"sessionFile": str(sessions / "one.jsonl")}}))
+        assert kept.resume_id == str(sessions / "one.jsonl")
 
         # 3. Turns against the stand-in: speech, a tool, a steer, a queued turn, a card, a stop, a failed setup.
         async def run(mode, steps):
