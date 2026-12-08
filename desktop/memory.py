@@ -260,7 +260,7 @@ def startup_prompt(python_exe, relay_path):
 
 
 def new_turns_since(since_ts):
-    """Return (formatted turn lines, newest timestamp) for spoken/typed turns newer than since_ts."""
+    """Return (formatted turn lines, newest timestamp) for the owner's spoken, typed and side turns newer than since_ts."""
     path = desk.state_dir() / "rook/turns.jsonl"
     found, max_ts, user_turns = [], since_ts, set()
     try:
@@ -279,7 +279,7 @@ def new_turns_since(since_ts):
                     continue
                 session = row.get("session")
                 if event == "request":
-                    if row.get("source") not in ("spoken", "typed"):
+                    if row.get("source") not in ("spoken", "typed", "side"):  # side: the owner's own question.
                         continue
                     turn_id = row.get("turn")
                     if turn_id is not None:

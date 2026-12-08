@@ -30,7 +30,9 @@ ToolSearch (shown as no activity), AskUserQuestion (the questions card), and mcp
 Rook's tool servers, such as mcp__t3__t3_thread_send. Other names show as the activity name after the last "__".
 """
 from abc import ABC, abstractmethod
+import asyncio
 import base64
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -374,6 +376,9 @@ class Harness(ABC):
     resume = None
     resume_id = None
     keep_on_stop = False
+    # B4. Whether this agent can answer one side question from a copy of its live session while a turn runs. Only
+    # Claude Code can: its fork reads the kept session warm, as probe P2 showed. Every other agent says no.
+    can_fork = False
 
     def __init__(self, model=None, effort=None):
         self.model, self.effort = model or self.model, effort or self.effort
@@ -414,6 +419,16 @@ class Harness(ABC):
     def refresh_skills(self):
         """Render the running agent's skill copies again, switched whole, for relay.py refresh and a changed skill. A
         harness whose agent reads the skill files where they are has no copies, and does nothing."""
+
+    def fork_ready(self):
+        """B4: whether fork_once can run now, beside the live session. An agent that cannot fork says no."""
+        return False
+
+    async def fork_once(self, text, cwd=None, env=None):
+        """B4: answer text from a short second process on a copy of the live session, with no tools, and delete the
+        copy. Return the answer, or None when this agent cannot fork or the fork failed. cwd and env are the live
+        agent's. A cancel kills the process and still deletes the copy."""
+        return None
 
     def signin_status(self, env=None):
         """Whether the agent is signed in, by the tool's own status command run with env (Rook's own environment when
@@ -497,6 +512,7 @@ class Claude(Harness):
     # Its stream names a tool before the tool can run, so a request with no tool mark ran no tool.
     marks_tools_first = True
     model, effort = "claude-opus-5-5", "medium"  # The defaults, when the settings name none.
+    can_fork = True
 
     def signin_status(self, env=None):
         """claude auth status --json: loggedIn, and loginExpiresAt, the end of the sign-in itself. An ended sign-in can
@@ -606,6 +622,50 @@ class Claude(Harness):
         pair = self.sessions_link() if resume_id and self.keep_sessions else None
         return bool(pair and pair[0].is_symlink() and os.readlink(pair[0]) == str(pair[1])
                     and (pair[1] / f"{resume_id}.jsonl").is_file())
+
+    def fork_ready(self):
+        """B4: a kept session in RAM that Claude Code can resume. A Mac keeps none, so it never forks."""
+        return bool(self.can_fork and not desk.IS_MAC and self.resume_id and self.resumable(self.resume_id))
+
+    async def fork_once(self, text, cwd=None, env=None):
+        """B4: claude -p --resume --fork-session on the live session, as probe P2 ran it. The fork gets a fresh session
+        id and no tools at all: no built-in tool, no MCP server and no skill, so it can send nothing and the send
+        bookkeeping in read_stream never misses a send. Its copy of the session goes the moment it ends, or is
+        killed. The live session's own file is never touched."""
+        if not self.fork_ready():
+            return None
+        folder, fork, found = self.sessions_link()[1], str(uuid4()), None
+        settings_path = claude_runtime_dir() / "settings.json"
+        argv = ["claude", "-p", "--model", self.model, "--effort", self.effort,
+                "--resume", self.resume_id, "--fork-session", "--session-id", fork,
+                "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
+                *(["--settings", str(settings_path)] if settings_path.is_file() else []),
+                "--output-format", "json"]
+        process = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await process.communicate(text.encode())
+            try:
+                data = json.loads(out)
+            except ValueError:
+                return None
+            if not isinstance(data, dict):
+                return None
+            found = data.get("session_id") if isinstance(data.get("session_id"), str) else None
+            if data.get("is_error") or not isinstance(data.get("result"), str):
+                return None
+            return data["result"]
+        finally:
+            if process and process.returncode is None:  # Cut: the fork ends here, and its answer is dropped.
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+            for name in {fork, found} - {self.resume_id, None}:
+                if re.fullmatch(r"[\w-]+", name):
+                    (folder / f"{name}.jsonl").unlink(missing_ok=True)
+                    shutil.rmtree(folder / name, ignore_errors=True)
 
     def refresh_skills(self):
         if self.rendered_skills:  # Only Rook's runtime copy is rendered; a start without one reads the repository.

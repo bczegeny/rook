@@ -104,6 +104,10 @@ NIGHTLY_REFLECTION = "on"
 # Off keeps the notes and the journal as they are. The prompt reads it at Rook's next start.
 MEMORY_MODES = ("on", "off")
 MEMORY = "on"
+# Item 6. Whether a side question asked while a turn runs goes to a one-shot fork of the agent's session, so the running
+# turn is not steered. Off until the owner tries it. Rook reads the file at each side question.
+SIDE_CHAT_MODES = ("off", "on")
+SIDE_CHAT = "off"
 # How much of an agent's words Rook reads back, from a T3 thread, a Herdr pane or a Pi session: one limit for all,
 # about 1,000 words, so a fix to one is a fix to all.
 READBACK_LIMIT = 6000
@@ -157,7 +161,7 @@ THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
             "thread_milestones", "debug_replay", "flights_view", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
-            "owner_name", "owner_pronouns", "talk_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
+            "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model")
 CONFIG_SETTINGS = ("medium_voice_url", "github_user", "build_threads", "plugins")
 # The text fields a build thread entry may hold when it is an object: its id, and what started it.
@@ -236,8 +240,11 @@ def valid(data):
             found[key] = value.strip()
         elif key == AGENT_FALLBACKS and isinstance(value, list) and all(isinstance(name, str) and name in AGENTS for name in value):
             found[key] = list(dict.fromkeys(value))
-        elif key == "talk_keys" and isinstance(value, list) and all(isinstance(name, str) and name in TALK_KEY_NAMES for name in value):
+        elif key in ("talk_keys", "side_keys") and isinstance(value, list) and all(
+                isinstance(name, str) and name in TALK_KEY_NAMES for name in value):
             found[key] = list(dict.fromkeys(value))
+        elif key == "side_chat" and isinstance(value, str) and value.strip().lower() in SIDE_CHAT_MODES:
+            found[key] = value.strip().lower()
         elif (key == "orchestrator" and value in ORCHESTRATORS or key == "screenshots" and value in SCREENSHOTS
               or key == "recogniser_model" and value in RECOGNISER_MODELS):
             found[key] = value
@@ -663,6 +670,21 @@ def memory_in_force(saved):
     if saved.get("memory") in MEMORY_MODES:
         return saved["memory"], "settings file"
     return MEMORY, "default"
+
+
+def side_chat_in_force(saved):
+    """Return (side_chat mode, source): the saved mode while valid, else the default (off)."""
+    if saved.get("side_chat") in SIDE_CHAT_MODES:
+        return saved["side_chat"], "settings file"
+    return SIDE_CHAT, "default"
+
+
+def side_keys_in_force(saved):
+    """Return (side key names, source): the saved list while valid, else none. A side key works as a talk key, and
+    its words go to a side question while a turn runs. A key that is also a talk key stays a talk key."""
+    if "side_keys" in valid({"side_keys": saved.get("side_keys")}):
+        return list(saved["side_keys"]), "settings file"
+    return [], "default"
 
 
 def speak_thoughts_in_force(saved):

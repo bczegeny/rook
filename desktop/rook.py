@@ -186,7 +186,9 @@ SPEAKERS = {"spoken": f"{OWNER_START} said", "typed": f"{OWNER_START} typed", "t
             "back": f"You came back online after being dark, not {OWNER}",
             "nudge": f"You reminded {OWNER} of something that waits, not {OWNER}",
             "job": f"A watch job {OWNER} asked for reported, not {OWNER}",
-            "wake": f"Your hands-off wake came, not {OWNER}"}
+            "wake": f"Your hands-off wake came, not {OWNER}",
+            # Item 6: the owner's words, but answered by a one-shot copy of you, so no exchange of yours with them.
+            "side": f"{OWNER_START} asked a side question while a turn ran, and a one-shot copy of you answered it"}
 # Messages that are news, not tasks: thread messages, watcher news, and Rook's notes about its parts. One that
 # waited longer than BATCH_AFTER_SECONDS between coming in and its hand-over goes in one turn with every other such
 # message waiting then, oldest first, for Claude to judge what still matters. A fresh one goes alone at once.
@@ -306,6 +308,9 @@ ROSTER_TOOLS = ("mcp__t3__t3_thread_organize", "mcp__t3__t3_thread_update")  # C
 # A typed request, from relay.py ask, waits at most this long for Rook to be free, and as long again for
 # its answer. A request that could not be sent in time is not sent later.
 ASK_SECONDS = 300
+# Item 6. How often a side answer looks whether the voice is free, and what Rook says when a side fork gives no answer.
+SIDE_WAIT_SECONDS = 0.1
+SIDE_FAILED = "The side question got no answer."
 # The first line of a typed test request from the build thread, so Claude never takes it for the owner.
 TEST_LABEL = f"Typed test request from the build thread, not {OWNER}. Carry it out as if {OWNER} had asked, for testing."
 # One request on Rook's socket may be this large, and must arrive within this time.
@@ -1571,7 +1576,7 @@ def downtime(started):
             continue
         if at < started:
             last = (at, row.get("event"))
-            if row.get("event") == "request" and row.get("source", "spoken") in ("spoken", "typed"):
+            if row.get("event") == "request" and row.get("source", "spoken") in ("spoken", "typed", "side"):
                 spoke = at
     if not last:
         return "Your log has no rows from before this start, so how long you were down is unknown."
@@ -1766,7 +1771,7 @@ def work_lines(started, log=None):
             at = datetime.fromisoformat(row["at"]).timestamp()
         except (ValueError, KeyError, TypeError):
             continue
-        if at < started and row.get("event") == "request" and row.get("source", "spoken") in ("spoken", "typed"):
+        if at < started and row.get("event") == "request" and row.get("source", "spoken") in ("spoken", "typed", "side"):
             spoke = at
     try:
         return work.catch_up(work.load(STATE / "work.json"), spoke, time.time())
@@ -3075,6 +3080,14 @@ class Companion:
     wake_wait = None  # The timer of a Shift+left-click replay, until it plays.
     wake_task = None  # The Shift+left-click replay that plays now, also in replay_task.
     replay_items = frozenset()  # The speech ids a Shift+left-click replay queued: no turn owns them.
+    # Item 6. side_task is the side question that runs now, one at a time. side_items are the speech ids of its answer,
+    # which no turn owns. side_codes and side_key_names are the side keys arm_talk_keys armed. agent_env is the live
+    # agent's environment, which its fork shares.
+    side_task = None
+    side_items = frozenset()
+    side_codes = frozenset()
+    side_key_names = ()
+    agent_env = None
     debug_replay_on = False  # The debug_replay setting as the overlay last heard it.
     flights_view = "off"  # The flights_view setting, from send_font. Until then the flights task reads nothing.
     flights_sent = None  # The flights list the overlay last heard. None sends the next list, as after an overlay start.
@@ -3971,6 +3984,7 @@ class Companion:
                 print(f"rook: {ROOK_AGENTS_MD} makes the prompt too long for one command-line argument of "
                       f"{self.harness.name}, so this start leaves it out.", file=sys.stderr)
                 argv = self.harness.command(prompt, servers, self.session, ROOT / "plugin", T3_DENIED)
+            self.agent_env = env  # A side fork (item 6) runs with the same environment.
             self.agent = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
@@ -5718,6 +5732,7 @@ class Companion:
             if self.phone:
                 self.phone.stop_device_speech(client)
         else:  # Only speech: it stops, and a notice it carried counts as heard, so it is not said again.
+            self.cut_side()  # A side question that outlived its main turn is cut as well.
             self.stop_voice()  # News the turn took along goes back to the queue here.
             # Nothing else of a cut turn is heard: its work entries and mailbox items stay as they were. What it told
             # itself is settled with its notices, so it is not given again.
@@ -5976,6 +5991,7 @@ class Companion:
         if self.voice_texts:
             self.voice_texts.clear()
             self.show(None, caption="")
+        self.side_items = frozenset()
         self.restore_media_duck()
 
     def unmark(self, said=True):
@@ -6024,7 +6040,9 @@ class Companion:
         return stopped
 
     def interrupt(self):
-        """Stop the voice and cancel the turn in progress: the overlay's Stop control, and Rook's own shutdown."""
+        """Stop the voice and cancel the turn in progress: the overlay's Stop control, and Rook's own shutdown. A side
+        question's fork is cut too, and its answer dropped: a stop cuts both."""
+        self.cut_side()
         self.stop_voice()
         self.end_listen_after()
         self.turn_timing = None
@@ -6049,6 +6067,110 @@ class Companion:
             self.close_cards("stopped", deny=True)  # Shown and waiting alike: none of their tools runs.
             self.frame_sent = None  # A cut or queued turn's screenshot may never reach the agent.
             self.harness.interrupt(self.agent)
+
+    def side_ready(self):
+        """Item 6: whether a side question goes to a side fork now. That needs side_chat on, a turn running on a live
+        agent, and an agent that can fork its session now (harness.fork_ready). Otherwise it is an ordinary request."""
+        return bool(self.pending_turns and self.agent and self.agent.returncode is None and not self.warming
+                    and not self.switching and self.harness.fork_ready()
+                    and relay.settings.side_chat_in_force(relay.read_settings()[0])[0] == "on")
+
+    def start_side(self, text, owner=True):
+        """Start one side question. One side fork runs at a time: a new question cuts the one still running, and its
+        answer is dropped. owner is False for a build thread's test, which is no presence. Return the task."""
+        self.cut_side("replaced")
+        self.side_task = self.loop.create_task(self.side_chat(text, owner))
+        return self.side_task
+
+    def cut_side(self, why="stop"):
+        """Cut the side question that runs now: its fork is killed and its answer dropped, unheard. Speech it already
+        queued stops with stop_voice, as every cut's does."""
+        task, self.side_task = self.side_task, None
+        if task and not task.done():
+            task.cancel(why)
+
+    def side_waits(self):
+        """Whether a side answer waits before it speaks: the owner talks, speech is queued or playing, or the main
+        turn streams its answer. One voice speaks at a time, and the answers never mix."""
+        return bool(self.talking() or self.recording or self.voice_texts
+                    or self.latest_turn in self.pending_turns and self.turn_answer_started)
+
+    def say_side(self, spoken):
+        """Queue a side answer in the one speech queue. Its ids belong to no turn: they mark no stamp, no answer piece
+        and no turn's speech row, and voice_id stays the main turn's."""
+        for _, text in voice_parts(spoken):
+            item = str(uuid4())
+            self.side_items = self.side_items | {item}
+            self.voice_texts[item] = text
+            self.send_speech({"type": "speak", "id": item, "text": text})
+
+    async def side_chat(self, text, owner=True):
+        """Item 6: one side question, answered by a one-shot fork of the live session (B4) while the main turn goes on
+        unsteered. The fork gets the words and three facts: what the main turn was asked, what it has said so far,
+        and how long it has run. Its answer waits for the voice to be free, then goes through the one speech queue.
+        A cut drops the answer. Once the answer is queued, one turn note tells the main agent what was asked and what
+        was answered. The exchange is logged with source side, and it counts as the owner's presence. Return
+        {"ok", "answer", "spoken"}, or {"ok": False, "error"}."""
+        turn, began = str(uuid4()), time.monotonic()
+        asked = "\n\n".join(entry[1] for entry in self.turn_given if entry[1]) or "Unknown."
+        ran = began - (self.turn_given[0][-1] if self.turn_given else self.turn_started)  # From its first request.
+        said = list(dict.fromkeys([*self.turn_spoken, *([unmarked(self.stream_text).strip()]
+                                                         if self.stream_text and self.stream_text.strip() else [])]))
+        render = relay.settings.render  # Rook's own words fill in. What was asked and said passes as it is.
+        prompt = (render(f"{OWNER_START} asks you a side question while your main turn still runs. You are a one-shot "
+                         "copy of this conversation, with no tools. Answer only the side question, as you would speak "
+                         f"to {OWNER}. Do nothing about the main turn and promise nothing: this copy ends with its "
+                         "answer, and the main turn goes on by itself.\n\nWhat the main turn was asked:\n")
+                  + f"{asked}\n\n" + render("What the main turn has said so far:\n")
+                  + ("\n".join(said) or render("Nothing yet.")) + "\n\n"
+                  + render(f"How long the main turn has run: {round(ran)} seconds."
+                           f"\n\n{OWNER_START}'s side question:\n") + text)
+        self.accept_request(turn, "side", text)
+        self.log("request", turn=turn, text=text, screenshots=0, source="side")
+        if owner:  # The owner's own words: presence at the desk, as a spoken or typed request is.
+            self.last_request, self.last_matt_wall = time.monotonic(), time.time()
+            self.save_presence()
+        status, answer, spoken = "cut", None, ""
+        try:
+            try:
+                answer = await self.harness.fork_once(prompt, getattr(self.harness, "workspace", None), self.agent_env)
+            except Exception as exc:  # Such as Claude Code gone from PATH: the side question fails, never Rook.
+                self.log("side_failed", error=type(exc).__name__)
+            if answer is None:
+                failed, spoken = True, SIDE_FAILED
+            else:
+                failed, answer = False, strip_pass_lead(answer).strip()
+                spoken = spoken_lead(unmarked(answer)) if answer else ""
+                spoken = "" if passed(spoken) else spoken
+            while self.side_waits():
+                await asyncio.sleep(SIDE_WAIT_SECONDS)
+            status = "failed" if failed else "success"
+            if spoken and self.voice and self.voice.returncode is None:
+                self.say_side(spoken)
+        except asyncio.CancelledError as cut:
+            status = cut.args[0] if cut.args and isinstance(cut.args[0], str) else "stop"
+            raise
+        finally:
+            if self.side_task is asyncio.current_task():
+                self.side_task = None
+            self.log("response", turns=[turn], status=status, text=answer if status == "success" else None,
+                     spoken=spoken if status == "success" and spoken else None, spoken_cut=0,
+                     seconds=round(time.monotonic() - began, 1), tools=[], first_speech=None, failure=None)
+            if status == "success":
+                self.journal_write("answer", [turn], answer)
+                self.journal_write("close", [turn])
+                if answer and not passed(spoken_lead(unmarked(answer))):  # Fold back: the whole exchange, once.
+                    self.journal_write("add_turn_line", render(
+                        f"While your turn ran, {OWNER} asked a side question, and a one-shot copy of you answered it. "
+                        "The running turn was not steered. The question:\n") + text + render("\nThe answer:\n")
+                        + answer, "side")
+            elif not self.exit.is_set():  # Rook's own stop leaves the row open: the next start tells it unanswered.
+                self.journal_write("close", [turn], "interrupted", status)
+            if not self.voice_texts and self.latest_turn not in self.pending_turns:
+                self.maybe_restore_media_duck()  # Nothing more speaks: a video the press paused resumes.
+        if status != "success":
+            return {"ok": False, "error": "The side question got no answer: its fork failed."}
+        return {"ok": True, "answer": speech.shown(answer), "spoken": speech.shown(spoken)}
 
     def speech(self, text, packed=False):
         """The speak message for the speech worker. Every turn speaks at the voice_volume setting, in the game too.
@@ -6631,7 +6753,8 @@ class Companion:
                 self.log("medium_voice", problem=problem, count=self.medium_problems[0])
             text = self.voice_texts.get(message.get("id"))
             # A Shift+left-click replay's speech is no turn's either: no journal row, and it asks the owner nothing.
-            is_thought = message.get("id") in self.thought_items or message.get("id") in self.replay_items
+            is_thought = (message.get("id") in self.thought_items or message.get("id") in self.replay_items
+                          or message.get("id") in self.side_items)  # A side answer's speech is no turn's either.
             if message.get("event") == "length":  # The item's real length, known long before its end.
                 started = self.speech_started
                 if text:
@@ -6674,6 +6797,7 @@ class Companion:
                 continue
             if is_thought and isinstance(self.thought_items, set):
                 self.thought_items.discard(message.get("id"))
+            self.side_items = self.side_items - {message.get("id")}
             if self.staged_item is not None and message.get("id") == self.staged_item:  # It ended with no start.
                 self.reveal_scene(self.staged, fallback=True)
             if message.get("error"):  # Playback failed: what the owner heard of it counts for nothing.
@@ -6938,6 +7062,8 @@ class Companion:
                                              "talk_keys": {"value": self.talk_key_names,
                                                            "source": relay.settings.talk_keys_in_force(
                                                                saved, self.args.hold_key)[1]},
+                                             "side_keys": {"value": list(self.side_key_names),
+                                                           "source": relay.settings.side_keys_in_force(saved)[1]},
                                              **agent}}
         if command != "apply":
             return {"ok": False, "error": f"Unknown settings request {command!r}."}
@@ -7023,7 +7149,8 @@ class Companion:
                                              "speak_thoughts": self.speak_thoughts,
                                              "speak_thoughts_beats_pending": (self.speak_thoughts in ("beats", "both")) != self.beats_started,
                                              "recording_minutes": relay.recording_minutes_in_force(saved)[0],
-                                             "talk_keys": self.talk_key_names},
+                                             "talk_keys": self.talk_key_names,
+                                             "side_keys": list(self.side_key_names)},
                     "said": bool(say and self.voice)}
 
     async def request(self, command, body):
@@ -7211,7 +7338,8 @@ class Companion:
             return {"ok": True, "revoked": await self.phone.revoke(arg.split(" ", 1)[1].strip())}
         if verb == "ask":
             flags = arg.split()
-            return await self.ask(body.strip()[:20000], image="--no-image" not in flags, test="--test" in flags)
+            return await self.ask(body.strip()[:20000], image="--no-image" not in flags, test="--test" in flags,
+                                  side="--side" in flags)
         if verb == "surface":
             return await self.surface_request(arg.strip(), body.strip())
         return {"ok": False, "error": f"Unknown request {verb!r}."}
@@ -8411,18 +8539,24 @@ class Companion:
                     pass  # The helper just exited, so it has no keys to change.
             self.talk_key_names = names
             return names
-        codes = {name: getattr(ecodes, "KEY_" + name.upper(), None) for name in names} if ecodes is not None else {}
+        # Item 6: a side key is read as a talk key too. A key in both lists stays a talk key only.
+        sides = [name for name in relay.settings.side_keys_in_force(saved)[0] if name not in names]
+        codes = ({name: getattr(ecodes, "KEY_" + name.upper(), None) for name in (*names, *sides)}
+                 if ecodes is not None else {})
         if bad := next((name for name, code in codes.items() if not isinstance(code, int)), None):
             raise ValueError(f"Unknown hold key {bad!r}. Use keys like RightCtrl,F15, or an empty value for none.")
         self.talk_keys.clear()
         self.talk_keys.update(codes.values())
         self.chord_keys.clear()
         self.chord_keys.update(code for name, code in codes.items() if name in relay.settings.CHORD_KEYS)
-        self.talk_key_names = names
+        self.side_codes = {codes[name] for name in sides if name in codes}
+        self.talk_key_names, self.side_key_names = names, sides
         return names
 
-    def start_talk(self, released):
-        """Start a recording task unless a restart grant is held. Returns the task, or None."""
+    def start_talk(self, released, code=None):
+        """Start a recording task unless a restart grant is held. Returns the task, or None. code is the key that
+        started it: a side key marks the recording as a side question."""
+        released.side = code is not None and code in self.side_codes
         if self.talking():
             return None
         if self.stopping():
@@ -8433,7 +8567,8 @@ class Companion:
 
     def restart_blockers(self, for_id=None):
         """What keeps a restart or overlay reload from running right now: empty when Rook is quiet."""
-        names = {"turn": "a turn", "warm-up": "the agent warm-up", "speech": "speech", "recording": "a recording"}
+        names = {"turn": "a turn", "warm-up": "the agent warm-up", "speech": "speech", "recording": "a recording",
+                 "side": "a side question"}
         raw = [name for name in self.busy_with(quiet=True) if name != "restart"]
         if self.turn_lock.locked() and "turn" not in raw:
             raw.append("turn")
@@ -8583,14 +8718,25 @@ class Companion:
         """The names of what keeps Rook from being idle, for idle() and for the log row of a long wait."""
         flags = {"turn": self.pending_turns or self.cut_waiting or self.replay_task, "warm-up": self.warming or self.warm_waits, "speech": quiet and self.voice_id,
                  "recording": self.talking() or self.recording or not self.capture_finished.is_set(),
-                 "restart": self.stopping(), "switch": self.switching}
+                 "restart": self.stopping(), "switch": self.switching,
+                 "side": self.side_task is not None and not self.side_task.done()}
         return [name for name, on in flags.items() if on]
 
-    async def ask(self, text, image=True, test=False):
+    async def ask(self, text, image=True, test=False, side=False):
         """A typed request: it queues like a spoken one, behind any turn in progress, and returns the answer.
-        A test from the build thread is labelled as one, so Claude and the replay never take it for the owner."""
+        A test from the build thread is labelled as one, so Claude and the replay never take it for the owner.
+        side asks a side question (item 6): with a side fork ready it is answered at once and the running turn goes
+        on unsteered. Otherwise it is an ordinary request."""
         if not text:
             return {"ok": False, "error": "Give the request text."}
+        if side and self.side_ready():
+            task = self.start_side(text, owner=not test)
+            try:
+                return await asyncio.shield(task)  # A caller that leaves does not cut the side question.
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
+                return {"ok": False, "error": f"{OWNER_START} cut the side question, so its answer was dropped."}
         deadline = time.monotonic() + ASK_SECONDS
         queue_seconds = 0.0
         lock_wait = time.monotonic()
@@ -8977,7 +9123,12 @@ class Companion:
                 self.capture_finished.set()
             # From here the reply's end resumes it, or at once below when the owner said nothing.
             self.hush_hold = False
-        if result and result.text:
+        if result and result.text and getattr(released, "side", False) and not stop_intent(result.text) \
+                and self.side_ready():  # Item 6: a side question. A stop said on a side key still stops.
+            shots.cancel()  # The fork reads no image.
+            self.start_side(result.text)
+            self.show_resting()
+        elif result and result.text:
             await self.submit(result.text, *await self.bounded_shots(shots, in_game), source="spoken", timing={
                 "record_ms": record_ms, "transcribe_ms": transcribe_ms,
                 "asr_loaded": getattr(result, "loaded_now", None),
@@ -11219,7 +11370,8 @@ class Companion:
         """What a stop cuts off, for the service_stopped row. heard and unheard split the speech still queued, as well
         as the voice's pace and the start of the playing item tell. recording is a recording that is lost."""
         cut = {"recording": True} if self.talking() or self.recording else {}
-        items = [item for item in self.voice_texts.items() if item[0] not in self.replay_items]  # A replay is no cut.
+        items = [item for item in self.voice_texts.items()  # A replay, or a side answer, is no cut.
+                 if item[0] not in self.replay_items and item[0] not in self.side_items]
         if items:
             (first, text), rest = items[0], [text for _, text in items[1:]]
             started = self.speech_started if self.speech_started and self.speech_started[0] == first else None
@@ -11733,7 +11885,7 @@ class Companion:
             nonlocal listening
             if not self.talking():
                 released = asyncio.Event()
-                if self.start_talk(released):
+                if self.start_talk(released, code):
                     listening = [device, released, "held", pressed, code]
         chord_wait = ChordWait(self.loop, held)
 
@@ -11799,7 +11951,7 @@ class Companion:
                             chord_wait.press(device, event.code)
                         elif not self.talking():
                             released = asyncio.Event()
-                            if self.start_talk(released):
+                            if self.start_talk(released, event.code):
                                 listening = [device, released, "held", time.monotonic(), event.code]
                         elif listening and listening[2] == "toggle" and not listening[1].is_set():
                             listening[1].set()
@@ -11807,7 +11959,7 @@ class Companion:
                         # Tapped alone before its wait passed: a tap starts a recording that the next press sends.
                         if not self.talking():
                             released = asyncio.Event()
-                            if self.start_talk(released):
+                            if self.start_talk(released, event.code):
                                 listening = [device, released, "toggle", time.monotonic(), event.code]
                     # Only the release of the key that started a hold ends it.
                     elif (event.value == 0 and listening and listening[2] == "held" and listening[0] == device
@@ -11935,7 +12087,10 @@ class Companion:
             if watcher:
                 watcher.cancel()
                 key_poll.cancel()
+            side = self.side_task
             self.interrupt()
+            if side:  # Its fork is killed and its copy deleted before the loop closes.
+                await asyncio.gather(side, return_exceptions=True)
             await self.shutdown_media_duck()
             for device in list(devices.values()):
                 drop(device)

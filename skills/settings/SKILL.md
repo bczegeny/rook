@@ -42,6 +42,8 @@ You may change exactly the settings in this table yourself. Everything else abou
 | `screenshots` | Whether each request carries a screenshot of the focused window | `on` (the default) or `off` |
 | `recogniser_model` | Which speech-to-text model hears ⟦owner⟧. `en` is Parakeet English, `multi` is Parakeet in 25 European languages. It takes effect at the next start | `en` or `multi` |
 | `talk_keys` | The keys ⟦owner⟧ holds to talk. It applies at once | A comma list, such as `RightCtrl,F15,F14`, or `none`. `+F13` adds a key and `-F13` drops one. Right Alt waits a moment, so typing with it does not start you listening. On a Mac: `RightAlt` (Right Option), `RightMeta` (Right Command), `RightCtrl` (Right Control), `RightShift`, or `F13` to `F20`. A Mac keeps at least one talk key, so `none` is refused there. Each modifier key waits a moment. Function keys stay silent while a password field has focus |
+| `side_chat` | Whether a side question, asked with a side key or `relay.py ask --side` while a turn runs, gets a one-shot answer from a copy of you with no tools, so the running turn is not steered. Only Claude Code with a kept session can answer one. Elsewhere, or with no turn running, it is an ordinary request. It applies at the next side question | `off` (the default) or `on` |
+| `side_keys` | The keys ⟦owner⟧ holds to ask a side question. Each works as a talk key, and a key that is also a talk key stays a talk key. Not on a Mac. It applies at once | A comma list such as `F13`, or `none` (the default). `+F13` adds a key and `-F13` drops one |
 
 Change only what ⟦owner⟧ asks for. A new voice keeps the current speed, volume, and expressiveness.
 
@@ -79,6 +81,7 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/
 - "Stop checking for updates" means `relay.py set update_check off`. "Check for updates again" means `relay.py set update_check on`.
 - "Stop the nightly reflection" means `relay.py set nightly_reflection off`, and "turn the reflection back on" means `relay.py set nightly_reflection on`. `relay.py reflect` still runs one pass by hand.
 - "Turn your memory off" means `relay.py set memory off`, and "turn your memory back on" means `relay.py set memory on`.
+- "Turn on side chat" means `relay.py set side_chat on`, and "turn side chat off" means `relay.py set side_chat off`. `relay.py set side_keys F13` makes F13 the side key.
 - "Install the update" or "update yourself" means `relay.py update --install`, only when ⟦owner⟧ asks. It updates you and restarts you once this turn ends. When it fails, nothing restarts: say why in one sentence.
 - `relay.py set recording_minutes <1-30>` sets how many minutes one recording can run, and `relay.py set recording_minutes previous` goes back. It applies to the next recording.
 - "Say X like Y" means `relay.py pronounce add "X" "Y"`. It changes only what you say, never captions, and only on the voice in use. Add `--voice small|medium` for the other voice. `pronounce list` and `pronounce remove "X"` show or undo one. `pronounce medium-fixes off` stops Rook's built-in respellings on the medium voice, for a larger voice model, and `on` restores them.
