@@ -14,16 +14,20 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
   what you verified, what you decided and why, and what is left. Keep it under 5,500 characters. Rook answers later
   questions about the work from it, and speaks only a short version.
   For a long result, pass it on stdin to skip shell quoting: `relay.py tell - <<'EOF'`.
-- When Rook's code changed, first find out what putting it live takes: `relay.py needs <the commit Rook started from>
-  <the commit going live>`. It prints one line, with the reason: nothing, note, reload overlay, or restart.
-  - Nothing: move the live checkout, then tell Rook as above.
-  - Note: move the live checkout, then tell Rook as above. Rook's next request carries a note about each changed
-    skill or file.
-  - Reload overlay: move the live checkout, run `relay.py reload overlay`, then tell Rook as above.
-  - Restart: leave Rook a restart note, `relay.py note "<the result, as in a tell>"`, move the live
-    checkout, then run `relay.py restart`. Rook reports the note when it is back. The restart waits for a quiet moment
-    and may take minutes, so give it a long shell timeout. When another thread's restart already waits, yours joins
-    it: Rook restarts once and reports every note.
+- When Rook's code changed, put it live with `relay.py deploy <the commit going live>`. Do not move the live
+  checkout by hand. The deploy probes the commit from a scratch copy first, and when the probe fails nothing moves and
+  the running Rook goes on. Then it moves the checkout and does what the change needs, as `relay.py needs` says:
+  nothing, a note, an overlay reload, or a restart. Give it a long shell timeout, since a restart waits for a quiet
+  moment and may take minutes.
+  - When the deploy will restart Rook (`relay.py needs <the commit Rook started from> <the commit going live>` says
+    restart), first leave Rook a restart note, `relay.py note "<the result, as in a tell>"`. Rook reports the note
+    when it is back. When another thread's restart already waits, yours joins it: Rook restarts once and reports
+    every note.
+  - Otherwise tell Rook as above once the deploy is done. A note step means Rook's next request carries a note about
+    each changed skill or file.
+  - After a restart the deploy waits for the new Rook to answer ready. When it never does, the recovery tool moves the
+    checkout back to the commit before and restarts Rook once, and Rook reports the failed start when it is back. The
+    deploy then exits non-zero: fix the build and deploy again.
 - Once the change is in use, run `relay.py work update '<name>' --state live --try "<what the owner should try>"`.
 - When `work update` says two entries share the name, run it again with the number it lists for yours.
 - Name the work in plain words. Never write a work number in a note or a tell.

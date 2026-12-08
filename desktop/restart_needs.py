@@ -35,13 +35,17 @@ PROCESSES = (
 )
 # Files that run as a new process for each use, so the next use loads the code on disk. relay.py loads the game part's
 # commands for each command, and plugin_loader reads both files' text afresh at each call. Antigravity runs
-# antigravity_home.py's guard as a new process for each tool call. relay.py loads why.py for each why command.
-PER_USE = ("desktop/relay.py", "wow/relay_commands.py", "desktop/antigravity_home.py", "desktop/why.py")
+# antigravity_home.py's guard as a new process for each tool call. relay.py loads why.py for each why command, and
+# deploy.py for each deploy.
+PER_USE = ("desktop/relay.py", "wow/relay_commands.py", "desktop/antigravity_home.py", "desktop/why.py",
+           "desktop/deploy.py")
 # Paths that are not modules, first match first. The step is a step, or the modules that cache those files, and then
 # the step is what each process that loads one of them needs. A path that matches no row needs a restart.
 FILES = (
     (("docs/*", "README.md", "INSTALL.md", "LICENSE", ".gitignore"), "nothing", "no running process reads it"),
     (("scripts/*",), "nothing", "Rook never runs the build and check tools"),
+    (("install/rook-recover.py",), "nothing", "relay.py deploy copies it to the data folder before it moves the "
+                                              "checkout"),
     (("memory/*",), "nothing", "Rook does not read its copy of the shared memory system; relay.py memory "
                                "install-shared installs it"),
     (("phone/*",), "nothing", "the phone server reads each app file from disk when a phone asks for it"),
@@ -434,7 +438,8 @@ def runs(commit, facts, root=ROOT):
 
 
 def record_start(root=ROOT, path=None):
-    """Rook calls this once as it starts: it notes its checkout's commit, or None outside a git checkout."""
+    """Rook calls this once as it starts: it notes its checkout's commit, or None outside a git checkout, and returns
+    it."""
     path = record_path() if path is None else Path(path)
     commit = head(root)
     try:
@@ -444,6 +449,7 @@ def record_start(root=ROOT, path=None):
         temp.replace(path)
     except OSError:
         pass  # No record: relay.py needs then says restart.
+    return commit
 
 
 def started(path=None):

@@ -1,6 +1,8 @@
 """The Mac start limit: a start that keeps failing stops after five tries in 300 s, as systemd's start limit does
 on Linux. launchd restarts Rook after every exit but a clean one (KeepAlive SuccessfulExit=false), so on the fifth
-failure Rook posts one notification and exits 0, and launchd lets it rest. A good start clears the count.
+failure Rook first runs the recovery tool in the data folder. When it put back the build before a deploy, Rook exits 1
+and launchd starts that build. Otherwise Rook posts one notification and exits 0, and launchd lets it rest. A good
+start clears the count.
 
 rook.py imports this before any of Rook's own modules, so an import error counts too. Standard library only, so
 it cannot fail the way it counts. Linux never reads or writes the file.
@@ -39,6 +41,10 @@ def failed(now=None):
             pass
         return
     target.unlink(missing_ok=True)  # A later start by hand gets five tries again.
+    if recovered():
+        print("Rook failed to start after a deploy, so the recovery tool put the build before it back.",
+              file=sys.stderr, flush=True)
+        os._exit(1)  # launchd starts the build that was put back.
     label = os.environ.get("ROOK_LAUNCHD_LABEL") or "com.rook.companion"
     text = (f"Rook failed to start {LIMIT} times, so it stopped: the reason is in ~/Library/Logs/rook.err.log, and "
             f"launchctl kickstart gui/{os.getuid()}/{label} starts it again.")
@@ -49,6 +55,18 @@ def failed(now=None):
         pass
     print(f"Rook stopped after {LIMIT} failed starts in {WINDOW // 60} minutes. {text}", file=sys.stderr, flush=True)
     os._exit(0)
+
+
+def recovered():
+    """Run the recovery tool, which restarts nothing here: this exit does. Return whether it rolled a deploy back."""
+    tool = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "rook/recover.py"
+    if not tool.is_file():
+        return False
+    try:
+        return subprocess.run([sys.executable, str(tool), "--no-service"], capture_output=True,
+                              timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def cleared():
@@ -116,8 +134,19 @@ def check():
         record.write_text(json.dumps([now - WINDOW - 1] * 3 + [now - 10]))
         assert start("darwin").returncode == 1 and not calls.exists()
         assert len(json.loads(record.read_text())) == 2
-        # 4. Linux: install does nothing, so a failed start neither counts nor notifies.
-        record.unlink()
+        # 4. A deploy that never got ready: the recovery tool rolls it back, so the fifth failure exits 1 for launchd
+        # to start the build before, with no notification. A tool that finds nothing to roll back changes nothing.
+        data = base / "data"
+        env["XDG_DATA_HOME"] = str(data)
+        (data / "rook").mkdir(parents=True)
+        (data / "rook/recover.py").write_text("import sys\nsys.exit(0 if '--no-service' in sys.argv else 1)\n")
+        record.unlink(missing_ok=True)
+        assert [start("darwin").returncode for _ in range(LIMIT)] == [1] * LIMIT and not calls.exists()
+        (data / "rook/recover.py").write_text("import sys\nsys.exit(2)\n")
+        assert [start("darwin").returncode for _ in range(LIMIT)] == [1] * (LIMIT - 1) + [0] and calls.exists()
+        calls.unlink()
+        # 5. Linux: install does nothing, so a failed start neither counts nor notifies.
+        record.unlink(missing_ok=True)
         assert start("linux").returncode == 1 and not record.exists() and not calls.exists()
         assert install("linux") is False and sys.excepthook is sys.__excepthook__
     print("Start limit: all checks passed.")

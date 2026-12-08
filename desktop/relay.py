@@ -222,6 +222,14 @@ relay.py restart [--timeout DURATION] [--reason TEXT]
                             starting waits for it, then asks for its own, unless a later start already runs
                             its commit. On a Mac, which reports neither, it restarts Rook once more. A copy
                             with no git checkout joins no other restart: it waits, then has its own.
+relay.py deploy COMMIT [--timeout SECONDS]
+                            Put COMMIT live in this checkout, one deploy at a time. It probes COMMIT from a
+                            scratch copy first, and on a failure nothing moves. Then it moves the checkout and
+                            does what the change needs: nothing, a note, an overlay reload, or a restart at a
+                            quiet moment. After a restart it waits for Rook to answer ready (45 s by default),
+                            and when it never does, it moves back to the previous commit and restarts Rook once.
+                            Run it with a long shell timeout. With no git checkout, give no COMMIT: it probes
+                            and restarts Rook as it is, with no rollback. --checkout PATH is for checks.
 relay.py update --check     Print the installed version and the newest one on GitHub. It changes nothing.
 relay.py update [TAG|COMMIT]
                             Update an installed Rook: fetch its source, move the checkout to the newest
@@ -3260,6 +3268,42 @@ def update_command(argv):
     # with --service no has neither Rook.app nor its launchd agent in the manifest, and the update keeps that choice.
     service = any(isinstance(e, dict) and e.get("role") in ("mac_app", "launchd_plist") for e in entries)
     helper = desk.IS_MAC and service and git("diff", "--name-only", old, new, "--", "macos/RookHelper").stdout.split()
+    note = settings.render(f"{OWNER_START} asked you to install the update, so Rook moved from {old[:7]} to {new[:7]}. "
+                           f"Tell {OWNER} in one short sentence that the update is in, and name {new[:7]}.")
+
+    def detached(job):
+        """The agent's turn holds Rook busy, so the wait for the grant runs in a detached child. It is a fork, not a
+        command, so the agent has no relay verb that restarts Rook on its own."""
+        if os.fork():
+            print("Rook restarts at the next quiet moment, once this turn ends, and reports the new version when it is "
+                  "back.")
+            return
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        try:
+            job()
+        finally:
+            os._exit(0)
+
+    # A plain move goes through relay.py deploy: it probes first, and moves back if the new Rook never gets ready.
+    if not (changed or helper):
+        import deploy
+        if install:
+            if problem := deploy.preflight(new, ROOT, deploy_steps("1h", note)):
+                sys.exit(problem)
+
+            def finish_update():
+                lines = []
+                code = deploy.run(new, ROOT, deploy_steps("1h", note), always_restart=True, skip_probe=True,
+                                  say=lines.append)
+                if code and lines:
+                    ask_rook("tell", "\n".join(lines), wait=10)
+            return detached(finish_update)
+        sys.exit(deploy.run(new, ROOT, deploy_steps(), always_restart=True))
+    # A new requirement must be installed between the move and the restart, which the probe cannot do. A rollback
+    # cannot undo it either, so this path moves, installs and restarts as before.
     moved = git("checkout", "-q", "--detach", new)
     if moved.returncode:
         sys.exit(f"Rook could not move its checkout to {new[:7]}. ({moved.stderr.strip()})")
@@ -3278,20 +3322,29 @@ def update_command(argv):
     if not install:
         restart_command(["--reason", f"an update to {new[:7]}"])
         return
-    # The agent's turn holds Rook busy, so the wait for the grant runs in a detached child. It is a fork, not a
-    # command, so the agent has no relay verb that restarts Rook on its own.
-    if os.fork() == 0:
-        os.setsid()
-        null = os.open(os.devnull, os.O_RDWR)
-        for fd in (0, 1, 2):
-            os.dup2(null, fd)
-        try:
-            restart_command(["--timeout", "1h", "--reason", f"an update to {new[:7]}"], note=settings.render(
-                f"{OWNER_START} asked you to install the update, so Rook moved from {old[:7]} to {new[:7]}. Tell "
-                f"{OWNER} in one short sentence that the update is in, and name {new[:7]}."))
-        finally:
-            os._exit(0)
-    print("Rook restarts at the next quiet moment, once this turn ends, and reports the new version when it is back.")
+    detached(lambda: restart_command(["--timeout", "1h", "--reason", f"an update to {new[:7]}"], note=note))
+
+
+def deploy_steps(timeout=None, note=None):
+    """What relay.py deploy does to the running Rook: this file's ask, restart and overlay reload. note is update
+    --install's restart note, which lets Rook's agent ask for that one restart."""
+    import deploy
+    wait = ["--timeout", timeout] if timeout else []
+    return deploy.Steps(ask_rook, lambda reason: restart_command([*wait, "--reason", reason], note=note),
+                        lambda reason: reload_overlay_command([*wait, "--reason", reason]))
+
+
+def deploy_command(argv):
+    """relay.py deploy COMMIT [--timeout SECONDS] [--checkout PATH]: deploy.py holds the steps."""
+    if os.environ.get("ROOK_AGENT"):
+        leave(f"Rook never deploys itself. Only {OWNER} or the build thread runs this command.")
+    import deploy
+    args = list(argv)
+    checkout = Path(take_option(args, "--checkout", str(ROOT))).resolve()
+    seconds = take_option(args, "--timeout", str(deploy.READY_SECONDS))
+    if not seconds.isdigit() or not 0 < int(seconds) <= 600 or len(args) > 1 or args[:1] and args[0].startswith("-"):
+        leave("Usage: relay.py deploy COMMIT [--timeout SECONDS]")
+    sys.exit(deploy.run(args[0] if args else None, checkout, deploy_steps(), ready_seconds=int(seconds)))
 
 
 def restart_status_line(answer):
@@ -3768,6 +3821,8 @@ def main():
         return update_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "restart":
         return restart_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "deploy":
+        return deploy_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "needs":
         import restart_needs  # Loads only for its own command.
         try:

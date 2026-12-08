@@ -4,4 +4,7 @@ Description=Notify when Rook stops after repeated failures
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/notify-send --urgency=critical --app-name=Rook "Rook stopped" "Rook kept failing, so systemd stopped restarting it. Why: journalctl --user -u rook.service. Start again: systemctl --user reset-failed rook.service && systemctl --user start rook.service"
+Environment=XDG_RUNTIME_DIR=%t
+# The recovery tool first: when a deploy's new build never became ready, it puts the old build back and restarts
+# Rook, and no notice is needed. Otherwise the notice shows. relay.py deploy copies the tool to the data folder.
+ExecStart=/bin/sh -c 'if [ -f "$$0" ] && /usr/bin/python3 "$$0"; then exit 0; fi; exec /usr/bin/notify-send --urgency=critical --app-name=Rook "Rook stopped" "Rook kept failing, so systemd stopped restarting it. Why: journalctl --user -u rook.service. Start again: systemctl --user reset-failed rook.service && systemctl --user start rook.service"' %h/.local/share/rook/recover.py

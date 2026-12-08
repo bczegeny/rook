@@ -648,6 +648,34 @@ PY
   CREATED_SUMMARY+=("$path")
 }
 
+copy_file_atomic() {
+  local src="$1"
+  local dst="$2"
+  python3 -c '
+import os, stat, sys, tempfile
+from pathlib import Path
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+st = os.lstat(src)
+if not stat.S_ISREG(st.st_mode):
+    sys.exit(1)
+data = src.read_bytes()
+mode = stat.S_IMODE(st.st_mode)
+fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
+tmp = Path(tmp_name)
+try:
+    with os.fdopen(fd, "wb") as out:
+        os.fchmod(out.fileno(), mode)
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, dst)
+except BaseException:
+    tmp.unlink(missing_ok=True)
+    raise
+' "$src" "$dst"
+}
+
 manifest_remove_entry() {
   local path="$1"
   [ "$DRY_RUN" -eq 0 ] || return 0
@@ -1465,6 +1493,20 @@ if [ "$DRY_RUN" -eq 0 ]; then
   say "  OK: Rook files verified at $PREFIX."
 fi
 
+# The recovery tool lives in the data folder, outside the checkout, so it can put back a build that cannot even
+# import. relay.py deploy runs it, and keeps it current; so do rook-failed.service and the Mac's start limit.
+RECOVER_TOOL="$DATA_DIR/recover.py"
+if [ "$DRY_RUN" -eq 0 ] && [ -f "$PREFIX/install/rook-recover.py" ]; then
+  if [ -L "$RECOVER_TOOL" ] || { [ -e "$RECOVER_TOOL" ] && [ ! -f "$RECOVER_TOOL" ]; }; then
+    say "  Left $RECOVER_TOOL as it is: it is not a file this installer writes."
+  else
+    manifest_record_entry "$RECOVER_TOOL" "file" "recover_tool"  # First, so a stop after the copy leaves no orphan.
+    copy_file_atomic "$PREFIX/install/rook-recover.py" "$RECOVER_TOOL"
+    chmod 600 "$RECOVER_TOOL"
+    say "  OK: recovery tool at $RECOVER_TOOL."
+  fi
+fi
+
 REQ_SUFFIX=""
 EVDEV_IMPORT="evdev, "
 if [ "$IS_MAC" -eq 1 ]; then
@@ -2274,34 +2316,6 @@ except BaseException:
 ' "$target"
 }
 
-copy_file_atomic() {
-  local src="$1"
-  local dst="$2"
-  python3 -c '
-import os, stat, sys, tempfile
-from pathlib import Path
-src = Path(sys.argv[1])
-dst = Path(sys.argv[2])
-st = os.lstat(src)
-if not stat.S_ISREG(st.st_mode):
-    sys.exit(1)
-data = src.read_bytes()
-mode = stat.S_IMODE(st.st_mode)
-fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
-tmp = Path(tmp_name)
-try:
-    with os.fdopen(fd, "wb") as out:
-        os.fchmod(out.fileno(), mode)
-        out.write(data)
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(tmp, dst)
-except BaseException:
-    tmp.unlink(missing_ok=True)
-    raise
-' "$src" "$dst"
-}
-
 unit_can_install() {
   local target="$1"
   if [ -L "$target" ]; then
@@ -2627,7 +2641,10 @@ Description=Notify the user when Rook stops after repeated failures
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/notify-send --urgency=critical --app-name=Rook "Rook stopped" "Rook kept failing, so systemd stopped restarting it. Check logs with: journalctl --user -u rook.service"
+Environment=XDG_RUNTIME_DIR=%t
+# The recovery tool first: when a deploy's new build never became ready, it puts the old build back and restarts
+# Rook, and no notice is needed. Otherwise the notice shows.
+ExecStart=/bin/sh -c 'if [ -f "\$\$0" ] && /usr/bin/python3 "\$\$0"; then exit 0; fi; exec /usr/bin/notify-send --urgency=critical --app-name=Rook "Rook stopped" "Rook kept failing, so systemd stopped restarting it. Check logs with: journalctl --user -u rook.service"' $(systemd_quote_arg "$RECOVER_TOOL")
 EOF
     then
       OWNED_UNITS+=("rook-failed.service")

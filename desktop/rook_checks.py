@@ -19083,11 +19083,25 @@ def check_start(tree=ROOT):
                CLAUDE_CONFIG_DIR=str(scratch / "claude"), HF_HUB_OFFLINE="1", ROOK_DISABLE_MEDIA="1",
                GST_PLUGIN_PATH_1_0=str(site), GST_PLUGIN_SYSTEM_PATH_1_0=str(site), PYTHONUNBUFFERED="1")
     out, err = scratch / "stdout.txt", scratch / "stderr.txt"
+    import restart_needs
+
+    def probe(**changes):
+        """rook.py --probe, as relay.py deploy runs it."""
+        return subprocess.run([sys.executable, str(tree / "desktop/rook.py"), "--probe"], cwd=str(home),
+                              env={**env, **changes}, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=60)
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    before = sorted(path.name for path in runtime.iterdir())
+    probed = probe()  # It passes on this tree, and takes no lock and opens no socket.
+    probe_left = sorted(path.name for path in runtime.iterdir())
+    deploy_record = Path(os.environ["XDG_DATA_HOME"]) / "rook/deploy.json"
+    deploy_record.parent.mkdir(parents=True, exist_ok=True)
+    deploy_record.write_text('{"attempt": "check-attempt"}')  # The ready verb names the attempt that started Rook.
     started = time.monotonic()
     with open(out, "w") as stdout, open(err, "w") as stderr:
         child = subprocess.Popen([sys.executable, str(tree / "desktop/rook.py"), "--workspace", str(home)],
                                  cwd=str(home), env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
-    ready = None
+    ready, readiness = None, None
     try:
         while time.monotonic() - started < 60 and child.poll() is None:
             if "Rook is ready" in out.read_text():
@@ -19106,6 +19120,7 @@ def check_start(tree=ROOT):
             # relay.py verify's probes, answered by this real Rook from its own process.
             probes = {row: relay.ask_rook(f"probe {row}", wait=20) for row in ("agent", "keys", "mic", "desktop",
                                                                               "python")}
+            readiness = relay.ask_rook("ready", wait=20)
             time.sleep(max(0.0, 3 - (time.monotonic() - started - ready)))
         alive = child.poll() is None
         if alive:
@@ -19132,6 +19147,11 @@ def check_start(tree=ROOT):
             and probes["agent"].get("state") in ("in", "out", "unknown") and probes["agent"].get("agent") == "Claude Code"
             and probes["mic"].get("access") in (True, None) and probes["desktop"].get("overlay") is False
             and (probes.get("python") or {}).get("python") == sys.executable)),
+        (f"rook.py --probe failed on this tree: {probed.stderr[-500:]}", probed.returncode != 0),
+        (f"rook.py --probe touched the runtime folder: {before} became {probe_left}", before != probe_left),
+        (f"the ready verb did not answer for this start: {readiness}", ready is not None and not (
+            isinstance(readiness, dict) and readiness.get("ready") is True and readiness.get("pid") == child.pid
+            and readiness.get("attempt") == "check-attempt" and readiness.get("commit") == restart_needs.head(tree))),
         (f"a second start did not step aside: exit {second and second.returncode}, "
          f"{(second.stdout + second.stderr)[-300:] if second else ''!r}",
          second is not None and (second.returncode != 0 or second.stdout.strip() != "Rook is already running.")),
@@ -19187,7 +19207,18 @@ def check_start(tree=ROOT):
             problems.append(f"an inherited session's end stopped Rook (exit {code})")
         if not inherited and not (ended and code == 1):
             problems.append(f"a discovered session's end did not stop Rook with a failure (exit {code})")
+    # The probe reads the mailbox the start made, read-only, and refuses a build whose schema version differs from it.
+    same = probe()
+    newer = scratch / "newer-state/rook/mailbox.db"
+    newer.parent.mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(newer)) as db:
+        db.execute(f"PRAGMA user_version = {mailbox.SCHEMA_VERSION + 1}")
+    bumped = probe(XDG_STATE_HOME=str(scratch / "newer-state"))
     for problem, bad in (
+            (f"rook.py --probe failed beside a mailbox of its own version: {same.stderr[-300:]}", same.returncode
+             or not mailbox.MAILBOX.exists()),
+            (f"rook.py --probe passed a mailbox of a newer schema: {bumped.stderr[-300:]}", bumped.returncode != 1
+             or "schema version" not in bumped.stderr),
             (f"a start with no agent exited {failed.returncode}", failed.returncode in (0, None)),
             ("a start with no agent did not give Codex's reason", "Codex could not start" not in said
              or "the fallback, is not installed either" not in said),
