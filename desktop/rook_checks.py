@@ -4001,7 +4001,7 @@ def check_agent():
                     assert "reversible, and small. Extra confirmation {braces}. Before anything " in filled_plain
                     assert (" you to look at something." + SECRET_LINE
                             + " Extra safety input {k}.\n\nClaim only what you checked.") in filled_plain
-                    assert f"Never interrupt a thread at night.\n\nDelegation slot {py_s}.\n\nYou do not change yourself." in filled_plain
+                    assert f"those wait for the morning.\n\nDelegation slot {py_s}.\n\nYou do not change yourself." in filled_plain
                     assert ".\n\nThread messages slot.\n\nMessages that had to wait," in filled_plain
                     assert "went off since your last turn. Extra unspoken note.\n\nExtra mode paragraph {brace}.\n\nTo show " in filled_plain
                     assert "follow it for that request.\n\nExtra skills paragraph.\n\nRequests arrive through speech recognition" in filled_plain
@@ -6179,6 +6179,84 @@ def check_speech():
         c.harness.read = dive
         await c.read_stream()
         assert [m["text"] for _, m in sent] == ["First thought.", "Second thought."], sent
+
+        # 4b. A dive with no repeat: the reply comes before the dive's tool calls, and the turn ends on nothing, on
+        # PASS, or on a closing line. The voice says the spoken paragraph once, and the reply keeps every part.
+        launch = {"name": "mcp__t3__t3_thread_launch", "input": {"title": "Dive: halo scatter"}}
+
+        def blocks(*texts):
+            for text in texts:
+                if isinstance(text, dict):
+                    yield {"type": "stream_event", "event": {"type": "content_block_start",
+                                                             "content_block": {"type": "tool_use", **text}}}
+                    yield {"type": "stream_event", "event": {"type": "content_block_stop"}}
+                    yield {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "d1", **text}]}}
+                    continue
+                yield {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}}
+                for piece in text:
+                    yield {"type": "stream_event", "event": {"type": "content_block_delta",
+                                                             "delta": {"type": "text_delta", "text": piece}}}
+                yield {"type": "stream_event", "event": {"type": "content_block_stop"}}
+
+        reply = ("Opening one. ", "Opening two.\n\n", "Written part.")
+        whole = "Opening one. Opening two.\n\nWritten part."
+        for after, result, details in (((), "", whole), ((), "PASS", whole), ((("PASS",),), "PASS", whole),
+                                       ((("Also noted.",),), "Also noted.", whole + "\n\nAlso noted."),
+                                       ((("Opening one. Opening two.\n\n", "Written part."),), whole, whole)):
+            c, sent, rows, _, _, _, _ = make_companion()
+            await c.submit("Think deeper.", source="spoken")
+
+            async def dive_whole(_):
+                for event in blocks(reply, launch, {"name": "mcp__t3__t3_thread_list", "input": {}}, *after):
+                    yield event
+                yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": result,
+                       "terminal_reason": "completed"}
+
+            c.harness.read = dive_whole
+            await c.read_stream()
+            assert [m["text"] for _, m in sent] == ["Opening one.", "Opening two."], (after, sent)
+            assert c.last_reply == {"spoken": "Opening one. Opening two.", "details": details}, (after, c.last_reply)
+            response = [fields for event, fields in rows if event == "response"][-1]
+            assert response["text"] == details and response["spoken"] == "Opening one. Opening two.", response
+            assert c.replay_tape and c.replay_tape["reply"] == c.last_reply, c.replay_tape
+
+        # 4c. The spoken paragraph alone before the dive: an end on nothing or PASS keeps it as the reply, and a new
+        # line after the calls is spoken as an answer, never the opening again.
+        for after, result, said, last in (((), "", [], "Opening one. Opening two."),
+                                          ((), "PASS", [], "Opening one. Opening two."),
+                                          ((("Here is more.",),), "Here is more.", ["Here is more."], "Here is more.")):
+            c, sent, rows, _, _, _, _ = make_companion()
+            await c.submit("Think deeper.", source="spoken")
+
+            async def dive_spoken(_):
+                for event in blocks(("Opening one. ", "Opening two."), launch, *after):
+                    yield event
+                yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": result,
+                       "terminal_reason": "completed"}
+
+            c.harness.read = dive_spoken
+            await c.read_stream()
+            assert [m["text"] for _, m in sent] == ["Opening one.", "Opening two.", *said], (after, sent)
+            assert c.last_reply == {"spoken": last, "details": last}, (after, c.last_reply)
+            assert c.replay_tape and c.replay_tape["reply"] == c.last_reply, c.replay_tape
+
+        # 4d. The owner speaks after the reply: the run's next answer is theirs, and it is spoken.
+        c, sent, rows, _, _, _, _ = make_companion()
+        await c.submit("Think deeper.", source="spoken")
+
+        async def dive_steered(_):
+            for event in blocks(reply, launch):
+                yield event
+            await c.submit("Also make it blue.", source="spoken")
+            for event in blocks(("Sure, noted.",)):
+                yield event
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": "Sure, noted.",
+                   "terminal_reason": "completed"}
+
+        c.harness.read = dive_steered
+        await c.read_stream()
+        assert [m["text"] for _, m in sent] == ["Opening one.", "Opening two.", "Sure, noted."], sent
+        assert c.last_reply == {"spoken": "Sure, noted.", "details": "Sure, noted."}, c.last_reply
 
         # 5. Interrupt mid-paragraph: sentence 2 is never spoken after interrupt().
         c, sent, _, _, _, _, _ = make_companion()

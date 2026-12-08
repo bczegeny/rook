@@ -67,7 +67,10 @@ PROMPT = [
 # When opt-in between-tool beats are enabled, lift the once-per-turn cap while keeping PASS silent on other turns.
 PROMPT_BEATS_DROP = "Write that first sentence once in a turn, even when ⟦owner⟧ speaks again before you finish. "
 # harness.Claude.setup. Antigravity has Rook's tools from the start, so there is nothing to search for.
-SETUP = [(" When a tool you used before is missing, search for it again.", "")]
+# agy_harness.STALL_SECONDS is the model's to know: agy sends nothing while a command runs, so a long one ends the turn.
+SETUP = [(" When a tool you used before is missing, search for it again.",
+          " You send nothing while a command runs, and Rook ends a turn after 10 minutes in which you send nothing, "
+          "so give a command that may run that long a timeout, or hand that work to a thread.")]
 CLAUDE_ONLY = ("${CLAUDE_", "mcp__", "ToolSearch")
 # The only built-in agy tools Rook may use: the ones Claude Code gives it under other names, and waits and reads.
 # The hook sees every tool and denies any other, including tools a later agy adds, because some run with no
