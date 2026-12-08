@@ -225,22 +225,28 @@ def _repeats(title, calls, key_of):
 
 def _chains(calls):
     """Every in-turn sequence of two or more steps that came twice or more, by count. A step is a shell call's command
-    head, or another call's tool name. A chain inside a longer chain with the same count is left out."""
-    count, turns = Counter(), {}
+    head, or another call's tool name. A steered run that wrote the same call ids to several turns counts once. A chain
+    inside a longer chain with the same count is left out."""
+    occ, turns = {}, {}
     for turn, turn_calls in calls.items():
-        seen, steps = set(), []
+        seen, ids, steps = set(), [], []
         for call, tool, target in turn_calls:
-            if call not in seen:  # A call told twice is one step.
+            if call not in seen:  # A call told twice in one turn is one step.
                 seen.add(call)
+                ids.append(call)
                 steps.append(command_head(target) or tool if tool == "Bash" and target else tool)
         for size in range(2, len(steps) + 1):
             for at in range(len(steps) - size + 1):
                 chain = tuple(steps[at:at + size])
-                count[chain] += 1
-                turns.setdefault(chain, set()).add(turn)
-    kept = {chain for chain in count if count[chain] >= 2}
-    kept = {chain for chain in kept if not any(count[longer] == count[chain] for longer in kept
-                                               if len(longer) == len(chain) + 1 and chain in (longer[1:], longer[:-1]))}
+                key = tuple(ids[at:at + size])
+                if key not in occ.setdefault(chain, set()):
+                    occ[chain].add(key)
+                    turns.setdefault(chain, set()).add(turn)
+    count = {chain: len(keys) for chain, keys in occ.items() if len(keys) >= 2}
+    kept = set(count)
+    subsumed = {sub for longer in kept if len(longer) > 2
+                for sub in (longer[1:], longer[:-1]) if count.get(sub) == count[longer]}
+    kept -= subsumed
     lines = [f"- {count[c]} times in {len(turns[c])} turn{'' if len(turns[c]) == 1 else 's'}: {' -> '.join(c)}"
              for c in sorted(kept, key=lambda c: (-count[c], -len(c), c))] or ["- none"]
     return "## In-turn chains of two or more steps that came twice or more\n\n" + "\n".join(lines) + "\n"
@@ -256,7 +262,11 @@ def _responses(since, until):
                     continue
                 try:
                     row = json.loads(line)
-                    at = datetime.fromisoformat(str(row.get("at") or "")).timestamp()
+                    raw_at = row.get("at")
+                    if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool):
+                        at = float(raw_at)
+                    else:
+                        at = datetime.fromisoformat(str(raw_at or "")).timestamp()
                 except (ValueError, TypeError, AttributeError):
                     continue
                 seconds = row.get("seconds")
@@ -1050,10 +1060,13 @@ def check():
 
     assert _responses(now - DAY, now) == []  # No turn log.
 
-    # A chain counts each run of a step sequence, once per told call, and a longer chain hides its parts.
-    steps = [("a", "Bash", "git status"), ("b", "Read", "x"), ("c", "Bash", "make lint"), ("c", "Bash", "make lint")]
-    assert _chains({"t1": steps, "t2": steps}).endswith(
-        "\n\n- 2 times in 2 turns: git status -> Read -> make lint\n"), _chains({"t1": steps, "t2": steps})
+    # A chain counts each distinct run of a step sequence, once per told call, and a longer chain hides its parts.
+    # Steered/batched turns that share the same call ids count as one run, not a repeat.
+    steps1 = [("a1", "Bash", "git status"), ("b1", "Read", "x"), ("c1", "Bash", "make lint"), ("c1", "Bash", "make lint")]
+    steps2 = [("a2", "Bash", "git status"), ("b2", "Read", "x"), ("c2", "Bash", "make lint")]
+    assert _chains({"t1": steps1, "t2": steps2}).endswith(
+        "\n\n- 2 times in 2 turns: git status -> Read -> make lint\n"), _chains({"t1": steps1, "t2": steps2})
+    assert _chains({"t1": steps1, "t2": steps1}).endswith("\n\n- none\n"), _chains({"t1": steps1, "t2": steps1})
     twice = [("a", "Bash", "ls"), ("b", "Grep", None), ("c", "Bash", "ls -l"), ("d", "Grep", None)]
     assert _chains({"t1": twice}).endswith("\n\n- 2 times in 1 turn: ls -> Grep\n"), _chains({"t1": twice})
     assert _chains({}).endswith("\n\n- none\n")
