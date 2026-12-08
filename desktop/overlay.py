@@ -4435,18 +4435,7 @@ class DispatchState:
                 3.0 * m * m * (c1y - sy) + 6.0 * m * u * (c2y - c1y) + 3.0 * u * u * (ey - c2y))
 
     def row_path(self, row):
-        """A row's strand curve: from the send form's port on its side when the form has ports, else the default. A
-        row aimed at a planet (FlightsState._aim) leaves the port nearest it and bows gently into its limb."""
-        aim = row.get("aim")
-        if aim is not None:
-            ax, ay, r = aim
-            px, py = self.ports[1 if ax >= 0 else -1] if self.ports else row["path"][:2]
-            dx, dy = ax - px, ay - py
-            d = math.hypot(dx, dy) or 1.0
-            ex, ey = ax - dx / d * r, ay - dy / d * r
-            bow = 0.1 * (1 if ax >= 0 else -1)
-            return (px, py, px + 0.33 * dx - bow * dy, py + 0.33 * dy + bow * dx,
-                    px + 0.7 * dx - 0.6 * bow * dy, py + 0.7 * dy + 0.6 * bow * dx, ex, ey)
+        """A row's strand curve: from the send form's port on its side when the form has ports, else the default."""
         if self.ports is None:
             return row["path"]
         px, py = self.ports[1 if row["side"] > 0 else -1]
@@ -4477,7 +4466,7 @@ class DispatchState:
         tan3 = self._tan3
         for row in self.rows:
             head, _arrive, since = self._row_timing(row, t)
-            if head <= 0.001:
+            if head <= 0.001 or row.get("thrown"):  # A send thrown into a planet in flight has no strand.
                 continue
             begin = row["begin"]
             lost = row["outcome"] == "not-landed"
@@ -4513,8 +4502,7 @@ class DispatchState:
                     rows_out.extend((gx, gy, a * fade_out * 1.15, 0.35, vx * vs, vy * vs, rad, b_val, 1.0,
                                      float(tone_i), 1.0))
             u_h = head * (1.0 - out)
-            # A send that becomes a flight has no lit head; one aimed into a planet in flight keeps it, to land there.
-            if head < 1.0 and u_h > 0.0 and (not row.get("familiar") or row.get("aim")):
+            if head < 1.0 and u_h > 0.0 and not row.get("familiar"):  # A send that becomes a flight has no lit head.
                 # The head fades as it slows into the strand's end, so it hands over to the name's reveal: no pop. A
                 # teardown in flight draws it back with the strand.
                 land = 1.0 - _smooth((t - begin - DISPATCH_TRAVEL + DISPATCH_LAND) / DISPATCH_LAND)
@@ -5286,30 +5274,28 @@ class FlightsState:
         down, or one a later send's fire replaced."""
         genesis = scene.form == "send_genesis" or (scene.form not in devs_pack.SEND_FORMS
                                                    and SEND_CYCLE[1 % len(SEND_CYCLE)] == "send_genesis")
-        fire = (scene.send_clock(now)[0] if genesis and scene.send_burst >= 1.0 and scene.dispatch is not None
-                and self._fan_at_loop(scene, now) else None)
+        fire = (scene.send_clock(now)[0] + familiars.WAVE_LAG if genesis and scene.send_burst >= 1.0
+                and scene.dispatch is not None and self._fan_at_loop(scene, now) else None)
         if any(s > now and s != fire for s in self.flock.shocks):
             self.flock.shocks = [s for s in self.flock.shocks if s <= now or s == fire]
         if fire is not None:
             self.flock.shock(fire)  # The loop bursts for a new thread: its wave runs out.
 
-    def _aim(self, scene, now):
-        """On the stage, a send to a planet in flight runs its strand from the loop into that planet, not to a name:
-        the planet is its mark, and it glows as the strand's light lands (Familiars.receive)."""
+    def _throw(self, scene, now):
+        """On the stage, a send to a planet in flight draws no strand and no name: as its strand would leave, the loop
+        throws a comet into that planet, and the planet glows as it lands (Familiars.throw)."""
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         if ds is None:
             return
-        shift = scene.dispatch_y_offset() - scene.rest_y_offset()
         for row in ds.rows:
-            b = self.flock.bodies.get(row.get("flight")) if row.get("flight") else None
-            if b is None or b.last is None or (b.bang_at is not None and now < b.bang_at + familiars.BANG) or row.get("poured") is not None or (
-                    b.finish_at is not None and "aim" not in row):
-                continue  # Not a planet in flight when its strand left: the strand keeps its name.
-            x, y, _, size, _ = b.last
-            row["aim"] = (x, y - shift, 0.9 * size)
-            if not row["familiar"]:
-                row["familiar"] = True
-                self.flock.receive(b.tid, ds.t0 + row["begin"] + DISPATCH_TRAVEL)
+            if row["familiar"] or row["more"] or not row.get("flight") or now > ds.t0 + row["begin"]:
+                continue  # Thrown already, a new planet's, folded, or its strand has left for its name.
+            b = self.flock.bodies.get(row["flight"])
+            if b is None or b.last is None or b.finish_at is not None or (
+                    b.bang_at is not None and now < b.bang_at + familiars.BANG):
+                continue  # Not a planet in flight: the strand keeps its name.
+            row["familiar"] = row["thrown"] = True
+            self.flock.throw(b.tid, ds.t0 + row["begin"])
 
     @staticmethod
     def _fan_at_loop(scene, now):
@@ -5443,7 +5429,7 @@ class FlightsState:
         self.measured = True  # The view shows: names added unseen are measured now (see Familiars._cut).
         before = len(self.flock.bodies)
         self.flock.step(now)
-        self._aim(scene, now)
+        self._throw(scene, now)
         if len(self.flock.bodies) < before:  # A flight that came back while it poured home is born again.
             for f in [f for fid, f in self.known.items() if f["state"] != "landed" and fid not in self.flock.bodies]:
                 self._born(f, now, scene)
@@ -17938,7 +17924,7 @@ def _check_render():
                     assert abs(ty_s[i] - y_off - 52.0 * math.sin(a) * math.cos(a)) < 1e-6, form
             if form == "send_genesis":  # The ball, then the burst's ring, each about the presence's centre.
                 mid = sorted(math.hypot(x, y - y_off) for x, y in zip(tx_s, ty_s))[GRAINS // 2]
-                ball, burst = ball or mid < devs_pack.GENESIS_BALL, burst or mid > devs_pack.GENESIS_SHELL[0] * 0.9
+                ball, burst = ball or mid < devs_pack.GENESIS_BALL, burst or mid > 2.0 * devs_pack.GENESIS_BALL
             else:
                 dcx, dcy = device_centre(form, t_f)
                 assert math.hypot(dcx, dcy) < 1.0, (form, T, dcx, dcy)  # On the presence's centre, the whole send.
