@@ -12,7 +12,22 @@
 </head>
 <body>
 <canvas id="dust" aria-hidden="true"></canvas>
+<button id="swarm-hit" type="button" hidden aria-label="Show last answer"><span class="hint">LAST ANSWER</span></button>
 <div id="label" aria-hidden="true"><div></div><div></div></div>
 <div id="caption" aria-hidden="true"></div>
+<section id="answer-panel" hidden aria-label="Last answer">
+  <header class="answer-bar">
+    <div class="answer-nav">
+      <button id="answer-prev" type="button" aria-label="Older answer">&lsaquo;</button>
+      <span id="answer-count">0 / 0</span>
+      <button id="answer-next" type="button" aria-label="Newer answer">&rsaquo;</button>
+    </div>
+    <div class="answer-actions">
+      <button id="answer-copy" type="button">Copy</button>
+      <button id="answer-close" type="button" aria-label="Close answer panel">&times;</button>
+    </div>
+  </header>
+  <div id="answer-body"></div>
+</section>
 </body>
 </html>

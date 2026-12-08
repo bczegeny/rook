@@ -470,10 +470,21 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, WKNavigationDelegate>
+@interface PanelScriptProxy : NSObject <WKScriptMessageHandler>
+@property (nonatomic, weak) id<WKScriptMessageHandler> target;
+@end
+
+@implementation PanelScriptProxy
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+    [self.target userContentController:controller didReceiveScriptMessage:message];
+}
+@end
+
+@interface AppDelegate : NSObject <NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler>
 @property (nonatomic, copy) NSString *urlString;
 @property (nonatomic, assign) CGFloat width;
 @property (nonatomic, assign) CGFloat height;
+@property (nonatomic, assign) CGFloat closedHeight;
 @property (nonatomic, assign) BOOL enableKeys;
 @property (nonatomic, copy) NSString *talkKeys;
 @property (nonatomic, strong) NSNumber *smokeSeconds;
@@ -486,6 +497,8 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, copy) NSString *allowedHost;
 @property (nonatomic, strong) NSNumber *allowedPort;
 @property (nonatomic, assign) BOOL atRest;
+@property (nonatomic, assign) BOOL panelOpen;
+@property (nonatomic, assign) BOOL hasAnswers;
 @property (nonatomic, strong) NSTimer *followTimer;
 @property (nonatomic, strong) NSScreen *followTarget;
 @end
@@ -504,6 +517,7 @@ static BOOL isLoopbackURL(NSURL *url) {
     (void)notification;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
+    self.closedHeight = self.height;
     NSRect frame = [self panelFrameOn:NSScreen.mainScreen];
 
     PresencePanel *panel = [[PresencePanel alloc]
@@ -524,6 +538,9 @@ static BOOL isLoopbackURL(NSURL *url) {
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    PanelScriptProxy *scriptProxy = [[PanelScriptProxy alloc] init];
+    scriptProxy.target = self;
+    [config.userContentController addScriptMessageHandler:scriptProxy name:@"rookPanel"];
     WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)
                                             configuration:config];
     webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -551,6 +568,11 @@ static BOOL isLoopbackURL(NSURL *url) {
         (void)timer;
         [weakFollower followActiveScreen];
     }];
+    // Toggle click-through only when the cursor enters the swarm hit box (or while the answer panel is open).
+    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        [weakFollower updateMouseHitTest];
+    }];
 
     if (self.enableKeys) {
         EventTapHost *tap = [[EventTapHost alloc] init];
@@ -576,8 +598,64 @@ static BOOL isLoopbackURL(NSURL *url) {
 - (NSRect)panelFrameOn:(NSScreen *)screen {
     NSRect screenFrame = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
     NSRect fullFrame = screen ? screen.frame : screenFrame;
-    return NSMakeRect(round(NSMidX(fullFrame) - self.width / 2), round(NSMaxY(screenFrame) - self.height - 24),
-                      self.width, self.height);
+    CGFloat targetH = self.panelOpen ? MAX(self.closedHeight, 640.0) : self.closedHeight;
+    if (screenFrame.size.height > 48.0 && targetH > screenFrame.size.height - 48.0) {
+        targetH = screenFrame.size.height - 48.0;
+    }
+    self.height = targetH;
+    return NSMakeRect(round(NSMidX(fullFrame) - self.width / 2), round(NSMaxY(screenFrame) - targetH - 24),
+                      self.width, targetH);
+}
+
+- (void)updateMouseHitTest {
+    if (!self.panel) return;
+    if (self.smokeSeconds != nil || !self.hasAnswers) {
+        if (!self.panel.ignoresMouseEvents) self.panel.ignoresMouseEvents = YES;
+        return;
+    }
+    if (self.panelOpen) {
+        if (self.panel.ignoresMouseEvents) self.panel.ignoresMouseEvents = NO;
+        return;
+    }
+    NSRect pf = self.panel.frame;
+    NSRect swarmBox = NSMakeRect(NSMidX(pf) - 90.0, NSMaxY(pf) - 200.0, 180.0, 180.0);
+    BOOL inSwarm = NSPointInRect(NSEvent.mouseLocation, swarmBox);
+    if (self.panel.ignoresMouseEvents == inSwarm) {
+        self.panel.ignoresMouseEvents = !inSwarm;
+    }
+}
+
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)controller;
+    if (![message.name isEqualToString:@"rookPanel"] || ![message.body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *body = (NSDictionary *)message.body;
+    NSString *action = [body[@"action"] isKindOfClass:[NSString class]] ? body[@"action"] : @"";
+    if ([action isEqualToString:@"panel_state"]) {
+        BOOL nextOpen = [body[@"open"] respondsToSelector:@selector(boolValue)] && [body[@"open"] boolValue];
+        BOOL nextHas = [body[@"hasAnswers"] respondsToSelector:@selector(boolValue)] && [body[@"hasAnswers"] boolValue];
+        BOOL openChanged = (nextOpen != self.panelOpen);
+        self.panelOpen = nextOpen;
+        self.hasAnswers = nextHas;
+        if (openChanged && self.panel) {
+            NSScreen *scr = self.panel.screen ?: NSScreen.mainScreen;
+            [self.panel setFrame:[self panelFrameOn:scr] display:YES];
+        }
+        [self updateMouseHitTest];
+    } else if ([action isEqualToString:@"open_url"]) {
+        NSString *raw = [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : nil;
+        NSURL *url = raw ? [NSURL URLWithString:raw] : nil;
+        NSString *scheme = url.scheme.lowercaseString;
+        if (url && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
+            [[NSWorkspace sharedWorkspace] openURL:url];
+        }
+    } else if ([action isEqualToString:@"copy_text"]) {
+        NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : nil;
+        if (text.length > 0) {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:text forType:NSPasteboardTypeString];
+        }
+    }
 }
 
 // The screen that holds most of the front app's front window, or nil when no other app has a window on screen.
