@@ -69,12 +69,13 @@ def file_digest(path):
     file's stat changes, so a compare on every turn costs one stat a file."""
     try:
         st = os.stat(path)
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         if (kept := _STAMPS.get(str(path))) and kept[0] == stamp:
             return kept[1]
         with open(path, "rb") as file:
             digest = hashlib.sha256(file.read()).hexdigest()
     except OSError:
+        _STAMPS.pop(str(path), None)
         return ""
     _STAMPS[str(path)] = (stamp, digest)
     return digest

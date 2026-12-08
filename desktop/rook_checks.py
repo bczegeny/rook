@@ -2531,6 +2531,20 @@ def check_agent():
                     other, _, _ = await start_session("claude")
                     assert other.baseline.fixed_hash == c.baseline.fixed_hash
                     assert other.baseline.files["personality"].digest != c.baseline.files["personality"].digest
+                    personality_md.unlink()  # Deleting personality.md removes its wrapper, yet fixed_hash stays whole.
+                    bare, _, _ = await start_session("claude")
+                    assert bare.baseline.fixed_hash == c.baseline.fixed_hash
+                    personality_md.write_text("Be brief.\n")
+                    real_resolver = _make_slot_resolver
+                    try:
+                        slot_text = f"Plugin says hi to {OWNER} with rook:settings.\n\n"
+                        globals()["_make_slot_resolver"] = lambda log: (lambda slot: slot_text if slot == "desktop_control" else "")
+                        p1, _, _ = await start_session("claude")
+                        slot_text = f"Plugin says bye to {OWNER} with rook:settings.\n\n"
+                        p2, _, _ = await start_session("claude")
+                        assert p1.baseline.fixed_hash == p2.baseline.fixed_hash == c.baseline.fixed_hash
+                    finally:
+                        globals()["_make_slot_resolver"] = real_resolver
                     assert (await start_session("codex"))[0].baseline.fixed_hash != c.baseline.fixed_hash
 
                     def baseline_turn():
@@ -2563,6 +2577,21 @@ def check_agent():
                     assert "personality notes changed" not in baseline_words()
                     await baseline_turn()
                     assert f"Your personality notes changed, at {personality_md}." in baseline_words()
+                    # If harness.turn raises, baseline_owed keeps the note until a later turn succeeds.
+                    personality_md.write_text("Be sharp.\n")
+                    real_turn = c.harness.turn
+                    c.harness.turn = lambda *a, **kw: (_ for _ in ()).throw(BrokenPipeError("pipe gone"))
+                    try:
+                        await baseline_turn()
+                        raise AssertionError("expected BrokenPipeError")
+                    except BrokenPipeError:
+                        pass
+                    finally:
+                        c.harness.turn = real_turn
+                    assert c.baseline_owed, "baseline_owed cleared despite failed harness.turn"
+                    await baseline_turn()
+                    assert f"Your personality notes changed, at {personality_md}." in baseline_words()
+                    assert not c.baseline_owed
                     # A changed preloaded owner skill is stale too. A removed one is gone and must not be used.
                     workspace_md.write_text("---\nname: workspace\ndescription: The machines.\n---\n\nMore.\n")
                     await baseline_turn()

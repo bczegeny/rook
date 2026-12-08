@@ -3560,9 +3560,9 @@ class Companion:
             personality = (personality[:head] + f"\n\n[...cut: kept {head:,}+{tail:,} of {len(personality):,} characters. "
                            f"Read {PERSONALITY} for the middle, and tell {OWNER} the file is over its limit.]\n\n"
                            + personality[-tail:])
-        notes = personality  # Replaceable: kept apart from the fixed inputs.
+        personality_block = ""  # Replaceable: wrapper and notes together stay out of the fixed hash.
         if personality:
-            personality = self.name_skills(relay.settings.render(  # Only Rook's own words: the notes below pass as they are.
+            personality_block = self.name_skills(relay.settings.render(  # Only Rook's own words: the notes below pass as they are.
                 f"Your personality notes follow, from {PERSONALITY}. They shape how you talk in every answer. "
                 f"Edit that file only when {OWNER} tells you to change how you talk or behave, such as \"be more "
                 "playful\" or \"stop doing that when you talk to me\". Use the rook:settings skill for it: merge the "
@@ -3572,7 +3572,7 @@ class Companion:
                 "build thread. A change reaches you as a note in a later request. Follow what you wrote until "
                 f"then, and never tell {OWNER} that a restart is needed.\n")) + (
                 "--- Personality notes ---\n" + personality + "\n--- End of personality notes ---\n\n")
-        personality = self.name_skills(style).replace("## The voice\n\n", "## The voice\n\n" + personality, 1) + "\n\n"
+        personality = self.name_skills(style).replace("## The voice\n\n", "## The voice\n\n" + personality_block, 1) + "\n\n"
         self.prefs_stamp, preferences = await asyncio.to_thread(read_preferences)
         try:  # Resolve the plugins and write the snapshot. It must never delay or stop the agent's start.
             await asyncio.wait_for(asyncio.to_thread(plugin_loader.publish), PLUGIN_SECONDS)
@@ -3824,8 +3824,8 @@ class Companion:
         if own:
             own = render(f"\n\n{OWNER_START}'s own instructions for you follow, from {ROOK_AGENTS_MD}.\n\n") + own
         standing = prompt
-        for piece in (notes, preferences, senses, own_memory, *slotted):
-            standing = standing.replace(piece, "") if piece else standing
+        for piece in (personality_block, preferences, senses, own_memory, *(render(p) for p in slotted if p)):
+            standing = standing.replace(piece, "", 1) if piece else standing
         uv = shutil.which("uv")
         servers = {}
         if self.game and uv:  # --wow: the game-data tools.
@@ -3958,12 +3958,10 @@ class Companion:
 
     def baseline_lines(self, owed):
         """The owed turn lines with the baseline's new ones added, each once. The baseline's lines ride this turn even
-        before the record's writer has stored them; the record keeps them owed if the turn never reaches the agent."""
+        before the record's writer has stored them; they stay in baseline_owed until harness.turn succeeds."""
         self.check_baseline()
         known = {line.id for line in owed}
-        lines = [*owed, *(line for line in self.baseline_owed if line.id not in known)]
-        self.baseline_owed = []
-        return lines
+        return [*owed, *(line for line in self.baseline_owed if line.id not in known)]
 
     def refresh_request(self):
         """relay.py refresh: render the skill copies again, and owe a turn note for each replaceable input that changed."""
@@ -4565,6 +4563,8 @@ class Companion:
             # A steered reply goes on: the pieces this note told are never told again.
             self.reply_said = {item: piece for item, piece in self.reply_said.items() if item not in cut["said"]}
         if lines_owed:  # Carried by this turn until its agent's output settles them.
+            delivered = {line.id for line in lines_owed}
+            self.baseline_owed = [line for line in self.baseline_owed if line.id not in delivered]
             self.journal_write("take_turn_lines", self.latest_turn, [line.id for line in lines_owed])
             self.line_turns = self.line_turns | {self.latest_turn}
         if riding or noted:
