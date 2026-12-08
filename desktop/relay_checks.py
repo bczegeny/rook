@@ -2729,7 +2729,7 @@ def check():
             # A flag-like commit cannot inject git options or write files.
             pwn = Path(folder) / "git-inject-pwned"
             with work.changing(land_state / "rook/work.json") as data:
-                work.change(work.find(data, landed["id"]), {"commit": f"--output={pwn}"}, "thread x", time.time())
+                work.change(work.find(data, pending["id"]), {"commit": f"--output={pwn}"}, "thread x", time.time())
             safe_land = run_cli(land_state, ["handoff", "--print", "-"], "Fix the glow.\n", cfg_dir=land_cfg)
             assert safe_land.returncode == 0 and not pwn.exists() and "Later commits" not in safe_land.stdout
             # Explicit work close/drop closes open promises; a live update does not.
