@@ -422,6 +422,7 @@ KEY_POLL_SECONDS = 0.25
 # RECORDING_STALL_SECONDS ends and keeps what it heard. One still busy RECORDING_GRACE_SECONDS past its length limit,
 # such as a transcription that hangs, is cancelled, so the talk key works again without a restart.
 RECORDING_STALL_SECONDS = 10
+TRANSCRIBE_STALL_SECONDS = 30
 RECORDING_GRACE_SECONDS = 120
 # A turn whose agent sends nothing for this long is logged loudly as turn_stuck. A long silent tool run is real work,
 # so only the first-output watchdog ends an agent.
@@ -2925,6 +2926,7 @@ class Companion:
     cut_note = None  # What the owner heard of the answer at the last cut or failure, for the owner's next turn.
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
     recording_released = None  # The event that ends the running key recording, for the stuck-recording watchdog.
+    transcribing_since = None  # Monotonic timestamp while stop_recording() is running, for the stuck watchdog.
     level_at = 0.0  # When the microphone last sent a level.
     recording_gen = 0  # Counts recordings, so a stale recording's cleanup never resets a newer one's state.
     agent_heard_at = 0.0  # When the agent last sent any message, or was handed a turn.
@@ -3280,9 +3282,17 @@ class Companion:
                         if now - cancelled >= 5:  # Its cleanup hangs too: let it go, so the talk key works again.
                             self.recording_task = None
                             self.recording = False
+                            self.transcribing_since = None
                             self.listen_end = None
+                            if self.asr_lock is not None:
+                                self.asr_lock = PriorityLock()
                             self.capture_finished.set()
                             self.show_resting()
+                    elif (not self.recording and self.transcribing_since is not None
+                          and now - self.transcribing_since >= TRANSCRIBE_STALL_SECONDS):
+                        cancelled = now
+                        self.recording_stuck("transcribe_stall", now - self.transcribing_since)
+                        task.cancel()
                     elif self.recording and now - max(seen_at, self.level_at) >= RECORDING_STALL_SECONDS:
                         if not nudged:  # As a key press: the window or recording ends, and what it heard is sent.
                             nudged = now
@@ -7898,6 +7908,7 @@ class Companion:
                             return
                         if heard is not None and self.stamp is heard:
                             self.settle_cut()
+                        self.transcribing_since = time.monotonic()
                         self.show("transcribing")
                         transcribe_began = time.monotonic()
                         if reservation is not None:
@@ -7905,6 +7916,7 @@ class Companion:
                         capture, self.capture = self.capture, None
                         await self.wait_tail_text()
                         result = await asyncio.to_thread(self.pipeline.stop_recording, capture)
+                        self.transcribing_since = None
                         transcribe_ms = round((time.monotonic() - transcribe_began) * 1000)
                 except BaseException:
                     capture, self.capture = self.capture, None
@@ -7926,6 +7938,7 @@ class Companion:
         finally:
             if gen == self.recording_gen:  # The watchdog may have let this one go and a new one started.
                 self.recording = False
+                self.transcribing_since = None
                 self.capture_finished.set()
             # From here the reply's end resumes it, or at once below when the owner said nothing.
             self.hush_hold = False
@@ -8203,6 +8216,7 @@ class Companion:
                                 capture, self.capture = self.capture, None
                                 await asyncio.to_thread(discard_recording, capture)
                             else:
+                                self.transcribing_since = time.monotonic()
                                 self.show("transcribing")
                                 transcribe_began = time.monotonic()
                                 if reservation is not None:
@@ -8210,6 +8224,7 @@ class Companion:
                                 capture, self.capture = self.capture, None
                                 await self.wait_tail_text()
                                 result = await asyncio.to_thread(self.pipeline.stop_recording, capture)
+                                self.transcribing_since = None
                                 transcribe_ms = round((time.monotonic() - transcribe_began) * 1000)
                     except BaseException:
                         capture, self.capture = self.capture, None
@@ -8227,6 +8242,7 @@ class Companion:
             finally:
                 if gen == self.recording_gen:  # The watchdog may have let this one go and a new one started.
                     self.recording = False
+                    self.transcribing_since = None
                     self.capture_finished.set()
             spoke = bool(result and result.text and not cancelled and not callers)
         finally:
