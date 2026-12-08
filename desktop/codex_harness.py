@@ -44,6 +44,7 @@ import desk
 from harness import Harness, bare_skill_names, image_type, plugin_user_skills, rook_skills_dir, skill_sources
 import plugin_loader
 import settings as rook_settings
+import usage
 
 OWNER = rook_settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
 
@@ -616,6 +617,7 @@ class Codex(Harness):
     model, effort = "gpt-6.2-sol", "low"  # Fast voice default; overridden by agent_model / agent_effort.
     setup_quiet, setup_limit = 45, 90
     setup_problem = None
+    counted_total = None  # tokenUsage's running total when the last turn ended, so each turn counts its own.
 
     def __init__(self, model=None, effort=None):
         super().__init__(model, effort)
@@ -690,6 +692,7 @@ class Codex(Harness):
         self.init_emitted = False
         self.last_error = None
         self.usage = {}
+        self.counted_total = None
         self.context = 0
         self.began = self.heard = self.turn_began = time.monotonic()
         self.first_words = None
@@ -1304,8 +1307,11 @@ class Codex(Harness):
         self.active_tools.clear()
         self.streamed_items.clear()
         reason = "error" if problem else ("cancelled" if status == "interrupted" else "completed")
+        counted = usage.from_codex(self.usage, self.counted_total, self.context)
+        self.counted_total = (self.usage or {}).get("total")  # The next turn counts from here.
         yield {"type": "result", "user_message_uuids": uuids, "result": problem or answer,
-               "terminal_reason": reason, "is_error": bool(problem), "errors": [problem] if problem else []}
+               "terminal_reason": reason, "is_error": bool(problem), "errors": [problem] if problem else [],
+               "usage": counted}
         if self.queue:
             next_uuid, next_items, _ = self.queue.pop(0)
             self._start_turn(next_uuid, next_items)
@@ -1926,6 +1932,10 @@ def check():
             assert tool_uses[0]["input"] == {"command": "echo hi", "run_in_background": False}
             assert len(tool_results) == 2 and tool_results[0]["content"] == "hi\n" and "T1" in tool_results[1]["content"]
             assert cx.context == 500
+            # The recorded thread/tokenUsage/updated line becomes the turn's usage: the cached part taken out of the
+            # input, as Claude Code counts it. A turn with no new counts after it reports none.
+            assert res["usage"] == {"input_tokens": 300, "cache_read_input_tokens": 100, "output_tokens": 100,
+                                    "context_tokens": 500}, res["usage"]
             logged = [json.loads(line)["in"] for line in log_file.read_text().splitlines()]
             tool_start = next(m for m in logged if m.get("method") == "turn/start"
                               and any("TOOL_RUN" in i.get("text", "") for i in m["params"]["input"]))
@@ -1937,6 +1947,7 @@ def check():
             cx.turn(proc, "sess-1", "u-st2", "Actually steer.", [], True)
             res, _ = await next_until(lambda m: m["type"] == "result")
             assert res["user_message_uuids"] == ["u-st1", "u-st2"] and res["result"] == "Starting. Steered."
+            assert res["usage"] == {}, res["usage"]
 
             # Interrupt mid-turn -> confirmed cancelled result.
             cx.turn(proc, "sess-1", "u-int", "WAIT_INTERRUPT", [], False)

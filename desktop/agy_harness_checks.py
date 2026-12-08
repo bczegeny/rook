@@ -492,9 +492,13 @@ def check():
     assert sent[-1]["params"]["prompt"][0] == {"type": "image", "mimeType": "image/jpeg", "data": "/9g="}
     assert out({"id": 6, "result": {"stopReason": "end_turn"}}) == [stream("content_block_stop")]
     out(chunk("Stopped."))
-    result = out({"id": 7, "result": {"stopReason": "end_turn"}})[-1]
+    # The prompt result's usage, as agy sends it, becomes the turn's usage in Claude Code's keys (usage.py).
+    result = out({"id": 7, "result": {"stopReason": "end_turn", "usage": {
+        "inputTokens": 1520, "cachedReadTokens": 48210, "thoughtTokens": 96, "outputTokens": 41, "totalTokens": 49867}}})[-1]
     assert (result["user_message_uuids"], result["result"], result["terminal_reason"]) \
         == (["setup", "steer"], "Stopped.", "completed")
+    assert result["usage"] == {"input_tokens": 1520, "cache_read_input_tokens": 48210, "output_tokens": 41,
+                               **({"context_tokens": agy.context} if agy.context else {})}, result["usage"]
     # A question becomes AskUserQuestion, and the card's answer picks its option.
     ask = out(asked("3", {"toolCallId": "interaction_1", "title": "Red or blue?"},
                     [{"optionId": "r", "name": "Red"}, {"optionId": "b", "name": "Blue"}]))[0]

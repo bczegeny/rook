@@ -17,6 +17,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -93,6 +94,7 @@ from render import SCENE_SECONDS  # How long the overlay keeps a scene after its
 import speech  # The prompt's phonetic corrections, and their spellings turned back into words for every reader.
 import t3_state  # What T3 has in flight on this machine, from T3's own state file, read-only.
 import update_check  # Once a day, whether a newer Rook is on GitHub.
+import usage  # Each turn's token counts and timing, the same record for every agent.
 import watch  # Watches the threads Rook hands work to, and says when they finish.
 import work  # The work list: each of the owner's wishes, where it is, and what it waits on.
 OWNER = relay.settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
@@ -1690,10 +1692,10 @@ def restart_cuts(started):
 
 
 def take_restart_note():
-    """Read the restart note once and delete it. A note older than ten minutes would explain the wrong restart."""
+    """Read the restart note once and delete it. A note unread for a week is dropped, as an owed notice is."""
     try:
         with relay.restart_note_lock():  # So a note written as this start reads is never read and deleted half done.
-            fresh = time.time() - RESTART_NOTE.stat().st_mtime <= 600
+            fresh = time.time() - RESTART_NOTE.stat().st_mtime <= relay.RESTART_NOTE_KEEP_SECONDS
             note = RESTART_NOTE.read_text(errors="replace").strip()[:20000] if fresh else ""
             RESTART_NOTE.unlink()
     except OSError:
@@ -2324,6 +2326,13 @@ def ahead(entry):
     """Whether a queued (time, item) goes ahead of routine news: an urgent turn or a blocked agent."""
     event, text, *extra = entry[1]
     return media.is_urgent(event, text, extra) or media.is_blocked_agent(event, text, extra)
+
+
+def agent_output(message):
+    """Whether a message of the agent's stream is its own output: text, a tool call, a thought or a permission ask."""
+    kind = message.get("type")
+    event = (message.get("event") or {}).get("type") if kind == "stream_event" else None
+    return kind in ("assistant", "control_request", "thought") or event in ("content_block_start", "content_block_delta")
 
 
 def item_ids(entries):
@@ -3018,6 +3027,12 @@ class Companion:
     tail_text_lock = threading.Lock()  # One transcript check at a time, never beside a final transcription.
     _turn_download_task = None  # Background ensure_model() task when smart_turn is enabled before weights exist.
     mac_keys = None  # On a Mac, RookHelper's last keys_ready or keys_unavailable line: whether its key tap is live.
+    line_turns = frozenset()  # Turns that carry turn lines their agent has not answered with output yet.
+    lines_reader = None  # The record's reader connection for the owed turn lines, opened at the first turn.
+    last_usage = None  # The last finished turn's usage.TurnUsage, for relay.py status.
+    usage_mark = None  # (hand-over time, idle seconds before it, first output time or None) of the agent's running turn.
+    usage_context = None  # The context size the turn's last assistant message showed, for an agent whose result has none.
+    agent_done_at = None  # time.monotonic() of the agent's last result, for the idle time before the next turn.
     _turn_download_failed = False  # Stops repeated model download attempts after an error in this run.
     desktop_clock = staticmethod(time.monotonic)
     overlay_explicit = None
@@ -4015,10 +4030,54 @@ class Companion:
         timing = getattr(self, "turn_timing", None)
         if not timing or timing["first_output"] is not None or self.warming or self.latest_turn not in self.pending_turns:
             return
-        kind = message.get("type")
-        event = (message.get("event") or {}).get("type") if kind == "stream_event" else None
-        if kind in ("assistant", "control_request", "thought") or event in ("content_block_start", "content_block_delta"):
+        if agent_output(message):
             timing["first_output"] = round(time.monotonic() - timing["began"], 1)
+
+    def note_output(self, message):
+        """What one message of the agent's stream settles: the turn lines its turns carried, once the agent produced
+        output, and the turn's first output time and context size for its usage record."""
+        if self.warming:
+            return
+        if (message.get("type") == "assistant" and message.get("parent_tool_use_id") is None
+                and (context := usage.step_context(message))):
+            self.usage_context = context
+        if not agent_output(message):
+            return
+        if self.usage_mark and self.usage_mark[2] is None:
+            self.usage_mark = (*self.usage_mark[:2], time.monotonic())
+        if carried := self.line_turns & self.pending_turns:
+            self.journal_write("settle_turn_lines", sorted(carried))
+            self.line_turns -= carried
+
+    def note_usage(self, message, completed):
+        """Keep the finished turn's usage in memory and write its numbers to the record."""
+        now, (began, idle, first) = time.monotonic(), self.usage_mark or (None, None, None)
+        self.last_usage = usage.turn_usage(message, self.usage_context, idle,
+                                           None if first is None or began is None else first - began)
+        self.usage_mark, self.usage_context, self.agent_done_at = None, None, now
+        self.line_turns &= self.pending_turns  # A finished turn's unsettled lines are owed again when its row closes.
+        if turn := next((t for t in completed if t), None):
+            self.journal_write("record_usage", turn, self.last_usage)
+
+    def owed_lines(self):
+        """The turn lines owed now, or [] without a record. A WAL reader of its own never waits on the record's writer,
+        and the read adds no await to submit, so nothing can come between a turn's last delivery check and its send."""
+        if not self.journal or not self.journal.file:
+            return []
+        try:
+            if self.lines_reader is None:
+                self.lines_reader = journal.reader(self.journal.file)
+            return journal.owed_lines(self.lines_reader)
+        except sqlite3.Error:  # Such as a record from an older Rook without the table: the line waits for a later turn.
+            return []
+
+    def link_items(self, entries):
+        """Write which queued items, (arrived, event, text, extra) each, went into the latest turn, for relay.py why."""
+        rows = [(event, float(arrived), next(iter(item_ids([(arrived, event, None, extra)])), None),
+                 *(work_source(event, extra) or (None, None))) for arrived, event, _, extra in entries
+                if arrived is not None]
+        if rows:
+            self.journal_write("link_items", self.latest_turn, rows)
 
     def note_speech_queued(self, item_id):
         """Attach a queued speech item to the owner's active turn until audio starts."""
@@ -4313,6 +4372,13 @@ class Companion:
         if directory := self.roster_lines():
             now += "\n" + directory
         once = now[extras:].strip("\n")  # The lines below are read afresh by a turn given again.
+        # After the lines a turn given again keeps: a line its stalled turn carried is owed again, not given twice.
+        lines_owed = self.owed_lines() if not steer else []  # A steered turn leaves them for the next new one.
+        if lines_owed:  # Rook's own heading. Each line passes as its writer left it.
+            now += "\n" + relay.settings.render(
+                f"Notes for you, not from {OWNER}. {OWNER_START} has not heard them, and nobody has said them aloud. "
+                "A note may repeat one you had before. Judge whether any matters now:") + "".join(
+                f"\n- {line.text}" for line in lines_owed)
         if riding:  # After the lines a turn given again keeps: news it does not hear goes back to the queue instead.
             count = len(riding)
             now += "\n" + relay.settings.render(
@@ -4381,8 +4447,16 @@ class Companion:
             self.cut_note = None
             # A steered reply goes on: the pieces this note told are never told again.
             self.reply_said = {item: piece for item, piece in self.reply_said.items() if item not in cut["said"]}
+        if lines_owed:  # Carried by this turn until its agent's output settles them.
+            self.journal_write("take_turn_lines", self.latest_turn, [line.id for line in lines_owed])
+            self.line_turns = self.line_turns | {self.latest_turn}
+        if riding or noted:
+            self.link_items([*riding, *noted])
         silent = (self.latest_turn, given, label, shots, source, once, client, report, startup, time.monotonic())
         if not steer:
+            self.usage_mark = (time.monotonic(), None if self.agent_done_at is None
+                               else time.monotonic() - self.agent_done_at, None)
+            self.usage_context = None
             self.silent_turns = [silent]
             asyncio.get_running_loop().call_later(self.first_output_seconds, self.watch_first_output, self.latest_turn)
         elif self.silent_turns:  # It joined a turn that has said nothing yet: they stall together.
@@ -4457,6 +4531,7 @@ class Companion:
             self.silent_turns = ()  # The agent is working: the first-output watchdog stands down.
             self.agent_heard_at = time.monotonic()
             self.note_first_output(message)
+            self.note_output(message)
             kind = message.get("type")
             if kind == "system" and message.get("subtype") == "init":
                 self.t3_status = next((server.get("status") for server in message.get("mcp_servers") or ()
@@ -4488,10 +4563,16 @@ class Companion:
                             self.last_reply = {"spoken": failed, "details": error}
                             self.speak(answer=False)
                         continue
+                    if not message.get("is_error") and (message.get("result") or "").strip():
+                        if carried := self.line_turns & set(completed):
+                            self.journal_write("settle_turn_lines", sorted(carried))
+                            self.line_turns -= carried
                 self.pending_turns.difference_update(completed)
                 if completed == [None] and len(self.pending_turns) == 1:
                     completed = list(self.pending_turns)
                     self.pending_turns.clear()
+                if not message.get("turn_goes_on"):
+                    self.note_usage(message, completed)
                 if getattr(self, "turn_sent_quotes", None):
                     for done_turn in completed:
                         self.turn_sent_quotes.pop(done_turn, None)
@@ -4913,6 +4994,7 @@ class Companion:
         if self.stamp and self.stamp["turn"] in self.pending_turns:  # Its turn ended unanswered, so it is never heard.
             self.unheard(self.stamp)
         self.pending_turns.clear()
+        self.usage_mark, self.usage_context, self.line_turns = None, None, frozenset()
         self.names_unanswered()
         self.turn_clients = {}  # No turn runs, so no device is in use.
         self.silent_turns = ()
@@ -6386,6 +6468,8 @@ class Companion:
             return await self.render_request(body)
         if verb == "held":  # relay.py status: what waits to be told, and why. It reads only.
             return {"ok": True, **await self.held_answer()}
+        if verb == "usage":  # relay.py status: the last turn's numbers. It reads only.
+            return {"ok": True, "usage": self.last_usage.as_dict() if self.last_usage else None}
         if verb == "probe":  # relay.py verify: checks that must run in Rook's own process. They read only.
             if arg == "agent":
                 state, sentence = await asyncio.to_thread(self.harness.signin_status)
@@ -9762,11 +9846,12 @@ class Companion:
                 await asyncio.wait({self.recap}, timeout=max(0.0, RECAP_SECONDS - (time.time() - self.started)))
 
         def waiting(reason, **details):
-            """Log one row for a wait longer than a few seconds, so the next miss names its cause."""
+            """Log one row for a wait longer than a few seconds, and one more each time its reason changes, so the
+            next miss names each cause."""
             nonlocal why
-            if why is None and time.monotonic() - started > WAIT_LOG_SECONDS:
+            if reason != why and time.monotonic() - started > WAIT_LOG_SECONDS:
                 why = reason
-                self.log("turn_waiting", item=event, reason=reason, **details)
+                self.log("turn_waiting", item=event, reason=reason, arrived=round(arrived), **details)
 
         def clear(**more):
             """Whether the values read so far, with more, let the turn go. A value is read only while it could change
@@ -9799,7 +9884,7 @@ class Companion:
             if not hold_surfaced and waited >= bound:
                 hold_surfaced = True
                 print(f"rook: held {event} for {round(waited)} s ({reason})", file=sys.stderr)
-                self.log("hold_visible", item=event, reason=reason, seconds=round(waited))
+                self.log("hold_visible", item=event, reason=reason, seconds=round(waited), arrived=round(arrived))
 
         try:
             while True:
@@ -9813,7 +9898,7 @@ class Companion:
                 if self.deliver_head is None:  # The owner's own turn took it along while this slept: no read for it.
                     if why:
                         self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
-                                 along=True)
+                                 along=True, arrived=round(arrived))
                     return "along"
                 # delivery() decides from the values read so far. Each value is read only while it could change the
                 # answer, so no read runs for a turn that already waits. hold_seen keeps the latest of each.
@@ -9828,7 +9913,7 @@ class Companion:
                 if clear() and held_since is not None:
                     held += time.monotonic() - held_since
                     held_since, self.holding, self.back_at = None, False, time.time()
-                    self.log("turn_released", item=event, held=round(held))
+                    self.log("turn_released", item=event, held=round(held), arrived=round(arrived))
                 if clear():
                     facts["busy"] = busy = self.busy_with(quiet=True)
                 if clear():
@@ -9862,7 +9947,7 @@ class Companion:
                 if self.deliver_head is None:  # The owner's own turn took it along while it waited, in submit.
                     if why:
                         self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
-                                 along=True)
+                                 along=True, arrived=round(arrived))
                     return "along"
                 if answer == "drop" and reason != "stale":  # A nudge: the next quiet moment brings it again.
                     return False
@@ -9957,14 +10042,15 @@ class Companion:
                         aborted = True  # Re-check media outside turn_lock if ensure_agent took long.
                     else:
                         if why:
-                            self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started))
+                            self.log("turn_wait_ended", item=event, reason=why, seconds=round(time.monotonic() - started),
+                                     arrived=round(arrived))
                         # Time the owner was away, which no staleness limit counts: this turn's own holds, or the last absence
                         # it waited through in the queue.
                         away = max(held, min(time.time(), self.back_at) - max(arrived, self.away_from) if self.back_at > arrived else 0)
                         note = None
                         if event != "startup" and away > 0:  # It came in while the owner was away.
                             if not held:  # It waited behind a held turn, so it was held too.
-                                self.log("turn_released", item=event, held=round(away))
+                                self.log("turn_released", item=event, held=round(away), arrived=round(arrived))
                             behind = self.inbox.qsize()
                             note = relay.settings.render(
                                 f"This came in at {relay.time_of_day(arrived, seconds=True)}, while {OWNER} was away."
@@ -10171,6 +10257,7 @@ class Companion:
                 self.loop.call_later(RETRY_SECONDS, lambda: [self.inbox.requeue(*entry) for entry in batch])
                 return "kept"
             self.news_told(items, owed, news, back)
+            self.link_items(items)
             if work_ids:
                 self.carry((), work_ids=work_ids)
             self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
@@ -10374,6 +10461,7 @@ class Companion:
             elif event == "status":  # The update reminder closes once the owner hears this turn to its end.
                 ids = item_ids([(0, event, text, extra)])
                 self.carry(ids, told=ids, news=told_news)
+        self.link_items([(arrived, event, text, extra)])
         self.log(event, turn=self.latest_turn)
         return False
 

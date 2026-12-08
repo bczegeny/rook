@@ -6,10 +6,15 @@
                    that came while the owner talked. Telling cut-off speech again is the owner's design.
    Run: npx everystate docs/formal/TurnNews.tla (reads TurnNews.cfg). FixSteer, FixNote and FixJoin FALSE give the
    code before each fix; each breaks a promise. Last confirmed against the code at the commit that added it.
-   Left out: phone turns and a stopped voice (the note's messages then stay in the queue), dark mode, a restart. *)
+   Left out: phone turns and a stopped voice (the note's messages then stay in the queue), dark mode, a restart.
+   A second part, beside the message and sharing no variable with it, checks one turn line (journal.turn_lines),
+   through a turn of its own, restarts included:
+     LineNotLost   a line is settled only once a turn that carried it reached the agent and the agent produced
+                   output. A line may be given twice, never lost. FixSettle FALSE settles it when the turn is
+                   handed over, as a first draft did; that breaks the promise. Left out: the seven-day expiry. *)
 EXTENDS Naturals
 
-CONSTANTS FixSteer, FixNote, FixJoin
+CONSTANTS FixSteer, FixNote, FixJoin, FixSettle
 
 VARIABLES
     q,          \* In the inbox queue, or deliver_one's head, and its kept row.
@@ -22,19 +27,26 @@ VARIABLES
     told,       \* Settled: Inbox.done, or used up.
     toldBy,     \* "none", "own" (a turn that carried it), "merged" (the owner's merged answer), "used", "stop".
     tells,      \* Turns played to their end that told it, since the last unheard end.
-    timerLine   \* An owner turn joined a timer's run and was told its result is not told yet.
+    timerLine,  \* An owner turn joined a timer's run and was told its result is not told yet.
+    line,       \* The turn line: "owed", "carried" by the line turn, or "settled".
+    lineRun,    \* The line turn: "idle", "sent" (handed to the agent), "output" (the agent produced output).
+    delivered   \* The agent produced output in a turn that carried the line, so it read the line.
 
-vars == <<q, holder, run, ownerRun, talking, note, shows, told, toldBy, tells, timerLine>>
+msgVars == <<q, holder, run, ownerRun, talking, note, shows, told, toldBy, tells, timerLine>>
+lineVars == <<line, lineRun, delivered>>
+vars == <<q, holder, run, ownerRun, talking, note, shows, told, toldBy, tells, timerLine, line, lineRun, delivered>>
 
 TypeOK ==
     /\ q \in BOOLEAN /\ holder \in {"none", "news", "owner"} /\ run \in {"idle", "running", "ended"}
     /\ ownerRun \in BOOLEAN /\ talking \in BOOLEAN /\ note \in BOOLEAN /\ shows \in BOOLEAN
     /\ told \in BOOLEAN /\ toldBy \in {"none", "own", "merged", "used", "stop"} /\ tells \in 0..3
     /\ timerLine \in BOOLEAN
+    /\ line \in {"owed", "carried", "settled"} /\ lineRun \in {"idle", "sent", "output"} /\ delivered \in BOOLEAN
 
 Init ==
     /\ q = TRUE /\ holder = "none" /\ run = "idle" /\ ownerRun = FALSE /\ talking = FALSE
     /\ note = FALSE /\ shows = FALSE /\ told = FALSE /\ toldBy = "none" /\ tells = 0 /\ timerLine = FALSE
+    /\ line = "owed" /\ lineRun = "idle" /\ delivered = FALSE
 
 \* The note an owner turn takes in submit: with FixNote its message leaves the queue and rides along.
 TakeNote ==
@@ -131,8 +143,45 @@ PlayEnd ==
        ELSE UNCHANGED <<holder, told, toldBy, note>>
     /\ UNCHANGED <<q, ownerRun, talking, timerLine>>
 
-Next == Deliver \/ TimerRuns \/ OwnerTurn \/ Steer \/ TimerJoin \/ Press \/ StopSettles \/ StopTalking
+\* ---- The turn line: Companion.submit, read_stream and journal.Journal, through one turn at a time. ----
+
+\* submit, for a new turn only: an owed line rides it. A steered turn takes no line, so output the run made before
+\* the steer can never settle it. With FixSettle FALSE the hand-over itself counts as delivery.
+LineSubmit ==
+    /\ lineRun = "idle" /\ lineRun' = "sent"
+    /\ line' = IF line = "owed" THEN (IF FixSettle THEN "carried" ELSE "settled") ELSE line
+    /\ UNCHANGED delivered
+
+\* read_stream: the agent's first output in the turn, so it read what the turn carried.
+LineOutput ==
+    /\ lineRun = "sent" /\ lineRun' = "output"
+    /\ delivered' = (delivered \/ line = "carried")
+    /\ UNCHANGED line
+
+\* note_output's settle write lands, on the record's worker. A restart or the turn's end can come first.
+LineSettle ==
+    /\ lineRun = "output" /\ line = "carried" /\ line' = "settled"
+    /\ UNCHANGED <<lineRun, delivered>>
+
+\* The turn ends: answered, cut by a stop, an error or a stall. Journal.close makes a line it carried and never
+\* settled owed again. A crash between the output and the settle write lands here too: the line is given again.
+LineEnd ==
+    /\ lineRun # "idle" /\ lineRun' = "idle"
+    /\ line' = IF line = "carried" THEN "owed" ELSE line
+    /\ UNCHANGED delivered
+
+\* A restart, at any moment: settle_start makes every carried line owed again.
+LineRestart ==
+    /\ lineRun' = "idle"
+    /\ line' = IF line = "carried" THEN "owed" ELSE line
+    /\ UNCHANGED delivered
+
+LineNext == LineSubmit \/ LineOutput \/ LineSettle \/ LineEnd \/ LineRestart
+
+MsgNext == Deliver \/ TimerRuns \/ OwnerTurn \/ Steer \/ TimerJoin \/ Press \/ StopSettles \/ StopTalking
         \/ EndTurn \/ PlayEnd
+
+Next == (MsgNext /\ UNCHANGED lineVars) \/ (LineNext /\ UNCHANGED msgVars)
 
 Spec == Init /\ [][Next]_vars
 
@@ -146,4 +195,6 @@ OnePlace == /\ ~(q /\ holder # "none")
             /\ told => ~q /\ holder = "none"
 
 TellsBound == tells <= 3
+
+LineNotLost == line = "settled" => delivered
 =============================================================================

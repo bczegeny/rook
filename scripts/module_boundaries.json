@@ -28,7 +28,9 @@
       "desktop/memory.py",
       "desktop/reflect.py",
       "desktop/recall.py",
-      "desktop/media.py"
+      "desktop/media.py",
+      "desktop/usage.py",
+      "desktop/why.py"
     ],
     "platform": [
       "desktop/desk.py"

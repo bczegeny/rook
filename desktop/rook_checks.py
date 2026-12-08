@@ -11620,6 +11620,51 @@ def check_journal():
         crash(c)
         text = await report(await start("Second change."))
         assert text.count("First change.") == 1 and text.count("Second change.") == 1 and "At " in text, text
+        # Turn lines: a line rides the next new turn under Rook's own heading. A turn that ends before its agent's
+        # output and a restart each make it owed again; it settles once the agent answers with output. The Claude Code
+        # result's usage, with the context size of its last assistant message, becomes the turn's usage record.
+        fresh("turn-lines")
+        c = await start()
+        await report(c)
+        c.recorded("add_turn_line", ("The halo skill changed.", "test"))
+
+        def line_state():
+            flush(c)
+            return [row[0] for row in c.journal.read("SELECT state FROM turn_lines")]
+        await c.submit("What time is it?", source="typed")
+        assert "Notes for you, not from" in sent[-1] and "\n- The halo skill changed." in sent[-1], sent[-1]
+        assert line_state() == ["carried"]
+        crash(c)
+        c = await start()
+        assert line_state() == ["owed"]  # The restart: its turn may never have reached the agent.
+        await report(c)  # The startup turn carries it, and its result comes with no output of the agent's own.
+        assert "- The halo skill changed." in sent[-1] and line_state() == ["owed"], sent[-1]
+        await c.submit("And the date?", source="typed")
+        assert "- The halo skill changed." in sent[-1]
+        # Warm-up output must not settle a queued turn's lines or stamp its context/first-output time.
+        c.warming = True
+        c.note_output({"type": "assistant", "message": {"content": [{"type": "text", "text": "Ready."}], "usage": {
+            "input_tokens": 99, "output_tokens": 1}}})
+        c.warming = False
+        assert line_state() == ["carried"] and c.usage_context is None and c.usage_mark[2] is None
+
+        def answered_with_usage():
+            yield {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}], "usage": {
+                "input_tokens": 3, "cache_read_input_tokens": 41000, "cache_creation_input_tokens": 120,
+                "output_tokens": 9}}}
+            yield {"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"content": [], "usage": {
+                "input_tokens": 999999, "output_tokens": 1}}}
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": "Done.",
+                   "terminal_reason": "completed", "usage": {"input_tokens": 5, "cache_read_input_tokens": 82000,
+                                                             "cache_creation_input_tokens": 240, "output_tokens": 20}}
+        await agent(c, answered_with_usage())
+        assert line_state() == ["settled"]
+        spent = c.last_usage
+        assert (spent.input_tokens, spent.cache_read, spent.cache_write, spent.output_tokens, spent.context_size) \
+            == (5, 82000, 240, 20, 41132) and spent.first_output_seconds is not None and spent.idle_seconds is not None, spent
+        assert c.journal.latest_usage()["context"] == 41132 and "context 41,132 tokens" in spent.line()
+        await c.submit("One more?", source="typed")
+        assert "Notes for you" not in sent[-1], sent[-1]
         # A record that cannot be opened: Rook answers as on main, with one journal line.
         fresh("broken")
         mailbox.MAILBOX.parent.mkdir(parents=True, exist_ok=True)
