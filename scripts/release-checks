@@ -251,6 +251,7 @@ run speech-words "$PY" desktop/speech.py --check-words
 run models "$SYS_PY" desktop/models.py --check
 run_pure machine "$SYS_PY" desktop/machine.py
 run agent-inbox "$SYS_PY" desktop/agent_inbox.py --check
+run jobs "$SYS_PY" desktop/jobs.py --check
 # Checks that run only when named: each alone takes a large share of the 2-minute budget.
 # rook-media and rook-phone use a headless browser or media; flights runs sampled flights cases beside the model's
 # fast core (under a minute; its sweep mode is by hand); overlay-render uses the GPU and runs placement again; the

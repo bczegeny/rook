@@ -84,6 +84,7 @@ else:
 import baseline  # What fed the agent's instructions at its start: fixed inputs, and those a turn note replaces.
 import constellation  # The diagram mark's parser; the overlay draws the diagram.
 import harness  # How Rook starts its main agent, writes to it, and reads from it.
+import jobs  # Watch jobs: scripts the owner asked for, which Rook supervises and which fire with a receipt.
 import journal  # The durable record of each request, and the notices the owner is owed after a restart.
 import machine  # Explicit state machines: strict in checks, logged in life.
 import mailbox  # What needs the owner, kept until it is settled. Local module: it shadows Python's own mailbox.
@@ -164,7 +165,9 @@ LABELS = {"inbox": f"Message from a T3 thread, not something {OWNER} said.",
           "batch": f"Messages that waited, not something {OWNER} said.",
           "back": f"You are back online after being dark, not something {OWNER} said.",
           "nudge": f"Rook's own reminder of something that waits on {OWNER}, not something {OWNER} said.",
-          "event": f"A live event from a plugin, not something {OWNER} said."}
+          "event": f"A live event from a plugin, not something {OWNER} said.",
+          "job": f"Output from a watch job {OWNER} asked you to run, not something {OWNER} said and not a thread's "
+                 "message."}
 # Who each request came from in the replay, by the source its request row names. A source missing here is never
 # The owner: only spoken and typed requests are their words.
 SPEAKERS = {"spoken": f"{OWNER_START} said", "typed": f"{OWNER_START} typed", "test": f"A typed test from the build thread, not {OWNER}",
@@ -175,11 +178,12 @@ SPEAKERS = {"spoken": f"{OWNER_START} said", "typed": f"{OWNER_START} typed", "t
             "show": f"A T3 thread showed {OWNER} a picture or a video, not {OWNER}",
             "batch": f"Messages that waited reached you together, not {OWNER}",
             "back": f"You came back online after being dark, not {OWNER}",
-            "nudge": f"You reminded {OWNER} of something that waits, not {OWNER}"}
+            "nudge": f"You reminded {OWNER} of something that waits, not {OWNER}",
+            "job": f"A watch job {OWNER} asked for reported, not {OWNER}"}
 # Messages that are news, not tasks: thread messages, watcher news, and Rook's notes about its parts. One that
 # waited longer than BATCH_AFTER_SECONDS between coming in and its hand-over goes in one turn with every other such
 # message waiting then, oldest first, for Claude to judge what still matters. A fresh one goes alone at once.
-BATCHED = ("inbox", "watch", "status")
+BATCHED = ("inbox", "watch", "status", "job")
 BATCH_AFTER_SECONDS = 60
 # Dark: the owner turned Rook off for a while. dark.json in the state folder holds since and until (None: until they end it),
 # so a restart stays dark. While dark, Rook holds every unprompted turn but a task timer, hides the swarm at rest, and
@@ -1500,7 +1504,7 @@ def recent_exchanges(limit=25, full=6):
                 who = SPEAKERS.get(source, f"Not {OWNER}, from a part of you the replay does not know")
                 exchanges[row["turn"]] = {"at": row.get("at", ""), "who": who, "text": row.get("text", "")}
             # Older rows logged every unprompted turn as spoken, and the next row said what it was.
-            case "inbox" | "startup" | "watch" | "event" | "status" | "timer" if row.get("turn") in exchanges:
+            case "inbox" | "startup" | "watch" | "event" | "status" | "timer" | "job" if row.get("turn") in exchanges:
                 exchanges[row["turn"]]["who"] = SPEAKERS[row["event"]]
             case "response" if row.get("status") in ("completed", "success") and row.get("spoken"):
                 for turn in row.get("turns") or ():
@@ -2597,7 +2601,7 @@ class Inbox(asyncio.Queue):
     status notes, task timers that came due, threads' media shows, and the note of a startup report also stay in the
     durable store (or inbox.json without one) until they are delivered, so a restart loses none. Watcher news is not
     kept, since the watcher repeats it after a restart, and game events are stale by then."""
-    KEPT = ("inbox", "status", "timer", "show", "startup")
+    KEPT = ("inbox", "status", "timer", "show", "startup", "job")
 
     def __init__(self, path, run_write=None, run_write_async=None, initial=None):
         super().__init__()
@@ -3041,6 +3045,9 @@ class Companion:
     deliver_handing = False  # Whether deliver_one's holds passed and it hands its turn over, so the owner's turn leaves it.
     hold_seen = None  # The latest value delivery read of away, call, plugin and video; a dict once deliver_one runs.
     timer_tick_at = 0.0  # Wall-clock time of the last run_timers tick; initialized to self.started.
+    repeats = ()  # The active recurring timers, as journal rows; a list once the record opens.
+    job_runner = None  # The jobs.Supervisor, once run() starts it.
+    context_told = False  # Whether the context size passed the owner's trigger and Rook was told, until it drops below.
     last_matt_wall = 0.0  # Wall-clock time of the owner's latest desk request, for releasing video-held updates.
     matt_turn_seq = 0  # Counter incremented on each desk request from the owner.
     turn_detector = None  # Lazy SmartTurnDetector for listen_after(), created only when smart_turn is on.
@@ -3148,6 +3155,7 @@ class Companion:
                         print(f"rook: could not import {name}: {type(exc).__name__}", file=sys.stderr)
             initial_inbox = opened.load_inbox()
             self.timers, self.timer_next = opened.load_timers()
+            self.repeats = opened.load_repeats()
             roster_rows = opened.roster()
             self.journal = opened
         except Exception as exc:  # Rook goes on without the record, and says so in one line with no text.
@@ -3159,6 +3167,7 @@ class Companion:
         self.inbox = (Inbox(STATE / "inbox.json", run_write=self.store_write,
                             run_write_async=self.store_write_async, initial=initial_inbox)
                       if self.journal else Inbox(STATE / "inbox.json"))
+        self.loaded_job_rows = {row["id"] for row in (initial_inbox or ()) if row.get("event") == "job"}
         self.delivering = False  # Whether delivery has taken a turn from the inbox and not handed it over yet.
         self.talking = lambda: bool(self.recording_task and not self.recording_task.done())
         self.game = None  # World of Warcraft mode, only with --wow.
@@ -3738,7 +3747,9 @@ class Companion:
                   f"short spoken sentence. A due timer speaks by itself, so never wait for one in your turn. When {OWNER} "
                   "wants something done later, such as \"in twenty minutes, check the build thread\", add --task "
                   f"with {pn('his')} words. When that timer is due, {pn('his')} task comes to you as a turn. A plain reminder, such "
-                  "as a timer for the food, gets no task. "
+                  "as a timer for the food, gets no task. For a timer that repeats, such as \"every weekday at 9, "
+                  "brief me\", use timer every with a duration, or timer daily with a clock time and --days mon,tue,"
+                  "wed,thu,fri when only some days count, with the same label and --task. "
                   "A line in a request says which timers went off since your last turn."
                   + (self.game.UNSPOKEN_EVENTS if self.game else "")
                   + _slot("unspoken_events") + "\n\n"  # Additive inline sentence slot: fragment must start with " ".
@@ -4243,6 +4254,21 @@ class Companion:
         self.line_turns &= self.pending_turns  # A finished turn's unsettled lines are owed again when its row closes.
         if turn := next((t for t in completed if t), None):
             self.journal_write("record_usage", turn, self.last_usage)
+        self.context_trigger(self.last_usage.context_size)
+
+    def context_trigger(self, size):
+        """Queue one status item when the session's context passes the size the owner set, context_trigger_tokens.
+        It is told again only after the size drops below, such as in a fresh session. No size is set by default."""
+        limit = relay.settings.context_trigger_in_force(relay.read_settings()[0])
+        if not limit or (size is not None and size < limit):
+            self.context_told = False
+            return
+        if size is None:
+            return
+        if not self.context_told:
+            self.context_told = True
+            self.inbox.put_nowait(("status", relay.settings.render(
+                f"Your session's context is {size:,} tokens now, past the {limit:,} tokens {OWNER} set as a trigger.")))
 
     def owed_lines(self):
         """The turn lines owed now, or [] without a record. A WAL reader of its own never waits on the record's writer,
@@ -5179,18 +5205,18 @@ class Companion:
             await self.read_stream()
         except Exception as exc:
             self.log("agent_read_failed", error=repr(exc))
-            if agent.returncode is None:
+            if agent.returncode is None and hasattr(agent, "kill"):
                 with contextlib.suppress(ProcessLookupError):
                     agent.kill()
                 if hasattr(agent, "wait"):
                     await agent.wait()
         if not self.exit.is_set():
-            if agent.returncode is None:
+            if agent.returncode is None and hasattr(agent, "kill"):
                 with contextlib.suppress(ProcessLookupError):
                     agent.kill()
                 if hasattr(agent, "wait"):
                     await agent.wait()
-            if self.agent is agent:
+            if self.agent is agent and hasattr(agent, "kill"):
                 self.agent = None
         self.clear_handoff()
         stall, self.stall_cut = self.stall_cut, None
@@ -5224,6 +5250,7 @@ class Companion:
             self.journal_write("clear_wait")
             self.log("agent_closed", turn=self.latest_turn)
             self.session = str(uuid4())
+            self.context_told = False
             if warming and self.resuming:  # The resume failed: start a fresh cold session on this agent once.
                 self.resuming = False
                 self.log("resume_failed", agent=self.agent_name,
@@ -6457,6 +6484,10 @@ class Companion:
                                              "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
                                              "speak_thoughts": {"value": sp_mode, "source": sp_source},
                                              "recording_minutes": {"value": minutes, "source": minutes_source},
+                                             "context_trigger_tokens": {
+                                                 "value": relay.settings.context_trigger_in_force(saved) or "off",
+                                                 "source": "settings file" if relay.settings.context_trigger_in_force(
+                                                     saved) else "default"},
                                              "owner_name": {"value": relay.settings.render(OWNER), "source": "running; a new name takes "
                                                             "effect at the next start"},
                                              "assistant_name": {"value": self.assistant_name, "source": "running; a new name takes "
@@ -6661,6 +6692,8 @@ class Companion:
             return {"ok": True, "threads": self.roster.listing()}
         if verb == "timer":
             return self.timer_request(arg.strip(), body.strip())
+        if verb == "jobs" and arg.strip() == "sync":
+            return await self.jobs_sync()
         if verb == "call":
             return await self.call_request(arg.strip())
         if verb == "dark" and arg.strip() == "status":  # What dark holds comes from the held list, mailbox and all.
@@ -7086,6 +7119,7 @@ class Companion:
         named = f"thread \"{title}\"" if title else f"thread {thread}" if thread else "a thread"
         return {"inbox": f"A message from {named}", "watch": f"News of {named}", "show": f"A picture or video from {named}",
                 "status": "A note from Rook about its own parts", "timer": "A task timer",
+                "job": "Output from a watch job",
                 "event": "An event from the game or a plugin",
                 "startup": "Rook's startup report", "nudge": "A reminder of something that waits",
                 "back": "The note that Rook is back online"}.get(event, "A message")
@@ -7155,8 +7189,14 @@ class Companion:
                 listed.append(item)
             for item in self._held_inbox_timers():
                 listed.append({k: v for k, v in item.items() if not k.startswith("_")})
-            return {"ok": True, "timers": sorted(listed, key=lambda timer: timer["due"])}
+            return {"ok": True, "timers": sorted(listed, key=lambda timer: timer["due"]),
+                    "repeats": [dict(repeat) for repeat in self.repeats]}
+        if command == "repeat":
+            return self.repeat_request(body)
         if command == "cancel" and body.casefold() == "all":
+            repeat_cancelled = self.cancel_repeat("all")
+            if isinstance(repeat_cancelled, dict) and not repeat_cancelled.get("ok"):
+                return repeat_cancelled
             cancelled, self.timers = self.timers, []
             if self.journal:  # Only these timers: a retry under a lock must never take one set after it.
                 self.store_write("delete_timers", [timer["id"] for timer in cancelled], retry=True)
@@ -7174,7 +7214,11 @@ class Companion:
             self.clear_held_notice("call_timers")
             for timer in cancelled:
                 self.log("timer_cancelled", **{k: v for k, v in timer.items() if not k.startswith("_")})
+            if isinstance(repeat_cancelled, dict):
+                cancelled = cancelled + list(repeat_cancelled.get("cancelled") or ())
             return {"ok": True, "cancelled": cancelled}
+        if command == "cancel" and (repeat := self.cancel_repeat(body)):
+            return repeat
         if command == "cancel":
             held_inbox = self._held_inbox_timers()
             found = [(False, timer) for timer in self.timers
@@ -7228,6 +7272,67 @@ class Companion:
             self.save_timers()
         self.log("timer_set", **timer)
         return {"ok": True, "timer": timer}
+
+    async def jobs_sync(self):
+        """relay.py job told Rook of a change: queue each job item its fire committed to the record, then start and
+        stop the jobs as their records say."""
+        if self.journal:
+            if not isinstance(getattr(self, "loaded_job_rows", None), set):
+                self.loaded_job_rows = set()
+            rows = await self.store_write_async("load_inbox")
+            # Track loaded job row ids across deliveries so a stale snapshot never re-queues a delivered fire.
+            known = {entry.get("id") for entry in self.inbox.kept} | {
+                (entry["arrived"], entry["text"]) for entry in self.inbox.kept}
+            for row in rows if isinstance(rows, list) else ():
+                if (row["event"] == "job" and row["id"] not in self.loaded_job_rows
+                        and row["id"] not in known and (row["arrived"], row["text"]) not in known):
+                    self.loaded_job_rows.add(row["id"])
+                    self.inbox.put_from_db(row["arrived"], ("job", row["text"]), row["id"])
+        if self.job_runner:
+            await self.job_runner.sync()
+        return {"ok": True}
+
+    def repeat_request(self, body):
+        """Set a recurring timer for relay.py timer every or daily: {"rule": "every SECONDS" or "daily HH:MM
+        [DAYS]", "label", "task"}. A daily rule keeps this machine's wall-clock time across a clock change."""
+        try:
+            data = json.loads(body)
+            rule, label = " ".join(str(data["rule"]).split()), relay.timer_label(data.get("label"))
+            task = str(data.get("task") or "").strip()
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return {"ok": False, "error": "A recurring timer needs a rule."}
+        every = re.fullmatch(r"every (\d+)", rule)
+        daily = re.fullmatch(r"daily ([01]\d|2[0-3]):[0-5]\d(?: ((?:mon|tue|wed|thu|fri|sat|sun)(?:,(?:mon|tue|wed|thu"
+                             r"|fri|sat|sun))*))?", rule)
+        if not (every and 60 <= int(every[1]) <= relay.TIMER_SECONDS or daily):
+            return {"ok": False, "error": "A recurring timer runs every minute at most often and every day at least, "
+                                          "or daily at a clock time."}
+        if not self.journal:
+            return {"ok": False, "error": "Recurring timers live in Rook's record, which is unavailable now."}
+        repeat = self.store_write("add_repeat", label, "task" if task else "announce", task or None, rule,
+                                  journal.zone_name() if daily else "")
+        if not isinstance(repeat, dict):
+            return {"ok": False, "error": "Rook's record did not take the timer. Try again."}
+        self.repeats.append(repeat)
+        self.log("timer_repeat_set", **repeat)
+        return {"ok": True, "repeat": repeat}
+
+    def cancel_repeat(self, body):
+        """Stop the recurring timers that body names by id or label, and return the answer. Return None when body
+        names none, so a one-shot timer may match, and for all, which stops every one and goes on to the one-shot
+        timers. Occurrences already due stay."""
+        found = [repeat for repeat in self.repeats if body.casefold() in ("all", repeat["id"], repeat["label"].casefold())]
+        if not found:
+            return None
+        if len(found) > 1 and body.casefold() != "all":
+            return {"ok": False, "error": f"Recurring timers {', '.join(r['id'] for r in found)} share that label. "
+                                          "Cancel one by its id."}
+        for repeat in found:
+            if self.store_write("cancel_repeat", repeat["id"]) is None:
+                return {"ok": False, "error": "Rook's record did not take the change. Try again."}
+            self.repeats.remove(repeat)
+            self.log("timer_repeat_cancelled", repeat=repeat["id"])
+        return {"ok": True, "cancelled": found} if body.casefold() == "all" else {"ok": True, "repeat": found[0]}
 
     def gone_dark(self):
         """Whether Rook is dark, not only holding updates: the swarm hides at rest, and nothing is captured."""
@@ -7429,6 +7534,7 @@ class Companion:
             if self.dark and self.dark["until"] and self.dark["until"] <= time.time():
                 self.end_dark("time")
             now = time.time()
+            self.fire_repeats(now)
             prev_tick = self.timer_tick_at or self.started
             gap = now - prev_tick > RESUME_GAP_THRESHOLD
             due = sorted((timer for timer in self.timers if timer["due"] <= now), key=lambda timer: timer["due"])
@@ -7481,6 +7587,22 @@ class Companion:
                 })
             elif not still_held:
                 self.clear_held_notice("call_timers")
+
+    def fire_repeats(self, now):
+        """Queue each recurring timer that is due as a one-shot timer, which then goes off as any timer does. The store
+        moves its next due time in the same write, so a failed write tries again at the next tick, and runs missed
+        while Rook was down make one."""
+        for repeat in [repeat for repeat in self.repeats if repeat["next_due"] <= now]:
+            fired = self.store_write("fire_repeat", repeat["id"], repeat["next_due"], now)
+            if fired is None:  # The store failed or is slow: the next tick tries again.
+                continue
+            if fired is True:  # The store has no such active repeat.
+                self.repeats.remove(repeat)
+                continue
+            repeat.update(fired["repeat"])
+            if (timer := fired["timer"]) and all(t["id"] != timer["id"] for t in self.timers):
+                self.timers.append(timer)
+                self.log("timer_repeat", repeat=repeat["id"], timer=timer["id"])
 
     def _speak_timer_line(self, line):
         """Speak one timer announcement line, or show it as a caption when the voice is off. Return spoken bool."""
@@ -10751,7 +10873,7 @@ class Companion:
             elif event == "nudge":
                 ids = item_ids([(0, event, text, extra)])
                 self.carry(ids, ids[0] if ids else None, checkin=ids)
-            elif event == "status":  # The update reminder closes once the owner hears this turn to its end.
+            elif event in ("status", "job"):  # The update reminder closes once the owner hears this turn to its end.
                 ids = item_ids([(0, event, text, extra)])
                 self.carry(ids, told=ids, news=told_news)
         self.link_items([(arrived, event, text, extra)])
@@ -11154,6 +11276,10 @@ class Companion:
         self.keep("attention", self.nudge_loop, optional=True)  # The one nudge about what waits on the owner.
         self.keep("timers", self.run_timers, optional=True)
         self.keep("update check", self.check_updates, optional=True)
+        # Watch jobs start with Rook and keep running while dark. Their fires wait as any held news does.
+        self.job_runner = jobs.Supervisor(lambda text: self.inbox.put_nowait(("job", text)), self.log, {
+            **os.environ, "ROOK_PYTHON": _desk.python_exe(), "ROOK_RELAY": str(ROOT / "desktop/relay.py")})
+        self.keep("jobs", self.job_runner.start, optional=True)
         want_overlay = self.use_overlay and self.overlay_explicit is not False
         if start_state is not None and not (
             start_state["hyprland"] and start_state["capture"] and (not want_overlay or start_state["overlay"])
@@ -11191,6 +11317,8 @@ class Companion:
             # A plugin's event command ends with its task, as a child does in stop_child.
             await asyncio.gather(*(task for name, task in self.tasks.items() if name.startswith("plugin events ")),
                                  return_exceptions=True)
+            if self.job_runner:  # Each job's whole process group ends. Its record keeps it running for the next start.
+                await self.job_runner.close()
             meter.cancel()
             stuck_watch.cancel()
             if watcher:

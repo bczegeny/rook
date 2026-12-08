@@ -123,6 +123,9 @@ SMART_TURN_THRESHOLD = 0.75
 # Longest single recording in minutes before Rook stops and sends it. Applies to the next recording.
 RECORDING_MINUTES_RANGE = (1, 30)
 RECORDING_MINUTES = 10
+# The context size, in tokens, past which Rook queues itself one note with the fact, once until it drops below. It is
+# a whole number the owner sets, or off. Off by default: Rook sets no size of its own.
+CONTEXT_TRIGGER = "off"
 # Rook's two voices: small is Phonon on this computer, and medium is a remote Qwen3-TTS GPU server.
 # No default server address is shipped in code: configure medium_voice_url in settings.json or ROOK_MEDIUM_VOICE_URL.
 VOICE_ENGINES = ("small", "medium")
@@ -150,7 +153,7 @@ DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
             "thread_milestones", "debug_replay", "flights_view", "update_check", "nightly_reflection", "memory", "speak_thoughts",
-            "recording_minutes", *RANGES, *AGENT_SETTINGS,
+            "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS,
             "owner_name", "owner_pronouns", "talk_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model")
 CONFIG_SETTINGS = ("medium_voice_url", "github_user", "build_threads", "plugins")
@@ -215,6 +218,9 @@ def valid(data):
             found[key] = value.strip().lower()
         elif (key == "recording_minutes" and isinstance(value, int) and not isinstance(value, bool)
               and RECORDING_MINUTES_RANGE[0] <= value <= RECORDING_MINUTES_RANGE[1]):
+            found[key] = value
+        elif key == "context_trigger_tokens" and (value == "off" or isinstance(value, int)
+                                                  and not isinstance(value, bool) and value > 0):
             found[key] = value
         elif (key in RANGES and isinstance(value, (int, float)) and not isinstance(value, bool)
               and RANGES[key][0] <= value <= RANGES[key][1]):
@@ -676,6 +682,12 @@ def recording_minutes_in_force(saved):
     if isinstance(value, int) and not isinstance(value, bool) and RECORDING_MINUTES_RANGE[0] <= value <= RECORDING_MINUTES_RANGE[1]:
         return value, "settings file"
     return RECORDING_MINUTES, "default"
+
+
+def context_trigger_in_force(saved):
+    """The context size the owner set as a trigger, in tokens, or None when none is set."""
+    value = valid({"context_trigger_tokens": saved.get("context_trigger_tokens")}).get("context_trigger_tokens")
+    return value if isinstance(value, int) else None
 
 
 def permission_mode_in_force(saved):
