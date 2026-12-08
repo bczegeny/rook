@@ -9562,7 +9562,7 @@ class Companion:
 
     async def media_audible(self):
         """The other programs that play sound now, by media.audible_streams, off the event loop. A paused video
-        is silent, and music ducked to 25 percent is not. Empty when nothing plays or the read fails."""
+        is silent, and music ducked to half is not. Empty when nothing plays or the read fails."""
         if not _desk.has_media():
             return []
         try:
