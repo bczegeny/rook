@@ -3150,6 +3150,7 @@ class Companion:
     # The whole reply when it came before a tool call, as a dive's does. Text after the calls joins its written part.
     turn_reply = None
     block_text = ""  # The current top-level text block's words so far, spoken or not.
+    answer_block = None  # The first complete answer block of this turn, preserved across later text blocks.
 
     def __init__(self, args):
         self.args = args
@@ -4858,6 +4859,7 @@ class Companion:
             self.stamp = None
         self.first_speech, self.stream_text, self.stream_prefix, self.stream_ended = None, None, None, None
         self.thought_buf, self.pending_thought, self.turn_answer_started = "", None, False
+        self.block_text, self.answer_block = "", None
         self.scene_steps = 0
         self.diagram_names, self.diagram_seen = (), frozenset()
         self.show("thinking")
@@ -5196,8 +5198,12 @@ class Companion:
                 # its written part. The owner's own request that spoke between tools and then closed on PASS, or on
                 # nothing: what it spoke is the answer. A go-dark turn closes on nothing by design, and stays so.
                 if self.latest_turn in completed and not message.get("is_error"):
-                    if self.turn_reply and spoken_lead(answer) != spoken_lead(self.turn_reply):
-                        answer = self.turn_reply + ("\n\n" + answer if answer and not passed(spoken_lead(answer)) else "")
+                    if self.turn_reply:
+                        if spoken_lead(unmarked(answer)) != spoken_lead(unmarked(self.turn_reply)):
+                            answer = self.turn_reply + (
+                                "\n\n" + answer if answer and not passed(spoken_lead(unmarked(answer))) else "")
+                        elif "\n\n" not in answer.strip():
+                            answer = self.turn_reply
                     elif (self.matt_turn and self.turn_spoken[self.spoken_from:]
                           and (passed(spoken_lead(answer)) if answer else not self.dark_muted())):
                         answer = self.turn_spoken[-1]
@@ -5335,13 +5341,16 @@ class Companion:
                             buffered, self.thought_buf = self.thought_buf, ""
                             self.emit_thought(buffered)
                         if block.get("type") == "tool_use" and self.turn_answer_started and self.turn_reply is None:
-                            self.turn_reply = self.strip_pass(self.block_text).strip()  # The reply came before this call.
+                            candidate = self.answer_block or self.strip_pass(self.block_text).strip()
+                            if candidate and not passed(spoken_lead(unmarked(candidate))):
+                                self.turn_reply = candidate  # The reply came before this call.
                         if block.get("type") == "text":
                             self.block_text = ""
                         # Once the reply is whole, later text is its written part, never spoken.
                         self.stream_text = "" if block.get("type") == "text" and self.turn_reply is None else None
                         self.stream_prefix = None
-                        if block.get("type") == "tool_use" and self.stamp and self.stamp["turn"] in self.pending_turns:
+                        if (block.get("type") == "tool_use" and self.turn_reply is None
+                                and self.stamp and self.stamp["turn"] in self.pending_turns):
                             self.unmark()  # Words before a tool call are seldom the news: the answer must sound.
                         if block.get("type") == "tool_use":  # Its name comes before its input: the tool runs later.
                             for turn in self.pending_turns:  # Every turn the run carries, steered ones too.
@@ -5374,8 +5383,13 @@ class Companion:
                             self.speak_stream(answer=True)
                         elif self.stream_prefix is None:
                             self.speak_first()
-                    case "content_block_stop" if self.stream_text:
-                        self.speak_stream(answer=False)
+                    case "content_block_stop":
+                        if self.stream_text:
+                            self.speak_stream(answer=False)
+                        if self.turn_answer_started and self.answer_block is None:
+                            candidate = self.strip_pass(self.block_text).strip()
+                            if candidate and not passed(spoken_lead(unmarked(candidate))):
+                                self.answer_block = candidate
             elif kind == "assistant":
                 self.turn_tools += [block.get("name") for block in message["message"]["content"]
                                     if block.get("type") == "tool_use"]
@@ -6593,15 +6607,17 @@ class Companion:
         """Speak the first paragraph of the current text block, at most once per block. A paragraph
         followed by more text is the answer; one ended by the block may precede a tool call."""
         self.clear_thought_state()
-        if answer:
-            self.turn_answer_started = True
         written, self.stream_text = self.strip_pass(self.stream_text).strip(), None
         prefix, self.stream_prefix = self.stream_prefix, None
         ended, self.stream_ended = self.stream_ended, None
+        text = spoken_lead(written)
+        lead = unmarked(text)
+        if answer and lead and not passed(lead):
+            self.turn_answer_started = True
         desk = self.can_speak_stream()
         phone = not desk and self.can_phone_voice()
-        if (not (desk or phone) or not unmarked(text := spoken_lead(written))
-                or passed(unmarked(text)) or text in self.turn_spoken):  # PASS and dive repeats.
+        if (not (desk or phone) or not lead
+                or passed(lead) or text in self.turn_spoken):  # PASS and dive repeats.
             if ended is not None:
                 self.finish_speech(ended, heard=False)
             return

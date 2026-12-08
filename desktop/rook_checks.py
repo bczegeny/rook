@@ -6258,6 +6258,37 @@ def check_speech():
         assert [m["text"] for _, m in sent] == ["Opening one.", "Opening two.", "Sure, noted."], sent
         assert c.last_reply == {"spoken": "Sure, noted.", "details": "Sure, noted."}, c.last_reply
 
+        # 4e. Stray blank text block before tool_use never clobbers the answer; stamp stays marked once reply latches;
+        # a spoken-only repeat keeps the written part; and PASS\n\n... on a non-owner turn never swallows later news.
+        c, sent, rows, _, _, _, _ = make_companion()
+        await c.submit("Think deeper.", source="spoken")
+        c.stamp = {"turn": c.latest_turn, "began": True, "said": {"x"}}
+
+        async def dive_stray_block(_):
+            for event in blocks(reply, ("\n",), launch, ("Opening one. Opening two.",)):
+                yield event
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                   "result": "Opening one. Opening two.", "terminal_reason": "completed"}
+
+        c.harness.read = dive_stray_block
+        await c.read_stream()
+        assert c.last_reply == {"spoken": "Opening one. Opening two.", "details": whole}, c.last_reply
+        assert c.stamp and c.stamp.get("began") is True and "x" in c.stamp.get("said", set()), c.stamp
+
+        c, sent, rows, _, _, _, _ = make_companion()
+        await c.submit("News update.", source="inbox")
+
+        async def news_pass_then_real(_):
+            for event in blocks(("PASS\n\n", "Internal note."), launch, ("Build finished.",)):
+                yield event
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                   "result": "Build finished.", "terminal_reason": "completed"}
+
+        c.harness.read = news_pass_then_real
+        await c.read_stream()
+        assert [m["text"] for _, m in sent] == ["Build finished."], sent
+        assert c.last_reply == {"spoken": "Build finished.", "details": "Build finished."}, c.last_reply
+
         # 5. Interrupt mid-paragraph: sentence 2 is never spoken after interrupt().
         c, sent, _, _, _, _, _ = make_companion()
         await c.submit("Tell me more.", source="spoken")
