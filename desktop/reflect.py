@@ -57,7 +57,8 @@ def when(at):
 
 def _turns(since, until):
     """The journal's requests with since <= at < until, oldest first. The journal is opened read-only."""
-    conn = sqlite3.connect(Path(journal.MAILBOX).resolve().as_uri() + "?mode=ro", uri=True)
+    uri = str(Path(journal.MAILBOX).resolve()).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+    conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True)  # Not as_uri(): it imports urllib.request.
     try:
         conn.row_factory = sqlite3.Row
         return conn.execute("SELECT turn, at, source, text, tools, state, reason, answer, draft FROM requests "
@@ -70,7 +71,8 @@ def _calls(since, until):
     """Each turn's tool calls with since <= its at < until, as turn -> [(call, tool, target)] in call order, from
     the journal's calls table, opened read-only. call is the conversation and the call's id: a call that a steered
     run marked on several turns has one. A file from before that table gives none."""
-    conn = sqlite3.connect(Path(journal.MAILBOX).resolve().as_uri() + "?mode=ro", uri=True)
+    uri = str(Path(journal.MAILBOX).resolve()).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+    conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True)  # Not as_uri(): it imports urllib.request.
     try:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'calls'").fetchone():
             return {}

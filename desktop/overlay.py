@@ -5592,6 +5592,7 @@ class Scene:
         self.home = False
         self.quiet, self.quiet_mix = False, 0.0  # A quiet turn thinks now, and how far its comet has faded in.
         self.rest_dim, self.glare_mix = 0.0, 0.0  # How far REST_LOOK's rest and its quiet glare have eased in.
+        self._rest_grains, self._rest_grains_key = [], None  # Each grain's rest light, made once a look (_rest_look).
         self.extra = 1.0
         self.lift = FALLBACK_LIFT
         self.rest_pad = REST_PAD  # How far below the canvas top the resting loop's centre sits.
@@ -6757,20 +6758,30 @@ class Scene:
         if not rest and not glare:
             return
         dim, cut, twinkle, level = look["dim"], look["flecks"], look["twinkle"], look["level"]
-        centre, tau, exp, sin = now * 2 * math.pi / look["lap"], 2 * math.pi, math.exp, math.sin
+        centre, tau, exp, sin, pi = now * 2 * math.pi / look["lap"], 2 * math.pi, math.exp, math.sin, math.pi
         peak, band = look["peak"], look["band"]
         sparkles = round(float(devs_pack.LOOK.get("sparkle_fraction", 0.12)) * 100)
+        key = (dim, cut, twinkle, sparkles)
+        grains = self._rest_grains if self._rest_grains_key == key else []
+        if len(grains) < len(tb):
+            # Each grain's own light, (f, twinkle period, phase), from its hash: the same every frame, so made once.
+            grains = []
+            for i in range(len(tb)):
+                h = (i * 2654435761) & 0xFFFFFFFF
+                if h % 100 < cut:  # A fleck: today's sparkle grains first, as the shaders pick them (sparkle_fraction).
+                    grains.append((1.0, None, 0) if twinkle is None else (
+                        None, twinkle[0] + (twinkle[1] - twinkle[0]) * (h >> 8 & 255) / 255, h >> 16 & 1023))
+                else:  # The other sparkle grains dim to the plain grains' light, so only the flecks sparkle.
+                    grains.append((dim * 0.3 if h % 100 < sparkles else dim, None, 0))
+            self._rest_grains, self._rest_grains_key = grains, key
         for i in self.idx:
-            h = (i * 2654435761) & 0xFFFFFFFF
-            if h % 100 < cut:  # A fleck: today's sparkle grains first, as the shaders pick them (sparkle_fraction).
-                f = 1.0 if twinkle is None else 0.8 + 0.35 * sin(
-                    tau * now / (twinkle[0] + (twinkle[1] - twinkle[0]) * (h >> 8 & 255) / 255) + (h >> 16 & 1023))
-            else:  # The other sparkle grains dim to the plain grains' light, so only the flecks sparkle.
-                f = dim * 0.3 if h % 100 < sparkles else dim
+            f, period, phase = grains[i]
+            if period is not None:
+                f = 0.8 + 0.35 * sin(tau * now / period + phase)
             f = 1.0 + (f - 1.0) * rest
             if glare:
                 # The glare keys on the grain's place on the loop, as the comet does: a soft band, no orb.
-                d = (points[i][0] + flow - centre + math.pi) % tau - math.pi
+                d = (points[i][0] + flow - centre + pi) % tau - pi
                 f += (level * (1.0 + peak * exp(-(d / band) ** 2)) - f) * glare
             tb[i] *= f
 

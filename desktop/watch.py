@@ -1816,7 +1816,9 @@ def read_pending_requests(db_path, thread_id):
         return [], False
     conn = None
     try:
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+        # Not Path.as_uri(): on Python 3.14 it imports urllib.request (see recall._open_journal).
+        uri = str(path.resolve()).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+        conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=0.5)
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 500")
         req_rows = conn.execute(PENDING_REQUESTS_SQL, (str(thread_id),)).fetchall()
@@ -1963,7 +1965,8 @@ def obj(raw):
         return {}
 conn, ok, req_rows, item_rows = None, False, [], []
 try:
-    conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+    uri = str(db.resolve()).replace("%", "%25").replace("?", "%3f").replace("#", "%23")  # Not as_uri(): no urllib.
+    conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=0.5)
     conn.execute("PRAGMA query_only = ON")
     conn.execute("PRAGMA busy_timeout = 500")
     req_rows = conn.execute(req_sql, (tid,)).fetchall()

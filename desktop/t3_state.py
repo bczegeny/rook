@@ -72,7 +72,9 @@ def read(path=None):
         return None
     conn = None
     try:
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_SECONDS,
+        # Not Path.as_uri(): on Python 3.14 it imports urllib.request (see recall._open_journal).
+        uri = str(path.resolve()).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+        conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=BUSY_SECONDS,
                                isolation_level=None)
         conn.text_factory = lambda raw: raw.decode("utf-8", "replace")  # A bad byte never fails the whole read.
         conn.execute("PRAGMA query_only = ON")
