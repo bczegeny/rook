@@ -3392,8 +3392,13 @@ def _load_webp(path, bounds, scale):
     pic.total = total / 1000 or None
 
     def decode():
-        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)  # The decoder yields to Rook and the game.
         try:
+            try:
+                tid = threading.get_native_id()
+                if os.getpriority(os.PRIO_PROCESS, tid) < 10:
+                    os.setpriority(os.PRIO_PROCESS, tid, 10)  # The decoder yields to Rook and the game.
+            except OSError:
+                pass  # Keep decoding if the system denies access to thread priorities.
             for frame in rest:
                 if pic.closed:
                     break
@@ -3403,7 +3408,11 @@ def _load_webp(path, bounds, scale):
         finally:
             rest.close()
             pic.done = True
-    threading.Thread(target=decode, daemon=True).start()
+    try:
+        threading.Thread(target=decode, daemon=True).start()
+    except RuntimeError:
+        rest.close()
+        raise
     return box, media, pic
 
 
@@ -3751,6 +3760,8 @@ def _check_viewer():
     first, and pauses and seeks; a clip plays while it decodes; a new show replaces the open one; a hand close during
     a load keeps the newer show, and Rook's own close drops it; the hover controls fit the media."""
     import tempfile
+    from unittest.mock import patch
+
     # A 2x2 WebP of four frames, black, white, black, white, for 40, 80, 120 and 260 ms.
     webp = bytes.fromhex(
         "52494646e400000057454250565038580a00000002000000010000010000414e494d06000000ffffffff0000414e4d4626000000000000"
@@ -3762,11 +3773,16 @@ def _check_viewer():
         clip = os.path.join(tmp, "clip.webp")
         with open(clip, "wb") as f:
             f.write(webp)
-        _, _, pic = _load_media(clip, (0, 0, 1920, 1080), 1.0)
-        deadline = time.monotonic() + 5
-        while not pic.done and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert pic.done and [round(d, 3) for _, d in pic.frames] == [0.04, 0.08, 0.12, 0.26], pic.frames
+
+        def load_animation():
+            _, _, pic = _load_media(clip, (0, 0, 1920, 1080), 1.0)
+            deadline = time.monotonic() + 5
+            while not pic.done and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert pic.done and [round(d, 3) for _, d in pic.frames] == [0.04, 0.08, 0.12, 0.26], pic.frames
+            return pic
+
+        pic = load_animation()
         assert pic.total == 0.5 and abs(pic.length - 0.5) < 1e-9, (pic.total, pic.length)
         assert [pic.frame(t)[1] for t in (0.01, 0.05, 0.13, 0.3, 0.52, 0.56)] == [0, 1, 2, 3, 0, 1]
         pic.pause(0.13)
@@ -3776,6 +3792,11 @@ def _check_viewer():
         pic.seek(0.05, 6.0)
         assert pic.frame(6.0)[1] == 1
         pic.close()
+        with patch.object(os, "getpriority", return_value=0), patch.object(
+            os, "setpriority", side_effect=PermissionError
+        ) as denied:
+            load_animation().close()
+            denied.assert_called_once()
         # While the decoder is behind, the clip holds its newest frame and then goes on from there, never skipping.
         live = _Picture([("a", 0.1)], (2, 2), "animation", done=False)
         assert live.frame(0.5) == ("a", 0)
