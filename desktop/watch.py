@@ -1183,10 +1183,12 @@ class Watcher:
         woke = entry.get("spawned") and not own_user and (ordinal(run) or 0) not in entry.get("runs", [])
         # While a told turn end of an earlier run still holds work, a run that is not one of Rook's is T3's own wake
         # run, with a user message or not, so it uses up no send. A send whose run number is unknown still owns it.
-        holding = (entry.get("held") and (ordinal(run) or 0) >= entry["since"]
-                   or any(q[:2] == key and q[2].endswith(":held")
-                          and (ordinal(q[2].removesuffix(":held")) or 0) < (ordinal(run) or 0) for q in self.queued))
-        holding = holding and len(ours) >= entry.get("sends", 0)
+        held_queued = {n for q in self.queued if q[:2] == key and q[2].endswith(":held")
+                       and (n := ordinal(q[2].removesuffix(":held"))) is not None and n < (ordinal(run) or 0)}
+        # A queued held turn end of a run not yet covered uses up one send when it is heard, as a run of Rook's does.
+        covered = set(ours) | {n for n in held_queued if n >= entry["since"] and n not in entry.get("wakes", [])}
+        holding = ((entry.get("held") and (ordinal(run) or 0) >= entry["since"] or held_queued)
+                   and len(covered) >= entry.get("sends", 0))
         if ((woke or holding and (ordinal(run) or 0) not in entry.get("runs", [])) and state in OUTCOMES
                 and state != "needs" and (number := ordinal(run)) is not None):
             entry["wakes"] = sorted(set(entry.get("wakes", [])) | {number})[-10:]
@@ -3516,6 +3518,26 @@ def _check():
             assert len(await poll("completed", 141, sent)) == 1
             deliver()
             assert key not in watcher.entries, watcher.entries.get(key)
+            # A watch whose run number is unknown, with its held turn end still on its way when the wake run's
+            # finish is seen, and a second send before both are heard: the wake run uses up no send, so the second
+            # send's finish is told (round 3).
+            watcher.add(tid, machine="host-a", title="Helper")
+            sent = [(170, "user", "Go."), (170, "assistant", "Helper out.")]  # Not a milestone, if those are on.
+            assert await poll("running", 170, sent, task, active=170) == []
+            assert len(await poll("waiting", 170, sent, task)) == 1
+            first = list(told)
+            sent += [(171, "user", "Delegated task a1 reached a terminal state."), (171, "assistant", "For Rook: Merged.")]
+            assert len(await poll("completed", 171, sent)) == 1
+            first += told
+            watcher.add(tid, machine="host-a", title="Helper", since=172, delivery="started")
+            for _, done in first:
+                done()
+            assert key in watcher.entries
+            sent += [(172, "user", "Next."), (172, "assistant", "For Rook: Next is done.")]
+            news = await poll("completed", 172, sent)
+            assert len(news) == 1 and "Next is done." in news[0], news
+            deliver()
+            assert key not in watcher.entries
             # A look with no latest run while a run of Rook's is known never fails (round 2, blocker 3).
             watcher.add(tid, machine="host-a", title="Helper", since=150, delivery="started")
             watcher.entries[key]["since"] = 149
