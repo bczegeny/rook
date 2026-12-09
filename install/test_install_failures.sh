@@ -28,7 +28,7 @@ if [ -n "${ROOK_INSTALL_TEST_ROOT:-}" ]; then
 else
   TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/rook-fail-test-XXXXXX")"
 fi
-trap 'rm -rf -- "$TEST_ROOT"' EXIT
+trap '[ -z "${ROOK40:-}" ] || kill "$ROOK40" 2>/dev/null || true; rm -rf -- "$TEST_ROOT"' EXIT
 
 FAKE_BIN="$TEST_ROOT/fake-bin"
 mkdir -p "$FAKE_BIN"
@@ -1809,15 +1809,20 @@ LIVE40="$SB40/.local/share/rook/live"
 # runs no Rook, so a stand-in answers as a running one does: a probe Python that passes, the restart grant, and ready.
 mkdir -p "$SB40/run" && chmod 700 "$SB40/run"
 printf '#!/bin/sh\nexit 0\n' >"$SB40/probe-ok" && chmod +x "$SB40/probe-ok"
-"$REAL_PY3" - "$SB40" <<'PY' &
+"$REAL_PY3" - "$SB40" <<'PY' >"$TEST_ROOT/rook40.log" 2>&1 &
 import json, socket, subprocess, sys
 from pathlib import Path
 sb = Path(sys.argv[1])
 sock = socket.socket(socket.AF_UNIX)
 sock.bind(str(sb / "run/rook.sock"))
 sock.listen()
+sock.settimeout(120)  # Never outlives the suite: a stand-in left behind exits on its own.
 while True:
-    conn, _ = sock.accept()
+    try:
+        conn, _ = sock.accept()
+    except TimeoutError:
+        sys.exit(0)
+    conn.settimeout(None)
     with conn:
         data = b""
         while chunk := conn.recv(65536):
@@ -1838,12 +1843,15 @@ while True:
         conn.sendall(json.dumps(answer).encode())
 PY
 ROOK40=$!
-for _ in $(seq 50); do [ -S "$SB40/run/rook.sock" ] && break; sleep 0.1; done
+for _ in $(seq 50); do [ -S "$SB40/run/rook.sock" ] && break; kill -0 "$ROOK40" 2>/dev/null || break; sleep 0.1; done
+[ -S "$SB40/run/rook.sock" ] || fail "40 the stand-in Rook did not open its socket: $(cat "$TEST_ROOT/rook40.log")"
 set +e
 OUT40B="$(relay40 "$SB40" "" "$PUB40" 2>&1)"
 RC40B=$?
 set -e
-kill "$ROOK40" 2>/dev/null; wait "$ROOK40" 2>/dev/null || true
+kill "$ROOK40" 2>/dev/null || true
+wait "$ROOK40" 2>/dev/null || true
+ROOK40=""
 [ "$RC40B" -eq 0 ] || fail "40 update after a dead origin failed: $OUT40B"
 printf '%s\n' "$OUT40B" | grep -qF "Rook's source folder $TEST_ROOT/gone40 is gone, so Rook now updates from $PUB40." \
   || fail "40 update did not say it repointed origin: $OUT40B"
