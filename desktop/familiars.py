@@ -3189,8 +3189,9 @@ def fold(flock, rows, now, k):
             continue
         x, y, _, size, _ = b.last
         kb = k
-        if st is CRESCENT:  # Each planet forms as the unfurling line reaches it (see _trace_rows).
-            kb = smooth((0.64 * ease_out(k) - abs(arc_u(b.theta) - 0.5)) / 0.14)  # Whole at the ends too by k 1.
+        if st is CRESCENT:  # Each planet forms once the unfurling line has reached it (see _trace_rows), over nearly
+            # half the open, so it condenses and thins over many frames, never in two. Whole at the ends too by k 1.
+            kb = smooth((k - 1.1 * abs(arc_u(b.theta) - 0.5)) / 0.45)
         elif st is ORRERY:  # The wave runs out first (see wave_rows); then the planets form, left to right.
             kb = smooth((k - 0.4 - 0.4 * (0.5 + 0.5 * x / st.rx)) / 0.2)
         t = kb * CONDENSE

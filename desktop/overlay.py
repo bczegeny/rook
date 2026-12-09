@@ -273,6 +273,10 @@ GLOW_TAU = 0.1  # Seconds a grain's glow takes at most to change by 1.0, so no g
 # slower change, such as an icon's own fade, is followed exactly: an icon that moves a grain once it is dark still hides it.
 VOICE_FORMED = 0.6  # Past this many seconds into listening or speaking, glow that follows the voice or mic is instant.
 SWITCH_FLY = 0.35  # Seconds each grain's target takes to ease from the old form to the new one, after its delay.
+# The most px a grain strays from its eased way in a flight, peaking early and gone as it arrives. Each grain strays
+# by its curl squared, so most stay close and a few wander out on their own.
+SWITCH_SCATTER = 9.0
+LOOSE_SETTLE = 0.45  # Seconds after the last grain's flight before grains may slip loose (Scene.carry_loose).
 # Particle engine prototype variant: "baseline", "A" (soft HDR + depth), "B" (+ Kawase glow), "C" (+ 3D forms).
 PARTICLE_VARIANT = "C"
 KAWASE_BLOOM_STRENGTH = 0.38
@@ -5158,7 +5162,7 @@ class FlightsState:
         w = 8.75 * scene.cohesion * scene.pace  # The mean of Scene.omega's draw.
         for _ in range(4):
             h = dt / 4
-            self.y_vel += (w * w * (goal - self.y_anchor) - 1.1 * w * self.y_vel) * h
+            self.y_vel += (w * w * (goal - self.y_anchor) - 1.2 * w * self.y_vel) * h
             self.y_anchor += self.y_vel * h
 
     def _stage(self, hovered, away=False):
@@ -6196,6 +6200,8 @@ class Scene:
         if self.form == "render":
             self.render_old, self.prev, self.prev_at, self.form_at = old, "render_old", self.form_at, now
             self.loosen, self.delay_scale = RENDER_LOOSEN, 1.0
+            self.loose_until = [-math.inf] * len(self.x)  # No grain stays loose into the morph (see Scene.step).
+            self.spring_unloose = True
         form["start"] = now - self.render_since
         self.render_form = form
         h = form["size"][1] - 2 * constellation.PAD
@@ -7505,15 +7511,19 @@ class Scene:
         n_oz = len(old_z) if old_z is not None else 0
         n_old = len(old[0]) if old is not None else 0  # A grown swarm's new grains take their own target.
         px, py = self.push
+        scatter = SWITCH_SCATTER / 0.49  # curl is at most 0.7.
         for i in self.idx:
             since = now - start - delay[i] * dscale
             gx, gy, gb = tx[i], ty[i], tb[i]
             gz = tz[i] if i < n_tz else 0.0
             if i < n_old and since < fly:
-                # Eased from the old form's place to the new one's over fly, as _SPRING_COMP does.
+                # Eased from the old form's place to the new one's over fly, as _SPRING_COMP does, each grain straying
+                # a little on its own way (SWITCH_SCATTER). A grain that flies straight does not stray.
                 e = 0.0 if since <= 0.0 else 1.0 - (1.0 - since / fly) ** 3
+                s = scatter * curl[i] * curl[i] * sin(math.pi * e) if gz < 1.5 else 0.0
                 oz = old_z[i] if i < n_oz else 0.0
-                gx, gy = old[0][i] + (gx - old[0][i]) * e, old[1][i] + (gy - old[1][i]) * e
+                gx = old[0][i] + (gx - old[0][i]) * e + s * cos(i * 2.39996)
+                gy = old[1][i] + (gy - old[1][i]) * e + s * sin(i * 2.39996)
                 gb, gz = old[2][i] + (gb - old[2][i]) * e, oz + (gz - oz) * e
             depth[i] = min(gb, depth[i] + g_step) if gb > depth[i] else max(gb, depth[i] - g_step)
             z[i] += (gz - z[i]) * z_glide
@@ -7524,8 +7534,8 @@ class Scene:
             jx, jy = jitter * sin(p), jitter * cos(p * 2)
             for _ in range(steps):
                 dx, dy = gx - x[i], gy - y[i]
-                ax = k * dx - 1.1 * w * vx[i]
-                ay = k * dy - 1.1 * w * vy[i]
+                ax = k * dx - 1.2 * w * vx[i]
+                ay = k * dy - 1.2 * w * vy[i]
                 if bend:
                     # Pulled along a slight curve, like filings drawn to a magnet.
                     ax -= bend * dy
@@ -7569,9 +7579,11 @@ class Scene:
         self.vignette = tuple(a + (b - a) * k for a, b in zip(self.vignette, goal))
 
     def carry_loose(self, now, dt):
-        """A few percent of grains are always slipping loose and drifting back, once a form has settled.
-        Never in the resting loop, which repeats exactly."""
-        if self.home or self.loosen > 0.05:
+        """A few percent of grains are always slipping loose and drifting back, once a form has settled: never while
+        grains still fly to it, where a weak spring would leave one behind. Never in the resting loop, which repeats
+        exactly."""
+        flown = self.form_at + 0.3 * self.delay_scale + self._switch_fly() + LOOSE_SETTLE  # The longest delay is 0.3.
+        if self.home or self.loosen > 0.05 or now < flown:
             return
         self.loose_carry += GRAINS * 0.025 * dt
         rng = self.loose_rng
@@ -9605,7 +9617,7 @@ layout(std430, binding = 2) buffer Springs { Spring grain[]; };
 layout(std430, binding = 3) buffer Rows { float row[]; };  // Instance rows for _DUST_VERT, 11 floats each.
 layout(std430, binding = 4) buffer Kicks { vec4 kick[]; };  // instance, dvx, dvy, loose until
 layout(std430, binding = 5) buffer Targets { vec4 target[]; };  // x, y, glow, straight per grain; then the old form's
-uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau, fly;
+uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau, fly, scatter;
 uniform vec2 push;  // Scene.push: an acceleration every grain feels, as the companion stage's glide carries the presence.
 uniform int steps, count, kicks, rest_every, has_old, unloose;
 // Scene._move: each grain's spring pulls it to its target, after its own delay (the old form's target until then),
@@ -9619,13 +9631,15 @@ void main() {
         if (uint(kick[j].x) == i) { g.pos.zw += kick[j].yz; g.more.z = kick[j].w; }
     float since = now_t - start_t - g.more.x * dscale;
     vec4 goal = target[i];
-    if (has_old == 1 && since < fly) {  // Eased from the old form's place to the new one's over fly (Scene._move).
-        float t = 1.0 - since / fly;
+    if (has_old == 1 && since < fly) {  // Eased from the old form's place to the new one's over fly (Scene._move),
+        float t = 1.0 - since / fly;    // each grain straying a little on its own way (SWITCH_SCATTER).
         float u = since <= 0.0 ? 0.0 : 1.0 - t * t * t;
+        float s = goal.w < 1.5 ? scatter * g.more.y * g.more.y * sin(3.14159265 * u) : 0.0;
         vec4 was = target[uint(count) + i];
         if (any(isnan(was)) || any(isinf(was))) was = goal;
         float w = was.w < 1.5 && goal.w < 1.5 ? mix(was.w, goal.w, u) : u < 1.0 ? was.w : goal.w;  // Depth, or straight.
         goal = vec4(mix(was.xyz, goal.xyz, u), w);
+        goal.xy += s * vec2(cos(g.more.w * 2.39996), sin(g.more.w * 2.39996));
     }
     float w = g.spring.x * cohesion * pace;
     float k = w * w * (g.more.z > now_t ? 0.03 : 1.0);
@@ -9634,7 +9648,7 @@ void main() {
     vec2 jit = jitter * vec2(sin(now_t * g.spring.y + g.spring.z), cos(2.0 * now_t * g.spring.y + g.spring.w));
     for (int n = 0; n < steps; n++) {
         vec2 d = goal.xy - g.pos.xy;
-        vec2 a = k * d - 1.1 * w * g.pos.zw + bend * vec2(-d.y, d.x) + jit + push;
+        vec2 a = k * d - 1.2 * w * g.pos.zw + bend * vec2(-d.y, d.x) + jit + push;
         g.pos.zw += a * dt;
         g.pos.xy += g.pos.zw * dt;
     }
@@ -10448,7 +10462,7 @@ class _DustGL:
                       cohesion=float(cohesion), jitter=float(jitter), extra=float(extra), kicks=len(kicks),
                       start_t=float(start - epoch), dscale=float(dscale), has_old=1 if old else 0,
                       unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])), glow_tau=float(glow_tau),
-                      fly=float(fly))
+                      fly=float(fly), scatter=SWITCH_SCATTER / 0.49)
             gl.DispatchCompute((count + 63) // 64, 1, 1)
             gl.MemoryBarrier(0xFFFFFFFF)
         scene.spring_steps.clear()
