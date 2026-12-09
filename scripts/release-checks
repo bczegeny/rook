@@ -13,8 +13,8 @@
 # seconds (default 90). A run over the budget fails: prune or speed up slow checks before adding more.
 # A pure check (run_pure) depends only on the tree and its Python. Its pass is kept in a cache, keyed by the tree hash
 # of this checkout as it is on disk, the check's name and arguments, and the Python. A rerun on the same tree prints
-# "cached". A failure is never kept. --no-cache runs every check. A copy with no .git gets no cache. A release from dev
-# to main runs with --no-cache.
+# "cached". A failure is never kept. --no-cache runs every check. A copy with no .git gets no cache. A merge into main
+# runs with --no-cache.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 
