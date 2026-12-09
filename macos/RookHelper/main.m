@@ -441,6 +441,12 @@ static const double kFollowSettle = 0.6;
 static const double kFollowRest = 2.5;
 // A check once a second catches a move no app switch reports, as Linux's _check_focus does once a second.
 static const double kFollowCheck = 1.0;
+// The last-answer panel, with the Linux panel's numbers (TERM_W, TERM_SHARE, TERM_MARGIN in desktop/overlay.py). The
+// page draws it from kAnswerTop down, where the captions start, so the open window grows to hold it.
+static const CGFloat kAnswerTop = 228.0;
+static const CGFloat kAnswerWidth = 900.0;
+static const CGFloat kAnswerShare = 0.7;
+static const CGFloat kAnswerMargin = 16.0;
 
 // An app's visible normal-layer windows, front to back, so the first is its front window. An invisible or tiny
 // helper window is skipped. Rook's panel floats above layer 0, so it never matches.
@@ -463,10 +469,11 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 }
 
 @interface PresencePanel : NSPanel
+@property (nonatomic, assign) BOOL takesKeys;  // Only while the answer panel is open, for copying and Escape.
 @end
 
 @implementation PresencePanel
-- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeKeyWindow { return self.takesKeys; }
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
@@ -484,7 +491,6 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, copy) NSString *urlString;
 @property (nonatomic, assign) CGFloat width;
 @property (nonatomic, assign) CGFloat height;
-@property (nonatomic, assign) CGFloat closedHeight;
 @property (nonatomic, assign) BOOL enableKeys;
 @property (nonatomic, copy) NSString *talkKeys;
 @property (nonatomic, strong) NSNumber *smokeSeconds;
@@ -498,7 +504,7 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, strong) NSNumber *allowedPort;
 @property (nonatomic, assign) BOOL atRest;
 @property (nonatomic, assign) BOOL panelOpen;
-@property (nonatomic, assign) BOOL hasAnswers;
+@property (nonatomic, copy) NSArray<NSValue *> *hitRects;  // Where the page takes the pointer, in page points.
 @property (nonatomic, strong) NSTimer *followTimer;
 @property (nonatomic, strong) NSScreen *followTarget;
 @end
@@ -517,7 +523,6 @@ static BOOL isLoopbackURL(NSURL *url) {
     (void)notification;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
-    self.closedHeight = self.height;
     NSRect frame = [self panelFrameOn:NSScreen.mainScreen];
 
     PresencePanel *panel = [[PresencePanel alloc]
@@ -568,7 +573,7 @@ static BOOL isLoopbackURL(NSURL *url) {
         (void)timer;
         [weakFollower followActiveScreen];
     }];
-    // Toggle click-through only when the cursor enters the swarm hit box (or while the answer panel is open).
+    // Take the pointer only over the boxes the page reports, so the rest of the screen stays clickable.
     [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
         [weakFollower updateMouseHitTest];
@@ -598,31 +603,30 @@ static BOOL isLoopbackURL(NSURL *url) {
 - (NSRect)panelFrameOn:(NSScreen *)screen {
     NSRect screenFrame = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
     NSRect fullFrame = screen ? screen.frame : screenFrame;
-    CGFloat targetH = self.panelOpen ? MAX(self.closedHeight, 640.0) : self.closedHeight;
-    if (screenFrame.size.height > 48.0 && targetH > screenFrame.size.height - 48.0) {
-        targetH = screenFrame.size.height - 48.0;
+    CGFloat w = self.width, h = self.height;
+    if (self.panelOpen) {  // Room for the answer panel: 900 wide at most, 70% of the screen high, 16 inside it.
+        w = MAX(w, MIN(kAnswerWidth + 2 * kAnswerMargin, screenFrame.size.width));
+        CGFloat cap = MIN(kAnswerShare * screenFrame.size.height, screenFrame.size.height - 2 * kAnswerMargin);
+        h = MAX(h, MIN(kAnswerTop + cap + kAnswerMargin, screenFrame.size.height - 24));
     }
-    self.height = targetH;
-    return NSMakeRect(round(NSMidX(fullFrame) - self.width / 2), round(NSMaxY(screenFrame) - targetH - 24),
-                      self.width, targetH);
+    return NSMakeRect(round(NSMidX(fullFrame) - w / 2), round(NSMaxY(screenFrame) - h - 24), w, h);
 }
 
+// The panel stays click-through except over the boxes the page reports: the swarm while there is an answer, the
+// captions while they open it, and the open answer panel. A press that started on the page keeps the pointer.
 - (void)updateMouseHitTest {
     if (!self.panel) return;
-    if (self.smokeSeconds != nil || !self.hasAnswers) {
-        if (!self.panel.ignoresMouseEvents) self.panel.ignoresMouseEvents = YES;
-        return;
+    BOOL take = NO;
+    if (self.smokeSeconds == nil) {
+        NSRect pf = self.panel.frame;
+        NSPoint at = NSEvent.mouseLocation;
+        NSPoint page = NSMakePoint(at.x - NSMinX(pf), NSMaxY(pf) - at.y);  // The page measures down from its top.
+        for (NSValue *rect in self.hitRects) {
+            if (NSPointInRect(page, rect.rectValue)) take = YES;
+        }
+        if (!take && !self.panel.ignoresMouseEvents && NSEvent.pressedMouseButtons != 0) take = YES;
     }
-    if (self.panelOpen) {
-        if (self.panel.ignoresMouseEvents) self.panel.ignoresMouseEvents = NO;
-        return;
-    }
-    NSRect pf = self.panel.frame;
-    NSRect swarmBox = NSMakeRect(NSMidX(pf) - 90.0, NSMaxY(pf) - 200.0, 180.0, 180.0);
-    BOOL inSwarm = NSPointInRect(NSEvent.mouseLocation, swarmBox);
-    if (self.panel.ignoresMouseEvents == inSwarm) {
-        self.panel.ignoresMouseEvents = !inSwarm;
-    }
+    if (self.panel.ignoresMouseEvents == take) self.panel.ignoresMouseEvents = !take;
 }
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
@@ -632,11 +636,27 @@ static BOOL isLoopbackURL(NSURL *url) {
     NSString *action = [body[@"action"] isKindOfClass:[NSString class]] ? body[@"action"] : @"";
     if ([action isEqualToString:@"panel_state"]) {
         BOOL nextOpen = [body[@"open"] respondsToSelector:@selector(boolValue)] && [body[@"open"] boolValue];
-        BOOL nextHas = [body[@"hasAnswers"] respondsToSelector:@selector(boolValue)] && [body[@"hasAnswers"] boolValue];
-        BOOL openChanged = (nextOpen != self.panelOpen);
-        self.panelOpen = nextOpen;
-        self.hasAnswers = nextHas;
-        if (openChanged && self.panel) {
+        NSMutableArray<NSValue *> *rects = [NSMutableArray array];
+        for (id hit in [body[@"hits"] isKindOfClass:[NSArray class]] ? body[@"hits"] : @[]) {
+            if (![hit isKindOfClass:[NSArray class]] || [hit count] != 4) continue;
+            CGFloat v[4];
+            BOOL ok = YES;
+            for (NSUInteger k = 0; k < 4; k++) {
+                id n = hit[k];
+                ok = ok && [n isKindOfClass:[NSNumber class]];
+                v[k] = ok ? [n doubleValue] : 0;
+            }
+            if (ok) [rects addObject:[NSValue valueWithRect:NSMakeRect(v[0], v[1], v[2], v[3])]];
+        }
+        self.hitRects = rects;
+        if (nextOpen != self.panelOpen && self.panel) {
+            self.panelOpen = nextOpen;
+            self.panel.takesKeys = nextOpen;
+            if (!nextOpen && self.panel.isKeyWindow) {
+                // Hand the keyboard back to the app the owner was in: a panel ordered out gives up key.
+                [self.panel orderOut:nil];
+                [self.panel orderFrontRegardless];
+            }
             NSScreen *scr = self.panel.screen ?: NSScreen.mainScreen;
             [self.panel setFrame:[self panelFrameOn:scr] display:YES];
         }
