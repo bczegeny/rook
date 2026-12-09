@@ -18650,7 +18650,7 @@ def check_desktop():
             c_st, sent_st = _make_companion()
             st_rows = []
             c_st.log = lambda event, **fields: st_rows.append((event, fields))
-            saved_st = (RECORDING_STALL_SECONDS, RECORDING_GRACE_SECONDS)
+            saved_st = (RECORDING_STALL_SECONDS, RECORDING_GRACE_SECONDS, TRANSCRIBE_STALL_SECONDS)
             globals().update(RECORDING_STALL_SECONDS=0.5, RECORDING_GRACE_SECONDS=1)
             hang_gate = threading.Event()
             watchdog = asyncio.create_task(c_st.watch_stuck())
@@ -18679,6 +18679,21 @@ def check_desktop():
                 assert stuck_task.cancelled() and not c_st.recording and c_st.capture_finished.is_set(), st_rows
                 assert "no_end" in [f["why"] for ev, f in st_rows if ev == "recording_stuck"], st_rows
                 assert len(sent_st) == 1, "a cancelled recording sends nothing"
+                # 2b. A transcription that hangs well inside the length limit: TRANSCRIBE_STALL_SECONDS cancels it.
+                c_st.recording_seconds = lambda: 600
+                globals().update(TRANSCRIBE_STALL_SECONDS=1)
+                rel_st = asyncio.Event()
+                c_st.recording_task = asyncio.create_task(c_st.record(rel_st))
+                await asyncio.sleep(0.05)
+                rel_st.set()
+                hung_at = time.monotonic()
+                stuck_task = c_st.recording_task
+                while not stuck_task.done() and time.monotonic() - hung_at < 5:
+                    await asyncio.sleep(0.05)
+                assert stuck_task.cancelled() and c_st.transcribing_since is None and c_st.capture_finished.is_set(), st_rows
+                assert "transcribe_stall" in [f["why"] for ev, f in st_rows if ev == "recording_stuck"], st_rows
+                assert len(sent_st) == 1, "a cancelled transcription sends nothing"
+                globals().update(TRANSCRIBE_STALL_SECONDS=saved_st[2])
                 # 3. Its cleanup hangs too, as a microphone that will not stop: 5 s later the talk key is free, and the
                 # stale cleanup, when it ends, leaves the newer recording's state alone.
                 stop_gate = threading.Event()
@@ -18731,7 +18746,8 @@ def check_desktop():
             finally:
                 hang_gate.set()
                 watchdog.cancel()
-                globals().update(RECORDING_STALL_SECONDS=saved_st[0], RECORDING_GRACE_SECONDS=saved_st[1])
+                globals().update(RECORDING_STALL_SECONDS=saved_st[0], RECORDING_GRACE_SECONDS=saved_st[1],
+                                 TRANSCRIBE_STALL_SECONDS=saved_st[2])
 
             # listen_after() with game window focused skips media_audible() and calls game.screenshots() on speech.
             c_la, sent_la = _make_companion(game=fake_game)
