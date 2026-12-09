@@ -6,6 +6,7 @@
 (() => {
   const params = new URLSearchParams(location.search);
   const pack = (params.get("pack") || "").replace(/[^a-z0-9_-]/gi, "");
+  const ANSWER_HISTORY = 10;
   const state = {
     rook: "ready",
     dark: false,
@@ -19,6 +20,346 @@
     ready: false,
   };
   let presence = null;
+  // The last-answer panel, as the Linux overlay keeps it (desktop/overlay.py: _set_answer, _open_answer, _md_blocks,
+  // _terminal_paragraphs). answers holds the last ANSWER_HISTORY written answers, oldest first; answer is the one the
+  // panel shows, at answerAt. RookHelper takes the pointer only over the boxes in hits, so the rest stays click-through.
+  let answers = [];
+  let answer = "";
+  let answerAt = 0;
+  let panelOpen = false;
+  let shownText = null;
+  let details = "";  // This turn's written answer: while it is set, a click on the captions opens the panel.
+  let detailsReplayed = false;
+  let overlayState = "";
+  let hoverLoop = false;
+  let hoverCaption = false;
+  let closing = 0;
+  let lastHits = "";
+
+  function postNative(payload) {
+    try {
+      const handler = window.webkit?.messageHandlers?.rookPanel;
+      if (handler) {
+        handler.postMessage(payload);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  // Tell RookHelper whether the panel is open (it sizes the window for it) and where the page takes the pointer: the
+  // swarm while there is an answer, the open panel, and the captions while they can open one, as Linux's _input_rects.
+  function reportHits() {
+    const box = (el, grow = [0, 0, 0, 0]) => {
+      const r = el.getBoundingClientRect();
+      return [r.left - grow[0], r.top - grow[1], r.width + grow[0] + grow[2], r.height + grow[1] + grow[3]].map(Math.round);
+    };
+    const hits = [];
+    document.getElementById("swarm-hit").hidden = !answer;
+    if (answer) hits.push(box(document.getElementById("swarm-hit")));
+    if (panelOpen) hits.push(box(document.getElementById("answer-panel")));
+    else if (captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
+    const key = JSON.stringify([panelOpen, hits]);
+    if (key === lastHits) return;
+    lastHits = key;
+    postNative({ action: "panel_state", open: panelOpen, hits });
+  }
+
+  function captionOpens() {
+    return Boolean(details.trim() && answer && !panelOpen && captions.length);
+  }
+
+  function safeUrl(raw) {
+    try {
+      const parsed = new URL(raw);
+      return (parsed.protocol === "http:" || parsed.protocol === "https:") ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function node(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  // Inline markdown as nodes, as _md_inline sets it: escapes, code and links are set aside first, so emphasis never
+  // reaches inside them. A bare address shows without its scheme and "www.".
+  function inline(parent, raw) {
+    const kept = [];
+    const keep = (made) => `\0${kept.push(made) - 1}\0`;
+    const link = (url, kids) => {
+      const href = safeUrl(url);
+      const a = node("span", "link");
+      if (href) a.dataset.url = href;
+      a.append(...kids);
+      return a;
+    };
+    const expand = (s) => s.split(/\0(\d+)\0/).flatMap((part, k) => (k % 2 ? kept[Number(part)].flatMap(
+      (x) => (typeof x === "string" ? expand(x) : [x])) : part ? [part] : []));
+    let text = raw.replace(/\\([\\`*_{}[\]()#+\-.!|>])/g, (_, c) => keep([c]));
+    text = text.replace(/`([^`\n]+)`/g, (_, c) => keep([node("span", "inline-code", c)]));
+    text = text.replace(/\[([^\]\n]+)\]\(\s*<?([^)\s>]*)>?(?:\s+"[^"]*")?\s*\)/g,
+                        (_, label, url) => keep([link(url, emphasis(label))]));
+    text = text.replace(/<?(https?:\/\/(?:www\.)?([^\s<>()]*[^\s<>().,;:!?'"]))>?/g,
+                        (_, url, shown) => keep([link(url, [shown])]));
+    function emphasis(s) {
+      const BOLD = /\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*|(?<!\w)__(?=\S)([\s\S]+?)(?<=\S)__(?!\w)/;
+      const ITALIC = /(?<![\w*])\*(?=[^\s*])([\s\S]+?)(?<=[^\s*])\*(?![\w*])|(?<!\w)_(?=[^\s_])([\s\S]+?)(?<=[^\s_])_(?!\w)/;
+      const split = (str, re, tag, inner) => {
+        const out = [];
+        let m;
+        while ((m = re.exec(str))) {
+          out.push(...inner(str.slice(0, m.index)));
+          const el = document.createElement(tag);
+          el.append(...inner(m[1] ?? m[2]));
+          out.push(el);
+          str = str.slice(m.index + m[0].length);
+        }
+        return [...out, ...inner(str)];
+      };
+      return split(s, BOLD, "strong", (b) => split(b, ITALIC, "i", expand));
+    }
+    parent.append(...emphasis(text));
+  }
+
+  // A code block's text for the clipboard, as _code_copy_text: no "$ " prompts and no trailing blank lines.
+  const codeCopyText = (raw) => raw.split("\n").map((l) => (l.startsWith("$ ") ? l.slice(2) : l)).join("\n")
+    .replace(/^\n+|\n+$/g, "");
+
+  // The written answer as terminal paragraphs, block for block as _md_blocks and _terminal_paragraphs make them.
+  function renderAnswer(container, text) {
+    const BULLET = /^( *)[-*+] +(.*)$/, NUMBER = /^( *)(\d{1,3})[.)] +(.*)$/, HEADING = /^(#{1,6}) +(.*?)[ #]*$/;
+    const RULE = /^ {0,3}([-*_])( *\1){2,} *$/, ROW = /^ *\|.*\| *$/;
+    const lines = text.replace(/\0/g, "").replace(/\t/g, "    ").split(/\r\n|\r|\n/);
+    const out = [];
+    let para = [];
+    const flush = () => {
+      if (!para.length) return;
+      const p = node("p", "para");
+      inline(p, para.join("\n"));
+      out.push(p);
+      para = [];
+    };
+    for (let i = 0; i < lines.length;) {
+      const line = lines[i].trimEnd();
+      const stripped = line.trim();
+      i++;
+      let m;
+      if (!stripped) {
+        flush();
+      } else if (stripped.startsWith("```")) {
+        flush();
+        const lang = stripped.slice(3).trim();
+        const code = [];
+        while (i < lines.length && !lines[i].trim().startsWith("```")) code.push(lines[i++].trimEnd());
+        i++;
+        if (!code.length) continue;
+        const block = node("div", "code");
+        const head = block.appendChild(node("div", "code-head", lang || "code"));
+        const copy = node("button", "term", "copy");
+        copy.type = "button";
+        copy.dataset.copy = codeCopyText(code.join("\n"));
+        head.prepend(copy);
+        block.append(code.join("\n") || " ");
+        out.push(block);
+      } else if (RULE.test(line)) {
+        flush();
+        out.push(node("div", "rule"));
+      } else if ((m = HEADING.exec(stripped))) {
+        flush();
+        const h = node("div", "heading");
+        h.append(node("span", "hashes", `${"#".repeat(Math.min(3, m[1].length))} `));
+        inline(h, m[2]);
+        out.push(h);
+      } else if (ROW.test(line) && i < lines.length && lines[i].includes("-") && lines[i].includes("|")
+                 && /^[|:\- ]+$/.test(lines[i].trim())) {
+        flush();
+        const rows = [line];
+        i++;
+        while (i < lines.length && ROW.test(lines[i])) rows.push(lines[i++]);
+        out.push(table(rows.map((r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim()))));
+      } else if ((m = BULLET.exec(line) || NUMBER.exec(line))) {
+        flush();
+        const body = [m[m.length - 1]];
+        while (i < lines.length && lines[i].startsWith("  ") && lines[i].trim()
+               && !(BULLET.test(lines[i]) || NUMBER.test(lines[i]))) body.push(lines[i++].trim());
+        const depth = m[1].length >= 2 ? 1 : 0;
+        const marker = m.length === 3 ? (depth ? "◦" : "•") : `${m[2]}.`;
+        const item = node("div", "item");
+        item.style.setProperty("--depth", depth);
+        item.style.setProperty("--hang", `${marker.length + 1}ch`);
+        item.append(node("span", "marker", marker), " ");
+        inline(item, body.join(" "));
+        out.push(item);
+      } else {
+        para.push(stripped.startsWith(">") ? stripped.replace(/^[> ]+/, "") : stripped);
+      }
+    }
+    flush();
+    if (out[0]?.className === "para") {
+      out[0].className = "lead";  // The first paragraph is the spoken one.
+      out.splice(1, 0, node("div", "rule"));
+    }
+    container.replaceChildren(...out);
+  }
+
+  // A table as monospace lines, its columns padded to line up, with a rule under the header, as _table_lines.
+  function table(rows) {
+    const cells = rows.map((row) => row.map((cell) => {
+      const span = document.createElement("span");
+      inline(span, cell);
+      return span;
+    }));
+    const columns = Math.max(...cells.map((row) => row.length));
+    const widths = [...Array(columns)].map((_, c) => Math.max(...cells.map((row) => row[c]?.textContent.length ?? 0)));
+    const el = node("div", "table");
+    cells.forEach((row, r) => {
+      const line = node("span", r ? "" : "thead");
+      widths.forEach((w, c) => {
+        const cell = row[c] ?? document.createElement("span");
+        line.append(...(c ? ["   "] : []), cell, " ".repeat(c < columns - 1 ? w - cell.textContent.length : 0));
+      });
+      el.append(line, "\n");
+      if (!r) el.append(node("span", "table-rule", widths.map((w) => "─".repeat(w)).join("   ")), "\n");
+    });
+    el.lastChild.remove();
+    return el;
+  }
+
+  // The header's position, as "3 / 10" counted from the oldest, and the arrows, each dimmed at its end.
+  function showHistory() {
+    const count = answers.length;
+    document.getElementById("answer-count").textContent = `${count ? answerAt + 1 : 0} / ${count}`;
+    document.getElementById("answer-prev").disabled = answerAt <= 0;
+    document.getElementById("answer-next").disabled = answerAt >= count - 1;
+  }
+
+  function showAnswer(keepScroll = false) {
+    const body = document.getElementById("answer-body");
+    const top = keepScroll ? body.scrollTop : 0;
+    renderAnswer(body, answer);
+    shownText = answer;
+    body.scrollTop = top;
+    reportHits();
+  }
+
+  // A new written answer becomes the newest. A closed panel moves to it. An open panel keeps the answer the owner
+  // reads, and its count grows; more of the answer it shows (the same first paragraph) updates in place.
+  function setAnswer(text) {
+    const newest = answers.at(-1) || "";
+    if (text === newest) return;
+    const head = (s) => s.trim().split("\n\n")[0];
+    let same = Boolean(newest) && head(newest) === head(text);
+    const kept = same ? answers.slice(0, -1) : answers.slice(1 - ANSWER_HISTORY);
+    const at = answerAt - (same ? 0 : answers.length - kept.length);
+    answers = [...kept, text];
+    same = same && at === kept.length;
+    if (panelOpen && !same && at >= 0 && at < kept.length) {
+      answerAt = at;
+      showHistory();
+      return;
+    }
+    answer = text;
+    answerAt = answers.length - 1;
+    showHistory();
+    if (panelOpen) showAnswer(same);
+    reportHits();
+  }
+
+  function seedAnswers(list) {
+    const seeded = list.filter((x) => typeof x === "string" && x.trim()).slice(-ANSWER_HISTORY);
+    if (!seeded.length) return;
+    answers = seeded;
+    answer = seeded.at(-1);
+    answerAt = seeded.length - 1;
+    showHistory();
+    reportHits();
+  }
+
+  // The panel opens on the newest answer, fades in over 0.2 s as on Linux, and fades out before RookHelper shrinks
+  // the window back.
+  function openAnswer() {
+    if (!answer || panelOpen) return;
+    if (answerAt !== answers.length - 1) {
+      answer = answers.at(-1);
+      answerAt = answers.length - 1;
+      showHistory();
+    }
+    clearTimeout(closing);
+    panelOpen = true;
+    const panel = document.getElementById("answer-panel");
+    panel.hidden = false;
+    if (shownText !== answer) showAnswer();
+    else document.getElementById("answer-body").scrollTop = 0;
+    requestAnimationFrame(() => panel.classList.add("shown"));
+    setCaptionHover(false);
+    reportHits();
+  }
+
+  function closeAnswer() {
+    if (!panelOpen) return;
+    panelOpen = false;
+    const panel = document.getElementById("answer-panel");
+    panel.classList.remove("shown");
+    closing = setTimeout(() => {
+      panel.hidden = true;
+      reportHits();
+    }, 200);
+    drawLabel();
+  }
+
+  function toggleAnswer() {
+    if (panelOpen) closeAnswer();
+    else openAnswer();
+  }
+
+  function stepHistory(step) {
+    if (answerAt + step >= 0 && answerAt + step < answers.length) {
+      answerAt += step;
+      answer = answers[answerAt];
+      showHistory();
+      showAnswer();
+    }
+  }
+
+  // The written answer rides on the overlay line, as the Linux overlay gets it: one being spoken joins the history
+  // when the speech ends, any other joins at once. A replayed answer is already there. A permission card's details
+  // describe the card, not an answer.
+  function overlayDetails(o) {
+    const previous = overlayState;
+    overlayState = o.state;
+    const brings = overlayState !== "permission" && typeof o.details === "string" && o.details.trim();
+    if (previous === "speaking" && overlayState !== "speaking" && details.trim() && !detailsReplayed && !brings) {
+      setAnswer(details);
+    }
+    if (overlayState !== previous && overlayState === "listening") details = "";
+    if (typeof o.details === "string" && overlayState !== "permission") {
+      details = o.details;
+      detailsReplayed = o.replay === true;
+      if (details.trim() && overlayState !== "speaking" && !detailsReplayed) setAnswer(details);
+    }
+    reportHits();
+  }
+
+  function setCaptionHover(on) {
+    hoverCaption = on && captionOpens();
+    document.body.classList.toggle("caption-hover", hoverCaption);
+  }
+
+  function copyText(text, button, label) {
+    if (!text) return;
+    if (!postNative({ action: "copy_text", text })) navigator.clipboard?.writeText(text).catch(() => {});
+    if (!button) return;
+    button.textContent = "copied";
+    button.classList.add("done");
+    setTimeout(() => {
+      button.textContent = label;
+      button.classList.remove("done");
+    }, 1200);
+  }
 
   function moodAndKind() {
     if (state.card) return ["waiting", null, null];
@@ -36,7 +377,10 @@
 
   function drawLabel() {
     let [text, detail] = ["", ""];
-    if (state.quiet || state.card) {
+    const atRest = ["ready", "hidden", "result", "error"].includes(state.rook) || state.quiet;
+    if (hoverLoop && atRest && answer) {
+      text = "LAST ANSWER";
+    } else if (state.quiet || state.card) {
       // Nothing to show.
     } else if (state.rook === "thinking" && state.activity) {  // Only while thinking, as on Linux.
       text = (state.activity.label || STATE_LABELS.thinking).replace(/\.$/, "");
@@ -207,6 +551,10 @@
     captions = captions.filter((c) => now < c.fadeAt + c.fadeFor);
     frameAt = captions.length ? frameAt : null;
     if (captions.length) requestAnimationFrame(drawCaptions);
+    else {
+      setCaptionHover(false);
+      reportHits();
+    }
   }
 
   function applyCaption(data) {
@@ -226,6 +574,7 @@
       c.voice = c.seconds * (1 - data.seconds_left / Math.max(data.seconds, 0.1));
     }
     if (start && captions.length) requestAnimationFrame(drawCaptions);
+    reportHits();
   }
 
   function captionState(rook) {
@@ -267,11 +616,16 @@
       state.activity = data.kind ? { kind: data.kind, n: ++state.step } : null;
       if (typeof data.level === "number" && presence) presence.setLevel(data.level);
     } else if (kind === "overlay" && data.overlay && typeof data.overlay === "object") {
-      // What the Linux overlay gets, from Rook through RookHelper. The page reads the font and whether a turn is
-      // quiet from it. The state, the activity, the captions and the level come from their own lines, as before.
+      // What the Linux overlay gets, from Rook through RookHelper. The page reads the font, whether a turn is
+      // quiet, the written answer, and the answer history Rook seeds when the page loads.
       const o = data.overlay;
-      if (typeof o.font === "string") document.getElementById("label").dataset.font = state.font = o.font;
+      if (typeof o.font === "string") {
+        document.getElementById("label").dataset.font = state.font = o.font;
+        document.getElementById("read-more").dataset.font = o.font;
+      }
       if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;
+      if (typeof o.state === "string") overlayDetails(o);
+      if (Array.isArray(o.answers)) seedAnswers(o.answers);
     }
     render();
   }
@@ -308,7 +662,62 @@
     }
   }
 
+  function bindAnswerPanel() {
+    const hit = document.getElementById("swarm-hit");
+    const caption = document.getElementById("caption");
+    const body = document.getElementById("answer-body");
+    const copyAll = document.getElementById("answer-copy");
+    hit.addEventListener("click", toggleAnswer);
+    hit.addEventListener("pointerenter", () => { hoverLoop = true; drawLabel(); });
+    hit.addEventListener("pointerleave", () => { hoverLoop = false; drawLabel(); });
+    // The captions sit under the pointer-less body; RookHelper passes the pointer to the page only over their box.
+    caption.style.pointerEvents = "auto";
+    caption.addEventListener("click", () => { if (captionOpens()) toggleAnswer(); });
+    caption.addEventListener("pointerenter", () => setCaptionHover(true));
+    caption.addEventListener("pointerleave", () => setCaptionHover(false));
+    document.getElementById("answer-prev").addEventListener("click", () => stepHistory(-1));
+    document.getElementById("answer-next").addEventListener("click", () => stepHistory(1));
+    document.getElementById("answer-close").addEventListener("click", closeAnswer);
+    // RookHelper resizes the window as the panel opens and closes, which moves the boxes: measure them again.
+    window.addEventListener("resize", () => {
+      lastHits = "";
+      reportHits();
+    });
+    copyAll.addEventListener("click", () => copyText(answer, copyAll, "copy all"));
+    // A click on a link opens it in the default browser, unless the press selected text; a code block's copy control
+    // copies that block.
+    body.addEventListener("click", (e) => {
+      const copy = e.target.closest("button[data-copy]");
+      if (copy) {
+        copyText(copy.dataset.copy, copy, "copy");
+        return;
+      }
+      const url = e.target.closest(".link[data-url]")?.dataset.url;
+      if (url && window.getSelection().isCollapsed && !postNative({ action: "open_url", url })) {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    });
+    // With keyboard focus (after a click in the panel): Cmd+C copies the selection, Cmd+A selects the answer, Escape
+    // closes the panel, and the arrows, Page Up, Page Down, Home, End and Space scroll the page.
+    window.addEventListener("keydown", (e) => {
+      if (!panelOpen) return;
+      const key = e.key.toLowerCase();
+      if (e.key === "Escape") {
+        closeAnswer();
+      } else if (e.metaKey && key === "c" || e.ctrlKey && e.shiftKey && key === "c") {
+        copyText(window.getSelection().toString());
+      } else if (e.metaKey && key === "a") {
+        window.getSelection().selectAllChildren(body);
+      } else {
+        if (document.activeElement !== body && !e.target.closest?.("button")) body.focus({ preventScroll: true });
+        return;
+      }
+      e.preventDefault();
+    });
+  }
+
   async function boot() {
+    bindAnswerPanel();
     const canvas = document.getElementById("dust");
     if (pack && typeof ThemePresence !== "undefined") {
       presence = ThemePresence.phone({ base: `/themes/${pack}/` });
@@ -325,6 +734,8 @@
 
   window.rookPresenceHost = {
     apply,
+    toggleAnswer,
+    stepHistory,
     info() {
       return {
         ready: state.ready,
@@ -333,6 +744,8 @@
         gl: Boolean(presence?.stats?.gl),
         form: presence?.form ? presence.form() : null,
         forms: presence?.forms ? presence.forms().length : 0,
+        answers: answers.length,
+        panelOpen,
       };
     },
   };

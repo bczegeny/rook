@@ -6968,7 +6968,10 @@ class Companion:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         self.scene_at = self.staged = self.staged_item = None  # A new overlay shows no scene.
         self.send_font()  # At start, and after every restart of the overlay.
-        # The last-answer panel's history: the last answers from the log, so they outlive a restart.
+        self.send_answers()
+
+    def _recent_answers(self):
+        """Return the last 10 non-passed written answers from turns.jsonl for the overlay/Mac answer panel."""
         answers = []
         for line in log_tail():
             try:
@@ -6977,8 +6980,15 @@ class Companion:
                 continue
             if isinstance(row, dict) and row.get("event") == "response" and row.get("text") and row.get("spoken") \
                     and not passed(row["spoken"]):
-                answers.append(row["text"])
-        send(self.overlay, {"answers": answers[-10:]})
+                answers.append(speech.shown(row["text"]))
+        return answers[-10:]
+
+    def send_answers(self):
+        answers = self._recent_answers()
+        if self.overlay and self.overlay.returncode is None:
+            send(self.overlay, {"answers": answers})
+        if _desk.IS_MAC and answers:
+            self.to_mac_panel({"event": "overlay", "overlay": {"answers": answers}})
 
     def send_font(self):
         """Tell the overlay which font to show Rook's text in, which dust its light theme draws, and that Rook is dark
@@ -11805,6 +11815,7 @@ class Companion:
                 self.log("talk_keys_refused", reason=event.get("reason"))
             if isinstance(event, dict) and event.get("type") == "ready":
                 self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
+                self.send_answers()
             if isinstance(event, dict) and event.get("type") == "talk_key":
                 self.last_key = time.monotonic()
                 self.save_presence()

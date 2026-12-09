@@ -159,3 +159,314 @@ html, body {
     -webkit-text-stroke: 1.2px rgb(247 245 237 / 0.8);
   }
 }
+
+/* LAST ANSWER over the resting loop and READ MORE under clickable captions use the label's lettering and colours. */
+#read-more {
+  inline-size: 528px;
+  margin: 10px auto 0;
+  text-align: center;
+  font: var(--label-weight) var(--label-size) / 1.3 var(--face);
+  letter-spacing: var(--track);
+  color: rgb(249 207 125);
+  -webkit-text-stroke: 2.8px rgb(9 12 26 / 0.92);
+  paint-order: stroke fill;
+  opacity: 0;
+  transition: opacity 0.18s;
+}
+
+body.caption-hover #read-more {
+  opacity: 0.9;
+}
+
+body.caption-hover #caption {
+  filter: brightness(1.22);
+}
+
+@media (prefers-color-scheme: light) {
+  #read-more {
+    color: rgb(43 26 8);
+    -webkit-text-stroke: 1.2px rgb(247 245 237 / 0.8);
+  }
+}
+
+/* The click target over the swarm. RookHelper takes the pointer only over the boxes the page reports. */
+#swarm-hit {
+  position: absolute;
+  inset-block-start: 20px;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  inline-size: 180px;
+  block-size: 180px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+#swarm-hit[hidden] {
+  display: none;
+}
+
+/* The last-answer panel, with the Linux panel's numbers (desktop/overlay.py: TERM_*, _term_css, _terminal_paragraphs):
+   the same dark terminal surface in both themes, gold as its one accent, set in the terminal font at 13 px. It sits
+   centred under the swarm where the captions start, up to 900 px wide and 70% of the screen high. */
+#answer-panel {
+  --amber: 242 178 71;
+  --pale-gold: rgb(255 235 178);
+  --term-fg: rgb(219 214 199);
+  --term-dim: rgb(133 133 140);
+  --code-tint: rgb(194 219 250);
+  --link-tint: rgb(245 199 122);
+  --pad-x: 18px;
+  position: absolute;
+  inset-block-start: 228px;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  inline-size: min(900px, 100vw - 32px);
+  max-block-size: calc(100vh - 228px - 16px);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid rgb(var(--amber) / 0.35);
+  background: rgb(11 12 15 / 0.97);
+  color: var(--term-fg);
+  font: 400 13px / 1.3 "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  pointer-events: auto;
+  overflow: clip;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+#answer-panel.shown {
+  opacity: 1;
+}
+
+#answer-panel[hidden] {
+  display: none;
+}
+
+.term-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  block-size: 34px;
+  padding-inline: 14px 10px;
+  border-block-end: 1px solid rgb(var(--amber) / 0.18);
+  font-size: 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.term-head .title {
+  flex: 1;
+  color: var(--term-dim);
+}
+
+.term-head .title b {
+  color: var(--pale-gold);
+}
+
+#answer-count {
+  color: var(--term-dim);
+}
+
+#answer-panel button.term {
+  appearance: none;
+  min-block-size: 20px;
+  padding: 0 7px;
+  border: 1px solid rgb(var(--amber) / 0.45);
+  border-radius: 4px;
+  background: none;
+  color: var(--pale-gold);
+  font: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#answer-panel button.term.close {
+  border-color: transparent;
+  font-size: 13px;
+}
+
+#answer-panel button.term:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+#answer-panel button.term.done {
+  color: rgb(168 230 161);
+  border-color: rgb(168 230 161 / 0.6);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #answer-panel button.term:hover:not(:disabled) {
+    background-color: rgb(var(--amber) / 0.16);
+  }
+}
+
+#answer-panel button.term:active:not(:disabled) {
+  background-color: rgb(var(--amber) / 0.26);
+}
+
+#answer-panel button.term:focus-visible {
+  outline: 2px solid rgb(var(--amber) / 0.7);
+  outline-offset: 1px;
+}
+
+/* The page: text the owner can select and copy, the pointer a text cursor except over a link. */
+#answer-body {
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px var(--pad-x) 16px;
+  outline: none;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+  overflow-wrap: anywhere;
+}
+
+#answer-body:focus-visible {
+  outline: 1px solid rgb(var(--amber) / 0.35);
+  outline-offset: -2px;
+}
+
+#answer-body ::selection {
+  background-color: rgb(var(--amber) / 0.35);
+  color: rgb(255 246 224);
+}
+
+#answer-body::-webkit-scrollbar {
+  inline-size: 7px;
+  block-size: 7px;
+  background: transparent;
+}
+
+#answer-body::-webkit-scrollbar-thumb {
+  min-block-size: 24px;
+  border: 2px solid transparent;
+  border-radius: 3px;
+  background: rgb(var(--amber) / 0.45) content-box;
+}
+
+#answer-body::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+#answer-body > * {
+  margin: 0;
+  margin-block-start: 10px;
+  white-space: pre-wrap;
+}
+
+#answer-body > :first-child {
+  margin-block-start: 0;
+}
+
+#answer-body > .lead {
+  color: rgb(255 242 214);
+  font-weight: 600;
+}
+
+#answer-body > .rule {
+  overflow: clip;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#answer-body > .rule::before {
+  content: "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────";
+  color: rgb(var(--amber) / 0.4);
+}
+
+#answer-body > .lead + .rule {
+  margin-block-start: 6px;
+}
+
+#answer-body > .heading {
+  margin-block-start: 18px;
+  color: var(--pale-gold);
+  font-weight: 700;
+}
+
+#answer-body > .heading:first-child {
+  margin-block-start: 0;
+}
+
+#answer-body .hashes,
+#answer-body .marker {
+  color: rgb(var(--amber));
+  font-weight: 400;
+}
+
+/* A list item hangs its marker: the text wraps under the text, not under the marker. */
+#answer-body > .item {
+  padding-inline-start: calc(var(--depth, 0) * 2ch + var(--hang));
+  text-indent: calc(-1 * var(--hang));
+}
+
+#answer-body > .item + .item {
+  margin-block-start: 3px;
+}
+
+#answer-body > .table {
+  white-space: pre;
+  inline-size: max-content;
+}
+
+#answer-body > .table .thead {
+  color: var(--pale-gold);
+  font-weight: 700;
+}
+
+#answer-body > .table .table-rule {
+  color: rgb(var(--amber) / 0.45);
+}
+
+/* A code block: its tint edge to edge, a header line with its own copy control and the language, then the code. */
+#answer-body > .code {
+  margin-inline: calc(-1 * var(--pad-x));
+  padding: 3px var(--pad-x) 8px calc(var(--pad-x) + 12px);
+  background: rgb(255 235 178 / 0.055);
+  color: var(--code-tint);
+}
+
+#answer-body .code-head {
+  position: relative;
+  margin-block-end: 7px;
+  padding-inline-start: 7ch;
+  color: var(--term-dim);
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#answer-body .code-head button.term {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-start: 50%;
+  translate: 0 -50%;
+}
+
+#answer-body .inline-code {
+  color: var(--code-tint);
+}
+
+#answer-body strong {
+  color: var(--pale-gold);
+  font-weight: 600;
+}
+
+#answer-body .link {
+  color: var(--link-tint);
+  text-decoration: underline;
+  cursor: pointer;
+}
