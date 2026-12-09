@@ -16934,7 +16934,7 @@ def check_media():
                         await listen_release.wait()
                     finally:
                         c.listen_end = None
-                        c.maybe_restore_media_duck(ending_listen=True)
+                        c.maybe_restore_media_duck()
 
                 c.listen_after_wanted = lambda: True
                 c.listen_after = fake_listen_after
@@ -17328,6 +17328,20 @@ def check_media():
                     if c.duck_task:
                         await c.duck_task
 
+                async def finish_item(item):
+                    reader = asyncio.create_task(c.read_voice(c.voice))
+                    try:
+                        for row in ({"id": item, "event": "start"}, {"id": item, "seconds": 1.0}):
+                            voice_reader.feed_data((json.dumps(row) + "\n").encode())
+                        await wait_until(lambda: item not in c.voice_texts, label="speech item finished")
+                    finally:
+                        reader.cancel()
+                        await asyncio.gather(reader, return_exceptions=True)
+
+                async def restored_after_speech():
+                    await wait_until(lambda: not c.duck_wanted, timeout=1.5, label="speech grace elapsed")
+                    await c.duck_task
+
                 # Direct reply: the video pauses first, then the speech goes to the voice.
                 chrom(status="Playing", position=10_000_000, calls=[])
                 rows.clear()
@@ -17351,7 +17365,7 @@ def check_media():
                         await listen_release.wait()
                     finally:
                         c.listen_end = None
-                        c.maybe_restore_media_duck(ending_listen=True)
+                        c.maybe_restore_media_duck()
 
                 c.listen_after = fake_window
                 c.finish_speech({"volume": 0.5}, heard=True)
@@ -17480,13 +17494,17 @@ def check_media():
                 media._desk._mac_pid_parents = lambda pids, timeout=0.4: {pid: 1 for pid in pids}
                 try:
                     rows.clear()
+                    c.pending_turns.add(c.latest_turn)
                     c.say("A browser plays under this answer.")
                     await c.duck_task
                     assert mac_keys() == ["--media-key play"], "No key before the speech!"
                     assert any(ev == "media_paused" and f.get("players") == ["Chrome"] for ev, f in rows), rows
                     heard_now.clear()  # The key paused it.
-                    await end_exchange()
+                    await finish_item(c.voice_id)
+                    await restored_after_speech()
                     assert mac_keys() == ["--media-key play"], "No key after the speech!"
+                    assert c.latest_turn in c.pending_turns, "The test ended the turn before checking media."
+                    heard()
                     assert any(ev == "media_resumed" and f.get("players") == ["Chrome"] for ev, f in rows), rows
                     # The owner plays it again during the speech: Rook sends no second key.
                     heard_now[:] = [chrome_row]
@@ -17664,12 +17682,15 @@ def check_media():
                 c.game = None
                 print("PROOF 4w in game the game's sound keeps the window; out of game the same stream skips it")
 
-                # 4x. A talk-key press during an answer over a video Rook paused: the video stays paused while the owner
-                # talks and through the reply, then resumes when the reply ends. An empty press resumes it at once.
+                # 4x. A talk-key press keeps a video paused until recording ends.
                 spoken_text = ["Who is that actor?"]
+                transcribe_entered, transcribe_release = threading.Event(), threading.Event()
+                transcribe_release.set()
                 set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
 
                 def fake_stop_recording(capture):
+                    transcribe_entered.set()
+                    assert transcribe_release.wait(4), "Test did not release transcription."
                     return SimpleNamespace(text=spoken_text[0], loaded_now=False)
 
                 c.pipeline = SimpleNamespace(start_recording=fake_start_recording, stop_recording=fake_stop_recording)
@@ -17679,7 +17700,7 @@ def check_media():
 
                 c.screenshot = no_screenshot
 
-                async def press_and_talk():
+                async def press_and_talk(check_transcribing=False):
                     released = asyncio.Event()
                     recording = c.start_talk(released)  # The real path: record() runs as the recording task.
                     await wait_until(lambda: c.recording, label="recording started")
@@ -17687,6 +17708,13 @@ def check_media():
                         await c.duck_task
                     status = json.loads(chrom_cfg.read_text())["status"]
                     released.set()
+                    if check_transcribing:
+                        try:
+                            await wait_until(transcribe_entered.is_set, label="transcription started")
+                            await wait_until(lambda: video() == "Playing", label="resume during transcription")
+                            assert not recording.done()
+                        finally:
+                            transcribe_release.set()
                     await recording
                     if c.duck_task:
                         await c.duck_task
@@ -17696,19 +17724,49 @@ def check_media():
                 c.say(f"A long answer {OWNER} cuts off.")
                 await c.duck_task
                 assert json.loads(chrom_cfg.read_text())["status"] == "Paused"
-                during = await press_and_talk()
+                transcribe_release.clear()
+                during = await press_and_talk(check_transcribing=True)
                 assert during == "Paused", f"The video resumed while {OWNER} talked!"
                 assert any("Who is that actor?" in s for s in sent), "The request did not go out."
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "The video resumed before the reply!"
+                assert c.latest_turn in c.pending_turns and video() == "Playing"
+
+                # Speech pauses video and ducks music in bursts within the same turn.
+                sp_now["status"] = "Playing"
+                sp_cfg.write_text(json.dumps(sp_now))
+                set_streams([make_stream(501, "Spotify", "spotify", vol=orig_vol, pid=sp_proc.pid),
+                             make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                chrom(calls=[])
+                c.say("I will check the credits.")
+                await c.duck_task
+                assert video() == "Paused" and get_stream_vols(501) == [expected_duck, expected_duck]
+                await finish_item(c.voice_id)
+                assert c.duck_release_handle is not None
+                c.say("I have the title.", loop=False)
+                first = c.voice_id
+                assert c.duck_release_handle is None
+                c.say("I am looking up the cast.", packed=True)
+                await finish_item(first)
+                await asyncio.sleep(c.duck_release_seconds + 0.05)
+                assert video() == "Paused" and get_stream_vols(501) == [expected_duck, expected_duck]
+                assert chrom()["calls"] == ["Pause"]
+                await finish_item(c.voice_id)
+                await restored_after_speech()
+                assert c.latest_turn in c.pending_turns
+                assert video() == "Playing" and get_stream_vols(501) == [orig_vol, orig_vol]
+                assert chrom()["calls"] == ["Pause", "Play"]
+
                 c.say("That is Cillian Murphy.")
                 await c.duck_task
-                assert json.loads(chrom_cfg.read_text())["status"] == "Paused"
+                assert video() == "Paused" and get_stream_vols(501) == [expected_duck, expected_duck]
                 heard()
-                await end_exchange()
-                assert json.loads(chrom_cfg.read_text())["status"] == "Playing", "The video did not resume after the reply!"
-                assert json.loads(chrom_cfg.read_text())["calls"] == ["Pause", "Play"], json.loads(chrom_cfg.read_text())
-                print(f"PROOF 4x talk key: paused while {OWNER} talked and through the reply, then resumed:",
-                      json.loads(chrom_cfg.read_text())["calls"])
+                await finish_item(c.voice_id)
+                await restored_after_speech()
+                assert video() == "Playing" and get_stream_vols(501) == [orig_vol, orig_vol]
+                assert chrom()["calls"] == ["Pause", "Play", "Pause", "Play"]
+                sp_now["status"] = "Paused"
+                sp_cfg.write_text(json.dumps(sp_now))
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                print("PROOF 4x media restored during transcription, tool wait, and after the final reply")
                 # An empty press (nothing said) leaves no reply to wait for, so the video resumes at once.
                 spoken_text[0] = ""
                 c.say(f"Another answer {OWNER} silences.")
