@@ -159,3 +159,237 @@ html, body {
     -webkit-text-stroke: 1.2px rgb(247 245 237 / 0.8);
   }
 }
+
+/* Click target over the resting swarm to toggle the last-answer panel without breaking click-through elsewhere. */
+#swarm-hit {
+  position: absolute;
+  inset-block-start: 20px;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  width: 180px;
+  height: 180px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+#swarm-hit[hidden] {
+  display: none;
+}
+
+#swarm-hit .hint {
+  font: var(--label-weight) 9.5px / 1 var(--face);
+  letter-spacing: 2.2px;
+  text-transform: uppercase;
+  color: rgb(249 207 125);
+  text-shadow: 0 0 6px rgb(9 12 26 / 0.95);
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  margin-bottom: 4px;
+}
+
+#swarm-hit:hover .hint,
+#swarm-hit:focus-visible .hint {
+  opacity: 0.92;
+}
+
+/* Terminal-style last-answer panel below the swarm (matches Linux overlay's markdown card). */
+#answer-panel {
+  position: relative;
+  width: min(528px, calc(100vw - 24px));
+  max-height: 396px;
+  margin: 6px auto 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid rgb(249 207 125 / 0.28);
+  background: rgb(14 17 28 / 0.94);
+  color: rgb(246 239 224);
+  box-shadow: 0 14px 36px rgb(0 0 0 / 0.45);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  overflow: hidden;
+  font: 400 13.5px / 1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+}
+
+#answer-panel[hidden] {
+  display: none;
+}
+
+.answer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid rgb(249 207 125 / 0.16);
+  background: rgb(255 255 255 / 0.03);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.answer-nav,
+.answer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.answer-bar button {
+  appearance: none;
+  border: 1px solid rgb(249 207 125 / 0.24);
+  border-radius: 6px;
+  background: rgb(249 207 125 / 0.08);
+  color: rgb(249 207 125);
+  font: 600 12px / 1 -apple-system, BlinkMacSystemFont, sans-serif;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.answer-bar button:hover:not(:disabled) {
+  background: rgb(249 207 125 / 0.18);
+}
+
+.answer-bar button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+#answer-count {
+  font: 600 11px / 1 ui-monospace, "SF Mono", Menlo, monospace;
+  color: rgb(249 207 125 / 0.85);
+  min-width: 44px;
+  text-align: center;
+}
+
+#answer-body {
+  padding: 12px 14px 14px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+#answer-body > :first-child { margin-top: 0; }
+#answer-body > :last-child { margin-bottom: 0; }
+
+#answer-body h1,
+#answer-body h2,
+#answer-body h3 {
+  color: rgb(249 207 125);
+  margin: 12px 0 6px;
+  line-height: 1.3;
+}
+#answer-body h1 { font-size: 16px; }
+#answer-body h2 { font-size: 14.5px; }
+#answer-body h3 { font-size: 13.5px; }
+
+#answer-body p {
+  margin: 0 0 8px;
+}
+
+#answer-body ul,
+#answer-body ol {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+#answer-body li {
+  margin: 2px 0;
+}
+
+#answer-body code {
+  font: 500 12px / 1.4 ui-monospace, "SF Mono", Menlo, monospace;
+  background: rgb(255 255 255 / 0.08);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+#answer-body pre {
+  margin: 8px 0;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: rgb(7 9 16 / 0.85);
+  border: 1px solid rgb(249 207 125 / 0.16);
+  overflow-x: auto;
+}
+
+#answer-body pre code {
+  background: none;
+  padding: 0;
+  white-space: pre;
+}
+
+#answer-body a {
+  color: rgb(252 216 142);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+#answer-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 12.5px;
+}
+
+#answer-body th,
+#answer-body td {
+  border: 1px solid rgb(249 207 125 / 0.2);
+  padding: 4px 7px;
+  text-align: left;
+  vertical-align: top;
+}
+
+#answer-body th {
+  color: rgb(249 207 125);
+  background: rgb(249 207 125 / 0.08);
+}
+
+#answer-body hr {
+  border: 0;
+  border-top: 1px solid rgb(249 207 125 / 0.2);
+  margin: 10px 0;
+}
+
+@media (prefers-color-scheme: light) {
+  #answer-panel {
+    background: rgb(250 248 242 / 0.96);
+    color: rgb(32 25 18);
+    border-color: rgb(140 105 45 / 0.3);
+    box-shadow: 0 12px 32px rgb(0 0 0 / 0.18);
+  }
+  .answer-bar {
+    background: rgb(140 105 45 / 0.06);
+    border-bottom-color: rgb(140 105 45 / 0.18);
+  }
+  .answer-bar button {
+    color: rgb(95 66 20);
+    border-color: rgb(140 105 45 / 0.3);
+    background: rgb(140 105 45 / 0.08);
+  }
+  #answer-count,
+  #answer-body h1,
+  #answer-body h2,
+  #answer-body h3,
+  #answer-body th {
+    color: rgb(95 66 20);
+  }
+  #answer-body a {
+    color: rgb(125 78 12);
+  }
+  #answer-body code {
+    background: rgb(0 0 0 / 0.06);
+  }
+  #answer-body pre {
+    background: rgb(238 234 224);
+    border-color: rgb(140 105 45 / 0.22);
+  }
+}

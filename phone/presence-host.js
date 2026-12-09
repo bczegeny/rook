@@ -6,6 +6,7 @@
 (() => {
   const params = new URLSearchParams(location.search);
   const pack = (params.get("pack") || "").replace(/[^a-z0-9_-]/gi, "");
+  const ANSWER_HISTORY = 10;
   const state = {
     rook: "ready",
     dark: false,
@@ -17,8 +18,260 @@
     lastId: 0,
     connected: false,
     ready: false,
+    answers: [],
+    answerIndex: -1,
+    panelOpen: false,
   };
   let presence = null;
+  let lastNotifiedPanel = "";
+
+  function postNative(payload) {
+    try {
+      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.rookPanel;
+      if (handler && typeof handler.postMessage === "function") {
+        handler.postMessage(payload);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function notifyPanelState() {
+    const key = `${state.panelOpen ? 1 : 0}:${state.answers.length > 0 ? 1 : 0}`;
+    if (key === lastNotifiedPanel) return;
+    lastNotifiedPanel = key;
+    postNative({ action: "panel_state", open: state.panelOpen, hasAnswers: state.answers.length > 0 });
+  }
+
+  function safeUrl(raw) {
+    try {
+      const parsed = new URL(raw);
+      return (parsed.protocol === "http:" || parsed.protocol === "https:") ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function appendInline(parent, text) {
+    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]+))/g;
+    let last = 0;
+    let match;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > last) parent.append(text.slice(last, match.index));
+      const tok = match[0];
+      if (tok.startsWith("`")) {
+        const code = document.createElement("code");
+        code.textContent = tok.slice(1, -1);
+        parent.append(code);
+      } else if (tok.startsWith("**")) {
+        const strong = document.createElement("strong");
+        strong.textContent = tok.slice(2, -2);
+        parent.append(strong);
+      } else if (tok.startsWith("*")) {
+        const em = document.createElement("em");
+        em.textContent = tok.slice(1, -1);
+        parent.append(em);
+      } else if (tok.startsWith("[")) {
+        const split = tok.indexOf("](");
+        const label = tok.slice(1, split);
+        const href = safeUrl(match[2]);
+        if (href) {
+          const a = document.createElement("a");
+          a.href = href;
+          a.textContent = label;
+          a.dataset.externalUrl = href;
+          parent.append(a);
+        } else {
+          parent.append(tok);
+        }
+      } else {
+        const cleaned = tok.replace(/[.,;:!?)]+$/, "");
+        const trailing = tok.slice(cleaned.length);
+        const href = safeUrl(cleaned);
+        if (href) {
+          const a = document.createElement("a");
+          a.href = href;
+          a.textContent = cleaned;
+          a.dataset.externalUrl = href;
+          parent.append(a);
+          if (trailing) parent.append(trailing);
+        } else {
+          parent.append(tok);
+        }
+      }
+      last = match.index + tok.length;
+    }
+    if (last < text.length) parent.append(text.slice(last));
+  }
+
+  function renderMarkdown(container, markdown) {
+    const frag = document.createDocumentFragment();
+    const lines = String(markdown || "").replace(/\r\n?/g, "\n").split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      if (/^```/.test(line.trim())) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i].trim())) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.append(code);
+        frag.append(pre);
+        continue;
+      }
+      const h = /^(#{1,3})\s+(.+)$/.exec(line);
+      if (h) {
+        const el = document.createElement(`h${h[1].length}`);
+        appendInline(el, h[2].trim());
+        frag.append(el);
+        i++;
+        continue;
+      }
+      if (/^([-*_])\1{2,}\s*$/.test(line.trim())) {
+        frag.append(document.createElement("hr"));
+        i++;
+        continue;
+      }
+      if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+        const splitRow = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const hr = document.createElement("tr");
+        for (const cell of splitRow(line)) {
+          const th = document.createElement("th");
+          appendInline(th, cell);
+          hr.append(th);
+        }
+        thead.append(hr);
+        table.append(thead);
+        const tbody = document.createElement("tbody");
+        i += 2;
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+          const tr = document.createElement("tr");
+          for (const cell of splitRow(lines[i])) {
+            const td = document.createElement("td");
+            appendInline(td, cell);
+            tr.append(td);
+          }
+          tbody.append(tr);
+          i++;
+        }
+        table.append(tbody);
+        frag.append(table);
+        continue;
+      }
+      if (/^\s*[-*•]\s+/.test(line)) {
+        const ul = document.createElement("ul");
+        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          appendInline(li, lines[i].replace(/^\s*[-*•]\s+/, ""));
+          ul.append(li);
+          i++;
+        }
+        frag.append(ul);
+        continue;
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const ol = document.createElement("ol");
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          appendInline(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          ol.append(li);
+          i++;
+        }
+        frag.append(ol);
+        continue;
+      }
+      const pLines = [];
+      while (i < lines.length && lines[i].trim() && !/^(```|#{1,3}\s+|[-*•]\s+|\d+\.\s+|([-*_])\2{2,}\s*$)/.test(lines[i].trim())) {
+        if (lines[i].includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) break;
+        pLines.push(lines[i]);
+        i++;
+      }
+      const p = document.createElement("p");
+      appendInline(p, pLines.join(" "));
+      frag.append(p);
+    }
+    container.replaceChildren(frag);
+  }
+
+  function pushAnswer(text) {
+    const clean = typeof text === "string" ? text.trim() : "";
+    if (!clean) return;
+    if (state.answers.at(-1) === clean) return;
+    const wasLatest = !state.panelOpen || state.answerIndex === state.answers.length - 1 || state.answerIndex < 0;
+    state.answers.push(clean);
+    if (state.answers.length > ANSWER_HISTORY) {
+      state.answers.splice(0, state.answers.length - ANSWER_HISTORY);
+      if (state.answerIndex > 0) state.answerIndex--;
+    }
+    if (wasLatest) state.answerIndex = state.answers.length - 1;
+    drawAnswerPanel();
+  }
+
+  function seedAnswers(list) {
+    if (!Array.isArray(list)) return;
+    const cleaned = list.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()).slice(-ANSWER_HISTORY);
+    if (!cleaned.length) return;
+    state.answers = cleaned;
+    state.answerIndex = cleaned.length - 1;
+    drawAnswerPanel();
+  }
+
+  function drawAnswerPanel() {
+    const hit = document.getElementById("swarm-hit");
+    const panel = document.getElementById("answer-panel");
+    const body = document.getElementById("answer-body");
+    const count = document.getElementById("answer-count");
+    const prev = document.getElementById("answer-prev");
+    const next = document.getElementById("answer-next");
+    if (!panel || !body) return;
+    const total = state.answers.length;
+    if (hit) hit.hidden = total === 0;
+    if (total === 0) state.panelOpen = false;
+    panel.hidden = !state.panelOpen;
+    if (state.panelOpen && total > 0) {
+      const idx = Math.max(0, Math.min(total - 1, state.answerIndex));
+      state.answerIndex = idx;
+      if (count) count.textContent = `${idx + 1} / ${total}`;
+      if (prev) prev.disabled = idx <= 0;
+      if (next) next.disabled = idx >= total - 1;
+      renderMarkdown(body, state.answers[idx]);
+      body.scrollTop = 0;
+    }
+    notifyPanelState();
+  }
+
+  function toggleAnswerPanel(force) {
+    if (!state.answers.length) {
+      state.panelOpen = false;
+      drawAnswerPanel();
+      return false;
+    }
+    const next = typeof force === "boolean" ? force : !state.panelOpen;
+    state.panelOpen = next;
+    if (next && (state.answerIndex < 0 || state.answerIndex >= state.answers.length)) {
+      state.answerIndex = state.answers.length - 1;
+    }
+    drawAnswerPanel();
+    return state.panelOpen;
+  }
+
+  function stepAnswer(delta) {
+    if (!state.answers.length) return;
+    const next = Math.max(0, Math.min(state.answers.length - 1, state.answerIndex + delta));
+    if (next !== state.answerIndex) {
+      state.answerIndex = next;
+      drawAnswerPanel();
+    }
+  }
 
   function moodAndKind() {
     if (state.card) return ["waiting", null, null];
@@ -258,6 +511,7 @@
     } else if (kind === "card") {
       state.card = data.state === "resolved" ? null : data;
     } else if (kind === "request") {
+      if (typeof data.answer === "string" && data.answer.trim()) pushAnswer(data.answer);
       if (data.answer || ["done", "failed", "empty", "cancelled"].includes(data.state)) state.activity = null;
     } else if (kind === "level" && typeof data.level === "number" && presence) {
       presence.setLevel(data.level);
@@ -267,11 +521,16 @@
       state.activity = data.kind ? { kind: data.kind, n: ++state.step } : null;
       if (typeof data.level === "number" && presence) presence.setLevel(data.level);
     } else if (kind === "overlay" && data.overlay && typeof data.overlay === "object") {
-      // What the Linux overlay gets, from Rook through RookHelper. The page reads the font and whether a turn is
-      // quiet from it. The state, the activity, the captions and the level come from their own lines, as before.
+      // What the Linux overlay gets, from Rook through RookHelper. The page reads the font, whether a turn is
+      // quiet, and answer history / written details from it.
       const o = data.overlay;
       if (typeof o.font === "string") document.getElementById("label").dataset.font = state.font = o.font;
       if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;
+      if (Array.isArray(o.answers)) seedAnswers(o.answers);
+      if (typeof o.details === "string" && o.details.trim() && (o.state === "result" || o.state === "speaking")) {
+        pushAnswer(o.details);
+      }
+      if (o.toggle_answer === true) toggleAnswerPanel();
     }
     render();
   }
@@ -288,6 +547,10 @@
         const lastAct = Array.isArray(snap.activity) ? snap.activity.at(-1) : null;
         state.activity = lastAct ? { kind: lastAct.kind || null, label: lastAct.label, detail: lastAct.detail,
                                      n: ++state.step } : null;
+        if (Array.isArray(snap.requests)) {
+          const hist = snap.requests.filter((r) => r && typeof r.answer === "string" && r.answer.trim()).map((r) => r.answer.trim());
+          if (hist.length && !state.answers.length) seedAnswers(hist);
+        }
         render();
       }
     } catch {}
@@ -308,7 +571,51 @@
     }
   }
 
+  function bindAnswerPanel() {
+    const hit = document.getElementById("swarm-hit");
+    const prev = document.getElementById("answer-prev");
+    const next = document.getElementById("answer-next");
+    const copy = document.getElementById("answer-copy");
+    const close = document.getElementById("answer-close");
+    const body = document.getElementById("answer-body");
+    if (hit) hit.addEventListener("click", () => toggleAnswerPanel());
+    if (prev) prev.addEventListener("click", () => stepAnswer(-1));
+    if (next) next.addEventListener("click", () => stepAnswer(1));
+    if (close) close.addEventListener("click", () => toggleAnswerPanel(false));
+    if (copy) {
+      copy.addEventListener("click", async () => {
+        const text = state.answers[state.answerIndex] || "";
+        if (!text) return;
+        let ok = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            ok = true;
+          }
+        } catch {}
+        if (!ok) postNative({ action: "copy_text", text });
+        const orig = copy.textContent;
+        copy.textContent = "Copied";
+        setTimeout(() => { copy.textContent = orig; }, 1200);
+      });
+    }
+    if (body) {
+      body.addEventListener("click", (e) => {
+        const a = e.target && e.target.closest ? e.target.closest("a[data-external-url]") : null;
+        if (!a) return;
+        e.preventDefault();
+        const url = safeUrl(a.dataset.externalUrl);
+        if (!url) return;
+        if (!postNative({ action: "open_url", url })) window.open(url, "_blank", "noopener,noreferrer");
+      });
+    }
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.panelOpen) toggleAnswerPanel(false);
+    });
+  }
+
   async function boot() {
+    bindAnswerPanel();
     const canvas = document.getElementById("dust");
     if (pack && typeof ThemePresence !== "undefined") {
       presence = ThemePresence.phone({ base: `/themes/${pack}/` });
@@ -325,6 +632,8 @@
 
   window.rookPresenceHost = {
     apply,
+    toggleAnswerPanel,
+    stepAnswer,
     info() {
       return {
         ready: state.ready,
@@ -333,6 +642,8 @@
         gl: Boolean(presence?.stats?.gl),
         form: presence?.form ? presence.form() : null,
         forms: presence?.forms ? presence.forms().length : 0,
+        answers: state.answers.length,
+        panelOpen: state.panelOpen,
       };
     },
   };
