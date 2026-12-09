@@ -4414,6 +4414,8 @@ class DispatchState:
             return outcome_only
         t = max(0.0, now - self.t0)
         for row, outcome in matched:
+            if outcome == "not-landed" and row.get("held") and not row["flight"]:  # A launch that failed has no
+                row["familiar"] = row["held"] = False  # planet: its name and mark show the failure.
             if outcome != row["outcome"]:
                 row["outcome"] = outcome
                 if outcome is not None:
@@ -5220,6 +5222,10 @@ class FlightsState:
     def apply(self, items, now, scene):
         """A new list from the daemon: turn its differences from the last one into events."""
         flights = _parse_flights(items)
+        if not self.visible() and self._fan_at_loop(scene, now):  # A send's fan opens the view: a birth bangs on the
+            want = self._stage(True, self._away(scene))  # stage it opens on (see _born).
+            if self._flock(want).stage is not want:
+                self._rebuild(now, want)
         flock, shown = self._flock(), self.visible()
         self.settled = False
         for f in flights:
@@ -5274,10 +5280,12 @@ class FlightsState:
     def _born(self, f, now, scene):
         """A new flight. Shown, it takes its own seat: when the fan shows its send, or a send's genesis burst just
         left, it is born there in a big bang as the burst's wave reaches it, and that row's strand draws back and its
-        head and name give way to it; else it condenses there. Hidden, it simply takes its seat."""
-        if not self.visible():
+        head and name give way to it; else it condenses there. Hidden, it simply takes its seat, unless a send's fan is
+        opening the view: then it is born so too."""
+        if not self.visible() and not self._fan_at_loop(scene, now):
             return self._add(f, now)
         self._wave(scene, now)  # Its send's wave is due before the planet's bang is timed to it.
+        at = now + (1.0 - self.out_p) * DISPATCH_TRAVEL  # Not before the view has opened and its line is whole.
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         row = next((r for r in ds.rows if r.get("flight") == f["id"] and not r["more"]), None) if ds else None
         if row is not None:
@@ -5286,13 +5294,14 @@ class FlightsState:
             row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
             # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang). This
             # send's strand draws back into its port as it lights.
-            self.flock.bang(f["id"], now)
-            row["poured"] = now - ds.t0
+            self.flock.bang(f["id"], at)
+            if row.get("poured") is None:  # A launch's strand never left (see Scene.handle): it stays in its port.
+                row["poured"] = now - ds.t0
             return b
         b = self._add(f, now)
         b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
         if self.flock.shocked(now):  # A send just burst the loop for it: it is born in a big bang.
-            self.flock.bang(f["id"], now)
+            self.flock.bang(f["id"], at)
         return b
 
     def _wave(self, scene, now):
@@ -5325,6 +5334,10 @@ class FlightsState:
         due = {(r["flight"], ds.t0 + r["begin"]) for r in ds.rows if r.get("thrown")} if ds is not None else set()
         if any(th[1] > now and th not in due for th in self.flock.throws):
             self.flock.throws = [th for th in self.flock.throws if th[1] <= now or th in due]
+
+    def _away(self, scene):
+        """Whether a send's presence on the main overlay works away from the resting loop (the orrery's room)."""
+        return not self.staged and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) >= 1.0
 
     @staticmethod
     def _fan_at_loop(scene, now):
@@ -5408,7 +5421,7 @@ class FlightsState:
         self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
         hovered = self.hover_on or now < self.hover_until
         fan = not staged and self._fan_at_loop(scene, now)  # A send on the main overlay: the orbit comes round it,
-        away = fan and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) >= 1.0  # whole where it has the room.
+        away = fan and self._away(scene)  # whole where it has the room.
         want = self._stage(hovered or fan, away)
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
         out = (staged or hovered or fan or (self.view == "always" and scene.game_origin is None)
@@ -5435,7 +5448,7 @@ class FlightsState:
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
         self.fan_k += ((1.0 if fan else 0.0) - self.fan_k) * (1.0 - math.exp(-dt / 0.25))
         self._ride(scene, now, dt, fan)
-        self.flock.open_k = self.out
+        self.flock.open_k, self.flock.hush = self.out, self.fan_k
         self._wave(scene, now)
         self._throw(scene, now)
         if want is not self.flock.stage and not self.visible():
@@ -5535,8 +5548,9 @@ class FlightsState:
         """This frame's names, the pointed body's detail line and the stage's landed lines, as the model places them,
         faded in once the view has nearly opened."""
         self.spots = []
-        fade = self.give * _smooth((self.out - 0.7) / 0.3) * (1.0 - self.fan_k)
-        if fade <= 0.004:
+        # A send's fan hushes the names (the model hushes its own, so a newborn's shows: see Familiars.names).
+        seen = self.give * _smooth((self.out - 0.7) / 0.3)
+        if seen <= 0.004:
             return self.spots
         flock, grow = self.flock, self.flock.stage.name_scale
         self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
@@ -5546,6 +5560,7 @@ class FlightsState:
             (n, "label", grow, None) for n in flock.details(now)] + [
             (p[:6], "label", small, p[6]) for p in (flock.landed_parts(now) if self.staged else ())]  # Main: none.
         for (text, x, top, a, t_r, anchor), kind, grow, cut in lines:
+            fade = seen if kind == "name" else seen * (1.0 - self.fan_k)
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
                 if self.edge is not None:
@@ -6396,6 +6411,11 @@ class Scene:
                     if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
                         new = 1.0 if self._send_new() else 0.0
                         self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
+                        if (self.flights_view != "off" and not self.flights_faulted and self.spring_gl
+                                and self.view is None and not self.flights_panel):
+                            for row in ds.rows:  # A launch (no thread yet) shows as its planet's birth alone: no
+                                if not row["more"] and not row["flight"]:  # strand, head, name or mark of its own.
+                                    row["familiar"], row["poured"], row["held"] = True, -1.0, True
         if msg.get("flights_view") in FLIGHT_VIEWS:
             self.flights_view = msg["flights_view"]
             if self.flights_view == "off":

@@ -1115,11 +1115,12 @@ ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=
 # below the loop, each planet crossing it left to right, dissolving into dust at its right end and forming again at
 # its left, so none passes behind the loop or above the monitor's edge. Its view unfurls (see _trace_rows and fold).
 # Down round a send's presence there is room for the orrery: a whole flat round, its far side passing behind, opening
-# on a ripple (see fold and wave_rows).
+# on a ripple (see fold and wave_rows). The orrery turns about the send's presence, far below the window's top (183 px
+# on a 768 px monitor): its box's top sits clear of its far side, so no planet is pulled off the orbit's line.
 CRESCENT = Stage(rx=272.0, ry=62.0, cy=20.0, size=15.0, name_scale=1.0, grain_rad=1.12, trace=TRACE, grains=160,
                  box=(370.0, -67.0, 303.0), hint=HINT_BOX, arc=1.5)
 ORRERY = Stage(rx=250.0, ry=66.0, cy=24.0, size=15.0, name_scale=1.0, grain_rad=1.12, trace=TRACE, grains=160,
-               warp=-0.22, box=(370.0, -67.0, 303.0), hint=HINT_BOX)
+               warp=-0.22, box=(370.0, -120.0, 303.0), hint=HINT_BOX)
 MAIN_ORBITS = (CRESCENT, ORRERY)
 EDGE_U = 0.035  # A crescent's ends: a planet dissolves over this share of the round as it leaves, and forms as it comes.
 HOVER_LIFT = 0.16  # On a main overlay orbit a hovered planet rises toward you by this share of its size,
@@ -1457,6 +1458,7 @@ class Familiars:
         self.quiet = 0.0  # How far the other planets have settled while one asks.
         self.landed = {}  # {flight id: Landed}: finished work, shown as quiet lines on the companion stage.
         self.open_k = 1.0  # API: how far the view has opened, 0 to 1: the orbit's line opens out of the loop with it.
+        self.hush = 0.0  # API: how far a send's fan hushes the names, 0 to 1. A newborn's name still shows (see names).
         self.ripples = []  # (orbit angle, at): a finished planet's ripple, running both ways round the orbit's line.
         self.shocks = []  # When genesis bursts: its wave runs out from the loop across the orbit (see shock).
         self.throws = []  # (tid, at): Rook's sends thrown as orbs from the loop into planets in flight (see throw).
@@ -1483,6 +1485,8 @@ class Familiars:
         if seat is None:
             seat = self._nearest_seat(origin) if origin is not None else random.Random(seed).uniform(0, TAU)
         b = Body(tid, name, family, at, origin, seat, self.stage, seed)
+        b.spread = self.trace_spread  # It joins on the orbit's line as drawn now, and eases with it from there.
+        b.shrink = next((o.shrink for o in self.bodies.values() if o.finish_at is None), 1.0)  # At the others' size.
         b.name_half = self.measure(name) / 2.0
         if later:
             self._flush()  # The bodies due before it come first, as they arrived.
@@ -2451,8 +2455,12 @@ class Familiars:
             a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a * max(0.0, 1.0 - 2.0 * b.swap)  # Out, then the detail in.
             a *= NAME_LIGHT + (1.0 - NAME_LIGHT) * (self.hover_a if self.hovered == b.tid else 0.0)  # Hovered: full.
             a *= whole(self.stage, b.theta) * (1.0 - HOVER_DIM * self.hover_k if self.hovered != b.tid else 1.0)
+            # A planet just born in a big bang shows its new name for NEWBORN_NAME s once it has formed, through a
+            # send's hush and on the orrery's far side, unless it meets the loop there.
+            new = 0.0 if b.bang_at is None else 1.0 - smooth((now - b.bang_at - BANG - NEWBORN_NAME) / 0.5)
+            a *= max(1.0 - self.hush, new)
             if self.stage is ORRERY and self.hovered != b.tid:  # Behind the loop a planet shows no name, unless pointed.
-                a *= smooth((z + 0.25) / 0.4)
+                a *= max(smooth((z + 0.25) / 0.4), new * (1.0 - b.behind))
             if b.finish_at is not None:
                 a *= 1.0 - smooth((now - b.finish_at) / 0.6)
             k = 1.0 if b.was is None else smooth((now - b.was_at) / 0.4)  # A changed text cross-fades.
@@ -3095,6 +3103,7 @@ BANG_IN = 0.85  # Seconds each grain takes to fall back in onto its rail.
 BANG = BANG_SEED + 0.4 * BANG_OUT + BANG_SPREAD + BANG_IN
 BANG_REACH = (0.5, 2.4)  # How far the burst throws a grain, in planet radii: a full burst of light, not a ring.
 BANG_LIGHT = 0.95  # A grain's light in the burst, against the loop's rest grain.
+NEWBORN_NAME = 1.2  # Seconds a newborn's name shows on it once it has formed, before a send's hush takes it again.
 IGNITE_LIFT, IGNITE_SIGMA = 3.0, 26.0  # How the orbit's line gathers light at a seat about to be lit, and how widely.
 RECEIVE_LIFT, RECEIVE_TIME = 1.2, 0.7  # A planet's glow as a send's light lands on it, and its fade's time constant.
 THROW_TIME = 0.75  # Seconds a send's comet takes from the loop to the planet: thrown, it slows into the planet.
@@ -3197,6 +3206,11 @@ def fold(flock, rows, now, k):
     st = flock.stage
     for b in flock.bodies.values():
         if b.last is None:
+            continue
+        if b.bang_at is not None and now - b.bang_at < BANG:  # Its bang is its forming: the opening only lights it.
+            for slot, n in [(b.slot, len(b.grains))] + [(yg.slot, yg.grains) for yg in b.young if yg.slot is not None]:
+                for i in _rows_at(rows, slot, n) if slot is not None else ():
+                    rows[i + 2] *= k
             continue
         x, y, _, size, _ = b.last
         kb = k
