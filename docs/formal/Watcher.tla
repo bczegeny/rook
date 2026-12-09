@@ -15,14 +15,15 @@
    its sends were told), FixNeeds (the needs mark held the run id), FixNeedsSeen (a look that could not read the ids
    looked only for this run's marks), FixRewatch (relay.py watch always added a send), FixFloor (a look that was no
    finish rewound since, and a told held turn end could be retold), FixWakes (a wake run with a user message used up
-   a send). Each one breaks a promise. Last confirmed against the code at the commit that changed it.
+   a send), FixCovered (the finish of a held run that ended for good with no new run used up a later send). Each one
+   breaks a promise. Last confirmed against the code at the commit that changed it.
    Every run is modelled with a user message of its own, as T3's own wake runs carry one. Left out: runs without a
-   user message (the "woke" path), a steered or queued send, a send while a question is open (Watcher.add tells
+   user message (the "woke" path), a send whose run number is unknown, a steered or queued send, a send while a question is open (Watcher.add tells
    the question again on purpose then), stopped runs, Herdr panes, a tell that covers a run, a
    settled thread, the mailbox, and a relay.py watch after the work is told (its documented re-arm). *)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS FixHeld, FixOpen, FixNeeds, FixNeedsSeen, FixRewatch, FixFloor, FixWakes, MaxRuns, MaxTasks
+CONSTANTS FixHeld, FixOpen, FixNeeds, FixNeedsSeen, FixRewatch, FixFloor, FixWakes, FixCovered, MaxRuns, MaxTasks
 
 VARIABLES
     latest,     \* T3: the thread's latest run number. Run 1 is Rook's send.
@@ -85,8 +86,8 @@ Spawn == \* A run starts a subagent or a pull request watch that T3 awaits.
 RunEnd ==
     /\ active /\ active' = FALSE
     /\ UNCHANGED <<latest, tasks, spawns, wakeDue, reqOpen, reqUsed>>
-TaskEnd == \* T3 queues a wake run for its end.
-    /\ tasks > 0 /\ tasks' = tasks - 1 /\ wakeDue' = TRUE
+TaskEnd == \* T3 may queue a wake run for its end.
+    /\ tasks > 0 /\ tasks' = tasks - 1 /\ wakeDue' \in {wakeDue, TRUE}
     /\ UNCHANGED <<latest, active, spawns, reqOpen, reqUsed>>
 Wake == \* The delegated-completion or pull request wake run, with its own user message.
     /\ wakeDue /\ ~active /\ latest < MaxRuns
@@ -146,7 +147,8 @@ Poll ==
            unheard == FixHeld /\ st # "needs" /\ \E i \in DOMAIN queue : queue[i].kind = "finished"
            tell == st # "busy" /\ ~idle /\ r >= s0 /\ mark \notin announced /\ mark \notin QMarks /\ ~unheard
            outcome == st = "done" \/ (st = "between" /\ latest >= base /\ <<latest, "held">> \notin announced)
-           holding == held \/ \E i \in DOMAIN queue : queue[i].kind = "held"
+           holding == (held /\ latest >= base \/ \E i \in DOMAIN queue : queue[i].kind = "held" /\ queue[i].run < latest)
+                      /\ Cardinality(ours) >= sends
            drop == kept /\ lastSt \in {"between", "done"} /\ st \in {"between", "done"} /\ tasks = 0 /\ ~tell
                    /\ queue = <<>>                                 \* the keep drop at the end of the look
        IN /\ since' = base
@@ -169,7 +171,8 @@ Deliver ==
     /\ LET q == Head(queue)
            done == q.run + 1
            known == Cardinality({n \in runs : since <= n /\ n < done})
-           used == IF known > 0 THEN known ELSE IF q.run \in wakes THEN 0 ELSE Max(1, done - since)
+           used == IF FixCovered /\ done <= since THEN 0
+                   ELSE IF known > 0 THEN known ELSE IF q.run \in wakes THEN 0 ELSE Max(1, done - since)
        IN /\ queue' = Tail(queue)
           /\ needsTold' = needsTold + (IF q.kind = "needs" /\ q.full THEN 1 ELSE 0)
           /\ plainTold' = plainTold + (IF q.kind = "needs" /\ ~q.full THEN 1 ELSE 0)
@@ -181,7 +184,7 @@ Deliver ==
                /\ IF q.kind = "needs" THEN UNCHANGED <<sends, since, held, watched>>
                   ELSE /\ held' = (q.kind = "held")
                        /\ sends' = Max(0, sends - used)
-                       /\ since' = done
+                       /\ since' = IF FixCovered THEN Max(since, done) ELSE done
                        /\ watched' = ~(sends' = 0 /\ ~held' /\ ~lastTasks /\ ~lastBusy)
              ELSE UNCHANGED <<announced, sends, since, held, watched>>
     /\ UNCHANGED <<thread, sent2, runs, wakes, lastTasks, lastBusy, lastSt, work, badDone, stale, phantom>>
