@@ -19724,7 +19724,7 @@ def check_desktop():
                 active_talk = [None]
                 talk_starts = []
 
-                def _fake_start_talk(released):
+                def _fake_start_talk(released, code=None):
                     talk_starts.append(released)
                     active_talk[0] = released
                     return SimpleNamespace(done=lambda: released.is_set())
