@@ -3208,7 +3208,9 @@ def fold(flock, rows, now, k):
         if b.last is None:
             continue
         if b.bang_at is not None and now - b.bang_at < BANG:  # Its bang is its forming: the opening only lights it.
-            for slot, n in [(b.slot, len(b.grains))] + [(yg.slot, yg.grains) for yg in b.young if yg.slot is not None]:
+            slots = [(b.slot, len(b.grains))] + ([(b.old[0], len(b.old[1]))] if b.old is not None else [])
+            slots += [(yg.slot, yg.grains) for yg in b.young if yg.slot is not None]
+            for slot, n in slots:
                 for i in _rows_at(rows, slot, n) if slot is not None else ():
                     rows[i + 2] *= k
             continue

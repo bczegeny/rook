@@ -4414,8 +4414,8 @@ class DispatchState:
             return outcome_only
         t = max(0.0, now - self.t0)
         for row, outcome in matched:
-            if outcome == "not-landed" and row.get("held") and not row["flight"]:  # A launch that failed has no
-                row["familiar"] = row["held"] = False  # planet: its name and mark show the failure.
+            if outcome in ("not-landed", "unknown") and row.get("held") and not row["flight"]:  # A launch that failed
+                row["familiar"] = row["held"] = False  # or settled unknown has no planet: show its name and mark.
             if outcome != row["outcome"]:
                 row["outcome"] = outcome
                 if outcome is not None:
@@ -5341,10 +5341,12 @@ class FlightsState:
 
     @staticmethod
     def _fan_at_loop(scene, now):
-        """A send fan holds the flights, so a flight may be born from its strand: on the companion stage where it
-        shows at the resting loop's height, and on the main overlay always, its orbit coming round the presence."""
-        return scene.dispatch_active(now) and (
-            not scene.flights_staged or abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0)
+        """A send fan holds the flights, so a flight may be born from its strand: only when flights can draw, on the
+        companion stage where it shows at the resting loop's height, and on the main overlay always, its orbit coming
+        round the presence."""
+        return (not scene.dark and scene.view is None and scene.spring_gl and not scene.flights_panel
+                and scene.dispatch_active(now) and (
+                    not scene.flights_staged or abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0))
 
     def _finish(self, fid, now, scene):
         if self.visible():
@@ -6411,10 +6413,11 @@ class Scene:
                     if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
                         new = 1.0 if self._send_new() else 0.0
                         self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
-                        if (self.flights_view != "off" and not self.flights_faulted and self.spring_gl
+                        if (not self.dark and self.flights_view != "off" and not self.flights_faulted and self.spring_gl
                                 and self.view is None and not self.flights_panel):
                             for row in ds.rows:  # A launch (no thread yet) shows as its planet's birth alone: no
-                                if not row["more"] and not row["flight"]:  # strand, head, name or mark of its own.
+                                if (not row["more"] and not row["flight"]
+                                        and row["outcome"] not in ("not-landed", "unknown")):
                                     row["familiar"], row["poured"], row["held"] = True, -1.0, True
         if msg.get("flights_view") in FLIGHT_VIEWS:
             self.flights_view = msg["flights_view"]
