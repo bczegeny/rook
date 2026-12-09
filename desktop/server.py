@@ -101,6 +101,7 @@ PRESENCE_FILES: dict[str, tuple[str, str]] = {
     "/presence": ("presence.html", "text/html; charset=utf-8"),
     "/presence.css": ("presence.css", "text/css; charset=utf-8"),
     "/presence-host.js": ("presence-host.js", "text/javascript; charset=utf-8"),
+    "/flights.js": ("flights.js", "text/javascript; charset=utf-8"),
 }
 THEME_FILE_RE = re.compile(r"^/themes/([a-z0-9_-]+)/(?:(baked)/)?([a-z0-9_.-]+)$")
 THEME_MIME: dict[str, str] = {
@@ -2782,12 +2783,14 @@ async def _run_check() -> str:
 
             # 12. Shared presence page, theme player assets, and read-only loopback presence token.
             # Without a local presence token (Linux), the presence page and themes are not served, as before.
-            for route in ("/presence", "/presence.css", "/presence-host.js", "/themes/forge/presence.js"):
+            for route in ("/presence", "/presence.css", "/presence-host.js", "/flights.js", "/themes/forge/presence.js"):
                 st, _, _ = await _raw_request(port, f"GET {route} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
                 assert st == 401, (route, st)
             server.local_token = "local-presence-check-token"
             st, _, body = await _raw_request(port, f"GET /presence HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
             assert st == 200 and b"/presence.js" in body and b"/themes/forge/presence.js" in body, st
+            st, _, body = await _raw_request(port, f"GET /flights.js HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            assert st == 200 and b"RookFlights" in body, st
             st, _, body = await _raw_request(
                 port, f"GET /themes/forge/presence.js HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
             )

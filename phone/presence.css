@@ -38,19 +38,70 @@ html, body {
   user-select: none;
 }
 
+/* The dust draws in a fixed box as wide as the Linux overlay's window, so the orbits round the loop never resize it.
+   The form's centre sits 110 px under its top (presence-host.js, ANCHOR_TOP), where the old 220 px box had it. */
 #dust {
-  width: 220px;
-  height: 220px;
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  inline-size: 740px;
+  block-size: 480px;
+  z-index: -1;  /* Under the captions, as the dust drew before them. */
   display: block;
-  margin-inline: auto;
   background: transparent;
+}
+
+/* The threads' names under their planets and the pointed one's detail line, in the label's colours. The page sets
+   each line's place and light every frame. */
+#flights {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 50%;
+}
+
+#flights > div {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  white-space: nowrap;
+  color: rgb(249 207 125);
+  -webkit-text-stroke: 2.4px rgb(9 12 26 / 0.92);
+  paint-order: stroke fill;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+#flights > .name {
+  font: 600 12px / 1.3 var(--face);
+}
+
+#flights > .detail {
+  font: 600 11px / 1.3 ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+@media (prefers-color-scheme: light) {
+  #flights > div {
+    color: rgb(43 26 8);
+    -webkit-text-stroke: 1.2px rgb(247 245 237 / 0.8);
+  }
+}
+
+/* Where the pointer may rest on a planet: RookHelper passes the pointer to the page only over these boxes. */
+.planet-hit {
+  position: absolute;
+  pointer-events: auto;
+}
+
+.planet-hit[hidden] {
+  display: none;
 }
 
 /* The captions, set as the Linux overlay sets them: ivory in an ink halo, crisp charcoal plates in the light theme. */
 #caption {
   display: grid;
   inline-size: 528px;
-  margin: 8px auto 0;
+  margin: 228px auto 0;
   color: rgb(255 242 214);
   text-align: center;
   overflow-wrap: anywhere;
