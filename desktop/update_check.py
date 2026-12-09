@@ -290,6 +290,13 @@ def check_install(base, env):
     run("-C", str(live), "checkout", "-q", "main")
     run("-C", str(live), "branch", "-q", "-d", "dev")
     # The stand-in Rook: the first restart ask is busy with a turn, the next is granted.
+    probe_python = guard / "probe-python"
+    probe_python.write_text("#!/bin/sh\nexit 0\n")
+    probe_python.chmod(0o755)
+    record = xdg / "data/rook/deploy.json"
+    # As the real Rook answers once it starts: the attempt it read from the deploy record, and its own commit.
+    ready = lambda: {"ok": True, "ready": True, "commit": installed(live),  # noqa: E731
+                     "attempt": json.loads(record.read_text()).get("attempt") if record.exists() else None}
     asks, sock = [], socket.socket(socket.AF_UNIX)
     sock.bind(str(xdg / "run/rook.sock"))
     sock.listen()
@@ -305,10 +312,14 @@ def check_install(base, env):
                 while chunk := conn.recv(65536):
                     data += chunk
                 head, _, body = data.decode().partition("\n")
+                if head.endswith("probe python"):  # The deploy probe runs a stand-in that passes: no Rook to start.
+                    conn.sendall(json.dumps({"ok": True, "python": str(probe_python)}).encode())
+                    continue
                 asks.append((head, json.loads(body or "{}")))
                 answer = ({"ok": True, "granted": False, "busy": ["turn"], "waiting": True} if len(asks) == 1 else
                           {"ok": True, "granted": True, "id": asks[-1][1].get("id"), "expires_in": 5}
-                          if head.endswith("restart ask") else {"ok": True, "cancelled": False})
+                          if head.endswith("restart ask") else ready() if head.endswith("ready")
+                          else {"ok": True, "cancelled": False})
                 conn.sendall(json.dumps(answer).encode())
     threading.Thread(target=serve, daemon=True).start()
     untouched = lambda: installed(live) == old and not managed.exists() and asks == []  # noqa: E731
@@ -331,16 +342,16 @@ def check_install(base, env):
         (base / "away.git").rename(bare)
         assert done.returncode and done.stderr.strip().startswith("Rook could not fetch its source.") and untouched(), \
             done.stderr
-        # The update: the checkout moves, then one restart waits for the grant, and the restart note names the version.
+        # The update: the probe passes and the command returns. A background job moves the checkout, one restart
+        # waits for the grant, and the restart note names the version.
         done = relay("update", "--install")
-        assert done.returncode == 0 and f"to {new[:7]}" in done.stdout and "quiet moment" in done.stdout, \
-            done.stdout + done.stderr
-        assert installed(live) == new
+        assert done.returncode == 0 and "quiet moment" in done.stdout, done.stdout + done.stderr
         end = time.monotonic() + 20
         while not managed.exists() and time.monotonic() < end:
             time.sleep(0.1)
         time.sleep(0.5)
-        assert [a[0] for a in asks] == ["rook-settings:restart ask"] * 2, asks
+        assert installed(live) == new
+        assert [a[0] for a in asks if a[0].endswith("restart ask")] == ["rook-settings:restart ask"] * 2, asks
         assert asks[0][1]["who"] == "rook" and new[:7] in asks[0][1]["reason"], asks
         if desk.IS_MAC:
             assert managed.read_text().split("\n")[:1] == [f"launchctl kickstart -k gui/{os.getuid()}/{desk.LAUNCHD_LABEL}"]

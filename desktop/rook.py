@@ -5616,8 +5616,10 @@ class Companion:
 
     def result_health(self, name, message):
         """Item 10: a finished turn's health fact for the agent name. A failed turn is a failure, unless the owner's
-        stop cut it. A quota refusal also takes the next agent (D13), whose own note tells Rook. A setup turn that fails
-        during a live switch fails that switch."""
+        stop cut it, or it refused only a steer while the agent's turn goes on. A quota refusal also takes the next agent
+        (D13), whose own note tells Rook. A setup turn that fails during a live switch fails that switch."""
+        if message.get("turn_goes_on"):  # Pi refused a steer as busy: the agent still works.
+            return
         if message.get("is_error") and not self.cut_waiting:
             error = (message.get("result") or "\n".join(message.get("errors") or [])
                      or f"{self.harness.name} could not finish a turn.")

@@ -28,7 +28,7 @@ if [ -n "${ROOK_INSTALL_TEST_ROOT:-}" ]; then
 else
   TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/rook-fail-test-XXXXXX")"
 fi
-trap 'rm -rf -- "$TEST_ROOT"' EXIT
+trap '[ -z "${ROOK40:-}" ] || kill "$ROOK40" 2>/dev/null || true; rm -rf -- "$TEST_ROOT"' EXIT
 
 FAKE_BIN="$TEST_ROOT/fake-bin"
 mkdir -p "$FAKE_BIN"
@@ -1805,7 +1805,54 @@ LIVE40="$SB40/.local/share/rook/live"
 # An older install whose origin folder is gone: relay.py update points it at the public repository and updates.
 "$REAL_GIT" -C "$LIVE40" remote set-url origin "$TEST_ROOT/gone40"
 : >"$TEST_ROOT/systemctl.log"
-OUT40B="$(relay40 "$SB40" "" "$PUB40" 2>&1)" || fail "40 update after a dead origin failed: $OUT40B"
+# The update probes the new commit with Rook's Python and waits for the restarted Rook to answer ready. This sandbox
+# runs no Rook, so a stand-in answers as a running one does: a probe Python that passes, the restart grant, and ready.
+mkdir -p "$SB40/run" && chmod 700 "$SB40/run"
+printf '#!/bin/sh\nexit 0\n' >"$SB40/probe-ok" && chmod +x "$SB40/probe-ok"
+"$REAL_PY3" - "$SB40" <<'PY' >"$TEST_ROOT/rook40.log" 2>&1 &
+import json, socket, subprocess, sys
+from pathlib import Path
+sb = Path(sys.argv[1])
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(str(sb / "run/rook.sock"))
+sock.listen()
+sock.settimeout(120)  # Never outlives the suite: a stand-in left behind exits on its own.
+while True:
+    try:
+        conn, _ = sock.accept()
+    except TimeoutError:
+        sys.exit(0)
+    conn.settimeout(None)
+    with conn:
+        data = b""
+        while chunk := conn.recv(65536):
+            data += chunk
+        head, _, body = data.decode().partition("\n")
+        if head.endswith("probe python"):
+            answer = {"ok": True, "python": str(sb / "probe-ok")}
+        elif head.endswith("restart ask"):
+            answer = {"ok": True, "granted": True, "id": json.loads(body or "{}").get("id"), "expires_in": 5}
+        elif head.endswith("ready"):
+            record = sb / ".local/share/rook/deploy.json"
+            commit = subprocess.run(["git", "-C", str(sb / ".local/share/rook/live"), "rev-parse", "HEAD"],
+                                    capture_output=True, text=True).stdout.strip()
+            answer = {"ok": True, "ready": True, "commit": commit,
+                      "attempt": json.loads(record.read_text()).get("attempt") if record.exists() else None}
+        else:
+            answer = {"ok": True}
+        conn.sendall(json.dumps(answer).encode())
+PY
+ROOK40=$!
+for _ in $(seq 50); do [ -S "$SB40/run/rook.sock" ] && break; kill -0 "$ROOK40" 2>/dev/null || break; sleep 0.1; done
+[ -S "$SB40/run/rook.sock" ] || fail "40 the stand-in Rook did not open its socket: $(cat "$TEST_ROOT/rook40.log")"
+set +e
+OUT40B="$(relay40 "$SB40" "" "$PUB40" 2>&1)"
+RC40B=$?
+set -e
+kill "$ROOK40" 2>/dev/null || true
+wait "$ROOK40" 2>/dev/null || true
+ROOK40=""
+[ "$RC40B" -eq 0 ] || fail "40 update after a dead origin failed: $OUT40B"
 printf '%s\n' "$OUT40B" | grep -qF "Rook's source folder $TEST_ROOT/gone40 is gone, so Rook now updates from $PUB40." \
   || fail "40 update did not say it repointed origin: $OUT40B"
 [ "$("$REAL_GIT" -C "$LIVE40" remote get-url origin)" = "$PUB40" ] || fail "40 update did not repoint the dead origin"
