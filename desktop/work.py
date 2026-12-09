@@ -366,9 +366,11 @@ def supersede_wait(entry, now):
 
 
 def thread_news(data, machine, thread, state, news, outcome, now):
-    """The watcher read a thread. state is the watcher's: busy, needs, decision, finished, a stopped state, or news.
-    outcome is its words for that state, and for a decision the question. A busy thread moves sent entries, and the
-    waits the watcher set, to running. news, from a delegated child, changes only the news. Any other state moves
+    """The watcher read a thread. state is the watcher's: busy, needs, decision, finished, held, a stopped state, or
+    news. outcome is its words for that state, for a decision the question, and for held what the thread still waits
+    on. A busy thread moves sent entries, and the waits the watcher set, to running. held, a turn end while T3 still
+    holds work for the thread, keeps sent and running entries running with what it waits on, never done. news, from a
+    delegated child, changes only the news. Any other state moves
     sent, running and waiting entries: finished to done, the rest to waiting on the owner. A finish never ends a wait
     on the owner, since only the owner's answer does: an entry that waits on the thread's question waits on a check of
     it instead, since the request may have lapsed, and any other wait stays as it is. The watcher sends busy first
@@ -382,6 +384,9 @@ def thread_news(data, machine, thread, state, news, outcome, now):
         elif state == "news":
             if news and entry["state"] in OPEN:
                 entry["news"] = one_line(news)
+        elif state == "held":
+            if entry["state"] in ("sent", "running"):
+                change(entry, {"state": "running", "waits_on": outcome, **({"news": news} if news else {})}, "watcher", now)
         elif entry["state"] in ("sent", "running", "waiting"):
             asked = entry["state"] == "waiting" and asks(entry.get("waits_on")) and state != "needs"
             if state == "finished" and entry["state"] == "waiting" and not asked:
@@ -431,6 +436,8 @@ def line(entry, now):
     state = {"drafted": drafted, "waiting": f"Waiting on {entry.get('waits_on') or settings.render(OWNER)}",
              "live": f"Live since {when(entry.get('live_at') or entry['changed'], now)}"}.get(
                  entry["state"], entry["state"].capitalize())
+    if entry["state"] == "running" and entry.get("waits_on"):  # Its thread's turn ended, and T3 still holds its work.
+        state = f"Running, and its thread waits on {entry['waits_on']}"
     source = ", from its thread" if str(entry.get("by")).startswith("thread ") else ""
     place = where(entry)
     about = entry.get("wish") or entry.get("name")
@@ -514,6 +521,9 @@ def check():
     change(a, {"state": "waiting", "waits_on": "a reviewer's approval"}, "rook", now + 4)
     thread_news(data, "nimbus-pc", "t-1", "busy", None, None, now + 5)  # A wait Rook set stays.
     assert a["state"] == "waiting" and a["waits_on"] == "a reviewer's approval"
+    # A turn end while T3 still holds work is not a finish: the entry runs on, with what its thread waits on.
+    thread_news(data, "nimbus-pc", "t-2", "held", "Two helpers out.", "2 subagents", now + 6)
+    assert b["state"] == "running" and b["waits_on"] == "2 subagents" and "its thread waits on 2 subagents" in line(b, now)
     thread_news(data, "nimbus-pc", "t-2", "finished", "PR 12 is open.", "finished its turn", now + 6)
     assert b["state"] == "done" and b["finished"] == now + 6 and b["news"] == "PR 12 is open."
     thread_news(data, "nimbus-pc", "t-2", "needs", "Again?", "is waiting", now + 7)  # A finished entry stays done.

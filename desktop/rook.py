@@ -7308,7 +7308,9 @@ class Companion:
                 note = f" ({err})" if err else ""
                 return {"ok": False, "error": f"No machine named {machine}. Machines: {', '.join(watch.machines())}.{note}"}
             place = data.get("place") if isinstance(data.get("place"), dict) else None  # A Herdr send's row.
-            self.watcher.add(thread, machine, data.get("title"), mark_work=False, place=place)  # It answers nothing.
+            # It answers nothing. A repeat on a watch whose work is still open changes nothing: it adds no send.
+            if place or not watch.still_open(self.watcher.entries.get((machine, thread))):
+                self.watcher.add(thread, machine, data.get("title"), mark_work=False, place=place)
             if thread.startswith(watch.HERDR):  # relay.py herdr sent to or started this agent.
                 where, agent = watch.herdr_target(thread)
                 self.roster.put({"orchestrator": "herdr", "machine": where or machine, "id": agent, "title": agent,

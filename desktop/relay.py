@@ -1223,8 +1223,9 @@ def ask_watch(thread, machine, title, place=None):
     answer = ask_rook("watch", json.dumps({"thread": thread, "machine": machine, "title": title, "place": place}))
     if answer is None:
         entries = watch.load()
-        watch.add(entries, thread, machine, title, place=place)
-        watch.save(entries)
+        if place or not watch.still_open(entries.get((machine, thread))):  # A repeat on an open watch changes nothing.
+            watch.add(entries, thread, machine, title, place=place)
+            watch.save(entries)
     return answer
 
 
