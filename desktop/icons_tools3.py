@@ -140,6 +140,7 @@ def build_globe3_a(grains, rng):
 def eval_globe3_a(name, points, scene, now):
     d = _age(scene, now)
     spin = LENS_SPIN * d
+    cy, sy, ct, st = cos(spin), sin(spin), cos(LENS_TILT), sin(LENS_TILT)
     lx, ly, lz = _lens_at(d)
     pose = _Pose(name, scene, now, 0.0, 0.0, span=LENS_GLOBE)
     for rec in points:
@@ -147,7 +148,7 @@ def eval_globe3_a(name, points, scene, now):
         if kind in ("rim", "handle"):
             pose.put(*_lens_part(kind, *rec[4:], lx, ly, lz), 0.8 if kind == "rim" else 0.9)
             continue
-        x, y, z = _turn(*rec[5:], spin, LENS_TILT)
+        x, y, z = dp._rot_yx(*rec[5:], cy, sy, ct, st)
         b, gate = rec[4], False
         if z > 0.0 and math.hypot(x - lx, y - ly) < LENS_R:  # Under the glass: the middle shows enlarged, and the
             x, y = lx + (x - lx) * LENS_ZOOM, ly + (y - ly) * LENS_ZOOM  # rest of the disc is out of its view.

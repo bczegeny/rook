@@ -40,7 +40,8 @@ def _by_angle(points):
 
 def _depth_shade(z2: float, z_span: float = 46.0):
     """Map rotated view-space Z to (brightness, z_norm in [-1, 1]) with crisp 4.6x 3D depth contrast."""
-    zn = max(-1.0, min(1.0, z2 / z_span))
+    zn = z2 / z_span
+    zn = -1.0 if zn < -1.0 else zn if zn < 1.0 else 1.0
     d = 0.5 + 0.5 * zn
     # Far grains sit cleanly at 0.30x while near grains climb to 1.38x (4.6x near-to-far contrast).
     return 0.30 + 1.08 * (d ** 1.25), zn
@@ -1026,7 +1027,7 @@ RIPPLE_BIRTH, RIPPLE_END, CORE_R = 0.9 * HALO_RING, 5.0, 6.4
 
 
 def _smooth(x: float) -> float:
-    x = min(1.0, max(0.0, x))
+    x = 1.0 if x >= 1.0 else x if x > 0.0 else 0.0
     return x * x * (3.0 - 2.0 * x)
 
 

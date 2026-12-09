@@ -3547,8 +3547,10 @@ class Companion:
             fields = {"quiet": not self.matt_turn, **fields}
             if getattr(self, "retrying", False) and self.latest_turn in self.pending_turns and "retrying" not in fields:
                 fields = {**fields, "retrying": True}
-        # The Mac panel's overlay line goes on a state change or with more than a level, never with each mic level.
-        mac_overlay = _desk.IS_MAC and state and (state != self.overlay_last.get("state") or set(fields) - {"level"})
+        # The Mac panel's overlay line goes on a state change or with more than a level, never with each mic level. A
+        # send's fan rows go too, with no state: the page draws the send's planets from them.
+        mac_overlay = _desk.IS_MAC and (state and (state != self.overlay_last.get("state") or set(fields) - {"level"})
+                                        or "send" in fields)
         entering_speaking = False
         if state and state != self.overlay_last.get("state"):
             self.state_at = time.monotonic()
@@ -3577,7 +3579,8 @@ class Companion:
             send(self.overlay, payload)
         if _desk.IS_MAC:
             shown = {key: fields[key] for key in ("caption", "seconds", "seconds_left") if key in fields}
-            self.to_mac_panel(*([{"event": "overlay", "overlay": {"state": state, **fields}}] if mac_overlay else []),
+            line = {**({"state": state} if state else {}), **fields}
+            self.to_mac_panel(*([{"event": "overlay", "overlay": line}] if mac_overlay else []),
                               *([{"event": "caption", **shown}] if "caption" in shown or "seconds_left" in shown else []),
                               *([{"event": "level", "level": fields["level"]}] if "level" in fields else []))
 
@@ -7017,8 +7020,9 @@ class Companion:
                                 "flights_view": self.flights_view,
                                 **({"dark": True} if self.gone_dark() else {}),
                                 **({"waiting": waiting} if waiting else {})})
-        if _desk.IS_MAC and font:
-            self.to_mac_panel({"event": "overlay", "overlay": {"font": font}})
+        if _desk.IS_MAC:  # The page draws the flights as the overlay does (phone/flights.js).
+            self.to_mac_panel({"event": "overlay", "overlay": {**({"font": font} if font else {}),
+                                                               "flights_view": self.flights_view}})
 
     def voice_values(self):
         """The voice settings in force, each as (value, source): the settings file over the flags."""
@@ -10361,9 +10365,7 @@ class Companion:
         of the owner's running turn, while the overlay shows that turn's forms, as it does the old send form. The name is a
         thread's title from what Rook holds: the launch's title, a build thread's name, the roster, or the watch list. Never a
         lookup on this path."""
-        overlay = getattr(self, "overlay", None)  # Stand-ins in the checks may have none.
-        if (not overlay or overlay.returncode is not None or self.warming
-                or self.latest_turn not in self.pending_turns):
+        if self.flights_surface() is None or self.warming or self.latest_turn not in self.pending_turns:
             return
         if not self.fan or self.fan["turn"] != self.latest_turn:
             self.fan = {"turn": self.latest_turn, "rows": [], "new": False}
@@ -10403,13 +10405,28 @@ class Companion:
         except Exception:  # A pulse never stops the watcher's other news.
             pass
 
+    def flights_surface(self):
+        """Where the flights' news goes: the overlay while it runs, else on a Mac RookHelper's presence page, or None."""
+        overlay = getattr(self, "overlay", None)  # Stand-ins in the checks may have none.
+        if overlay and overlay.returncode is None:
+            return overlay
+        helper = getattr(self, "mac_helper", None)
+        return helper if _desk.IS_MAC and helper and helper.returncode is None else None
+
+    def flights_out(self, surface, payload):
+        """Send the flights' news to surface (see flights_surface): RookHelper takes it as an overlay line."""
+        if surface is getattr(self, "mac_helper", None):
+            self.to_mac_panel({"event": "overlay", "overlay": payload})
+        else:
+            send(surface, payload)
+
     def flight_pulse(self, flight, way):
         """Tell the overlay, at the moment it happens, that a message went out to a flight (way "out") or that its news
         was queued for Rook (way "in"). The overlay decides what to draw."""
-        overlay = getattr(self, "overlay", None)  # Stand-ins in the checks may have none.
-        if flight and self.flights_view != "off" and overlay and overlay.returncode is None:
+        overlay = self.flights_surface()
+        if flight and self.flights_view != "off" and overlay is not None:
             try:
-                send(overlay, {"flight_pulse": {"id": flight, "way": way}})
+                self.flights_out(overlay, {"flight_pulse": {"id": flight, "way": way}})
             except Exception:  # A pulse is only a picture, such as to an overlay that just closed: it never stops news.
                 pass
 
@@ -10449,8 +10466,8 @@ class Companion:
         self.flights_wake = asyncio.Event()
         flights, names, problem = {}, (None, {}), None
         while True:
-            overlay = getattr(self, "overlay", None)
-            if self.flights_view == "off" or not overlay or overlay.returncode is not None:
+            overlay = self.flights_surface()
+            if self.flights_view == "off" or overlay is None:
                 flights = {}  # What ends while nothing shows never lands late as fresh news.
                 await self.flights_wake.wait()
             else:
@@ -10479,7 +10496,7 @@ class Companion:
                         flights[fid] = flight
                 shown = list(flights.values())
                 if shown != self.flights_sent and self.flights_view != "off" and overlay.returncode is None:
-                    send(overlay, {"flights": shown})
+                    self.flights_out(overlay, {"flights": shown})
                     self.flights_sent = shown
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.flights_wake.wait(), FLIGHT_SECONDS)
@@ -10497,7 +10514,7 @@ class Companion:
                 "doing": row["name"], "children": []})}
             if wake := getattr(self, "flights_wake", None):  # Its planet now, while the burst can still give it birth.
                 wake.set()
-            if self.overlay and self.overlay.returncode is None:
+            if self.flights_surface() is not None:
                 self.show(None, send=[{"id": key, "outcome": row["outcome"], "flight": flight}])
 
     def settle_fan(self, key, outcome):
@@ -10506,7 +10523,7 @@ class Companion:
         row = next((row for row in (self.fan or {}).get("rows", ()) if row["id"] == key), None)
         if row and row["outcome"] != outcome:
             row["outcome"] = outcome
-            if self.overlay and self.overlay.returncode is None:
+            if self.flights_surface() is not None:
                 self.show(None, send=[{"id": key, "outcome": outcome}])
 
     async def reconcile_sends(self):

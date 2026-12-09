@@ -507,6 +507,11 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, copy) NSArray<NSValue *> *hitRects;  // Where the page takes the pointer, in page points.
 @property (nonatomic, strong) NSTimer *followTimer;
 @property (nonatomic, strong) NSScreen *followTarget;
+// The page's least window size, for the orbits round the loop (presence-host.js): 0 for none.
+@property (nonatomic, assign) CGFloat minWidth;
+@property (nonatomic, assign) CGFloat minHeight;
+// Held while Rook runs, so App Nap never slows the page's frames while another app is in front. The Mac may still sleep.
+@property (nonatomic, strong) id<NSObject> activityToken;
 @end
 
 static BOOL isLoopbackURL(NSURL *url) {
@@ -522,6 +527,9 @@ static BOOL isLoopbackURL(NSURL *url) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    self.activityToken = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                          reason:@"Keep Rook presence rendering at display refresh rate"];
 
     NSRect frame = [self panelFrameOn:NSScreen.mainScreen];
 
@@ -534,6 +542,7 @@ static BOOL isLoopbackURL(NSURL *url) {
     panel.opaque = NO;
     panel.backgroundColor = [NSColor clearColor];
     panel.hasShadow = NO;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;  // A resize for the orbits or the answer lands at once.
     panel.ignoresMouseEvents = YES;
     panel.hidesOnDeactivate = NO;
     panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces
@@ -598,6 +607,14 @@ static BOOL isLoopbackURL(NSURL *url) {
     }
 }
 
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    if (self.activityToken) {
+        [[NSProcessInfo processInfo] endActivity:self.activityToken];
+        self.activityToken = nil;
+    }
+}
+
 // Top centre of the screen, as Rook sits on Linux: the middle of the whole screen, so a side Dock does not push it
 // off-centre, and below the menu bar. Whole points, so the panel stays sharp on a 1x screen.
 - (NSRect)panelFrameOn:(NSScreen *)screen {
@@ -609,6 +626,9 @@ static BOOL isLoopbackURL(NSURL *url) {
         CGFloat cap = MIN(kAnswerShare * screenFrame.size.height, screenFrame.size.height - 2 * kAnswerMargin);
         h = MAX(h, MIN(kAnswerTop + cap + kAnswerMargin, screenFrame.size.height - 24));
     }
+    // Room the page asks for: the orbits round the loop. The top stays put, so the window grows down and out.
+    w = MAX(w, MIN(self.minWidth, screenFrame.size.width));
+    h = MAX(h, MIN(self.minHeight, screenFrame.size.height - 24));
     return NSMakeRect(round(NSMidX(fullFrame) - w / 2), round(NSMaxY(screenFrame) - h - 24), w, h);
 }
 
@@ -649,6 +669,14 @@ static BOOL isLoopbackURL(NSURL *url) {
             if (ok) [rects addObject:[NSValue valueWithRect:NSMakeRect(v[0], v[1], v[2], v[3])]];
         }
         self.hitRects = rects;
+        CGFloat (^size)(id) = ^CGFloat(id v) {
+            double d = [v isKindOfClass:[NSNumber class]] ? [v doubleValue] : 0;
+            return isfinite(d) && d > 0 ? (CGFloat)round(MIN(d, 10000.0)) : 0;
+        };
+        CGFloat nextWidth = size(body[@"minWidth"]), nextHeight = size(body[@"minHeight"]);
+        BOOL resize = nextWidth != self.minWidth || nextHeight != self.minHeight;
+        self.minWidth = nextWidth;
+        self.minHeight = nextHeight;
         if (nextOpen != self.panelOpen && self.panel) {
             self.panelOpen = nextOpen;
             self.panel.takesKeys = nextOpen;
@@ -657,8 +685,12 @@ static BOOL isLoopbackURL(NSURL *url) {
                 [self.panel orderOut:nil];
                 [self.panel orderFrontRegardless];
             }
+            resize = YES;
+        }
+        if (resize && self.panel) {
             NSScreen *scr = self.panel.screen ?: NSScreen.mainScreen;
-            [self.panel setFrame:[self panelFrameOn:scr] display:YES];
+            NSRect next = [self panelFrameOn:scr];
+            if (!NSEqualRects(next, self.panel.frame)) [self.panel setFrame:next display:YES];
         }
         [self updateMouseHitTest];
     } else if ([action isEqualToString:@"open_url"]) {

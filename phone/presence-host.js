@@ -35,6 +35,18 @@
   let hoverCaption = false;
   let closing = 0;
   let lastHits = "";
+  // The threads in flight round the loop (phone/flights.js), with the Devs dust only. The form's centre sits
+  // ANCHOR_TOP CSS px under the page's top. The page tells RookHelper the room the orbits need, and each planet's box.
+  const ANCHOR_TOP = 110;
+  const SEND_SETTLE = 1.2;  // Seconds after the send form starts that a send's throws leave: its grains have arrived.
+  let flights = (!pack && typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
+    ? RookFlights.create() : null;
+  let flightHits = "";
+  let planetBoxes = [];
+  let flightRoom = { minWidth: 0, below: 0 };
+  let hoverPlanet = null;
+  let sendFormAt = null;
+  let labelDrop = 0;
 
   function postNative(payload) {
     try {
@@ -55,14 +67,94 @@
       return [r.left - grow[0], r.top - grow[1], r.width + grow[0] + grow[2], r.height + grow[1] + grow[3]].map(Math.round);
     };
     const hits = [];
-    document.getElementById("swarm-hit").hidden = !answer;
-    if (answer) hits.push(box(document.getElementById("swarm-hit")));
+    // A hover on the resting loop opens the threads in flight, with or without an answer.
+    const loop = Boolean(answer) || Boolean(flights?.hoverable());
+    document.getElementById("swarm-hit").hidden = !loop;
+    if (loop) hits.push(box(document.getElementById("swarm-hit")));
+    for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
     if (panelOpen) hits.push(box(document.getElementById("answer-panel")));
     else if (captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
-    const key = JSON.stringify([panelOpen, hits]);
+    const minWidth = flightRoom.minWidth;
+    const minHeight = flightRoom.below ? Math.ceil(ANCHOR_TOP + flightRoom.below) : 0;
+    const key = JSON.stringify([panelOpen, hits, minWidth, minHeight]);
     if (key === lastHits) return;
     lastHits = key;
-    postNative({ action: "panel_state", open: panelOpen, hits });
+    postNative({ action: "panel_state", open: panelOpen, hits, minWidth, minHeight });
+  }
+
+  // Each frame of the dust: the flights' step and grains, their names, and the boxes the pointer may rest on.
+  function flightsFrame() {
+    const now = performance.now() / 1000;
+    const sending = /^send_/.test(presence.form() || "");
+    if (sending && sendFormAt === null) sendFormAt = now;
+    else if (!sending) sendFormAt = null;
+    const frame = flights.step(now, {
+      resting: moodAndKind()[0] === "resting", thinking: state.rook === "thinking", drawable: !state.dark && !panelOpen,
+    });
+    drawFlightLabels(frame.offsetY);
+    syncFlightHits(frame.offsetY);
+    return frame;
+  }
+
+  function drawFlightLabels(drop) {
+    const layer = document.getElementById("flights");
+    const list = flights.labels;
+    while (layer.children.length < list.length) layer.append(node("div"));
+    for (let i = 0; i < layer.children.length; i++) {
+      const el = layer.children[i];
+      const l = list[i];
+      if (!l) {
+        if (el.style.opacity !== "0") el.style.opacity = "0";
+        continue;
+      }
+      if (el.className !== l.kind) el.className = l.kind;
+      if (el.textContent !== l.text) el.textContent = l.text;
+      el.style.opacity = l.a.toFixed(3);
+      el.style.transform = `translate(${l.x.toFixed(1)}px, ${(ANCHOR_TOP + drop + l.y).toFixed(1)}px) translateX(-50%)`;
+    }
+    const rounded = Math.round(drop);  // The tool label stays under the form as it drops.
+    if (rounded !== labelDrop) {
+      labelDrop = rounded;
+      document.getElementById("label").style.translate = `0 ${rounded}px`;
+    }
+  }
+
+  // The planets' boxes in page px, on a 4 px grid, so a slow orbit reports them a few times a second, not each frame.
+  function syncFlightHits(drop) {
+    const q = (v) => Math.round(v / 4) * 4;
+    const cx = innerWidth / 2;
+    const boxes = flights.boxes().map(([id, x, y, w, h]) => [id, q(cx + x - 4), q(ANCHOR_TOP + drop + y - 4), q(w + 8),
+                                                              q(h + 8)]);
+    const room = flights.room();
+    const key = JSON.stringify([boxes, room.minWidth, Math.ceil(room.below), flights.hoverable()]);
+    if (key === flightHits) return;
+    flightHits = key;
+    planetBoxes = boxes;
+    flightRoom = room;
+    const layer = document.getElementById("planet-hits");
+    while (layer.children.length < boxes.length) {
+      const hit = layer.appendChild(node("div", "planet-hit"));
+      hit.addEventListener("pointerenter", () => {
+        hoverPlanet = hit.dataset.id || null;
+        flights.pointer(hoverLoop, hoverPlanet, performance.now() / 1000);
+      });
+      hit.addEventListener("pointerleave", () => {
+        if (hoverPlanet === hit.dataset.id) hoverPlanet = null;
+        flights.pointer(hoverLoop, hoverPlanet, performance.now() / 1000);
+      });
+    }
+    [...layer.children].forEach((hit, k) => {
+      const b = boxes[k];
+      hit.hidden = !b;
+      if (!b) return;
+      hit.dataset.id = b[0];
+      Object.assign(hit.style, { left: `${b[1]}px`, top: `${b[2]}px`, width: `${b[3]}px`, height: `${b[4]}px` });
+    });
+    if (hoverPlanet && !boxes.some((b) => b[0] === hoverPlanet)) {
+      hoverPlanet = null;
+      flights.pointer(hoverLoop, null, performance.now() / 1000);
+    }
+    reportHits();
   }
 
   function captionOpens() {
@@ -626,6 +718,13 @@
       if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;
       if (typeof o.state === "string") overlayDetails(o);
       if (Array.isArray(o.answers)) seedAnswers(o.answers);
+      if (flights) {  // The flights' news, in the Linux overlay's order: a send comes before this message's flights.
+        const now = performance.now() / 1000;
+        if (typeof o.flights_view === "string") flights.setView(o.flights_view);
+        if (Array.isArray(o.send)) flights.send(o.send, now, sendFormAt === null ? 0 : sendFormAt + SEND_SETTLE - now);
+        if (Array.isArray(o.flights)) flights.apply(o.flights, now);
+        if (o.flight_pulse && typeof o.flight_pulse === "object") flights.pulse(o.flight_pulse.id, o.flight_pulse.way, now);
+      }
     }
     render();
   }
@@ -668,8 +767,13 @@
     const body = document.getElementById("answer-body");
     const copyAll = document.getElementById("answer-copy");
     hit.addEventListener("click", toggleAnswer);
-    hit.addEventListener("pointerenter", () => { hoverLoop = true; drawLabel(); });
-    hit.addEventListener("pointerleave", () => { hoverLoop = false; drawLabel(); });
+    const loopHover = (on) => {
+      hoverLoop = on;
+      drawLabel();
+      flights?.pointer(on, hoverPlanet, performance.now() / 1000);
+    };
+    hit.addEventListener("pointerenter", () => loopHover(true));
+    hit.addEventListener("pointerleave", () => loopHover(false));
     // The captions sit under the pointer-less body; RookHelper passes the pointer to the page only over their box.
     caption.style.pointerEvents = "auto";
     caption.addEventListener("click", () => { if (captionOpens()) toggleAnswer(); });
@@ -717,6 +821,7 @@
   }
 
   async function boot() {
+    document.body.classList.toggle("pack-mode", Boolean(pack));
     bindAnswerPanel();
     const canvas = document.getElementById("dust");
     if (pack && typeof ThemePresence !== "undefined") {
@@ -725,7 +830,10 @@
       presence = RookPresence;
     }
     if (presence) {
-      await presence.load(canvas);
+      await presence.load(canvas, { animateAtRest: true, anchorTop: ANCHOR_TOP });
+      if (presence === RookPresence && flights) {
+        presence.setLayer(flightsFrame);
+      }
       state.ready = true;
       render();
     }
@@ -746,6 +854,9 @@
         forms: presence?.forms ? presence.forms().length : 0,
         answers: answers.length,
         panelOpen,
+        frames: presence?.stats?.frames ?? 0,
+        running: Boolean(presence?.stats?.running),
+        flights: flights ? flights.info() : null,
       };
     },
   };

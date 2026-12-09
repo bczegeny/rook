@@ -390,6 +390,7 @@ const ThemePresence = (() => {
   function phone({ base }) {
     const KIND_STATES = { sending: "send", launching: "send", showing: "open", timing: "timer", waiting: "waiting" };
     let canvas = null, ctx = null, presence = null, dpr = 1, frame = null, mood = "resting", kind = null;
+    let animateAtRest = false;
     const stats = { frames: 0, running: false };
     const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
     const clock = () => performance.now() / 1000;
@@ -416,10 +417,9 @@ const ThemePresence = (() => {
       frame = null;
       if (document.hidden || !presence) return halt();
       draw();
-      // Icons play at 12 to 24 frames a second; draw at 30 while something changes or the voice drives the
-      // icon, and at the icon's own rate otherwise.
-      const busy = presence.busy(clock());
-      frame = busy ? requestAnimationFrame(tick) : setTimeout(() => { frame = requestAnimationFrame(tick); }, 1000 / 24);
+      // The desktop follows the display's frame clock. Each icon still plays at its baked rate.
+      const fullRate = (animateAtRest && !reduce) || presence.busy(clock());
+      frame = fullRate ? requestAnimationFrame(tick) : setTimeout(() => { frame = requestAnimationFrame(tick); }, 1000 / 24);
     }
     function wake() {
       if (frame === null && presence && !document.hidden) { stats.running = true; frame = requestAnimationFrame(tick); }
@@ -428,8 +428,9 @@ const ThemePresence = (() => {
       if (frame !== null) { cancelAnimationFrame(frame); clearTimeout(frame); frame = null; }
       stats.running = false;
     }
-    async function load(target) {
+    async function load(target, options = {}) {
       canvas = target;
+      animateAtRest = options.animateAtRest ?? false;
       ctx = canvas.getContext("2d");
       const { pack, icons } = await loadPack(base);
       presence = new Presence(pack, icons);

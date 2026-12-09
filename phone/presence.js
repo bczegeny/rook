@@ -2,14 +2,21 @@
 // phone/forms.py from desktop/overlay.py and desktop/devs_pack.py). The motion follows the overlay's Scene: each grain
 // on its own spring with its own delay, a slight curl in flight, a shimmer, and a few grains slipping loose once a form
 // has settled. It draws as the desktop's Devs look does, in WebGL 2 (see DustGL below), and as plain squares on a 2D
-// canvas where WebGL 2 is missing. It draws only while something moves. At rest the loop flows at a low frame rate,
-// then holds still.
+// canvas where WebGL 2 is missing. On the phone, the resting loop slows down and then holds still.
 "use strict";
 
 const RookPresence = (() => {
   const REST_FPS = 20;
   const REST_FLOW_SECONDS = 45;  // After this long at rest with nothing new, the loop holds still until something happens.
   const REST_Y = -6;  // The resting loop's height in the canvas, a little above the working forms' centre.
+  // The overlay's form switch (desktop/overlay.py, Scene._move): each grain's target eases from the old form to the new
+  // over SWITCH_FLY s after its delay, straying up to SWITCH_SCATTER px on its own way, and grains slip loose only
+  // LOOSE_SETTLE s after the last flight has ended. The springs are 1.08 times stiffer with 1.18 w damping.
+  const SWITCH_FLY = 0.35;
+  const SWITCH_SCATTER = 9.0;
+  const LOOSE_SETTLE = 0.45;
+  const STIFF = 1.08;
+  const DAMP = 1.18;
   // The checks' quiet presence: the 2D canvas at one pixel to a form unit and ten frames a second, so a headless check
   // tests the page's logic without rendering the dust in software. Only a browser driven over DevTools can turn it
   // on, by defining window.rookCheckPresence before the page's scripts run (phone/check.py does). The app never sets
@@ -33,6 +40,9 @@ const RookPresence = (() => {
   let height = 0;
   let scale = 1;
   let zoom = 1;  // The presence-only view scales the canvas up; the canvas draws this much sharper to match.
+  let animateAtRest = false;
+  let anchorTop = null;  // Where the form's centre sits, in CSS px from the canvas top; null for the middle.
+  let layer = null;  // Extra grains drawn with the form's own (see setLayer), and how far the presence drops.
   const forms = {};
   let g = null;  // Each grain's constants.
   let x, y, vx, vy, depth, loose, tx, ty, tb, ox, oy, ob, zn, tz, oz;  // z: each grain's depth, -1 far to 1 near.
@@ -64,8 +74,10 @@ const RookPresence = (() => {
     return out;
   }
 
-  async function load(target) {
+  async function load(target, options = {}) {
     canvas = target;
+    animateAtRest = options.animateAtRest ?? false;
+    anchorTop = options.anchorTop ?? null;
     const res = await fetch("/forms.json", { cache: "force-cache" });
     data = await res.json();
     dust = QUIET ? null : DustGL(canvas, data.look);
@@ -427,32 +439,40 @@ const RookPresence = (() => {
     const resting = view.form === "loop";
     view.extra += ((resting ? 0 : 1) - view.extra) * glide(dt, resting ? 0.35 : 0.15);
     const idx = resting && view.extra < 0.01 ? restIdx : allIdx;
-    if (!resting && t - view.formAt > 1) carryLoose(t, dt);
+    // Listening and speaking switch at once, so the voice never waits; so does the loop at a turn's end.
+    const fly = m === "listening" || m === "speaking" || view.form === "loop" ? 0 : SWITCH_FLY;
+    // The longest delay is 0.3 s. No grain slips loose while grains still fly, where a weak spring would leave it behind.
+    if (!resting && view.loosen <= 0.05 && t >= view.formAt + 0.3 + fly + LOOSE_SETTLE) carryLoose(t, dt);
 
     targets(view.form, t, tx, ty, tb, tz);
-    const moving = t - view.formAt < 0.3 + 0.3;
+    const moving = t - view.formAt < 0.3 + Math.max(fly, 0.3);
     if (moving) targets(view.prev, t, ox, oy, ob, oz);
-    const steps = dt <= 0.034 ? 1 : Math.ceil(dt / 0.034);
-    const h = dt / steps;
     const pace = view.pace;
+    // A long step splits into steps of at most 0.034 s, shorter for stiffer springs, so the springs stay stable.
+    const limit = Math.min(0.034, 0.075 / (pace * STIFF));
+    const steps = dt <= limit ? 1 : Math.ceil(dt / limit);
+    const h = dt / steps;
     const jitter = (35 + 900 * view.loosen) * pace * pace;
+    const scatter = SWITCH_SCATTER / 0.49;  // curl is at most 0.7.
     const { sin, cos } = Math;
     for (const i of idx) {
       const since = t - view.formAt - g.delay[i];
-      let gx;
-      let gy;
-      if (moving && since < 0) {
-        gx = ox[i];
-        gy = oy[i];
-        depth[i] = ob[i];
-        zn[i] = oz[i];
+      let gx = tx[i];
+      let gy = ty[i];
+      if (moving && since < fly) {
+        // Eased from the old form's place to the new one's, each grain straying a little on its own way and settling
+        // as it arrives. With no flight (fly 0) a grain holds the old form until its delay has passed.
+        const u = since <= 0 ? 0 : 1 - (1 - since / fly) ** 3;
+        const s = scatter * g.curl[i] * g.curl[i] * sin(Math.PI * u);
+        gx = ox[i] + (gx - ox[i]) * u + s * cos(i * 2.39996);
+        gy = oy[i] + (gy - oy[i]) * u + s * sin(i * 2.39996);
+        depth[i] = ob[i] + (tb[i] - ob[i]) * u;
+        zn[i] = oz[i] + (tz[i] - oz[i]) * u;
       } else {
-        gx = tx[i];
-        gy = ty[i];
         depth[i] = tb[i];
         zn[i] = tz[i];
       }
-      const w = g.omega[i] * (view.err ? 1 - 0.6 * view.err : 1) * pace;
+      const w = g.omega[i] * STIFF * (view.err ? 1 - 0.6 * view.err : 1) * pace;
       const k = w * w * (loose[i] > t ? 0.03 : 1);
       const bend = since > 0 && since < 0.5 / pace ? g.curl[i] * k * 0.5 * (1 - since * 2 * pace) : 0;
       const p = t * g.freq[i] + g.phase[i];
@@ -461,8 +481,8 @@ const RookPresence = (() => {
       for (let s = 0; s < steps; s++) {
         const dx = gx - x[i];
         const dy = gy - y[i];
-        let ax = k * dx - 1.1 * w * vx[i] + jx;
-        let ay = k * dy - 1.1 * w * vy[i] + jy;
+        let ax = k * dx - DAMP * w * vx[i] + jx;
+        let ay = k * dy - DAMP * w * vy[i] + jy;
         if (bend) {
           ax -= bend * dy;
           ay += bend * dx;
@@ -489,18 +509,25 @@ const RookPresence = (() => {
 
   // The overlay's grain model for the dark theme: additive squares, bucketed by tone and by one of seven levels.
   const buckets = Array.from({ length: 32 }, () => []);
+  const drawn = { N: 0, extra: null, extraN: 0, top: 0 };  // One frame's arguments to DustGL, kept so a frame makes none.
+  let extra = { rows: null, count: 0, offsetY: 0 };  // The layer's grains this frame: x, y, light, z, vx, vy each.
   function draw(idx = view.form === "loop" && view.extra < 0.01 ? restIdx : allIdx) {
+    // The form's centre on the canvas, in CSS px from its top, dropped by the layer's offset.
+    const top = (anchorTop ?? height / 2) + extra.offsetY;
     if (dust) {
-      if (data) dust.draw({ N, x, y, vx, vy, depth, zn, g, idx, width, height, scale, t: view.clock,
-                            intensity: view.intensity * (1 - 0.55 * view.dim), share: view.share, err: view.err,
-                            strands: helixStrands(view.clock) });
+      if (data) {
+        Object.assign(drawn, { N, x, y, vx, vy, depth, zn, g, idx, width, height, scale, t: view.clock, top,
+                               intensity: view.intensity * (1 - 0.55 * view.dim), share: view.share, err: view.err,
+                               strands: helixStrands(view.clock), extra: extra.rows, extraN: extra.count });
+        dust.draw(drawn);
+      }
       stats.frames += 1;
       return;
     }
     if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(scale, 0, 0, scale, width / 2 * scale, height / 2 * scale);
+    ctx.setTransform(scale, 0, 0, scale, width / 2 * scale, top * scale);
     ctx.globalCompositeOperation = "lighter";
     for (const b of buckets) b.length = 0;
     const sparks = [];
@@ -535,12 +562,21 @@ const RookPresence = (() => {
     ctx.beginPath();
     for (const i of sparks) ctx.rect(x[i] - 1.8, y[i] - 1.8, 3.6, 3.6);
     ctx.fill();
+    // The layer's grains as soft gold squares, their light as alpha.
+    const [lr, lg, lb] = data.tones[1];
+    for (let j = 0; j < extra.count; j++) {
+      const k = j * 6;
+      const a = Math.min(1, extra.rows[k + 2] * view.intensity * 0.8);
+      if (a <= 0.01) continue;
+      const s = 1.6 + 0.5 * extra.rows[k + 3];
+      ctx.fillStyle = `rgba(${Math.round(lr * 255)},${Math.round(lg * 255)},${Math.round(lb * 255)},${a})`;
+      ctx.fillRect(extra.rows[k] - s / 2, extra.rows[k + 1] - s / 2, s, s);
+    }
     ctx.globalCompositeOperation = "source-over";
     stats.frames += 1;
   }
 
-  // The frame loop: every vsync while grains fly or a form moves; a low rate while the loop flows at rest; nothing
-  // while the page is hidden, nothing once the rest has held still, and nothing at all with reduced motion.
+  // The phone slows down once the loop settles. Both hosts stop drawing frames while hidden.
   function settled(t) {
     return view.form === "loop" && t - view.formAt > 3 && view.extra < 0.01;
   }
@@ -553,10 +589,13 @@ const RookPresence = (() => {
     view.last = now;
     view.clock += dt;
     const t = view.clock;
-    draw(step(t, dt));
+    const idx = step(t, dt);
+    if (layer) extra = layer(t, dt);
+    draw(idx);
     if (document.hidden) return halt();
-    if (settled(t) && t - view.changedAt > REST_FLOW_SECONDS) return halt();
-    const fps = QUIET ? QUIET_FPS : settled(t) ? REST_FPS : 0;
+    const rest = !animateAtRest && settled(t);
+    if (rest && t - view.changedAt > REST_FLOW_SECONDS) return halt();
+    const fps = QUIET ? QUIET_FPS : rest ? REST_FPS : 0;
     if (fps) view.timer = setTimeout(() => { view.frame = requestAnimationFrame(tick); }, 1000 / fps);
     else view.frame = requestAnimationFrame(tick);
   }
@@ -619,6 +658,15 @@ const RookPresence = (() => {
     view.saidAt = view.clock;
   }
 
+  // A layer draws grains of its own with the form's, as the desktop's flights do (phone/flights.js): fn(t, dt) returns
+  // { rows, count, offsetY }, rows a Float32Array of count grains (x, y, light, z, vx, vy) about the resting loop's
+  // centre (form units: the loop's centre is at (0, REST_Y)), and offsetY how far down the whole presence draws.
+  function setLayer(fn) {
+    layer = fn;
+    if (!fn) extra = { rows: null, count: 0, offsetY: 0 };
+    wake();
+  }
+
   function setZoom(value) {
     zoom = value;
     if (canvas) fit();
@@ -628,8 +676,8 @@ const RookPresence = (() => {
     return view.reduce || !data ? view.form : chooseForm(view.clock);
   }
 
-  return { load, set, setLevel, setSpeech, setZoom, form, stats, wake, halt, waves: () => view.waves.length,
-           forms: () => Object.keys(forms) };
+  return { load, set, setLevel, setSpeech, setZoom, setLayer, form, stats, wake, halt,
+           waves: () => view.waves.length, forms: () => Object.keys(forms), restY: REST_Y };
 })();
 
 // The Devs look in WebGL 2, after the desktop's _DustGL (desktop/overlay.py): each grain a soft round sprite added into
@@ -869,6 +917,7 @@ void main() {
   gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
   gl.bindVertexArray(null);
 
+  const EXTRA = 4096;  // The most grains a layer adds (see setLayer): the flights' pool, with room to spare.
   let rows = null;
   let stillFor = null;
   let size = [0, 0];
@@ -908,14 +957,22 @@ void main() {
       size = [W, H];
     }
     if (stillFor !== s.g) {  // Each grain's constants: its brightness, tone and blue rank.
-      const data = new Float32Array(s.N * 3);
+      const data = new Float32Array((s.N + EXTRA) * 3);
       for (let i = 0; i < s.N; i++) data.set([s.g.base[i], s.g.tone[i], s.g.blue[i]], i * 3);
+      for (let j = 0; j < EXTRA; j++) {  // A layer's grains: varied brightness and the three gold tones, never blue.
+        const k = (s.N + j) * 3;
+        data[k] = 0.55 + 0.4 * ((j * 0.618034) % 1);
+        data[k + 1] = j % 5 < 2 ? 2 : j % 3;  // Two in five one tone paler, as the desktop's planet grains.
+        data[k + 2] = 1;
+      }
       gl.bindBuffer(gl.ARRAY_BUFFER, still);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       stillFor = s.g;
-      rows = new Float32Array(s.N * 6);
+      rows = new Float32Array((s.N + EXTRA) * 6);
     }
-    rows.fill(0);
+    rows.fill(0, 0, s.N * 6);
+    const extraN = s.extra ? Math.min(EXTRA, s.extraN) : 0;
+    for (let k = 0, o = s.N * 6; k < extraN * 6; k++) rows[o + k] = s.extra[k];  // No view made per frame.
     for (const i of s.idx) {
       const k = i * 6;
       rows[k] = s.x[i];
@@ -926,10 +983,10 @@ void main() {
       rows[k + 5] = s.vy[i];
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, live);
-    gl.bufferData(gl.ARRAY_BUFFER, rows, gl.STREAM_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, rows, gl.STREAM_DRAW, 0, (s.N + extraN) * 6);
 
     // The grains, added in light.
-    const origin = [W / 2, H / 2];
+    const origin = [W / 2, s.top * s.scale];
     target(tex[0], W, H);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -948,7 +1005,7 @@ void main() {
     gl.bindVertexArray(grains);
     for (const spark of [0, 1]) {
       gl.uniform1i(u.spark, spark);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, s.N);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, s.N + extraN);
     }
     gl.disable(gl.BLEND);
 

@@ -134,6 +134,7 @@ import re
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -273,6 +274,10 @@ GLOW_TAU = 0.1  # Seconds a grain's glow takes at most to change by 1.0, so no g
 # slower change, such as an icon's own fade, is followed exactly: an icon that moves a grain once it is dark still hides it.
 VOICE_FORMED = 0.6  # Past this many seconds into listening or speaking, glow that follows the voice or mic is instant.
 SWITCH_FLY = 0.35  # Seconds each grain's target takes to ease from the old form to the new one, after its delay.
+# The most px a grain strays from its eased way in a flight, peaking early and gone as it arrives. Each grain strays
+# by its curl squared, so most stay close and a few wander out on their own.
+SWITCH_SCATTER = 9.0
+LOOSE_SETTLE = 0.45  # Seconds after the last grain's flight before grains may slip loose (Scene.carry_loose).
 # Particle engine prototype variant: "baseline", "A" (soft HDR + depth), "B" (+ Kawase glow), "C" (+ 3D forms).
 PARTICLE_VARIANT = "C"
 KAWASE_BLOOM_STRENGTH = 0.38
@@ -4409,6 +4414,8 @@ class DispatchState:
             return outcome_only
         t = max(0.0, now - self.t0)
         for row, outcome in matched:
+            if outcome in ("not-landed", "unknown") and row.get("held") and not row["flight"]:  # A launch that failed
+                row["familiar"] = row["held"] = False  # or settled unknown has no planet: show its name and mark.
             if outcome != row["outcome"]:
                 row["outcome"] = outcome
                 if outcome is not None:
@@ -5155,10 +5162,10 @@ class FlightsState:
             return
         if not fan and (scene.form != "loop" or now - scene.form_at < 0.15 * scene.delay_scale):
             return  # The turn goes on, or the grains have not left yet: the orbit folds where it is.
-        w = 8.75 * scene.cohesion * scene.pace  # The mean of Scene.omega's draw.
+        w = 8.75 * 1.08 * scene.cohesion * scene.pace  # The mean of Scene.omega's draw, matching Scene._move.
         for _ in range(4):
             h = dt / 4
-            self.y_vel += (w * w * (goal - self.y_anchor) - 1.1 * w * self.y_vel) * h
+            self.y_vel += (w * w * (goal - self.y_anchor) - 1.18 * w * self.y_vel) * h
             self.y_anchor += self.y_vel * h
 
     def _stage(self, hovered, away=False):
@@ -5215,6 +5222,10 @@ class FlightsState:
     def apply(self, items, now, scene):
         """A new list from the daemon: turn its differences from the last one into events."""
         flights = _parse_flights(items)
+        if not self.visible() and self._fan_at_loop(scene, now):  # A send's fan opens the view: a birth bangs on the
+            want = self._stage(True, self._away(scene))  # stage it opens on (see _born).
+            if self._flock(want).stage is not want:
+                self._rebuild(now, want)
         flock, shown = self._flock(), self.visible()
         self.settled = False
         for f in flights:
@@ -5269,10 +5280,12 @@ class FlightsState:
     def _born(self, f, now, scene):
         """A new flight. Shown, it takes its own seat: when the fan shows its send, or a send's genesis burst just
         left, it is born there in a big bang as the burst's wave reaches it, and that row's strand draws back and its
-        head and name give way to it; else it condenses there. Hidden, it simply takes its seat."""
-        if not self.visible():
+        head and name give way to it; else it condenses there. Hidden, it simply takes its seat, unless a send's fan is
+        opening the view: then it is born so too."""
+        if not self.visible() and not self._fan_at_loop(scene, now):
             return self._add(f, now)
         self._wave(scene, now)  # Its send's wave is due before the planet's bang is timed to it.
+        at = now + (1.0 - self.out_p) * DISPATCH_TRAVEL  # Not before the view has opened and its line is whole.
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         row = next((r for r in ds.rows if r.get("flight") == f["id"] and not r["more"]), None) if ds else None
         if row is not None:
@@ -5281,13 +5294,14 @@ class FlightsState:
             row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
             # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang). This
             # send's strand draws back into its port as it lights.
-            self.flock.bang(f["id"], now)
-            row["poured"] = now - ds.t0
+            self.flock.bang(f["id"], at)
+            if row.get("poured") is None:  # A launch's strand never left (see Scene.handle): it stays in its port.
+                row["poured"] = now - ds.t0
             return b
         b = self._add(f, now)
         b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
         if self.flock.shocked(now):  # A send just burst the loop for it: it is born in a big bang.
-            self.flock.bang(f["id"], now)
+            self.flock.bang(f["id"], at)
         return b
 
     def _wave(self, scene, now):
@@ -5321,12 +5335,18 @@ class FlightsState:
         if any(th[1] > now and th not in due for th in self.flock.throws):
             self.flock.throws = [th for th in self.flock.throws if th[1] <= now or th in due]
 
+    def _away(self, scene):
+        """Whether a send's presence on the main overlay works away from the resting loop (the orrery's room)."""
+        return not self.staged and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) >= 1.0
+
     @staticmethod
     def _fan_at_loop(scene, now):
-        """A send fan holds the flights, so a flight may be born from its strand: on the companion stage where it
-        shows at the resting loop's height, and on the main overlay always, its orbit coming round the presence."""
-        return scene.dispatch_active(now) and (
-            not scene.flights_staged or abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0)
+        """A send fan holds the flights, so a flight may be born from its strand: only when flights can draw, on the
+        companion stage where it shows at the resting loop's height, and on the main overlay always, its orbit coming
+        round the presence."""
+        return (not scene.dark and scene.view is None and scene.spring_gl and not scene.flights_panel
+                and scene.dispatch_active(now) and (
+                    not scene.flights_staged or abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0))
 
     def _finish(self, fid, now, scene):
         if self.visible():
@@ -5403,7 +5423,7 @@ class FlightsState:
         self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
         hovered = self.hover_on or now < self.hover_until
         fan = not staged and self._fan_at_loop(scene, now)  # A send on the main overlay: the orbit comes round it,
-        away = fan and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) >= 1.0  # whole where it has the room.
+        away = fan and self._away(scene)  # whole where it has the room.
         want = self._stage(hovered or fan, away)
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
         out = (staged or hovered or fan or (self.view == "always" and scene.game_origin is None)
@@ -5430,7 +5450,7 @@ class FlightsState:
         self.out, self.give = _smooth(self.out_p), _smooth(self.give_p)
         self.fan_k += ((1.0 if fan else 0.0) - self.fan_k) * (1.0 - math.exp(-dt / 0.25))
         self._ride(scene, now, dt, fan)
-        self.flock.open_k = self.out
+        self.flock.open_k, self.flock.hush = self.out, self.fan_k
         self._wave(scene, now)
         self._throw(scene, now)
         if want is not self.flock.stage and not self.visible():
@@ -5530,8 +5550,9 @@ class FlightsState:
         """This frame's names, the pointed body's detail line and the stage's landed lines, as the model places them,
         faded in once the view has nearly opened."""
         self.spots = []
-        fade = self.give * _smooth((self.out - 0.7) / 0.3) * (1.0 - self.fan_k)
-        if fade <= 0.004:
+        # A send's fan hushes the names (the model hushes its own, so a newborn's shows: see Familiars.names).
+        seen = self.give * _smooth((self.out - 0.7) / 0.3)
+        if seen <= 0.004:
             return self.spots
         flock, grow = self.flock, self.flock.stage.name_scale
         self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
@@ -5541,6 +5562,7 @@ class FlightsState:
             (n, "label", grow, None) for n in flock.details(now)] + [
             (p[:6], "label", small, p[6]) for p in (flock.landed_parts(now) if self.staged else ())]  # Main: none.
         for (text, x, top, a, t_r, anchor), kind, grow, cut in lines:
+            fade = seen if kind == "name" else seen * (1.0 - self.fan_k)
             if a * fade > 0.004:
                 text, t_r = _cased(text, kind), t_r if LETTERING else -1.0  # Only the pack's lettering has a dust reveal.
                 if self.edge is not None:
@@ -6196,6 +6218,8 @@ class Scene:
         if self.form == "render":
             self.render_old, self.prev, self.prev_at, self.form_at = old, "render_old", self.form_at, now
             self.loosen, self.delay_scale = RENDER_LOOSEN, 1.0
+            self.loose_until = [-math.inf] * len(self.x)  # No grain stays loose into the morph (see Scene.step).
+            self.spring_unloose = True
         form["start"] = now - self.render_since
         self.render_form = form
         h = form["size"][1] - 2 * constellation.PAD
@@ -6389,6 +6413,12 @@ class Scene:
                     if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
                         new = 1.0 if self._send_new() else 0.0
                         self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
+                        if (not self.dark and self.flights_view != "off" and not self.flights_faulted and self.spring_gl
+                                and self.view is None and not self.flights_panel):
+                            for row in ds.rows:  # A launch (no thread yet) shows as its planet's birth alone: no
+                                if (not row["more"] and not row["flight"]
+                                        and row["outcome"] not in ("not-landed", "unknown")):
+                                    row["familiar"], row["poured"], row["held"] = True, -1.0, True
         if msg.get("flights_view") in FLIGHT_VIEWS:
             self.flights_view = msg["flights_view"]
             if self.flights_view == "off":
@@ -6951,8 +6981,9 @@ class Scene:
             for x, y, z in points:
                 v_band = 0.0
                 if v:
-                    v_band = 0.5 + 0.5 * sin(0.11 * y - 6.8 * now)
-                    wave = sin(0.11 * y - 6.8 * now) * cos(0.06 * x + 1.8 * now)
+                    ripple = sin(0.11 * y - 6.8 * now)
+                    v_band = 0.5 + 0.5 * ripple
+                    wave = ripple * cos(0.06 * x + 1.8 * now)
                     swell = 1.0 + 0.10 * v + 0.025 * v * wave
                     x, y, z = x * swell, y * swell, z * swell
                 x1, z1 = x * ca + z * sa, z * ca - x * sa
@@ -7435,6 +7466,17 @@ class Scene:
         at_once = self.state in ("listening", "speaking") or self.form == "loop"
         return 0.0 if at_once else SWITCH_FLY * self.delay_scale
 
+    def _pack_spring_targets(self, tx, ty, tb, tz):
+        # The main, resting and diagram swarms all start at zero and have a constant stride.
+        count = len(self.idx)
+        stride = self.idx[1] if count > 1 else 1
+        end = count * stride
+        packed = [0.0] * (count * 4)
+        packed[0::4], packed[1::4], packed[2::4] = tx[:end:stride], ty[:end:stride], tb[:end:stride]
+        depth = tz[:end:stride]
+        packed[3:4 * len(depth):4] = depth
+        return packed
+
     def _move(self, now, dt):
         tx, ty, tb = self._targets(self.form, now)
         tz = self._target_z
@@ -7462,7 +7504,7 @@ class Scene:
         self._helix_arrival(now, tx, ty)
         # A long step is split into steps of at most 0.034 s, so the springs stay stable at a low frame rate.
         # Stiffer springs, such as the speaking globe's, take shorter steps.
-        limit = min(0.034, 0.075 / self.pace)
+        limit = min(0.034, 0.075 / (self.pace * 1.08))
         steps = 1 if dt <= limit else math.ceil(dt / limit)
         pace, dscale = self.pace, self.delay_scale
         self.carry_loose(now, dt)
@@ -7473,12 +7515,15 @@ class Scene:
             frozen = not waiting and old is not None and n_old >= len(self.x)
             held = self.switch_from[3] if frozen and self.idx is self.all_idx else None
             if held is None and old is not None:
-                held = [v for i in self.idx for v in (
-                    (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
-                    if i < n_old else (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0))]
+                if n_old >= len(self.x):
+                    held = self._pack_spring_targets(*old, old_z)
+                else:
+                    held = [v for i in self.idx for v in (
+                        (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
+                        if i < n_old else (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0))]
                 if frozen and self.idx is self.all_idx:  # The same every frame once frozen: built once.
                     self.switch_from = (*self.switch_from[:3], held)
-            goals = [v for i in self.idx for v in (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0)]
+            goals = self._pack_spring_targets(tx, ty, tb, tz)
             self.spring_steps.append((now, dt / steps, steps, pace, self.cohesion,
                                       (30 + 580 * self.loosen) * pace * pace, self.extra, self.spring_kicks,
                                       goals, held, self.form_at, dscale, self.spring_unloose, self.push,
@@ -7505,27 +7550,31 @@ class Scene:
         n_oz = len(old_z) if old_z is not None else 0
         n_old = len(old[0]) if old is not None else 0  # A grown swarm's new grains take their own target.
         px, py = self.push
+        scatter = SWITCH_SCATTER / 0.49  # curl is at most 0.7.
         for i in self.idx:
             since = now - start - delay[i] * dscale
             gx, gy, gb = tx[i], ty[i], tb[i]
             gz = tz[i] if i < n_tz else 0.0
             if i < n_old and since < fly:
-                # Eased from the old form's place to the new one's over fly, as _SPRING_COMP does.
+                # Eased from the old form's place to the new one's over fly, as _SPRING_COMP does, each grain straying
+                # a little on its own way (SWITCH_SCATTER). A grain that flies straight does not stray.
                 e = 0.0 if since <= 0.0 else 1.0 - (1.0 - since / fly) ** 3
+                s = scatter * curl[i] * curl[i] * sin(math.pi * e) if gz < 1.5 else 0.0
                 oz = old_z[i] if i < n_oz else 0.0
-                gx, gy = old[0][i] + (gx - old[0][i]) * e, old[1][i] + (gy - old[1][i]) * e
+                gx = old[0][i] + (gx - old[0][i]) * e + s * cos(i * 2.39996)
+                gy = old[1][i] + (gy - old[1][i]) * e + s * sin(i * 2.39996)
                 gb, gz = old[2][i] + (gb - old[2][i]) * e, oz + (gz - oz) * e
             depth[i] = min(gb, depth[i] + g_step) if gb > depth[i] else max(gb, depth[i] - g_step)
             z[i] += (gz - z[i]) * z_glide
-            w = omega[i] * cohesion * pace
+            w = omega[i] * 1.08 * cohesion * pace
             k = w * w * (0.03 if loose[i] > now else 1.0)
             bend = curl[i] * k * 0.5 * (1 - since * 2 * pace) if 0 < since < 0.5 / pace else 0.0
             p = now * freq[i] + phase[i]
             jx, jy = jitter * sin(p), jitter * cos(p * 2)
             for _ in range(steps):
                 dx, dy = gx - x[i], gy - y[i]
-                ax = k * dx - 1.1 * w * vx[i]
-                ay = k * dy - 1.1 * w * vy[i]
+                ax = k * dx - 1.18 * w * vx[i]
+                ay = k * dy - 1.18 * w * vy[i]
                 if bend:
                     # Pulled along a slight curve, like filings drawn to a magnet.
                     ax -= bend * dy
@@ -7569,9 +7618,11 @@ class Scene:
         self.vignette = tuple(a + (b - a) * k for a, b in zip(self.vignette, goal))
 
     def carry_loose(self, now, dt):
-        """A few percent of grains are always slipping loose and drifting back, once a form has settled.
-        Never in the resting loop, which repeats exactly."""
-        if self.home or self.loosen > 0.05:
+        """A few percent of grains are always slipping loose and drifting back, once a form has settled: never while
+        grains still fly to it, where a weak spring would leave one behind. Never in the resting loop, which repeats
+        exactly."""
+        flown = self.form_at + 0.3 * self.delay_scale + self._switch_fly() + LOOSE_SETTLE  # The longest delay is 0.3.
+        if self.home or self.loosen > 0.05 or now < flown:
             return
         self.loose_carry += GRAINS * 0.025 * dt
         rng = self.loose_rng
@@ -9605,7 +9656,7 @@ layout(std430, binding = 2) buffer Springs { Spring grain[]; };
 layout(std430, binding = 3) buffer Rows { float row[]; };  // Instance rows for _DUST_VERT, 11 floats each.
 layout(std430, binding = 4) buffer Kicks { vec4 kick[]; };  // instance, dvx, dvy, loose until
 layout(std430, binding = 5) buffer Targets { vec4 target[]; };  // x, y, glow, straight per grain; then the old form's
-uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau, fly;
+uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale, glow_tau, fly, scatter;
 uniform vec2 push;  // Scene.push: an acceleration every grain feels, as the companion stage's glide carries the presence.
 uniform int steps, count, kicks, rest_every, has_old, unloose;
 // Scene._move: each grain's spring pulls it to its target, after its own delay (the old form's target until then),
@@ -9619,22 +9670,24 @@ void main() {
         if (uint(kick[j].x) == i) { g.pos.zw += kick[j].yz; g.more.z = kick[j].w; }
     float since = now_t - start_t - g.more.x * dscale;
     vec4 goal = target[i];
-    if (has_old == 1 && since < fly) {  // Eased from the old form's place to the new one's over fly (Scene._move).
-        float t = 1.0 - since / fly;
+    if (has_old == 1 && since < fly) {  // Eased from the old form's place to the new one's over fly (Scene._move),
+        float t = 1.0 - since / fly;    // each grain straying a little on its own way (SWITCH_SCATTER).
         float u = since <= 0.0 ? 0.0 : 1.0 - t * t * t;
+        float s = goal.w < 1.5 ? scatter * g.more.y * g.more.y * sin(3.14159265 * u) : 0.0;
         vec4 was = target[uint(count) + i];
         if (any(isnan(was)) || any(isinf(was))) was = goal;
         float w = was.w < 1.5 && goal.w < 1.5 ? mix(was.w, goal.w, u) : u < 1.0 ? was.w : goal.w;  // Depth, or straight.
         goal = vec4(mix(was.xyz, goal.xyz, u), w);
+        goal.xy += s * vec2(cos(g.more.w * 2.39996), sin(g.more.w * 2.39996));
     }
-    float w = g.spring.x * cohesion * pace;
+    float w = g.spring.x * 1.08 * cohesion * pace;
     float k = w * w * (g.more.z > now_t ? 0.03 : 1.0);
     float bend = since > 0.0 && since < 0.5 / pace && goal.w < 1.5 ? g.more.y * k * 0.5 * (1.0 - since * 2.0 * pace)
                                                                    : 0.0;  // w >= 1.5 is a grain that flies straight.
     vec2 jit = jitter * vec2(sin(now_t * g.spring.y + g.spring.z), cos(2.0 * now_t * g.spring.y + g.spring.w));
     for (int n = 0; n < steps; n++) {
         vec2 d = goal.xy - g.pos.xy;
-        vec2 a = k * d - 1.1 * w * g.pos.zw + bend * vec2(-d.y, d.x) + jit + push;
+        vec2 a = k * d - 1.18 * w * g.pos.zw + bend * vec2(-d.y, d.x) + jit + push;
         g.pos.zw += a * dt;
         g.pos.xy += g.pos.zw * dt;
     }
@@ -10333,9 +10386,9 @@ class _DustGL:
                 gl.Uniform4f(loc, *value)
 
     def _upload(self, buf, rows):
-        data = array("f", rows)
+        data = struct.pack(f"{len(rows)}f", *rows)
         self.gl.BindBuffer(0x8892, buf)
-        self.gl.BufferData(0x8892, len(data) * 4, data.buffer_info()[0], 0x88E8)  # GL_DYNAMIC_DRAW
+        self.gl.BufferData(0x8892, len(data), data, 0x88E8)  # GL_DYNAMIC_DRAW
 
     def _load_dust(self, scene, now):
         """The frame's own dust, once per dust and every hour: its fixed numbers, with each grain's shimmer phases
@@ -10443,12 +10496,12 @@ class _DustGL:
                 place = place or {i: k for k, i in enumerate(self.spring_idx)}
                 self._upload(self.kick_buf, [v for i, kx, ky, until in kicks
                                              for v in (place.get(i, -1), kx, ky, until - epoch)])
-            self._upload(self.target_buf, targets + (old or []))
+            self._upload(self.target_buf, targets + old if old else targets)
             self._set(prog, now_t=float(now - epoch), dt=float(dt), steps=steps, pace=float(pace),
                       cohesion=float(cohesion), jitter=float(jitter), extra=float(extra), kicks=len(kicks),
                       start_t=float(start - epoch), dscale=float(dscale), has_old=1 if old else 0,
                       unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])), glow_tau=float(glow_tau),
-                      fly=float(fly))
+                      fly=float(fly), scatter=SWITCH_SCATTER / 0.49)
             gl.DispatchCompute((count + 63) // 64, 1, 1)
             gl.MemoryBarrier(0xFFFFFFFF)
         scene.spring_steps.clear()
@@ -10598,9 +10651,7 @@ class _DustGL:
                     cb = ((0.14 + 0.12 * max(0.0, zn)) * e1 + eb * err) * en
                 verts.extend((px - nx * hw, py - ny * hw, -1.0, 0.0, cr, cg, cb))
                 verts.extend((px + nx * hw, py + ny * hw, 1.0, 0.0, cr, cg, cb))
-            arr = (ctypes.c_float * len(verts))(*verts)
-            gl.BindBuffer(0x8892, self.strand_buf)
-            gl.BufferData(0x8892, ctypes.sizeof(arr), arr, 0x88E8)
+            self._upload(self.strand_buf, verts)
             gl.DrawArrays(5, 0, n * 2)  # GL_TRIANGLE_STRIP
 
     def _filament(self, gl, scene, W, H, centre, scale, mode, light=False, amount=1.0):
