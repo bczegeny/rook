@@ -52,6 +52,11 @@ html, body {
   background: transparent;
 }
 
+body.pack-mode #dust {
+  inline-size: 220px;
+  block-size: 220px;
+}
+
 /* The threads' names under their planets and the pointed one's detail line, in the label's colours. The page sets
    each line's place and light every frame. */
 #flights {

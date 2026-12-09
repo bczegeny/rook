@@ -137,6 +137,14 @@ const RookFlights = (() => {
     }
     const fanAtLoop = (now) => fl.drawable && fanActive(now);
 
+    function normOutcome(val) {
+      if (typeof val !== "string") return "pending";
+      const s = val.trim().toLowerCase();
+      if (s === "failed" || s === "not-landed" || s === "not_landed" || s === "error") return "not-landed";
+      if (s === "landed" || s === "unknown" || s === "pending") return s;
+      return "pending";
+    }
+
     // lead: seconds until the first strand would leave, as the send form needs to assemble (at least DISPATCH_FORM).
     function send(items, now, lead = DISPATCH_FORM) {
       if (!Array.isArray(items)) return;
@@ -146,12 +154,15 @@ const RookFlights = (() => {
           const row = e && fl.fan.rows.find((r) => r.id === e.id);
           if (!row) continue;
           if (typeof e.flight === "string" && e.flight) row.flight = e.flight;
-          if (typeof e.outcome === "string" && e.outcome !== row.outcome) {
-            row.outcome = e.outcome;
-            fl.fan.settledAt = now;
-            // A launch that failed or settled unknown has no planet: it is no longer held for one.
-            if ((e.outcome === "not-landed" || e.outcome === "unknown") && row.held && !row.flight) {
-              row.familiar = row.held = false;
+          if (typeof e.outcome === "string") {
+            const outcome = normOutcome(e.outcome);
+            if (outcome !== row.outcome) {
+              row.outcome = outcome;
+              fl.fan.settledAt = now;
+              // A launch that failed or settled unknown has no planet: it is no longer held for one.
+              if ((outcome === "not-landed" || outcome === "unknown") && row.held && !row.flight) {
+                row.familiar = row.held = false;
+              }
             }
           }
         }
@@ -163,7 +174,7 @@ const RookFlights = (() => {
       fl.fan = {
         t0: now, lead, settledAt: now, leftAt: null, born: false,
         rows: list.map((e, k) => ({
-          id: e.id, name: String(e.name || "A thread"), outcome: typeof e.outcome === "string" ? e.outcome : "pending",
+          id: e.id, name: String(e.name || "A thread"), outcome: normOutcome(e.outcome),
           flight: typeof e.flight === "string" && e.flight ? e.flight : null, begin: lead + k * DISPATCH_STAGGER,
           familiar: false, held: false, thrown: false,
         })),
@@ -303,7 +314,7 @@ const RookFlights = (() => {
     // A new list from Rook: its differences from the last one become events.
     function apply(items, now) {
       const flights = cleanFlights(items);
-      if (!visible() && fanAtLoop(now) && fl.stage !== ORRERY) rebuild(ORRERY);  // A birth bangs on the stage it opens on.
+      if (!visible() && fanAtLoop(now) && fl.stage !== ORRERY) rebuild(ORRERY, now);  // A birth bangs on the stage it opens on.
       const shown = visible();
       for (const f of flights) {
         const b = bodies.get(f.id);
@@ -332,11 +343,19 @@ const RookFlights = (() => {
     }
 
     // The stage changed while hidden: the same flights, seated afresh, with no births.
-    function rebuild(stage) {
+    function rebuild(stage, now = fl.last ?? 0) {
       fl.stage = stage;
+      let gone = false;
       for (const b of [...bodies.values()]) {
-        if (b.finishAt !== null) bodies.delete(b.id);
-        else Object.assign(b, { origin: false, bangAt: null, nameA: 1, seatAt: -Infinity, theta: b.seat });
+        if (b.finishAt !== null) {
+          bodies.delete(b.id);
+          gone = true;
+        } else {
+          Object.assign(b, { origin: false, bangAt: null, nameA: 1, seatAt: -Infinity, theta: b.seat });
+        }
+      }
+      if (gone) {  // A flight that woke while thinning takes its seat on the new stage.
+        for (const f of fl.known.values()) if (f.state !== "landed" && !bodies.has(f.id)) add(f, now);
       }
       fl.throws = [];
       fl.beams = [];
@@ -686,9 +705,16 @@ const RookFlights = (() => {
         const behind = fl.stage === ORRERY && p3[2] < 0 && abs(p3[0]) < 90 && abs(p3[1]) < 50;
         b.behind += max(-dt / 0.5, min(dt / 0.5, (behind ? 1 : 0) - b.behind));
       }
+      let gone = false;
       for (const b of [...bodies.values()]) {
-        if (b.finishAt !== null && now > b.finishAt + THIN + 0.1) bodies.delete(b.id);
+        if (b.finishAt !== null && now > b.finishAt + THIN + 0.1) {
+          bodies.delete(b.id);
+          gone = true;
+        }
         b.moons = b.moons.filter((m) => m.gone === null || now < m.gone + MOON_THIN + 0.1);
+      }
+      if (gone) {  // A flight that woke while thinning is born again once the old planet has gone.
+        for (const f of fl.known.values()) if (f.state !== "landed" && !bodies.has(f.id)) born(f, now);
       }
       fl.throws = fl.throws.filter((th) => now < th[1] + THROW_HELD);
       fl.beams = fl.beams.filter((bm) => now < bm[1] + 1.5 * bm[3] + 0.1);
@@ -805,11 +831,17 @@ const RookFlights = (() => {
       if (abs(fl.drop) < 0.01 && abs(fl.dropVel) < 0.01 && !fan) fl.drop = fl.dropVel = 0;
       wave(now);
       throwSends(now);
-      if (want !== fl.stage && !visible()) rebuild(want);
+      if (want !== fl.stage && !visible()) rebuild(want, now);
       fl.visible = visible();
       frame.offsetY = fl.drop;
       if (!fl.visible) {
-        for (const b of [...bodies.values()]) if (b.finishAt !== null) bodies.delete(b.id);  // Arrives at once.
+        let gone = false;
+        for (const b of [...bodies.values()]) {
+          if (b.finishAt !== null) { bodies.delete(b.id); gone = true; }  // Arrives at once.
+        }
+        if (gone) {  // A flight that woke while thinning stays seated when the view opens again.
+          for (const f of fl.known.values()) if (f.state !== "landed" && !bodies.has(f.id)) add(f, now);
+        }
         labels.length = 0;
         frame.count = 0;
         return frame;

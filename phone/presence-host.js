@@ -39,7 +39,8 @@
   // ANCHOR_TOP CSS px under the page's top. The page tells RookHelper the room the orbits need, and each planet's box.
   const ANCHOR_TOP = 110;
   const SEND_SETTLE = 1.2;  // Seconds after the send form starts that a send's throws leave: its grains have arrived.
-  let flights = null;
+  let flights = (!pack && typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
+    ? RookFlights.create() : null;
   let flightHits = "";
   let planetBoxes = [];
   let flightRoom = { minWidth: 0, below: 0 };
@@ -820,6 +821,7 @@
   }
 
   async function boot() {
+    document.body.classList.toggle("pack-mode", Boolean(pack));
     bindAnswerPanel();
     const canvas = document.getElementById("dust");
     if (pack && typeof ThemePresence !== "undefined") {
@@ -829,8 +831,7 @@
     }
     if (presence) {
       await presence.load(canvas, { animateAtRest: true, anchorTop: ANCHOR_TOP });
-      if (presence === RookPresence && typeof RookFlights !== "undefined") {
-        flights = RookFlights.create();
+      if (presence === RookPresence && flights) {
         presence.setLayer(flightsFrame);
       }
       state.ready = true;
