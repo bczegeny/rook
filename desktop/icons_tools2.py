@@ -56,7 +56,8 @@ class _Pose:
         y2 = y * cp - z1 * sp
         z2 = y * sp + z1 * cp
         p = 1.0 / (1.0 - z2 / self.persp)
-        zn = max(-1.0, min(1.0, z2 / self.span))
+        zn = z2 / self.span
+        zn = -1.0 if zn < -1.0 else zn if zn < 1.0 else 1.0
         bd = 0.30 + 1.08 * ((0.5 + 0.5 * zn) ** 1.25)
         gx, gy = x1 * p, y2 * p
         if back < 1.0:
@@ -352,18 +353,23 @@ def eval_prompt2_c(name, points, scene, now):
     d = _age(scene, now)
     pose = _Pose(name, scene, now, -0.36 + 0.14 * sin(TAU * d / 8.0), -0.16, span=40.0)
     run = CONSOLE_GAP * CONSOLE_ROWS
+    ct, st = cos(CONSOLE_LEAN), sin(CONSOLE_LEAN)
+    rows = []
+    for j in range(CONSOLE_ROWS):
+        y = CONSOLE_FROM - (CONSOLE_GAP * j + CONSOLE_SPEED * d) % run
+        lift = _smooth((CONSOLE_TOP - y) / 16.0)
+        b = 1.15 * _smooth((CONSOLE_FROM - y - 4.0) / 6.0) * (1.0 - lift) ** 2
+        rows.append((y, lift, b))
     for rec in points:
         kind = rec[3]
         if kind != "row":
             look = rec[4] * (0.35 if kind == "screen" and rec[4] > 0.9 else 1.0)
-            pose.put(*_turn(rec[0], rec[1], rec[2], 0.0, CONSOLE_LEAN), look)
+            pose.put(*dp._rot_yx(rec[0], rec[1], rec[2], 1.0, 0.0, ct, st), look)
             continue
         j, x, spread, h, lag = rec[4:]
-        y = CONSOLE_FROM - (CONSOLE_GAP * j + CONSOLE_SPEED * d) % run
-        lift = _smooth((CONSOLE_TOP - y) / 16.0)
-        b = 1.15 * _smooth((CONSOLE_FROM - y - 4.0) / 6.0) * (1.0 - lift) ** 2
+        y, lift, b = rows[j]
         gx, gy = -44.0 + x + spread * lift, y + h - 4.0 * lift * (1.0 + lag)
-        pose.put(*_turn(gx, gy, CONSOLE_DEEP / 2 + 0.5 + 14.0 * lift, 0.0, CONSOLE_LEAN), b, gate=True)
+        pose.put(*dp._rot_yx(gx, gy, CONSOLE_DEEP / 2 + 0.5 + 14.0 * lift, 1.0, 0.0, ct, st), b, gate=True)
     return pose.out()
 
 

@@ -346,6 +346,7 @@ def build_planet(key, n, tall):
         grains += [(0.0, 0.0, 0.0, 0.0, 2, 1, 0.5, 1.0)] * (n - len(grains))
         grains = _Grains(grains)
         grains.caps, grains.dense = _caps(grains, sp, tall)
+        grains.orders = [g[7] for g in grains]
         _PLANETS[(key, n, tall_k)] = grains
     return _PLANETS[(key, n, tall_k)]
 
@@ -393,7 +394,7 @@ BLOOM_AIM = 2.0  # The caps aim this far against the knee (past it, so a lit arc
 class _Grains(list):
     """A planet's grain records with their light caps and which are dense (see _caps), so the caps live exactly as
     long as the grains."""
-    __slots__ = ("caps", "dense")
+    __slots__ = ("caps", "dense", "orders")
 
 
 def _spark(gid):
@@ -509,18 +510,22 @@ _STILL = {}
 
 
 def _still(grains, mats):
-    """Per grain of a planet, (x, y, z, brightness) for its limb and rings, which hold still, [its run in radians, its
-    light cap along the run] for a band grain (see _band_span), and for a storm grain its band's: worked out once per
-    planet and size, not every frame. Each grain's light is capped so stacked grains stay under the engine's bloom
-    (see _caps)."""
+    """Cache each grain's tone, size factor, and fixed shape data. A limb or ring holds its position and brightness.
+    A band or storm holds its run and light caps. See _caps for how caps keep stacked grains under the bloom."""
     m1, mt = mats[1], mats[2]
     key = (id(grains), m1)
     if key not in _STILL:
         if len(_STILL) > 256:
             _STILL.clear()
         caps = getattr(grains, "caps", None) or [1.0] * len(grains)
-        out = [[h, c] if h.__class__ is float else (h[0], h[1], h[2], h[3] * c) if h.__class__ is tuple else
-               c if c.__class__ is list else h for h, c in zip(_held(grains, m1, mt), caps)]  # A list: the storm's.
+        out = []
+        for i, (g, h, c) in enumerate(zip(grains, _held(grains, m1, mt), caps)):
+            held = ([h, c] if h.__class__ is float else (h[0], h[1], h[2], h[3] * c) if h.__class__ is tuple
+                    else c if c.__class__ is list else h)  # A list: the storm's.
+            tone, base = g[5:7]
+            if (i * 0.618034) % 1.0 < TONE_SHARE:
+                tone = min(2, tone + TONE_LIFT)
+            out.append((held, float(tone), 0.92 + 0.16 * base))
         _STILL[key] = (grains, out)  # The grains held too, so their id is never reused while this lives.
     return _STILL[key][1]
 
@@ -566,9 +571,7 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
     m0, m1, mt, flow = mats
     out = []
     ext = out.extend
-    for i, ((gx, gy, gz, glow, part, tone, base, _), held) in enumerate(zip(grains, _still(grains, mats))):
-        if (i * 0.618034) % 1.0 < TONE_SHARE:
-            tone = min(2, tone + TONE_LIFT)
+    for (gx, gy, gz, glow, part, _, base, _), (held, tone, size) in zip(grains, _still(grains, mats)):
         if held.__class__ is tuple:  # The limb and the rings: still.
             xv, yv, zv, b = held
             b *= breath
@@ -586,7 +589,7 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
                 psi = 1.5707963 + span * (f - 0.5)  # As _band, with its latitude's cos (gx) and sin (gz) kept.
                 gx, gy, gz = gx * cos(psi), gz, gx * sin(psi)
             if not glow:
-                ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
+                ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, tone, 1.0))
                 continue
             if part == 0 and held:  # The storm rides its band: it takes the band's cap where it is along the run, and
                 span, caps = held  # fades at the run's ends as the band does, 0.15 R inside the limb.
@@ -596,13 +599,13 @@ def _planet_shape(grains, mats, bx, by, s, light, breath, rad, flare=None):
             xv, yv, zv = m[0] * gx + m[1] * gy + m[2] * gz, m[3] * gx + m[4] * gy + m[5] * gz, m[6] * gx + m[7] * gy + \
                 m[8] * gz
             if zv <= 0.0:  # The far side of the sphere: hidden, so the planet reads solid.
-                ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, float(tone), 1.0))
+                ext((bx, by, 0.0, 0.0, 0.0, 0.0, rad, base, 1.0, tone, 1.0))
                 continue
             b = glow * breath * _lit(xv, yv, zv) * (1.0 if zv >= 0.1 else smooth(zv / 0.1))
         q = s / (1.0 - zv * PERSP * 0.5)
         zn = 0.45 * zv
         ext((bx + xv * q, by + yv * q, b ** SCREEN_GAMMA * light, zn if -1.0 < zn < 1.0 else (1.0 if zn > 0 else -1.0), 0.0, 0.0,
-             rad * (0.92 + 0.16 * base), base, 1.0, float(tone), 1.0))
+             rad * size, base, 1.0, tone, 1.0))
     return out
 
 
@@ -1076,11 +1079,12 @@ class Stage:
         if self.arc:  # A crescent: the whole round maps onto the front arc, so a body crosses it left to right, at an
             th = math.asin((2.0 * arc_u(th) - 1.0) * sin(self.arc))  # even pace across, so none crowd at its ends.
         th = th + self.warp * sin(2.0 * th)
-        x, y = self.rx * spread * sin(th), self.ry * (0.6 + 0.4 * spread * spread) * cos(th)
+        z = cos(th)
+        x, y = self.rx * spread * sin(th), self.ry * (0.6 + 0.4 * spread * spread) * z
         if self.tilt:
             c, s = cos(self.tilt), sin(self.tilt)
             x, y = x * c - y * s, x * s + y * c
-        return x, self.cy + y, cos(th)
+        return x, self.cy + y, z
 
 
 TRACE = 150  # Grains in the orbit's line (see TRACE_LIGHT); a finished planet's ripple lifts these same grains.
@@ -2185,7 +2189,7 @@ class Familiars:
                 chunks.append((b.old[0], old))
                 fade = k
         pts = _planet_shape(b.grains, mats, x, y, size, light * fade, breath, rad, flare)
-        orders = [g[7] for g in b.grains]
+        orders = b.grains.orders
         if b.bang_at is not None and now - b.bang_at < BANG:
             pts = _bang(pts, orders, x, y, size, now - b.bang_at)
         elif b.feed is not None and now - b.feed[1] < POUR:
@@ -2246,15 +2250,17 @@ class Familiars:
         goes), its grains flowing slowly round and fading at its ends; a ring not in use is dark (see ring_w)."""
         st, ly, ph = self.stage, self.loop_y, getattr(self, "trace_phase", 0.0)
         if not st.rings:
-            x, y, z = st.at(TAU * i / n + ph, spread)
-            return x, y - ly, z, whole(st, TAU * i / n + ph)
+            th = TAU * i / n + ph
+            x, y, z = st.at(th, spread)
+            return x, y - ly, z, whole(st, th)
         k = len(st.rings)
         per = n // k
         ring = min(i // per, k - 1)
         r = st.rings[ring][0]
         f = (i % per / per + ph / math.pi) % 1.0
         phi = math.radians(-12.0 + 204.0 * f)
-        return r * cos(phi), r * sin(phi), sin(phi), smooth(f / 0.12) * smooth((1.0 - f) / 0.12) * self.ring_w[ring]
+        z = sin(phi)
+        return r * cos(phi), r * z, z, smooth(f / 0.12) * smooth((1.0 - f) / 0.12) * self.ring_w[ring]
 
     def _trace_rows(self, now):
         """The orbit's line as dust rows (TRACE of them). It opens out of the loop with the view, parts round every
@@ -2266,15 +2272,20 @@ class Familiars:
         ph = getattr(self, "trace_phase", 0.0)
         alpha = getattr(self, "trace_a", 0.0)
         rad = st.grain_rad * 0.95
-        keep = [(b.last[0], b.last[1], b.last[3] * reach(b.plan) * 1.25, b) for b in self.bodies.values()
-                if b.last is not None and b.finish_at is None]
+        gaps = []
         ignite = []  # (x, y, strength) of each seat a big bang is about to light, and lights, then lets go.
         for b in self.bodies.values():
-            if b.bang_at is not None and b.last is not None and -0.1 < now - b.bang_at < BANG_SEED + 1.0:
+            if b.last is None:
+                continue
+            bx, by, _, size, _ = b.last
+            if b.finish_at is None:
+                r = size * reach(b.plan) * 1.25
+                if b.bang_at is not None:  # The gap opens as the planet forms.
+                    r *= 1.0 - 0.8 * smooth(0.6 - (now - b.bang_at))
+                gaps.append((bx, by, r, 0.6 * r, 2.0 * r, by + b.low + NAME_GAP + 7.0, b.half, b.half + 10.0))
+            if b.bang_at is not None and -0.1 < now - b.bang_at < BANG_SEED + 1.0:
                 k = now - b.bang_at
-                ignite.append((b.last[0], b.last[1], smooth(k / BANG_SEED) * (1.0 - smooth((k - BANG_SEED) / 1.0))))
-        keep = [(bx, by, r * (1.0 - 0.8 * smooth(0.6 - (now - b.bang_at))) if b.bang_at is not None else r, b)
-                for bx, by, r, b in keep]  # The line runs through a seat being lit, and parts as the planet forms.
+                ignite.append((bx, by, smooth(k / BANG_SEED) * (1.0 - smooth((k - BANG_SEED) / 1.0))))
         out = []
         hit = self._shock_lift(now) if self.shocks else 0.0
         for i in range(n):
@@ -2284,12 +2295,12 @@ class Familiars:
             if unfurl and self.open_k < 1.0:
                 u = abs(arc_u(TAU * i / n + ph) - 0.5)
                 v *= smooth((drawn - u) / 0.05) * (1.0 + 2.5 * exp(-0.5 * ((drawn - u) / 0.025) ** 2))
-            for bx, by, r, b in keep:  # It parts round each planet, and round its name below it.
-                d = math.hypot(x - bx, y - by)
-                v *= smooth((d - r) / (0.6 * r))
-                ny = by + b.low + NAME_GAP + 7.0
-                if abs(y - ny) < 12.0 and abs(x - bx) < b.half + 10.0:
-                    v *= smooth((abs(x - bx) - b.half - 4.0) / 6.0)
+            for bx, by, r, falloff, edge, ny, half, name_edge in gaps:
+                dx = abs(x - bx)
+                if dx <= edge and abs(y - by) <= edge:  # Farther out, the gap's smoothstep is already 1.
+                    v *= smooth((math.hypot(x - bx, y - by) - r) / falloff)
+                if abs(y - ny) < 12.0 and dx < name_edge:
+                    v *= smooth((dx - half - 4.0) / 6.0)
             v *= 1.0 + self._ripple_lift(x, y, now, TRACE_RIPPLE)
             # The genesis wave meets the line: all of it flashes. Nothing moves, so it stays on the planets' orbit.
             v *= 1.0 + SHOCK_LIFT * hit

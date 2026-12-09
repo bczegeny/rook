@@ -134,6 +134,7 @@ import re
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -6957,8 +6958,9 @@ class Scene:
             for x, y, z in points:
                 v_band = 0.0
                 if v:
-                    v_band = 0.5 + 0.5 * sin(0.11 * y - 6.8 * now)
-                    wave = sin(0.11 * y - 6.8 * now) * cos(0.06 * x + 1.8 * now)
+                    ripple = sin(0.11 * y - 6.8 * now)
+                    v_band = 0.5 + 0.5 * ripple
+                    wave = ripple * cos(0.06 * x + 1.8 * now)
                     swell = 1.0 + 0.10 * v + 0.025 * v * wave
                     x, y, z = x * swell, y * swell, z * swell
                 x1, z1 = x * ca + z * sa, z * ca - x * sa
@@ -7441,6 +7443,17 @@ class Scene:
         at_once = self.state in ("listening", "speaking") or self.form == "loop"
         return 0.0 if at_once else SWITCH_FLY * self.delay_scale
 
+    def _pack_spring_targets(self, tx, ty, tb, tz):
+        # The main, resting and diagram swarms all start at zero and have a constant stride.
+        count = len(self.idx)
+        stride = self.idx[1] if count > 1 else 1
+        end = count * stride
+        packed = [0.0] * (count * 4)
+        packed[0::4], packed[1::4], packed[2::4] = tx[:end:stride], ty[:end:stride], tb[:end:stride]
+        depth = tz[:end:stride]
+        packed[3:4 * len(depth):4] = depth
+        return packed
+
     def _move(self, now, dt):
         tx, ty, tb = self._targets(self.form, now)
         tz = self._target_z
@@ -7479,12 +7492,15 @@ class Scene:
             frozen = not waiting and old is not None and n_old >= len(self.x)
             held = self.switch_from[3] if frozen and self.idx is self.all_idx else None
             if held is None and old is not None:
-                held = [v for i in self.idx for v in (
-                    (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
-                    if i < n_old else (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0))]
+                if n_old >= len(self.x):
+                    held = self._pack_spring_targets(*old, old_z)
+                else:
+                    held = [v for i in self.idx for v in (
+                        (old[0][i], old[1][i], old[2][i], old_z[i] if i < n_oz else 0.0)
+                        if i < n_old else (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0))]
                 if frozen and self.idx is self.all_idx:  # The same every frame once frozen: built once.
                     self.switch_from = (*self.switch_from[:3], held)
-            goals = [v for i in self.idx for v in (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0)]
+            goals = self._pack_spring_targets(tx, ty, tb, tz)
             self.spring_steps.append((now, dt / steps, steps, pace, self.cohesion,
                                       (30 + 580 * self.loosen) * pace * pace, self.extra, self.spring_kicks,
                                       goals, held, self.form_at, dscale, self.spring_unloose, self.push,
@@ -10347,9 +10363,9 @@ class _DustGL:
                 gl.Uniform4f(loc, *value)
 
     def _upload(self, buf, rows):
-        data = array("f", rows)
+        data = struct.pack(f"{len(rows)}f", *rows)
         self.gl.BindBuffer(0x8892, buf)
-        self.gl.BufferData(0x8892, len(data) * 4, data.buffer_info()[0], 0x88E8)  # GL_DYNAMIC_DRAW
+        self.gl.BufferData(0x8892, len(data), data, 0x88E8)  # GL_DYNAMIC_DRAW
 
     def _load_dust(self, scene, now):
         """The frame's own dust, once per dust and every hour: its fixed numbers, with each grain's shimmer phases
@@ -10457,7 +10473,7 @@ class _DustGL:
                 place = place or {i: k for k, i in enumerate(self.spring_idx)}
                 self._upload(self.kick_buf, [v for i, kx, ky, until in kicks
                                              for v in (place.get(i, -1), kx, ky, until - epoch)])
-            self._upload(self.target_buf, targets + (old or []))
+            self._upload(self.target_buf, targets + old if old else targets)
             self._set(prog, now_t=float(now - epoch), dt=float(dt), steps=steps, pace=float(pace),
                       cohesion=float(cohesion), jitter=float(jitter), extra=float(extra), kicks=len(kicks),
                       start_t=float(start - epoch), dscale=float(dscale), has_old=1 if old else 0,
@@ -10612,9 +10628,7 @@ class _DustGL:
                     cb = ((0.14 + 0.12 * max(0.0, zn)) * e1 + eb * err) * en
                 verts.extend((px - nx * hw, py - ny * hw, -1.0, 0.0, cr, cg, cb))
                 verts.extend((px + nx * hw, py + ny * hw, 1.0, 0.0, cr, cg, cb))
-            arr = (ctypes.c_float * len(verts))(*verts)
-            gl.BindBuffer(0x8892, self.strand_buf)
-            gl.BufferData(0x8892, ctypes.sizeof(arr), arr, 0x88E8)
+            self._upload(self.strand_buf, verts)
             gl.DrawArrays(5, 0, n * 2)  # GL_TRIANGLE_STRIP
 
     def _filament(self, gl, scene, W, H, centre, scale, mode, light=False, amount=1.0):
