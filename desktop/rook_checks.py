@@ -17689,11 +17689,17 @@ def check_media():
                 set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
 
                 def fake_stop_recording(capture):
+                    assert capture._stream is None, "Transcription started with the input open."
                     transcribe_entered.set()
                     assert transcribe_release.wait(4), "Test did not release transcription."
                     return SimpleNamespace(text=spoken_text[0], loaded_now=False)
 
-                c.pipeline = SimpleNamespace(start_recording=fake_start_recording, stop_recording=fake_stop_recording)
+                def capture_with_stream():
+                    capture = fake_start_recording()
+                    capture._stream = SimpleNamespace(stop=lambda: None, close=lambda: None)
+                    return capture
+
+                c.pipeline = SimpleNamespace(start_recording=capture_with_stream, stop_recording=fake_stop_recording)
 
                 async def no_screenshot(window):
                     return "Images: none in this check.", []
@@ -17755,7 +17761,7 @@ def check_media():
                 assert video() == "Playing" and get_stream_vols(501) == [orig_vol, orig_vol]
                 assert chrom()["calls"] == ["Pause", "Play"]
 
-                c.say("That is Cillian Murphy.")
+                c.say("I found the actor in the credits.")
                 await c.duck_task
                 assert video() == "Paused" and get_stream_vols(501) == [expected_duck, expected_duck]
                 heard()
