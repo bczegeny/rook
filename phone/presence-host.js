@@ -161,13 +161,26 @@
     return Boolean(details.trim() && answer && !panelOpen && captions.length);
   }
 
+  // raw as a clean http or https address, trimmed and without <...>, or null, as _web_url: nothing else is a link.
   function safeUrl(raw) {
+    let url = raw.trim();
+    if (url.startsWith("<") && url.endsWith(">")) url = url.slice(1, -1).trim();
+    if (!/^https?:\/\/[^\s<>"'`\\\0]+$/.test(url)) return null;
     try {
-      const parsed = new URL(raw);
-      return (parsed.protocol === "http:" || parsed.protocol === "https:") ? parsed.href : null;
+      return new URL(url).hostname ? url : null;
     } catch {
       return null;
     }
+  }
+
+  // A bare address split from what follows it, as _trim_url: trailing punctuation, and a ) with no ( to match, are text.
+  function trimUrl(found) {
+    let url = found;
+    const count = (c) => url.split(c).length - 1;
+    while (url && (".,;:!?".includes(url.at(-1)) || (url.at(-1) === ")" && count(")") > count("(")))) {
+      url = url.slice(0, -1);
+    }
+    return [url, found.slice(url.length)];
   }
 
   function node(tag, cls, text) {
@@ -178,25 +191,37 @@
   }
 
   // Inline markdown as nodes, as _md_inline sets it: escapes, code and links are set aside first, so emphasis never
-  // reaches inside them. A bare address shows without its scheme and "www.".
+  // reaches inside them. A bare address shows without its scheme and "www.". Only an http or https address is a link.
   function inline(parent, raw) {
     const kept = [];
+    const unlinked = new Map();
     const keep = (made) => `\0${kept.push(made) - 1}\0`;
     const link = (url, kids) => {
       const href = safeUrl(url);
+      if (!href) return kids;
       const a = node("span", "link");
-      if (href) a.dataset.url = href;
+      a.dataset.url = href;
       a.append(...kids);
-      return a;
+      return [a];
     };
     const expand = (s) => s.split(/\0(\d+)\0/).flatMap((part, k) => (k % 2 ? kept[Number(part)].flatMap(
       (x) => (typeof x === "string" ? expand(x) : [x])) : part ? [part] : []));
     let text = raw.replace(/\\([\\`*_{}[\]()#+\-.!|>])/g, (_, c) => keep([c]));
-    text = text.replace(/`([^`\n]+)`/g, (_, c) => keep([node("span", "inline-code", c)]));
-    text = text.replace(/\[([^\]\n]+)\]\(\s*<?([^)\s>]*)>?(?:\s+"[^"]*")?\s*\)/g,
-                        (_, label, url) => keep([link(url, emphasis(label))]));
-    text = text.replace(/<?(https?:\/\/(?:www\.)?([^\s<>()]*[^\s<>().,;:!?'"]))>?/g,
-                        (_, url, shown) => keep([link(url, [shown])]));
+    // Code that holds only an address is a link too. Inside a link's label it stays plain code (see unlinked).
+    text = text.replace(/`([^`\n]+)`/g, (_, c) => {
+      const plain = keep([node("span", "inline-code", c)]);
+      if (!safeUrl(c)) return plain;
+      const linked = keep(link(c, [node("span", "inline-code", c)]));
+      unlinked.set(linked, plain);
+      return linked;
+    });
+    text = text.replace(/\[([^\]\n]+)\]\(\s*<?((?:[^()\s<>]|\([^()\s<>]*\))*)>?(?:\s+"[^"]*")?\s*\)/g,
+                        (_, label, url) => keep(link(url, emphasis(label.replace(/\0\d+\0/g,
+                                                                                 (p) => unlinked.get(p) ?? p)))));
+    text = text.replace(/<(https?:\/\/[^\s<>\0]+)>|https?:\/\/[^\s<>"'`\0]+/g, (found, angled) => {
+      const [url, rest] = angled ? [angled, ""] : trimUrl(found);
+      return safeUrl(url) ? keep(link(url, [url.replace(/^https?:\/\/(?:www\.)?/, "")])) + rest : found;
+    });
     function emphasis(s) {
       const BOLD = /\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*|(?<!\w)__(?=\S)([\s\S]+?)(?<=\S)__(?!\w)/;
       const ITALIC = /(?<![\w*])\*(?=[^\s*])([\s\S]+?)(?<=[^\s*])\*(?![\w*])|(?<!\w)_(?=[^\s_])([\s\S]+?)(?<=[^\s_])_(?!\w)/;

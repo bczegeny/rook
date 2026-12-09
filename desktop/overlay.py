@@ -140,6 +140,7 @@ import sys
 import threading
 import time
 import types
+import urllib.parse
 from array import array
 from bisect import bisect_right
 from collections import OrderedDict
@@ -2580,30 +2581,70 @@ def _emphasis(markup):
     return re.sub(r"(?<!\w)_(?=[^\s_])(.+?)(?<=[^\s_])_(?!\w)", r"<i>\1</i>", markup, flags=re.S)
 
 
+def _web_url(raw):
+    """raw as a clean http or https address, trimmed and without <...>, or None. Nothing else becomes a link."""
+    url = raw.strip()
+    if url.startswith("<") and url.endswith(">"):
+        url = url[1:-1].strip()
+    if not re.fullmatch(r"https?://[^\s<>\"'`\\\x00]+", url):
+        return None
+    try:
+        return url if urllib.parse.urlsplit(url).hostname else None
+    except ValueError:
+        return None
+
+
+def _trim_url(found):
+    """A bare address split from what follows it: trailing punctuation, and a ) with no ( to match, are text."""
+    url = found
+    while url and (url[-1] in ".,;:!?" or url[-1] == ")" and url.count(")") > url.count("(")):
+        url = url[:-1]
+    return url, found[len(url):]
+
+
 def _md_inline(text):
     """One run of markdown text as Pango markup. Code, links, and backslash escapes are set aside first,
-    so emphasis never reaches inside them."""
-    kept = []
+    so emphasis never reaches inside them. Only an http or https address becomes a link."""
+    kept, unlinked = [], {}
 
     def keep(markup):
         kept.append(markup)
         return f"\x00{len(kept) - 1}\x00"
 
-    def link(url):
+    def link(raw, markup):
         # The address rides in font_features: Pango accepts any string there, HarfBuzz ignores one that names no
         # feature, and the panel's text buffer keeps it on the link's tag, where a click reads it.
+        if (url := _web_url(raw)) is None:
+            return markup
         return (f'<span foreground="{_hex(LINK_TINT)}" underline="single" '
-                f'font_features="{_escape(url).replace(chr(34), "&quot;")}">')
+                f'font_features="{_escape(url).replace(chr(34), "&quot;")}">{markup}</span>')
+
+    def code(m):
+        # Code that holds only an address is a link too. Inside a link's label it stays plain code (see unlinked).
+        plain = keep(f'<span foreground="{_hex(CODE_TINT)}">{_escape(m[1])}</span>')
+        if _web_url(m[1]) is None:
+            return plain
+        linked = keep(link(m[1], plain))
+        unlinked[linked] = plain
+        return linked
+
+    def bare(m):
+        url, rest = (m[1], "") if m[1] else _trim_url(m[0])
+        if _web_url(url) is None:
+            return m[0]
+        # A bare address shows without its scheme and "www.", which is all a reader needs.
+        return keep(link(url, _escape(re.sub(r"^https?://(?:www\.)?", "", url)))) + rest
 
     text = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>])", lambda m: keep(_escape(m[1])), text)
-    text = re.sub(r"`([^`\n]+)`", lambda m: keep(f'<span foreground="{_hex(CODE_TINT)}">{_escape(m[1])}</span>'), text)
-    text = re.sub(r"\[([^\]\n]+)\]\(\s*<?([^)\s>]*)>?(?:\s+\"[^\"]*\")?\s*\)",
-                  lambda m: keep(link(m[2]) + _emphasis(_escape(m[1])) + "</span>"), text)
-    # A bare address shows without its scheme and "www.", which is all a reader needs.
-    text = re.sub(r"<?(https?://(?:www\.)?([^\s<>()]*[^\s<>().,;:!?'\"]))>?",
-                  lambda m: keep(link(m[1]) + _escape(m[2]) + "</span>"), text)
-    text = _emphasis(_escape(text))
-    return re.sub("\x00(\\d+)\x00", lambda m: kept[int(m[1])], text)
+    text = re.sub(r"`([^`\n]+)`", code, text)
+    text = re.sub(r"\[([^\]\n]+)\]\(\s*<?((?:[^()\s<>]|\([^()\s<>]*\))*)>?(?:\s+\"[^\"]*\")?\s*\)",
+                  lambda m: keep(link(m[2], _emphasis(_escape(
+                      re.sub("\x00\\d+\x00", lambda p: unlinked.get(p[0], p[0]), m[1]))))), text)
+    text = re.sub(r"<(https?://[^\s<>\x00]+)>|https?://[^\s<>\"'`\x00]+", bare, text)
+
+    def expand(markup):
+        return re.sub("\x00(\\d+)\x00", lambda m: expand(kept[int(m[1])]), markup)
+    return expand(_emphasis(_escape(text)))
 
 
 def _checked(markup, raw):
@@ -16971,6 +17012,7 @@ def _check_placement():
         Overlay.handle(ov, {"toggle_answer": True})
         assert ov.toggled == ([True] if answer else []), (answer, on, ov.toggled)
     _check_answer_while_busy()
+    _check_links()
     # The companion stage's Stop card on hover: Rook stays in the middle, and the card touches its pointer box.
     stage, margins = CompanionStage(), {}
     lower = types.SimpleNamespace(set_halign=lambda _a: None, set_valign=lambda _a: None,
@@ -16989,6 +17031,77 @@ def _check_placement():
     assert abs(margins["start"] + 12 - (x + (w - CARD_W) / 2)) <= 1, (margins, stage.panel())
     print("placement and focus following (monitors, fractional scale, reserved, follow, start order): ok")
     _check_companion_stage()
+
+
+def _check_links():
+    """The answer panel's links, here and in the macOS panel (phone/presence-host.js, run by Node when it is
+    installed): for each line, the text a reader sees and each link's text with the exact address a click opens."""
+    pr = "https://github.com/example/folio/pull/483"
+    wiki = "https://en.wikipedia.org/wiki/Foo_(bar)"
+    cases = [
+        # The line that broke: code holding only an address is a link, and nothing after it joins the address.
+        (f"**Folio (reload shortcut):** `{pr}` (`example-owner:feat/reload-hotkey` → `example/folio:main`, commit "
+         "`633a8c6`).", f"Folio (reload shortcut): {pr} (example-owner:feat/reload-hotkey → example/folio:main, "
+         "commit 633a8c6).", [(pr, pr)]),
+        (f"[`{pr}`]({pr})", pr, [(pr, pr)]),  # One link, never a link inside a link.
+        ("[`foo`](https://example.com/a) and [PR \\#483](https://example.com/pr/483)", "foo and PR #483",
+         [("foo", "https://example.com/a"), ("PR #483", "https://example.com/pr/483")]),
+        (f"[Wiki]({wiki}) and {wiki}.", "Wiki and en.wikipedia.org/wiki/Foo_(bar).",
+         [("Wiki", wiki), ("en.wikipedia.org/wiki/Foo_(bar)", wiki)]),
+        ("(https://example.com/a), https://example.com/b. https://example.com/c (foo → bar) and https://example.com/d!",
+         "(example.com/a), example.com/b. example.com/c (foo → bar) and example.com/d!",
+         [(f"example.com/{c}", f"https://example.com/{c}") for c in "abcd"]),
+        ("Open https://www.example.com/e`now` or <https://example.com/f> or [spaced]( <https://example.com/g> )",
+         "Open example.com/enow or example.com/f or spaced",
+         [("example.com/e", "https://www.example.com/e"), ("example.com/f", "https://example.com/f"),
+          ("spaced", "https://example.com/g")]),
+        ("[run](javascript:alert(1)) [file](file:///etc/hosts) [rel](docs/a.md) `curl https://example.com` "
+         "`example-owner:feat/x` `https://`", "run file rel curl https://example.com example-owner:feat/x https://", []),
+    ]
+
+    def gtk_links(markup):
+        buffer = Gtk.TextBuffer()
+        _fill_buffer(buffer, [("body", markup, 0, 0, 0, False, None, 0, False)])
+        runs, it = [], buffer.get_start_iter()
+        while not it.is_end():
+            url = next((u for t in it.get_tags() if (u := t.props.font_features or "").startswith("http")), None)
+            if url and runs and runs[-1][1] == url and runs[-1][2] == it.get_offset():
+                runs[-1] = (runs[-1][0] + it.get_char(), url, it.get_offset() + 1)
+            elif url:
+                runs.append((it.get_char(), url, it.get_offset() + 1))
+            it.forward_char()
+        return buffer.props.text, [(text, url) for text, url, _ in runs]
+
+    for raw, text, links in cases:
+        got = gtk_links(_md_inline(raw))
+        assert got == (text, links), (raw, got)
+    node = shutil.which("node")
+    if node is None:
+        print("links: Node is not installed, so the macOS panel's links were not checked")
+        return
+    source = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "phone", "presence-host.js")).read()
+    start = source.index("  // raw as a clean http or https address")
+    body = source[start:source.index("  // A code block's text for the clipboard", start)]
+    # A small stand-in for the page's document: inline() only makes elements, sets their class and text and appends.
+    script = """
+    const document = { createElement: (tag) => ({ tag, className: "", dataset: {}, kids: [],
+      append(...k) { this.kids.push(...k); }, set textContent(v) { this.kids = [v]; } }) };
+    const text = (n) => (typeof n === "string" ? n : n.kids.map(text).join(""));
+    const links = (n) => (typeof n === "string" ? [] : n.className === "link" ? [[text(n), n.dataset.url]]
+      : n.kids.flatMap(links));
+    """ + body + """
+    const out = JSON.parse(require("fs").readFileSync(0, "utf8")).map((raw) => {
+      const p = document.createElement("p");
+      inline(p, raw);
+      return [text(p), links(p)];
+    });
+    process.stdout.write(JSON.stringify(out));
+    """
+    done = subprocess.run([node, "-e", script], input=json.dumps([c[0] for c in cases]), capture_output=True,
+                          text=True, timeout=20, check=True)
+    for (raw, text, links), got in zip(cases, json.loads(done.stdout), strict=True):
+        assert got == [text, [list(link) for link in links]], ("macOS", raw, got)
+    print("links (Linux panel and macOS panel): ok")
 
 
 def _check_answer_while_busy():
