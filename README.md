@@ -81,13 +81,15 @@ Edit your personality file to change how Rook talks. You can also tell Rook, suc
 
 For a change, run the named checks for the code you touched: `scripts/release-checks <name>`. Before a release, run the full `scripts/release-checks`. It must finish in under 2 minutes.
 
-## Plugins in development
+## Plugins
 
 Plugins are optional. Each one lives in its own repo and installs separately from Rook, so install Rook first, then follow the plugin's own README. When people build more, they get added to this table.
 
 | Plugin | What it does | Status | Repo |
 |---|---|---|---|
-| Rook WoW Helper | Helps you play WoW: Forever from data the game writes itself: add-on saved data, the game's own chat and combat logs, and TradeSkillMaster's public prices. It never sends keys or reads game memory. | In development | [topmass/rook-wow-helper](https://github.com/topmass/rook-wow-helper) |
+| **Rook WoW Helper** (powered by [ForeverLink](https://github.com/hubeiqiao/foreverlink)) | Recommended WoW: Forever plugin. Connects Rook directly to [ForeverLink](https://github.com/hubeiqiao/foreverlink) by Joe ([hubeiqiao](https://github.com/hubeiqiao)) for near-live game state (quests, gear, enchants, combat stats, talents, buffs, bags, bank, raid readiness, professions, and coordinates) through the game's own logs with no `/reload` or pixel strip, while keeping Forever Leveling BiS upgrade scoring, TradeSkillMaster and Auctionator prices, QuestieDB lookups, combat-log death recaps, and per-character notes. Never sends keys or reads game memory. | Ready to try | [topmass/rook-wow-helper](https://github.com/topmass/rook-wow-helper) |
+
+For WoW: Forever players, we recommend installing [ForeverLink](https://github.com/hubeiqiao/foreverlink) (MIT, created by Joe / [hubeiqiao](https://github.com/hubeiqiao)) via the [Rook WoW Helper](https://github.com/topmass/rook-wow-helper) plugin. The plugin connects directly to upstream ForeverLink so you receive ForeverLink updates cleanly while adding Rook's voice commands, Forever Leveling BiS scoring, and TradeSkillMaster/Auctionator pricing.
 
 ## Licence
 
