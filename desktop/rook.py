@@ -936,16 +936,21 @@ def asks(spoken):
     return spoken.rstrip().endswith("?")
 
 
+def close_recording_stream(capture):
+    """Close AirType's input before transcription can wait for the recogniser."""
+    if (stream := getattr(capture, "_stream", None)) is not None:
+        stream.stop()
+        stream.close()
+        capture._stream = None
+
+
 def discard_recording(capture):
     """End an AirType recording and drop its audio unheard. AirType's own stop() transcribes, so this stops the
     stream and the live transcriber as stop() does, and transcribes nothing."""
     # ponytail: reads AirType's private fields; a public discard call in AirType would replace this.
     try:
         capture._streaming_stop.set()
-        if capture._stream is not None:
-            capture._stream.stop()
-            capture._stream.close()
-            capture._stream = None
+        close_recording_stream(capture)
         if capture._streaming_thread is not None:
             capture._streaming_thread.join()
             capture._streaming_thread = None
@@ -3067,7 +3072,9 @@ class Companion:
     asr_lock = None  # PriorityLock in __init__; serialises live recogniser use across desk and phone.
     media_ducker = None  # Media music ducker with crash-safe restore guard; initialized in __init__.
     duck_task = None  # Serialized duck/restore task on the event loop.
-    duck_wanted = False  # Desired duck state while desk speech or a listen window is active.
+    duck_wanted = False  # Keep media quiet until desk speech and any follow-up listening finish.
+    duck_release_handle = None  # Grace period for a streamed sentence to queue its continuation.
+    duck_release_seconds = 0.6
     media_recovered = False  # True once start-up crash recovery has run; no speech may duck before then.
     duck_retry_handle = None  # Scheduled retry handle when a restore failed to list or set volume.
     duck_retries = 0  # Short retry counter for failed restores in the current cycle.
@@ -3100,7 +3107,7 @@ class Companion:
     replay_armed = False
     replay_task = None  # The replay that plays now.
     duck_retry_seconds = 2.0  # Delay before a short restore retry.
-    hush_paused = ()  # Video players Rook paused for its own speech, resumed when the exchange ends; a list in __init__.
+    hush_paused = ()  # Players Rook paused for speech; a list in __init__.
     speech_held = None  # Desk speech that waits while a playing video is paused first; a list while it waits.
     hush_hold = False  # True while the owner records after a talk-key press: a video Rook paused stays paused meanwhile.
     video_hold_seconds = VIDEO_HOLD_LIMIT_SECONDS  # Max continuous video wait before filing to mailbox.
@@ -3438,6 +3445,8 @@ class Companion:
                             self.recording = False
                             self.transcribing_since = None
                             self.listen_end = None
+                            self.hush_hold = False
+                            self.maybe_restore_media_duck()
                             # Free only this task's claim on the recogniser: a phone transcription keeps its own.
                             stuck_claim, self.recording_reservation = self.recording_reservation, None
                             if stuck_claim is not None:
@@ -6673,7 +6682,6 @@ class Companion:
             self.end_steps()
             if self.replay_task is None:
                 self.show("result", details=self.last_reply.get("details"))
-                self.maybe_restore_media_duck()
             return
         if heard and not message.get("error"):  # The last speech queued played to its end.
             self.spoke_turn = self.latest_turn
@@ -6698,8 +6706,6 @@ class Companion:
                 self.listen_end, self.listen_heard, self.listen_cancelled = asyncio.Event(), False, False
                 # talking() is true from here, before any await, so a waiting delivery holds until the window ends.
                 self.recording_task = self.loop.create_task(self.listen_after())
-            else:
-                self.maybe_restore_media_duck()
         elif not self.permission:
             self.show("thinking")
 
@@ -6853,7 +6859,8 @@ class Companion:
             if message.get("error"):  # Playback failed: what the owner heard of it counts for nothing.
                 self.take_cut_note("failed", message.get("id"))
                 self.unmark(said=False)
-            if message.get("id") in self.playing:  # Playback of this item ended, finished or stopped.
+            was_playing = message.get("id") in self.playing
+            if was_playing:  # Playback of this item ended, finished or stopped.
                 self.playing.discard(message["id"])
                 self.spoke_at = time.time()
                 if not is_thought:
@@ -6871,8 +6878,6 @@ class Companion:
                 if not self.voice_texts:
                     if not self.flush_pending_thought():
                         self.show(None, caption="")
-                        if self.voice_id is None:
-                            self.maybe_restore_media_duck()
             if self.voice_id is not None and message.get("id") == self.voice_id:
                 self.voice_id = None
                 if self.stream_prefix is not None:
@@ -6883,6 +6888,8 @@ class Companion:
                         self.stream_ended = message
                 else:
                     self.finish_speech(message)
+            if text is not None or was_playing:
+                self.maybe_restore_media_duck(after_speech=text is not None)
         if voice is self.voice:  # The worker closed: what it had not played of the answer, before anything clears.
             self.take_cut_note("failed")
         for probe, (worker, done) in list(self.probes.items()):
@@ -9115,7 +9122,7 @@ class Companion:
         heard = (self.stamp if speaking and self.stamp and self.stamp.get("turns") and self.stamp.get("began")
                  and self.latest_turn not in self.pending_turns else None)
         self.recording_released = released
-        self.hush_hold = True  # A video Rook paused stays paused while the owner talks, and through the reply.
+        self.hush_hold = True  # A video Rook paused stays paused while the owner talks.
         self.stop_voice()
         if self.voice and self.voice.returncode is None:  # An idle medium voice server wakes while the owner talks.
             send(self.voice, {"type": "warm"})
@@ -9142,13 +9149,14 @@ class Companion:
                         except TimeoutError:
                             released.set()
                         record_ms = round((time.monotonic() - record_began) * 1000)
+                        await asyncio.to_thread(close_recording_stream, self.capture)
                         self.recording = False
+                        self.hush_hold = False
+                        self.maybe_restore_media_duck()
                         if getattr(released, "cancelled", False):
                             capture, self.capture = self.capture, None
                             if capture is not None:
                                 await asyncio.to_thread(discard_recording, capture)
-                            self.hush_hold = False
-                            self.restore_media_duck()
                             shots.cancel()  # A chord means typing: no screenshot is taken or kept.
                             self.show_resting()
                             return
@@ -9178,18 +9186,15 @@ class Companion:
             self.log("capture_error", error=str(exc))
             self.show("error", details=f"Rook could not record or transcribe. Check that a microphone is plugged in "
                                        f"and set as the input, then try again. ({exc})")
-            self.hush_hold = False
-            # No request goes out, so a video Rook paused resumes now. maybe_restore_media_duck() would wait, as
-            # this recording counts as talking.
-            self.restore_media_duck()
             return
         finally:
             if gen == self.recording_gen:  # The watchdog may have let this one go and a new one started.
                 self.recording = False
                 self.transcribing_since = None
                 self.capture_finished.set()
-            # From here the reply's end resumes it, or at once below when the owner said nothing.
-            self.hush_hold = False
+                if self.hush_hold:  # The capture failed or stopped before the key release path.
+                    self.hush_hold = False
+                    self.maybe_restore_media_duck()
         if result and result.text and getattr(released, "side", False) and not stop_intent(result.text) \
                 and self.side_ready():  # Item 6: a side question. A stop said on a side key still stops.
             shots.cancel()  # The fork reads no image.
@@ -9323,7 +9328,7 @@ class Companion:
         end, began, heard_at, first_speech_since, quiet_since, shots, result = (
             self.listen_end, time.monotonic(), None, None, None, None, None
         )
-        cancelled, callers, ended, peak, spoke = False, [], None, 0.0, False
+        cancelled, callers, ended, peak = False, [], None, 0.0
         loud_since = speech_since = None  # When the level last rose to the quiet floor and to speech level.
         decider = st_warm_task = smart_turn_p = smart_turn_ms = None
         smart_turn_status = "off"
@@ -9459,9 +9464,11 @@ class Companion:
                                     ended = "noise"
                                     break
                                 await asyncio.sleep(0.05)
-                            self.listen_end = None  # From here a press does nothing, as while a recording is transcribed.
                             record_ms = round((time.monotonic() - began) * 1000)
+                            await asyncio.to_thread(close_recording_stream, self.capture)
+                            self.listen_end = None  # From here a press does nothing, as while a recording is transcribed.
                             self.recording = False
+                            self.maybe_restore_media_duck()
                             cancelled = end.is_set() and self.listen_cancelled
                             if heard_at is not None and not cancelled:  # A call that began meanwhile must not hear its voice sent.
                                 # A read that hangs sends the words: the owner was heard talking.
@@ -9500,11 +9507,10 @@ class Companion:
                     self.recording = False
                     self.transcribing_since = None
                     self.capture_finished.set()
-            spoke = bool(result and result.text and not cancelled and not callers)
         finally:
-            self.listen_end = None
-            if not spoke:
-                self.maybe_restore_media_duck(ending_listen=True)
+            if self.listen_end is end:  # Skipped or cancelled before the recording ended.
+                self.listen_end = None
+                self.maybe_restore_media_duck()
         outcome = "cancelled" if cancelled or callers else "spoke" if result and result.text else "silent"
         ended = "cancelled" if cancelled else "call" if callers else ended or "key"
         self.log("listen_after", outcome=outcome, seconds=round(time.monotonic() - began, 1),
@@ -9654,7 +9660,7 @@ class Companion:
             return []
 
     def send_speech(self, message):
-        """Send one desk speech item to the voice. The first item of an exchange waits until a playing video is
+        """Send one desk speech item to the voice. The first item of a speech burst waits until a playing video is
         paused, so Rook never talks over it. The wait is one media read, and _sync_media_duck always ends it."""
         self.begin_media_duck()
         if "text" in message:  # A spelling from this agent's prompt that the file dropped: the voice gets a known one.
@@ -9677,12 +9683,15 @@ class Companion:
             return
         if (self.voice_settings or {}).get("voice_volume") == 0:  # The owner hears no speech, so nothing pauses.
             return
+        self.cancel_duck_release()
+        if self.duck_wanted:
+            return
         if self.duck_retry_handle is not None:
             self.duck_retry_handle.cancel()
             self.duck_retry_handle = None
         self.duck_retries = 0
-        if not self.duck_wanted and self.speech_held is None:
-            self.speech_held = []  # A new exchange: its first speech waits for the video pause.
+        if self.speech_held is None:
+            self.speech_held = []  # The first item waits for the video pause.
         self.duck_wanted = True
         if self.duck_task is None or self.duck_task.done():
             self.duck_task = self.loop.create_task(self._sync_media_duck())
@@ -9691,6 +9700,7 @@ class Companion:
         """Cancel any active duck ramp and restore music streams to their exact original volumes."""
         if self.media_ducker is None:
             return
+        self.cancel_duck_release()
         if self.duck_retry_handle is not None:
             self.duck_retry_handle.cancel()
             self.duck_retry_handle = None
@@ -9707,16 +9717,27 @@ class Companion:
         if hasattr(self, "loop") and (self.duck_task is None or self.duck_task.done()):
             self.duck_task = self.loop.create_task(self._sync_media_duck())
 
-    def maybe_restore_media_duck(self, *, ending_listen=False):
-        """Restore music and resume a video Rook paused once desk speech and any listen window have ended."""
+    def cancel_duck_release(self):
+        if self.duck_release_handle is not None:
+            self.duck_release_handle.cancel()
+            self.duck_release_handle = None
+
+    def _release_media_after_speech(self):
+        self.duck_release_handle = None
+        self.maybe_restore_media_duck()
+
+    def maybe_restore_media_duck(self, *, after_speech=False):
+        """Restore media when the speech queue drains or recording ends."""
         if self.media_ducker is None or not (self.duck_wanted or self.media_ducker.active or self.media_ducker.has_note()
                                              or self.hush_paused):
             return
         if self.voice_texts or self.playing or self.voice_id is not None:
             return
-        if not ending_listen and self.talking():
+        if self.hush_hold or self.listen_end is not None or self.duck_release_handle is not None:
             return
-        if ending_listen and self.latest_turn in self.pending_turns:
+        if after_speech:
+            # The worker drained. A streamed paragraph can still send its next sentence.
+            self.duck_release_handle = self.loop.call_later(self.duck_release_seconds, self._release_media_after_speech)
             return
         self.duck_retries = 0
         self.restore_media_duck()
@@ -9730,21 +9751,27 @@ class Companion:
     async def _sync_media_hush(self):
         while True:
             want = self.duck_wanted
-            if want and (not self.media_ducker.active or self.speech_held is not None):  # A new exchange always looks.
+            if want and (not self.media_ducker.active or self.speech_held is not None):  # Check for playing media before releasing held speech.
                 try:
                     mic = await self.microphone_busy(MEDIA_MIC_SECONDS)  # The first sentence waits on this read.
+                    if not self.duck_wanted:
+                        continue
                     if mic is None or mic:
                         self.log("media_duck_skipped",
                                  reason="microphone_unknown" if mic is None else "microphone_busy")
                         return
                     # A playing video pauses before Rook speaks. Music only ducks, after the speech is sent.
                     state = await self.media_attention()
+                    if not self.duck_wanted:
+                        continue
                     # A Mac browser or video player cannot duck. The owner chose: its music pauses, as a video does.
                     keyed = [p for p in state["music"] if p["bus"].startswith(_desk.MAC_KEY_BUS)]
                     videos = [p for p in state["videos"] + keyed if p.get("can_pause", True)]
                     if videos and (paused := await self.pause_players(videos)):
                         self.hush_paused += paused
                         self.log("media_paused", reason="speech", players=[p["name"] for p in paused])
+                    if not self.duck_wanted:
+                        continue
                     self.release_speech()
                     ducked = await asyncio.to_thread(self.media_ducker.duck, 0.4, state)
                     if ducked:
@@ -9753,9 +9780,12 @@ class Companion:
                         self.log("media_duck_skipped", reason=self.media_ducker.last_skip)
                 except Exception as exc:
                     self.log("media_error", action="duck", error=repr(exc))
+                    self.release_speech()
             elif not want and self.hush_paused and not self.hush_hold:
-                paused, self.hush_paused = self.hush_paused, []
                 mic = await self.microphone_busy(MEDIA_MIC_SECONDS)
+                if self.duck_wanted or self.hush_hold or not self.hush_paused:
+                    continue
+                paused, self.hush_paused = self.hush_paused, []
                 if mic is None or mic:  # Never start a video during a call: it stays paused, and Rook forgets it.
                     self.log("media_resume_skipped", reason="microphone_unknown" if mic is None else "microphone_busy",
                              players=[p["name"] for p in paused])
@@ -9765,7 +9795,7 @@ class Companion:
                          **({"left": [p["name"] for p in paused if p["name"] not in resumed]}
                             if len(resumed) < len(paused) else {}))
                 continue  # Then any ducked music, in the same pass.
-            elif not want and (self.media_ducker.active or self.media_ducker.has_note()):
+            elif not want and not self.hush_hold and (self.media_ducker.active or self.media_ducker.has_note()):
                 try:
                     result = await asyncio.to_thread(self.media_ducker.restore)
                     if result["restored"] or result["user_changed"] or result["dropped"]:
@@ -9785,7 +9815,9 @@ class Companion:
                     self.log("media_error", action="restore", error=repr(exc))
             else:
                 return
-            if self.duck_wanted == want:
+            if (self.duck_wanted == want
+                    and not (self.duck_wanted and self.speech_held is not None)
+                    and not (not self.duck_wanted and not self.hush_hold and self.hush_paused)):
                 return
 
     async def recover_media_duck(self):
@@ -9812,11 +9844,8 @@ class Companion:
         """At shutdown, immediately restore any ducked music stream before exiting."""
         if self.media_ducker is None:
             return
-        if self.duck_retry_handle is not None:
-            self.duck_retry_handle.cancel()
-            self.duck_retry_handle = None
-        self.duck_wanted = False
-        self.media_ducker.cancel()
+        self.hush_hold = False
+        self.restore_media_duck()
         if self.duck_task and not self.duck_task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self.duck_task), 1.0)
