@@ -5162,10 +5162,10 @@ class FlightsState:
             return
         if not fan and (scene.form != "loop" or now - scene.form_at < 0.15 * scene.delay_scale):
             return  # The turn goes on, or the grains have not left yet: the orbit folds where it is.
-        w = 8.75 * scene.cohesion * scene.pace  # The mean of Scene.omega's draw.
+        w = 8.75 * 1.08 * scene.cohesion * scene.pace  # The mean of Scene.omega's draw, matching Scene._move.
         for _ in range(4):
             h = dt / 4
-            self.y_vel += (w * w * (goal - self.y_anchor) - 1.2 * w * self.y_vel) * h
+            self.y_vel += (w * w * (goal - self.y_anchor) - 1.18 * w * self.y_vel) * h
             self.y_anchor += self.y_vel * h
 
     def _stage(self, hovered, away=False):
@@ -7501,7 +7501,7 @@ class Scene:
         self._helix_arrival(now, tx, ty)
         # A long step is split into steps of at most 0.034 s, so the springs stay stable at a low frame rate.
         # Stiffer springs, such as the speaking globe's, take shorter steps.
-        limit = min(0.034, 0.075 / self.pace)
+        limit = min(0.034, 0.075 / (self.pace * 1.08))
         steps = 1 if dt <= limit else math.ceil(dt / limit)
         pace, dscale = self.pace, self.delay_scale
         self.carry_loose(now, dt)
@@ -7563,15 +7563,15 @@ class Scene:
                 gb, gz = old[2][i] + (gb - old[2][i]) * e, oz + (gz - oz) * e
             depth[i] = min(gb, depth[i] + g_step) if gb > depth[i] else max(gb, depth[i] - g_step)
             z[i] += (gz - z[i]) * z_glide
-            w = omega[i] * cohesion * pace
+            w = omega[i] * 1.08 * cohesion * pace
             k = w * w * (0.03 if loose[i] > now else 1.0)
             bend = curl[i] * k * 0.5 * (1 - since * 2 * pace) if 0 < since < 0.5 / pace else 0.0
             p = now * freq[i] + phase[i]
             jx, jy = jitter * sin(p), jitter * cos(p * 2)
             for _ in range(steps):
                 dx, dy = gx - x[i], gy - y[i]
-                ax = k * dx - 1.2 * w * vx[i]
-                ay = k * dy - 1.2 * w * vy[i]
+                ax = k * dx - 1.18 * w * vx[i]
+                ay = k * dy - 1.18 * w * vy[i]
                 if bend:
                     # Pulled along a slight curve, like filings drawn to a magnet.
                     ax -= bend * dy
@@ -9677,14 +9677,14 @@ void main() {
         goal = vec4(mix(was.xyz, goal.xyz, u), w);
         goal.xy += s * vec2(cos(g.more.w * 2.39996), sin(g.more.w * 2.39996));
     }
-    float w = g.spring.x * cohesion * pace;
+    float w = g.spring.x * 1.08 * cohesion * pace;
     float k = w * w * (g.more.z > now_t ? 0.03 : 1.0);
     float bend = since > 0.0 && since < 0.5 / pace && goal.w < 1.5 ? g.more.y * k * 0.5 * (1.0 - since * 2.0 * pace)
                                                                    : 0.0;  // w >= 1.5 is a grain that flies straight.
     vec2 jit = jitter * vec2(sin(now_t * g.spring.y + g.spring.z), cos(2.0 * now_t * g.spring.y + g.spring.w));
     for (int n = 0; n < steps; n++) {
         vec2 d = goal.xy - g.pos.xy;
-        vec2 a = k * d - 1.2 * w * g.pos.zw + bend * vec2(-d.y, d.x) + jit + push;
+        vec2 a = k * d - 1.18 * w * g.pos.zw + bend * vec2(-d.y, d.x) + jit + push;
         g.pos.zw += a * dt;
         g.pos.xy += g.pos.zw * dt;
     }
