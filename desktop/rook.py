@@ -1231,7 +1231,7 @@ class _LockReservation:
 
     def release(self):
         if self._held:
-            self._held = False
+            self._held, self._waiter = False, None  # A second release, as the watchdog's then the task's, is a no-op.
             self._lock.release()
             return
         waiter, self._waiter = self._waiter, None
@@ -3020,6 +3020,7 @@ class Companion:
     recording_released = None  # The event that ends the running key recording, for the stuck-recording watchdog.
     _mac_input_device = None  # Last observed macOS CoreAudio default input AudioDeviceID for PortAudio refresh.
     transcribing_since = None  # Monotonic timestamp while stop_recording() is running, for the stuck watchdog.
+    recording_reservation = None  # The desk recording's claim on asr_lock, for the stuck watchdog.
     level_at = 0.0  # When the microphone last sent a level.
     recording_gen = 0  # Counts recordings, so a stale recording's cleanup never resets a newer one's state.
     agent_heard_at = 0.0  # When the agent last sent any message, or was handed a turn.
@@ -3437,8 +3438,10 @@ class Companion:
                             self.recording = False
                             self.transcribing_since = None
                             self.listen_end = None
-                            if self.asr_lock is not None:
-                                self.asr_lock = PriorityLock()
+                            # Free only this task's claim on the recogniser: a phone transcription keeps its own.
+                            stuck_claim, self.recording_reservation = self.recording_reservation, None
+                            if stuck_claim is not None:
+                                stuck_claim.release()
                             self.capture_finished.set()
                             self.show_resting()
                     elif (not self.recording and self.transcribing_since is not None
@@ -9115,6 +9118,7 @@ class Companion:
         try:
             record_began = time.monotonic()
             reservation = self.asr_lock.reserve(high=True) if self.asr_lock else None
+            self.recording_reservation = reservation  # The watchdog frees it if this task's cleanup hangs.
             try:
                 try:
                     if not released.is_set():
@@ -9154,6 +9158,8 @@ class Companion:
             finally:
                 if reservation is not None:
                     reservation.release()
+                    if self.recording_reservation is reservation:
+                        self.recording_reservation = None
         except Exception as exc:
             self.log("capture_error", error=str(exc))
             self.show("error", details=f"Rook could not record or transcribe. Check that a microphone is plugged in "
@@ -9355,6 +9361,7 @@ class Companion:
             began = time.monotonic()
             try:
                 reservation = self.asr_lock.reserve(high=True) if self.asr_lock else None
+                self.recording_reservation = reservation  # The watchdog frees it if this task's cleanup hangs.
                 if decider is not None and (reservation is None or reservation._held):
                     # Only while the desk holds the recogniser: a phone transcription waits until the window ends.
                     decider.tail_text_fn = self.listen_tail_text
@@ -9467,6 +9474,8 @@ class Companion:
                 finally:
                     if reservation is not None:
                         reservation.release()
+                        if self.recording_reservation is reservation:
+                            self.recording_reservation = None
             except Exception as exc:
                 self.log("capture_error", error=str(exc))
                 self.show("error", details=f"Rook could not record or transcribe. Check that a microphone is plugged "
