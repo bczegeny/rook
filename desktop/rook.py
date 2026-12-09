@@ -6889,7 +6889,7 @@ class Companion:
                 else:
                     self.finish_speech(message)
             if text is not None or was_playing:
-                self.maybe_restore_media_duck(after_speech=text is not None)
+                self.maybe_restore_media_duck(after_speech=was_playing)
         if voice is self.voice:  # The worker closed: what it had not played of the answer, before anything clears.
             self.take_cut_note("failed")
         for probe, (worker, done) in list(self.probes.items()):
@@ -9733,12 +9733,15 @@ class Companion:
             return
         if self.voice_texts or self.playing or self.voice_id is not None:
             return
-        if self.hush_hold or self.listen_end is not None or self.duck_release_handle is not None:
+        if self.hush_hold or self.listen_end is not None:
             return
         if after_speech:
+            if self.duck_release_handle is not None:
+                return
             # The worker drained. A streamed paragraph can still send its next sentence.
             self.duck_release_handle = self.loop.call_later(self.duck_release_seconds, self._release_media_after_speech)
             return
+        self.cancel_duck_release()
         self.duck_retries = 0
         self.restore_media_duck()
 

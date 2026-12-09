@@ -4728,7 +4728,7 @@ print(json.dumps({{"type": "result", "is_error": "FAIL" in text, "result": "Fork
                 log=lambda event, **fields: rows.append((event, fields)),
                 journal_write=lambda name, *args: writes.append((name, args)),
                 accept_request=lambda turn, source, text, **_: accepted.append((turn, source, text)),
-                save_presence=lambda: presence.append(1), maybe_restore_media_duck=lambda: None,
+                save_presence=lambda: presence.append(1), maybe_restore_media_duck=lambda **kw: None,
                 begin_media_duck=lambda: None, speech_held=None, cut_waiting=frozenset(), replay_task=None,
                 warm_waits=0, capture_finished=asyncio.Event(), stopping=lambda: False)
             c.capture_finished.set()
@@ -7162,8 +7162,9 @@ def check_speech():
                 Companion.send_font(c)
                 saved_font["font"] = "garamond"
                 Companion.send_font(c)
-                assert [json.loads(line) for line in piped] == [{"event": "overlay", "overlay": {"font": "mono"}},
-                                                                {"event": "overlay", "overlay": {"font": "garamond"}}]
+                assert [json.loads(line) for line in piped] == [
+                    {"event": "overlay", "overlay": {"font": "mono", "flights_view": "hover"}},
+                    {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover"}}]
 
                 async def helper_says(*lines):
                     out = [*lines, b""]
@@ -7172,7 +7173,8 @@ def check_speech():
                 del piped[:]
                 c.make_mac_talk_router = lambda: None
                 await helper_says(b'{"type": "keys_ready", "keys": ["RightAlt"]}\n', b'{"type": "ready"}\n')
-                assert [json.loads(line) for line in piped] == [{"event": "overlay", "overlay": {"font": "garamond"}}]
+                assert [json.loads(line) for line in piped] == [
+                    {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover"}}]
             finally:
                 relay.read_settings = was_read
                 c.__dict__.pop("make_mac_talk_router", None)
