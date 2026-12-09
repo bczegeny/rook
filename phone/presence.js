@@ -2,8 +2,7 @@
 // phone/forms.py from desktop/overlay.py and desktop/devs_pack.py). The motion follows the overlay's Scene: each grain
 // on its own spring with its own delay, a slight curl in flight, a shimmer, and a few grains slipping loose once a form
 // has settled. It draws as the desktop's Devs look does, in WebGL 2 (see DustGL below), and as plain squares on a 2D
-// canvas where WebGL 2 is missing. It draws only while something moves. At rest the loop flows at a low frame rate,
-// then holds still.
+// canvas where WebGL 2 is missing. On the phone, the resting loop slows down and then holds still.
 "use strict";
 
 const RookPresence = (() => {
@@ -33,6 +32,7 @@ const RookPresence = (() => {
   let height = 0;
   let scale = 1;
   let zoom = 1;  // The presence-only view scales the canvas up; the canvas draws this much sharper to match.
+  let animateAtRest = false;
   const forms = {};
   let g = null;  // Each grain's constants.
   let x, y, vx, vy, depth, loose, tx, ty, tb, ox, oy, ob, zn, tz, oz;  // z: each grain's depth, -1 far to 1 near.
@@ -64,8 +64,9 @@ const RookPresence = (() => {
     return out;
   }
 
-  async function load(target) {
+  async function load(target, options = {}) {
     canvas = target;
+    animateAtRest = options.animateAtRest ?? false;
     const res = await fetch("/forms.json", { cache: "force-cache" });
     data = await res.json();
     dust = QUIET ? null : DustGL(canvas, data.look);
@@ -539,8 +540,7 @@ const RookPresence = (() => {
     stats.frames += 1;
   }
 
-  // The frame loop: every vsync while grains fly or a form moves; a low rate while the loop flows at rest; nothing
-  // while the page is hidden, nothing once the rest has held still, and nothing at all with reduced motion.
+  // The phone slows down once the loop settles. Both hosts stop drawing frames while hidden.
   function settled(t) {
     return view.form === "loop" && t - view.formAt > 3 && view.extra < 0.01;
   }
@@ -555,8 +555,9 @@ const RookPresence = (() => {
     const t = view.clock;
     draw(step(t, dt));
     if (document.hidden) return halt();
-    if (settled(t) && t - view.changedAt > REST_FLOW_SECONDS) return halt();
-    const fps = QUIET ? QUIET_FPS : settled(t) ? REST_FPS : 0;
+    const rest = !animateAtRest && settled(t);
+    if (rest && t - view.changedAt > REST_FLOW_SECONDS) return halt();
+    const fps = QUIET ? QUIET_FPS : rest ? REST_FPS : 0;
     if (fps) view.timer = setTimeout(() => { view.frame = requestAnimationFrame(tick); }, 1000 / fps);
     else view.frame = requestAnimationFrame(tick);
   }

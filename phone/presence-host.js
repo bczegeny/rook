@@ -725,7 +725,7 @@
       presence = RookPresence;
     }
     if (presence) {
-      await presence.load(canvas);
+      await presence.load(canvas, { animateAtRest: true });
       state.ready = true;
       render();
     }
