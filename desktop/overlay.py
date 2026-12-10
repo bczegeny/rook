@@ -729,7 +729,6 @@ FOLLOW_REST_MS = 2500
 # change does not move it out and back. It enters the game window at once.
 GAME_LEAVE_MS = 2500
 TERM_W = 900  # The widest it gets; a narrower monitor or game window gets less.
-TERM_SHARE = 0.7  # The tallest it gets, as a share of the monitor's (or the game window's) height.
 TERM_MARGIN = 16  # It always stays this far inside the monitor or the game window.
 TERM_PX = 13
 TERM_HEAD_H = 34
@@ -739,7 +738,7 @@ TERM_BG = (0.043, 0.047, 0.059)
 TERM_FG = (0.86, 0.84, 0.78)
 TERM_DIM = (0.52, 0.52, 0.55)
 TERM_CODE_BG = (1.0, 0.92, 0.70, 0.055)
-COMPOSE_SHARE, COMPOSE_MIN_H = 0.4, 18  # The typing box's text grows to this share of the panel's cap, then scrolls.
+COMPOSE_MIN_H = 18  # The typing box's least height: one line.
 COMPOSE_PAD = 9  # The box's own room above and below its text, outside the scrolling text.
 TERM_FONTS = ["JetBrainsMono Nerd Font", "JetBrains Mono", "Noto Sans Mono", "monospace"]
 CODE_TINT = (0.76, 0.86, 0.98)
@@ -2824,19 +2823,33 @@ def _terminal_paragraphs(blocks, ch, rule_chars):
     return out
 
 
-def _panel_rect(bounds, centre_x, anchor_y, moved=None, natural_h=None, share=TERM_SHARE):
+def _panel_rect(bounds, centre_x, anchor_y, moved=None, natural_h=None, share=None):
     """Where the last-answer panel goes, in layer-shell margin coordinates: (x, y, width, height, height cap).
     bounds is the free area of the monitor, or the game window in WoW mode. By default the panel sits centred under
-    the swarm with its top where the captions start; moved is where the owner dragged it. It stays fully inside
-    bounds, so a tall panel moves up as far as it must."""
+    the swarm with its top where the captions start, and may grow down to the bottom margin, so it never covers Rook;
+    a short game window still gives it half its height. moved is where the owner dragged it: dragged, or with a share
+    of the height (the companion stage), it may grow to that share. It stays fully inside bounds, so a tall panel
+    moves up as far as it must."""
     bx, by, bw, bh = bounds
     w = int(min(TERM_W, bw - 2 * TERM_MARGIN))
-    cap = int(min(share * bh, bh - 2 * TERM_MARGIN))
+    full = bh - 2 * TERM_MARGIN
+    if share is None and not moved:
+        cap = int(max(min(by + bh - TERM_MARGIN - anchor_y, full), min(bh / 2, full)))
+    else:
+        cap = int(min((share or 1.0) * bh, full))
     h = cap if natural_h is None else int(min(natural_h, cap))
     x, y = moved if moved else (centre_x - w / 2, anchor_y)
     x = min(max(x, bx + TERM_MARGIN), bx + bw - TERM_MARGIN - w)
     y = min(max(y, by + TERM_MARGIN), by + bh - TERM_MARGIN - h)
     return int(x), int(y), w, h, cap
+
+
+def _answer_split(answer_h, text_h, room):
+    """The answer's and the typing box's heights in the panel's room: each as tall as its content while both fit.
+    When they do not, the box keeps what it needs up to half the room, or all the room a short answer leaves, and the
+    answer scrolls in the rest. Half, so a long draft and the long answer it replies to both stay in view."""
+    box = min(text_h, max(room - answer_h, room / 2))
+    return int(min(answer_h, room - box)), int(box)
 
 
 def _paste_dir():
@@ -14135,13 +14148,14 @@ class Overlay(Gtk.Application):
         view.add_controller(motion)
         scroll = Gtk.ScrolledWindow(child=view)
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        refit = lambda *_: self.answer_open and GLib.idle_add(self._place_answer)  # noqa: E731
+        scroll.get_vadjustment().connect("changed", refit)  # The view's true height, once it has laid the answer out.
         # The box at the foot, where the owner types to Rook: Enter sends, Shift+Enter adds a line. It keeps its draft
         # when the panel closes. The text view's own keys do paste, copy, undo, selection and input methods.
         compose = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=TERM_PAD_X, right_margin=TERM_PAD_X)
         enter = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         enter.connect("key-pressed", self._compose_key)
         compose.add_controller(enter)
-        refit = lambda *_: self.answer_open and GLib.idle_add(self._place_answer)  # noqa: E731
         compose.get_buffer().connect("changed", refit)
         compose_box = Gtk.ScrolledWindow(child=compose)
         # The text view lays a new line out after the edit, and its new height reaches the adjustment only then.
@@ -14361,25 +14375,33 @@ class Overlay(Gtk.Application):
             moved = None if moved is None else (moved[0] - self.left, moved[1] - self.top)
             x, y, w, h, cap = stage.answer_rect(natural, moved)
             return x + self.left, y + self.top, w, h, cap
-        w, cap = rect()[2], rect()[4]
+        _, _, w, _, cap = rect(None, self.panel_pos)
         text = max(self.compose.measure(Gtk.Orientation.VERTICAL, w)[1], COMPOSE_MIN_H)
-        box = int(min(text, COMPOSE_SHARE * cap))
-        if box != self.compose_box.get_max_content_height():
-            self.compose_box.set_min_content_height(-1)
-            self.compose_box.set_max_content_height(box)
-            self.compose_box.set_min_content_height(box)
-        if text <= box:  # All of the text fits: the line the view scrolled to while the box was short comes back.
-            self.compose_box.get_vadjustment().set_value(0)
-        box += 2 * COMPOSE_PAD
+        extra = 2 * COMPOSE_PAD
         if self.paste_row.get_visible():  # The pasted images' row, over the text.
-            box += self.paste_row.measure(Gtk.Orientation.VERTICAL, w - 2 * TERM_PAD_X)[1] + 6
+            extra += self.paste_row.measure(Gtk.Orientation.VERTICAL, w - 2 * TERM_PAD_X)[1] + 6
         key = (self.answer, w)
         if self._answer_size is None or self._answer_size[0] != key:
             page = Page(self.answer)
             page.lay_out(self.answer_view.get_pango_context(), w - 2)
             self._answer_size = (key, page.height)
-        content = int(min(self._answer_size[1], cap - TERM_HEAD_H - 2 - box))
-        x, y, w, h, cap = rect(TERM_HEAD_H + 2 + content + box, self.panel_pos)
+        # Page only estimates the text view's height: the view wraps a list item narrower. Once the view has laid this
+        # answer out and it overflows, the scroll's range holds its true height, which stands from then on.
+        # ponytail: the height only grows per answer and width, so an estimate that was too tall leaves a few px free.
+        adj = self.answer_scroll.get_vadjustment()
+        if self._answer_shown == self.answer and adj.get_upper() > adj.get_page_size() + 0.5:
+            self._answer_size = (key, max(self._answer_size[1], adj.get_upper()))
+        content, box = _answer_split(self._answer_size[1], text, cap - TERM_HEAD_H - 2 - extra)
+        if box != self.compose_box.get_max_content_height():
+            self.compose_box.set_min_content_height(-1)
+            self.compose_box.set_max_content_height(box)
+            self.compose_box.set_min_content_height(box)
+        # A box that can scroll is never shorter than its scroll bar: it scrolls only when its text does not fit.
+        self.compose_box.set_policy(Gtk.PolicyType.NEVER,
+                                    Gtk.PolicyType.NEVER if text <= box else Gtk.PolicyType.AUTOMATIC)
+        if text <= box:  # All of the text fits: the line the view scrolled to while the box was short comes back.
+            self.compose_box.get_vadjustment().set_value(0)
+        x, y, w, h, cap = rect(TERM_HEAD_H + 2 + content + box + extra, self.panel_pos)
         self.answer_scroll.set_min_content_height(-1)  # GTK wants min <= max at every step.
         self.answer_scroll.set_max_content_height(content)
         self.answer_scroll.set_min_content_height(content)
@@ -17478,6 +17500,15 @@ def _check_answer_while_busy():
         assert ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, "the box took the keyboard in the game"
     finally:
         LayerShell.set_keyboard_mode, LayerShell.get_keyboard_mode = saved
+    # The card grows with its answer and its draft down to the bottom margin under Rook, and only then scrolls. The
+    # box keeps what it needs up to half the room, or all the room a short answer leaves.
+    assert _answer_split(300, 51, 800) == (300, 51) and _answer_split(2000, 51, 800) == (749, 51)
+    assert _answer_split(100, 2000, 800) == (100, 700) and _answer_split(2000, 2000, 800) == (400, 400)
+    tall = (0, 0, 2000, 1226)
+    assert _panel_rect(tall, 1000, 362)[4] == 1226 - TERM_MARGIN - 362, _panel_rect(tall, 1000, 362)
+    assert _panel_rect(tall, 1000, 362, natural_h=375)[1:4:2] == (362, 375), "a card that fits stays under Rook"
+    assert _panel_rect(tall, 1000, 362, moved=(100, 900))[4] == 1226 - 2 * TERM_MARGIN, "dragged: the whole height"
+    assert _panel_rect((0, 0, 800, 600), 400, 500)[4] == 300, "a short game window still gives half its height"
     print("the answer card while busy, and its typing box: ok")
 
 

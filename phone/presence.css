@@ -266,7 +266,8 @@ body.caption-hover #caption {
 
 /* The last-answer panel, with the Linux panel's numbers (desktop/overlay.py: TERM_*, _term_css, _terminal_paragraphs):
    the same dark terminal surface in both themes, gold as its one accent, set in the terminal font at 13 px. It sits
-   centred under the swarm where the captions start, up to 900 px wide and 70% of the screen high. */
+   centred under the swarm where the captions start, up to 900 px wide, and as high as its content down to the
+   screen's bottom margin. */
 #answer-panel {
   --amber: 242 178 71;
   --pale-gold: rgb(255 235 178);
@@ -389,8 +390,8 @@ body.caption-hover #caption {
   overflow-wrap: anywhere;
 }
 
-/* The typing box at the panel's foot, as on Linux: it grows with its text to 30% of the screen's height, then
-   scrolls. The fill and the room above and below sit on the box around the text, so a scrolled line never meets
+/* The typing box at the panel's foot, as on Linux: it grows with its text until the panel is full, keeping up to half
+   of it (fitCompose in presence-host.js), then scrolls. The fill and the room above and below sit on the box around the text, so a scrolled line never meets
    the divider. */
 #answer-panel .compose {
   flex: none;
@@ -432,7 +433,6 @@ body.caption-hover #caption {
   inline-size: 100%;
   field-sizing: content;
   min-block-size: 1lh;
-  max-block-size: 30vh;
   margin: 0;
   padding: 0 var(--pad-x);
   border: none;

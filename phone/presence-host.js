@@ -61,7 +61,19 @@
 
   // Tell RookHelper whether the panel is open (it sizes the window for it) and where the page takes the pointer: the
   // swarm, the open panel, and the captions while they can open one, as Linux's _input_rects.
+  // The box grows with its text, as on Linux (overlay.py _answer_split): it keeps what it needs up to half the panel's
+  // room, or all the room a short answer leaves, and only then scrolls. The answer scrolls in the rest.
+  function fitCompose() {
+    const panel = document.getElementById("answer-panel");
+    const body = document.getElementById("answer-body");
+    const compose = document.getElementById("answer-compose");
+    const room = parseFloat(getComputedStyle(panel).maxBlockSize)
+      - (panel.offsetHeight - body.offsetHeight - compose.offsetHeight);
+    compose.style.maxBlockSize = `${Math.max(room - body.scrollHeight, room / 2)}px`;
+  }
+
   function reportHits() {
+    if (!document.getElementById("answer-panel").hidden) fitCompose();  // Before the panel's box is measured.
     const box = (el, grow = [0, 0, 0, 0]) => {
       const r = el.getBoundingClientRect();
       return [r.left - grow[0], r.top - grow[1], r.width + grow[0] + grow[2], r.height + grow[1] + grow[3]].map(Math.round);
