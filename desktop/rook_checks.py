@@ -6127,6 +6127,73 @@ def check_speech():
         assert shots_sent[-1] == [b"desk", *images], shots_sent[-1]
         assert "2 is an image" in prompts[-1] and "3 is an image" in prompts[-1], prompts[-1]
         c.pending_turns.clear()
+        # A restart grant refuses a typed message as it refuses the talk key, and its words go back to the box. From
+        # Enter on a typed message is a turn, so no restart, ask or delivery starts beside it; a grant that came anyway
+        # before the send refuses it too.
+        drafts, asked_before = [], len(prompts)
+        c.overlay = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=lambda line: drafts.append(
+            json.loads(line))))
+        grant, logged, log_was = [True], [], c.log
+        c.stopping, c.log = lambda: grant[0], lambda event, **fields: logged.append((event, fields))
+        c.typed("Wait for this.")
+        assert not c.typed_tasks and drafts == [{"draft": "Wait for this."}], (c.typed_tasks, drafts)
+        assert logged == [("typed_refused", {})], logged
+        c.log = log_was
+        grant[0], shot = False, asyncio.Event()
+
+        async def held_shot(window):
+            await shot.wait()
+            return "Images: none.", []
+
+        c.screenshot = held_shot
+        c.typed("And this.")
+        typing, = c.typed_tasks
+        await asyncio.sleep(0.01)
+        c.__dict__.update(talking=lambda: False, recording=False)  # No talk key is held.
+        assert Companion.busy_with(c) == ["turn"], Companion.busy_with(c)
+        grant[0] = True
+        shot.set()
+        await typing
+        assert len(prompts) == asked_before and drafts[-1] == {"draft": "And this."}, (prompts[asked_before:], drafts)
+        grant[0] = False
+        del c.overlay
+        # Typed messages go one at a time, in the order sent, even when the first one's window read is slower.
+        c.screenshot = lambda window: asyncio.sleep(0, ("Images: none.", []))
+        reads = [0.05, 0]
+        c.hyprctl = lambda command: asyncio.sleep(reads.pop(0), {})
+        c.typed("First message.")
+        c.typed("Second message.")
+        await asyncio.gather(*c.typed_tasks)
+        assert "First message." in prompts[-2] and "Second message." in prompts[-1], prompts[-2:]
+        c.pending_turns.clear()
+        c.hyprctl = lambda command: asyncio.sleep(0, {})
+        # Two turns that find no agent start one, not two.
+        launches, k = [], Companion.__new__(Companion)
+
+        async def launch():
+            launches.append(1)
+            await asyncio.sleep(0.01)
+            k.agent = SimpleNamespace(returncode=None)
+
+        k.__dict__.update(agent=None, switching=False, launch_agent=launch)
+        await asyncio.gather(Companion.ensure_agent(k), Companion.ensure_agent(k))
+        assert len(launches) == 1, launches
+        # Enter in a listen window closes it at once, unheard, before the cut lets a paused video play into the open
+        # microphone. A talk-key cut whose words are still transcribed is settled before the typed turn forgets it.
+        c.listen_end, c.listen_heard, c.listen_cancelled = asyncio.Event(), True, False
+        c.typed("Typed in a listen window.")
+        assert c.listen_end.is_set() and c.listen_cancelled, (c.listen_end.is_set(), c.listen_cancelled)
+        await asyncio.gather(*c.typed_tasks)
+        c.listen_end = None
+        c.pending_turns.clear()
+        settled = []
+        c.settle_cut = lambda keep_news=False: settled.append(keep_news)
+        c.stamp = c.talk_cut = {"turn": "cut-turn", "turns": {"cut-turn"}}
+        await Companion.ask_typed(c, "Typed while the talk key records.")
+        del c.settle_cut
+        c.talk_cut = None
+        assert settled == [True], settled
+        c.pending_turns.clear()
         # The worker closes after a failure in the reply: the failed piece and the one that played keep their parts.
         first, second, third = await answered(plan, abc, last)
         await worker(id=first, event="start")
@@ -17052,10 +17119,10 @@ def check_media():
                     await c.duck_task
                 return during, video()
 
-            # 4-pre. Verify run() runs recover_media_duck() before start_voice() and launch_agent(), and no
+            # 4-pre. Verify run() runs recover_media_duck() before start_voice() and launch_if_closed(), and no
             # speech/audition can duck before recovery has run.
             run_src = Path(__file__).read_text().split("async def run(self):", 1)[1].split("async def stop_child", 1)[0]
-            assert run_src.index("recover_media_duck") < run_src.index("start_voice") < run_src.index("launch_agent")
+            assert run_src.index("recover_media_duck") < run_src.index("start_voice") < run_src.index("launch_if_closed")
             sp_proc, sp_cfg = spawn_player("spotify", {
                 "bus": "org.mpris.MediaPlayer2.spotify",
                 "identity": "Spotify", "desktop_entry": "spotify",
@@ -17646,6 +17713,13 @@ def check_media():
                 if c.duck_task:
                     await c.duck_task
                 assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "Video resumed during the listen window!"
+                # Enter in the answer card's box ends the window and cuts as the talk key does: until the window has
+                # closed the microphone, the video stays paused.
+                c.end_listen_after()
+                c.owner_cut()
+                if c.duck_task:
+                    await c.duck_task
+                assert json.loads(chrom_cfg.read_text())["status"] == "Paused", "Video resumed into the open microphone!"
                 listen_release.set()
                 await c.recording_task
                 if c.duck_task:

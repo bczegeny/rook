@@ -19,6 +19,8 @@ Protocol, stdin (one JSON object per line):
     dragged by its header, and it stays open until it is closed. A click on a link opens it in the default browser.
     The panel keeps the last ANSWER_HISTORY answers, and the arrows in its header step through them.
     {"answers": ["oldest", ..., "newest"]} seeds that history, as the companion does at start.
+    {"draft": "the words"} gives a typed message Rook did not send back to the box at the panel's foot, before any
+    text the box holds now.
     "details" with "permission" describes the request on the card, and "card" is its id, which the answer echoes.
     With it, "tool" is the tool's name, "who" names the agent that asks, and "count" is how many cards wait; "count"
     alone updates that number. The Devs card shows them (see _CardFace).
@@ -13824,6 +13826,9 @@ class Overlay(Gtk.Application):
             self.replay_on = msg["debug_replay"]
         if msg.get("toggle_answer") is True:
             self._toggle_answer()
+        if isinstance(msg.get("draft"), str):  # A typed message Rook did not send comes back before what is there now.
+            buffer = self.compose.get_buffer()
+            buffer.insert(buffer.get_start_iter(), msg["draft"] + ("\n" if buffer.get_char_count() else ""))
         if isinstance(msg.get("answers"), list):
             if seeded := [text for text in msg["answers"] if isinstance(text, str) and text.strip()][-ANSWER_HISTORY:]:
                 self.answers, self.answer, self.answer_at = seeded, seeded[-1], len(seeded) - 1

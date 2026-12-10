@@ -809,6 +809,11 @@
       if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;
       if (typeof o.state === "string") overlayDetails(o);
       if (Array.isArray(o.answers)) seedAnswers(o.answers);
+      if (typeof o.draft === "string") {  // A typed message Rook did not send comes back before what the box holds.
+        const compose = document.getElementById("answer-compose");
+        compose.value = o.draft + (compose.value ? "\n" + compose.value : "");
+        reportHits();
+      }
       if (flights) {  // The flights' news, in the Linux overlay's order: a send comes before this message's flights.
         const now = performance.now() / 1000;
         if (typeof o.flights_view === "string") flights.setView(o.flights_view);

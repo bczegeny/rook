@@ -6,6 +6,7 @@ import base64
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import functools
 import hashlib
 import json
 import secrets
@@ -3135,6 +3136,17 @@ class Companion:
     repeats = ()  # The active recurring timers, as journal rows; a list once the record opens.
     handsoff_turns = frozenset()  # Turns that started in hands-off mode: each is silent to its end.
     typed_tasks = frozenset()  # The owner's typed requests from the answer card, kept until each ends.
+    talk_cut = None  # The stamp of the ended turn a talk-key recording cut, until the recording ends.
+
+    @functools.cached_property
+    def typed_lock(self):
+        """Held across one typed request, so the owner's typed messages go one at a time, in the order sent."""
+        return asyncio.Lock()
+
+    @functools.cached_property
+    def launch_lock(self):
+        """Held from the check that no agent runs to its launch, so two callers never start two agents."""
+        return asyncio.Lock()
     morning_ids = frozenset()  # The owed notices of morning reports: news waits until the owner has heard them.
     handsoff_wake_at = 0.0  # Wall-clock time of the next hands-off wake.
     handsoff_key_from = 0.0  # time.monotonic() after which a key at the desk ends hands-off mode.
@@ -4808,8 +4820,7 @@ class Companion:
                 await asyncio.sleep(0.05)
             if exiting and exiting.is_set():
                 break
-            if not self.agent or self.agent.returncode is not None:
-                await self.launch_agent()
+            await self.launch_if_closed()
             w_start = time.monotonic()
             self.warm_waits += 1
             try:
@@ -5866,9 +5877,11 @@ class Companion:
                 if asked or lost:
                     self.show("error", details=f"{name} closed. Ask again to start a new conversation."
                                                + (f" {CARDS_GONE}" if lost else ""))
-                self.warming = True
                 try:
-                    await self.launch_agent()
+                    async with self.launch_lock:  # A turn may have started one meanwhile: its warm-up is its own.
+                        if not self.agent or self.agent.returncode is not None:
+                            self.warming = True
+                            await self.launch_agent()
                 except Exception as exc:
                     self.warming = False
                     self.log("resume_fallback_failed", agent=self.agent_name, error=repr(exc)[:200])
@@ -8638,8 +8651,14 @@ class Companion:
         Its warm-up then counts as busy, so a spoken turn that arrives meanwhile goes first."""
         while self.switching:  # A live switch starts the agent itself.
             await asyncio.sleep(0.05)
-        if not self.agent or self.agent.returncode is not None:
-            await self.launch_agent()
+        await self.launch_if_closed()
+
+    async def launch_if_closed(self):
+        """Launch the agent when none runs. A caller that comes while a launch runs waits, then finds it running.
+        launch_agent takes no lock and waits on no task that takes one, so the lock is always the last one taken."""
+        async with self.launch_lock:
+            if not self.agent or self.agent.returncode is not None:
+                await self.launch_agent()
 
     restart_now = None  # Inside one restart_request: its time, so every line of it sees one settled grant and wait.
 
@@ -8961,7 +8980,7 @@ class Companion:
 
     def busy_with(self, quiet=False):
         """The names of what keeps Rook from being idle, for idle() and for the log row of a long wait."""
-        flags = {"turn": self.pending_turns or self.cut_waiting or self.replay_task, "warm-up": self.warming or self.warm_waits, "speech": quiet and self.voice_id,
+        flags = {"turn": self.pending_turns or self.cut_waiting or self.replay_task or self.typed_tasks, "warm-up": self.warming or self.warm_waits, "speech": quiet and self.voice_id,
                  "recording": self.talking() or self.recording or not self.capture_finished.is_set(),
                  "restart": self.stopping(), "switch": self.switching,
                  "side": self.side_task is not None and not self.side_task.done()}
@@ -9031,9 +9050,21 @@ class Companion:
         text = text if isinstance(text, str) else ""
         if not text.strip() and not images:
             return
+        if self.stopping():  # As start_talk does. The words go back to the box.
+            self.give_back(text)
+            return
+        self.end_listen_after()  # Before the cut below lets a paused video play into the open microphone.
         task = asyncio.create_task(self.ask_typed(text, images))
         self.typed_tasks = self.typed_tasks | {task}
         task.add_done_callback(lambda done: setattr(self, "typed_tasks", self.typed_tasks - {done}))
+
+    def give_back(self, text):
+        """A typed message Rook did not send goes back into the answer card's box, so the owner's words are not lost.
+        Pasted images are not given back."""
+        self.log("typed_refused")
+        if self.overlay and self.overlay.returncode is None:
+            send(self.overlay, {"draft": text})
+        self.to_mac_panel({"event": "overlay", "overlay": {"draft": text}})
 
     def pasted(self, paths):
         """The images the overlay's typed event names, read and removed: only its own files in rook-paste."""
@@ -9052,25 +9083,32 @@ class Companion:
 
     async def ask_typed(self, text, images=()):
         """Go as the owner's spoken words go once heard (record): Enter cuts Rook's speech as the talk key does, and
-        the words steer a running turn or start one, with the same screenshot. No queue: a turn never waits here."""
+        the words steer a running turn or start one, with the same screenshot. A typed message waits only for the one
+        sent before it, never for a turn."""
         try:
-            window = await self.hyprctl("activewindow") or {}
-            in_game = bool(self.game and window.get("title", "").startswith("World of Warcraft"))
-            _, heard = self.owner_cut()
-            shots = self.desk_shots(window, in_game)
-            if heard is not None and self.stamp is heard:
-                self.settle_cut(keep_news=True)  # As after spoken words with no stop in them.
-            label, shots = await self.bounded_shots(shots, in_game)
-            # Pasted images go beside the desk's screenshot, as a device's images go with its request (request_label).
-            if images and (refused := self.no_images()):
-                label += " " + relay.settings.render(f"{OWNER_START} pasted {len(images)} "
-                                                     f"image{'s' * (len(images) > 1)}, dropped since {refused}.")
-            elif images:
-                listed = " ".join(relay.settings.render(f"{n} is an image {OWNER} pasted.")
-                                  for n in range(len(shots) + 1, len(shots) + len(images) + 1))
-                label = f"{label} {listed}" if shots else label.replace("Images: none.", f"Images: {listed}", 1)
-                shots = [*shots, *images]
-            await self.submit(text, label, shots, source="typed")
+            async with self.typed_lock:
+                window = await self.hyprctl("activewindow") or {}
+                in_game = bool(self.game and window.get("title", "").startswith("World of Warcraft"))
+                _, heard = self.owner_cut()
+                shots = self.desk_shots(window, in_game)
+                if heard is not None and self.stamp is heard:
+                    self.settle_cut(keep_news=True)  # As after spoken words with no stop in them.
+                label, shots = await self.bounded_shots(shots, in_game)
+                # Pasted images go beside the desk's screenshot, as a device's images go with its request (request_label).
+                if images and (refused := self.no_images()):
+                    label += " " + relay.settings.render(f"{OWNER_START} pasted {len(images)} "
+                                                         f"image{'s' * (len(images) > 1)}, dropped since {refused}.")
+                elif images:
+                    listed = " ".join(relay.settings.render(f"{n} is an image {OWNER} pasted.")
+                                      for n in range(len(shots) + 1, len(shots) + len(images) + 1))
+                    label = f"{label} {listed}" if shots else label.replace("Images: none.", f"Images: {listed}", 1)
+                    shots = [*shots, *images]
+                if self.talk_cut is not None and self.stamp is self.talk_cut:  # Before submit forgets the stamp.
+                    self.settle_cut(keep_news=True)
+                if self.stopping():  # A restart was granted while the screenshot was taken.
+                    self.give_back(text)
+                    return
+                await self.submit(text, label, shots, source="typed")
         except Exception as error:
             self.log("typed_failed", error=repr(error))
 
@@ -9365,6 +9403,7 @@ class Companion:
         self.recording_released = released
         self.hush_hold = True  # A video Rook paused stays paused while the owner talks.
         speaking, heard = self.owner_cut()
+        self.talk_cut = heard  # A typed request sent before the words are known settles it (ask_typed).
         self.capture_finished.clear()
         gen = self.recording_gen = self.recording_gen + 1
         self.level, self.level_peak = 0, None
@@ -9429,6 +9468,7 @@ class Companion:
             if gen == self.recording_gen:  # The watchdog may have let this one go and a new one started.
                 self.recording = False
                 self.transcribing_since = None
+                self.talk_cut = None
                 self.capture_finished.set()
                 if self.hush_hold:  # The capture failed or stopped before the key release path.
                     self.hush_hold = False
@@ -10023,9 +10063,10 @@ class Companion:
                 except Exception as exc:
                     self.log("media_error", action="duck", error=repr(exc))
                     self.release_speech()
-            elif not want and self.hush_paused and not self.hush_hold:
+            # Nothing plays again while the owner talks or a listen window has the microphone open.
+            elif not want and self.hush_paused and not self.hush_hold and self.listen_end is None:
                 mic = await self.microphone_busy(MEDIA_MIC_SECONDS)
-                if self.duck_wanted or self.hush_hold or not self.hush_paused:
+                if self.duck_wanted or self.hush_hold or not self.hush_paused or self.listen_end is not None:
                     continue
                 paused, self.hush_paused = self.hush_paused, []
                 if mic is None or mic:  # Never start a video during a call: it stays paused, and Rook forgets it.
@@ -10037,7 +10078,8 @@ class Companion:
                          **({"left": [p["name"] for p in paused if p["name"] not in resumed]}
                             if len(resumed) < len(paused) else {}))
                 continue  # Then any ducked music, in the same pass.
-            elif not want and not self.hush_hold and (self.media_ducker.active or self.media_ducker.has_note()):
+            elif (not want and not self.hush_hold and self.listen_end is None
+                  and (self.media_ducker.active or self.media_ducker.has_note())):
                 try:
                     result = await asyncio.to_thread(self.media_ducker.restore)
                     if result["restored"] or result["user_changed"] or result["dropped"]:
@@ -12480,7 +12522,7 @@ class Companion:
         _desk.ensure_dir(INBOX.parent)
         inbox = await asyncio.start_unix_server(self.receive, INBOX)
         INBOX.chmod(0o600)
-        await self.launch_agent()
+        await self.launch_if_closed()  # A talk key pressed during the start may have launched it already.
         if self.journal:  # The phone's server, on loopback, a task of its own: it never holds the start up.
             self.phone_task = self.loop.create_task(self.phone.start())
         mac_helper_path = getattr(self.args, "mac_helper", None) or os.environ.get("ROOK_MAC_HELPER")
