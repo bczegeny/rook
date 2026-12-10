@@ -2011,6 +2011,34 @@ def ensure_dir(path):
     return folder
 
 
+def paste_folder():
+    """A descriptor of $XDG_RUNTIME_DIR/rook-paste, where the overlay leaves pasted images for Rook: made 0700 when
+    missing, never reached through a link, and only when this user owns it. Every open, listing and removal in it goes
+    through this descriptor. None without XDG_RUNTIME_DIR or when the folder is not safe: then nothing is pasted."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        return None
+    path = os.path.join(runtime, "rook-paste")
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if os.fstat(fd).st_uid == os.getuid():
+            os.fchmod(fd, 0o700)
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
 def runtime_dir():
     return PLATFORM.runtime_dir()
 

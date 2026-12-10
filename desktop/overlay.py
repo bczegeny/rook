@@ -2852,20 +2852,34 @@ def _answer_split(answer_h, text_h, room):
     return int(min(answer_h, room - box)), int(box)
 
 
-def _paste_dir():
-    """Where pasted images wait for Rook: in the runtime folder, which only the owner can read."""
-    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-paste")
-
-
 def _save_paste(data):
-    """Save a pasted image's PNG bytes in _paste_dir(), mode 0600, and return its path."""
-    folder = _paste_dir()
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    path = os.path.join(folder, os.urandom(9).hex() + ".png")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    return path
+    """Save a pasted image's PNG bytes in the paste folder (desk.paste_folder), mode 0600, and return its path."""
+    folder = desk.paste_folder()
+    if folder is None:
+        raise OSError("no safe folder for pasted images")
+    try:
+        name = os.urandom(9).hex() + ".png"
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    finally:
+        os.close(folder)
+    return os.path.join(os.environ["XDG_RUNTIME_DIR"], "rook-paste", name)
+
+
+def _drop_pastes(names=None):
+    """Remove the named pasted images from the paste folder, or all of them, never through a link."""
+    folder = desk.paste_folder()
+    if folder is None:
+        return
+    try:
+        for name in os.listdir(folder) if names is None else names:
+            try:
+                os.unlink(name, dir_fd=folder)
+            except OSError:
+                pass
+    finally:
+        os.close(folder)
 
 
 def _hypr_socket(request, raw=False):
@@ -12033,7 +12047,9 @@ class Overlay(Gtk.Application):
         self.stage = stage_link.StageLink(self._from_stage)
         self._stage_panel = False
         self._answer_shown = None  # The answer the panel holds now.
-        self.pasted = []  # (file, chip) for each image pasted in the box, in order, until it is sent or removed.
+        # Each image pasted in the box, in order, as {"path", "chip"}: both None while it is read and saved.
+        self.pasted = []
+        self.outbox = []  # (text, pasted) for each message sent while an image in it was still being saved.
         self._answer_size = None  # ((answer, width), content height), so dragging does not lay the answer out again.
         self._answer_xy = (0, 0)
         self.panel_pos = None  # Where the owner dragged the panel, kept until Rook restarts.
@@ -14172,12 +14188,7 @@ class Overlay(Gtk.Application):
         frame.append(scroll)
         frame.append(compose_area)
         win.set_child(frame)
-        folder = _paste_dir()  # A new overlay holds no draft: what the last one left goes.
-        for name in os.listdir(folder) if os.path.isdir(folder) else ():
-            try:
-                os.unlink(os.path.join(folder, name))
-            except OSError:
-                pass
+        _drop_pastes()  # A new overlay holds no draft: what the last one left goes.
         # With keyboard focus (after a click in the panel): Ctrl+C is the text view's own; Ctrl+Shift+C copies the
         # selection too, as in a terminal; Escape closes the panel.
         keys = Gtk.ShortcutController()
@@ -14200,15 +14211,26 @@ class Overlay(Gtk.Application):
         buffer = self.compose.get_buffer()
         text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
         if text.strip() or self.pasted:
-            images = [path for path, _ in self.pasted]
-            self._emit({"event": "typed", "text": text.strip(), **({"images": images} if images else {})})
+            self.outbox.append((text.strip(), self.pasted))
             buffer.set_text("")
-            for _, chip in self.pasted:  # Rook removes the files once it has read them.
-                self.paste_row.remove(chip)
+            for slot in self.pasted:  # Rook removes the files once it has read them.
+                if slot["chip"] is not None:
+                    self.paste_row.remove(slot["chip"])
             self.pasted = []
             self.paste_row.set_visible(False)
+            self._send_ready()
             self._close_answer()
         return True
+
+    def _send_ready(self):
+        """Send the messages Enter sent, in order, each once every image pasted with it is saved. Every save ends by
+        attaching its file or by dropping its image, on its thread's own success or error path."""
+        while self.outbox and all(slot["path"] for slot in self.outbox[0][1]):
+            text, slots = self.outbox.pop(0)
+            images = [slot["path"] for slot in slots]
+            if text or images:
+                self._emit({"event": "typed", "text": text, **({"images": images} if images else {})})
+        return False
 
     def _compose_paste(self, view):
         """Ctrl+V in the box. A clipboard with text pastes the text, as a chat box does; one with only an image attaches
@@ -14218,33 +14240,52 @@ class Overlay(Gtk.Application):
         if formats.contain_gtype(GObject.TYPE_STRING) or not formats.contain_gtype(Gdk.Texture):
             return
         GObject.signal_stop_emission_by_name(view, "paste-clipboard")
-        clipboard.read_texture_async(None, self._pasted_texture)
+        slot = {"path": None, "chip": None}  # Its place in paste order, kept while it is read and saved.
+        self.pasted.append(slot)
+        clipboard.read_texture_async(None, lambda board, result: self._pasted_texture(board, result, slot))
 
-    def _pasted_texture(self, clipboard, result):
+    def _pasted_texture(self, clipboard, result, slot):
         try:
             texture = clipboard.read_texture_finish(result)
         except GLib.Error:
-            return
+            texture = None
         if texture is None:
+            self._drop_slot(slot)
             return
 
         def save():
             try:
                 path = _save_paste(texture.save_to_png_bytes().get_data())
-            except OSError:
+            except Exception:  # Whatever stops the save, the image is dropped, so no message waits for it.
+                GLib.idle_add(self._drop_slot, slot)
                 return
-            GLib.idle_add(self._attach, path, texture)
+            GLib.idle_add(self._attach, slot, path, texture)
         threading.Thread(target=save, daemon=True).start()
 
-    def _attach(self, path, texture):
-        """A pasted image waits in the box as a chip, after those pasted before it, until it is sent or removed."""
-        self.pasted.append((path, self._paste_chip(path, texture)))
-        self.paste_row.set_visible(True)
-        if self.answer_open:
-            self._place_answer()
+    def _attach(self, slot, path, texture):
+        """A saved image waits in the box as a chip, in paste order, until it is sent or removed. One already sent
+        goes with its message."""
+        slot["path"] = path
+        if any(kept is slot for kept in self.pasted):
+            before = next(n for n, kept in enumerate(self.pasted) if kept is slot)
+            slot["chip"] = self._paste_chip(path, texture, sum(kept["chip"] is not None for kept in self.pasted[:before]))
+            self.paste_row.set_visible(True)
+            if self.answer_open:
+                self._place_answer()
+        elif any(kept is slot for _, slots in self.outbox for kept in slots):
+            self._send_ready()
+        else:  # Its message and its box are gone.
+            _drop_pastes([os.path.basename(path)])
         return False
 
-    def _paste_chip(self, path, texture):
+    def _drop_slot(self, slot):
+        """An image that could not be read or saved leaves the box, or the message it was sent with."""
+        self.pasted = [kept for kept in self.pasted if kept is not slot]
+        self.outbox = [(text, [kept for kept in slots if kept is not slot]) for text, slots in self.outbox]
+        self._send_ready()
+        return False
+
+    def _paste_chip(self, path, texture, position):
         """A small preview of the pasted image with a mark that removes it, in the card's button look."""
         chip = Gtk.Box(spacing=4, css_classes=["chip"])
         picture = Gtk.Picture.new_for_paintable(texture)
@@ -14252,19 +14293,16 @@ class Overlay(Gtk.Application):
         picture.set_size_request(40, 26)
         chip.append(picture)
         chip.append(self._term_button("✕", lambda _b: self._unpaste(path)))
-        self.paste_row.append(chip)
+        self.paste_row.insert(chip, position)
         return chip
 
     def _unpaste(self, path):
         """Remove a pasted image from the box, and its file."""
-        for _, chip in [item for item in self.pasted if item[0] == path]:
-            self.paste_row.remove(chip)
-        self.pasted = [item for item in self.pasted if item[0] != path]
-        self.paste_row.set_visible(bool(self.pasted))
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        for slot in [slot for slot in self.pasted if slot["path"] == path]:
+            self.paste_row.remove(slot["chip"])
+        self.pasted = [slot for slot in self.pasted if slot["path"] != path]
+        self.paste_row.set_visible(any(slot["chip"] is not None for slot in self.pasted))
+        _drop_pastes([os.path.basename(path)])
         if self.answer_open:
             self._place_answer()
 
@@ -17454,7 +17492,8 @@ def _check_answer_while_busy():
     # and closing gives it back.
     ov, buffer, modes, focused = stand_in(), Gtk.TextBuffer(), [], []
     ov.compose = types.SimpleNamespace(get_buffer=lambda: buffer)
-    ov.pasted, ov.paste_row = [], types.SimpleNamespace(remove=lambda _chip: None, set_visible=lambda _on: None)
+    ov.pasted, ov.outbox, ov._send_ready = [], [], Overlay._send_ready.__get__(ov)
+    ov.paste_row = types.SimpleNamespace(remove=lambda _chip: None, set_visible=lambda _on: None)
     buffer.set_text("Two lines\nof typing. ")
     assert not Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, Gdk.ModifierType.SHIFT_MASK)
     assert not Overlay._compose_key(ov, None, Gdk.KEY_a, 0, 0) and buffer.props.text == "Two lines\nof typing. "
@@ -17469,18 +17508,60 @@ def _check_answer_while_busy():
     with tempfile.TemporaryDirectory(prefix="rook_paste_") as runtime:
         os.environ["XDG_RUNTIME_DIR"] = runtime
         try:
-            ov._paste_chip = lambda path, texture: object()
+            ov._paste_chip = lambda path, texture, position: object()
             first, second = _save_paste(b"\x89PNG one"), _save_paste(b"\x89PNG two")
             assert os.path.dirname(first) == os.path.join(runtime, "rook-paste")
             assert os.stat(first).st_mode & 0o777 == 0o600, oct(os.stat(first).st_mode)
-            Overlay._attach(ov, first, None)
-            Overlay._attach(ov, second, None)
+            ov.pasted = [{"path": None, "chip": None}, {"path": None, "chip": None}]
+            Overlay._attach(ov, ov.pasted[0], first, None)
+            Overlay._attach(ov, ov.pasted[1], second, None)
             Overlay._unpaste(ov, first)
-            assert not os.path.exists(first) and [path for path, _ in ov.pasted] == [second], ov.pasted
+            assert not os.path.exists(first) and [slot["path"] for slot in ov.pasted] == [second], ov.pasted
             buffer.set_text("")
             assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0) and ov.pasted == [], ov.pasted
             assert closed[-1] == {"event": "typed", "text": "", "images": [second]}, closed[-1]
             assert os.path.exists(second)
+            # Enter while two pastes are still being saved holds the message: it goes once, when both are saved, with
+            # both images in paste order, though the second was saved first. A second Enter sends nothing more, and
+            # an image whose save fails leaves the message without it.
+            third, fourth = _save_paste(b"\x89PNG three"), _save_paste(b"\x89PNG four")
+            early, late, lost = {"path": None, "chip": None}, {"path": None, "chip": None}, {"path": None, "chip": None}
+            ov.pasted, sent_before = [early, late, lost], len(closed)
+            buffer.set_text("With two images.")
+            assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0) and buffer.props.text == "" and not ov.pasted
+            Overlay._attach(ov, late, fourth, None)
+            assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0)
+            Overlay._drop_slot(ov, lost)
+            assert not [e for e in closed[sent_before:] if e["event"] == "typed"], closed[sent_before:]
+            Overlay._attach(ov, early, third, None)
+            assert [e for e in closed[sent_before:] if e["event"] == "typed"] == [
+                {"event": "typed", "text": "With two images.", "images": [third, fourth]}], closed[sent_before:]
+            assert not ov.outbox, ov.outbox
+            # The folder is reached only by its descriptor: a link inside it is removed, never followed, and a folder
+            # that is a link, or no runtime folder at all, takes no image and removes nothing.
+            outside = os.path.join(runtime, "outside")
+            os.mkdir(outside)
+            kept = os.path.join(outside, "kept.png")
+            with open(kept, "wb") as f:
+                f.write(b"owner's own")
+            os.symlink(kept, os.path.join(runtime, "rook-paste", "link.png"))
+            _drop_pastes(["link.png"])
+            assert os.path.exists(kept) and not os.path.lexists(os.path.join(runtime, "rook-paste", "link.png"))
+            _drop_pastes()
+            os.rmdir(os.path.join(runtime, "rook-paste"))
+            os.symlink(outside, os.path.join(runtime, "rook-paste"))
+            for bad in (lambda: _save_paste(b"\x89PNG five"), lambda: _drop_pastes()):
+                try:
+                    bad()
+                except OSError:
+                    pass
+            assert os.listdir(outside) == ["kept.png"], os.listdir(outside)
+            os.environ.pop("XDG_RUNTIME_DIR")
+            try:
+                _save_paste(b"\x89PNG six")
+                raise AssertionError("an image was saved with no runtime folder")
+            except OSError:
+                pass
         finally:
             os.environ.pop("XDG_RUNTIME_DIR", None)
             if saved_runtime is not None:

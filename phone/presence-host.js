@@ -446,17 +446,34 @@
 
   // The box at the panel's foot: its text and pasted images go to Rook through RookHelper as the owner's typed
   // request, the box clears and the panel closes, so the keyboard goes back to the app the owner was in. Whitespace
-  // alone sends nothing and closes nothing; images alone go. Without RookHelper the draft stays.
+  // alone sends nothing and closes nothing; images alone go. The draft and its images leave the box at once, so a
+  // second Enter while the images are read sends nothing twice. Without RookHelper they come back.
+  let sendingTyped = false;
+
   async function sendTyped() {
     const compose = document.getElementById("answer-compose");
-    const text = compose.value.trim();
+    const draft = compose.value;
+    const text = draft.trim();
     const sending = pasted.slice();
-    if (!text && !sending.length) return;
-    const images = (await Promise.all(sending.map((item) => item.data))).filter(Boolean);
-    if (!postNative({ action: "typed", text, images })) return;
+    if (sendingTyped || (!text && !sending.length)) return;
+    sendingTyped = true;
     compose.value = "";
     for (const item of sending) unpaste(item);
-    closeAnswer();
+    try {
+      const images = (await Promise.all(sending.map((item) => item.data))).filter(Boolean);
+      if (postNative({ action: "typed", text, images })) {
+        closeAnswer();
+        return;
+      }
+      compose.value = draft + (compose.value ? "\n" + compose.value : "");  // Before what was typed meanwhile.
+      pasted = [...sending, ...pasted];
+      const row = document.getElementById("answer-pasted");
+      row.prepend(...sending.map((item) => item.chip));
+      row.hidden = !pasted.length;
+    } finally {
+      sendingTyped = false;
+      reportHits();
+    }
   }
 
   // Images pasted in the box, in order: each a chip with a preview, and its bytes as base64 once read. They live in

@@ -897,7 +897,9 @@ def flight_list(before, t3, herdr_rows, herdr_known, names, here, now):
     return dict(sorted(flights.items(), key=lambda item: (item[1]["since"] or 0, item[0])))
 
 
-async def messages(stream):
+async def messages(stream, private=False):
+    """The JSON lines of a stream, of any length. A line that is not JSON goes to stderr, or with private (a line that
+    may carry the owner's words or images) only its length does."""
     pending = bytearray()
     while chunk := await stream.read(65536):
         lines = chunk.split(b"\n")
@@ -907,7 +909,8 @@ async def messages(stream):
                 try:
                     yield json.loads(line)
                 except ValueError:
-                    print(line.decode(errors="replace"), file=sys.stderr)
+                    print(f"rook: skipped a line that is not JSON ({len(line)} bytes)" if private
+                          else line.decode(errors="replace"), file=sys.stderr)
             pending = bytearray(lines[-1])
 
 
@@ -5172,7 +5175,8 @@ class Companion:
         # such as a thread's message, a mailbox line, the preferences file, a window title or game data, is never rendered.
         sent_label, sent_shots = label, shots
         window_shot = getattr(self, "window_shot", None)
-        if shots and window_shot and shots[0] is window_shot[0]:  # The desk's capture of the focused window.
+        # The desk's capture of the focused window, alone: images pasted beside it always go, and the frame with them.
+        if len(shots) == 1 and window_shot and shots[0] is window_shot[0]:
             # The JPEG bytes, hashed: grim encodes the same pixels to the same bytes, so equal frames compare equal.
             frame = (self.session, hashlib.blake2b(shots[0], digest_size=16).digest())
             line = f"Images: 1 is the focused window ({window_shot[1]})."
@@ -9067,18 +9071,33 @@ class Companion:
         self.to_mac_panel({"event": "overlay", "overlay": {"draft": text}})
 
     def pasted(self, paths):
-        """The images the overlay's typed event names, read and removed: only its own files in rook-paste."""
-        folder = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-paste")
+        """The images the overlay's typed event names, read and removed: only plain files of this user's own, named
+        straight inside its paste folder (desk.paste_folder), never through a link."""
+        paths = [path for path in paths if isinstance(path, str)] if isinstance(paths, list) else []
+        if not paths or (folder := _desk.paste_folder()) is None:
+            if paths:
+                self.log("paste_lost", error="no safe paste folder")
+            return []
+        where = os.path.join(os.environ["XDG_RUNTIME_DIR"], "rook-paste")
         images = []
-        for path in paths if isinstance(paths, list) else ():
-            if not isinstance(path, str) or os.path.dirname(path) != folder:
-                continue
-            try:
-                with open(path, "rb") as f:
-                    images.append(f.read())
-                os.unlink(path)
-            except OSError as error:
-                self.log("paste_lost", error=error.strerror)
+        try:
+            for path in paths:
+                if os.path.dirname(path) != where:
+                    continue
+                name = os.path.basename(path)
+                try:  # Non-blocking, so a pipe left in the folder never holds Rook up.
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+                    with os.fdopen(fd, "rb") as f:
+                        info = os.fstat(f.fileno())
+                        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                            self.log("paste_lost", error="not a plain file of Rook's own")
+                            continue
+                        images.append(f.read())
+                    os.unlink(name, dir_fd=folder)
+                except OSError as error:
+                    self.log("paste_lost", error=error.strerror)
+        finally:
+            os.close(folder)
         return images
 
     async def ask_typed(self, text, images=()):
@@ -9132,7 +9151,7 @@ class Companion:
 
     async def read_overlay(self):
         while True:
-            async for message in messages(self.overlay.stdout):
+            async for message in messages(self.overlay.stdout, private=True):
                 match message.get("event"):
                     case "interrupt":
                         self.stop_turn()
@@ -12221,7 +12240,7 @@ class Companion:
         router = self.make_mac_talk_router()
         if helper_proc.stdout is None:
             return
-        async for event in messages(helper_proc.stdout):  # A line of any length: a typed paste can be long.
+        async for event in messages(helper_proc.stdout, private=True):  # Any length: a typed paste can be long.
             if isinstance(event, dict) and event.get("type") in ("keys_ready", "keys_unavailable"):
                 self.mac_keys = event  # relay.py verify's keys row reads it through probe keys.
             if isinstance(event, dict) and event.get("type") == "talk_keys_armed" and self.mac_keys \

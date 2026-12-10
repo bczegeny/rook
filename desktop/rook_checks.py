@@ -6117,16 +6117,66 @@ def check_speech():
         images = Companion.pasted(c, [*paths, outside])
         assert images == [b"\x89PNG a", b"\x89PNG b"] and not any(map(os.path.exists, paths)), images
         assert os.path.exists(outside)
+        # The folder is reached only by its descriptor: a link in it is never followed, a pipe never holds Rook up,
+        # and a paste folder that is itself a link is never used. Nothing outside is read or removed.
+        link, pipe = os.path.join(folder, "link.png"), os.path.join(folder, "pipe.png")
+        os.symlink(outside, link)
+        os.mkfifo(pipe)
+        assert Companion.pasted(c, [link, pipe]) == [] and os.path.exists(outside)
+        os.unlink(link)
+        os.unlink(pipe)
+        elsewhere = os.path.join(os.environ["XDG_RUNTIME_DIR"], "elsewhere")
+        os.mkdir(elsewhere)
+        with open(os.path.join(elsewhere, "c.png"), "wb") as f:
+            f.write(b"\x89PNG c")
+        os.rmdir(folder)
+        os.symlink(elsewhere, folder)
+        assert Companion.pasted(c, [os.path.join(folder, "c.png")]) == []
+        assert os.listdir(elsewhere) == ["c.png"], os.listdir(elsewhere)
+        os.unlink(folder)
+        os.unlink(os.path.join(elsewhere, "c.png"))
+        os.rmdir(elsewhere)
         os.unlink(outside)
         shots_sent, was_turn = [], c.harness.turn
         c.harness.turn = lambda agent, session, turn, prompt, shots, *rest: (prompts.append(prompt),
                                                                             shots_sent.append(list(shots)))
         c.screenshot = lambda window: asyncio.sleep(0, ("Images: 1 is the focused window (Notes).", [b"desk"]))
         await Companion.ask_typed(c, "", images)
-        c.harness.turn = was_turn
         assert shots_sent[-1] == [b"desk", *images], shots_sent[-1]
         assert "2 is an image" in prompts[-1] and "3 is an image" in prompts[-1], prompts[-1]
         c.pending_turns.clear()
+        # The same window twice: the second turn leaves the unchanged frame out, but a turn with a pasted image keeps
+        # the frame beside it, and the image reaches the agent.
+        frame = b"desk frame"
+
+        async def same_window(window):
+            c.window_shot = frame, "Notes"
+            return "Images: 1 is the focused window (Notes).", [frame]
+
+        c.screenshot = same_window
+        await Companion.ask_typed(c, "First look.")
+        await Companion.ask_typed(c, "Second look.")
+        assert shots_sent[-1] == [] and "unchanged" in prompts[-1], (shots_sent[-1], prompts[-1])
+        await Companion.ask_typed(c, "", [b"\x89PNG pasted"])
+        assert shots_sent[-1] == [frame, b"\x89PNG pasted"], shots_sent[-1]
+        assert "2 is an image" in prompts[-1] and "unchanged" not in prompts[-1], prompts[-1]
+        c.harness.turn = was_turn
+        del c.window_shot
+        c.pending_turns.clear()
+        # A line from the overlay or the Mac helper that is not JSON leaves only its length on stderr, never the
+        # owner's words or image data.
+        import inspect
+        import io
+        lines_in = asyncio.StreamReader()
+        lines_in.feed_data(b'{"event": "typed", "text": "my secret plan\n{"event": "typed", "text": "Fine."}\n')
+        lines_in.feed_eof()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            got = [message async for message in messages(lines_in, private=True)]
+        assert got == [{"event": "typed", "text": "Fine."}], got
+        assert "secret" not in err.getvalue() and "bytes" in err.getvalue(), err.getvalue()
+        for reads in (Companion.read_overlay, Companion.read_mac_helper):
+            assert "private=True" in inspect.getsource(reads), reads.__name__
         # A restart grant refuses a typed message as it refuses the talk key, and its words go back to the box. From
         # Enter on a typed message is a turn, so no restart, ask or delivery starts beside it; a grant that came anyway
         # before the send refuses it too.
