@@ -378,7 +378,7 @@ class PhoneSession:
                     self.latest_turn_info["speech_id"] = data["id"]
             elif kind == "request" and data.get("state") == "answered" and turn:
                 raw_answer = (data.get("answer") or data.get("spoken") or data.get("text") or "").strip()
-                if raw_answer:
+                if raw_answer and raw_answer.upper() != "PASS":
                     spoken = raw_answer.split("\n\n", 1)[0].strip() or raw_answer
                     self._turn_text[turn] = spoken
                     if len(self._turn_text) > 32:

@@ -1010,3 +1010,28 @@ p, h1, h2, h3, ul, ol { margin: 0; }
   border-color: rgba(63, 185, 80, 0.65);
   color: #7ee787;
 }
+
+/* Folded internal/system/watcher prompts in the phone transcript. */
+.ask-fold {
+  margin: 2px 0 6px;
+}
+.ask-fold-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.875rem;
+  font-style: italic;
+  color: color-mix(in oklch, var(--fg) 58%, var(--bg));
+  padding: 2px 0;
+}
+.ask-fold-summary::-webkit-details-marker { display: none; }
+.ask-fold[open] .trail-chevron { transform: rotate(90deg); }
+.ask-internal {
+  margin-top: 6px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  opacity: 0.78;
+  white-space: pre-wrap;
+}

@@ -312,6 +312,44 @@ function drawBody(x, draft, steps) {
 
 // The conversation is keyed by request. Each exchange has three parts, the request, the trail and the answer, and
 // each is redrawn only when its own data changes, so a draft four times a second leaves the trail and the scroll alone.
+const HUMAN_SOURCES = new Set(["spoken", "typed"]);
+const INTERNAL_PROMPT_LABELS = {
+  startup: "Startup prompt",
+  watch: "Watcher context",
+  batch: "Queued updates prompt",
+  timer: "Timer prompt",
+};
+const openPrompts = new Set();
+
+function isHumanExchange(x) {
+  return Boolean(x.cmd || x.voice || !x.source || HUMAN_SOURCES.has(x.source));
+}
+
+function isSilentPass(x) {
+  return !isHumanExchange(x) && typeof x.answer === "string" && x.answer.trim().toUpperCase() === "PASS";
+}
+
+function drawAskHead(x) {
+  const shown = x.images ? ` · ${count(x.images, "photo")}` : "";
+  const meta = make("p", "ask-meta label", `${clock(x.at)} · ${whereFrom(x)}${shown}`);
+  if (!x.text) return [meta, make("p", "ask ask-waiting", "Your words are on their way to Rook.")];
+  if (isHumanExchange(x)) return [meta, make("p", "ask", x.text)];
+  const fold = make("details", "ask-fold");
+  const foldKey = x.turn || x.key;
+  fold.open = openPrompts.has(foldKey);
+  fold.addEventListener("toggle", () => {
+    if (fold.open) openPrompts.add(foldKey);
+    else openPrompts.delete(foldKey);
+  });
+  const summary = make("summary", "ask-fold-summary");
+  const label = INTERNAL_PROMPT_LABELS[x.source] || "System prompt";
+  const chevron = icon("dot", "trail-chevron");
+  chevron.replaceChildren(chevronPath());
+  summary.append(make("span", "ask-fold-label", label), chevron);
+  fold.append(summary, make("p", "ask ask-internal", x.text));
+  return [meta, fold];
+}
+
 const drawn = new Map();  // key -> {el, head, trail, body, sigs}
 
 function drawExchange(x) {
@@ -331,9 +369,7 @@ function drawExchange(x) {
     body: JSON.stringify([x.state, x.answer, x.phase, x.error, draft, steps.length > 0]),
   };
   if (slot.sigs.head !== sigs.head) {
-    const ask = x.text ? make("p", "ask", x.text) : make("p", "ask ask-waiting", "Your words are on their way to Rook.");
-    const shown = x.images ? ` · ${count(x.images, "photo")}` : "";
-    slot.head.replaceChildren(make("p", "ask-meta label", `${clock(x.at)} · ${whereFrom(x)}${shown}`), ask);
+    slot.head.replaceChildren(...drawAskHead(x));
   }
   if (slot.sigs.trail !== sigs.trail) drawTrail(slot, x, steps, done);
   if (slot.sigs.body !== sigs.body) slot.body.replaceChildren(...drawBody(x, draft, steps));
@@ -346,15 +382,16 @@ function drawExchange(x) {
 // down. Growth at the top never moves what the owner scrolled to: the browser anchors the scroll to what they read.
 function render() {
   app.exchanges.sort((a, b) => b.at - a.at);
-  const keep = new Set(app.exchanges.map((x) => x.key));
+  const visible = app.exchanges.filter((x) => !isSilentPass(x));
+  const keep = new Set(visible.map((x) => x.key));
   for (const [key, slot] of drawn) if (!keep.has(key)) { slot.el.remove(); drawn.delete(key); }
   let last = $("empty");
-  for (const x of app.exchanges) {
+  for (const x of visible) {
     const el = drawExchange(x);
     if (last.nextElementSibling !== el) last.after(el);  // Moves only what is out of order.
     last = el;
   }
-  $("empty").hidden = app.exchanges.length > 0;
+  $("empty").hidden = visible.length > 0;
   renderPresence();
   renderCard();
   renderStop();
