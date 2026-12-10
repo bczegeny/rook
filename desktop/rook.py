@@ -8338,7 +8338,8 @@ class Companion:
         news = await self.hold_unrelated(news)
         items = await self.news_items(news, back[1] - back[0], yielding=False)  # Dark counts as time away.
         given = list(items)  # As they came: news_turn fills in the startup report's text.
-        text, told, owed = await self.news_turn(items, back)
+        text, told, owed = await self.news_turn(items, back, has_cut=bool(
+            self.cut_news_notes and any((a, e, t) in self.cut_news_notes for a, e, t, _ in given)))
         if call not in self.pending_turns or self.dark_call != call:
             # His turn ended or was stopped during the reads: no other turn may take the brief. It goes back, unhandled,
             # with the back turn, to be told the usual way.
@@ -11768,7 +11769,8 @@ class Companion:
             told, ids = await self.with_work(event, text, extra, work_ids)
             items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
         if items or back:
-            text, told, owed = await self.news_turn(items, back)
+            text, told, owed = await self.news_turn(items, back, has_cut=bool(
+                self.cut_news_notes and any((a, e, t) in self.cut_news_notes for a, e, t, _ in news)))
         # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over. A
         # turn that ends dark or a hold read the notices it is owed (news_turn), so it counts as a read too.
         if self.handing_over(batch[0][1][0], read=read or bool(back)) is not None:
@@ -11824,7 +11826,7 @@ class Companion:
                 items.append((arrived, event, text, extra))
         return items
 
-    async def news_turn(self, items, back):
+    async def news_turn(self, items, back, has_cut=False):
         """Return (text, told, owed) for messages that waited: the words that say how to tell them, then each message as
         it came; the report the owner is still owed, when Rook comes back; and its notices. back is (since, ended, hold)
         when dark or a hold on updates ended, else None. A startup report among the items becomes the startup turn's
@@ -11867,7 +11869,10 @@ class Companion:
                     f"needs {OWNER} first, then oldest first. Judge each against what happened since it came in, as "
                     "your instructions say, and " + (
                         f"tell {OWNER} first about each agent that needs {pn('him')} now. A fresh read confirmed "
-                        f"those threads are open. Present messages as new when {OWNER} has not heard them."
+                        + (f"those threads are open. Present messages as new when {OWNER} has not heard them."
+                           if has_cut else
+                           f"those threads are open, and {OWNER} has not heard these messages yet, so present them as "
+                           "new, not as reminders.")
                         if any(media.is_blocked_agent(event, text, extra) for _, event, text, extra
                                                    in items) else "answer PASS when none still matters."))
         # The owed report rides as a note, outside this turn's row, so a cut of this turn cannot tell it twice. A startup
