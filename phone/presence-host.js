@@ -445,7 +445,8 @@
   }
 
   // The box at the panel's foot: its text and pasted images go to Rook through RookHelper as the owner's typed
-  // request, and the box clears. Whitespace alone sends nothing; images alone go. Without RookHelper the draft stays.
+  // request, the box clears and the panel closes, so the keyboard goes back to the app the owner was in. Whitespace
+  // alone sends nothing and closes nothing; images alone go. Without RookHelper the draft stays.
   async function sendTyped() {
     const compose = document.getElementById("answer-compose");
     const text = compose.value.trim();
@@ -455,7 +456,7 @@
     if (!postNative({ action: "typed", text, images })) return;
     compose.value = "";
     for (const item of sending) unpaste(item);
-    reportHits();
+    closeAnswer();
   }
 
   // Images pasted in the box, in order: each a chip with a preview, and its bytes as base64 once read. They live in

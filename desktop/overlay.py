@@ -14191,8 +14191,9 @@ class Overlay(Gtk.Application):
         self._show_history()
 
     def _compose_key(self, _keys, keyval, _code, state):
-        """Enter sends the box's text to Rook and clears it; the box keeps the keyboard. Shift+Enter is the text
-        view's own new line. Whitespace alone sends nothing."""
+        """Enter sends the box's text to Rook, clears it and closes the panel, as its close mark does, so the keyboard
+        goes back to the app the owner was in. Shift+Enter is the text view's own new line. Whitespace alone sends
+        nothing and closes nothing."""
         if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter) or state & Gdk.ModifierType.SHIFT_MASK:
             return False
         # ponytail: Enter during an input method's preedit sends too; ask GTK for the preedit if that bites.
@@ -14206,6 +14207,7 @@ class Overlay(Gtk.Application):
                 self.paste_row.remove(chip)
             self.pasted = []
             self.paste_row.set_visible(False)
+            self._close_answer()
         return True
 
     def _compose_paste(self, view):
@@ -17493,6 +17495,15 @@ def _check_answer_while_busy():
         ov._answer_keyboard = Overlay._answer_keyboard.__get__(ov)
         ov._open_answer()
         assert ov.answer_open and modes == [LayerShell.KeyboardMode.ON_DEMAND] and focused == [ov.compose], modes
+        # Enter that sends closes the card as its close mark does: the keyboard goes back and Rook hears the close.
+        # An Enter that sends nothing leaves it open.
+        buffer.set_text("Sent from the open card.")
+        assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0) and not ov.answer_open, "a send left the card open"
+        assert modes[-1] == LayerShell.KeyboardMode.NONE and buffer.props.text == "", modes
+        assert [e["event"] for e in closed[-2:]] == ["typed", "answer_closed"], closed[-2:]
+        ov._open_answer()
+        buffer.set_text(" \n ")
+        assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0) and ov.answer_open, "an empty Enter closed the card"
         ov._close_answer()
         assert not ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, modes
         ov.wow = ov.in_game = True
