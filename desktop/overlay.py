@@ -14116,7 +14116,6 @@ class Overlay(Gtk.Application):
         frame.append(scroll)
         frame.append(compose_box)
         win.set_child(frame)
-        win.set_focus(compose)  # A click on the panel gives it the keyboard, and the typing goes to the box.
         # With keyboard focus (after a click in the panel): Ctrl+C is the text view's own; Ctrl+Shift+C copies the
         # selection too, as in a terminal; Escape closes the panel.
         keys = Gtk.ShortcutController()
@@ -14334,6 +14333,8 @@ class Overlay(Gtk.Application):
                 return
         self.answer_open = True
         self._answer_keyboard()
+        # Each open puts the box in focus, after a click in the answer too: a click on the panel types into the box.
+        self.answer_win.set_focus(self.compose)
         if self._answer_shown != self.answer:
             self._show_answer()
         else:
@@ -17304,7 +17305,7 @@ def _check_answer_while_busy():
     # The box at the panel's foot: Enter sends and clears it, Shift+Enter is the text view's own new line, and
     # whitespace sends nothing. The panel opens with no answer too; it takes the keyboard on demand, never in the game,
     # and closing gives it back.
-    ov, buffer, modes = stand_in(), Gtk.TextBuffer(), []
+    ov, buffer, modes, focused = stand_in(), Gtk.TextBuffer(), [], []
     ov.compose = types.SimpleNamespace(get_buffer=lambda: buffer)
     buffer.set_text("Two lines\nof typing. ")
     assert not Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, Gdk.ModifierType.SHIFT_MASK)
@@ -17318,10 +17319,11 @@ def _check_answer_while_busy():
     LayerShell.get_keyboard_mode = lambda _win: modes[-1] if modes else LayerShell.KeyboardMode.NONE
     try:
         ov.__dict__.update(_staging=lambda: False, _answer_shown=None, _place_answer=lambda: None,
-                           answer_win=types.SimpleNamespace(set_opacity=lambda _o: None, set_visible=lambda _v: None))
+                           answer_win=types.SimpleNamespace(set_opacity=lambda _o: None, set_visible=lambda _v: None,
+                                                            set_focus=lambda widget: focused.append(widget)))
         ov._answer_keyboard = Overlay._answer_keyboard.__get__(ov)
         ov._open_answer()
-        assert ov.answer_open and modes == [LayerShell.KeyboardMode.ON_DEMAND], modes
+        assert ov.answer_open and modes == [LayerShell.KeyboardMode.ON_DEMAND] and focused == [ov.compose], modes
         ov._close_answer()
         assert not ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, modes
         ov.wow = ov.in_game = True

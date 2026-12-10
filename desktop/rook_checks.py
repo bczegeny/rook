@@ -631,13 +631,13 @@ def check_replay():
         REPLAY_GAP_SECONDS = 0.03
         # The box on the answer card: its typed text is the owner's typed request, and whitespace alone is nothing.
         asked = []
-        c.ask = lambda text: asyncio.sleep(0, asked.append(text) or {"ok": True})
+        c.ask_typed = lambda text: asyncio.sleep(0, asked.append(text))
         for text in ("Two lines\nof typing.", " \n "):
             clicks.feed_data((json.dumps({"event": "typed", "text": text}) + "\n").encode())
         for _ in range(5):
             await asyncio.sleep(0)
         assert asked == ["Two lines\nof typing."], asked
-        del c.ask
+        del c.ask_typed
         overlay_reader.cancel()
         voice.feed_eof()
         await reader
@@ -6084,6 +6084,25 @@ def check_speech():
             c.stop_voice()
             c.playing.clear()
             assert await told() == [], (steer, prompts[-1])
+        # Typed in the answer card's box goes as spoken words go once heard: Enter cuts the speech as the talk key does,
+        # so the typed turn carries the cut note; while a turn runs it steers into it at once; at rest it starts a turn.
+        c.loop, c.game, c.hyprctl = asyncio.get_running_loop(), None, lambda command: asyncio.sleep(0, {})
+        c.screenshot = lambda window: asyncio.sleep(0, ("Images: none.", []))
+        first, second = await answered(plan, abc)
+        await plays(first, 5)
+        before = len(sent)
+        await Companion.ask_typed(c, "Wait, one more thing.")
+        lines = [line for line in prompts[-1].split("\n") if ': "' in line or line.startswith("Your voice was cut")]
+        assert "Wait, one more thing." in prompts[-1] and lines[0].startswith("Your voice was cut off at "), prompts[-1]
+        c.playing.clear()
+        running = c.latest_turn
+        await asyncio.wait_for(Companion.ask_typed(c, "Also check the tests."), 1)
+        assert {running, c.latest_turn} <= c.pending_turns and c.latest_turn != running, (running, c.pending_turns)
+        assert "Also check the tests." in prompts[-1], prompts[-1]
+        c.pending_turns.clear()
+        await Companion.ask_typed(c, "What time is it?")
+        assert c.pending_turns == {c.latest_turn} and prompts[-1].endswith("What time is it?"), (c.pending_turns, prompts[-1])
+        c.pending_turns.clear()
         # The worker closes after a failure in the reply: the failed piece and the one that played keep their parts.
         first, second, third = await answered(plan, abc, last)
         await worker(id=first, event="start")
@@ -7215,7 +7234,7 @@ def check_speech():
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover"}}]
                 # The panel's typing box: RookHelper's typed line is the owner's typed request, as on Linux.
                 asked = []
-                c.ask = lambda text: asyncio.sleep(0, asked.append(text) or {"ok": True})
+                c.ask_typed = lambda text: asyncio.sleep(0, asked.append(text))
                 await helper_says(b'{"type": "typed", "text": "From the Mac card.\\nLine two."}\n',
                                   b'{"type": "typed", "text": " "}\n')
                 # A paste far over asyncio's 64 KiB line limit arrives whole, in the pieces a pipe gives, and the
@@ -7226,7 +7245,7 @@ def check_speech():
                                   line[200000:] + b'{"type": "typed", "text": "After."}\n')
                 for _ in range(5):
                     await asyncio.sleep(0)
-                del c.ask
+                del c.ask_typed
                 assert asked == ["From the Mac card.\nLine two.", paste, "After."], [len(text) for text in asked]
                 assert not c.typed_tasks, c.typed_tasks
             finally:
@@ -7690,10 +7709,11 @@ def check_mailbox():
     product = [path for path in sorted((ROOT / "desktop").glob("*.py")) if not path.name.endswith("_checks.py")]
     calls = [(path.name, scope, call) for path in product for scope, call in calls_in(ast.parse(path.read_text()))]
     owner = [(name, call.lineno) for name, _, call in calls if any(
-        k.arg == "source" and ast.unparse(k.value) == "'spoken'" for k in call.keywords)
+        k.arg == "source" and ast.unparse(k.value) in ("'spoken'", "'typed'") for k in call.keywords)
         or any(k.arg == "client" for k in call.keywords)]
-    assert sorted({name for name, _, _ in calls}) == ["rook.py", "session.py"] and len(calls) == 11, calls
-    assert len(owner) == 3, owner  # Two spoken turns at the desk, and the device's turn in session.py.
+    assert sorted({name for name, _, _ in calls}) == ["rook.py", "session.py"] and len(calls) == 12, calls
+    # Two spoken turns at the desk, the typed turn from the answer card's box, and the device's turn in session.py.
+    assert len(owner) == 4, owner
     trees = {path.name: ast.parse(path.read_text()) for path in product}
 
     def handed(call, scope, index, seen=()):

@@ -9033,12 +9033,36 @@ class Companion:
         task.add_done_callback(lambda done: setattr(self, "typed_tasks", self.typed_tasks - {done}))
 
     async def ask_typed(self, text):
+        """Go as the owner's spoken words go once heard (record): Enter cuts Rook's speech as the talk key does, and
+        the words steer a running turn or start one, with the same screenshot. No queue: a turn never waits here."""
         try:
-            answer = await self.ask(text)
+            window = await self.hyprctl("activewindow") or {}
+            in_game = bool(self.game and window.get("title", "").startswith("World of Warcraft"))
+            _, heard = self.owner_cut()
+            shots = self.desk_shots(window, in_game)
+            if heard is not None and self.stamp is heard:
+                self.settle_cut(keep_news=True)  # As after spoken words with no stop in them.
+            await self.submit(text, *await self.bounded_shots(shots, in_game), source="typed")
         except Exception as error:
-            answer = {"ok": False, "error": repr(error)}
-        if not answer.get("ok"):
-            self.log("typed_failed", error=answer.get("error"))
+            self.log("typed_failed", error=repr(error))
+
+    def owner_cut(self):
+        """The owner starts a request at the desk, with the talk key or Enter in the answer card's box: Rook stops
+        speaking. Return whether it was speaking, and the stamp of the ended turn whose answer the owner began to hear,
+        for settle_cut once the words are known."""
+        speaking = bool(self.voice_id or self.voice_texts or self.playing)
+        # Remember whether the owner began to hear this answer before stop_voice() clears the mark.
+        heard = (self.stamp if speaking and self.stamp and self.stamp.get("turns") and self.stamp.get("began")
+                 and self.latest_turn not in self.pending_turns else None)
+        self.stop_voice()
+        if self.voice and self.voice.returncode is None:  # An idle medium voice server wakes while the owner talks.
+            send(self.voice, {"type": "warm"})
+        return speaking, heard
+
+    def desk_shots(self, window, in_game):
+        """The screenshot task of the owner's request at the desk: none while dark, the game's window in the game."""
+        return self.loop.create_task(self.no_shots(in_game) if self.gone_dark() and not DARK_SCREENSHOTS else
+                                     self.game_screenshots(window) if in_game else self.screenshot(window))
 
     async def read_overlay(self):
         while True:
@@ -9310,23 +9334,16 @@ class Companion:
         if released.is_set():
             return
         limit_seconds = self.recording_seconds()
-        speaking = bool(self.voice_id or self.voice_texts or self.playing)
-        # Remember whether the owner began to hear this answer before stop_voice() clears the mark.
-        heard = (self.stamp if speaking and self.stamp and self.stamp.get("turns") and self.stamp.get("began")
-                 and self.latest_turn not in self.pending_turns else None)
         self.recording_released = released
         self.hush_hold = True  # A video Rook paused stays paused while the owner talks.
-        self.stop_voice()
-        if self.voice and self.voice.returncode is None:  # An idle medium voice server wakes while the owner talks.
-            send(self.voice, {"type": "warm"})
+        speaking, heard = self.owner_cut()
         self.capture_finished.clear()
         gen = self.recording_gen = self.recording_gen + 1
         self.level, self.level_peak = 0, None
         self.recording = True
         self.recording_started.set()
         self.show("listening", level=0.0)
-        shots = self.loop.create_task(self.no_shots(in_game) if self.gone_dark() and not DARK_SCREENSHOTS else
-                                      self.game_screenshots(window) if in_game else self.screenshot(window))
+        shots = self.desk_shots(window, in_game)
         result = capture = None
         record_ms = transcribe_ms = 0
         try:
