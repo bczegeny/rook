@@ -12461,8 +12461,13 @@ def check_journal():
                 c.inbox.take_where(lambda e: e[1][0] == "watch")
                 await c.submit("News.", source="watch", inbox_entries=[(entry[0], entry[1][0], entry[1][1])])
                 c.carry((), news=[(entry[0], entry[1][0], entry[1][1], list(entry[1][2:]))])
-                await agent(c, [{"type": "result", "user_message_uuids": sorted(c.pending_turns),
-                                 "is_error": True, "result": "Agent failed."}])
+                steps = ([*streamed("Partial retry beat."),
+                          {"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                           "is_error": True, "result": "Agent failed."}]
+                         if attempt == 0 else
+                         [{"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                           "is_error": True, "result": "Agent failed."}])
+                await agent(c, steps)
                 if c.voice_texts:
                     await voice(c)
                 if attempt < CUT_NEWS_RETRY_LIMIT:

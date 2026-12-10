@@ -11675,7 +11675,8 @@ class Companion:
             heard = current["heard"]
             if before and before["heard"] != heard:
                 heard = " ".join(filter(None, (before["heard"], heard)))
-            self.cut_news_notes[key] = {**current, "heard": heard}
+            retries = before.get("retries", 0) if before else 0
+            self.cut_news_notes[key] = {**current, "heard": heard, **({"retries": retries} if retries else {})}
 
     def cut_news_lines(self, keys, cut=None, may_pass=False):
         lines = []
