@@ -3199,8 +3199,8 @@ def _rows_at(rows, slot, n):
 
 def fold(flock, rows, now, k):
     """The view opening (k rises to 1) and closing (k falls to 0): each planet condenses at its seat as it does when
-    it is born (its limb first, then its bands, then its rings, then its moonlets), and the closing runs the same way
-    back. Nothing travels from the loop. rows is flock.rows' output, changed in place."""
+    it is born (its limb first, then its bands, then its rings; its moonlets beside it), and the closing runs the
+    same way back. Nothing travels from the loop. rows is flock.rows' output, changed in place."""
     if k >= 1.0 or not rows:
         return rows
     st = flock.stage
@@ -3229,8 +3229,9 @@ def fold(flock, rows, now, k):
             if yg.slot is not None and yg.at is not None:
                 xv, yv, _, s = yg.at
                 n = yg.grains
+                # Its moons form on the planet's own clock: whole when it is (kb 1), and thinning with it.
                 sets.append((yg.slot, range(n), x + xv * size, y + yv * size, max(s, 2.0),
-                             [i / max(1, n - 1) for i in range(n)], MOON_CONDENSE, t - 0.8 * CONDENSE))
+                             [i / max(1, n - 1) for i in range(n)], MOON_CONDENSE, t * MOON_CONDENSE / CONDENSE))
         for slot, grains, cx, cy, r, orders, length, tt in sets:
             if slot is None:  # It waits for room: nothing of it is drawn.
                 continue

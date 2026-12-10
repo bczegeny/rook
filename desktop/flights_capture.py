@@ -771,6 +771,11 @@ def check_pool():
     rows = frames(30)
     young = [y for b in flock.bodies.values() for y in b.young]
     assert len(young) == 24 and all(y.slot is not None for y in young), "each moon has its slots"
+    rows = frames(30)  # Each moon whole: a fold just short of open leaves it whole, as its planet is.
+    near = fm.fold(flock, list(rows), clock.t, 0.999)
+    for y in young:
+        lit = [sum(r[i + 2] for i in fm._rows_at(r, y.slot, y.grains)) for r in (rows, near)]
+        assert lit[1] >= 0.95 * lit[0], ("a moon holds half-formed at the fold's edge", lit)
     fm.fold(flock, rows, clock.t, 0.5)
     assert len(rows) <= fm.POOL * 11
     for k in range(12, 100):
