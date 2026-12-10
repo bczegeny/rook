@@ -8,7 +8,6 @@
 # --then-start is --no-start without that hint, and --start-only installs nothing: it loads the agent written
 # earlier and waits for the voice. install.sh runs the two, and records the plist's hash between them.
 # ROOK_MEDIUM_MIN_GB (default 16) is the least memory, in GB, that gets the medium voice.
-# ROOK_VOICE_DEFAULT=1 keeps the small voice on the base M1 during the installer's hardware check.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,11 +27,6 @@ port="${ROOK_MEDIUM_PORT:-8090}"
 url="http://127.0.0.1:$port"
 
 mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
-if [ "${1:-}" = "--check" ] && [ "${ROOK_VOICE_DEFAULT:-0}" = "1" ] &&
-	[ "${ROOK_MAC_CPU_BRAND:-$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)}" = "Apple M1" ]; then
-	echo "The base Apple M1 defaults to the small voice for faster replies. Use --voice medium to opt in with at least ${ROOK_MEDIUM_MIN_GB:-16} GB of memory."
-	exit 1
-fi
 if [ "$(uname -s) $(uname -m)" != "Darwin arm64" ] || [ "$mem_gb" -lt "${ROOK_MEDIUM_MIN_GB:-16}" ]; then
 	echo "This Mac keeps the small voice. The medium voice needs Apple Silicon and ${ROOK_MEDIUM_MIN_GB:-16} GB of memory."
 	[ "${1:-}" != "--check" ] || exit 1

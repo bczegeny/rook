@@ -128,8 +128,8 @@ Install Rook on Arch-based Linux with Hyprland, or on an Apple Silicon Mac.
 
 Options:
   --agent NAME               Base agent: claude, codex, antigravity, or pi (default: claude).
-  --voice TIER               Voice tier: small or medium. Medium needs a supported NVIDIA card on Linux or
-                             16 GB on Apple Silicon. A base Apple M1 defaults to small.
+  --voice TIER               Voice tier: small or medium (default: small). Medium needs a supported
+                             NVIDIA card on Linux or 16 GB on Apple Silicon; other computers keep the small voice.
   --voice-model yes|no       Whether to download the small voice model (about 65 MB).
   --recogniser yes|no        Whether to download the speech recogniser model (about 480 MB, 490 MB for multi).
   --recogniser-model en|multi  Speech recogniser: en, Parakeet English (default), or multi, Parakeet in
@@ -405,10 +405,7 @@ case "$RECOGNISER_MODEL" in
 esac
 
 # The medium voice runs on this computer only when its hardware can run it. Otherwise say why and keep the small voice.
-if [ "$IS_MAC" -eq 1 ] && [ "$VOICE_SET" -eq 0 ] && [ ! -f "$CONFIG_DIR/settings.json" ]; then
-  VOICE="medium"
-fi
-if [ "$VOICE" = "medium" ] && ! MEDIUM_WHY="$(ROOK_VOICE_DEFAULT=$((1 - VOICE_SET)) sh "$SCRIPT_DIR/medium-voice.sh" --check)"; then
+if [ "$VOICE" = "medium" ] && ! MEDIUM_WHY="$(sh "$SCRIPT_DIR/medium-voice.sh" --check)"; then
   say "$MEDIUM_WHY"
   VOICE="small"
 fi

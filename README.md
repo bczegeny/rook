@@ -22,7 +22,7 @@ Rook runs on a coding agent that you already use: Claude Code, Codex, Antigravit
 
 Paste this into your coding agent: "install Rook from https://github.com/topmass/rook". It follows [INSTALL.md](INSTALL.md) with you: the install, each permission and sign-in, and a check that every piece works, ending with your first spoken turn. Without an agent, run `curl -fsSL https://raw.githubusercontent.com/topmass/rook/main/install/get.sh | sh`, then `relay.py verify` as the install prints it, and fix each row it marks.
 
-The one-command installer picks the medium voice on supported hardware. The base Apple M1 defaults to the small voice. On a base M1 with at least 16 GB, use `--voice medium` to opt in. To pick the small voice, add `--voice small`. [INSTALL.md](INSTALL.md#models-and-licences) lists every model Rook downloads and its licence.
+The installer picks the medium voice when this computer can run it. To keep the small voice, add `--voice small`. [INSTALL.md](INSTALL.md#models-and-licences) lists every model Rook downloads and its licence.
 
 ## First run
 
