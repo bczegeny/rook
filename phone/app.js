@@ -1581,14 +1581,21 @@ async function pair(event) {
   button.disabled = false;
 }
 
-// The phone's keyboard: the app fills the visual viewport, so the field stays above the keys.
+// The phone's keyboard: the app fills 100dvh normally (avoiding iOS standalone PWA visualViewport double-insets)
+// and tracks visualViewport.height while the software keyboard is open so the field stays above the keys.
 function fitViewport() {
   const vv = window.visualViewport;
   if (!vv) return;
   const root = document.documentElement.style;
-  root.setProperty("--app-height", `${vv.height}px`);
-  root.setProperty("--app-top", `${vv.offsetTop}px`);
-  document.documentElement.classList.toggle("keyboard", window.innerHeight - vv.height > 120);
+  const keyboard = window.innerHeight - vv.height > 120;
+  document.documentElement.classList.toggle("keyboard", keyboard);
+  if (keyboard) {
+    root.setProperty("--app-height", `${vv.height}px`);
+    root.setProperty("--app-top", `${vv.offsetTop}px`);
+  } else {
+    root.removeProperty("--app-height");
+    root.removeProperty("--app-top");
+  }
 }
 
 function start() {

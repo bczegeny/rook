@@ -683,7 +683,7 @@ p, h1, h2, h3, ul, ol { margin: 0; }
   display: grid;
   gap: 10px;
   padding-inline: calc(var(--gutter) - 8px);
-  padding-block: 4px calc(env(safe-area-inset-bottom, 0px) + 10px);
+  padding-block: 4px calc(max(env(safe-area-inset-bottom, 0px), 1.5dvh) + 0.5dvh);
 }
 
 .keyboard .dock { padding-block-end: 8px; }
@@ -951,10 +951,10 @@ p, h1, h2, h3, ul, ol { margin: 0; }
 /* Phase 1 PWA: VPN-agnostic reconnect banner and Web Push alerts pill. */
 .rook-pwa-banner {
   position: fixed;
-  top: max(10px, env(safe-area-inset-top));
-  left: 12px;
-  right: 12px;
-  z-index: 90;
+  top: calc(env(safe-area-inset-top, 0px) + clamp(8px, 1.2dvh, 14px));
+  left: max(12px, calc(env(safe-area-inset-left, 0px) + 12px));
+  right: max(12px, calc(env(safe-area-inset-right, 0px) + 12px));
+  z-index: 100;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -981,19 +981,20 @@ p, h1, h2, h3, ul, ol { margin: 0; }
 }
 .rook-pwa-alerts-btn {
   position: fixed;
-  top: max(10px, env(safe-area-inset-top));
-  right: 12px;
-  z-index: 70;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  top: calc(env(safe-area-inset-top, 0px) + clamp(8px, 1.2dvh, 14px));
+  right: max(12px, calc(env(safe-area-inset-right, 0px) + 12px));
+  z-index: 95;
+  border: 1px solid rgba(255, 255, 255, 0.22);
   border-radius: 999px;
-  padding: 5px 11px;
-  background: rgba(22, 26, 33, 0.86);
+  padding: 6px 12px;
+  line-height: 1.2;
+  background: rgba(20, 24, 31, 0.94);
   color: #e6edf3;
   font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
 }
 .rook-pwa-alerts-btn[data-subscribed="1"] {
-  border-color: rgba(63, 185, 80, 0.6);
+  border-color: rgba(63, 185, 80, 0.65);
   color: #7ee787;
 }
