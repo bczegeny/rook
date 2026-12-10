@@ -7181,10 +7181,19 @@ class Companion:
         if voice_python is None:
             return None
         model = ["--model", self.args.voice_model] if self.args.voice_model else []
-        # The medium voice speaks from the configured server, with the small voice loaded as its fallback.
+        # The medium voice speaks from the configured server, and cloud speaks via an OpenAI-compatible
+        # /audio/speech endpoint (OPENAI_API_KEY + optional OPENAI_BASE_URL), both with the small voice as fallback.
         med_url = relay.MEDIUM_VOICE_URL or values.get("medium_voice_url") or relay.medium_voice_url()
-        engine = (["--engine", "qwen", "--url", med_url, "--voice-medium", values["voice_medium"]]
-                  if values.get("voice_engine") == "medium" and med_url else ["--engine", "phonon"])
+        if values.get("voice_engine") == "cloud":
+            cloud_url = values.get("cloud_voice_url") or relay.settings.CLOUD_VOICE_URL
+            cloud_model = values.get("cloud_voice_model") or "tts-1"
+            cloud_voice = values.get("cloud_voice") or "ash"
+            engine = ["--engine", "cloud", "--url", cloud_url, "--cloud-model", cloud_model,
+                      "--cloud-voice", cloud_voice]
+        elif values.get("voice_engine") == "medium" and med_url:
+            engine = ["--engine", "qwen", "--url", med_url, "--voice-medium", values["voice_medium"]]
+        else:
+            engine = ["--engine", "phonon"]
         voice = await asyncio.create_subprocess_exec(
             str(voice_python), str(ROOT / "desktop/speech.py"), *engine,
             "--volume", str(values["voice_volume"]), "--pace", str(values["voice_pace"]),
