@@ -335,8 +335,28 @@ def _create_database(path):
             pass
 
 
+_VALIDATED_INODES_LOCK = threading.Lock()
+_VALIDATED_INODES = set()
+
+
 def _validate_existing_file(path):
-    """Check readability and SQLite magic bytes before SQLite touches the file."""
+    """Check readability and SQLite magic bytes before SQLite touches the file.
+
+    Once an inode has been validated in this process, never open()+close() it again: on POSIX, closing any
+    file descriptor for an inode immediately releases all fcntl() record locks held by this process on that
+    inode (including SQLite's live WAL locks on Journal.conn), letting another process unlink -shm/-wal and
+    causing subsequent reads in this process to fail with `OperationalError: disk I/O error`.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise Unavailable("The mailbox is unavailable: cannot read the database file.") from None
+    if not os.access(path, os.R_OK):
+        raise Unavailable("The mailbox is unavailable: cannot read the database file.")
+    key = (st.st_dev, st.st_ino)
+    with _VALIDATED_INODES_LOCK:
+        if key in _VALIDATED_INODES:
+            return
     try:
         with open(path, "rb") as handle:
             header = handle.read(len(SQLITE_MAGIC))
@@ -344,6 +364,8 @@ def _validate_existing_file(path):
         raise Unavailable("The mailbox is unavailable: cannot read the database file.") from None
     if header != SQLITE_MAGIC:
         raise Unavailable("The mailbox is unavailable: the database file is corrupt.")
+    with _VALIDATED_INODES_LOCK:
+        _VALIDATED_INODES.add(key)
 
 
 def _migrate(conn, current_version):
