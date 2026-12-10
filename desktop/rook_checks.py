@@ -12413,6 +12413,72 @@ def check_journal():
         (arrived, item), = c.inbox.entries()
         assert c.cut_news_notes[(arrived, *item[:2])]["heard"] == "The report is open."
         await unsettled("failed")
+        # Blocker 1 Path A: sole piece fails on an ended news turn; stamp clears so a later bare stop never drops it.
+        await watch_turn("fail-sole", "The fail-sole thread merged.\n\nDetails.", hear=False)
+        await voice(c, error="The audio device went away.")
+        assert c.stamp is None and len(c.inbox.entries()) == 1, (c.stamp, c.inbox.entries())
+        assert await c.submit("stop", source="spoken") == "stopped"
+        assert "fail-sole" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
+        assert await watch_turn("fail-sole", "The fail-sole thread merged.\n\nDetails.", queue=False)
+        assert reported[-1] == "fail-sole" and c.inbox.empty(), (reported, c.inbox.entries())
+        # Blocker 1 Path B: streamed speech fails before result arrives; result still requeues news cleanly.
+        await watch_turn("fail-stream", "", hear=False, steps=(streamed("The fail-stream thread merged."),))
+        await voice(c, error="The audio device went away.")
+        await agent(c, result(c, "The fail-stream thread merged.\n\nDetails."))
+        assert c.stamp is None and len(c.inbox.entries()) == 1, (c.stamp, c.inbox.entries())
+        assert await watch_turn("fail-stream", "The fail-stream thread merged.\n\nDetails.", queue=False)
+        assert reported[-1] == "fail-stream" and c.inbox.empty(), (reported, c.inbox.entries())
+        # Blocker 3: text-only fallback (no_voice) settles cut news without looping; repeated agent errors hit retry cap.
+        await watch_turn("novoice-cut", "The novoice-cut thread merged. More details.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        c.stop_voice()
+        c.playing.clear()
+        saved_voice, c.voice = c.voice, None
+        try:
+            await watch_turn("novoice-cut", "The novoice-cut thread merged.\n\nDetails.", hear=False, queue=False)
+        finally:
+            c.voice = saved_voice
+        assert reported[-1] == "novoice-cut" and c.inbox.empty() and not c.cut_news_notes, (
+            reported, c.inbox.entries(), c.cut_news_notes)
+        await watch_turn("errcap", "The errcap thread merged. More details.\n\nDetails.", hear=False)
+        await voice(c, end=False)
+        c.stop_voice()
+        c.playing.clear()
+        (arrived, item), = c.inbox.entries()
+        err_key = (arrived, *item[:2])
+        scheduled = []
+        orig_call_later = c.loop.call_later
+        def spy_call_later(delay, fn, *a):
+            if delay == RETRY_SECONDS:
+                scheduled.append((delay, fn, a))
+            else:
+                return orig_call_later(delay, fn, *a)
+        c.loop.call_later = spy_call_later
+        try:
+            for attempt in range(CUT_NEWS_RETRY_LIMIT + 1):
+                c.spoke_at = None
+                entry = next(e for e in c.inbox.entries() if e[1][0] == "watch")
+                c.inbox.take_where(lambda e: e[1][0] == "watch")
+                await c.submit("News.", source="watch", inbox_entries=[(entry[0], entry[1][0], entry[1][1])])
+                c.carry((), news=[(entry[0], entry[1][0], entry[1][1], list(entry[1][2:]))])
+                await agent(c, [{"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                                 "is_error": True, "result": "Agent failed."}])
+                if c.voice_texts:
+                    await voice(c)
+                if attempt < CUT_NEWS_RETRY_LIMIT:
+                    assert err_key in c.cut_news_notes and scheduled, (attempt, c.cut_news_notes, scheduled)
+                    _, fn, args = scheduled.pop(0)
+                    fn(*args)
+                else:
+                    assert not scheduled and err_key not in (c.cut_news_notes or {}) and reported[-1] == "errcap", (
+                        scheduled, c.cut_news_notes, reported)
+        finally:
+            c.loop.call_later = orig_call_later
+        for arrived, item in c.inbox.take_where(lambda _e: True):
+            c.inbox.done(arrived, item[0], item[1])
+        for row in list(c.inbox.kept):
+            c.inbox.done(row["arrived"], row["event"], row["text"])
+        c.agent_healthy = True
         # After a cut gave the news back, the microphone line speaks through say() for the same turn. Its sound does
         # not mark that cut stamp, so a press over it settles nothing.
         await watch_turn("mic", "The mic thread merged.\n\nDetails.", hear=False)
@@ -12715,6 +12781,44 @@ def check_journal():
         assert "joined" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
         assert await watch_turn("joined", "The joined thread merged.\n\nDetails.", queue=False)
         assert reported[-1] == "joined" and c.inbox.empty(), (reported, c.inbox.entries())
+        # Blocker 2: steering an owner turn into a running news turn that already spoke preserves its playback record.
+        await watch_turn("joined-cut", "", hear=False, steps=(streamed("The joined-cut thread merged."),))
+        await voice(c)
+        await agent(c, tool("mcp__t3__t3_thread_read"), read_result())
+        await talk(c, "What time is it?")
+        assert c.pending_turns and len(c.inbox.entries()) == 1, (c.pending_turns, c.inbox.entries())
+        (arrived, item), = c.inbox.entries()
+        assert (c.cut_news_notes or {}).get((arrived, *item[:2]), {}).get("heard") == "The joined-cut thread merged.", (
+            c.cut_news_notes)
+        await agent(c, result(c, "It is noon.\n\nDetails."))
+        await voice(c)
+        assert await watch_turn("joined-cut", "Nothing else to add.\n\nDetails.", queue=False)
+        assert 'heard: "The joined-cut thread merged."' in sent[-1] and reported[-1] == "joined-cut", (sent[-1], reported)
+        # Blocker 4: a failed steered harness.turn() must not pollute cut_news_notes with the running turn's speech.
+        await watch_turn("steer-fail-run", "", hear=False, steps=(streamed("Unrelated running turn speech."),))
+        await voice(c)
+        c.inbox.put_nowait(("watch", "Fresh watch item.", time.time(), lambda: reported.append("fresh-item"),
+                            {"machine": "oak", "thread": "t-fresh"}))
+        c.cut_note = {"at": time.time(), "turn": "older", "why": "cut", "said": {}, "news": time.time(),
+                      "entries": [tuple(c.inbox.entries()[0][:1]) + tuple(c.inbox.entries()[0][1][:2])], "take": True}
+        orig_turn = c.harness.turn
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("pipe broken")
+        c.harness.turn = boom
+        try:
+            try:
+                await c.submit("Steer fails.", source="spoken")
+                assert False, "expected RuntimeError"
+            except RuntimeError:
+                pass
+        finally:
+            c.harness.turn = orig_turn
+        assert not any("Unrelated running turn speech." in (n.get("heard") or "")
+                       for n in (c.cut_news_notes or {}).values()), c.cut_news_notes
+        c.cut_note = None
+        c.inbox.take_where(lambda e: True)
+        await agent(c, result(c, "Done.\n\nDetails."))
+        await voice(c)
         # The same, while his last note lists that news: the news turn's copy rides with his turn, told once.
         assert await watch_turn("join-note", "The join-note thread merged.\n\nDetails.", talk=True) == []
         assert c.cut_note and len(c.inbox.entries()) == 1, c.inbox.entries()

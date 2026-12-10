@@ -586,6 +586,7 @@ STAGE_SECONDS = 20
 TURN_STATES = ("listening", "transcribing", "thinking", "permission", "speaking")
 # A turn that met an error tries again later.
 RETRY_SECONDS = 60
+CUT_NEWS_RETRY_LIMIT = 2  # Cap error retries for cut news so a sustained agent outage never loops forever.
 # Omarchy's check of the compositor's session lock: exit 0 locked, 1 unlocked, 2 not known.
 LOCK_CHECK = "/usr/share/omarchy/bin/omarchy-hyprland-session-locked"
 # Start-only desktop probe bounds: inline probe has a short total deadline; if anything is missing, one
@@ -4156,9 +4157,13 @@ class Companion:
             self.agent_reader = self.loop.create_task(self.read_agent())
         except BaseException:  # Setup can fail or be cancelled before the reader owns the process.
             self.warming = False
+            if getattr(agent, "stdin", None) is not None:
+                with contextlib.suppress(OSError):
+                    agent.stdin.close()
             with contextlib.suppress(ProcessLookupError):
                 agent.kill()
-            await agent.communicate()
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(agent.wait(), 5)
             if self.agent is agent:
                 self.agent = None
             raise
@@ -4959,6 +4964,9 @@ class Companion:
             # Delivered atomically with the request row in SQLite; without a store, drop from inbox.json now.
             self.inbox.forget(inbox_entries, persist=not self.journal)
         self.end_wake_replay()  # A real turn wins over a Shift+left-click replay, waiting or playing.
+        prior_turn = self.latest_turn
+        prior_cut = self.cut_note
+        prior_reply_said = dict(self.reply_said) if steer else None
         self.latest_turn = turn
         self.pending_turns.add(self.latest_turn)
         if self.handsoff() and not client and source not in ("spoken", "typed"):  # Silent to its end, and on the ledger.
@@ -5073,7 +5081,7 @@ class Companion:
             taken = any(tuple(entry[:3]) in cut.get("entries", ()) for entry in (*riding, *noted))
             now += "\n" + self.cut_lines({**cut, "taken": taken})
         if source in (*BATCHED, "batch", "back"):
-            now += self.cut_news_lines(inbox_entries, may_pass=True)
+            now += self.cut_news_lines(inbox_entries, may_pass=source != "back")
         elif riding or noted:
             now += self.cut_news_lines([tuple(entry[:3]) for entry in (*riding, *noted)], cut)
         if note:
@@ -5162,7 +5170,7 @@ class Companion:
             self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
                               steer)
         except BaseException:  # The turn never reached the agent, so what it took along goes back.
-            self.unheard({"turn": self.latest_turn, "along": [*riding, *noted]})
+            self.unheard({"turn": self.latest_turn, "along": [*riding, *noted]}, remember=False)
             raise
         if cut:  # The note reached the agent: it goes once.
             self.cut_note = None
@@ -5191,7 +5199,8 @@ class Companion:
             if joined:  # The merged answer is his: the run's own news goes back to wait until his turn ends.
                 news = self.stamp.get("news", ())
                 self.stamp["news"] = [entry for entry in news if entry[1] not in BATCHED]
-                self.unheard({"turn": self.stamp["turn"], "news": [entry for entry in news if entry[1] in BATCHED]})
+                self.unheard({"turn": self.stamp["turn"], "news": [entry for entry in news if entry[1] in BATCHED]},
+                             cut_snapshot=(prior_turn, prior_cut, prior_reply_said))
                 if (news or took_news) and not (self.stamp["news"] or self.stamp.get("along") or self.stamp.get("back")):
                     self.stamp = None  # As for a turn nobody heard: its items wait for its news to come back.
             self.unmark()  # its news back. A merged one's own answer must sound before a press settles it.
@@ -5450,7 +5459,7 @@ class Companion:
                     self.notices_heard(self.stamp["notices"])
                 self.settle_stamp(completed, speaking and not no_voice,
                                   quiet or no_voice or self.silenced_turn in completed,
-                                  retry_cut_news or (no_voice and speaking and not silent))
+                                  retry_cut_news)
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and not no_voice)
                 self.finish_turn_timing(completed)
@@ -6816,7 +6825,8 @@ class Companion:
             print(f"Voice playback failed: {message['error']}", file=sys.stderr)
             if (self.stamp and self.stamp.get("speech_failed") and self.latest_turn in self.stamp.get("turns", ())
                     and self.voice_id is None):
-                self.unheard(self.stamp)
+                stamp, self.stamp = self.stamp, None
+                self.unheard(stamp)
         # Speech queues in order, so the last id sent finishes last. Claude, or a replay, may still be working.
         if self.latest_turn not in self.pending_turns and self.replay_task is None:
             if heard:
@@ -10907,11 +10917,12 @@ class Companion:
         """Stamp once the turn ended and its last speech played to the end. A stop, a silence, or a new recording
         clears spoke_turn first, so a cut answer stamps nothing."""
         stamp = self.stamp
+        if stamp and "turns" in stamp and self.voice_id is None and stamp.get("speech_failed"):
+            self.stamp = None
+            self.unheard(stamp)
+            return
         if stamp and "turns" in stamp and self.voice_id is None and self.spoke_turn in stamp["turns"]:
             self.stamp = None
-            if stamp.get("speech_failed"):
-                self.unheard(stamp)
-                return
             if stamp.get("ask"):  # Any other turn: the agent marks the item it asked about.
                 self.loop.create_task(self.mail(mailbox.mark_asked, stamp["ask"]))
             if stamp.get("release"):
@@ -10942,7 +10953,7 @@ class Companion:
             else:
                 self.cut_note = {**self.cut_note, "entries": left, "news": self.cut_note.get("news") if left else None}
 
-    def unheard(self, stamp, quiet=False, retry_cut_news=False):
+    def unheard(self, stamp, quiet=False, retry_cut_news=False, remember=True, cut_snapshot=None):
         """The owner did not hear the turn that took this stamp's news along, to its end. That news goes back to the
         front of the queue, to be told the usual way. Every way a stamp ends without heard_check passing comes here:
         settle_stamp of a turn not heard (an error, PASS, silenced, muted, a dead voice), a new turn or a new stamp that
@@ -10954,11 +10965,14 @@ class Companion:
         retry = []
         if stamp and quiet:
             for arrived, event, text, extra in stamp.get("news", ()):
-                if retry_cut_news and (arrived, event, text) in (self.cut_news_notes or {}):
+                key = (arrived, event, text)
+                note = (self.cut_news_notes or {}).get(key)
+                if retry_cut_news and note and note.get("retries", 0) < CUT_NEWS_RETRY_LIMIT:
+                    note["retries"] = note.get("retries", 0) + 1
                     retry.append((arrived, event, text, extra))
                     continue
                 self.inbox.done(arrived, event, text)
-                self.forget_cut_news((arrived, event, text))
+                self.forget_cut_news(key)
                 if event == "watch":
                     extra[1]()
             stamp["news"] = retry
@@ -10982,7 +10996,8 @@ class Companion:
         if stamp and (stamp.get("along") or stamp.get("news")):
             along = stamp.get("along", ())
             entries = (*along, *stamp.get("news", ()))
-            self.remember_cut_news(stamp["turn"], entries)
+            if remember:
+                self.remember_cut_news(stamp["turn"], entries, cut_snapshot=cut_snapshot)
             again = [(arrived, (event, text, *extra)) for arrived, event, text, extra in entries]
             self.inbox.keep_again(again)  # A row its hand-over ended is kept again, so a restart gives it too.
             own = again[len(along):]
@@ -11637,16 +11652,19 @@ class Companion:
                     part.append(words)
         return dict(zip(("heard", "middle", "unheard"), (" ".join(part) for part in parts)))
 
-    def remember_cut_news(self, turn, entries):
+    def remember_cut_news(self, turn, entries, cut_snapshot=None):
         keys = [tuple(entry[:3]) for entry in entries if entry[1] in BATCHED]
         if not keys:
             return
-        cut = self.cut_note
+        if cut_snapshot is not None:
+            latest_turn, cut, reply_said = cut_snapshot
+        else:
+            latest_turn, cut, reply_said = self.latest_turn, self.cut_note, self.reply_said
         if not cut or cut["turn"] != turn:
-            if turn != self.latest_turn or not self.reply_said:
+            if turn != latest_turn or not reply_said:
                 return
-            cut = {"at": time.time(), "why": "unfinished", "said": self.reply_said}
-        said = self.reply_said if turn == self.latest_turn and self.reply_said else cut["said"]
+            cut = {"at": time.time(), "why": "unfinished", "said": reply_said}
+        said = reply_said if turn == latest_turn and reply_said else cut["said"]
         current = {"at": cut["at"], "why": cut["why"], **self.cut_parts(said)}
         if self.cut_news_notes is None:
             self.cut_news_notes = {}
