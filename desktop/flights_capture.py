@@ -1322,12 +1322,26 @@ def check_early_landing():
 
 
 def check_give_way():
-    """Flights give way to the answer panel; on the main overlay a send fan holds the orrery, even one from a quiet turn."""
+    """Flights give way to the answer panel, but at rest on the desktop it holds the hover view open; on the main overlay
+    a send fan holds the orrery, even one from a quiet turn."""
     sc, clock, run = live()
     opened(sc, clock, run)
     sc.flights_panel = True
     run(1.0)
     assert not sc.flights.visible() and sc.flights.boxes == [], "the answer panel"
+    # At rest on the desktop the panel holds the hover view instead (Overlay._tick sets flights_card), with the pointer
+    # gone to the panel; its close starts the view's close as a leave does.
+    sc, clock, run = live()
+    opened(sc, clock, run)
+    sc.flights_card = True
+    point(sc, clock.t)
+    run(ov.VIEW_HOVER_GRACE + ov.DISPATCH_OUT + 0.5)
+    assert sc.flights.out == 1.0 and sc.flights.boxes, "the open panel holds the view and its boxes"
+    sc.flights_card = False
+    run(ov.VIEW_HOVER_GRACE - 0.1)
+    assert sc.flights.out == 1.0, "a leave's grace"
+    run(ov.DISPATCH_OUT + 0.2)
+    assert not sc.flights.visible() and sc.flights.boxes == [], "then a leave's close"
     sc, clock, run = live(view="always")
     run(1.0)
     assert sc.home and sc.flights.visible()

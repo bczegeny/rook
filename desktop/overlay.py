@@ -5192,12 +5192,12 @@ class FlightsState:
     the planet to the loop, and a shimmer runs both ways round the loop from where it lands (Scene._shimmer); on any
     other form the shimmer runs through that form's grains. A send (way "out") draws nothing new.
 
-    Views: hover opens the full view (the OVERLAY stage, with names) while the pointer is on the resting loop and
-    closes it VIEW_HOVER_GRACE s after it leaves; always keeps the model's relaxed ALWAYS stage out, and a hover folds
-    it into the loop and opens the full view from there; the companion stage shows its COMPANION stage always, with the
-    landed lines. Flights show only while the loop rests (or a send fan gives one its birth), and ease out and in
-    around everything else. Hidden, they cost nothing per frame: events still apply, at once and unseen. No GTK: the
-    overlay, the captures and the checks drive it the same way."""
+    Views: hover opens the full view (the OVERLAY stage, with names) while the pointer is on the resting loop, or the
+    answer panel is open at rest on the desktop, and closes it VIEW_HOVER_GRACE s after both end; always keeps the
+    model's relaxed ALWAYS stage out, and a hover folds it into the loop and opens the full view from there; the
+    companion stage shows its COMPANION stage always, with the landed lines. Flights show only while the loop rests (or
+    a send fan gives one its birth), and ease out and in around everything else. Hidden, they cost nothing per frame:
+    events still apply, at once and unseen. No GTK: the overlay, the captures and the checks drive it the same way."""
 
     def __init__(self, view="hover", staged=False):
         self.view = view
@@ -5205,6 +5205,7 @@ class FlightsState:
         self.staged = staged  # On the companion stage.
         self.known = {}  # The last list, by id.
         self.hover_on, self.hover_until = False, -math.inf
+        self.card_on = False  # The answer panel holds the view open as a pointer on the loop does (scene.flights_card).
         self.out_p = self.give_p = 0.0  # Linear progress of the open and of give-way.
         self.out = self.give = 0.0  # The same, eased.
         # This frame's names and lines: (text, x, top, alpha, reveal s, anchor, grow, kind, cut), loop-relative; cut is
@@ -5492,7 +5493,10 @@ class FlightsState:
             self.y_anchor, self.y_vel, self.fan_k = None, 0.0, 0.0  # The new surface's own place, at once.
             self._rebuild(now, self._stage(False))
         self.flock.light = PALETTE is THEMES["light"]  # The light theme's ink-gold rows.
-        hovered = self.hover_on or now < self.hover_until
+        if self.card_on and not scene.flights_card:  # The panel closed: the view closes as on a leave.
+            self.hover_until = max(self.hover_until, now + VIEW_HOVER_GRACE)
+        self.card_on = scene.flights_card
+        hovered = self.hover_on or now < self.hover_until or self.card_on
         fan = not staged and self._fan_at_loop(scene, now)  # A send on the main overlay: the orbit comes round it,
         away = fan and self._away(scene)  # whole where it has the room.
         want = self._stage(hovered or fan, away)
@@ -5794,6 +5798,7 @@ class Scene:
         self.flights_staged = False  # On the companion stage: set by the window.
         self.flights_hidden = False  # The overlay is hiding (dark, or a game without the game mode): set by the window.
         self.flights_panel = False  # The answer panel is open or opening, which flights give way to: set by the window.
+        self.flights_card = False  # The answer panel is open at rest on the desktop: it holds the hover view open.
         # The media viewer's act, while it shows (see Portal), and how far its look has taken over the swarm's.
         self.view = None
         self.view_mix = 0.0
@@ -14789,7 +14794,12 @@ class Overlay(Gtk.Application):
         self.scene.flights_staged = self.companion_stage is not None
         self.scene.flights_hidden = not show
         stage = self.companion_stage
-        self.scene.flights_panel = (self.answer_open or self.answer_mix > 0 or self._stage_panel
+        # At rest on the desktop the answer panel holds the flights' hover view open (FlightsState.step). On the stage,
+        # docked, in the game, and through a turn or a send, flights give way to it as before.
+        holds = (stage is None and not self.in_game and self.scene.home
+                 and self.scene.form == "loop" and not self.scene.dispatch_active(now))
+        self.scene.flights_card = self.answer_open and holds
+        self.scene.flights_panel = ((self.answer_open or self.answer_mix > 0) and not holds or self._stage_panel
                                     or self.card.get_visible() or (stage is not None and stage.panel_scene is not None))
         try:
             self.scene.step(now, self._held())
