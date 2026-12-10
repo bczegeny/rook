@@ -24,6 +24,7 @@ import inspect
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -31,7 +32,8 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-if __name__ == "__main__" and [a for a in sys.argv[1:] if a not in ("--light", "--2x")][:1] in ([], ["check"]):
+if __name__ == "__main__" and [a for a in sys.argv[1:] if a not in ("--light", "--2x")][:1] in ([], ["check"],
+                                                                                          ["cases"]):
     import desk  # The check refuses before overlay's import writes caches; renders and perf go on.
     desk.refuse_real_state()
 import cairo  # noqa: E402
@@ -592,16 +594,16 @@ def check():
     The model's fast core runs beside them in its own process. The sweep (SWEEP) runs the model's full self-check
     first instead, and every count in the cases."""
     fc.setup_engine()
-    core = None
+    core = apart = None
     if SWEEP:
         try:
             fc.check(timed=False)  # It asserts no wall-clock time; perf mode measures it.
         except SystemExit as done:
             assert not done.code, "the Familiars model's self-check failed"
     else:
-        core = subprocess.Popen([sys.executable, os.path.abspath(fc.__file__), "core"], stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
-        atexit.register(core.kill)  # A failed case ends the run: the core goes with it.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # A stopped check still reaps its children.
+        core = child(os.path.abspath(fc.__file__), "core")
+        apart = child(os.path.abspath(__file__), "cases")  # CASES_APART, beside this process's own.
     assert fm.family_of("claudeAgent", "claude-opus-5-5") == "bell" and fm.family_of("antigravity", None) == "whorl"
     assert fm.family_of("antigravity", "claude-opus-5-5") == "bell" and fm.family_of("codex", "gpt-6.2-sol") == "star"
     assert fm.family_of("herdr", None) == fm.family_of(None, None) == fm.family_of("pi", "x") == "pod"
@@ -709,12 +711,36 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_pulses, check_form_shimmer, check_ask_and_land, check_bodies, check_hidden_paths, check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_landed_stacks, check_stage_foot, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth, check_launch_ten):
-        case()
+    run_cases([c for c in CASES if SWEEP or c.__name__ not in CASES_APART])
+    if apart is not None:
+        said = apart.communicate()[0].strip()
+        assert apart.returncode == 0, "the cases in the child process failed:\n" + said[-3000:]
+        print(said, flush=True)
     if core is not None:
         said = core.communicate()[0]
         assert core.returncode == 0, "the Familiars model's fast core failed:\n" + said[-3000:]
     print("flights: ok")
+
+
+def child(*args):
+    """A child process of the named check, its output merged: on Linux it dies with the check, and it is killed and
+    reaped on any exit of the check, a failed case or an interrupt too, so none outlives it."""
+    linux = sys.platform.startswith("linux")
+    kid = subprocess.Popen([sys.executable, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           preexec_fn=(lambda: ctypes.CDLL(None).prctl(1, signal.SIGKILL)) if linux else None)
+    atexit.register(lambda: (kid.kill(), kid.wait()))  # PR_SET_PDEATHSIG is 1.
+    return kid
+
+
+def run_cases(cases):
+    """The named cases in their order, after one line naming them; a failed case is named before its traceback."""
+    print(f"flights cases in process {os.getpid()}:", " ".join(c.__name__ for c in cases), flush=True)
+    for case in cases:
+        try:
+            case()
+        except BaseException:
+            print(f"flights case failed: {case.__name__}", flush=True)
+            raise
 
 
 def live(ids=(0, 1), view="hover", staged=False):
@@ -828,9 +854,8 @@ def check_launch_ten():
     Rook sends it while the calls stream in (the list again with each new call, its known outcomes and flights kept).
     No fan strand, head, name or "and N more" draws over the big bangs, no launch is thrown into its own planet, the
     genesis form holds until the last planet has formed, each new launch bursts the loop, and every landed launch
-    bangs. A failed launch, shown or folded, still shows its row. The named check runs the streamed lists, as Rook
-    sends them; the sweep runs the one list with its failed launches too."""
-    for waves in (False, True) if SWEEP else (True,):
+    bangs. A failed launch, shown or folded, still shows its row."""
+    for waves in (False, True):
         sc, clock, run = live(ids=(0, 1))
         feed(sc, {"state": "thinking", "activity": "t3_thread_launch"}, clock.t)
         sent = [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending"} for i in range(10)]
@@ -1531,9 +1556,9 @@ def check_hover_survey():
     # Some have no honest room (see details).
     whole = {False: {3: 3, 6: 6, 10: 7, 15: 6}, True: {3: 3, 6: 6, 10: 9}}  # The main overlay's orrery at 15: 6.
     for staged in (False, True):
-        # At 15 the main window has grown. The named check hovers the main overlay at 6 (the core hovers the stage at
+        # At 15 the main window has grown. The named check hovers the main overlay at 15 (the core hovers the stage at
         # 6); the sweep, every count on both.
-        for n in ((3, 6, 10) + (() if staged else (15,))) if SWEEP else () if staged else (6,):
+        for n in ((3, 6, 10) + (() if staged else (15,))) if SWEEP else () if staged else (15,):
             counts, least, _ = hover_survey(n, staged)
             print("hover", "stage" if staged else "main", n, "whole name, model line, nothing:", counts,
                   "least gap", round(least[0], 1), "to", least[1], flush=True)
@@ -1896,12 +1921,29 @@ def check_hover_ends():
     assert len(rects(sc, stage)) == 1, "a turn on the stage takes no body's box"
 
 
+# The named cases, in the order they run. The named check runs CASES_APART in a child process beside its own (and
+# beside the model's core), so its wall time is about the longest of the three; the two groups cost about the same.
+# Each case builds its own scene and restores any module value it changes, so none relies on another.
+CASES = (check_pulses, check_form_shimmer, check_ask_and_land, check_bodies, check_hidden_paths, check_hover_ends,
+         check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_landed_stacks,
+         check_stage_foot, check_window_height, check_grow_bounded, check_name_cut, check_land_again,
+         check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps,
+         check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name,
+         check_answers, check_list_edges, check_strand_birth, check_launch_ten)
+CASES_APART = {"check_faults", "check_early_landing", "check_landed_lines", "check_landed_stacks", "check_stage_foot",
+               "check_window_height", "check_grow_bounded", "check_name_cut", "check_land_again", "check_small_words",
+               "check_wide_words", "check_balanced_wrap", "check_bounded", "check_long_name", "check_list_edges",
+               "check_strand_birth", "check_launch_ten"}
+
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if a not in ("--light", "--2x")]
     mode = args[0]
     if mode in ("check", "sweep"):
         SWEEP = mode == "sweep"
         check()
+    elif mode == "cases":  # The named check's CASES_APART, in a child process of check.
+        fc.setup_engine()
+        run_cases([c for c in CASES if c.__name__ in CASES_APART])
     elif mode == "perf":
         print(json.dumps(perf(tuple(int(a) for a in args[1:]) or (0, 3, 6, 10, 20)), indent=1))
     else:
