@@ -14426,10 +14426,11 @@ class Overlay(Gtk.Application):
             page.lay_out(self.answer_view.get_pango_context(), w - 2)
             self._answer_size = (key, page.height)
         # Page only estimates the text view's height: the view wraps a list item narrower. Once the view has laid this
-        # answer out and it overflows, the scroll's range holds its true height, which stands from then on.
+        # answer out at this width and it overflows, the scroll's range holds its true height, which stands from then
+        # on. A fresh answer or width takes the estimate first: the range still holds the last layout's height.
         # ponytail: the height only grows per answer and width, so an estimate that was too tall leaves a few px free.
-        adj = self.answer_scroll.get_vadjustment()
-        if self._answer_shown == self.answer and adj.get_upper() > adj.get_page_size() + 0.5:
+        elif (self._answer_shown == self.answer and abs(self.answer_scroll.get_width() - (w - 2)) <= 2
+              and (adj := self.answer_scroll.get_vadjustment()).get_upper() > adj.get_page_size() + 0.5):
             self._answer_size = (key, max(self._answer_size[1], adj.get_upper()))
         content, box = _answer_split(self._answer_size[1], text, cap - TERM_HEAD_H - 2 - extra)
         if box != self.compose_box.get_max_content_height():
@@ -17601,6 +17602,31 @@ def _check_answer_while_busy():
     assert _panel_rect(tall, 1000, 362, natural_h=375)[1:4:2] == (362, 375), "a card that fits stays under Rook"
     assert _panel_rect(tall, 1000, 362, moved=(100, 900))[4] == 1226 - 2 * TERM_MARGIN, "dragged: the whole height"
     assert _panel_rect((0, 0, 800, 600), 400, 500)[4] == 300, "a short game window still gives half its height"
+    # A wider place after a narrow one takes the estimate for the new width, not the narrow layout's taller range,
+    # which the scroll still holds until it is resized; at that width, the range then stands.
+    narrow = types.SimpleNamespace(get_upper=lambda: 650.0, get_page_size=lambda: 300.0, set_value=lambda _v: None)
+    holder = types.SimpleNamespace(set_min_content_height=lambda _h: None, set_max_content_height=lambda _h: None,
+                                   get_max_content_height=lambda: 0, set_policy=lambda *_: None,
+                                   get_vadjustment=lambda: narrow, get_width=lambda: 566)
+    probe = PangoCairo.create_context(cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4)))
+    card = types.SimpleNamespace(
+        bounds=(0, 0, 2000, 1226), left=0, top=0, scene=types.SimpleNamespace(lift=164), companion_stage=None,
+        panel_pos=None, monitor=None, answer=PANEL_SHORT, _answer_shown=PANEL_SHORT,
+        _answer_size=((PANEL_SHORT, 568), 650.0), compose=types.SimpleNamespace(measure=lambda *_: (17, 17)),
+        compose_box=holder, answer_scroll=holder, paste_row=types.SimpleNamespace(get_visible=lambda: False),
+        answer_view=types.SimpleNamespace(get_pango_context=lambda: probe),
+        answer_frame=types.SimpleNamespace(set_size_request=lambda *_: None),
+        answer_win=types.SimpleNamespace(set_default_size=lambda *_: None))
+    margin = LayerShell.set_margin
+    LayerShell.set_margin = lambda *_: None
+    try:
+        Overlay._place_answer(card)
+        assert card._answer_size[0] == (PANEL_SHORT, 900) and card._answer_size[1] < 650, card._answer_size
+        holder.get_width = lambda: 898  # Now laid out at the new width: its true height stands.
+        Overlay._place_answer(card)
+        assert card._answer_size == ((PANEL_SHORT, 900), 650.0), card._answer_size
+    finally:
+        LayerShell.set_margin = margin
     print("the answer card while busy, and its typing box: ok")
 
 
