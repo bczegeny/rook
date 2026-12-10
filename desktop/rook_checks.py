@@ -18325,10 +18325,15 @@ def check_mac_mic():
 
             with patch.dict(globals(), MAC_FIRST_AUDIO_SECONDS=0.5):
                 end = reset({1})
+                started_ev = threading.Event()
+                during_start = started_ev.set
                 fast_task = asyncio.create_task(c.open_capture(end))
-                await asyncio.sleep(0.005)
-                end.set()
-                fast_cap = await fast_task
+                try:
+                    assert await asyncio.to_thread(started_ev.wait, 1)
+                    end.set()
+                    fast_cap = await fast_task
+                finally:
+                    during_start = lambda: None
                 assert fast_cap is not None and not c._mac_audio_dirty and starts == 1, (
                     fast_cap, c._mac_audio_dirty, starts)
                 await c.finish_capture(fast_cap, discard=True)
@@ -18857,7 +18862,7 @@ def check_desktop():
 
             # Stuck-recording watchdog, with a stand-in microphone that sends no level and a transcription that hangs.
             c_st, sent_st = _make_companion()
-            c_st._refresh_mac_audio = lambda: None
+            c_st._refresh_mac_audio = lambda: setattr(c_st, "_mac_audio_dirty", False)
             st_rows = []
             c_st.log = lambda event, **fields: st_rows.append((event, fields))
             saved_st = (RECORDING_STALL_SECONDS, RECORDING_GRACE_SECONDS, TRANSCRIBE_STALL_SECONDS)
@@ -18867,7 +18872,7 @@ def check_desktop():
             try:
                 # 1. No level: the recording ends as a key press would, and its words are sent.
                 c_st.pipeline = SimpleNamespace(
-                    start_recording=lambda: "cap",
+                    start_recording=lambda: (c_st.level_changed(0.0), "cap")[1],
                     stop_recording=lambda cap: SimpleNamespace(text="Still there?", loaded_now=False))
                 rel_st = asyncio.Event()
                 c_st.recording_task = asyncio.create_task(c_st.record(rel_st))
