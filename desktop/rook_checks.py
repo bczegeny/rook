@@ -7204,9 +7204,9 @@ def check_speech():
                     {"event": "overlay", "overlay": {"font": "mono", "flights_view": "hover"}},
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover"}}]
 
-                async def helper_says(*lines):
-                    out = [*lines, b""]
-                    helper = SimpleNamespace(stdout=SimpleNamespace(readline=lambda: asyncio.sleep(0, out.pop(0))))
+                async def helper_says(*chunks):
+                    out = [*chunks, b""]
+                    helper = SimpleNamespace(stdout=SimpleNamespace(read=lambda _n: asyncio.sleep(0, out.pop(0))))
                     await Companion.read_mac_helper(c, helper)
                 del piped[:]
                 c.make_mac_talk_router = lambda: None
@@ -7218,10 +7218,17 @@ def check_speech():
                 c.ask = lambda text: asyncio.sleep(0, asked.append(text) or {"ok": True})
                 await helper_says(b'{"type": "typed", "text": "From the Mac card.\\nLine two."}\n',
                                   b'{"type": "typed", "text": " "}\n')
+                # A paste far over asyncio's 64 KiB line limit arrives whole, in the pieces a pipe gives, and the
+                # reader goes on to the next line.
+                paste = "A long paste. " * 20000
+                line = (json.dumps({"type": "typed", "text": paste}) + "\n").encode()
+                await helper_says(line[:70000], line[70000:200000],
+                                  line[200000:] + b'{"type": "typed", "text": "After."}\n')
                 for _ in range(5):
                     await asyncio.sleep(0)
                 del c.ask
-                assert asked == ["From the Mac card.\nLine two."], asked
+                assert asked == ["From the Mac card.\nLine two.", paste, "After."], [len(text) for text in asked]
+                assert not c.typed_tasks, c.typed_tasks
             finally:
                 relay.read_settings = was_read
                 c.__dict__.pop("make_mac_talk_router", None)

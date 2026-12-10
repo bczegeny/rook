@@ -3133,6 +3133,7 @@ class Companion:
     timer_tick_at = 0.0  # Wall-clock time of the last run_timers tick; initialized to self.started.
     repeats = ()  # The active recurring timers, as journal rows; a list once the record opens.
     handsoff_turns = frozenset()  # Turns that started in hands-off mode: each is silent to its end.
+    typed_tasks = frozenset()  # The owner's typed requests from the answer card, kept until each ends.
     morning_ids = frozenset()  # The owed notices of morning reports: news waits until the owner has heard them.
     handsoff_wake_at = 0.0  # Wall-clock time of the next hands-off wake.
     handsoff_key_from = 0.0  # time.monotonic() after which a key at the desk ends hands-off mode.
@@ -9022,12 +9023,20 @@ class Companion:
             self.waiters.pop(self.latest_turn, None)
             return {"ok": False, "error": "No answer within five minutes. Rook is still working on it."}
 
-    async def typed(self, text):
+    def typed(self, text):
         """The owner typed on the answer card: the overlay's typed event, or RookHelper's typed line on a Mac. It is
         the owner's typed request at the desk, as relay.py ask makes it, with no cap on its length."""
         if not isinstance(text, str) or not text.strip():
             return
-        answer = await self.ask(text)
+        task = asyncio.create_task(self.ask_typed(text))
+        self.typed_tasks = self.typed_tasks | {task}
+        task.add_done_callback(lambda done: setattr(self, "typed_tasks", self.typed_tasks - {done}))
+
+    async def ask_typed(self, text):
+        try:
+            answer = await self.ask(text)
+        except Exception as error:
+            answer = {"ok": False, "error": repr(error)}
         if not answer.get("ok"):
             self.log("typed_failed", error=answer.get("error"))
 
@@ -9046,7 +9055,7 @@ class Companion:
                     case "answer_closed":
                         self.pin_answer(message.get("answer"), message.get("newest"))
                     case "typed":
-                        asyncio.create_task(self.typed(message.get("text")))
+                        self.typed(message.get("text"))
                     case "permission":
                         self.answer_permission(message.get("allow", False), message.get("answers"), message.get("card"))
                     case "shown" | "show_error" as event:
@@ -12123,14 +12132,9 @@ class Companion:
     async def read_mac_helper(self, helper_proc):
         """Read JSON talk_key events from RookHelper.app stdout and route them through MacTalkRouter."""
         router = self.make_mac_talk_router()
-        while helper_proc.stdout is not None:
-            raw = await helper_proc.stdout.readline()
-            if not raw:
-                return
-            try:
-                event = json.loads(raw.decode("utf-8", "replace"))
-            except ValueError:
-                continue
+        if helper_proc.stdout is None:
+            return
+        async for event in messages(helper_proc.stdout):  # A line of any length: a typed paste can be long.
             if isinstance(event, dict) and event.get("type") in ("keys_ready", "keys_unavailable"):
                 self.mac_keys = event  # relay.py verify's keys row reads it through probe keys.
             if isinstance(event, dict) and event.get("type") == "talk_keys_armed" and self.mac_keys \
@@ -12142,7 +12146,7 @@ class Companion:
                 self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
                 self.send_answers()
             if isinstance(event, dict) and event.get("type") == "typed":  # The owner typed on the panel's card.
-                asyncio.create_task(self.typed(event.get("text")))
+                self.typed(event.get("text"))
             if isinstance(event, dict) and event.get("type") == "talk_key":
                 self.last_key = time.monotonic()
                 self.save_presence()

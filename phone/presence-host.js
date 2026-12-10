@@ -71,14 +71,16 @@
     // the threads in flight.
     hits.push(box(document.getElementById("swarm-hit")));
     for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
-    if (panelOpen) hits.push(box(document.getElementById("answer-panel")));
+    // The panel keeps the pointer while it fades out; it gives up the keyboard (keys) at once on close.
+    const shown = !document.getElementById("answer-panel").hidden;
+    if (shown) hits.push(box(document.getElementById("answer-panel")));
     else if (captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
     const minWidth = flightRoom.minWidth;
     const minHeight = flightRoom.below ? Math.ceil(ANCHOR_TOP + flightRoom.below) : 0;
-    const key = JSON.stringify([panelOpen, hits, minWidth, minHeight]);
+    const key = JSON.stringify([shown, panelOpen, hits, minWidth, minHeight]);
     if (key === lastHits) return;
     lastHits = key;
-    postNative({ action: "panel_state", open: panelOpen, hits, minWidth, minHeight });
+    postNative({ action: "panel_state", open: shown, keys: panelOpen, hits, minWidth, minHeight });
   }
 
   // Each frame of the dust: the flights' step and grains, their names, and the boxes the pointer may rest on.
@@ -419,6 +421,8 @@
   function closeAnswer() {
     if (!panelOpen) return;
     panelOpen = false;
+    document.getElementById("answer-compose").blur();
+    reportHits();  // RookHelper stops taking keys now; the pointer and the frame wait for the fade.
     const panel = document.getElementById("answer-panel");
     panel.classList.remove("shown");
     closing = setTimeout(() => {
@@ -823,6 +827,7 @@
       lastHits = "";
       reportHits();
     });
+    reportHits();  // At once, so the resting loop takes the pointer before any answer or flight comes.
     copyAll.addEventListener("click", () => copyText(answer, copyAll, "copy all"));
     const compose = document.getElementById("answer-compose");
     compose.addEventListener("input", reportHits);  // The box grows with its text, and the panel's box with it.

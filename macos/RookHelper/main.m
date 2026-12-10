@@ -694,14 +694,18 @@ static BOOL isLoopbackURL(NSURL *url) {
         BOOL resize = nextWidth != self.minWidth || nextHeight != self.minHeight;
         self.minWidth = nextWidth;
         self.minHeight = nextHeight;
-        if (nextOpen != self.panelOpen && self.panel) {
-            self.panelOpen = nextOpen;
-            self.panel.takesKeys = nextOpen;
-            if (!nextOpen && self.panel.isKeyWindow) {
+        // keys turns off at once when the answer panel closes; open stays on while it fades out.
+        BOOL nextKeys = [body[@"keys"] respondsToSelector:@selector(boolValue)] ? [body[@"keys"] boolValue] : nextOpen;
+        if (nextKeys != self.panel.takesKeys && self.panel) {
+            self.panel.takesKeys = nextKeys;
+            if (!nextKeys && self.panel.isKeyWindow) {
                 // Hand the keyboard back to the app the owner was in: a panel ordered out gives up key.
                 [self.panel orderOut:nil];
                 [self.panel orderFrontRegardless];
             }
+        }
+        if (nextOpen != self.panelOpen && self.panel) {
+            self.panelOpen = nextOpen;
             resize = YES;
         }
         if (resize && self.panel) {
