@@ -447,31 +447,34 @@
   // The box at the panel's foot: its text and pasted images go to Rook through RookHelper as the owner's typed
   // request, the box clears and the panel closes, so the keyboard goes back to the app the owner was in. Whitespace
   // alone sends nothing and closes nothing; images alone go. The draft and its images leave the box at once, so a
-  // second Enter while the images are read sends nothing twice. Without RookHelper they come back.
-  let sendingTyped = false;
+  // second Enter while the images are read sends nothing twice, and never waits for this one. Without RookHelper, or
+  // when an image's read hangs past PASTE_STUCK_MS, the draft and its read images come back to the box.
+  const PASTE_STUCK_MS = 30000;  // As the desktop overlay's PASTE_STUCK_SECONDS, whose comment gives the reasoning.
 
   async function sendTyped() {
     const compose = document.getElementById("answer-compose");
     const draft = compose.value;
     const text = draft.trim();
     const sending = pasted.slice();
-    if (sendingTyped || (!text && !sending.length)) return;
-    sendingTyped = true;
+    if (!text && !sending.length) return;
     compose.value = "";
     for (const item of sending) unpaste(item);
+    let wait;
     try {
-      const images = (await Promise.all(sending.map((item) => item.data))).filter(Boolean);
-      if (postNative({ action: "typed", text, images })) {
+      const read = await Promise.race([Promise.all(sending.map((item) => item.data)),
+                                       new Promise((done) => { wait = setTimeout(done, PASTE_STUCK_MS, null); })]);
+      if (read && postNative({ action: "typed", text, images: read.filter(Boolean) })) {
         closeAnswer();
         return;
       }
+      const back = sending.filter((item) => item.read);  // A hung image is let go.
       compose.value = draft + (compose.value ? "\n" + compose.value : "");  // Before what was typed meanwhile.
-      pasted = [...sending, ...pasted];
+      pasted = [...back, ...pasted];
       const row = document.getElementById("answer-pasted");
-      row.prepend(...sending.map((item) => item.chip));
+      row.prepend(...back.map((item) => item.chip));
       row.hidden = !pasted.length;
     } finally {
-      sendingTyped = false;
+      clearTimeout(wait);
       reportHits();
     }
   }
@@ -494,6 +497,7 @@
     remove.type = "button";
     remove.setAttribute("aria-label", "Remove the pasted image");
     const item = { chip, data: file.arrayBuffer().then(base64, () => null) };
+    item.data.then(() => { item.read = true; });
     remove.addEventListener("click", () => {
       unpaste(item);
       reportHits();

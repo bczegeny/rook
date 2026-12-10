@@ -105,7 +105,11 @@ Protocol, stdout (one JSON object per line, one per button press or viewer chang
         line, and an empty box sends nothing. "images", only when the owner pasted any, names the pasted images in
         order: PNG files, mode 0600, in rook-paste in the runtime folder. Rook reads and removes each one. A clipboard
         with text pastes the text, as in a chat box; one with only an image attaches it. A new overlay holds no draft,
-        so it removes what is left in that folder)
+        so it removes what is left in that folder. Each message goes once its own images are saved; messages ready
+        together go in Enter order)
+    {"event": "paste_stuck", "sent": true}  (a pasted image's read or save took PASTE_STUCK_SECONDS and was let go.
+        "sent" says a message held for it came back to the box, its words and other images, without going. It carries
+        none of the message)
     {"event": "permission", "allow": true, "answers": {...}, "card": "the id of the card it answers"}
     {"event": "shown", "path": "...", "kind": "image"|"animation"|"video", "width": 1920, "height": 1080}
     {"event": "closed", "path": "...", "why": "click"|"escape"|"close mark"|"rook"|"replaced"|"ended"|"game"|"error"}
@@ -2850,6 +2854,14 @@ def _answer_split(answer_h, text_h, room):
     answer scrolls in the rest. Half, so a long draft and the long answer it replies to both stay in view."""
     box = min(text_h, max(room - answer_h, room / 2))
     return int(min(answer_h, room - box)), int(box)
+
+
+# How long a pasted image's clipboard read, and then its PNG save, may each take before it counts as hung. A 5K frame
+# of pure noise, PNG's worst case, saved in about 4.5 seconds at half this machine's cores; a 5K screenshot in under
+# one. A read is the clipboard owner handing over its bytes, normally well under a second. 30 is about six of the worst
+# save, so a slow machine still finishes, and a hung one gives its message back in half a minute. A watchdog, not a
+# size limit: each phase gets the whole wait, and nothing runs while no paste is pending.
+PASTE_STUCK_SECONDS = 30
 
 
 def _save_paste(data):
@@ -13855,9 +13867,8 @@ class Overlay(Gtk.Application):
             self.replay_on = msg["debug_replay"]
         if msg.get("toggle_answer") is True:
             self._toggle_answer()
-        if isinstance(msg.get("draft"), str):  # A typed message Rook did not send comes back before what is there now.
-            buffer = self.compose.get_buffer()
-            buffer.insert(buffer.get_start_iter(), msg["draft"] + ("\n" if buffer.get_char_count() else ""))
+        if isinstance(msg.get("draft"), str):
+            self._give_back(msg["draft"])
         if isinstance(msg.get("answers"), list):
             if seeded := [text for text in msg["answers"] if isinstance(text, str) and text.strip()][-ANSWER_HISTORY:]:
                 self.answers, self.answer, self.answer_at = seeded, seeded[-1], len(seeded) - 1
@@ -14223,14 +14234,49 @@ class Overlay(Gtk.Application):
         return True
 
     def _send_ready(self):
-        """Send the messages Enter sent, in order, each once every image pasted with it is saved. Every save ends by
-        attaching its file or by dropping its image, on its thread's own success or error path."""
-        while self.outbox and all(slot["path"] for slot in self.outbox[0][1]):
-            text, slots = self.outbox.pop(0)
+        """Send each message Enter sent as soon as every image pasted with it is saved. Messages ready together go in
+        the order Enter sent them, and none waits for an earlier one's images. Every save ends by attaching its file,
+        by dropping its image, or by its wait running out (_paste_stuck)."""
+        waiting, ready = [], []
+        for entry in self.outbox:
+            (ready if all(slot["path"] for slot in entry[1]) else waiting).append(entry)
+        self.outbox = waiting
+        for text, slots in ready:
             images = [slot["path"] for slot in slots]
             if text or images:
                 self._emit({"event": "typed", "text": text, **({"images": images} if images else {})})
         return False
+
+    def _paste_stuck(self, slot):
+        """A pasted image's read or save took PASTE_STUCK_SECONDS. It is let go, and a late save only removes its file.
+        A message sent with it comes back to the box, its words and its other images, and Rook hears that it did not
+        go. Nothing of the message is in the event."""
+        slot["timer"] = None
+        sent = next((entry for entry in self.outbox if any(kept is slot for kept in entry[1])), None)
+        self.pasted = [kept for kept in self.pasted if kept is not slot]
+        if sent is not None:
+            self.outbox = [entry for entry in self.outbox if entry is not sent]
+            text, slots = sent
+            if text:
+                self._give_back(text)
+            back = [kept for kept in slots if kept is not slot]
+            for n, kept in enumerate(kept for kept in back if kept["path"]):
+                kept["chip"] = self._paste_chip(kept["path"], kept["texture"], n)
+            self.pasted = back + self.pasted
+            self.paste_row.set_visible(any(kept["chip"] is not None for kept in self.pasted))
+        self._emit({"event": "paste_stuck", "sent": sent is not None})
+        return False
+
+    def _give_back(self, text):
+        """A typed message that did not go comes back before what is in the box now."""
+        buffer = self.compose.get_buffer()
+        buffer.insert(buffer.get_start_iter(), text + ("\n" if buffer.get_char_count() else ""))
+
+    def _paste_wait(self, slot):
+        """Start, or start again, the wait a pasted image's read or save has before it counts as stuck."""
+        if slot["timer"]:
+            GLib.source_remove(slot["timer"])
+        slot["timer"] = GLib.timeout_add_seconds(PASTE_STUCK_SECONDS, self._paste_stuck, slot)
 
     def _compose_paste(self, view):
         """Ctrl+V in the box. A clipboard with text pastes the text, as a chat box does; one with only an image attaches
@@ -14240,11 +14286,14 @@ class Overlay(Gtk.Application):
         if formats.contain_gtype(GObject.TYPE_STRING) or not formats.contain_gtype(Gdk.Texture):
             return
         GObject.signal_stop_emission_by_name(view, "paste-clipboard")
-        slot = {"path": None, "chip": None}  # Its place in paste order, kept while it is read and saved.
+        slot = {"path": None, "chip": None, "timer": None}  # Its place in paste order, kept while it is read and saved.
         self.pasted.append(slot)
+        self._paste_wait(slot)
         clipboard.read_texture_async(None, lambda board, result: self._pasted_texture(board, result, slot))
 
     def _pasted_texture(self, clipboard, result, slot):
+        if not slot["timer"]:  # The read took too long and its image was let go.
+            return
         try:
             texture = clipboard.read_texture_finish(result)
         except GLib.Error:
@@ -14252,6 +14301,7 @@ class Overlay(Gtk.Application):
         if texture is None:
             self._drop_slot(slot)
             return
+        self._paste_wait(slot)  # The read is done: the save gets a whole wait of its own.
 
         def save():
             try:
@@ -14264,8 +14314,10 @@ class Overlay(Gtk.Application):
 
     def _attach(self, slot, path, texture):
         """A saved image waits in the box as a chip, in paste order, until it is sent or removed. One already sent
-        goes with its message."""
-        slot["path"] = path
+        goes with its message. One let go as stuck is in neither, so only its file is removed."""
+        if slot["timer"]:
+            GLib.source_remove(slot["timer"])
+        slot["path"], slot["texture"], slot["timer"] = path, texture, None
         if any(kept is slot for kept in self.pasted):
             before = next(n for n, kept in enumerate(self.pasted) if kept is slot)
             slot["chip"] = self._paste_chip(path, texture, sum(kept["chip"] is not None for kept in self.pasted[:before]))
@@ -14280,6 +14332,9 @@ class Overlay(Gtk.Application):
 
     def _drop_slot(self, slot):
         """An image that could not be read or saved leaves the box, or the message it was sent with."""
+        if slot["timer"]:
+            GLib.source_remove(slot["timer"])
+            slot["timer"] = None
         self.pasted = [kept for kept in self.pasted if kept is not slot]
         self.outbox = [(text, [kept for kept in slots if kept is not slot]) for text, slots in self.outbox]
         self._send_ready()
@@ -17494,6 +17549,8 @@ def _check_answer_while_busy():
     ov, buffer, modes, focused = stand_in(), Gtk.TextBuffer(), [], []
     ov.compose = types.SimpleNamespace(get_buffer=lambda: buffer)
     ov.pasted, ov.outbox, ov._send_ready = [], [], Overlay._send_ready.__get__(ov)
+    for name in ("_paste_wait", "_paste_stuck", "_give_back"):
+        setattr(ov, name, getattr(Overlay, name).__get__(ov))
     ov.paste_row = types.SimpleNamespace(remove=lambda _chip: None, set_visible=lambda _on: None)
     buffer.set_text("Two lines\nof typing. ")
     assert not Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, Gdk.ModifierType.SHIFT_MASK)
@@ -17513,7 +17570,7 @@ def _check_answer_while_busy():
             first, second = _save_paste(b"\x89PNG one"), _save_paste(b"\x89PNG two")
             assert os.path.dirname(first) == os.path.join(runtime, "rook-paste")
             assert os.stat(first).st_mode & 0o777 == 0o600, oct(os.stat(first).st_mode)
-            ov.pasted = [{"path": None, "chip": None}, {"path": None, "chip": None}]
+            ov.pasted = [{"path": None, "chip": None, "timer": None}, {"path": None, "chip": None, "timer": None}]
             Overlay._attach(ov, ov.pasted[0], first, None)
             Overlay._attach(ov, ov.pasted[1], second, None)
             Overlay._unpaste(ov, first)
@@ -17526,7 +17583,7 @@ def _check_answer_while_busy():
             # both images in paste order, though the second was saved first. A second Enter sends nothing more, and
             # an image whose save fails leaves the message without it.
             third, fourth = _save_paste(b"\x89PNG three"), _save_paste(b"\x89PNG four")
-            early, late, lost = {"path": None, "chip": None}, {"path": None, "chip": None}, {"path": None, "chip": None}
+            early, late, lost = ({"path": None, "chip": None, "timer": None} for _ in range(3))
             ov.pasted, sent_before = [early, late, lost], len(closed)
             buffer.set_text("With two images.")
             assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0) and buffer.props.text == "" and not ov.pasted
@@ -17538,6 +17595,36 @@ def _check_answer_while_busy():
             assert [e for e in closed[sent_before:] if e["event"] == "typed"] == [
                 {"event": "typed", "text": "With two images.", "images": [third, fourth]}], closed[sent_before:]
             assert not ov.outbox, ov.outbox
+            # A message never waits behind one whose image hangs. The hung one comes back to the box after its wait,
+            # its words before what is typed there now and its saved image as a chip, and is not sent. Rook hears
+            # only that it happened. A save done before its wait ends goes once, and a late save is let go.
+            kept_png, quick_png, late_png = (_save_paste(b"\x89PNG " + n) for n in (b"kept", b"quick", b"late"))
+            kept_slot, hung, quick = ({"path": None, "chip": None, "timer": None} for _ in range(3))
+            ov.pasted, sent_before = [kept_slot, hung], len(closed)
+            Overlay._attach(ov, kept_slot, kept_png, "texture")
+            buffer.set_text("Held for its image.")
+            assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0)
+            buffer.set_text("Behind it.")
+            assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0)
+            assert closed[sent_before:] == [{"event": "typed", "text": "Behind it."}], closed[sent_before:]
+            buffer.set_text("Typed since.")
+            assert Overlay._paste_stuck(ov, hung) is False
+            assert buffer.props.text == "Held for its image.\nTyped since.", buffer.props.text
+            assert ov.pasted == [kept_slot] and kept_slot["chip"] is not None and not ov.outbox, ov.pasted
+            assert closed[sent_before + 1:] == [{"event": "paste_stuck", "sent": True}], closed[sent_before:]
+            Overlay._attach(ov, hung, late_png, None)
+            assert not os.path.exists(late_png) and ov.pasted == [kept_slot] and len(closed) == sent_before + 2
+            Overlay._unpaste(ov, kept_png)
+            buffer.set_text("Saved in time.")
+            ov.pasted = [quick]
+            Overlay._paste_wait(ov, quick)
+            waited = quick["timer"]
+            assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0)
+            Overlay._attach(ov, quick, quick_png, None)
+            assert quick["timer"] is None and GLib.MainContext.default().find_source_by_id(waited) is None
+            assert closed[sent_before + 2:] == [{"event": "typed", "text": "Saved in time.", "images": [quick_png]}], \
+                closed[sent_before:]
+            buffer.set_text("")
             # The folder is reached only by its descriptor: a link inside it is removed, never followed, and a folder
             # that is a link, or no runtime folder at all, takes no image and removes nothing.
             outside = os.path.join(runtime, "outside")

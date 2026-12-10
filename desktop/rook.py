@@ -3666,6 +3666,15 @@ class Companion:
         self.inbox.put_nowait(("status", relay.settings.render(f"A phone just paired with you. Tell {OWNER} in a few "
                                                                "words, such as \"Your phone's in.\"")))
 
+    def paste_stuck(self, sent):
+        """An image pasted in the typing box hung while it was read or saved. Rook hears what happened, and judges
+        whether to tell the owner. The note holds none of the message."""
+        self.log("paste_stuck", sent=sent)
+        self.inbox.put_nowait(("status", relay.settings.render(
+            f"An image {OWNER} pasted in the typing box hung while it was saved, and was let go. "
+            + (f"The message {OWNER} sent with it did not reach you. Its words and other images are back in the box."
+               if sent else "It was not sent yet, so nothing else changed."))))
+
     def show(self, state, **fields):
         for key in ("caption",) + (("details", "spoken") if state in ("result", "speaking") else ()):
             if isinstance(fields.get(key), str):  # Only the reply's own text: a voice's sense spelling never shows.
@@ -9165,6 +9174,8 @@ class Companion:
                         self.pin_answer(message.get("answer"), message.get("newest"))
                     case "typed":
                         self.typed(message.get("text"), self.pasted(message.get("images")))
+                    case "paste_stuck":
+                        self.paste_stuck(message.get("sent") is True)
                     case "permission":
                         self.answer_permission(message.get("allow", False), message.get("answers"), message.get("card"))
                     case "shown" | "show_error" as event:

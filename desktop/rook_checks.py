@@ -6177,6 +6177,15 @@ def check_speech():
         assert "secret" not in err.getvalue() and "bytes" in err.getvalue(), err.getvalue()
         for reads in (Companion.read_overlay, Companion.read_mac_helper):
             assert "private=True" in inspect.getsource(reads), reads.__name__
+        # A pasted image that hung reaches Rook as an unprompted note it judges, with none of the message in it.
+        logged, log_was, notes = [], c.log, asyncio.Queue()
+        c.log, c.inbox = lambda event, **fields: logged.append((event, fields)), notes
+        Companion.paste_stuck(c, True)
+        (kind, note), = [notes.get_nowait() for _ in range(notes.qsize())]
+        assert kind == "status" and "did not reach you" in note and logged == [("paste_stuck", {"sent": True})], note
+        assert 'case "paste_stuck"' in inspect.getsource(Companion.read_overlay)
+        c.log = log_was
+        del c.inbox
         # A restart grant refuses a typed message as it refuses the talk key, and its words go back to the box. From
         # Enter on a typed message is a turn, so no restart, ask or delivery starts beside it; a grant that came anyway
         # before the send refuses it too.
