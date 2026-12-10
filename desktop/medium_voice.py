@@ -12,6 +12,7 @@ It answers on loopback with the same HTTP interface as the remote medium voice s
   python medium_voice.py --download  fetch the pinned model and exit (the installer runs this)
 """
 
+import contextlib
 import gc
 import json
 import multiprocessing as mp
@@ -53,6 +54,58 @@ CHUNK_SECONDS = 0.32  # 4 codec steps per chunk, as on the remote server.
 MAX_TEXT = 2000
 TEMPERATURE = {"default": 0.9, "min": 0.5, "max": 1.2}  # The same limits as the remote server.
 CLIP_FADE_MS = 30
+# Cap MLX's reusable Metal buffer pool on Mac so buffers stay warm between sentences without growing unbounded.
+MLX_CACHE_LIMIT_BYTES = 256 * 1024 * 1024
+
+
+def _configure_mlx_cache():
+    """Set a bounded MLX Metal cache limit so buffers reuse cleanly across /tts calls."""
+    try:
+        import mlx.core as mx
+    except ImportError:
+        return
+    setter = getattr(mx, "set_cache_limit", None) or getattr(getattr(mx, "metal", None), "set_cache_limit", None)
+    if callable(setter):
+        setter(MLX_CACHE_LIMIT_BYTES)
+
+
+@contextlib.contextmanager
+def _keep_metal_cache():
+    """Suppress mlx-audio's per-request mx.clear_cache() during /tts while keeping unload() able to clear cache."""
+    try:
+        import mlx.core as mx
+    except ImportError:
+        yield
+        return
+    clear = getattr(mx, "clear_cache", None)
+    if not callable(clear):
+        yield
+        return
+    mx.clear_cache = lambda: None
+    try:
+        yield
+    finally:
+        mx.clear_cache = clear
+
+
+def _cache_speaker_embeddings(model, refs):
+    """Cache extract_speaker_embedding() per loaded reference clip; mlx-audio 0.6.8 skips caching it on /tts."""
+    extract = getattr(model, "extract_speaker_embedding", None)
+    if not callable(extract):
+        return
+    cache = {}
+
+    def cached(audio, sr=SAMPLE_RATE):
+        key = (id(audio), sr)
+        entry = cache.get(key)
+        if entry is not None and entry[0] is audio:
+            return entry[1]
+        embed = extract(audio, sr)
+        if any(ref is audio for ref in refs.values()):
+            cache[key] = (audio, embed)
+        return embed
+
+    model.extract_speaker_embedding = cached
 
 
 def max_audio_seconds(text):
@@ -101,14 +154,16 @@ class Engine:
     def load(self, voice=None):
         if self.model is not None:
             return
+        refs = {}
         if MAC:
             from mlx_audio.tts.utils import load_model
+            _configure_mlx_cache()
             model = load_model(model_path())
+            _cache_speaker_embeddings(model, refs)
         else:
             model = load_ggml()
         if not isinstance(voice, str) or voice not in VOICES:
             voice = DEFAULT_VOICE
-        refs = {}
         for _ in self.speak({"text": "Ready.", "voice": voice, "language": "English", "temperature": 0.9},
                             model, refs):
             pass
@@ -152,10 +207,11 @@ class Engine:
                 ref_codes=ref.ref_codes, ref_text=REF_TEXTS[voice], temperature=req["temperature"],
                 codec_chunk_sec=CHUNK_SECONDS))
             return
-        yield from bounded(result.audio for result in model.generate(
-            text=req["text"], ref_audio=refs[voice], ref_text=REF_TEXTS[voice],
-            lang_code=req["language"].lower(), temperature=req["temperature"],
-            stream=True, streaming_interval=CHUNK_SECONDS))
+        with _keep_metal_cache():
+            yield from bounded(result.audio for result in model.generate(
+                text=req["text"], ref_audio=refs[voice], ref_text=REF_TEXTS[voice],
+                lang_code=req["language"].lower(), temperature=req["temperature"],
+                stream=True, streaming_interval=CHUNK_SECONDS))
 
 
 def child(conn, cancel, voice):
@@ -320,12 +376,25 @@ def check_load():
 
     other = next(name for name in VOICES if name != DEFAULT_VOICE)
     audio = np.array([0.25, -0.25], dtype=np.float32)
+    other_audio = np.array([0.5, -0.5], dtype=np.float32)
+    clear_calls = []
+    cache_limits = []
+    fake_mx = SimpleNamespace(clear_cache=lambda: clear_calls.append("clear"),
+                              set_cache_limit=lambda n: cache_limits.append(n))
+    spk_extract = Mock(side_effect=lambda ref, sr=SAMPLE_RATE: ("spk", id(ref), sr))
     model = Mock(sample_rate=SAMPLE_RATE)
-    model.generate.side_effect = lambda **_kw: iter([SimpleNamespace(audio=audio)])
+
+    def fake_generate(**kw):
+        model.extract_speaker_embedding(kw["ref_audio"])
+        yield SimpleNamespace(audio=audio)
+        fake_mx.clear_cache()
+
+    model.generate.side_effect = fake_generate
     model.stream.side_effect = lambda **_kw: iter([(audio, None)])
     model.extract_voice_ref.return_value = SimpleNamespace(ref_spk_emb="embedding", ref_codes="codes")
-    mlx_ref = Mock(return_value=audio)
-    imports = {"mlx_audio.tts.utils": SimpleNamespace(load_model=Mock(return_value=model)),
+    mlx_ref = Mock(side_effect=lambda path, **_kw: other_audio if other in path else audio)
+    imports = {"mlx": SimpleNamespace(core=fake_mx), "mlx.core": fake_mx,
+               "mlx_audio.tts.utils": SimpleNamespace(load_model=Mock(return_value=model)),
                "mlx_audio.utils": SimpleNamespace(load_audio=mlx_ref)}
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -343,7 +412,11 @@ def check_load():
     try:
         for mac in (True, False):
             model.reset_mock()
+            model.extract_speaker_embedding = spk_extract
+            spk_extract.reset_mock()
             mlx_ref.reset_mock()
+            clear_calls.clear()
+            cache_limits.clear()
             engine = Engine()
             with patch.dict(globals(), MAC=mac, ENGINE=engine), patch.dict(sys.modules, imports), \
                     patch(__name__ + ".load_ggml", return_value=model), patch(__name__ + ".model_path"):
@@ -352,6 +425,9 @@ def check_load():
                 ref_loader, synthesis = (mlx_ref, model.generate) if mac else (model.extract_voice_ref, model.stream)
                 assert ref_loader.call_count == synthesis.call_count == 1
                 assert synthesis.call_args.kwargs["text"] == "Ready."
+                if mac:
+                    assert spk_extract.call_count == 1 and cache_limits == [MLX_CACHE_LIMIT_BYTES]
+                    assert clear_calls == []
                 health = json.loads(request("GET", "/health")[1])
                 assert health["loaded"] is True and health["voices"] == sorted(VOICES)
                 status, wav = request("POST", "/tts", {"voice": DEFAULT_VOICE, "text": "Hello."})
@@ -360,7 +436,13 @@ def check_load():
                 assert synthesis.call_args.kwargs["text"] == "Hello."
                 assert request("POST", "/tts", {"voice": DEFAULT_VOICE, "text": "Again."})[0] == 200
                 assert ref_loader.call_count == 2
+                if mac:
+                    assert spk_extract.call_count == 2, spk_extract.call_count  # Cached on repeat /tts.
+                    assert clear_calls == [], clear_calls  # Suppressed during /tts.
+                    assert request("POST", "/unload")[0] == 200
+                    assert clear_calls == ["clear"], clear_calls  # Restored for /unload.
                 for body in (None, {"voice": "retired"}):
+                    model.extract_speaker_embedding = spk_extract
                     fresh = Engine()
                     with patch.dict(globals(), ENGINE=fresh):
                         assert request("POST", "/load", body)[0] == 200 and list(fresh.refs) == [DEFAULT_VOICE]
