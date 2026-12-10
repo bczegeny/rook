@@ -797,15 +797,25 @@ class Server:
         """Bind to 127.0.0.1, and the LAN address when given, and start accepting HTTP/1.1 connections."""
         self._loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
-        hosts = ["127.0.0.1"]
+        hosts: list[str] = ["127.0.0.1"]
         if self.lan and not self.lan_port:  # On the same port, 0.0.0.0 holds loopback too: two binds would clash.
-            hosts = [self.lan] if self.lan == "0.0.0.0" else [*hosts, self.lan]
-        self._server = await asyncio.start_server(
-            self._handle_connection,
-            host=hosts,
-            port=self.requested_port,
-            reuse_address=True,
-        )
+            hosts = ["0.0.0.0", "::"] if self.lan == "0.0.0.0" else [*hosts, self.lan]
+        try:
+            self._server = await asyncio.start_server(
+                self._handle_connection,
+                host=hosts,
+                port=self.requested_port,
+                reuse_address=True,
+            )
+        except OSError:
+            if "::" not in hosts:
+                raise
+            self._server = await asyncio.start_server(
+                self._handle_connection,
+                host=["0.0.0.0"],
+                port=self.requested_port,
+                reuse_address=True,
+            )
         if self.lan and self.lan_port:
             try:
                 self._lan_server = await asyncio.start_server(
@@ -817,13 +827,25 @@ class Server:
                 raise
         if self.ssl_context is not None and self.tls_port is not None:
             tls_bind = self.lan or "0.0.0.0"
-            self._tls_server = await asyncio.start_server(
-                self._handle_connection,
-                host=tls_bind,
-                port=self.tls_port,
-                reuse_address=True,
-                ssl=self.ssl_context,
-            )
+            tls_hosts: list[str] | str = ["0.0.0.0", "::"] if tls_bind == "0.0.0.0" else tls_bind
+            try:
+                self._tls_server = await asyncio.start_server(
+                    self._handle_connection,
+                    host=tls_hosts,
+                    port=self.tls_port,
+                    reuse_address=True,
+                    ssl=self.ssl_context,
+                )
+            except OSError:
+                if not isinstance(tls_hosts, list) or "::" not in tls_hosts:
+                    raise
+                self._tls_server = await asyncio.start_server(
+                    self._handle_connection,
+                    host="0.0.0.0",
+                    port=self.tls_port,
+                    reuse_address=True,
+                    ssl=self.ssl_context,
+                )
             if self._tls_server.sockets:
                 self.tls_port = self._tls_server.sockets[0].getsockname()[1]
         sockets = self._server.sockets
@@ -878,9 +900,17 @@ class Server:
     def _lan_host(self, local: tuple[Any, ...]) -> str | None:
         """The one Host a connection to this local address may name: over the LAN, the address and port it came to,
         or the address alone on port 80, as a browser sends it. None for loopback, or with no LAN listener."""
-        if not (self.lan and len(local) >= 2 and local[0] != "127.0.0.1"):
+        if not (self.lan and len(local) >= 2):
             return None
-        return local[0] if local[1] == 80 else f"{local[0]}:{local[1]}"
+        addr = str(local[0])
+        if addr.startswith("::ffff:"):
+            addr = addr[len("::ffff:") :]
+        if addr in ("127.0.0.1", "::1"):
+            return None
+        if ":" in addr:
+            clean = addr.split("%", 1)[0]
+            return f"[{clean}]" if local[1] in (80, 443) else f"[{clean}]:{local[1]}"
+        return addr if local[1] == 80 else f"{addr}:{local[1]}"
 
     def _expected_origin(self, host: str, lan: bool = False, tls: bool = False) -> str:
         if tls:

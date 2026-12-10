@@ -768,9 +768,21 @@ function pieceEnded() {
   voice.cur ^= 1;
   pumpSpeech();
   if (!voice.playing) {
-    // Speech may still be on its way; the sphere settles after a short pause with nothing to play.
+    // Speech may still be on its way; the sphere settles after a short pause with nothing to play,
+    // and we release finished <audio> sources so iOS drops the stale Now Playing lock-screen widget.
     clearTimeout(voice.quiet);
-    voice.quiet = setTimeout(() => { if (!voice.playing) speaking(false); }, 700);
+    voice.quiet = setTimeout(() => {
+      if (voice.playing) return;
+      speaking(false);
+      if (!voice.queue || voice.queue.pieces.size === 0) {
+        for (const el of voice.els) {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+          delete el.dataset.piece;
+        }
+      }
+    }, 700);
   }
 }
 
@@ -1708,10 +1720,30 @@ function start() {
   $("work-open").addEventListener("click", openWork);
   $("work-close").addEventListener("click", () => history.back());
   window.addEventListener("popstate", () => { if (!$("work").hidden) closeWork(); });
-  window.addEventListener("online", () => { renderLink(); if (!app.connected) attach(); });
+  function reconnectOnWake() {
+    app.backoff = 1000;
+    renderLink();
+    // On iOS lock/wake, EventSource often stays stuck in CONNECTING or on a half-open dead socket: re-attach cleanly.
+    if (!app.connected || !app.stream || app.stream.readyState !== EventSource.OPEN) {
+      attach();
+    }
+  }
+  window.addEventListener("online", reconnectOnWake);
   window.addEventListener("offline", renderLink);
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted || !app.connected) reconnectOnWake();
+  });
+  let wasHidden = document.hidden;
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && app.stream?.readyState === EventSource.CLOSED) attach();
+    if (document.visibilityState === "visible") {
+      if (wasHidden || !app.connected || !app.stream || app.stream.readyState !== EventSource.OPEN) {
+        app.backoff = 1000;
+        attach();
+      }
+      wasHidden = false;
+    } else {
+      wasHidden = true;
+    }
   });
 
   for (const msg of app.outbox) {

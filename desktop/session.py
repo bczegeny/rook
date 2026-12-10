@@ -376,16 +376,39 @@ class PhoneSession:
                 self._turn_speech[turn] = data["id"]
                 if self.latest_turn_info.get("turn") == turn:
                     self.latest_turn_info["speech_id"] = data["id"]
-            elif kind in ("answer", "reply", "done") and turn:
-                text = (data.get("spoken") or data.get("text") or "").strip()
-                if text:
-                    self._turn_text[turn] = text
+            elif kind == "request" and data.get("state") == "answered" and turn:
+                raw_answer = (data.get("answer") or data.get("spoken") or data.get("text") or "").strip()
+                if raw_answer:
+                    spoken = raw_answer.split("\n\n", 1)[0].strip() or raw_answer
+                    self._turn_text[turn] = spoken
                     if len(self._turn_text) > 32:
                         self._turn_text.pop(next(iter(self._turn_text)))
                     self.latest_turn_info = {
                         "turn": turn,
-                        "preview": text[:240],
+                        "preview": spoken[:240],
                         "speech_id": self._turn_speech.get(turn),
+                    }
+                    self._maybe_send_web_push()
+            elif kind in ("answer", "reply", "done") and turn:
+                text = (data.get("spoken") or data.get("answer") or data.get("text") or "").strip()
+                if text:
+                    spoken = text.split("\n\n", 1)[0].strip() or text
+                    self._turn_text[turn] = spoken
+                    if len(self._turn_text) > 32:
+                        self._turn_text.pop(next(iter(self._turn_text)))
+                    self.latest_turn_info = {
+                        "turn": turn,
+                        "preview": spoken[:240],
+                        "speech_id": self._turn_speech.get(turn),
+                    }
+                    self._maybe_send_web_push()
+            elif kind == "notice":
+                text = (data.get("text") or data.get("summary") or "").strip()
+                if text:
+                    self.latest_turn_info = {
+                        "turn": turn or self.latest_turn_info.get("turn"),
+                        "preview": text[:240],
+                        "speech_id": self._turn_speech.get(turn) if turn else None,
                     }
                     self._maybe_send_web_push()
         if self.subscribers:
