@@ -12304,37 +12304,66 @@ def check_journal():
                                           "needs you. It is idle now.\n\nDetails.")
         assert spoken and "The orchestrator merged its branch." in " ".join(spoken), said
         assert reported == ["orch"], reported
-        # Its speech never plays to its end, such as a stop: the news stays and comes back as a turn of its own.
-        await watch_turn("cut", "The cut thread merged. Nothing needs you.\n\nDetails.", hear=False)
-        await voice(c, end=False)
+        async def start_partial(first):
+            await voice(c, end=False)
+            item, wall, _ = c.speech_started
+            c.speech_length = (item, len(c.voice_texts[item]))
+            c.speech_started = (item, wall, time.monotonic() - len(first) - 2)
+
+        # A later batch carries the original playback record through a second cut and an explicit stop.
+        first = "The cut thread merged."
+        original = first + " The tests ran. The report is ready.\n\nDetails."
+        await watch_turn("cut", original, hear=False, steps=(result(c, original),))
+        await start_partial(first)
         c.stop_voice()
         c.playing.clear()  # The stand-in voice says nothing more once stopped.
-        assert "cut" not in reported and [entry[1][1] for entry in c.inbox.entries()] == [
-            "The thread \"cut\" on oak finished: it merged."], c.inbox.entries()
-        assert await watch_turn("cut", "The cut thread merged.\n\nDetails.", queue=False) and reported[-1] == "cut"
-        # He presses the talk key while it speaks, and asks something: as with the stop word, its news counts as told,
-        # and the decision it names still waits in the mailbox, never marked asked.
+        (arrived, item), = c.inbox.entries()
+        key = (arrived, *item[:2])
+        assert c.cut_note["entries"] == [key] and c.cut_news_notes[key]["heard"] == first
+        c.inbox.put_nowait(("status", "The mailbox finished its refresh."))
+        next_first = "The report is ready now."
+        second = next_first + " One check is active. The notes are open.\n\nDetails."
+        await watch_turn("cut", second, hear=False, queue=False, steps=(result(c, second),))
+        assert c.turn_source == "batch" and c.cut_news_notes[key]["heard"] == first
+        assert 'heard: "The cut thread merged."' in sent[-1] and '"The tests ran."' in sent[-1], sent[-1]
+        assert 'did not hear: "The report is ready."' in sent[-1] and "answer PASS" in sent[-1], sent[-1]
+        await start_partial(next_first)
+        c.stop_voice()
+        c.playing.clear()
+        assert c.cut_news_notes[key]["heard"] == f"{first} {next_first}"
+        assert await c.submit("stop", source="spoken") == "stopped"
+        assert reported[-1] == "cut" and c.inbox.empty() and not c.cut_news_notes and c.cut_note is None
+        # The owner asks a question over the news. The follow-up carries what was missed and settles it when heard.
         waiting = mailbox.observe("decision", "Thread t-key: Ship the key branch?", machine="oak", thread="t-key")
         c.inbox.put_nowait(("watch", "The thread \"key\" on oak finished: it merged.", time.time(),
                             lambda: reported.append("key"),
                             {"machine": "oak", "thread": "t-key", "item": waiting["id"]}))
-        await watch_turn("key", "The key thread merged. Should it ship?\n\nDetails.", hear=False, queue=False)
-        await voice(c, end=False)
+        first = "The key thread merged."
+        original = first + " The checks passed. Should it ship?\n\nDetails."
+        await watch_turn("key", original, hear=False, queue=False, steps=(result(c, original),))
+        await start_partial(first)
         await talk(c, "What else came in?")
         c.playing.clear()  # The stand-in voice says nothing more once stopped.
-        assert reported[-1] == "key" and c.inbox.empty() and not c.inbox.kept, (reported, c.inbox.entries())
+        assert 'heard: "The key thread merged."' in sent[-1], sent[-1]
+        assert 'did not hear: "Should it ship?"' in sent[-1] and "only the part" in sent[-1], sent[-1]
+        assert "key" not in reported and c.inbox.empty() and c.cut_news_notes, (reported, c.inbox.entries())
         item = mailbox.get(waiting["id"])
         assert item["state"] == "open" and not item["asked_at"], item
         await agent(c, result(c, "Nothing else.\n\nDetails."))
         await voice(c)
+        assert reported.count("key") == 1 and c.inbox.empty() and not c.inbox.kept and not c.cut_news_notes
 
-        async def unsettled(name, words="What else came in?", cancelled=False):
+        async def unsettled(name, words="What else came in?", cancelled=False, takes_cut=False):
             """After a press that heard none of the answer: its news waits in the queue, and is told when it plays."""
             await talk(c, words, cancelled)
             c.playing.clear()  # The stand-in voice says nothing more once stopped.
+            assert name not in reported
             if words:
                 await agent(c, result(c, "Nothing else.\n\nDetails."))
                 await voice(c)
+            if takes_cut:
+                assert reported[-1] == name and c.inbox.empty(), (reported, c.inbox.entries())
+                return
             assert name not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
             assert await watch_turn(name, f"The {name} thread merged.\n\nDetails.", queue=False)
             assert reported[-1] == name and c.inbox.empty(), (reported, c.inbox.entries())
@@ -12354,7 +12383,7 @@ def check_journal():
         c.playing.clear()
         c._speak_timer_line("The tea timer is done.")
         await voice(c, end=False)
-        await unsettled("stale")
+        await unsettled("stale", takes_cut=True)
         # A cancelled press, a typing chord on a Mac, over the answer: nothing is said, so its news comes back.
         await watch_turn("chord", "The chord thread merged.\n\nDetails.", hear=False)
         await voice(c, end=False)
@@ -12375,10 +12404,14 @@ def check_journal():
         c._speak_timer_line("The tea timer is done.")
         await voice(c, end=False)
         await unsettled("hush-stale", "")
-        # The answer starts, then its playback fails. A later press with words, while nothing plays, settles nothing.
+        # One piece fails. Hearing the last piece still leaves the news queued with the playback record.
         await watch_turn("failed", "The failed thread merged.\n\nDetails.", hear=False)
+        c.say("The report is open.")
         await voice(c, error="The audio device went away.")
+        await voice(c)
         assert not c.playing and not c.voice_texts, (c.playing, c.voice_texts)
+        (arrived, item), = c.inbox.entries()
+        assert c.cut_news_notes[(arrived, *item[:2])]["heard"] == "The report is open."
         await unsettled("failed")
         # After a cut gave the news back, the microphone line speaks through say() for the same turn. Its sound does
         # not mark that cut stamp, so a press over it settles nothing.
@@ -12393,7 +12426,7 @@ def check_journal():
             globals()["look_up_input"] = looked
         assert len(c.voice_texts) == 1, c.voice_texts  # The press stopped the voice: only the microphone line waits.
         await voice(c, end=False)
-        await unsettled("mic")
+        await unsettled("mic", takes_cut=True)
         # The same with the armed debug replay, which says the last turn's speech again without a new turn.
         think, globals()["REPLAY_THINK_SECONDS"] = REPLAY_THINK_SECONDS, (0.01, 0.02)
         try:
@@ -12410,7 +12443,7 @@ def check_journal():
                     break
                 await asyncio.sleep(0.01)
             await voice(c, end=False)
-            await unsettled("replayed")
+            await unsettled("replayed", takes_cut=True)
         finally:
             globals()["REPLAY_THINK_SECONDS"] = think
         # The answer starts, its playback fails, and a timer line then plays: Rook speaks at the press, but nothing of
@@ -12647,8 +12680,7 @@ def check_journal():
         await agent(c, result(c, "The talk-said thread merged.\n\nDetails."))
         await voice(c)
         assert reported[-1] == "talk-said" and c.inbox.empty(), (reported, c.inbox.entries())
-        # Cut speech is told again, as designed. The answer's first line plays and is cut while the turn runs, then the
-        # answer ends while he talks: his next turn leaves the news in the queue, and it comes back as its own turn.
+        # The answer's first line is cut while the turn runs. The rest joins the playback record when the turn ends.
         await watch_turn("cut-said", "", hear=False, steps=(streamed("The cut-said thread merged."),))
         await voice(c, end=False)
         c.stop_voice()
@@ -12657,11 +12689,10 @@ def check_journal():
         await agent(c, result(c, "The cut-said thread merged. Nothing needs you.\n\nDetails."))
         c.capture_finished.set()
         await talk(c, "What else came in?")
-        assert "Your voice was cut off at " in sent[-1] and "went back to wait" in sent[-1], sent[-1]
+        assert "Your voice was cut off at " in sent[-1] and 'did not hear: "Nothing needs you."' in sent[-1], sent[-1]
+        assert "cut-said" not in reported and c.inbox.empty(), (reported, c.inbox.entries())
         await agent(c, result(c, "Nothing else.\n\nDetails."))
         await voice(c)
-        assert "cut-said" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
-        assert await watch_turn("cut-said", "The cut-said thread merged.\n\nDetails.", queue=False)
         assert reported[-1] == "cut-said" and c.inbox.empty(), (reported, c.inbox.entries())
         # He speaks while a thread's news turn still runs: his words join it, and the merged answer is his. The news
         # waits in the queue until his turn ends, then comes back as a turn of its own.

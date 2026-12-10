@@ -3025,6 +3025,7 @@ class Companion:
     speech_length = None  # (speech id, seconds): the real length of the piece that last reported one.
     spoken_from = 0  # Where the owner's pieces start in turn_spoken, once his words joined a run he did not start.
     cut_note = None  # What the owner heard of the answer at the last cut or failure, for the owner's next turn.
+    cut_news_notes = None  # Cut speech by (arrived, event, text), until that news is heard or settled.
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
     recording_released = None  # The event that ends the running key recording, for the stuck-recording watchdog.
     _mac_input_signature = None
@@ -4921,7 +4922,7 @@ class Companion:
         # and from the stamp of the run he joins, which may tell it now.
         noted, took_news = [], False
         if (self.cut_note and self.cut_note.get("entries") and source in ("spoken", "typed") and not self.dark
-                and not client and self.voice and self.voice.returncode is None):
+                and self.cut_note.get("take", True) and not client and self.voice and self.voice.returncode is None):
             # A message deliver_one holds mid-hand-over is not taken: it comes back through the queue.
             keys, head = set(self.cut_note["entries"]), self.deliver_head
             if head and not self.deliver_handing and (head[0], *head[1][:2]) in keys:
@@ -4945,6 +4946,9 @@ class Companion:
         if steer and source in ("spoken", "typed"):  # What the run said before these words is not their answer.
             self.spoken_from, self.turn_reply = len(self.turn_spoken), None
         self.finish_deferred(heard=False)
+        if not steer:
+            self.unheard(self.stamp)
+            self.stamp = None
         turn = turn or str(uuid4())
         inbox_ids = self.inbox.ids_for(inbox_entries) if inbox_entries else ()
         journal_ms = self.accept_request(turn, source, text, inbox_ids=inbox_ids, client=client)  # Durable first.
@@ -4989,8 +4993,6 @@ class Companion:
             self.turn_spoken, self.spoken_from, self.turn_reply = [], 0, None
             self.turn_thoughts = []
             self.reply_said = {}  # A new reply: a note holds the pieces of one reply only.
-            self.unheard(self.stamp)
-            self.stamp = None
         self.first_speech, self.stream_text, self.stream_prefix, self.stream_ended = None, None, None, None
         self.thought_buf, self.pending_thought, self.turn_answer_started = "", None, False
         self.block_text, self.answer_block = "", None
@@ -5068,7 +5070,12 @@ class Companion:
             self.silenced_at = None
         cut = self.cut_note if source in ("spoken", "typed") else None  # With its time: Rook judges what to say again.
         if cut:
-            now += "\n" + self.cut_lines({**cut, "taken": bool(noted)})
+            taken = any(tuple(entry[:3]) in cut.get("entries", ()) for entry in (*riding, *noted))
+            now += "\n" + self.cut_lines({**cut, "taken": taken})
+        if source in (*BATCHED, "batch", "back"):
+            now += self.cut_news_lines(inbox_entries, may_pass=True)
+        elif riding or noted:
+            now += self.cut_news_lines([tuple(entry[:3]) for entry in (*riding, *noted)], cut)
         if note:
             now += "\n" + note
         if self.missed_events and source in ("spoken", "typed"):
@@ -5372,9 +5379,10 @@ class Companion:
                 self.journal_write("clear_wait", None, None, None, list(completed))
                 # An answer with nothing to say aloud uses its own news up untold. Any other answer the owner does not
                 # hear to its end, such as one his own words cut off, gives its news back to be told again.
+                retry_cut_news = bool(message.get("is_error")) and not silent
                 quiet = bool(message.get("is_error")) or not answer or passed(spoken_lead(answer)) or silent
                 if self.latest_turn not in completed or self.latest_turn is None:
-                    self.settle_stamp(completed, False, quiet)
+                    self.settle_stamp(completed, False, quiet, retry_cut_news)
                     self.settle_request(completed, answer, message.get("is_error"), False)
                     continue
                 if self.stamp and self.stamp["turn"] in completed:  # A steer merged into its turn: the answer is theirs.
@@ -5388,10 +5396,10 @@ class Companion:
                         if event in BATCHED] if news else []
                     alone = bool(news) and not (self.matt_turn or self.stamp.get("along") or self.stamp.get("back")
                                                 or any(entry[1] not in BATCHED for entry in self.stamp.get("news", ())))
-                    self.settle_stamp(completed, False, quiet)  # The owner talks: the answer is not spoken now.
                     if (answer and not quiet and self.silenced_turn not in completed and not muted
                             and self.voice is not None and self.voice.returncode is None):
                         self.note_unplayed(spoken_lead(answer), news, entries, alone)  # His next turn says so.
+                    self.settle_stamp(completed, False, quiet, retry_cut_news)  # The owner talks: no speech now.
                     self.settle_request(completed, answer, message.get("is_error"), False)
                     self.finish_turn_timing(completed)
                     continue
@@ -5441,7 +5449,8 @@ class Companion:
                         and self.stamp and self.stamp["turn"] in completed and self.stamp.get("notices")):
                     self.notices_heard(self.stamp["notices"])
                 self.settle_stamp(completed, speaking and not no_voice,
-                                  quiet or no_voice or self.silenced_turn in completed)
+                                  quiet or no_voice or self.silenced_turn in completed,
+                                  retry_cut_news or (no_voice and speaking and not silent))
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and not no_voice)
                 self.finish_turn_timing(completed)
@@ -6805,6 +6814,9 @@ class Companion:
         self.log("speech", turn=self.latest_turn, volume=message.get("volume"), error=message.get("error"))
         if message.get("error"):
             print(f"Voice playback failed: {message['error']}", file=sys.stderr)
+            if (self.stamp and self.stamp.get("speech_failed") and self.latest_turn in self.stamp.get("turns", ())
+                    and self.voice_id is None):
+                self.unheard(self.stamp)
         # Speech queues in order, so the last id sent finishes last. Claude, or a replay, may still be working.
         if self.latest_turn not in self.pending_turns and self.replay_task is None:
             if heard:
@@ -6967,6 +6979,9 @@ class Companion:
                 self.reveal_scene(self.staged, fallback=True)
             if message.get("error"):  # Playback failed: what the owner heard of it counts for nothing.
                 self.take_cut_note("failed", message.get("id"))
+                if self.stamp and message.get("id") in self.stamp.get("said", ()) and any(
+                        entry[1] in BATCHED for entry in (*self.stamp.get("along", ()), *self.stamp.get("news", ()))):
+                    self.stamp["speech_failed"] = True
                 self.unmark(said=False)
             was_playing = message.get("id") in self.playing
             if was_playing:  # Playback of this item ended, finished or stopped.
@@ -8325,7 +8340,8 @@ class Companion:
         self.news_told(items, owed, given, back)  # Each kept row ends once he hears this turn, in heard_check.
         self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
                                                          for arrived, event, _, _ in items], back=True, brief=True)
-        return {"ok": True, "was": was, "brief": text + (f"\n\n{told}" if told else "")}
+        cuts = self.cut_news_lines([tuple(entry[:3]) for entry in given])
+        return {"ok": True, "was": was, "brief": text + (f"\n\n{told}" if told else "") + cuts}
 
     def save_timers(self):
         write_private(STATE / "timers.json", {"next_id": self.timer_next, "timers": self.timers})
@@ -9227,9 +9243,7 @@ class Companion:
             return
         limit_seconds = self.recording_seconds()
         speaking = bool(self.voice_id or self.voice_texts or self.playing)
-        # The owner talks over the answer of a turn that ended, after its sound began: as with the stop word, its news
-        # counts as told and its mailbox items still wait. Taken before stop_voice() clears it. A cancelled press gives
-        # the news back.
+        # Remember whether the owner began to hear this answer before stop_voice() clears the mark.
         heard = (self.stamp if speaking and self.stamp and self.stamp.get("turns") and self.stamp.get("began")
                  and self.latest_turn not in self.pending_turns else None)
         self.recording_released = released
@@ -9272,8 +9286,6 @@ class Companion:
                         self.show_resting()
                         return
                     if capture is not None:
-                        if heard is not None and self.stamp is heard:
-                            self.settle_cut()
                         self.transcribing_since = time.monotonic()
                         self.show("transcribing")
                         transcribe_began = time.monotonic()
@@ -9282,6 +9294,8 @@ class Companion:
                         await self.wait_tail_text()
                         recorded, capture = capture, None
                         result = await asyncio.to_thread(self.pipeline.stop_recording, recorded)
+                        if heard is not None and self.stamp is heard:
+                            self.settle_cut(keep_news=bool(result and result.text and not stop_intent(result.text)))
                         self.transcribing_since = None
                         transcribe_ms = round((time.monotonic() - transcribe_began) * 1000)
                 except BaseException:
@@ -10867,7 +10881,7 @@ class Companion:
                               "ids": told, "checkin": list(checkin), "work": list(work_ids), "along": list(along),
                               "news": list(news), "back": back}
 
-    def settle_stamp(self, completed, heard, quiet=False):
+    def settle_stamp(self, completed, heard, quiet=False, retry_cut_news=False):
         """The turn with the stamp ended. heard says whether its answer is speech the owner can hear: not an error, not
         PASS, not silenced or muted. Then the stamp waits for its speech to play to the end. quiet says the answer had
         nothing to say aloud, such as PASS, an error or no running voice, so its own news is used up untold."""
@@ -10876,7 +10890,7 @@ class Companion:
                 self.stamp["turns"] = set(completed)
                 self.heard_check()
             else:
-                self.unheard(self.stamp, quiet)
+                self.unheard(self.stamp, quiet, retry_cut_news)
                 self.stamp = None
 
     def notices_heard(self, ids):
@@ -10895,6 +10909,9 @@ class Companion:
         stamp = self.stamp
         if stamp and "turns" in stamp and self.voice_id is None and self.spoke_turn in stamp["turns"]:
             self.stamp = None
+            if stamp.get("speech_failed"):
+                self.unheard(stamp)
+                return
             if stamp.get("ask"):  # Any other turn: the agent marks the item it asked about.
                 self.loop.create_task(self.mail(mailbox.mark_asked, stamp["ask"]))
             if stamp.get("release"):
@@ -10911,16 +10928,21 @@ class Companion:
             # Told: the kept row and the watcher news of what went along, and of what the turn told itself, end.
             for arrived, event, text, extra in (*stamp.get("along", ()), *stamp.get("news", ())):
                 self.inbox.done(arrived, event, text)
+                self.forget_cut_news((arrived, event, text))
                 if event == "watch":
                     extra[1]()
-                if self.cut_note and (arrived, event, text) in self.cut_note.get("entries", ()):
-                    if self.cut_note.get("alone"):  # A news turn's answer alone, which this turn told: it goes.
-                        self.cut_note = None
-                    else:  # The owner's unheard answer stays: only this message leaves the note.
-                        left = [key for key in self.cut_note["entries"] if key != (arrived, event, text)]
-                        self.cut_note = {**self.cut_note, "entries": left, "news": self.cut_note.get("news") if left else None}
 
-    def unheard(self, stamp, quiet=False):
+    def forget_cut_news(self, key):
+        if self.cut_news_notes:
+            self.cut_news_notes.pop(key, None)
+        if self.cut_note and key in self.cut_note.get("entries", ()):
+            left = [entry for entry in self.cut_note["entries"] if entry != key]
+            if not left and self.cut_note.get("alone"):
+                self.cut_note = None
+            else:
+                self.cut_note = {**self.cut_note, "entries": left, "news": self.cut_note.get("news") if left else None}
+
+    def unheard(self, stamp, quiet=False, retry_cut_news=False):
         """The owner did not hear the turn that took this stamp's news along, to its end. That news goes back to the
         front of the queue, to be told the usual way. Every way a stamp ends without heard_check passing comes here:
         settle_stamp of a turn not heard (an error, PASS, silenced, muted, a dead voice), a new turn or a new stamp that
@@ -10929,12 +10951,17 @@ class Companion:
         an unprompted turn told itself goes back the same way, unless quiet: an answer with nothing to say aloud used it
         up untold, so it is not given again. An explicit stop or silence then settles it, in settle_cut."""
         morning_left = bool(stamp and (set(stamp.get("notices") or ()) & self.morning_ids))
+        retry = []
         if stamp and quiet:
             for arrived, event, text, extra in stamp.get("news", ()):
+                if retry_cut_news and (arrived, event, text) in (self.cut_news_notes or {}):
+                    retry.append((arrived, event, text, extra))
+                    continue
                 self.inbox.done(arrived, event, text)
+                self.forget_cut_news((arrived, event, text))
                 if event == "watch":
                     extra[1]()
-            stamp["news"] = []
+            stamp["news"] = retry
         if stamp and stamp.get("back") and not quiet:  # The end of dark or a hold is told again, with its news.
             stamp.setdefault("dark_before", self.dark_ended)  # So a stop that settles it can put dark_ended back.
             self.dark_ended = self.dark_ended or stamp["back"]
@@ -10953,16 +10980,21 @@ class Companion:
             stamp["back"] = None
             stamp["began"] = False  # Given back: what the owner heard of it never counts again.
         if stamp and (stamp.get("along") or stamp.get("news")):
-            again = [(arrived, (event, text, *extra)) for arrived, event, text, extra in (*stamp.get("along", ()),
-                                                                                          *stamp.get("news", ()))]
+            along = stamp.get("along", ())
+            entries = (*along, *stamp.get("news", ()))
+            self.remember_cut_news(stamp["turn"], entries)
+            again = [(arrived, (event, text, *extra)) for arrived, event, text, extra in entries]
             self.inbox.keep_again(again)  # A row its hand-over ended is kept again, so a restart gives it too.
-            self.inbox.requeue_first(again)
+            own = again[len(along):]
+            self.inbox.requeue_first(again[:len(along)] if retry else again)
+            if retry:  # A failed agent or voice must have time to recover before this news goes again.
+                self.loop.call_later(RETRY_SECONDS, self.inbox.requeue_first, own)
             self.log("along_unheard", turn=stamp["turn"], items=len(again))
             # What the turn told itself, as it went back: a stop that settles the cut takes these exact entries back.
-            stamp["gave_back"] = [*stamp.get("gave_back", ()), *again[len(stamp.get("along", ())):]]
+            stamp["gave_back"] = [*stamp.get("gave_back", ()), *own]
             stamp["along"], stamp["news"] = [], []
 
-    def settle_cut(self):
+    def settle_cut(self, keep_news=False):
         """The owner said stop, or silenced the voice, while only the speech of a turn that ended played: he chose not
         to hear it. Its notices count as heard, as before, and so what it told itself is settled with them in the same
         step, never split from them: the news, the startup report and the back turn its cut gave back leave the queue
@@ -10971,7 +11003,8 @@ class Companion:
         stamp = self.stamp
         if not (stamp and stamp.get("turns")):
             return
-        if gave := stamp.get("gave_back", ()):
+        if gave := [(arrived, item) for arrived, item in stamp.get("gave_back", ())
+                    if not (keep_news and item[0] in BATCHED)]:
             keys = {(arrived, item[0], item[1]) for arrived, item in gave}
             head = self.deliver_head
             if head and not self.deliver_handing and (head[0], head[1][0], head[1][1]) in keys:
@@ -10979,6 +11012,7 @@ class Companion:
             self.inbox.take_where(lambda entry: (entry[0], entry[1][0], entry[1][1]) in keys)
             for arrived, item in gave:
                 self.inbox.done(arrived, item[0], item[1])
+                self.forget_cut_news((arrived, item[0], item[1]))
                 if item[0] == "watch":
                     item[3]()
             self.log("cut_settled", turn=stamp["turn"], items=len(gave))
@@ -11029,6 +11063,7 @@ class Companion:
             if event == "watch":
                 extra[1]()
             self.inbox.done(arrived, event, text)
+            self.forget_cut_news((arrived, event, text))
         return kept
 
     def release_shows(self):
@@ -11198,6 +11233,7 @@ class Companion:
             answer, _ = delivery(event, **self.dark_states())
             if answer == "drop":  # A nudge is never held: the next quiet moment after dark brings it again.
                 self.inbox.done(arrived, event, text)
+                self.forget_cut_news((arrived, event, text))
                 continue
             if answer == "hold":  # Held until dark ends; a kept turn stays in its file meanwhile.
                 self.dark_held.append((arrived, item))
@@ -11430,6 +11466,7 @@ class Companion:
                         self.deliver_handing = True  # It is being filed: one owner at a time, so his turn leaves it.
                         if await self.expire_video_hold(arrived, event, text, extra, video_waited,
                                                         log_failure=not expire_fail_logged):
+                            self.forget_cut_news((arrived, event, text))
                             return False
                         self.deliver_handing = False
                         expire_fail_logged = True
@@ -11448,6 +11485,7 @@ class Companion:
                 self.deliver_handing = True
                 if blocked and event == "watch" and not await self.watcher.still_blocked(extra[2]):
                     self.log("watch_dropped", reason="answered", text=text[:200])
+                    self.forget_cut_news((arrived, event, text))
                     extra[1]()  # The wait ended meanwhile, so its news is dropped unheard. Read outside the turn lock.
                     return False
                 aborted = False
@@ -11511,7 +11549,7 @@ class Companion:
                                 return await self.hand_over(event, text, extra, note, away, arrived, listed)
                             except Exception as exc:  # One message that cannot be handed over must not end delivery.
                                 self.log("deliver_error", item=event, error=repr(exc))
-                                return False
+                                return (arrived, event, text) in (self.cut_news_notes or {})
                 if aborted == "held":
                     return "held"
                 if aborted == "done":
@@ -11543,6 +11581,13 @@ class Companion:
         for item, piece in dropped:
             piece[1] = self.split_piece(item, piece[0])
         self.cut_note = {"at": time.time(), "turn": self.latest_turn, "why": why, "said": self.reply_said}
+        stamp = self.stamp
+        if why == "cut" and stamp and self.latest_turn in stamp.get("turns", ()):
+            along, news = stamp.get("along", ()), stamp.get("news", ())
+            entries = [tuple(entry[:3]) for entry in (*along, *news) if entry[1] in BATCHED]
+            if entries:
+                alone = not (self.matt_turn or along or stamp.get("back") or any(entry[1] not in BATCHED for entry in news))
+                self.cut_note.update(entries=entries, news=self.cut_note["at"], alone=alone, take=bool(stamp.get("began")))
 
     def split_piece(self, item, text):
         """(heard, middle, unheard) of one answer piece now. A piece that is not playing was not heard. Inside the piece
@@ -11565,7 +11610,7 @@ class Companion:
         """The turn ended while the owner talked, so what its spoken answer had not queued yet never plays. The longest
         run of the reply's last pieces that starts the answer was queued, so only the words after it join the reply as
         a piece not heard. news is when the messages the answer carried went back to wait, or None, and entries their
-        (arrived, event, text): the owner's next turn takes them along with the note, unless speech was cut first.
+        (arrived, event, text): the owner's next turn takes them along with the note.
         alone says the answer was a news turn's alone, with no owner turn in it."""
         lead, texts = " ".join(lead.split()), [" ".join(piece[0].split()) for piece in self.reply_said.values()]
         rest = lead
@@ -11580,23 +11625,65 @@ class Companion:
         if rest:
             self.reply_said = {**self.reply_said, str(uuid4()): [rest, ("", "", rest)]}
         note = mine or {"at": time.time(), "turn": self.latest_turn, "why": "unplayed"}
-        # An answer that came while he talked sends its news along with his next turn. Speech cut first gives its news
-        # back to be told again, as it always did.
         self.cut_note = {**note, "said": self.reply_said, "news": news or note.get("news"),
-                         "entries": [] if mine else list(entries), "alone": alone and not mine}
+                         "entries": list(dict.fromkeys((*note.get("entries", ()), *entries))),
+                         "alone": alone if news else note.get("alone", False), "take": bool(entries) or note.get("take", True)}
 
-    def cut_lines(self, cut):
-        """The lines a note gives the owner's next turn: each answer piece's part, in spoken order. A piece that has not
-        ended is read as it stands now. The quoted speech passes as it is, never rendered."""
+    def cut_parts(self, said):
         parts = ([], [], [])
-        for item, (text, end) in cut["said"].items():
+        for item, (text, end) in said.items():
             for part, words in zip(parts, end or self.split_piece(item, text)):
                 if words:
                     part.append(words)
-        heard, middle, unheard = (" ".join(part) for part in parts)
+        return dict(zip(("heard", "middle", "unheard"), (" ".join(part) for part in parts)))
+
+    def remember_cut_news(self, turn, entries):
+        keys = [tuple(entry[:3]) for entry in entries if entry[1] in BATCHED]
+        if not keys:
+            return
+        cut = self.cut_note
+        if not cut or cut["turn"] != turn:
+            if turn != self.latest_turn or not self.reply_said:
+                return
+            cut = {"at": time.time(), "why": "unfinished", "said": self.reply_said}
+        said = self.reply_said if turn == self.latest_turn and self.reply_said else cut["said"]
+        current = {"at": cut["at"], "why": cut["why"], **self.cut_parts(said)}
+        if self.cut_news_notes is None:
+            self.cut_news_notes = {}
+        for key in keys:
+            before = self.cut_news_notes.get(key)
+            if before and before["at"] == current["at"]:
+                continue  # This cut went back again when the follow-up could not be sent.
+            heard = current["heard"]
+            if before and before["heard"] != heard:
+                heard = " ".join(filter(None, (before["heard"], heard)))
+            self.cut_news_notes[key] = {**current, "heard": heard}
+
+    def cut_news_lines(self, keys, cut=None, may_pass=False):
+        lines = []
+        for key in keys:
+            note = (self.cut_news_notes or {}).get(key)
+            if not note:
+                continue
+            if cut and cut["at"] == note["at"] and self.cut_parts(cut["said"])["heard"] == note["heard"]:
+                continue  # The spoken follow-up already has this playback record.
+            lines.append(f"Earlier speech from a turn that carried this message:\n{key[2]}\n{self.cut_lines(note)}")
+        if not lines:
+            return ""
+        rule = (f"Tell {OWNER} only the part of those messages {pn('he')} missed, if it still matters. "
+                f"Skip what {pn('he')} already heard.")
+        if may_pass:
+            rule += " If nothing in this turn needs to be said, answer PASS."
+        return "\n" + "\n\n".join([*lines, relay.settings.render(rule)])
+
+    def cut_lines(self, cut):
+        """Render a playback record. The quoted speech passes as it is."""
+        parts = self.cut_parts(cut["said"]) if "said" in cut else cut
+        heard, middle, unheard = (parts[key] for key in ("heard", "middle", "unheard"))
         render, at = relay.settings.render, relay.time_of_day(cut["at"], seconds=True)
         lines = [render({"cut": f"Your voice was cut off at {at}, partway through your answer.",
                          "failed": f"Your voice failed at {at}, partway through your answer.",
+                         "unfinished": f"Speech for that turn ended at {at} before the answer was delivered.",
                          "unplayed": f"Your answer came at {at} while {OWNER} was talking, so what it had not said yet "
                                      "did not play."}[cut["why"]])]
         if heard:
@@ -11608,10 +11695,11 @@ class Companion:
             lines.append(render(f"{OWNER_START} did not hear: ") + f'"{unheard}"')
         if cut.get("news") and cut.get("taken"):
             lines.append(render(f"That answer carried messages that waited. They count as told once {OWNER} hears "
-                                "this answer to its end."))
+                                f"this answer to its end. Tell {pn('him')} only the part {pn('he')} missed, if it still "
+                                f"matters. Skip what {pn('he')} already heard."))
         elif cut.get("news"):
             lines.append(f"That answer carried messages that waited. They went back to wait at "
-                         f"{relay.time_of_day(cut['news'], seconds=True)}.")
+                         f"{relay.time_of_day(cut['news'], seconds=True)}. Leave those messages for a later turn.")
         return "\n".join(lines)
 
     def cut_off(self):
@@ -11706,10 +11794,12 @@ class Companion:
                 continue
             if id(entry) in ended:
                 self.log("watch_dropped", reason="answered", text=text[:200])
+                self.forget_cut_news((arrived, event, text))
                 extra[1]()
             elif (event == "watch" and time.time() - extra[0] - away > WATCH_STALE_SECONDS
                   and not media.is_blocked_agent(event, text, extra)):
                 self.log("watch_dropped", reason="stale", text=text[:200])
+                self.forget_cut_news((arrived, event, text))
                 extra[1]()
             else:
                 items.append((arrived, event, text, extra))
@@ -11758,8 +11848,8 @@ class Companion:
                     f"needs {OWNER} first, then oldest first. Judge each against what happened since it came in, as "
                     "your instructions say, and " + (
                         f"tell {OWNER} first about each agent that needs {pn('him')} now. A fresh read confirmed "
-                        f"those threads are open, and {OWNER} has not heard these messages yet, so present them as "
-                        "new, not as reminders." if any(media.is_blocked_agent(event, text, extra) for _, event, text, extra
+                        f"those threads are open. Present messages as new when {OWNER} has not heard them."
+                        if any(media.is_blocked_agent(event, text, extra) for _, event, text, extra
                                                    in items) else "answer PASS when none still matters."))
         # The owed report rides as a note, outside this turn's row, so a cut of this turn cannot tell it twice. A startup
         # report in this turn carries every owed notice itself.
@@ -11835,12 +11925,14 @@ class Companion:
             # A blocked agent's news is never too old: the agent still waits, as the fresh read before this showed.
             if time.time() - queued - away > WATCH_STALE_SECONDS and not media.is_blocked_agent(event, text, extra):
                 self.log("watch_dropped", reason="stale", text=text[:200])
+                self.forget_cut_news((arrived, event, text))
                 delivered()
                 return False  # No turn was submitted, so no row may name the owner's last one.
             told, work_ids = await self.with_work(event, text, extra)
             if (stop := self.handing_over(event, read=work_ids is not None)) is not None:  # Dark, a hold or the owner.
                 return stop
-            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed)
+            await self.submit(told, relay.settings.render(LABELS[event]), source=event, note=note, listed=listed,
+                              inbox_entries=[(arrived, event, text)] if arrived is not None else ())
             # The outcome is marked as reported once the owner hears the answer to its end, so a restart before that, or
             # an answer he never hears, repeats it.
             ids = item_ids([(0, event, text, extra)])
