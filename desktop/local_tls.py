@@ -7,10 +7,12 @@ import datetime as dt
 import html
 import ipaddress
 import os
+import re
 import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -38,8 +40,26 @@ def _config_dir() -> Path:
 
 
 def local_hostname() -> str:
-    """Return a clean `<host>.local` name for LAN mDNS/Bonjour access."""
-    raw = (socket.gethostname() or "rook").strip().lower()
+    """Return a clean `<host>.local` name for LAN mDNS/Bonjour access.
+
+    On macOS, prefer `scutil --get LocalHostName` (the real Bonjour mDNS name) over `socket.gethostname()`,
+    which can differ from the advertised `.local` name.
+    """
+    raw = ""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["scutil", "--get", "LocalHostName"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                raw = proc.stdout.strip().lower()
+        except Exception:
+            pass
+    if not raw:
+        raw = (socket.gethostname() or "rook").strip().lower()
     if raw.endswith(".local"):
         return raw
     short = raw.split(".", 1)[0] or "rook"
@@ -47,14 +67,43 @@ def local_hostname() -> str:
     return f"{safe}.local"
 
 
-def detect_lan_ips() -> tuple[str, ...]:
-    """Discover non-loopback local IPv4 addresses without spawning external processes."""
+def _parse_ipv4_lines(text: str) -> set[str]:
+    """Extract non-loopback, non-link-local IPv4 addresses from `ifconfig` or `ip -4 addr` output."""
     found: set[str] = set()
+    for match in re.finditer(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b", text):
+        raw = match.group(1)
+        try:
+            addr = ipaddress.IPv4Address(raw)
+        except ValueError:
+            continue
+        if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+            continue
+        found.add(str(addr))
+    return found
+
+
+def detect_lan_ips() -> tuple[str, ...]:
+    """Discover all active non-loopback, non-link-local IPv4 addresses across all interfaces."""
+    found: set[str] = set()
+    # 1. Enumerate every active interface (catches both Wi-Fi and Ethernet simultaneously).
+    for cmd in (["ifconfig"], ["ip", "-4", "addr", "show"]):
+        exe = shutil.which(cmd[0])
+        if not exe:
+            continue
+        try:
+            proc = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, timeout=3)
+            if proc.returncode == 0 and proc.stdout:
+                found |= _parse_ipv4_lines(proc.stdout)
+                if found:
+                    break
+        except Exception:
+            pass
+    # 2. Fallback / supplement via default-route UDP probe and host address info.
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect(("192.0.2.1", 80))
             ip = sock.getsockname()[0]
-            if ip and not ip.startswith("127."):
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
                 found.add(ip)
     except OSError:
         pass
@@ -100,7 +149,8 @@ def _cert_needs_renewal(cert_path: Path, expected_sans: set[str]) -> bool:
         return True
     if expiry - dt.datetime.now(dt.timezone.utc) < dt.timedelta(days=RENEW_BEFORE_DAYS):
         return True
-    return any(san not in out for san in expected_sans)
+    out_lower = out.lower()
+    return any(san.lower() not in out_lower for san in expected_sans)
 
 
 def _write_mode_0600(path: Path, data: bytes) -> None:
