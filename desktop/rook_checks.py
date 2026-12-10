@@ -2301,7 +2301,7 @@ def check_agent():
                 read_calls.append(updated)
                 return real_read(path, updated=updated)
 
-            async def start_session(kind, game=None, log_rows=None, roster=None, extra=None):
+            async def start_session(kind, game=None, log_rows=None, roster=None, extra=None, live_setup=False):
                 launched, written, spawned = [], [], []
 
                 class FakeProc:
@@ -2310,12 +2310,21 @@ def check_agent():
 
                     def __init__(self):
                         self.stdout = asyncio.StreamReader()
-                        self.stdout.feed_eof()
+                        if not live_setup:
+                            self.stdout.feed_eof()
                         self.stdin = SimpleNamespace(write=self._write)
 
                     def _write(self, b):
                         msg = json.loads(b.decode())
                         written.append(msg)
+                        if live_setup:
+                            method = msg["method"]
+                            result = {"initialize": {}, "session/new": {"sessionId": "sid"},
+                                      "session/set_config_option": {},
+                                      "session/prompt": {"stopReason": "end_turn"}}[method]
+                            self.stdout.feed_data((json.dumps({"id": msg["id"], "result": result}) + "\n").encode())
+                            if method == "session/prompt":
+                                self.stdout.feed_eof()
                         if kind == "codex" and msg.get("method") == "turn/start" and c.harness.active_turn_id is None:
                             c.harness.active_turn_id = f"t-{msg['id']}"
 
@@ -2347,8 +2356,20 @@ def check_agent():
                 if roster:
                     c.roster = roster
                 c.__dict__.update(extra or {})
-                c.exit.set()
+                if live_setup:
+                    def result_health(*args):
+                        assert c.harness.setup_done
+                        c.exit.set()  # The fake agent closes after its successful setup result.
+
+                    c.result_health = result_health
+                else:
+                    c.exit.set()
                 await c.launch_agent()
+                if live_setup:
+                    await c.agent_reader
+                    assert len(launched) == 1 and c.agent_name == kind and c.fallback is None, log_rows
+                    assert c.harness.setup_done and not c.warming and c.agent.returncode is None
+                    return c, None, written
                 c.check_argv, c.check_env = launched[-1], spawned[-1].get("env") or {}
                 c.warming = False
                 if kind in ("claude", "pi"):
@@ -2700,6 +2721,7 @@ def check_agent():
                 stored = []
 
                 async def fake_store(name, *args, on_late=None):
+                    await asyncio.sleep(0)  # Let a reader scheduled before begin() run during the handoff read.
                     stored.append((name, args))
                     return "Watch the build thread." if name == "take_handoff" else True
 
@@ -2768,6 +2790,13 @@ def check_agent():
                         assert stored == [("take_handoff", ("grant-1",))], stored
                         assert setup.index("your last session wrote this handoff") < setup.index(
                             "Watch the build thread.") < setup.index("the replayed words"), setup[-600:]
+                    rows, stored[:] = [], []
+                    cold, _, wire = await start_session(
+                        "antigravity", log_rows=rows, live_setup=True,
+                        extra={"session_record": but(good, daily=True), "store_write_async": fake_store})
+                    assert stored == [("take_handoff", ("grant-1",))] and not cold.resuming
+                    assert "Watch the build thread." in turn_text("antigravity", wire)
+                    assert not any(event == "agent_read_failed" for event, _ in rows), rows
                     rows, stored[:] = [], []  # A crash leaves no record: cold, with no handoff read.
                     crash, _, _ = await start_session("claude", log_rows=rows, extra={"store_write_async": fake_store})
                     assert not crash.resuming and not stored and not [r for r in rows if r[0] == "agent_cold"]

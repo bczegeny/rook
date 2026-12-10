@@ -665,8 +665,8 @@ class Codex(Harness):
 
     def __init__(self, model=None, effort=None):
         super().__init__(model, effort)
-        self.process, self.heard = None, 0
         self.home = None
+        self.reset_connection()
 
     def signin_status(self, env=None):
         """codex login status: exit 0 is signed in; a failure that says "not logged in" is signed out; anything
@@ -721,14 +721,12 @@ class Codex(Harness):
         """Return the setup turn text. Codex loads MCP tool catalogs at thread start."""
         return adapt_setup(wow)
 
-    def begin(self, process, session, uuid, text):
-        """Start the app-server handshake and queue the setup turn until the ephemeral thread exists."""
+    def reset_connection(self, process=None, uuid=None):
         self.process, self.resume_id = process, None
-        self.run_id = secrets.token_hex(6)
         self.next_id = 0
         self.calls = {}  # rpc_id -> (kind, payload)
         self.thread_id = None
-        self.outbox = [(uuid, [{"type": "text", "text": text}], False)]
+        self.outbox = []
         self.queue = []  # Queued turns while a turn is active: [(uuid, input_items, steer)]
         self.active_turn = None  # uuid of the currently running turn
         self.active_turn_id = None  # Codex turnId once turn/start or turn/started arrives
@@ -757,6 +755,12 @@ class Codex(Harness):
         self.first_words = None
         self.setup_uuid, self.setup_done, self.stages = uuid, False, {}
         self.setup_problem = None
+
+    def begin(self, process, session, uuid, text):
+        """Start the app-server handshake and queue the setup turn until the ephemeral thread exists."""
+        self.reset_connection(process, uuid)
+        self.run_id = secrets.token_hex(6)
+        self.outbox.append((uuid, [{"type": "text", "text": text}], False))
         self.cwd = desk.process_cwd(getattr(process, "pid", None), getattr(self, "workspace", None))
         self.call("initialize", {
             "clientInfo": {"name": "rook", "title": "Rook", "version": "1"},
@@ -805,6 +809,8 @@ class Codex(Harness):
     async def read(self, messages):
         """Translate Codex app-server JSON-RPC messages into Rook's stream-json dicts."""
         process, waiting = self.process, None
+        if process is None:
+            return
         self._wake = asyncio.Event()
         stream_it = messages.__aiter__()
         try:

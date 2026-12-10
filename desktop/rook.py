@@ -4113,7 +4113,7 @@ class Companion:
                       f"{self.harness.name}, so this start leaves it out.", file=sys.stderr)
                 argv = self.harness.command(prompt, servers, self.session, ROOT / "plugin", T3_DENIED)
             self.agent_env = env  # A side fork (item 6) runs with the same environment.
-            self.agent = await asyncio.create_subprocess_exec(
+            agent = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
         except Exception as exc:
@@ -4128,33 +4128,41 @@ class Companion:
                 raise RuntimeError("Claude Code is not installed. Install it, sign in with claude auth login, and "
                                    "start Rook again.") from exc
             raise
-        self.take_baseline(fixed, carry=self.resuming)
-        self.agent_reader = self.loop.create_task(self.read_agent())
-        # The setup turn loads only the tools most sessions use. A cold start begins a new agent session, so the
-        # recent conversation comes along as text, after the handoff the agent wrote before a stop Rook foresaw. A
-        # warm start resumes the session, which holds both already.
-        replay = [] if self.resuming else recent_exchanges()
-        handoff = record and not self.resuming and await self.store_write_async("take_handoff", record.stop_id)
-        game = self.game and uv  # --wow
-        start = {"t3": T3_START if t3 else (), "wow": WOW_START if game else (),
-                 **{spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers() if spec["name"] in servers}}
-        later = ((["the render tools show_diagram and clear_scene"] if uv else [])
-                 + (["the other T3 tools"] if t3 else []) + (["the other wow game-data tools"] if game else []))
-        preload = "" if self.resuming else self.harness.preload()
-        setup = self.name_skills(self.harness.setup(start, later, self.game)) + preload
-        if self.resuming:
-            setup += render(RESUMED_SETUP)
-        if isinstance(handoff, str) and handoff:  # The agent's own words, passed as they are.
-            setup += render(HANDOFF_SETUP) + handoff
-        if replay:
-            setup += (f"\n\nYour recent conversation with {OWNER}, as text, oldest first, for continuity:\n\n"
-                      + "\n\n".join(replay) + "\n\nThen reply ready.")
-        elif preload or isinstance(handoff, str) and handoff:
-            setup += "\n\nThen reply ready."
-        self.warming = True
-        self.harness.begin(self.agent, self.session, str(uuid4()), setup)
+        try:
+            self.take_baseline(fixed, carry=self.resuming)
+            # A cold start takes the handoff and recent conversation. A resumed session already holds both.
+            replay = [] if self.resuming else recent_exchanges()
+            handoff = record and not self.resuming and await self.store_write_async("take_handoff", record.stop_id)
+            game = self.game and uv  # --wow
+            start = {"t3": T3_START if t3 else (), "wow": WOW_START if game else (),
+                     **{spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers() if spec["name"] in servers}}
+            later = ((["the render tools show_diagram and clear_scene"] if uv else [])
+                     + (["the other T3 tools"] if t3 else []) + (["the other wow game-data tools"] if game else []))
+            preload = "" if self.resuming else self.harness.preload()
+            setup = self.name_skills(self.harness.setup(start, later, self.game)) + preload
+            if self.resuming:
+                setup += render(RESUMED_SETUP)
+            if isinstance(handoff, str) and handoff:  # The agent's own words, passed as they are.
+                setup += render(HANDOFF_SETUP) + handoff
+            if replay:
+                setup += (f"\n\nYour recent conversation with {OWNER}, as text, oldest first, for continuity:\n\n"
+                          + "\n\n".join(replay) + "\n\nThen reply ready.")
+            elif preload or isinstance(handoff, str) and handoff:
+                setup += "\n\nThen reply ready."
+            self.warming = True
+            self.harness.begin(agent, self.session, str(uuid4()), setup)
+            self.agent = agent
+            self.agent_reader = self.loop.create_task(self.read_agent())
+        except BaseException:  # Setup can fail or be cancelled before the reader owns the process.
+            self.warming = False
+            with contextlib.suppress(ProcessLookupError):
+                agent.kill()
+            await agent.communicate()
+            if self.agent is agent:
+                self.agent = None
+            raise
         if self.agent_name != "claude" or self.fallback_names() or self.resuming:  # One deadline covers fallback or resume.
-            self.loop.create_task(self.setup_deadline(self.agent))
+            self.loop.create_task(self.setup_deadline(agent))
 
     def warm_or_cold(self, fixed):
         """B2b: set the harness up to resume its kept session, or to start afresh, and return the session record this

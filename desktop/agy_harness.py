@@ -555,7 +555,7 @@ class Antigravity(Harness):
 
     def __init__(self, model=None, effort=None):
         super().__init__(model, effort)
-        self.process, self.heard = None, 0
+        self.reset_connection()
 
     def refresh_skills(self):
         if self.rendered_skills:
@@ -628,8 +628,7 @@ class Antigravity(Harness):
         """The setup turn's text. agy has every tool of the session's servers from the start."""
         return antigravity_home.setup(wow)
 
-    def begin(self, process, session, uuid, text):
-        """Start the handshake, and queue the setup turn until the session exists."""
+    def reset_connection(self, process=None, uuid=None):
         self.process, self.session, self.resume_id = process, None, None
         self.next_id, self.calls, self.outbox, self.open, self.folded = 0, {}, [], [], []
         self.texting, self.answer, self.tools, self.asks, self.declined = False, "", set(), {}, None
@@ -656,6 +655,10 @@ class Antigravity(Harness):
         # How far the setup got, for one journal line: stage names and seconds, tool names, never the owner's words.
         self.began = self.heard = time.monotonic()
         self.setup_uuid, self.setup_done, self.stages, self.setup_tools = uuid, False, {}, []
+
+    def begin(self, process, session, uuid, text):
+        """Start the handshake, and queue the setup turn until the session exists."""
+        self.reset_connection(process, uuid)
         self.cwd = desk.process_cwd(getattr(process, "pid", None))
         self.call("initialize", INITIALIZE)
         self.outbox.append((uuid, [{"type": "text", "text": text}]))
@@ -868,6 +871,8 @@ class Antigravity(Harness):
         the process that begin() kept. When agy closes, or Rook stops and cancels this reader, the session's files
         go. Rook leaves with os._exit, which runs no exit handlers, so this is the clean stop's removal."""
         process, waiting = self.process, None
+        if process is None:
+            return
         stream = messages.__aiter__()
 
         async def next_message():
