@@ -7186,10 +7186,12 @@ class Companion:
         med_url = relay.MEDIUM_VOICE_URL or values.get("medium_voice_url") or relay.medium_voice_url()
         if values.get("voice_engine") == "cloud":
             cloud_url = values.get("cloud_voice_url") or relay.settings.CLOUD_VOICE_URL
-            cloud_model = values.get("cloud_voice_model") or "tts-1"
+            cloud_mode = values.get("cloud_voice_mode") or "http"
+            default_model = "gpt-realtime-mini" if cloud_mode == "realtime" else "tts-1"
+            cloud_model = values.get("cloud_voice_model") or default_model
             cloud_voice = values.get("cloud_voice") or "ash"
-            engine = ["--engine", "cloud", "--url", cloud_url, "--cloud-model", cloud_model,
-                      "--cloud-voice", cloud_voice]
+            engine = ["--engine", "cloud", "--url", cloud_url, "--cloud-mode", cloud_mode,
+                      "--cloud-model", cloud_model, "--cloud-voice", cloud_voice]
         elif values.get("voice_engine") == "medium" and med_url:
             engine = ["--engine", "qwen", "--url", med_url, "--voice-medium", values["voice_medium"]]
         else:

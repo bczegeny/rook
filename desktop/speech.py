@@ -386,8 +386,11 @@ def load(args):
                                              pace=args.pace, temperature=args.temperature, female=female)
         if args.engine == "cloud":
             base_url = args.url or os.environ.get("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1"
-            return 24000, cloud(base_url, os.environ.get("OPENAI_API_KEY", ""), args.cloud_model, args.cloud_voice,
-                                generate)
+            api_key = os.environ.get("OPENAI_API_KEY", "")
+            if args.cloud_mode == "realtime":
+                model_name = args.cloud_model if args.cloud_model and args.cloud_model != "tts-1" else "gpt-realtime-mini"
+                return 24000, cloud_realtime(base_url, api_key, model_name, args.cloud_voice, generate)
+            return 24000, cloud(base_url, api_key, args.cloud_model, args.cloud_voice, generate)
         return model.sample_rate, generate
     import torch
     from pocket_tts import TTSModel
@@ -568,6 +571,238 @@ def cloud(url, api_key, model, voice, small, timeout=FIRST_AUDIO_SECONDS):
                 yield from small(text, stop, voices)
         finally:
             conn.close()
+
+    return generate
+
+
+class _MiniWS:
+    """Minimal stdlib RFC 6455 WebSocket client (zero external dependencies) for Realtime TTS-only streaming."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self._buf = bytearray()
+
+    @classmethod
+    def connect(cls, url, headers=None, timeout=FIRST_AUDIO_SECONDS):
+        import base64
+        import hashlib
+        import socket
+        import ssl
+
+        parsed = urllib.parse.urlsplit(url)
+        tls = parsed.scheme in ("wss", "https")
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Invalid WebSocket URL: {url!r}")
+        port = parsed.port or (443 if tls else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if tls else raw_sock
+        sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_hdr = host if (port in (80, 443)) else f"{host}:{port}"
+        lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host_hdr}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+            "User-Agent: rook/1.0",
+        ]
+        for k, v in (headers or {}).items():
+            lines.append(f"{k}: {v}")
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
+        ws = cls(sock)
+        header_bytes = ws._read_until(b"\r\n\r\n")
+        status_line = header_bytes.split(b"\r\n", 1)[0].decode("ascii", "replace")
+        if " 101 " not in status_line:
+            ws.close()
+            raise OSError(f"WebSocket handshake failed: {status_line}")
+        expected = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if expected.encode("ascii") not in header_bytes:
+            ws.close()
+            raise OSError("WebSocket handshake missing valid Sec-WebSocket-Accept")
+        return ws
+
+    def _read_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _read_until(self, marker):
+        while True:
+            idx = self._buf.find(marker)
+            if idx != -1:
+                end = idx + len(marker)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError("WebSocket closed during handshake")
+            self._buf.extend(chunk)
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytearray([0x80 | opcode])
+        if n < 126:
+            head.append(0x80 | n)
+        elif n < 65536:
+            head.append(0x80 | 126)
+            head.extend(struct.pack("!H", n))
+        else:
+            head.append(0x80 | 127)
+            head.extend(struct.pack("!Q", n))
+        head.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(head) + masked)
+
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, timeout=None):
+        if timeout is not None:
+            self.sock.settimeout(timeout)
+        while True:
+            b1, b2 = self._read_exact(2)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else None
+            data = self._read_exact(length) if length else b""
+            if mask:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if opcode == 0x9:  # Ping -> Pong.
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:  # Pong.
+                continue
+            if opcode == 0x8:  # Close.
+                raise EOFError("WebSocket closed by server")
+            if opcode == 0x1:
+                return data.decode("utf-8", "replace")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+_REALTIME_TTS_INSTRUCTIONS = (
+    "You are a text-to-speech renderer. Read the user's text aloud verbatim, word for word, "
+    "without adding, omitting, rephrasing, or answering it."
+)
+
+
+def cloud_realtime(url, api_key, model, voice, small, timeout=FIRST_AUDIO_SECONDS):
+    """Persistent WebSocket TTS-only renderer using OpenAI Realtime (e.g. gpt-realtime-mini) with out-of-band
+    `conversation: "none"` audio responses (24 kHz mono 16-bit PCM). Keeps Rook's agent harness as the brain and
+    falls back to local small voice on missing key, error, or timeout."""
+    import base64
+
+    base = (url or "https://api.openai.com/v1").rstrip("/")
+    parsed = urllib.parse.urlsplit(base)
+    ws_scheme = "ws" if parsed.scheme in ("http", "ws") else "wss"
+    base_path = parsed.path.rstrip("/")
+    if not base_path.endswith("/realtime"):
+        base_path = f"{base_path}/realtime"
+    chosen_model = model or "gpt-realtime-mini"
+    qs = urllib.parse.urlencode({"model": chosen_model})
+    netloc = parsed.netloc
+    ws_url = f"{ws_scheme}://{netloc}{base_path}?{qs}"
+    conn_state = {"ws": None, "voice": None}
+
+    def drop_ws():
+        ws = conn_state["ws"]
+        conn_state["ws"] = None
+        if ws is not None:
+            ws.close()
+
+    def ensure_ws(key, chosen_voice):
+        ws = conn_state["ws"]
+        if ws is None:
+            ws = _MiniWS.connect(
+                ws_url,
+                headers={"Authorization": f"Bearer {key}", "OpenAI-Beta": "realtime=v1"},
+                timeout=timeout,
+            )
+            conn_state["ws"] = ws
+            conn_state["voice"] = None
+        if conn_state["voice"] != chosen_voice:
+            ws.send_text(json.dumps({
+                "type": "session.update",
+                "session": {
+                    "modalities": ["audio"],
+                    "voice": chosen_voice,
+                    "output_audio_format": "pcm16",
+                    "instructions": _REALTIME_TTS_INSTRUCTIONS,
+                },
+            }))
+            conn_state["voice"] = chosen_voice
+        return ws
+
+    def generate(text, stop, voices=None):
+        key = (api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
+        if not key or not parsed.hostname:
+            yield from small(text, stop, voices)
+            return
+        chosen_voice = (voices or {}).get("cloud_voice") or voice or "ash"
+        spoken = respell(text, "medium")
+        sent_any = False
+        try:
+            ws = ensure_ws(key, chosen_voice)
+            ws.send_text(json.dumps({
+                "type": "response.create",
+                "response": {
+                    "conversation": "none",
+                    "modalities": ["audio"],
+                    "voice": chosen_voice,
+                    "output_audio_format": "pcm16",
+                    "instructions": _REALTIME_TTS_INSTRUCTIONS,
+                    "input": [{"type": "message", "role": "user",
+                               "content": [{"type": "input_text", "text": spoken}]}],
+                },
+            }))
+            while True:
+                if stop.is_set():
+                    try:
+                        ws.send_text(json.dumps({"type": "response.cancel"}))
+                    except OSError:
+                        drop_ws()
+                    return
+                msg = json.loads(ws.recv_text(timeout=timeout if not sent_any else 15.0))
+                mtype = msg.get("type")
+                if mtype == "response.audio.delta" and isinstance(msg.get("delta"), str):
+                    pcm = base64.b64decode(msg["delta"])
+                    if pcm:
+                        sent_any = True
+                        yield pcm
+                elif mtype in ("response.audio.done", "response.done"):
+                    if mtype == "response.done":
+                        break
+                elif mtype == "error":
+                    raise RuntimeError(str((msg.get("error") or {}).get("message") or msg))
+        except Exception as exc:
+            print(f"Cloud realtime voice failed ({exc}); falling back to small voice", file=sys.stderr, flush=True)
+            drop_ws()
+            if not sent_any and not stop.is_set():
+                yield from small(text, stop, voices)
 
     return generate
 
@@ -1483,9 +1718,11 @@ def main():
     parser.add_argument("--voice-medium", default="late-night-architect",
                         help="qwen only. The medium voice server's voice.")
     parser.add_argument("--cloud-model", default="tts-1",
-                        help="cloud only. OpenAI-compatible TTS model (default: tts-1).")
+                        help="cloud only. OpenAI-compatible TTS model (default: tts-1, or gpt-realtime-mini in realtime mode).")
     parser.add_argument("--cloud-voice", default="ash",
                         help="cloud only. OpenAI-compatible voice name (default: ash).")
+    parser.add_argument("--cloud-mode", choices=("http", "realtime"), default="http",
+                        help="cloud only. http uses /audio/speech; realtime uses a persistent WebSocket TTS-only session.")
     parser.add_argument("--model", help="Default: english_7m_2026-10 for Pocket TTS, phonon-31m-en for Phonon.")
     parser.add_argument("--voice", help="Default: alba for Pocket TTS, Miles for Phonon.")
     parser.add_argument("--int8", action="store_true", help="Pocket TTS only. Phonon always loads its 8-bit weights.")
