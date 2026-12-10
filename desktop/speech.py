@@ -1555,9 +1555,9 @@ def check_cloud():
         srv.shutdown()
 
 
-def encode_render(pcm, sample_rate, dest_path, stop):
-    """Encode s16le mono PCM to Ogg Opus (32 kbps) when ffmpeg is on PATH, else WAV, writing mode 0600 to dest_path.
-    Return (content_type, error). Never opens pw-play."""
+def encode_render(pcm, sample_rate, dest_path, stop, fmt="ogg"):
+    """Encode s16le mono PCM to Ogg Opus (32 kbps) or AAC-in-M4A (64 kbps) when ffmpeg is on PATH, else WAV,
+    writing mode 0600 to dest_path. Return (content_type, error). Never opens pw-play."""
     if stop.is_set():
         return None, "cancelled"
     if not pcm:
@@ -1567,11 +1567,19 @@ def encode_render(pcm, sample_rate, dest_path, stop):
     try:
         ffmpeg = desk.find_tool("ffmpeg")
         if ffmpeg:
-            proc = subprocess.Popen(
-                [ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
-                 "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
+            if fmt == "m4a":
+                cmd = [
+                    ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+                    "-c:a", "aac", "-b:a", "64k", "-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
+                ]
+                ctype = "audio/mp4"
+            else:
+                cmd = [
+                    ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+                    "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1",
+                ]
+                ctype = "audio/ogg"
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 out, _ = proc.communicate(pcm, timeout=30)
             except subprocess.TimeoutExpired:
@@ -1586,7 +1594,7 @@ def encode_render(pcm, sample_rate, dest_path, stop):
             with os.fdopen(fd, "wb") as handle:
                 handle.write(out)
             os.replace(tmp, dest)
-            return "audio/ogg", None
+            return ctype, None
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as handle:
             with wave.open(handle, "wb") as wav:

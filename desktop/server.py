@@ -94,6 +94,8 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/forms.json": ("forms.json", "application/json; charset=utf-8"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/pwa.js": ("pwa.js", "text/javascript; charset=utf-8"),
+    "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
 }
 # The Mac presence panel's page. Served, like /themes/, only when a local presence token is set (macOS only),
 # so Linux routes stay as they were: unpaired 401, paired 404.
@@ -130,6 +132,10 @@ ROUTE_METHODS: dict[str, str] = {
     "/image": "POST",
     "/work": "GET",
     "/mailbox": "GET",
+    "/push/key": "GET",
+    "/push/subscribe": "POST",
+    "/push/unsubscribe": "POST",
+    "/push/latest": "GET",
 }
 AUDIO_UPLOAD_TYPES = frozenset({"audio/webm", "audio/ogg", "audio/mp4"})
 # An image's type, and the first bytes that show it is one. A body whose bytes are not its type's is refused.
@@ -287,6 +293,7 @@ class _Request:
     start: float
     lan: bool = False  # It came over the home LAN, in plain HTTP, to the address it names in Host.
     peer: str | None = None  # The address a LAN connection came from: the device's own, unlike a proxy's on loopback.
+    tls: bool = False  # True when accepted on the local HTTPS listener.
 
 
 def _sha256(value: str) -> str:
@@ -295,6 +302,26 @@ def _sha256(value: str) -> str:
 
 def _normalize_code(code: str) -> str:
     return "".join(code.split()).upper()
+
+
+def _transcode_bytes_to_m4a(data: bytes) -> bytes | None:
+    """Transcode Ogg/WAV bytes to fragmented AAC-in-M4A (`audio/mp4`) for iOS Safari when ffmpeg is available."""
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not data:
+        return None
+    proc = subprocess.run(
+        [
+            ffmpeg, "-v", "error", "-i", "pipe:0",
+            "-c:a", "aac", "-b:a", "64k", "-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
+        ],
+        input=data,
+        capture_output=True,
+        timeout=20,
+    )
+    return proc.stdout if (proc.returncode == 0 and proc.stdout) else None
 
 
 class DeviceStore:
@@ -694,6 +721,9 @@ class Server:
         themes_dir: str | Path = DEFAULT_THEMES_DIR,
         lan: str | None = None,
         lan_port: int | None = None,
+        tls_port: int | None = None,
+        ssl_context: Any = None,
+        tls_bundle: Any = None,
     ) -> None:
         self.session = session
         self.store = store
@@ -709,6 +739,10 @@ class Server:
         # port. A LAN connection is accepted only with the Host of the address and port it came to, and its http Origin.
         self.lan, self.lan_port = lan, lan_port
         self._lan_server: asyncio.Server | None = None
+        self.tls_port = tls_port
+        self.ssl_context = ssl_context
+        self.tls_bundle = tls_bundle
+        self._tls_server: asyncio.Server | None = None
         self.requested_port = port
         self.port = port
         self.static_dir = Path(static_dir)
@@ -771,6 +805,17 @@ class Server:
                 await self._server.wait_closed()
                 self._server = None
                 raise
+        if self.ssl_context is not None and self.tls_port is not None:
+            tls_bind = self.lan or "0.0.0.0"
+            self._tls_server = await asyncio.start_server(
+                self._handle_connection,
+                host=tls_bind,
+                port=self.tls_port,
+                reuse_address=True,
+                ssl=self.ssl_context,
+            )
+            if self._tls_server.sockets:
+                self.tls_port = self._tls_server.sockets[0].getsockname()[1]
         sockets = self._server.sockets
         if not sockets:
             raise RuntimeError("The server socket did not bind.")
@@ -788,11 +833,11 @@ class Server:
     async def close(self) -> None:
         """Stop accepting connections and close every active stream and socket."""
         self.close_streams()
-        for listening in (self._server, self._lan_server):
+        for listening in (self._server, self._lan_server, self._tls_server):
             if listening is not None:
                 listening.close()
                 await listening.wait_closed()
-        self._server = self._lan_server = None
+        self._server = self._lan_server = self._tls_server = None
         tasks = list(self._connections)
         for task in tasks:
             if not task.done():
@@ -827,7 +872,9 @@ class Server:
             return None
         return local[0] if local[1] == 80 else f"{local[0]}:{local[1]}"
 
-    def _expected_origin(self, host: str, lan: bool = False) -> str:
+    def _expected_origin(self, host: str, lan: bool = False, tls: bool = False) -> str:
+        if tls:
+            return f"https://{host}"
         if lan or host == self._loopback_host or host.startswith("127.0.0.1:"):
             return f"http://{host}"
         return f"https://{host}"
@@ -846,9 +893,10 @@ class Server:
         self._connections.add(task)
         try:
             # A connection that came to an address other than loopback came over the LAN, which only lan allows.
+            is_tls = writer.get_extra_info("ssl_object") is not None
             lan_host = self._lan_host(writer.get_extra_info("sockname") or ())
             remote = writer.get_extra_info("peername") or ()
-            request = await self._read_request(reader, lan_host, remote[0] if lan_host and remote else None)
+            request = await self._read_request(reader, lan_host, remote[0] if (lan_host or is_tls) and remote else None, tls=is_tls)
             if request is None:
                 return
             await self._dispatch(request, reader, writer)
@@ -875,7 +923,7 @@ class Server:
             pass
 
     async def _read_request(self, reader: asyncio.StreamReader, lan_host: str | None = None,
-                            peer: str | None = None) -> _Request | None:
+                            peer: str | None = None, tls: bool = False) -> _Request | None:
         loop = asyncio.get_running_loop()
         start = loop.time()
         header_deadline = start + self.header_timeout
@@ -937,7 +985,8 @@ class Server:
         if len(hosts) != 1 or not hosts[0]:
             raise _HttpError(400, "Send exactly one Host header.")
         host = hosts[0].lower()
-        if host not in ({lan_host} if lan_host else self._allowed_hosts):
+        allowed = (({lan_host} | self._allowed_hosts) if (tls and lan_host) else ({lan_host} if lan_host else self._allowed_hosts))
+        if host not in allowed:
             if self.on_unknown_host is not None:
                 try:
                     self.on_unknown_host(host)
@@ -975,6 +1024,7 @@ class Server:
             start=start,
             lan=bool(lan_host),
             peer=peer,
+            tls=tls,
         )
 
     def _parse_request_line(self, raw: bytes) -> tuple[str, str, str]:
@@ -1050,7 +1100,7 @@ class Server:
 
     def _check_origin(self, request: _Request) -> None:
         origins = request.headers.get("origin", [])
-        expected = self._expected_origin(request.host, request.lan)
+        expected = self._expected_origin(request.host, request.lan, request.tls)
         if len(origins) != 1 or origins[0] != expected:
             raise _HttpError(403, "This request came from another site.")
 
@@ -1147,10 +1197,17 @@ class Server:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if request.method == "GET" and self.tls_bundle is not None and request.path in (
+            "/cert", "/cert/rook-ca.mobileconfig", "/cert/rook-ca.crt"
+        ):
+            await self._handle_cert(request, writer)
+            return
         if request.method == "GET" and (
                 request.path in STATIC_FILES or (self.local_token and request.path in PRESENCE_FILES)):
             extra_headers: tuple[tuple[str, str], ...] = ()
-            if request.path == "/presence" and self.local_token and request.host == self._loopback_host:
+            if request.path == "/sw.js":
+                extra_headers = (("Service-Worker-Allowed", "/"),)
+            elif request.path == "/presence" and self.local_token and request.host == self._loopback_host:
                 hdr_vals = request.headers.get("x-rook-presence-token", [])
                 if len(hdr_vals) == 1 and secrets.compare_digest(hdr_vals[0].strip(), self.local_token):
                     cookie = f"{COOKIE_NAME}={self.local_token}; Path=/; HttpOnly; SameSite=Strict"
@@ -1180,6 +1237,12 @@ class Server:
             if request.peer:
                 await self._note_peer(device.id, request.peer)
 
+        if request.path.startswith("/speech/turn/"):
+            if request.method != "GET":
+                raise _HttpError(405, "That method is not allowed here.", headers=(("Allow", "GET"),))
+            turn_id = request.path[len("/speech/turn/") :]
+            await self._handle_speech_turn(request, device, turn_id, writer)
+            return
         if request.path.startswith("/speech/"):
             if request.method != "GET":
                 raise _HttpError(405, "That method is not allowed here.", headers=(("Allow", "GET"),))
@@ -1207,6 +1270,14 @@ class Server:
             await self._handle_image(request, device, reader, writer)
         elif request.path == "/events":
             await self._handle_events(request, device, reader, writer)
+        elif request.path == "/push/key":
+            await self._handle_push_key(writer)
+        elif request.path == "/push/subscribe":
+            await self._handle_push_subscribe(request, device, reader, writer)
+        elif request.path == "/push/unsubscribe":
+            await self._handle_push_unsubscribe(request, device, reader, writer)
+        elif request.path == "/push/latest":
+            await self._handle_push_latest(device, writer)
 
     async def _handle_static(
         self,
@@ -1282,7 +1353,7 @@ class Server:
             except Exception:
                 pass
         cookie = f"{COOKIE_NAME}={token}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict"
-        if self.secure_cookies and not request.lan:  # A browser drops a Secure cookie that plain HTTP sets.
+        if self.secure_cookies and (request.tls or not request.lan):  # A browser drops a Secure cookie that plain HTTP sets.
             cookie += "; Secure"
         await self._send_json(
             writer,
@@ -1515,6 +1586,10 @@ class Server:
         if content_type not in SPEECH_CONTENT_TYPES:
             await self._send_json(writer, 500, {"ok": False, "error": "Rook returned an unsupported audio type."})
             return
+        if request.query and "format=m4a" in request.query and content_type != "audio/mp4":
+            converted = await asyncio.to_thread(_transcode_bytes_to_m4a, data)
+            if converted:
+                content_type, data = "audio/mp4", converted
         if len(data) > self.max_speech_bytes:
             await self._send_json(writer, 500, {"ok": False, "error": "That audio clip is too large."})
             return
@@ -1527,6 +1602,107 @@ class Server:
             await self._send_bytes(writer, 206, chunk, content_type, headers=headers)
             return
         await self._send_bytes(writer, 200, data, content_type, headers=(("Accept-Ranges", "bytes"),))
+
+    async def _handle_cert(self, request: _Request, writer: asyncio.StreamWriter) -> None:
+        import local_tls
+
+        bundle = self.tls_bundle
+        ca_path = getattr(bundle, "ca_cert_path", None)
+        if not ca_path or not Path(ca_path).is_file():
+            raise _HttpError(404, "No local Rook CA certificate is active.")
+        ca_pem = await asyncio.to_thread(Path(ca_path).read_bytes)
+        if request.path == "/cert/rook-ca.crt":
+            await self._send_bytes(
+                writer, 200, ca_pem, "application/x-x509-ca-cert",
+                headers=(("Content-Disposition", 'attachment; filename="rook-ca.crt"'),),
+            )
+            return
+        if request.path == "/cert/rook-ca.mobileconfig":
+            profile = local_tls.build_mobileconfig(ca_pem)
+            await self._send_bytes(
+                writer, 200, profile, "application/x-apple-aspen-config",
+                headers=(("Content-Disposition", 'attachment; filename="rook-ca.mobileconfig"'),),
+            )
+            return
+        port = self.tls_port or local_tls.DEFAULT_TLS_PORT
+        urls = [f"https://{h}:{port}" for h in getattr(bundle, "hostnames", ()) if h != "localhost"]
+        urls += [f"https://{ip}:{port}" for ip in getattr(bundle, "ips", ()) if ip != "127.0.0.1"]
+        await self._send_bytes(writer, 200, local_tls.render_cert_help_html(urls), "text/html; charset=utf-8")
+
+    async def _handle_speech_turn(
+        self,
+        request: _Request,
+        device: Device,
+        turn_id: str,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        if not SPEECH_ID_RE.fullmatch(turn_id):
+            raise _HttpError(400, "The turn id is invalid.")
+        fn = getattr(self.session, "speech_for_turn", None)
+        if fn is None:
+            raise _HttpError(404, "That audio clip is gone.")
+        fmt = "m4a" if (request.query and "format=m4a" in request.query) else "ogg"
+        try:
+            found = await _call_session(fn, device.id, turn_id, fmt)
+        except Exception:
+            await self._send_json(writer, 503, {"ok": False, "error": "Rook could not prepare that audio clip."})
+            return
+        if found is None or not isinstance(found, tuple) or len(found) != 2:
+            raise _HttpError(404, "That audio clip is gone.")
+        raw_type, data = found
+        content_type = str(raw_type).strip().lower()
+        if content_type not in SPEECH_CONTENT_TYPES or not isinstance(data, bytes) or len(data) > self.max_speech_bytes:
+            await self._send_json(writer, 500, {"ok": False, "error": "Rook returned an invalid audio clip."})
+            return
+        byte_range = self._parse_range(request, len(data))
+        if byte_range is not None:
+            start, end = byte_range
+            headers = (("Accept-Ranges", "bytes"), ("Content-Range", f"bytes {start}-{end}/{len(data)}"))
+            await self._send_bytes(writer, 206, data[start : end + 1], content_type, headers=headers)
+            return
+        await self._send_bytes(writer, 200, data, content_type, headers=(("Accept-Ranges", "bytes"),))
+
+    async def _handle_push_key(self, writer: asyncio.StreamWriter) -> None:
+        fn = getattr(self.session, "push_key", None)
+        if fn is None:
+            raise _HttpError(404, "Web Push is not enabled.")
+        key = await _call_session(fn)
+        await self._send_json(writer, 200, {"ok": True, "public_key": key})
+
+    async def _handle_push_subscribe(
+        self, request: _Request, device: Device, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        body = await self._parse_json_post(request, reader)
+        fn = getattr(self.session, "push_subscribe", None)
+        if fn is None:
+            raise _HttpError(404, "Web Push is not enabled.")
+        ua = (request.headers.get("user-agent") or [""])[0]
+        try:
+            res = await _call_session(fn, device.id, body, ua)
+        except ValueError as exc:
+            raise _HttpError(400, str(exc)) from exc
+        await self._send_json(writer, 200, {"ok": True, **(res if isinstance(res, dict) else {})})
+
+    async def _handle_push_unsubscribe(
+        self, request: _Request, device: Device, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        body = await self._parse_json_post(request, reader)
+        fn = getattr(self.session, "push_unsubscribe", None)
+        if fn is None:
+            raise _HttpError(404, "Web Push is not enabled.")
+        endpoint = str(body.get("endpoint") or "").strip()
+        if not endpoint:
+            raise _HttpError(400, "Missing endpoint.")
+        removed = await _call_session(fn, device.id, endpoint)
+        await self._send_json(writer, 200, {"ok": True, "removed": bool(removed)})
+
+    async def _handle_push_latest(self, device: Device, writer: asyncio.StreamWriter) -> None:
+        fn = getattr(self.session, "push_latest", None)
+        if fn is None:
+            await self._send_json(writer, 200, {"ok": True, "turn": None, "preview": ""})
+            return
+        data = await _call_session(fn, device.id)
+        await self._send_json(writer, 200, {"ok": True, **(data if isinstance(data, dict) else {})})
 
     def _parse_cursor(self, request: _Request) -> int:
         header_ids = request.headers.get("last-event-id", [])

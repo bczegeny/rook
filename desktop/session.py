@@ -19,17 +19,20 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from uuid import uuid4
 
 import desk
 import journal
+import local_tls
 import mailbox
 import relay
 import server
 import speech
 import surface
+import webpush
 import work
 OWNER = relay.settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
 OWNER_START = relay.settings.OWNER_START_TOKEN  # The same, as the first word of a sentence.
@@ -47,6 +50,8 @@ SERVE_PORT = 8447  # The HTTPS port tailscale serve gives the phone, so the serv
 # Opt in: the phone server also listens on this home LAN IPv4 address (or 0.0.0.0 for every one), in plain HTTP, for a
 # device with no tailnet. ROOK_PHONE_PORT gives it a port of its own; else it is PORT.
 LAN_ENV, LAN_PORT_ENV = "ROOK_PHONE_LISTEN", "ROOK_PHONE_PORT"
+TLS_ENV, TLS_PORT_ENV = "ROOK_PHONE_TLS", "ROOK_PHONE_TLS_PORT"
+DESKTOP_ROUTE_IDLE_SECONDS = 180  # Route proactive Web Push updates after 3 min of desktop inactivity.
 TAILSCALE_SECONDS = 3  # How long one read of the tailnet name may wait for tailscale status.
 NAME_RETRY_SECONDS = 60  # A request with an unknown Host reads the tailnet name again, at most this often.
 ADMIT_SECONDS = 5  # A command whose admission write takes longer is refused with a 5xx, and the app retries it.
@@ -350,6 +355,11 @@ class PhoneSession:
         self.recount = {}  # (device_id, command id): when expect_images cleared its images, so each upload counts.
         self.registered = None  # device_id: server.SurfaceRow, read from the device store on first use.
         self.revoked = set()  # Devices revoked in this run: no surface of theirs is kept again, whatever finishes late.
+        self.vapid = webpush.VapidStore()
+        self.push_subs = webpush.SubscriptionStore()
+        self.latest_turn_info = {"turn": None, "preview": "", "speech_id": None}
+        self._turn_speech = {}  # turn_id: speech_id
+        self._turn_text = {}  # turn_id: spoken text for lazy re-render after SpeechStore TTL expires.
 
     # Events.
     def publish(self, event):
@@ -360,8 +370,93 @@ class PhoneSession:
 
     def stored(self, seq, kind, data):
         """The record's hook: an event committed, on the record's worker, in commit order."""
+        if isinstance(data, dict):
+            turn = data.get("turn")
+            if kind == "speech" and turn and data.get("id"):
+                self._turn_speech[turn] = data["id"]
+                if self.latest_turn_info.get("turn") == turn:
+                    self.latest_turn_info["speech_id"] = data["id"]
+            elif kind in ("answer", "reply", "done") and turn:
+                text = (data.get("spoken") or data.get("text") or "").strip()
+                if text:
+                    self._turn_text[turn] = text
+                    if len(self._turn_text) > 32:
+                        self._turn_text.pop(next(iter(self._turn_text)))
+                    self.latest_turn_info = {
+                        "turn": turn,
+                        "preview": text[:240],
+                        "speech_id": self._turn_speech.get(turn),
+                    }
+                    self._maybe_send_web_push()
         if self.subscribers:
             self.publish(server.Event(kind, data, seq))
+
+    def _desktop_idle_seconds(self):
+        last_key = getattr(self.c, "last_key", None)
+        if isinstance(last_key, (int, float)) and last_key > 0:
+            return max(0.0, time.monotonic() - last_key)
+        return DESKTOP_ROUTE_IDLE_SECONDS
+
+    def _maybe_send_web_push(self):
+        if not self.push_subs.list():
+            return
+        always = os.environ.get("ROOK_PUSH_ALWAYS", "").strip() == "1"
+        if not always and self._desktop_idle_seconds() < DESKTOP_ROUTE_IDLE_SECONDS:
+            return
+        threading.Thread(
+            target=webpush.notify_all,
+            args=(self.push_subs, self.vapid),
+            daemon=True,
+        ).start()
+
+    # PWA Web Push & lazy turn audio endpoints.
+    def push_key(self):
+        return self.vapid.public_key
+
+    def push_subscribe(self, device_id, body, user_agent=""):
+        entry = self.push_subs.add(device_id, body, user_agent=user_agent)
+        return {"endpoint": entry["endpoint"]}
+
+    def push_unsubscribe(self, device_id, endpoint):
+        return self.push_subs.remove(endpoint)
+
+    def push_latest(self, device_id):
+        return dict(self.latest_turn_info)
+
+    def speech_for_turn(self, device_id, turn_id, fmt="ogg"):
+        """Return cached speech for turn_id (transcoding to m4a if requested), or lazily re-render if expired."""
+        speech_id = self._turn_speech.get(turn_id)
+        if speech_id:
+            found = self.speech(device_id, speech_id)
+            if found is not None:
+                ctype, data = found
+                if fmt == "m4a" and ctype != "audio/mp4":
+                    converted = server._transcode_bytes_to_m4a(data)
+                    if converted:
+                        return "audio/mp4", converted
+                return ctype, data
+        text = self._turn_text.get(turn_id)
+        render = getattr(self.c, "render_speech", None)
+        if not text or not callable(render):
+            return None
+        try:
+            pcm, sr = render(text)
+            if not pcm:
+                return None
+            with tempfile.NamedTemporaryFile(delete=False) as tf:
+                tmp_path = tf.name
+            try:
+                ctype, err = speech.encode_render(pcm, sr, tmp_path, threading.Event(), fmt=fmt)
+                if err or not ctype:
+                    return None
+                return ctype, Path(tmp_path).read_bytes()
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        except Exception:
+            return None
 
     def live(self, kind, data):
         """A live event, with no id: Rook's state, or a waiting card's full words. It is never stored."""
@@ -1004,20 +1099,43 @@ class PhoneSession:
             self.registered = {row.device_id: row for row in await asyncio.to_thread(store.surfaces)}
             extra = {"local_token": self.local_presence_token} if desk.IS_MAC else {}
             lan = lan_listen()
+            tls_extra = {}
+            tls_flag = os.environ.get(TLS_ENV, "").strip().lower()
+            want_tls = tls_flag in ("1", "true", "yes") or (bool(lan) and tls_flag not in ("0", "false", "no"))
+            if want_tls:
+                try:
+                    tls_port = int(os.environ.get(TLS_PORT_ENV) or local_tls.DEFAULT_TLS_PORT)
+                    bundle = await asyncio.to_thread(local_tls.ensure_local_tls)
+                    ssl_ctx = local_tls.build_ssl_context(bundle.cert_path, bundle.key_path)
+                    tls_extra = {"tls_port": tls_port, "ssl_context": ssl_ctx, "tls_bundle": bundle}
+                except Exception as error:
+                    print(f"rook: local HTTPS did not start ({error}); continuing over HTTP.", file=sys.stderr)
             while True:
                 try:
                     self.server = await server.Server(self, store, port=port, on_unknown_host=self.unknown_host,
                                                       on_paired=lambda: self.c.phone_paired(),
                                                       static_dir=Path(__file__).resolve().parent.parent / "phone",
                                                       secure_cookies=secure_cookies, pair_on_loopback=pair_on_loopback,
-                                                      **extra, **lan).start()
+                                                      **extra, **lan, **tls_extra).start()
                     break
                 except OSError as error:  # The LAN address is not this computer's, or its port is taken.
+                    if tls_extra:
+                        print(f"rook: local HTTPS port unavailable ({error.strerror or error}); retrying without TLS.",
+                              file=sys.stderr)
+                        tls_extra = {}
+                        continue
                     if not lan:
                         raise
                     print(f"rook: the phone server does not listen on {lan['lan']}: {error.strerror or error}. It "
                           "listens on loopback only.", file=sys.stderr)
                     lan = {}
+            if self.server and tls_extra and tls_extra.get("tls_bundle"):
+                bundle = tls_extra["tls_bundle"]
+                tport = self.server.tls_port or tls_extra["tls_port"]
+                tls_hosts = [f"{h}:{tport}" for h in bundle.hostnames] + [f"{ip}:{tport}" for ip in bundle.ips]
+                self.server.allow_hosts(tls_hosts)
+                primary = next((h for h in bundle.hostnames if h != "localhost"), "localhost")
+                print(f"rook: local HTTPS ready at https://{primary}:{tport} (cert setup: /cert)", file=sys.stderr)
         except Exception as error:
             print(f"rook: the phone server did not start: {type(error).__name__}", file=sys.stderr)
             self.server = None

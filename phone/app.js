@@ -668,8 +668,13 @@ async function keepAwake(on) {
 
 // Voice out: each speech event names a piece of the answer. The pieces play in order on two audio elements that take
 // turns, so the next piece is loaded while one plays and starts the moment it ends.
+const PREFER_M4A = (() => {
+  try { return new Audio().canPlayType('audio/ogg; codecs="opus"') === ""; } catch { return false; }
+})();
+
 function speechUrl(piece) {
-  return `/speech/${encodeURIComponent(piece.id)}`;
+  const base = `/speech/${encodeURIComponent(piece.id)}`;
+  return PREFER_M4A ? `${base}?format=m4a` : base;
 }
 
 function isOlderTurn(turn) {
