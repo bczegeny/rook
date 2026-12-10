@@ -3522,9 +3522,15 @@ class Companion:
             self._mac_audio_dirty = True
             raise
 
+    def _capture_lock(self):
+        lock = getattr(self, "_mac_capture_lock", None)
+        if lock is None:
+            lock = self._mac_capture_lock = asyncio.Lock()
+        return lock
+
     async def start_capture(self, end):
         """A late start keeps ownership of the Mac audio lock until its stream has closed."""
-        lock = self._mac_capture_lock if _desk.IS_MAC else None
+        lock = self._capture_lock() if _desk.IS_MAC else None
         if lock is not None:
             await lock.acquire()
         try:
@@ -3567,7 +3573,7 @@ class Companion:
             return
 
         async def close():
-            async with self._mac_capture_lock:
+            async with self._capture_lock():
                 await asyncio.to_thread(finish, capture, abort=abort or self._mac_audio_dirty)
 
         await asyncio.shield(close())
@@ -3592,12 +3598,16 @@ class Companion:
                         pass
             except asyncio.CancelledError:
                 silent = self.level_at < capture_began
-                if silent:
+                if silent and time.monotonic() >= deadline:
                     self._mac_audio_dirty = True
                 await self.finish_capture(capture, discard=True, abort=silent)
                 raise
             silent = self.level_at < capture_began
+            expired = time.monotonic() >= deadline
             if not silent and not (attempt and end.is_set()):
+                return capture
+            if silent and not expired and attempt == 0 and end.is_set():
+                # Released or cancelled before the first-callback window elapsed (e.g. a typing chord).
                 return capture
             if silent:
                 self._mac_audio_dirty = True

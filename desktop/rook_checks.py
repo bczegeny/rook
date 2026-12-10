@@ -6691,7 +6691,7 @@ def check_speech():
 
             async def feed():
                 while True:
-                    c.level = level_at(time.monotonic() - began)
+                    c.level_changed(level_at(time.monotonic() - began))
                     await asyncio.sleep(0.01)
 
             feeder = asyncio.create_task(feed())
@@ -6799,7 +6799,7 @@ def check_speech():
 
                 async def feed():
                     while True:
-                        c.level = level_at(time.monotonic() - began)
+                        c.level_changed(level_at(time.monotonic() - began))
                         await asyncio.sleep(0.01)
 
                 feeder = asyncio.create_task(feed())
@@ -11860,8 +11860,10 @@ def check_journal():
         """The owner's talk key through the real record(): a press, the owner's words, the turn sent. No microphone
         opens. cancelled is a second key that makes it a typing chord, as on a Mac: nothing is sent. levels are the
         microphone levels the recording reads, such as pure digital silence."""
-        c.pipeline = SimpleNamespace(start_recording=object,
-                                     stop_recording=lambda capture: SimpleNamespace(text=words, loaded_now=False))
+        c.pipeline = SimpleNamespace(
+            start_recording=lambda: SimpleNamespace(_stream=None, _streaming_stop=threading.Event(),
+                                                    _streaming_thread=None),
+            stop_recording=lambda capture: SimpleNamespace(text=words, loaded_now=False))
         c.hyprctl = lambda command: asyncio.sleep(0, {})
         c.screenshot = lambda window: asyncio.sleep(0, ("Images: none.", []))
         released = asyncio.Event()
@@ -15896,6 +15898,7 @@ def check_phone_voice():
                     c.loop.call_soon_threadsafe(d1_mic_opened.set)
                     if self.fail_start:
                         raise RuntimeError("mic busy")
+                    c.loop.call_soon_threadsafe(c.level_changed, 0.05)
                     return SimpleNamespace(_stream=None, _streaming_stop=threading.Event(), _streaming_thread=None)
 
                 def stop_recording(self, cap):
@@ -18320,6 +18323,16 @@ def check_mac_mic():
                 assert events[-3:] == ["terminate", "init", "start 1"], events
                 await c.finish_capture(cap, discard=True)
 
+            with patch.dict(globals(), MAC_FIRST_AUDIO_SECONDS=0.5):
+                end = reset({1})
+                fast_task = asyncio.create_task(c.open_capture(end))
+                await asyncio.sleep(0.005)
+                end.set()
+                fast_cap = await fast_task
+                assert fast_cap is not None and not c._mac_audio_dirty and starts == 1, (
+                    fast_cap, c._mac_audio_dirty, starts)
+                await c.finish_capture(fast_cap, discard=True)
+
             for cancel in (False, True):
                 end = reset({1})
                 entered, resume = threading.Event(), threading.Event()
@@ -18844,6 +18857,7 @@ def check_desktop():
 
             # Stuck-recording watchdog, with a stand-in microphone that sends no level and a transcription that hangs.
             c_st, sent_st = _make_companion()
+            c_st._refresh_mac_audio = lambda: None
             st_rows = []
             c_st.log = lambda event, **fields: st_rows.append((event, fields))
             saved_st = (RECORDING_STALL_SECONDS, RECORDING_GRACE_SECONDS, TRANSCRIBE_STALL_SECONDS)
@@ -18970,7 +18984,7 @@ def check_desktop():
             )
             async def _speak_and_stop():
                 await asyncio.sleep(0.05)
-                c_la.level = LISTEN_AFTER_LEVEL + 0.05
+                c_la.level_changed(LISTEN_AFTER_LEVEL + 0.05)
                 await asyncio.sleep(LISTEN_AFTER_RUN_SECONDS + 0.08)
                 c_la.end_listen_after(key=True)
             await asyncio.gather(c_la.listen_after(), _speak_and_stop())
