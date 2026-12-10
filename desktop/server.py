@@ -39,6 +39,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -1374,7 +1375,8 @@ class Server:
     async def _handle_snapshot(self, device: Device, writer: asyncio.StreamWriter) -> None:
         try:
             data = await _call_session(self.session.snapshot, device.id)
-        except Exception:
+        except Exception as exc:
+            print(f"rook: /snapshot 503: {type(exc).__name__}: {exc}", file=sys.stderr)
             await self._send_json(writer, 503, {"ok": False, "error": "Rook could not build the snapshot."})
             return
         await self._send_json(writer, 200, data)
@@ -1382,7 +1384,8 @@ class Server:
     async def _handle_work(self, writer: asyncio.StreamWriter) -> None:
         try:
             data = await _call_session(self.session.work)
-        except Exception:
+        except Exception as exc:
+            print(f"rook: /work 503: {type(exc).__name__}: {exc}", file=sys.stderr)
             await self._send_json(writer, 503, {"ok": False, "error": "Rook could not read the work list."})
             return
         await self._send_json(writer, 200, data)
@@ -1390,7 +1393,8 @@ class Server:
     async def _handle_mailbox(self, writer: asyncio.StreamWriter) -> None:
         try:
             data = await _call_session(self.session.mailbox)
-        except Exception:
+        except Exception as exc:
+            print(f"rook: /mailbox 503: {type(exc).__name__}: {exc}", file=sys.stderr)
             await self._send_json(writer, 503, {"ok": False, "error": "Rook could not read the mailbox."})
             return
         await self._send_json(writer, 200, data)
@@ -1759,21 +1763,24 @@ class Server:
             try:
                 self.session.subscribe(stream.push)
                 subscribed = True
-            except Exception:
+            except Exception as exc:
+                print(f"rook: /events subscribe 503: {type(exc).__name__}: {exc}", file=sys.stderr)
                 await self._send_json(writer, 503, {"ok": False, "error": "Rook is not answering."})
                 return
 
             # Reconnect step 2: read the highest committed sequence number H.
             try:
                 high_water = int(await _call_session(self.session.high_water))
-            except Exception:
+            except Exception as exc:
+                print(f"rook: /events high_water 503: {type(exc).__name__}: {exc}", file=sys.stderr)
                 await self._send_json(writer, 503, {"ok": False, "error": "Rook is not answering."})
                 return
 
             # Reconnect step 3: replay stored events after cursor up to H.
             try:
                 replay = await _call_session(self.session.events_after, cursor, high_water)
-            except Exception:
+            except Exception as exc:
+                print(f"rook: /events replay 503: {type(exc).__name__}: {exc}", file=sys.stderr)
                 await self._send_json(writer, 503, {"ok": False, "error": "Rook is not answering."})
                 return
 
