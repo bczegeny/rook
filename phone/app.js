@@ -449,11 +449,32 @@ function onPresenceTap() {
   startRecording();
 }
 
+// Minimal valid 44-byte silent PCM WAV data URI used to genuinely unlock <audio> elements inside iOS user gestures.
+const SILENT_WAV = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
 function unlockAudio() {
-  // The first tap lets the page play sound later without one; the elements load nothing until a piece arrives.
-  for (const el of voice.els) if (!el.dataset.unlocked) {
+  // Play a tiny silent clip inside a user gesture so iOS Safari / standalone PWA allows async el.play() seconds later.
+  for (const el of voice.els) {
+    if (el.dataset.unlocked === "1" || el.dataset.piece) continue;
     el.dataset.unlocked = "1";
-    el.load();
+    const prevMuted = el.muted;
+    el.muted = true;
+    el.src = SILENT_WAV;
+    const p = el.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        if (!el.dataset.piece) {
+          el.pause();
+          el.removeAttribute("src");
+        }
+        el.muted = prevMuted;
+      }).catch(() => {
+        el.muted = prevMuted;
+        delete el.dataset.unlocked;
+      });
+    } else {
+      el.muted = prevMuted;
+    }
   }
   try {  // The tap also starts the audio clock that measures Rook's speech for the globe.
     voice.audio ??= new AudioContext();
@@ -711,7 +732,14 @@ function pumpSpeech() {
       voice.played.push(piece.id);
       speaking(true);
       if (typeof RookPresence !== "undefined") speechLevels(el);
-    }).catch(() => speechFailed(q.turn));
+    }).catch((err) => {
+      if (err && err.name === "NotAllowedError") {
+        voice.playing = false;
+        showAudioUnlockPrompt(el, piece, q.turn);
+      } else {
+        speechFailed(q.turn);
+      }
+    });
   }
   // The piece after this one waits, loaded, in the other element.
   const after = q.pieces.get(q.next + (voice.playing ? 1 : 0));
@@ -736,6 +764,33 @@ function pieceEnded() {
     clearTimeout(voice.quiet);
     voice.quiet = setTimeout(() => { if (!voice.playing) speaking(false); }, 700);
   }
+}
+
+function showAudioUnlockPrompt(el, piece, turn) {
+  let bar = document.getElementById("rook-audio-unlock");
+  if (bar) bar.remove();
+  bar = document.createElement("div");
+  bar.id = "rook-audio-unlock";
+  bar.className = "rook-pwa-banner";
+  const label = document.createElement("span");
+  label.textContent = "Rook has audio ready";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "rook-pwa-btn";
+  btn.textContent = "Play Voice";
+  btn.addEventListener("click", () => {
+    bar.remove();
+    unlockAudio();
+    if (!voice.queue || voice.queue.turn !== turn) return;
+    voice.playing = true;
+    el.play().then(() => {
+      voice.played.push(piece.id);
+      speaking(true);
+      if (typeof RookPresence !== "undefined") speechLevels(el);
+    }).catch(() => speechFailed(turn));
+  });
+  bar.append(label, btn);
+  document.body.prepend(bar);
 }
 
 function speechFailed(turn) {
@@ -1632,6 +1687,7 @@ function start() {
     e.preventDefault();
     const words = text.value.trim();
     if (!words) return;
+    if ($("ask-voice")?.getAttribute("aria-pressed") === "true") unlockAudio();
     if (photos.busy) {  // The request waits for its photos, so none is left behind for the next one.
       note("A photo is still being prepared. Send again in a moment.");
       return;

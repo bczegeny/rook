@@ -1568,17 +1568,36 @@ def encode_render(pcm, sample_rate, dest_path, stop, fmt="ogg"):
         ffmpeg = desk.find_tool("ffmpeg")
         if ffmpeg:
             if fmt == "m4a":
+                m4a_tmp = f"{tmp}.m4a"
                 cmd = [
-                    ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
-                    "-c:a", "aac", "-b:a", "64k", "-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
+                    ffmpeg, "-v", "error", "-y", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+                    "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", "-f", "ipod", m4a_tmp,
                 ]
-                ctype = "audio/mp4"
-            else:
-                cmd = [
-                    ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
-                    "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1",
-                ]
-                ctype = "audio/ogg"
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    proc.communicate(pcm, timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    try:
+                        os.unlink(m4a_tmp)
+                    except OSError:
+                        pass
+                    return None, "ffmpeg timed out while encoding audio."
+                if stop.is_set() or proc.returncode != 0 or not os.path.isfile(m4a_tmp):
+                    try:
+                        os.unlink(m4a_tmp)
+                    except OSError:
+                        pass
+                    return None, "cancelled" if stop.is_set() else "ffmpeg could not encode audio."
+                os.chmod(m4a_tmp, 0o600)
+                os.replace(m4a_tmp, dest)
+                return "audio/mp4", None
+            cmd = [
+                ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+                "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1",
+            ]
+            ctype = "audio/ogg"
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 out, _ = proc.communicate(pcm, timeout=30)

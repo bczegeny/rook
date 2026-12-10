@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,6 +15,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+
+DEFAULT_VAPID_SUBJECT = os.environ.get("ROOK_VAPID_SUBJECT", "").strip() or "mailto:rook@example.com"
 
 
 def _b64u(data: bytes) -> str:
@@ -121,14 +125,15 @@ class VapidStore:
         _, pub = self.ensure()
         return pub
 
-    def auth_header(self, endpoint: str, subject: str = "mailto:rook@localhost", exp_seconds: int = 3600) -> str:
+    def auth_header(self, endpoint: str, subject: str | None = None, exp_seconds: int = 3600) -> str:
         priv_pem, pub_b64u = self.ensure()
+        sub = (subject or os.environ.get("ROOK_VAPID_SUBJECT", "").strip() or DEFAULT_VAPID_SUBJECT)
         parsed = urllib.parse.urlsplit(endpoint)
         aud = f"{parsed.scheme}://{parsed.netloc}"
         header = _b64u(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode("utf-8"))
         claims = _b64u(
             json.dumps(
-                {"aud": aud, "exp": int(time.time()) + exp_seconds, "sub": subject},
+                {"aud": aud, "exp": int(time.time()) + exp_seconds, "sub": sub},
                 separators=(",", ":"),
             ).encode("utf-8")
         )
@@ -207,7 +212,7 @@ def send_push(
     subscription: dict,
     vapid: VapidStore,
     *,
-    subject: str = "mailto:rook@localhost",
+    subject: str | None = None,
     ttl: int = 300,
     urgency: str = "high",
     timeout: float = 8.0,
@@ -249,12 +254,15 @@ def notify_all(
     """Send a wake push to all subscribed PWA clients and prune expired (404/410) endpoints."""
     sent = failed = pruned = 0
     for sub in store.list():
-        status, _ = send_push(sub, vapid, ttl=ttl, urgency=urgency)
+        status, detail = send_push(sub, vapid, ttl=ttl, urgency=urgency)
         if 200 <= status < 300:
             sent += 1
         elif status in (404, 410):
             store.remove(sub["endpoint"])
             pruned += 1
+            print(f"rook: webpush pruned expired subscription ({status})", file=sys.stderr)
         else:
             failed += 1
+            host = urllib.parse.urlsplit(sub.get("endpoint") or "").netloc
+            print(f"rook: webpush failed ({status}) for {host}: {detail}", file=sys.stderr)
     return {"sent": sent, "failed": failed, "pruned": pruned}

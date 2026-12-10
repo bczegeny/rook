@@ -147,7 +147,7 @@ IMAGE_MAGIC: dict[str, Callable[[bytes], bool]] = {
 SPEECH_CONTENT_TYPES = frozenset({"audio/ogg", "audio/wav", "audio/mpeg", "audio/mp4"})
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
-    "media-src 'self'; connect-src 'self'; manifest-src 'self'; "
+    "media-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 PERMISSIONS_POLICY = "microphone=(self), camera=(), geolocation=(), display-capture=(), payment=(), usb=()"
@@ -305,23 +305,32 @@ def _normalize_code(code: str) -> str:
 
 
 def _transcode_bytes_to_m4a(data: bytes) -> bytes | None:
-    """Transcode Ogg/WAV bytes to fragmented AAC-in-M4A (`audio/mp4`) for iOS Safari when ffmpeg is available."""
+    """Transcode Ogg/WAV bytes to standard non-fragmented faststart M4A (`audio/mp4`) for iOS Safari."""
     import shutil
     import subprocess
+    import tempfile
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or not data:
         return None
-    proc = subprocess.run(
-        [
-            ffmpeg, "-v", "error", "-i", "pipe:0",
-            "-c:a", "aac", "-b:a", "64k", "-movflags", "+frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
-        ],
-        input=data,
-        capture_output=True,
-        timeout=20,
-    )
-    return proc.stdout if (proc.returncode == 0 and proc.stdout) else None
+    with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as tf:
+        out_path = tf.name
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg, "-v", "error", "-y", "-i", "pipe:0",
+                "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", "-f", "ipod", out_path,
+            ],
+            input=data,
+            capture_output=True,
+            timeout=20,
+        )
+        if proc.returncode != 0:
+            return None
+        out = Path(out_path).read_bytes()
+        return out if out else None
+    finally:
+        Path(out_path).unlink(missing_ok=True)
 
 
 class DeviceStore:

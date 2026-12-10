@@ -423,39 +423,48 @@ class PhoneSession:
     def push_latest(self, device_id):
         return dict(self.latest_turn_info)
 
-    def speech_for_turn(self, device_id, turn_id, fmt="ogg"):
-        """Return cached speech for turn_id (transcoding to m4a if requested), or lazily re-render if expired."""
-        speech_id = self._turn_speech.get(turn_id)
-        if speech_id:
+    async def speech_for_turn(self, device_id, turn_id, fmt="ogg"):
+        """Return cached speech for turn_id (transcoding to faststart m4a if requested), or lazily render if expired."""
+        fmt_key = f"{turn_id}:{fmt}"
+        for key in (fmt_key, turn_id):
+            speech_id = self._turn_speech.get(key)
+            if not speech_id:
+                continue
             found = self.speech(device_id, speech_id)
-            if found is not None:
-                ctype, data = found
-                if fmt == "m4a" and ctype != "audio/mp4":
-                    converted = server._transcode_bytes_to_m4a(data)
-                    if converted:
-                        return "audio/mp4", converted
-                return ctype, data
+            if found is None:
+                continue
+            ctype, data = found
+            if fmt == "m4a" and ctype != "audio/mp4":
+                converted = await asyncio.to_thread(server._transcode_bytes_to_m4a, data)
+                if converted:
+                    new_id = self.speech_store.put(device_id, turn_id, "audio/mp4", converted)
+                    if new_id:
+                        self._turn_speech[fmt_key] = new_id
+                    return "audio/mp4", converted
+            return ctype, data
+
         text = self._turn_text.get(turn_id)
         render = getattr(self.c, "render_speech", None)
         if not text or not callable(render):
             return None
         try:
-            pcm, sr = render(text)
-            if not pcm:
+            rendered = await render(text)
+            if not isinstance(rendered, tuple) or len(rendered) != 2:
                 return None
-            with tempfile.NamedTemporaryFile(delete=False) as tf:
-                tmp_path = tf.name
-            try:
-                ctype, err = speech.encode_render(pcm, sr, tmp_path, threading.Event(), fmt=fmt)
-                if err or not ctype:
-                    return None
-                return ctype, Path(tmp_path).read_bytes()
-            finally:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-        except Exception:
+            ctype, data = rendered
+            if not isinstance(ctype, str) or not isinstance(data, bytes) or not data:
+                return None
+            if fmt == "m4a" and ctype != "audio/mp4":
+                converted = await asyncio.to_thread(server._transcode_bytes_to_m4a, data)
+                if converted:
+                    ctype, data = "audio/mp4", converted
+            new_id = self.speech_store.put(device_id, turn_id, ctype, data)
+            if new_id:
+                self._turn_speech[fmt_key] = new_id
+                self._turn_speech.setdefault(turn_id, new_id)
+            return ctype, data
+        except Exception as exc:
+            print(f"rook: speech_for_turn({turn_id}) failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return None
 
     def live(self, kind, data):
