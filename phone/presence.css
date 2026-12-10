@@ -399,6 +399,33 @@ body.caption-hover #caption {
   background: rgb(255 255 255 / 0.04);
 }
 
+/* A pasted image waits as a chip over the text: a preview and a mark that removes it, in the buttons' look. */
+#answer-pasted {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 var(--pad-x) 6px;
+}
+
+#answer-pasted[hidden] {
+  display: none;
+}
+
+#answer-pasted .chip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border: 1px solid rgb(var(--amber) / 0.45);
+  border-radius: 4px;
+}
+
+#answer-pasted canvas {
+  display: block;
+  inline-size: 40px;
+  block-size: 26px;
+}
+
 #answer-compose {
   display: block;
   box-sizing: border-box;

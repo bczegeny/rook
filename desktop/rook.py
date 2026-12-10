@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import base64
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
@@ -9023,16 +9024,33 @@ class Companion:
             self.waiters.pop(self.latest_turn, None)
             return {"ok": False, "error": "No answer within five minutes. Rook is still working on it."}
 
-    def typed(self, text):
+    def typed(self, text, images=()):
         """The owner typed on the answer card: the overlay's typed event, or RookHelper's typed line on a Mac. It is
-        the owner's typed request at the desk, as relay.py ask makes it, with no cap on its length."""
-        if not isinstance(text, str) or not text.strip():
+        the owner's typed request at the desk, with no cap on its length. images are the images pasted with it, as
+        bytes, in order: a message of images alone goes too."""
+        text = text if isinstance(text, str) else ""
+        if not text.strip() and not images:
             return
-        task = asyncio.create_task(self.ask_typed(text))
+        task = asyncio.create_task(self.ask_typed(text, images))
         self.typed_tasks = self.typed_tasks | {task}
         task.add_done_callback(lambda done: setattr(self, "typed_tasks", self.typed_tasks - {done}))
 
-    async def ask_typed(self, text):
+    def pasted(self, paths):
+        """The images the overlay's typed event names, read and removed: only its own files in rook-paste."""
+        folder = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-paste")
+        images = []
+        for path in paths if isinstance(paths, list) else ():
+            if not isinstance(path, str) or os.path.dirname(path) != folder:
+                continue
+            try:
+                with open(path, "rb") as f:
+                    images.append(f.read())
+                os.unlink(path)
+            except OSError as error:
+                self.log("paste_lost", error=error.strerror)
+        return images
+
+    async def ask_typed(self, text, images=()):
         """Go as the owner's spoken words go once heard (record): Enter cuts Rook's speech as the talk key does, and
         the words steer a running turn or start one, with the same screenshot. No queue: a turn never waits here."""
         try:
@@ -9042,7 +9060,17 @@ class Companion:
             shots = self.desk_shots(window, in_game)
             if heard is not None and self.stamp is heard:
                 self.settle_cut(keep_news=True)  # As after spoken words with no stop in them.
-            await self.submit(text, *await self.bounded_shots(shots, in_game), source="typed")
+            label, shots = await self.bounded_shots(shots, in_game)
+            # Pasted images go beside the desk's screenshot, as a device's images go with its request (request_label).
+            if images and (refused := self.no_images()):
+                label += " " + relay.settings.render(f"{OWNER_START} pasted {len(images)} "
+                                                     f"image{'s' * (len(images) > 1)}, dropped since {refused}.")
+            elif images:
+                listed = " ".join(relay.settings.render(f"{n} is an image {OWNER} pasted.")
+                                  for n in range(len(shots) + 1, len(shots) + len(images) + 1))
+                label = f"{label} {listed}" if shots else label.replace("Images: none.", f"Images: {listed}", 1)
+                shots = [*shots, *images]
+            await self.submit(text, label, shots, source="typed")
         except Exception as error:
             self.log("typed_failed", error=repr(error))
 
@@ -9079,7 +9107,7 @@ class Companion:
                     case "answer_closed":
                         self.pin_answer(message.get("answer"), message.get("newest"))
                     case "typed":
-                        self.typed(message.get("text"))
+                        self.typed(message.get("text"), self.pasted(message.get("images")))
                     case "permission":
                         self.answer_permission(message.get("allow", False), message.get("answers"), message.get("card"))
                     case "shown" | "show_error" as event:
@@ -12163,7 +12191,13 @@ class Companion:
                 self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
                 self.send_answers()
             if isinstance(event, dict) and event.get("type") == "typed":  # The owner typed on the panel's card.
-                self.typed(event.get("text"))
+                images = []
+                for data in event.get("images") if isinstance(event.get("images"), list) else ():
+                    try:  # The page's pasted images, as base64.
+                        images.append(base64.b64decode(data, validate=True))
+                    except (TypeError, ValueError):
+                        self.log("paste_lost", error="not base64")
+                self.typed(event.get("text"), images)
             if isinstance(event, dict) and event.get("type") == "talk_key":
                 self.last_key = time.monotonic()
                 self.save_presence()

@@ -722,8 +722,9 @@ static BOOL isLoopbackURL(NSURL *url) {
             [[NSWorkspace sharedWorkspace] openURL:url];
         }
     } else if ([action isEqualToString:@"typed"]) {  // The owner typed in the panel's box: Rook takes it as typed.
-        NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : nil;
-        if (text.length > 0) emitJSON(@{@"type": @"typed", @"text": text});
+        NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : @"";
+        NSArray *images = [body[@"images"] isKindOfClass:[NSArray class]] ? body[@"images"] : @[];  // base64, in order.
+        if (text.length > 0 || images.count > 0) emitJSON(@{@"type": @"typed", @"text": text, @"images": images});
     } else if ([action isEqualToString:@"copy_text"]) {
         NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : nil;
         if (text.length > 0) {

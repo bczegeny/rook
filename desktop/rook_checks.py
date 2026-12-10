@@ -631,7 +631,7 @@ def check_replay():
         REPLAY_GAP_SECONDS = 0.03
         # The box on the answer card: its typed text is the owner's typed request, and whitespace alone is nothing.
         asked = []
-        c.ask_typed = lambda text: asyncio.sleep(0, asked.append(text))
+        c.ask_typed = lambda text, images=(): asyncio.sleep(0, asked.append(text))
         for text in ("Two lines\nof typing.", " \n "):
             clicks.feed_data((json.dumps({"event": "typed", "text": text}) + "\n").encode())
         for _ in range(5):
@@ -6103,6 +6103,30 @@ def check_speech():
         await Companion.ask_typed(c, "What time is it?")
         assert c.pending_turns == {c.latest_turn} and prompts[-1].endswith("What time is it?"), (c.pending_turns, prompts[-1])
         c.pending_turns.clear()
+        # Pasted images: the overlay's own files are read and removed, and nothing outside its folder is read. They go
+        # beside the desk's screenshot, in order, each named in the label, and with no text too.
+        folder = os.path.join(os.environ["XDG_RUNTIME_DIR"], "rook-paste")
+        os.makedirs(folder, exist_ok=True)
+        paths = [os.path.join(folder, name) for name in ("a.png", "b.png")]
+        for path, data in zip(paths, (b"\x89PNG a", b"\x89PNG b")):
+            with open(path, "wb") as f:
+                f.write(data)
+        outside = os.path.join(os.environ["XDG_RUNTIME_DIR"], "other.png")
+        with open(outside, "wb") as f:
+            f.write(b"\x89PNG c")
+        images = Companion.pasted(c, [*paths, outside])
+        assert images == [b"\x89PNG a", b"\x89PNG b"] and not any(map(os.path.exists, paths)), images
+        assert os.path.exists(outside)
+        os.unlink(outside)
+        shots_sent, was_turn = [], c.harness.turn
+        c.harness.turn = lambda agent, session, turn, prompt, shots, *rest: (prompts.append(prompt),
+                                                                            shots_sent.append(list(shots)))
+        c.screenshot = lambda window: asyncio.sleep(0, ("Images: 1 is the focused window (Notes).", [b"desk"]))
+        await Companion.ask_typed(c, "", images)
+        c.harness.turn = was_turn
+        assert shots_sent[-1] == [b"desk", *images], shots_sent[-1]
+        assert "2 is an image" in prompts[-1] and "3 is an image" in prompts[-1], prompts[-1]
+        c.pending_turns.clear()
         # The worker closes after a failure in the reply: the failed piece and the one that played keep their parts.
         first, second, third = await answered(plan, abc, last)
         await worker(id=first, event="start")
@@ -7234,7 +7258,8 @@ def check_speech():
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover"}}]
                 # The panel's typing box: RookHelper's typed line is the owner's typed request, as on Linux.
                 asked = []
-                c.ask_typed = lambda text: asyncio.sleep(0, asked.append(text))
+                pictures = []
+                c.ask_typed = lambda text, images=(): asyncio.sleep(0, asked.append(text) or pictures.append(images))
                 await helper_says(b'{"type": "typed", "text": "From the Mac card.\\nLine two."}\n',
                                   b'{"type": "typed", "text": " "}\n')
                 # A paste far over asyncio's 64 KiB line limit arrives whole, in the pieces a pipe gives, and the
@@ -7243,10 +7268,13 @@ def check_speech():
                 line = (json.dumps({"type": "typed", "text": paste}) + "\n").encode()
                 await helper_says(line[:70000], line[70000:200000],
                                   line[200000:] + b'{"type": "typed", "text": "After."}\n')
+                # Pasted images come as base64, in order, and go with no text too; an entry that is not base64 is left.
+                await helper_says(b'{"type": "typed", "text": "", "images": ["iVBORyBvbmU=", "@@", "iVBORyB0d28="]}\n')
                 for _ in range(5):
                     await asyncio.sleep(0)
                 del c.ask_typed
-                assert asked == ["From the Mac card.\nLine two.", paste, "After."], [len(text) for text in asked]
+                assert asked == ["From the Mac card.\nLine two.", paste, "After.", ""], [len(text) for text in asked]
+                assert pictures[-1] == [b"\x89PNG one", b"\x89PNG two"], pictures[-1]
                 assert not c.typed_tasks, c.typed_tasks
             finally:
                 relay.read_settings = was_read

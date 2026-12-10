@@ -432,15 +432,66 @@
     drawLabel();
   }
 
-  // The box at the panel's foot: its text goes to Rook through RookHelper as the owner's typed request, and the box
-  // clears. Whitespace alone sends nothing. Without RookHelper the draft stays.
-  function sendTyped() {
+  // The box at the panel's foot: its text and pasted images go to Rook through RookHelper as the owner's typed
+  // request, and the box clears. Whitespace alone sends nothing; images alone go. Without RookHelper the draft stays.
+  async function sendTyped() {
     const compose = document.getElementById("answer-compose");
     const text = compose.value.trim();
-    if (text && postNative({ action: "typed", text })) {
-      compose.value = "";
+    const sending = pasted.slice();
+    if (!text && !sending.length) return;
+    const images = (await Promise.all(sending.map((item) => item.data))).filter(Boolean);
+    if (!postNative({ action: "typed", text, images })) return;
+    compose.value = "";
+    for (const item of sending) unpaste(item);
+    reportHits();
+  }
+
+  // Images pasted in the box, in order: each a chip with a preview, and its bytes as base64 once read. They live in
+  // the page's memory only, and Escape keeps them with the text.
+  let pasted = [];
+  const PASTE_TYPES = ["image/png", "image/jpeg", "image/webp"];  // The types the agent reads (harness.image_type).
+
+  function base64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let out = "";
+    for (let at = 0; at < bytes.length; at += 0x8000) out += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+    return btoa(out);
+  }
+
+  function attach(file) {
+    const chip = node("span", "chip");
+    const remove = node("button", "term", "✕");
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Remove the pasted image");
+    const item = { chip, data: file.arrayBuffer().then(base64, () => null) };
+    remove.addEventListener("click", () => {
+      unpaste(item);
       reportHits();
-    }
+    });
+    // A canvas preview: the page loads images from Rook only.
+    createImageBitmap(file).then((bitmap) => {
+      const canvas = node("canvas");
+      canvas.width = 80;
+      canvas.height = 52;
+      const scale = Math.max(80 / bitmap.width, 52 / bitmap.height);
+      canvas.getContext("2d").drawImage(bitmap, (80 - bitmap.width * scale) / 2, (52 - bitmap.height * scale) / 2,
+                                        bitmap.width * scale, bitmap.height * scale);
+      bitmap.close();
+      chip.prepend(canvas);
+      reportHits();
+    }, () => {});
+    chip.append(remove);
+    pasted.push(item);
+    const row = document.getElementById("answer-pasted");
+    row.append(chip);
+    row.hidden = false;
+    reportHits();
+  }
+
+  function unpaste(item) {
+    pasted = pasted.filter((kept) => kept !== item);
+    item.chip.remove();
+    document.getElementById("answer-pasted").hidden = !pasted.length;
   }
 
   function toggleAnswer() {
@@ -831,6 +882,16 @@
     copyAll.addEventListener("click", () => copyText(answer, copyAll, "copy all"));
     const compose = document.getElementById("answer-compose");
     compose.addEventListener("input", reportHits);  // The box grows with its text, and the panel's box with it.
+    // A paste with text pastes the text, as a chat box does; one with images and no text attaches them.
+    compose.addEventListener("paste", (e) => {
+      const items = [...(e.clipboardData?.items || [])];
+      if (items.some((item) => item.kind === "string" && item.type === "text/plain")) return;
+      const files = items.filter((item) => item.kind === "file" && PASTE_TYPES.includes(item.type))
+        .map((item) => item.getAsFile()).filter(Boolean);
+      if (!files.length) return;
+      e.preventDefault();
+      files.forEach(attach);
+    });
     // A click on a link opens it in the default browser, unless the press selected text; a code block's copy control
     // copies that block.
     body.addEventListener("click", (e) => {

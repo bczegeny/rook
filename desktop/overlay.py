@@ -98,8 +98,12 @@ Protocol, stdout (one JSON object per line, one per button press or viewer chang
         debug replay. With {"debug_replay": false}, the default, the click toggles the panel here as before)
     {"event": "answer_closed", "answer": "the answer shown", "newest": true}  (the answer panel closed on that answer;
         on an older one, Shift+left-click replays its turn until the panel next closes)
-    {"event": "typed", "text": "what the owner typed"}  (Enter in the box at the foot of the answer panel; Rook takes it
-        as the owner's typed request at the desk. Shift+Enter adds a line, and an empty box sends nothing)
+    {"event": "typed", "text": "what the owner typed", "images": ["/run/user/1000/rook-paste/a1b2.png"]}  (Enter in the
+        box at the foot of the answer panel; Rook takes it as the owner's typed request at the desk. Shift+Enter adds a
+        line, and an empty box sends nothing. "images", only when the owner pasted any, names the pasted images in
+        order: PNG files, mode 0600, in rook-paste in the runtime folder. Rook reads and removes each one. A clipboard
+        with text pastes the text, as in a chat box; one with only an image attaches it. A new overlay holds no draft,
+        so it removes what is left in that folder)
     {"event": "permission", "allow": true, "answers": {...}, "card": "the id of the card it answers"}
     {"event": "shown", "path": "...", "kind": "image"|"animation"|"video", "width": 1920, "height": 1080}
     {"event": "closed", "path": "...", "why": "click"|"escape"|"close mark"|"rook"|"replaced"|"ended"|"game"|"error"}
@@ -2833,6 +2837,22 @@ def _panel_rect(bounds, centre_x, anchor_y, moved=None, natural_h=None, share=TE
     return int(x), int(y), w, h, cap
 
 
+def _paste_dir():
+    """Where pasted images wait for Rook: in the runtime folder, which only the owner can read."""
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-paste")
+
+
+def _save_paste(data):
+    """Save a pasted image's PNG bytes in _paste_dir(), mode 0600, and return its path."""
+    folder = _paste_dir()
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, os.urandom(9).hex() + ".png")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return path
+
+
 def _hypr_socket(request, raw=False):
     """One request on Hyprland's command socket (as hyprctl -j would make), without starting a process. With raw, the
     answer's text, not JSON."""
@@ -3048,6 +3068,8 @@ def _term_css():
     .rook-term undershoot, .rook-term overshoot {{ background: none; }}
     .rook-term .compose {{ border-top: 1px solid rgba({amber}, 0.18); padding: {COMPOSE_PAD}px 0;
                            background-color: rgba(255, 255, 255, 0.04); }}
+    .rook-term .chip {{ border: 1px solid rgba({amber}, 0.45); border-radius: 4px; padding: 2px; }}
+    .rook-term .compose flowboxchild {{ padding: 0; }}
     """
 
 
@@ -11996,6 +12018,7 @@ class Overlay(Gtk.Application):
         self.stage = stage_link.StageLink(self._from_stage)
         self._stage_panel = False
         self._answer_shown = None  # The answer the panel holds now.
+        self.pasted = []  # (file, chip) for each image pasted in the box, in order, until it is sent or removed.
         self._answer_size = None  # ((answer, width), content height), so dragging does not lay the answer out again.
         self._answer_xy = (0, 0)
         self.panel_pos = None  # Where the owner dragged the panel, kept until Rook restarts.
@@ -14119,11 +14142,23 @@ class Overlay(Gtk.Application):
         # The text view lays a new line out after the edit, and its new height reaches the adjustment only then.
         compose_box.get_vadjustment().connect("changed", refit)
         compose_box.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        compose_box.add_css_class("compose")
+        compose.connect("paste-clipboard", self._compose_paste)
+        self.paste_row = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=100, row_spacing=6,
+                                     column_spacing=6, visible=False, margin_start=TERM_PAD_X, margin_end=TERM_PAD_X,
+                                     margin_bottom=6)
+        compose_area = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["compose"])
+        compose_area.append(self.paste_row)
+        compose_area.append(compose_box)
         frame.append(header)
         frame.append(scroll)
-        frame.append(compose_box)
+        frame.append(compose_area)
         win.set_child(frame)
+        folder = _paste_dir()  # A new overlay holds no draft: what the last one left goes.
+        for name in os.listdir(folder) if os.path.isdir(folder) else ():
+            try:
+                os.unlink(os.path.join(folder, name))
+            except OSError:
+                pass
         # With keyboard focus (after a click in the panel): Ctrl+C is the text view's own; Ctrl+Shift+C copies the
         # selection too, as in a terminal; Escape closes the panel.
         keys = Gtk.ShortcutController()
@@ -14144,10 +14179,73 @@ class Overlay(Gtk.Application):
         # ponytail: Enter during an input method's preedit sends too; ask GTK for the preedit if that bites.
         buffer = self.compose.get_buffer()
         text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
-        if text.strip():
-            self._emit({"event": "typed", "text": text.strip()})
+        if text.strip() or self.pasted:
+            images = [path for path, _ in self.pasted]
+            self._emit({"event": "typed", "text": text.strip(), **({"images": images} if images else {})})
             buffer.set_text("")
+            for _, chip in self.pasted:  # Rook removes the files once it has read them.
+                self.paste_row.remove(chip)
+            self.pasted = []
+            self.paste_row.set_visible(False)
         return True
+
+    def _compose_paste(self, view):
+        """Ctrl+V in the box. A clipboard with text pastes the text, as a chat box does; one with only an image attaches
+        it. GTK reads the image off the draw loop, and a thread saves it."""
+        clipboard = view.get_clipboard()
+        formats = clipboard.get_formats()
+        if formats.contain_gtype(GObject.TYPE_STRING) or not formats.contain_gtype(Gdk.Texture):
+            return
+        GObject.signal_stop_emission_by_name(view, "paste-clipboard")
+        clipboard.read_texture_async(None, self._pasted_texture)
+
+    def _pasted_texture(self, clipboard, result):
+        try:
+            texture = clipboard.read_texture_finish(result)
+        except GLib.Error:
+            return
+        if texture is None:
+            return
+
+        def save():
+            try:
+                path = _save_paste(texture.save_to_png_bytes().get_data())
+            except OSError:
+                return
+            GLib.idle_add(self._attach, path, texture)
+        threading.Thread(target=save, daemon=True).start()
+
+    def _attach(self, path, texture):
+        """A pasted image waits in the box as a chip, after those pasted before it, until it is sent or removed."""
+        self.pasted.append((path, self._paste_chip(path, texture)))
+        self.paste_row.set_visible(True)
+        if self.answer_open:
+            self._place_answer()
+        return False
+
+    def _paste_chip(self, path, texture):
+        """A small preview of the pasted image with a mark that removes it, in the card's button look."""
+        chip = Gtk.Box(spacing=4, css_classes=["chip"])
+        picture = Gtk.Picture.new_for_paintable(texture)
+        picture.set_content_fit(Gtk.ContentFit.COVER)
+        picture.set_size_request(40, 26)
+        chip.append(picture)
+        chip.append(self._term_button("✕", lambda _b: self._unpaste(path)))
+        self.paste_row.append(chip)
+        return chip
+
+    def _unpaste(self, path):
+        """Remove a pasted image from the box, and its file."""
+        for _, chip in [item for item in self.pasted if item[0] == path]:
+            self.paste_row.remove(chip)
+        self.pasted = [item for item in self.pasted if item[0] != path]
+        self.paste_row.set_visible(bool(self.pasted))
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        if self.answer_open:
+            self._place_answer()
 
     def _link_at(self, x, y):
         """The http or https address of the link at (x, y) in the text view, or None."""
@@ -14268,6 +14366,8 @@ class Overlay(Gtk.Application):
         if text <= box:  # All of the text fits: the line the view scrolled to while the box was short comes back.
             self.compose_box.get_vadjustment().set_value(0)
         box += 2 * COMPOSE_PAD
+        if self.paste_row.get_visible():  # The pasted images' row, over the text.
+            box += self.paste_row.measure(Gtk.Orientation.VERTICAL, w - 2 * TERM_PAD_X)[1] + 6
         key = (self.answer, w)
         if self._answer_size is None or self._answer_size[0] != key:
             page = Page(self.answer)
@@ -17325,6 +17425,7 @@ def _check_answer_while_busy():
     # and closing gives it back.
     ov, buffer, modes, focused = stand_in(), Gtk.TextBuffer(), [], []
     ov.compose = types.SimpleNamespace(get_buffer=lambda: buffer)
+    ov.pasted, ov.paste_row = [], types.SimpleNamespace(remove=lambda _chip: None, set_visible=lambda _on: None)
     buffer.set_text("Two lines\nof typing. ")
     assert not Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, Gdk.ModifierType.SHIFT_MASK)
     assert not Overlay._compose_key(ov, None, Gdk.KEY_a, 0, 0) and buffer.props.text == "Two lines\nof typing. "
@@ -17332,6 +17433,29 @@ def _check_answer_while_busy():
     buffer.set_text(" \n ")
     assert Overlay._compose_key(ov, None, Gdk.KEY_KP_Enter, 0, 0) and buffer.props.text == " \n "
     assert [e for e in closed if e["event"] == "typed"] == [{"event": "typed", "text": "Two lines\nof typing."}], closed
+    # A pasted image: saved where only the owner reads it, it waits as a chip and goes with Enter, with no text too;
+    # its chip's mark removes it and its file. Rook removes a sent one's file.
+    import tempfile
+    saved_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    with tempfile.TemporaryDirectory(prefix="rook_paste_") as runtime:
+        os.environ["XDG_RUNTIME_DIR"] = runtime
+        try:
+            ov._paste_chip = lambda path, texture: object()
+            first, second = _save_paste(b"\x89PNG one"), _save_paste(b"\x89PNG two")
+            assert os.path.dirname(first) == os.path.join(runtime, "rook-paste")
+            assert os.stat(first).st_mode & 0o777 == 0o600, oct(os.stat(first).st_mode)
+            Overlay._attach(ov, first, None)
+            Overlay._attach(ov, second, None)
+            Overlay._unpaste(ov, first)
+            assert not os.path.exists(first) and [path for path, _ in ov.pasted] == [second], ov.pasted
+            buffer.set_text("")
+            assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0) and ov.pasted == [], ov.pasted
+            assert closed[-1] == {"event": "typed", "text": "", "images": [second]}, closed[-1]
+            assert os.path.exists(second)
+        finally:
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+            if saved_runtime is not None:
+                os.environ["XDG_RUNTIME_DIR"] = saved_runtime
     saved = LayerShell.set_keyboard_mode, LayerShell.get_keyboard_mode
     LayerShell.set_keyboard_mode = lambda _win, mode: modes.append(mode)
     LayerShell.get_keyboard_mode = lambda _win: modes[-1] if modes else LayerShell.KeyboardMode.NONE
