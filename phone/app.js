@@ -404,8 +404,16 @@ function renderPresence() {
     ?? (mood === "speaking" && app.collapsed && !app.card ? "Speaking" : "");  // With no text to read, speech says so too.
   $("presence-label").textContent = label;
   $("shell").dataset.mood = mood;
-  $("presence").setAttribute("aria-label", voice.phase === "recording" ? "Stop and send to Rook"
-    : voice.playing ? "Stop Rook speaking and talk" : "Talk to Rook");
+  const talkLabel = voice.phase === "recording" ? "Stop and send to Rook"
+    : voice.playing ? "Stop Rook speaking and talk" : "Talk to Rook";
+  $("presence").setAttribute("aria-label", talkLabel);
+  const mic = $("ask-mic");
+  if (mic) {
+    const active = voice.phase === "recording" || voice.phase === "asking";
+    mic.setAttribute("aria-pressed", String(active));
+    mic.setAttribute("aria-label", talkLabel);
+    mic.dataset.phase = voice.phase;
+  }
   if (typeof RookPresence !== "undefined") RookPresence.set(mood, doing?.kind ?? null, doing?.n ?? null);
   renderNote();
 }
@@ -836,6 +844,7 @@ function setupVoice() {
     }
   }
   $("presence").addEventListener("click", onPresenceTap);
+  $("ask-mic")?.addEventListener("click", onPresenceTap);
   const toggle = $("ask-voice");
   const aloud = () => toggle.getAttribute("aria-pressed") === "true";
   toggle.setAttribute("aria-pressed", String(store.get("rook.aloud") === true));

@@ -762,6 +762,13 @@ p, h1, h2, h3, ul, ol { margin: 0; }
 .tool-button .flag { position: absolute; inset-block-start: 8px; inset-inline-end: 7px; }
 .voice-toggle[aria-pressed="true"] { color: var(--amber); }
 .voice-toggle[aria-pressed="false"] .icon { opacity: 0.7; }
+.mic-button .icon { opacity: 0.82; }
+.mic-button[aria-pressed="true"] {
+  color: #fff;
+  background: color-mix(in oklch, var(--amber) 72%, #c93b2b);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--amber) 28%, transparent);
+}
+.mic-button[aria-pressed="true"] .icon { opacity: 1; }
 
 @media (hover: hover) and (pointer: fine) {
   .tool-button:hover { color: var(--pale-gold); }
@@ -769,10 +776,10 @@ p, h1, h2, h3, ul, ol { margin: 0; }
 
 .composer {
   display: grid;
-  grid-template-columns: 1fr auto auto;
+  grid-template-columns: 1fr auto auto auto;
   align-items: end;
-  gap: 4px;
-  padding: 3px 3px 3px 16px;
+  gap: 2px;
+  padding: 3px 3px 3px 14px;
   border: 1px solid var(--edge);
   border-radius: 24px;
   background: var(--surface);
@@ -782,8 +789,13 @@ p, h1, h2, h3, ul, ol { margin: 0; }
 
 /* With photos on offer (protocol 4), the attach control leads the field. */
 .composer:has(> .attach:not([hidden])) {
-  grid-template-columns: auto 1fr auto auto;
+  grid-template-columns: auto 1fr auto auto auto;
   padding-inline-start: 3px;
+}
+
+@media (max-width: 420px) {
+  .composer .tool-button { inline-size: 38px; block-size: 40px; }
+  .composer .tool-button .icon { inline-size: 20px; block-size: 20px; }
 }
 
 /* The photos that go with the next request, over the field. */
