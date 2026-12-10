@@ -733,7 +733,8 @@ TERM_BG = (0.043, 0.047, 0.059)
 TERM_FG = (0.86, 0.84, 0.78)
 TERM_DIM = (0.52, 0.52, 0.55)
 TERM_CODE_BG = (1.0, 0.92, 0.70, 0.055)
-COMPOSE_SHARE, COMPOSE_MIN_H = 0.4, 36  # The typing box grows to this share of the panel's cap, then scrolls.
+COMPOSE_SHARE, COMPOSE_MIN_H = 0.4, 18  # The typing box's text grows to this share of the panel's cap, then scrolls.
+COMPOSE_PAD = 9  # The box's own room above and below its text, outside the scrolling text.
 TERM_FONTS = ["JetBrainsMono Nerd Font", "JetBrains Mono", "Noto Sans Mono", "monospace"]
 CODE_TINT = (0.76, 0.86, 0.98)
 LINK_TINT = (0.96, 0.78, 0.48)
@@ -3045,8 +3046,8 @@ def _term_css():
     .rook-term scrollbar slider {{ background-color: rgba({amber}, 0.45); min-width: 3px; min-height: 24px;
                                    border-radius: 2px; }}
     .rook-term undershoot, .rook-term overshoot {{ background: none; }}
-    .rook-term .compose {{ border-top: 1px solid rgba({amber}, 0.18); }}
-    .rook-term .compose textview, .rook-term .compose textview text {{ background: rgba(255, 255, 255, 0.04); }}
+    .rook-term .compose {{ border-top: 1px solid rgba({amber}, 0.18); padding: {COMPOSE_PAD}px 0;
+                           background-color: rgba(255, 255, 255, 0.04); }}
     """
 
 
@@ -14103,13 +14104,15 @@ class Overlay(Gtk.Application):
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         # The box at the foot, where the owner types to Rook: Enter sends, Shift+Enter adds a line. It keeps its draft
         # when the panel closes. The text view's own keys do paste, copy, undo, selection and input methods.
-        compose = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=TERM_PAD_X, right_margin=TERM_PAD_X,
-                               top_margin=9, bottom_margin=9)
+        compose = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=TERM_PAD_X, right_margin=TERM_PAD_X)
         enter = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         enter.connect("key-pressed", self._compose_key)
         compose.add_controller(enter)
-        compose.get_buffer().connect("changed", lambda _b: self.answer_open and GLib.idle_add(self._place_answer))
+        refit = lambda *_: self.answer_open and GLib.idle_add(self._place_answer)  # noqa: E731
+        compose.get_buffer().connect("changed", refit)
         compose_box = Gtk.ScrolledWindow(child=compose)
+        # The text view lays a new line out after the edit, and its new height reaches the adjustment only then.
+        compose_box.get_vadjustment().connect("changed", refit)
         compose_box.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         compose_box.add_css_class("compose")
         frame.append(header)
@@ -14251,10 +14254,15 @@ class Overlay(Gtk.Application):
             x, y, w, h, cap = stage.answer_rect(natural, moved)
             return x + self.left, y + self.top, w, h, cap
         w, cap = rect()[2], rect()[4]
-        box = int(min(max(self.compose.measure(Gtk.Orientation.VERTICAL, w)[1], COMPOSE_MIN_H), COMPOSE_SHARE * cap))
-        self.compose_box.set_min_content_height(-1)
-        self.compose_box.set_max_content_height(box)
-        self.compose_box.set_min_content_height(box)
+        text = max(self.compose.measure(Gtk.Orientation.VERTICAL, w)[1], COMPOSE_MIN_H)
+        box = int(min(text, COMPOSE_SHARE * cap))
+        if box != self.compose_box.get_max_content_height():
+            self.compose_box.set_min_content_height(-1)
+            self.compose_box.set_max_content_height(box)
+            self.compose_box.set_min_content_height(box)
+        if text <= box:  # All of the text fits: the line the view scrolled to while the box was short comes back.
+            self.compose_box.get_vadjustment().set_value(0)
+        box += 2 * COMPOSE_PAD
         key = (self.answer, w)
         if self._answer_size is None or self._answer_size[0] != key:
             page = Page(self.answer)

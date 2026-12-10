@@ -390,17 +390,26 @@ body.caption-hover #caption {
 }
 
 /* The typing box at the panel's foot, as on Linux: it grows with its text to 30% of the screen's height, then
-   scrolls. */
-#answer-compose {
+   scrolls. The fill and the room above and below sit on the box around the text, so a scrolled line never meets
+   the divider. */
+#answer-panel .compose {
   flex: none;
+  padding-block: 9px;
+  border-block-start: 1px solid rgb(var(--amber) / 0.18);
+  background: rgb(255 255 255 / 0.04);
+}
+
+#answer-compose {
+  display: block;
+  box-sizing: border-box;
+  inline-size: 100%;
   field-sizing: content;
   min-block-size: 1lh;
   max-block-size: 30vh;
   margin: 0;
-  padding: 9px var(--pad-x);
+  padding: 0 var(--pad-x);
   border: none;
-  border-block-start: 1px solid rgb(var(--amber) / 0.18);
-  background: rgb(255 255 255 / 0.04);
+  background: none;
   color: var(--term-fg);
   font: inherit;
   caret-color: var(--pale-gold);
