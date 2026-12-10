@@ -684,6 +684,13 @@ class PhoneSession:
             return {"kind": wait.get("kind"), "reason": wait.get("reason"), "waiting": True}
         return None
 
+    async def _safe_side_read(self, label, fn, default, timeout=3.0):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(fn), timeout=timeout)
+        except Exception as exc:
+            print(f"rook: snapshot {label} read degraded ({type(exc).__name__})", file=sys.stderr)
+            return default
+
     async def snapshot(self, device_id):
         if not (self.lists_task and not self.lists_task.done()):  # A running watcher's baseline is older still.
             self.marks = await asyncio.to_thread(list_marks, self.c.journal.file)  # Before the lists are read.
@@ -693,8 +700,11 @@ class PhoneSession:
                 else self.c.overlay_last.get("state") or "ready",
                 "card": self.card(), "dark": dark, "restart": self.restart(),
                 "held": getattr(self.c, "held_waiting", None)}
-        listed, mail, focus = await asyncio.gather(asyncio.to_thread(read_work), asyncio.to_thread(read_mailbox),
-                                                   asyncio.to_thread(mailbox.focus_get))
+        listed, mail, focus = await asyncio.gather(
+            self._safe_side_read("work", read_work, {"open": 0, "items": []}),
+            self._safe_side_read("mailbox", read_mailbox, {"open": 0, "items": []}),
+            self._safe_side_read("focus", mailbox.focus_get, None),
+        )
         live["activity"] = self.running_activity()
         return {"protocol": PROTOCOL, **durable, **live, "work": listed, "mailbox": mail,
                 "focus": focus and {"topic": focus.get("topic"), "until": focus.get("until")}}
