@@ -389,6 +389,34 @@ body.caption-hover #caption {
   overflow-wrap: anywhere;
 }
 
+/* The typing box at the panel's foot, as on Linux: it grows with its text to 30% of the screen's height, then
+   scrolls. */
+#answer-compose {
+  flex: none;
+  field-sizing: content;
+  min-block-size: 1lh;
+  max-block-size: 30vh;
+  margin: 0;
+  padding: 9px var(--pad-x);
+  border: none;
+  border-block-start: 1px solid rgb(var(--amber) / 0.18);
+  background: rgb(255 255 255 / 0.04);
+  color: var(--term-fg);
+  font: inherit;
+  caret-color: var(--pale-gold);
+  resize: none;
+}
+
+#answer-compose:focus-visible {
+  outline: 1px solid rgb(var(--amber) / 0.35);
+  outline-offset: -2px;
+}
+
+#answer-compose::selection {
+  background-color: rgb(var(--amber) / 0.35);
+  color: rgb(255 246 224);
+}
+
 #answer-body:focus-visible {
   outline: 1px solid rgb(var(--amber) / 0.35);
   outline-offset: -2px;

@@ -475,6 +475,23 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @implementation PresencePanel
 - (BOOL)canBecomeKeyWindow { return self.takesKeys; }
 - (BOOL)canBecomeMainWindow { return NO; }
+
+// An accessory app has no Edit menu, so with the answer panel open Cmd+X, Cmd+V, Cmd+Z and Shift+Cmd+Z go to the page
+// here, for its typing box. Cmd+C and Cmd+A stay with the page (presence-host.js).
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags mods = event.modifierFlags
+        & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
+    NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+    SEL action = NULL;
+    if (mods == NSEventModifierFlagCommand) {
+        action = [key isEqualToString:@"x"] ? @selector(cut:) : [key isEqualToString:@"v"] ? @selector(paste:)
+            : [key isEqualToString:@"z"] ? @selector(undo:) : NULL;
+    } else if (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [key isEqualToString:@"z"]) {
+        action = @selector(redo:);
+    }
+    if (self.takesKeys && action && [NSApp sendAction:action to:nil from:self]) return YES;
+    return [super performKeyEquivalent:event];
+}
 @end
 
 @interface PanelScriptProxy : NSObject <WKScriptMessageHandler>
@@ -700,6 +717,9 @@ static BOOL isLoopbackURL(NSURL *url) {
         if (url && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
             [[NSWorkspace sharedWorkspace] openURL:url];
         }
+    } else if ([action isEqualToString:@"typed"]) {  // The owner typed in the panel's box: Rook takes it as typed.
+        NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : nil;
+        if (text.length > 0) emitJSON(@{@"type": @"typed", @"text": text});
     } else if ([action isEqualToString:@"copy_text"]) {
         NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : nil;
         if (text.length > 0) {

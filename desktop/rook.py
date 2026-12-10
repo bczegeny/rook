@@ -9022,6 +9022,15 @@ class Companion:
             self.waiters.pop(self.latest_turn, None)
             return {"ok": False, "error": "No answer within five minutes. Rook is still working on it."}
 
+    async def typed(self, text):
+        """The owner typed on the answer card: the overlay's typed event, or RookHelper's typed line on a Mac. It is
+        the owner's typed request at the desk, as relay.py ask makes it, with no cap on its length."""
+        if not isinstance(text, str) or not text.strip():
+            return
+        answer = await self.ask(text)
+        if not answer.get("ok"):
+            self.log("typed_failed", error=answer.get("error"))
+
     async def read_overlay(self):
         while True:
             async for message in messages(self.overlay.stdout):
@@ -9036,6 +9045,8 @@ class Companion:
                             send(self.overlay, {"toggle_answer": True})
                     case "answer_closed":
                         self.pin_answer(message.get("answer"), message.get("newest"))
+                    case "typed":
+                        asyncio.create_task(self.typed(message.get("text")))
                     case "permission":
                         self.answer_permission(message.get("allow", False), message.get("answers"), message.get("card"))
                     case "shown" | "show_error" as event:
@@ -12130,6 +12141,8 @@ class Companion:
             if isinstance(event, dict) and event.get("type") == "ready":
                 self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
                 self.send_answers()
+            if isinstance(event, dict) and event.get("type") == "typed":  # The owner typed on the panel's card.
+                asyncio.create_task(self.typed(event.get("text")))
             if isinstance(event, dict) and event.get("type") == "talk_key":
                 self.last_key = time.monotonic()
                 self.save_presence()

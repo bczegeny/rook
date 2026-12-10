@@ -60,17 +60,16 @@
   }
 
   // Tell RookHelper whether the panel is open (it sizes the window for it) and where the page takes the pointer: the
-  // swarm while there is an answer, the open panel, and the captions while they can open one, as Linux's _input_rects.
+  // swarm, the open panel, and the captions while they can open one, as Linux's _input_rects.
   function reportHits() {
     const box = (el, grow = [0, 0, 0, 0]) => {
       const r = el.getBoundingClientRect();
       return [r.left - grow[0], r.top - grow[1], r.width + grow[0] + grow[2], r.height + grow[1] + grow[3]].map(Math.round);
     };
     const hits = [];
-    // A hover on the resting loop opens the threads in flight, with or without an answer.
-    const loop = Boolean(answer) || Boolean(flights?.hoverable());
-    document.getElementById("swarm-hit").hidden = !loop;
-    if (loop) hits.push(box(document.getElementById("swarm-hit")));
+    // A click on the resting loop opens the panel, with no answer yet too, so the owner can type to Rook. A hover opens
+    // the threads in flight.
+    hits.push(box(document.getElementById("swarm-hit")));
     for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
     if (panelOpen) hits.push(box(document.getElementById("answer-panel")));
     else if (captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
@@ -399,8 +398,8 @@
   // The panel opens on the newest answer, fades in over 0.2 s as on Linux, and fades out before RookHelper shrinks
   // the window back.
   function openAnswer() {
-    if (!answer || panelOpen) return;
-    if (answerAt !== answers.length - 1) {
+    if (panelOpen) return;
+    if (answers.length && answerAt !== answers.length - 1) {
       answer = answers.at(-1);
       answerAt = answers.length - 1;
       showHistory();
@@ -412,6 +411,7 @@
     if (shownText !== answer) showAnswer();
     else document.getElementById("answer-body").scrollTop = 0;
     requestAnimationFrame(() => panel.classList.add("shown"));
+    document.getElementById("answer-compose").focus({ preventScroll: true });
     setCaptionHover(false);
     reportHits();
   }
@@ -426,6 +426,17 @@
       reportHits();
     }, 200);
     drawLabel();
+  }
+
+  // The box at the panel's foot: its text goes to Rook through RookHelper as the owner's typed request, and the box
+  // clears. Whitespace alone sends nothing. Without RookHelper the draft stays.
+  function sendTyped() {
+    const compose = document.getElementById("answer-compose");
+    const text = compose.value.trim();
+    if (text && postNative({ action: "typed", text })) {
+      compose.value = "";
+      reportHits();
+    }
   }
 
   function toggleAnswer() {
@@ -813,6 +824,8 @@
       reportHits();
     });
     copyAll.addEventListener("click", () => copyText(answer, copyAll, "copy all"));
+    const compose = document.getElementById("answer-compose");
+    compose.addEventListener("input", reportHits);  // The box grows with its text, and the panel's box with it.
     // A click on a link opens it in the default browser, unless the press selected text; a code block's copy control
     // copies that block.
     body.addEventListener("click", (e) => {
@@ -828,9 +841,21 @@
     });
     // With keyboard focus (after a click in the panel): Cmd+C copies the selection, Cmd+A selects the answer, Escape
     // closes the panel, and the arrows, Page Up, Page Down, Home, End and Space scroll the page.
+    // In the typing box: Enter sends, Shift+Enter adds a line, and Enter that ends an input method's word only ends it.
+    // Cmd+C and Cmd+A work on the box here; RookHelper sends Cmd+X, Cmd+V and undo to it (an accessory app has no
+    // Edit menu). The arrows, word moves and the rest are the text field's own.
     window.addEventListener("keydown", (e) => {
       if (!panelOpen) return;
       const key = e.key.toLowerCase();
+      if (e.target === compose) {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) sendTyped();
+        else if (e.key === "Escape") closeAnswer();
+        else if (e.metaKey && key === "c") copyText(compose.value.slice(compose.selectionStart, compose.selectionEnd));
+        else if (e.metaKey && key === "a") compose.select();
+        else return;
+        e.preventDefault();
+        return;
+      }
       if (e.key === "Escape") {
         closeAnswer();
       } else if (e.metaKey && key === "c" || e.ctrlKey && e.shiftKey && key === "c") {
@@ -869,6 +894,7 @@
     apply,
     toggleAnswer,
     stepHistory,
+    sendTyped,
     info() {
       return {
         ready: state.ready,

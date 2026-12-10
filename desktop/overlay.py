@@ -98,6 +98,8 @@ Protocol, stdout (one JSON object per line, one per button press or viewer chang
         debug replay. With {"debug_replay": false}, the default, the click toggles the panel here as before)
     {"event": "answer_closed", "answer": "the answer shown", "newest": true}  (the answer panel closed on that answer;
         on an older one, Shift+left-click replays its turn until the panel next closes)
+    {"event": "typed", "text": "what the owner typed"}  (Enter in the box at the foot of the answer panel; Rook takes it
+        as the owner's typed request at the desk. Shift+Enter adds a line, and an empty box sends nothing)
     {"event": "permission", "allow": true, "answers": {...}, "card": "the id of the card it answers"}
     {"event": "shown", "path": "...", "kind": "image"|"animation"|"video", "width": 1920, "height": 1080}
     {"event": "closed", "path": "...", "why": "click"|"escape"|"close mark"|"rook"|"replaced"|"ended"|"game"|"error"}
@@ -731,6 +733,7 @@ TERM_BG = (0.043, 0.047, 0.059)
 TERM_FG = (0.86, 0.84, 0.78)
 TERM_DIM = (0.52, 0.52, 0.55)
 TERM_CODE_BG = (1.0, 0.92, 0.70, 0.055)
+COMPOSE_SHARE, COMPOSE_MIN_H = 0.4, 36  # The typing box grows to this share of the panel's cap, then scrolls.
 TERM_FONTS = ["JetBrainsMono Nerd Font", "JetBrains Mono", "Noto Sans Mono", "monospace"]
 CODE_TINT = (0.76, 0.86, 0.98)
 LINK_TINT = (0.96, 0.78, 0.48)
@@ -3042,6 +3045,8 @@ def _term_css():
     .rook-term scrollbar slider {{ background-color: rgba({amber}, 0.45); min-width: 3px; min-height: 24px;
                                    border-radius: 2px; }}
     .rook-term undershoot, .rook-term overshoot {{ background: none; }}
+    .rook-term .compose {{ border-top: 1px solid rgba({amber}, 0.18); }}
+    .rook-term .compose textview, .rook-term .compose textview text {{ background: rgba(255, 255, 255, 0.04); }}
     """
 
 
@@ -13788,7 +13793,7 @@ class Overlay(Gtk.Application):
             self.scene.replay_pulse_at = time.monotonic()
         if isinstance(msg.get("debug_replay"), bool):
             self.replay_on = msg["debug_replay"]
-        if msg.get("toggle_answer") is True and self.answer:
+        if msg.get("toggle_answer") is True:
             self._toggle_answer()
         if isinstance(msg.get("answers"), list):
             if seeded := [text for text in msg["answers"] if isinstance(text, str) and text.strip()][-ANSWER_HISTORY:]:
@@ -14096,9 +14101,22 @@ class Overlay(Gtk.Application):
         view.add_controller(motion)
         scroll = Gtk.ScrolledWindow(child=view)
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        # The box at the foot, where the owner types to Rook: Enter sends, Shift+Enter adds a line. It keeps its draft
+        # when the panel closes. The text view's own keys do paste, copy, undo, selection and input methods.
+        compose = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=TERM_PAD_X, right_margin=TERM_PAD_X,
+                               top_margin=9, bottom_margin=9)
+        enter = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        enter.connect("key-pressed", self._compose_key)
+        compose.add_controller(enter)
+        compose.get_buffer().connect("changed", lambda _b: self.answer_open and GLib.idle_add(self._place_answer))
+        compose_box = Gtk.ScrolledWindow(child=compose)
+        compose_box.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        compose_box.add_css_class("compose")
         frame.append(header)
         frame.append(scroll)
+        frame.append(compose_box)
         win.set_child(frame)
+        win.set_focus(compose)  # A click on the panel gives it the keyboard, and the typing goes to the box.
         # With keyboard focus (after a click in the panel): Ctrl+C is the text view's own; Ctrl+Shift+C copies the
         # selection too, as in a terminal; Escape closes the panel.
         keys = Gtk.ShortcutController()
@@ -14108,7 +14126,21 @@ class Overlay(Gtk.Application):
                                            Gtk.CallbackAction.new(lambda *_: self._close_answer() or True)))
         win.add_controller(keys)
         self.answer_win, self.answer_frame, self.answer_scroll, self.answer_view = win, frame, scroll, view
+        self.compose, self.compose_box = compose, compose_box
         self._show_history()
+
+    def _compose_key(self, _keys, keyval, _code, state):
+        """Enter sends the box's text to Rook and clears it; the box keeps the keyboard. Shift+Enter is the text
+        view's own new line. Whitespace alone sends nothing."""
+        if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter) or state & Gdk.ModifierType.SHIFT_MASK:
+            return False
+        # ponytail: Enter during an input method's preedit sends too; ask GTK for the preedit if that bites.
+        buffer = self.compose.get_buffer()
+        text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+        if text.strip():
+            self._emit({"event": "typed", "text": text.strip()})
+            buffer.set_text("")
+        return True
 
     def _link_at(self, x, y):
         """The http or https address of the link at (x, y) in the text view, or None."""
@@ -14220,13 +14252,17 @@ class Overlay(Gtk.Application):
             x, y, w, h, cap = stage.answer_rect(natural, moved)
             return x + self.left, y + self.top, w, h, cap
         w, cap = rect()[2], rect()[4]
+        box = int(min(max(self.compose.measure(Gtk.Orientation.VERTICAL, w)[1], COMPOSE_MIN_H), COMPOSE_SHARE * cap))
+        self.compose_box.set_min_content_height(-1)
+        self.compose_box.set_max_content_height(box)
+        self.compose_box.set_min_content_height(box)
         key = (self.answer, w)
         if self._answer_size is None or self._answer_size[0] != key:
             page = Page(self.answer)
             page.lay_out(self.answer_view.get_pango_context(), w - 2)
             self._answer_size = (key, page.height)
-        content = int(min(self._answer_size[1], cap - TERM_HEAD_H - 2))
-        x, y, w, h, cap = rect(TERM_HEAD_H + 2 + content, self.panel_pos)
+        content = int(min(self._answer_size[1], cap - TERM_HEAD_H - 2 - box))
+        x, y, w, h, cap = rect(TERM_HEAD_H + 2 + content + box, self.panel_pos)
         self.answer_scroll.set_min_content_height(-1)  # GTK wants min <= max at every step.
         self.answer_scroll.set_max_content_height(content)
         self.answer_scroll.set_min_content_height(content)
@@ -14285,12 +14321,13 @@ class Overlay(Gtk.Application):
             self._show_answer(keep_scroll=same)
 
     def _open_answer(self):
-        if not self.answer or self.answer_open or self._stage_panel:
+        """Open the panel, with no answer yet too, so the owner can type to Rook. The stage host draws only answers."""
+        if self.answer_open or self._stage_panel:
             return
-        if self.answer_at != len(self.answers) - 1:  # The panel opens on the newest answer.
+        if self.answers and self.answer_at != len(self.answers) - 1:  # The panel opens on the newest answer.
             self.answer, self.answer_at = self.answers[-1], len(self.answers) - 1
             self._show_history()
-        if self._staging():
+        if self.answer and self._staging():
             self._stage_context()
             if self.stage.send(self._stage_panel_message()):
                 self._stage_panel = True
@@ -14313,6 +14350,8 @@ class Overlay(Gtk.Application):
                         "newest": self.answer_at >= len(self.answers) - 1})
         if self._stage_panel:
             self._stage_hide()
+        if self.answer_open:  # The keyboard goes back at once.
+            LayerShell.set_keyboard_mode(self.answer_win, LayerShell.KeyboardMode.NONE)
         self.answer_open = False
         if at_once:
             self.answer_mix = 0.0
@@ -14326,7 +14365,7 @@ class Overlay(Gtk.Application):
             self._open_answer()
 
     def _caption_clicked(self, *_):
-        if self.details.strip() and self.scene.captions:
+        if self.details.strip() and self.scene.captions and self.answer:
             self._toggle_answer()
 
     def _on_loop(self, x, y, busy=False):
@@ -14412,7 +14451,7 @@ class Overlay(Gtk.Application):
                 # Rook reads Shift from the keyboard, as in _replay_clicked, and answers a plain click with the toggle.
                 self._emit({"event": "loop_click",
                             "shift": bool(gesture and gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)})
-            elif self._on_loop(x, y, busy=True) and self.answer:  # While Rook works too.
+            elif self._on_loop(x, y, busy=True):  # While Rook works too, and with no answer yet: the box is there.
                 self._toggle_answer()
             elif self._on_stage_captions(x, y):
                 self._caption_clicked()
@@ -17016,8 +17055,8 @@ def _check_placement():
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
-    # A left click on the resting loop. With debug_replay off, the default, it toggles an answer's panel here and tells
-    # Rook nothing, as before. On, it goes to Rook, answer or not, and Rook's toggle_answer toggles a panel with an answer.
+    # A left click on the resting loop. With debug_replay off, the default, it toggles the panel here, answer or not, and
+    # tells Rook nothing. On, it goes to Rook, and Rook's toggle_answer toggles the panel.
     ov = types.SimpleNamespace(wow=False, replay_on=False, emitted=[], toggled=[], dark=False, stage_on=False,
                                scene=Scene(0.0), _staged=None, opacity=1.0, face=None, spoken="", details="", details_replayed=False,
                                area=types.SimpleNamespace(queue_draw=lambda: None))
@@ -17030,10 +17069,11 @@ def _check_placement():
         ov.carry = [None, (0, 0), (10.0, 10.0), False]
         Overlay._carry_end(ov, None, 0.0, 0.0)
         assert ov.emitted == ([{"event": "loop_click", "shift": False}] if on else []), (answer, on, ov.emitted)
-        assert ov.toggled == ([True] if answer and not on else []), (answer, on, ov.toggled)
+        # With no answer too: the card opens empty, with its box to type to Rook.
+        assert ov.toggled == ([] if on else [True]), (answer, on, ov.toggled)
         ov.toggled[:] = []
         Overlay.handle(ov, {"toggle_answer": True})
-        assert ov.toggled == ([True] if answer else []), (answer, on, ov.toggled)
+        assert ov.toggled == [True], (answer, on, ov.toggled)
     _check_answer_while_busy()
     _check_links()
     # The companion stage's Stop card on hover: Rook stays in the middle, and the card touches its pointer box.
@@ -17261,7 +17301,35 @@ def _check_answer_while_busy():
     ov.scene.captions, ov.scene.caption_box = True, (0, 0, 100, 20)
     ov._caption_clicked()
     assert not ov._stage_panel and len(ov._input_rects()) == 1, ov._input_rects()
-    print("the answer card while busy: ok")
+    # The box at the panel's foot: Enter sends and clears it, Shift+Enter is the text view's own new line, and
+    # whitespace sends nothing. The panel opens with no answer too; it takes the keyboard on demand, never in the game,
+    # and closing gives it back.
+    ov, buffer, modes = stand_in(), Gtk.TextBuffer(), []
+    ov.compose = types.SimpleNamespace(get_buffer=lambda: buffer)
+    buffer.set_text("Two lines\nof typing. ")
+    assert not Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, Gdk.ModifierType.SHIFT_MASK)
+    assert not Overlay._compose_key(ov, None, Gdk.KEY_a, 0, 0) and buffer.props.text == "Two lines\nof typing. "
+    assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0) and buffer.props.text == ""
+    buffer.set_text(" \n ")
+    assert Overlay._compose_key(ov, None, Gdk.KEY_KP_Enter, 0, 0) and buffer.props.text == " \n "
+    assert [e for e in closed if e["event"] == "typed"] == [{"event": "typed", "text": "Two lines\nof typing."}], closed
+    saved = LayerShell.set_keyboard_mode, LayerShell.get_keyboard_mode
+    LayerShell.set_keyboard_mode = lambda _win, mode: modes.append(mode)
+    LayerShell.get_keyboard_mode = lambda _win: modes[-1] if modes else LayerShell.KeyboardMode.NONE
+    try:
+        ov.__dict__.update(_staging=lambda: False, _answer_shown=None, _place_answer=lambda: None,
+                           answer_win=types.SimpleNamespace(set_opacity=lambda _o: None, set_visible=lambda _v: None))
+        ov._answer_keyboard = Overlay._answer_keyboard.__get__(ov)
+        ov._open_answer()
+        assert ov.answer_open and modes == [LayerShell.KeyboardMode.ON_DEMAND], modes
+        ov._close_answer()
+        assert not ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, modes
+        ov.wow = ov.in_game = True
+        ov._open_answer()
+        assert ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, "the box took the keyboard in the game"
+    finally:
+        LayerShell.set_keyboard_mode, LayerShell.get_keyboard_mode = saved
+    print("the answer card while busy, and its typing box: ok")
 
 
 def _check_render():

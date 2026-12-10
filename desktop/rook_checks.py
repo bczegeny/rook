@@ -629,6 +629,15 @@ def check_replay():
         assert c.replay_task is None and task.cancelled(), task
         assert [m["state"] for m in shown if m.get("state")][-1] == "result", shown
         REPLAY_GAP_SECONDS = 0.03
+        # The box on the answer card: its typed text is the owner's typed request, and whitespace alone is nothing.
+        asked = []
+        c.ask = lambda text: asyncio.sleep(0, asked.append(text) or {"ok": True})
+        for text in ("Two lines\nof typing.", " \n "):
+            clicks.feed_data((json.dumps({"event": "typed", "text": text}) + "\n").encode())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert asked == ["Two lines\nof typing."], asked
+        del c.ask
         overlay_reader.cancel()
         voice.feed_eof()
         await reader
@@ -7204,6 +7213,15 @@ def check_speech():
                 await helper_says(b'{"type": "keys_ready", "keys": ["RightAlt"]}\n', b'{"type": "ready"}\n')
                 assert [json.loads(line) for line in piped] == [
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover"}}]
+                # The panel's typing box: RookHelper's typed line is the owner's typed request, as on Linux.
+                asked = []
+                c.ask = lambda text: asyncio.sleep(0, asked.append(text) or {"ok": True})
+                await helper_says(b'{"type": "typed", "text": "From the Mac card.\\nLine two."}\n',
+                                  b'{"type": "typed", "text": " "}\n')
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                del c.ask
+                assert asked == ["From the Mac card.\nLine two."], asked
             finally:
                 relay.read_settings = was_read
                 c.__dict__.pop("make_mac_talk_router", None)
