@@ -528,7 +528,10 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
         nonlocal not_ready, temp_range
         connection = connect(server.hostname, port, timeout=timeout)
         try:
-            connection.request(method, path)
+            if path == "/load":
+                connection.request(method, path, json.dumps({"voice": voice}), {"Content-Type": "application/json"})
+            else:
+                connection.request(method, path)
             answer = connection.getresponse()
             if answer.status == 200:
                 data = json.loads(answer.read() or b"{}")
@@ -946,6 +949,7 @@ def check_words():
         wav.writeframes(b"\x00\x00" * 240)
     wav_bytes = wav_buf.getvalue()
     med_seen, small_seen, med_fail, load_done = [], [], [False], threading.Event()
+    loads = []
     small_voice = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -975,6 +979,8 @@ def check_words():
                 self.end_headers()
                 self.wfile.write(wav_bytes)
                 return
+            if self.path == "/load":
+                loads.append((json.loads(raw), self.headers.get("Content-Type")))
             self.do_GET()
             if self.path == "/load":
                 load_done.set()
@@ -1101,7 +1107,7 @@ def check_words():
             female = medium(f"http://127.0.0.1:{srv.server_address[1]}", "fireside-alto", 24000, small_standin,
                             female=ready)
             assert b"".join(female("Hello.", threading.Event())) and small_voice[-1] == ready, small_voice
-        load_done.wait(2.0)
+        assert load_done.wait(2.0) and loads[0] == ({"voice": "jarvis-poe"}, "application/json"), loads
     finally:
         srv.shutdown()
         srv.server_close()

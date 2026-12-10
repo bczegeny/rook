@@ -128,8 +128,8 @@ Install Rook on Arch-based Linux with Hyprland, or on an Apple Silicon Mac.
 
 Options:
   --agent NAME               Base agent: claude, codex, antigravity, or pi (default: claude).
-  --voice TIER               Voice tier: small or medium (default: small). Medium needs an NVIDIA card
-                             and installs its own user unit; other computers keep the small voice.
+  --voice TIER               Voice tier: small or medium. Medium needs a supported NVIDIA card on Linux or
+                             16 GB on Apple Silicon. A base Apple M1 defaults to small.
   --voice-model yes|no       Whether to download the small voice model (about 65 MB).
   --recogniser yes|no        Whether to download the speech recogniser model (about 480 MB, 490 MB for multi).
   --recogniser-model en|multi  Speech recogniser: en, Parakeet English (default), or multi, Parakeet in
@@ -138,6 +138,7 @@ Options:
   --no-service               Alias for --service no.
   --prefix DIR               Install Rook checkout into DIR (default: $DEFAULT_PREFIX).
   --source PATH|URL          Git repository to clone Rook from (default: this checkout).
+  --from PATH|URL            Alias for --source.
   --recogniser-source PATH   AirType wheel, folder, or git URL (default: AirType's public repo at a pinned commit).
   --from-cache DIR           Use local cached packages and models from DIR.
   --use-existing-env         Use an existing unrecorded Python environment as it is (install nothing into it).
@@ -347,10 +348,10 @@ while [ "$#" -gt 0 ]; do
       FROM_CACHE="$2"; shift 2 ;;
     --from-cache=*)
       FROM_CACHE="${1#*=}"; shift ;;
-    --source)
-      [ "$#" -ge 2 ] || die "--source needs a path or URL." "Pass a local checkout or git URL after --source."
+    --source|--from)
+      [ "$#" -ge 2 ] || die "$1 needs a path or URL." "Pass a local checkout or git URL after $1."
       SOURCE="$2"; shift 2 ;;
-    --source=*)
+    --source=*|--from=*)
       SOURCE="${1#*=}"; shift ;;
     --recogniser-source)
       [ "$#" -ge 2 ] || die "--recogniser-source needs a path or URL." "Pass a local wheel, folder, or git URL."
@@ -404,7 +405,10 @@ case "$RECOGNISER_MODEL" in
 esac
 
 # The medium voice runs on this computer only when its hardware can run it. Otherwise say why and keep the small voice.
-if [ "$VOICE" = "medium" ] && ! MEDIUM_WHY="$(sh "$SCRIPT_DIR/medium-voice.sh" --check)"; then
+if [ "$IS_MAC" -eq 1 ] && [ "$VOICE_SET" -eq 0 ] && [ ! -f "$CONFIG_DIR/settings.json" ]; then
+  VOICE="medium"
+fi
+if [ "$VOICE" = "medium" ] && ! MEDIUM_WHY="$(ROOK_VOICE_DEFAULT=$((1 - VOICE_SET)) sh "$SCRIPT_DIR/medium-voice.sh" --check)"; then
   say "$MEDIUM_WHY"
   VOICE="small"
 fi
@@ -1229,6 +1233,9 @@ if [ "$IS_MAC" -eq 1 ]; then
   else
     SYS_MISSING+=("Xcode Command Line Tools. Run: xcode-select --install")
   fi
+  if ! PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" command -v ffmpeg >/dev/null 2>&1; then
+    SYS_MISSING+=("ffmpeg. Install it with: brew install ffmpeg")
+  fi
 else  # Linux checks, through the input group note.
 
 if [ -r /etc/os-release ]; then
@@ -1360,7 +1367,7 @@ fi
 step "[2/$STEPS] Checking system packages"
 
 if [ "$IS_MAC" -eq 1 ]; then
-  say "  OK: A Mac needs no system packages. uv brings Python, and the wheels bring PortAudio and libsndfile."
+  say "  uv brings Python, and the wheels bring PortAudio and libsndfile."
 else  # Linux packages, through the GTK check.
 say "  Required packages command (run yourself if any package is missing):"
 say "    sudo pacman -S --needed ${PACMAN_PACKAGES[*]}"

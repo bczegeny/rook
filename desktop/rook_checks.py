@@ -11860,7 +11860,7 @@ def check_journal():
         """The owner's talk key through the real record(): a press, the owner's words, the turn sent. No microphone
         opens. cancelled is a second key that makes it a typing chord, as on a Mac: nothing is sent. levels are the
         microphone levels the recording reads, such as pure digital silence."""
-        c.pipeline = SimpleNamespace(start_recording=lambda: None,
+        c.pipeline = SimpleNamespace(start_recording=object,
                                      stop_recording=lambda capture: SimpleNamespace(text=words, loaded_now=False))
         c.hyprctl = lambda command: asyncio.sleep(0, {})
         c.screenshot = lambda window: asyncio.sleep(0, ("Images: none.", []))
@@ -18248,6 +18248,136 @@ def check_media():
         hypr_rt.cleanup()
 
 
+def check_mac_mic():
+    """Run macOS microphone recovery with stand-ins for CoreAudio, PortAudio and AirType."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    async def exercise():
+        events = []
+        signature = [(7, 48000.0)]
+        audio = SimpleNamespace(_terminate=lambda: events.append("terminate"), _initialize=lambda: events.append("init"))
+        c = Companion.__new__(Companion)
+        c.recording, c._mac_capture_lock = True, asyncio.Lock()
+        c.log = lambda event, **_fields: events.append(event)
+        starts = 0
+        silent_starts = set()
+        during_abort = during_start = lambda: None
+
+        def start():
+            nonlocal starts
+            starts += 1
+            attempt = starts
+            events.append(f"start {attempt}")
+            during_start()
+            if attempt not in silent_starts:
+                c.level_changed(0.0)  # Digital silence is still a callback.
+            stream = SimpleNamespace(
+                abort=lambda: (events.append(f"abort {attempt}"), during_abort()),
+                stop=lambda: events.append(f"stop {attempt}"),
+                close=lambda: events.append(f"close {attempt}"),
+            )
+            return SimpleNamespace(_stream=stream, _streaming_stop=threading.Event(), _streaming_thread=None)
+
+        def reset(silent=()):
+            nonlocal starts
+            starts = 0
+            events.clear()
+            silent_starts.clear()
+            silent_starts.update(silent)
+            c._mac_audio_dirty = False
+            return asyncio.Event()
+
+        c.pipeline = SimpleNamespace(start_recording=start)
+        with patch.object(_desk, "IS_MAC", True), patch.object(_desk, "mac_default_input_signature",
+                                                              side_effect=lambda: signature[0]), \
+                patch.dict(sys.modules, sounddevice=audio), patch.dict(globals(), MAC_FIRST_AUDIO_SECONDS=0.02):
+            end = reset()
+            cap = await c.open_capture(end)
+            await c.finish_capture(cap, discard=True)
+            assert events == ["start 1", "stop 1", "close 1"] and not c._mac_audio_dirty, events
+
+            end = reset({1})
+            signature[0] = (7, 16000.0)
+            cap = await c.open_capture(end)
+            assert events == ["terminate", "init", "start 1", "mac_mic_recover", "abort 1", "close 1",
+                              "terminate", "init", "start 2"] and not c._mac_audio_dirty, events
+            await c.finish_capture(cap, discard=True)
+
+            end = reset({1, 2})
+            assert await c.open_capture(end) is None and c._mac_audio_dirty
+            assert starts == 2 and events[-2:] == ["abort 2", "close 2"], events
+            signature[0] = None  # A failed CoreAudio query cannot suppress refresh of a dirty device.
+            cap = await c.open_capture(asyncio.Event())
+            assert events[-3:] == ["terminate", "init", "start 3"], events
+            await c.finish_capture(cap, discard=True)
+
+            for reason in ("no_audio", "no_end"):
+                end = reset()
+                c.recording_stuck(reason, 10)
+                assert c._mac_audio_dirty
+                cap = await c.open_capture(end)
+                assert events[-3:] == ["terminate", "init", "start 1"], events
+                await c.finish_capture(cap, discard=True)
+
+            for cancel in (False, True):
+                end = reset({1})
+                entered, resume = threading.Event(), threading.Event()
+                during_abort = lambda: (entered.set(), resume.wait(2))
+                task = asyncio.create_task(c.open_capture(end))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 1)
+                    if cancel:
+                        task.cancel()
+                        assert isinstance((await asyncio.gather(task, return_exceptions=True))[0], asyncio.CancelledError)
+                    else:
+                        end.set()
+                finally:
+                    resume.set()
+                if not cancel:
+                    assert await task is None
+                async with c._mac_capture_lock:
+                    assert starts == 1 and events[-1] == "close 1" and c._mac_audio_dirty, events
+            during_abort = lambda: None
+
+            end = reset({1})
+            entered, resume = threading.Event(), threading.Event()
+            audio._initialize = lambda: (entered.set(), resume.wait(2))
+            task = asyncio.create_task(c.open_capture(end))
+            try:
+                assert await asyncio.to_thread(entered.wait, 1)
+                end.set()
+            finally:
+                resume.set()
+            assert await task is None and starts == 1, events
+            audio._initialize = lambda: events.append("init")
+
+            end = reset()
+            entered, resume = threading.Event(), threading.Event()
+            during_start = lambda: (entered.set(), resume.wait(2)) if starts == 1 else None
+            task = asyncio.create_task(c.open_capture(end))
+            try:
+                assert await asyncio.to_thread(entered.wait, 1)
+                task.cancel()
+                assert isinstance((await asyncio.gather(task, return_exceptions=True))[0], asyncio.CancelledError)
+                next_press = asyncio.create_task(c.open_capture(asyncio.Event()))
+                await asyncio.sleep(0)
+                assert starts == 1
+            finally:
+                resume.set()
+            cap = await next_press
+            assert events == ["start 1", "abort 1", "close 1", "terminate", "init", "start 2"], events
+            await c.finish_capture(cap, discard=True)
+
+            stub = SimpleNamespace(_stream=SimpleNamespace(stop=lambda: events.append("stub stop"),
+                                                          close=lambda: events.append("stub close")))
+            close_recording_stream(stub, abort=True)
+            assert events[-2:] == ["stub stop", "stub close"] and stub._stream is None, events
+
+    asyncio.run(exercise())
+    print("macOS microphone recovery passed.")
+
+
 def check_desktop():
     """Characterisation checks for desktop capabilities: active window, window capture, screen lock,
     start order, talk keys/hotplug, and Omarchy-only abilities. Runs in isolated scratch folders with
@@ -20527,6 +20657,8 @@ def run_check():
         return check_media()
     if sys.argv[1:2] == ["--check-desktop"]:
         return check_desktop()
+    if sys.argv[1:2] == ["--check-mac-mic"]:
+        return check_mac_mic()
     if sys.argv[1:2] == ["--check-start"]:
         return check_start(Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT)
     return NotImplemented

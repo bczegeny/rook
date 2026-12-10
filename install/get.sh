@@ -4,8 +4,8 @@
 #   curl -fsSL <url of this file> | sh -s -- SOURCE [install.sh options]
 # SOURCE is a git URL, a local Rook checkout, or a .tar.gz URL. Without it, ROOK_PUBLIC_SOURCE is used.
 # This script only gets uv and the code. install/install.sh does the real work, with these defaults:
-# the agent found on PATH, both speech models, and the login service. The voice is the medium voice when
-# install/medium-voice.sh --check passes (an NVIDIA card it can run on), and the small voice otherwise.
+# the agent found on PATH, both speech models, and the login service. Linux checks for a supported NVIDIA card.
+# The installer chooses the voice on a Mac.
 # Any install.sh option after SOURCE overrides a default, for example --agent codex or --dry-run.
 set -eu
 
@@ -176,18 +176,20 @@ main() {
 
   # 4. Install. The models download here: the small voice (about 65 MB) and AirType's recogniser (about 480 MB for English, 490 MB with --recogniser-model multi).
   # The medium voice (about 3.3 GB on disk, 2.5 GB on a Mac) too, when this computer can run it.
-  voice=medium
-  why=$(sh "$code/install/medium-voice.sh" --check) || { voice=small; say "$why"; }
-  case "$voice $*" in
-    "medium "*--voice*) ;;
-    medium*)
-      size="3.3 GB"; [ "$(uname -s)" != Darwin ] || size="2.5 GB"
-      say "Rook also gets its medium voice, a $size voice model. The install option --voice small skips it." ;;
-  esac
+  if [ "$(uname -s)" != Darwin ]; then
+    voice=medium
+    why=$(sh "$code/install/medium-voice.sh" --check) || { voice=small; say "$why"; }
+    case "$voice $*" in
+      "medium "*--voice*) ;;
+      medium*)
+        say "Rook also gets its medium voice, a 3.3 GB voice model. The install option --voice small skips it." ;;
+    esac
+    set -- --voice "$voice" "$@"
+  fi
   rc=0
   # A .tar.gz is cloned from a folder that this run deletes, so its checkout updates from the public repository.
   ROOK_GET_STARTS_ROOK=1 ROOK_ORIGIN="${tar_origin:-}" bash "$code/install/install.sh" --source "$source" \
-    --voice "$voice" --voice-model yes --recogniser yes --service yes "$@" </dev/null || rc=$?
+    --voice-model yes --recogniser yes --service yes "$@" </dev/null || rc=$?
   if [ "$rc" -ne 0 ]; then
     say ""
     say "Rook is not installed yet. Fix the problem above, then run the same install command again."

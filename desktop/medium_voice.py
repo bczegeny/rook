@@ -1,9 +1,9 @@
 """Rook's medium voice, run locally: Qwen3-TTS 0.6B, cloning Rook's own voices.
 
 On an Apple Silicon Mac it runs on MLX. On Linux it runs qwentts.cpp (GGML) on an NVIDIA GPU through CUDA.
-It answers on loopback with the same HTTP interface as the remote medium voice server, so speech.py needs no change:
+It answers on loopback with the same HTTP interface as the remote medium voice server.
   GET  /health   -> {"loaded": bool, "model": ..., "default_voice": ..., "voices": [...], "temperature": {...}}
-  POST /load     -> load the model now
+  POST /load     {"voice": "late-night-architect"} -> load the model and warm the named voice
   POST /unload   -> free its memory
   POST /tts      {"text": "...", "voice": "late-night-architect", "language": "English", "temperature": 0.9}
                  -> streamed 24 kHz mono 16-bit WAV; the first byte is the first audio
@@ -71,20 +71,25 @@ def model_path(download=False):
 
 def load_ggml():
     import ctypes
-    import wave
 
     import nvidia  # The CUDA runtime and cuBLAS come from pip wheels, so the system needs only the NVIDIA driver.
     base = Path(list(nvidia.__path__)[0])
     for lib in ("cuda_runtime/lib/libcudart.so.12", "cublas/lib/libcublasLt.so.12", "cublas/lib/libcublas.so.12"):
         ctypes.CDLL(str(base / lib), mode=ctypes.RTLD_GLOBAL)
     from qwentts_cpp import QwenTTS
-    model = QwenTTS(*model_path(), log_level="error")
-    refs = {}
-    for name, path in VOICES.items():  # The clips are 24 kHz mono 16-bit, with 0.5 s of silence added as upstream does.
-        with wave.open(str(path)) as clip:
-            audio = np.frombuffer(clip.readframes(clip.getnframes()), "<i2").astype(np.float32) / 32768
-        refs[name] = model.extract_voice_ref(np.concatenate([audio, np.zeros(SAMPLE_RATE // 2, np.float32)]))
-    return model, refs
+    return QwenTTS(*model_path(), log_level="error")
+
+
+def load_ref(model, voice):
+    path = str(VOICES[voice])
+    if MAC:
+        from mlx_audio.utils import load_audio
+        return load_audio(path, sample_rate=model.sample_rate)
+    import wave
+    # The clips are 24 kHz mono 16-bit. Add 0.5 s of silence as upstream does.
+    with wave.open(path) as clip:
+        audio = np.frombuffer(clip.readframes(clip.getnframes()), "<i2").astype(np.float32) / 32768
+    return model.extract_voice_ref(np.concatenate([audio, np.zeros(SAMPLE_RATE // 2, np.float32)]))
 
 
 class Engine:
@@ -93,20 +98,20 @@ class Engine:
         self.model = None
         self.refs = {}
 
-    def load(self):
+    def load(self, voice=None):
         if self.model is not None:
             return
         if MAC:
             from mlx_audio.tts.utils import load_model
-            from mlx_audio.utils import load_audio
             model = load_model(model_path())
-            refs = {name: load_audio(str(path), sample_rate=model.sample_rate) for name, path in VOICES.items()}
         else:
-            model, refs = load_ggml()
-        for name in refs:  # Primes each voice's reference cache, so the first real request is fast.
-            for _ in self.speak({"text": "Ready.", "voice": name, "language": "English", "temperature": 0.9},
-                                model, refs):
-                pass
+            model = load_ggml()
+        if not isinstance(voice, str) or voice not in VOICES:
+            voice = DEFAULT_VOICE
+        refs = {}
+        for _ in self.speak({"text": "Ready.", "voice": voice, "language": "English", "temperature": 0.9},
+                            model, refs):
+            pass
         self.model, self.refs = model, refs  # /health says loaded only once the warm-up is done.
 
     def unload(self):
@@ -116,7 +121,10 @@ class Engine:
         mx.clear_cache()
 
     def speak(self, req, model=None, refs=None):
-        model, refs = model or self.model, refs or self.refs
+        model, refs = model if model is not None else self.model, refs if refs is not None else self.refs
+        voice = req["voice"]
+        if voice not in refs:
+            refs[voice] = load_ref(model, voice)
         limit = max(1, int(max_audio_seconds(req["text"]) * SAMPLE_RATE))
         emitted = 0
 
@@ -138,21 +146,21 @@ class Engine:
                 yield arr
 
         if not MAC:
-            ref = refs[req["voice"]]
+            ref = refs[voice]
             yield from bounded(audio for audio, _ in model.stream(
                 text=req["text"], lang=req["language"].lower(), ref_spk_emb=ref.ref_spk_emb,
-                ref_codes=ref.ref_codes, ref_text=REF_TEXTS[req["voice"]], temperature=req["temperature"],
+                ref_codes=ref.ref_codes, ref_text=REF_TEXTS[voice], temperature=req["temperature"],
                 codec_chunk_sec=CHUNK_SECONDS))
             return
         yield from bounded(result.audio for result in model.generate(
-            text=req["text"], ref_audio=refs[req["voice"]], ref_text=REF_TEXTS[req["voice"]],
+            text=req["text"], ref_audio=refs[voice], ref_text=REF_TEXTS[voice],
             lang_code=req["language"].lower(), temperature=req["temperature"],
             stream=True, streaming_interval=CHUNK_SECONDS))
 
 
-def child(conn, cancel):
+def child(conn, cancel, voice):
     engine = Engine()
-    engine.load()
+    engine.load(voice)
     conn.send("ready")
     while True:
         req = conn.recv()
@@ -180,12 +188,12 @@ class ChildEngine:
     def model(self):
         return self.proc if self.proc is not None and self.proc.is_alive() else None
 
-    def load(self):
+    def load(self, voice=None):
         if self.model is not None:
             return
         ctx = mp.get_context("spawn")
         self.conn, end = ctx.Pipe()
-        self.proc = ctx.Process(target=child, args=(end, self.cancel), daemon=True)
+        self.proc = ctx.Process(target=child, args=(end, self.cancel, voice), daemon=True)
         self.proc.start()
         end.close()  # A crash in the child now raises EOFError here instead of hanging.
         if self.conn.recv() != "ready":
@@ -243,9 +251,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path in ("/load", "/unload"):
+            voice = None
+            if self.path == "/load":
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                except ValueError:
+                    return self.reply(400, {"error": "body must be JSON"})
+                if isinstance(body, dict):
+                    voice = body.get("voice")
             with ENGINE.lock:
                 try:
-                    ENGINE.load() if self.path == "/load" else ENGINE.unload()
+                    ENGINE.load(voice) if self.path == "/load" else ENGINE.unload()
                 except Exception as error:
                     print(f"The medium voice failed to load: {error!r}", file=sys.stderr, flush=True)
                     ENGINE.unload()
@@ -296,6 +312,82 @@ class Handler(BaseHTTPRequestHandler):
 PINNED = Path(__file__).resolve().parent.parent / "install/medium-voice-model-8bit.json"
 
 
+def check_load():
+    """Exercise HTTP load and voice switching with stand-in MLX and GGML models."""
+    from http.client import HTTPConnection
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    other = next(name for name in VOICES if name != DEFAULT_VOICE)
+    audio = np.array([0.25, -0.25], dtype=np.float32)
+    model = Mock(sample_rate=SAMPLE_RATE)
+    model.generate.side_effect = lambda **_kw: iter([SimpleNamespace(audio=audio)])
+    model.stream.side_effect = lambda **_kw: iter([(audio, None)])
+    model.extract_voice_ref.return_value = SimpleNamespace(ref_spk_emb="embedding", ref_codes="codes")
+    mlx_ref = Mock(return_value=audio)
+    imports = {"mlx_audio.tts.utils": SimpleNamespace(load_model=Mock(return_value=model)),
+               "mlx_audio.utils": SimpleNamespace(load_audio=mlx_ref)}
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    def request(method, path, body=None):
+        conn = HTTPConnection(*srv.server_address, timeout=2)
+        try:
+            conn.request(method, path, None if body is None else json.dumps(body))
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    try:
+        for mac in (True, False):
+            model.reset_mock()
+            mlx_ref.reset_mock()
+            engine = Engine()
+            with patch.dict(globals(), MAC=mac, ENGINE=engine), patch.dict(sys.modules, imports), \
+                    patch(__name__ + ".load_ggml", return_value=model), patch(__name__ + ".model_path"):
+                assert request("POST", "/load", {"voice": other})[0] == 200
+                assert list(engine.refs) == [other]
+                ref_loader, synthesis = (mlx_ref, model.generate) if mac else (model.extract_voice_ref, model.stream)
+                assert ref_loader.call_count == synthesis.call_count == 1
+                assert synthesis.call_args.kwargs["text"] == "Ready."
+                health = json.loads(request("GET", "/health")[1])
+                assert health["loaded"] is True and health["voices"] == sorted(VOICES)
+                status, wav = request("POST", "/tts", {"voice": DEFAULT_VOICE, "text": "Hello."})
+                assert status == 200 and wav[:4] == b"RIFF" and len(wav) == 48
+                assert list(engine.refs) == [other, DEFAULT_VOICE] and ref_loader.call_count == 2
+                assert synthesis.call_args.kwargs["text"] == "Hello."
+                assert request("POST", "/tts", {"voice": DEFAULT_VOICE, "text": "Again."})[0] == 200
+                assert ref_loader.call_count == 2
+                for body in (None, {"voice": "retired"}):
+                    fresh = Engine()
+                    with patch.dict(globals(), ENGINE=fresh):
+                        assert request("POST", "/load", body)[0] == 200 and list(fresh.refs) == [DEFAULT_VOICE]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join()
+
+    ctx, parent, end = Mock(), Mock(), Mock()
+    ctx.Pipe.return_value = parent, end
+    parent.recv.return_value = "ready"
+    with patch.object(mp, "get_context", return_value=ctx):
+        client = ChildEngine()
+        client.load(other)
+    ctx.Process.assert_called_once_with(target=child, args=(end, client.cancel, other), daemon=True)
+    parent.recv.side_effect = EOFError
+    voice_engine = Mock()
+    with patch(__name__ + ".Engine", return_value=voice_engine):
+        try:
+            child(parent, client.cancel, other)
+        except EOFError:
+            pass
+    voice_engine.load.assert_called_once_with(other)
+    parent.send.assert_called_once_with("ready")
+    print("Medium voice load and voice switching passed.")
+
+
 def drop_bad(path):
     """Delete a bad model file and the cache blob behind it, so the next download fetches it again."""
     if path.is_dir() and not path.is_symlink():
@@ -332,7 +424,10 @@ def model_problem(folder, drop=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--download"]:
+    if sys.argv[1:] == ["--check"]:
+        desk.refuse_real_state()
+        check_load()
+    elif sys.argv[1:] == ["--download"]:
         folder = model_path(download=True)
         if problem := model_problem(folder, drop=True):
             sys.exit(problem + " It was deleted, so running the install again fetches it fresh.")

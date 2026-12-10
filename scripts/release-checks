@@ -259,6 +259,9 @@ run snapshot "$SYS_PY" desktop/snapshot.py --check
 # three icon checks simulate frozen icon math again. Name them when you touch that code.
 named rook-media "$PY" desktop/rook.py --check-media
 named rook-phone "$PY" desktop/rook.py --check-phone
+named rook-mac-mic "$PY" desktop/rook.py --check-mac-mic
+named medium-voice "$PY" desktop/medium_voice.py --check
+named install-options bash install/test_install_options.sh
 named flights "$SYS_PY" desktop/flights_capture.py check
 named overlay-render "$SYS_PY" desktop/overlay.py --check-render
 named read-icons "$SYS_PY" desktop/icons_read.py

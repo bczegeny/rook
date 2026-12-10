@@ -25,9 +25,9 @@ Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/pyt
      pipewire-audio libpulse wl-clipboard ffmpeg libnotify git portaudio libsndfile uv python-dbus noto-fonts
    sudo usermod -aG input "$USER"
    ```
-   Tell them first that the `input` group lets any program they run read every key press. Rook uses it only for the talk key. Mac: ask them to run `xcode-select --install` if `xcode-select -p` fails.
+   Tell them first that the `input` group lets any program they run read every key press. Rook uses it only for the talk key. On a Mac, ask them to run `xcode-select --install` if `xcode-select -p` fails. Ask them to install ffmpeg with `brew install ffmpeg`.
 
-3. **Install.** Tell the person what it downloads: Rook and its speech models, about 1 GB. When this computer can run the medium voice, it gets that too: 3.3 GB more, or 2.5 GB on a Mac. To skip it, add `--voice small` after the agent. The install can outlast your shell's time limit, so run it in the background with a log. Use the agent the person uses with Rook (`claude`, `codex`, `antigravity` or `pi`):
+3. **Install.** Tell the person that Rook and its speech models download about 1 GB. On supported hardware, the medium voice adds 3.3 GB on Linux or 2.5 GB on a Mac. The base Apple M1 defaults to the small voice. With at least 16 GB on a base M1, add `--voice medium` to opt in. To pick the small voice, add `--voice small` after the agent. The install can outlast your shell's time limit, so run it in the background with a log. Use the agent the person uses with Rook (`claude`, `codex`, `antigravity` or `pi`):
    ```sh
    nohup sh -c 'curl -fsSL https://raw.githubusercontent.com/topmass/rook/main/install/get.sh -o ~/rook-get.sh && sh ~/rook-get.sh --agent claude; echo "install exit=$?"' > ~/rook-install.log 2>&1 < /dev/null & echo $! > ~/rook-install.pid
    ```

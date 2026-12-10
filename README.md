@@ -14,6 +14,7 @@ Rook runs on a coding agent that you already use: Claude Code, Codex, Antigravit
 - Or an Apple Silicon Mac. The one-command install supports it. It is tested in a scratch home folder only, not on a fresh Mac yet.
 - One agent CLI, installed and signed in: Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), or Pi (`pi`).
 - A microphone and speakers.
+- ffmpeg for speech. On macOS, run `brew install ffmpeg`. The Linux package list includes it.
 - About 750 MB of disk for the speech models. The medium voice adds about 3.3 GB, or 2.5 GB on a Mac.
 - For the medium voice: an NVIDIA card from the RTX 20 series on with 6 GB of graphics memory, or an Apple Silicon Mac with 16 GB of memory. Without one, Rook uses its small voice, which runs on the processor.
 
@@ -21,7 +22,7 @@ Rook runs on a coding agent that you already use: Claude Code, Codex, Antigravit
 
 Paste this into your coding agent: "install Rook from https://github.com/topmass/rook". It follows [INSTALL.md](INSTALL.md) with you: the install, each permission and sign-in, and a check that every piece works, ending with your first spoken turn. Without an agent, run `curl -fsSL https://raw.githubusercontent.com/topmass/rook/main/install/get.sh | sh`, then `relay.py verify` as the install prints it, and fix each row it marks.
 
-The installer picks the medium voice when this computer can run it. To keep the small voice, add `--voice small`. [INSTALL.md](INSTALL.md#models-and-licences) lists every model Rook downloads and its licence.
+The one-command installer picks the medium voice on supported hardware. The base Apple M1 defaults to the small voice. On a base M1 with at least 16 GB, use `--voice medium` to opt in. To pick the small voice, add `--voice small`. [INSTALL.md](INSTALL.md#models-and-licences) lists every model Rook downloads and its licence.
 
 ## First run
 

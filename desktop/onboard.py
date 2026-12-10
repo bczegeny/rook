@@ -1503,11 +1503,16 @@ def row_speech(ctx):
     """A round trip with no sound and no microphone: the small voice writes a sentence to a file, and the recogniser
     must read the same words back. It proves both models load and work."""
     import tempfile
+    ffmpeg = desk.find_tool("ffmpeg")
+    if not ffmpeg:
+        command = "brew install ffmpeg" if desk.IS_MAC else "sudo pacman -S --needed ffmpeg"
+        return False, "The speech round trip needs ffmpeg.", f"Install ffmpeg: {command}"
     if not row_models(ctx)[0]:  # Never a download: the recogniser's loader fetches a missing model by itself.
         return False, "The speech round trip needs every model on disk first.", install_again()
     if not voice_python(ctx).exists():
         return False, f"The small voice's environment is missing at {voice_python(ctx)}.", install_again()
     env = {**os.environ, "HF_HUB_OFFLINE": "1"}
+    env["PATH"] = os.pathsep.join([str(Path(ffmpeg).absolute().parent), *os.get_exec_path(env)])
     if desk.IS_MAC:  # The Mac's runtime folder (~/.cache/rook/run) exists only once Rook has started.
         desk.ensure_dir(desk.runtime_dir())
     with tempfile.TemporaryDirectory(prefix="rook-verify-", dir=desk.runtime_dir()) as folder:
@@ -1867,6 +1872,7 @@ def check_verify():
     import socket
     import tempfile
     import threading
+    from unittest.mock import patch
     real = {"saved": {"voice": "Miles", "recogniser_model": "en"}, "python": sys.executable,
             "voice": settings.voice_python()}
     try:
@@ -1905,6 +1911,7 @@ def check_verify():
         service = base / "service.txt"
         script(bin_dir / "systemctl", f'cat "{service}"')
         script(bin_dir / "uv", "echo uv 0.13.10")
+        script(bin_dir / "ffmpeg", "exit 0")
         script(bin_dir / "claude", 'echo \'{"loggedIn": false}\'; exit 1')
         rows = json.dumps([{"name": "mic", "description": "USB Mic", "properties": {"device.api": "alsa"}},
                            {"name": "spk", "description": "Speakers", "properties": {"device.api": "alsa"}}])
@@ -1934,6 +1941,11 @@ def check_verify():
             assert "in a terminal on this computer" in got["agent"]["detail"], got
             assert got["agent"]["fix"] == "When that is done, run relay.py verify --only agent again.", got
 
+            for is_mac, command in ((False, "sudo pacman -S --needed ffmpeg"), (True, "brew install ffmpeg")):
+                with patch.object(desk, "IS_MAC", is_mac), patch.object(desk, "find_tool", return_value=None):
+                    got = by_id(verify(["speech"], say=said.append, settle=0))
+                assert got["speech"]["ok"] is False and got["speech"]["fix"] == f"Install ffmpeg: {command}", got
+
             # 2. Rook runs: its own process answers the probes, and the service stays up.
             answers = {"get": {"ok": True, "settings": {}},
                        "probe agent": {"ok": True, "agent": "Claude Code", "state": "in", "sentence": None,
@@ -1942,8 +1954,10 @@ def check_verify():
                        "probe desktop": {"ok": True, "overlay": True, "hyprland": True},
                        "probe python": {"ok": True, "python": str(base / "alt/python"), "voice": str(base / "alt/voice")}}
             (base / "alt").mkdir()
+            script(base / "alt/ffmpeg", "exit 0")
             script(base / "alt/python", f': > "{base}/alt/used-python"; case "$2" in *model_exists*) echo yes ;; '
-                   '*transcribe_file*) echo "Rook is ready to talk." ;; esac')
+                   f'*transcribe_file*) command -v ffmpeg > "{base}/alt/used-ffmpeg"; '
+                   'echo "Rook is ready to talk." ;; esac')
             script(base / "alt/voice", f': > "{base}/alt/used-voice"; : > "$3"')
             asked = []
             server = socket.socket(socket.AF_UNIX)
@@ -1965,10 +1979,12 @@ def check_verify():
                         conn.sendall(json.dumps(answers.get(command, {"ok": False, "error": "no"})).encode())
             threading.Thread(target=serve, daemon=True).start()
             service.write_text("LoadState=loaded\nActiveState=active\nNRestarts=0\n")
-            got = by_id(verify(list(VERIFY_ROWS), say=said.append, settle=0))
+            with patch.object(desk, "find_tool", return_value=str(base / "alt/ffmpeg")):
+                got = by_id(verify(list(VERIFY_ROWS), say=said.append, settle=0))
             assert all(row["ok"] is True for row in got.values()), got
             assert {"probe agent", "probe keys", "probe mic", "probe desktop", "probe python"} <= set(asked), asked
             assert (base / "alt/used-python").exists() and (base / "alt/used-voice").exists(), "verify did not use Rook's own"
+            assert (base / "alt/used-ffmpeg").read_text().strip() == str(base / "alt/ffmpeg")
             # On a Mac, the keys row names the keys RookHelper armed, by their Mac names.
             answers["probe keys"] = {"ok": True, "access": True, "ready": True, "keys": ["RightAlt", "RightMeta"]}
             was_mac, desk.IS_MAC = desk.IS_MAC, True

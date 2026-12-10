@@ -47,7 +47,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--check-steps"], ["--check-rep
                                                 ["--check-agent"],
                                                 ["--check-dark"], ["--check-timing"], ["--check-mailbox"],
                                                 ["--check-speech"], ["--check-journal"], ["--check-phone"],
-                                                ["--check-media"], ["--check-desktop"], ["--check-start"]):
+                                                ["--check-media"], ["--check-desktop"], ["--check-mac-mic"], ["--check-start"]):
     import tempfile as _check_tempfile
     _check_dir = "/tmp" if len(os.environ.get("TMPDIR", "")) > 40 else None
     CHECK_SCRATCH = _check_tempfile.TemporaryDirectory(prefix="rk-", dir=_check_dir)  # Removed at exit.
@@ -461,6 +461,7 @@ KEY_POLL_SECONDS = 0.25
 # RECORDING_STALL_SECONDS ends and keeps what it heard. One still busy RECORDING_GRACE_SECONDS past its length limit,
 # such as a transcription that hangs, is cancelled, so the talk key works again without a restart.
 RECORDING_STALL_SECONDS = 10
+MAC_FIRST_AUDIO_SECONDS = 1.5
 TRANSCRIBE_STALL_SECONDS = 30
 RECORDING_GRACE_SECONDS = 120
 # A turn whose agent sends nothing for this long is logged loudly as turn_stuck. A long silent tool run is real work,
@@ -936,21 +937,24 @@ def asks(spoken):
     return spoken.rstrip().endswith("?")
 
 
-def close_recording_stream(capture):
+def close_recording_stream(capture, abort=False):
     """Close AirType's input before transcription can wait for the recogniser."""
     if (stream := getattr(capture, "_stream", None)) is not None:
-        stream.stop()
-        stream.close()
-        capture._stream = None
+        abort_stream = getattr(stream, "abort", None) if abort else None
+        try:
+            (abort_stream or stream.stop)()
+        finally:
+            stream.close()
+            capture._stream = None
 
 
-def discard_recording(capture):
+def discard_recording(capture, abort=False):
     """End an AirType recording and drop its audio unheard. AirType's own stop() transcribes, so this stops the
     stream and the live transcriber as stop() does, and transcribes nothing."""
     # ponytail: reads AirType's private fields; a public discard call in AirType would replace this.
     try:
         capture._streaming_stop.set()
-        close_recording_stream(capture)
+        close_recording_stream(capture, abort=abort)
         if capture._streaming_thread is not None:
             capture._streaming_thread.join()
             capture._streaming_thread = None
@@ -3023,7 +3027,8 @@ class Companion:
     cut_note = None  # What the owner heard of the answer at the last cut or failure, for the owner's next turn.
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
     recording_released = None  # The event that ends the running key recording, for the stuck-recording watchdog.
-    _mac_input_device = None  # Last observed macOS CoreAudio default input AudioDeviceID for PortAudio refresh.
+    _mac_input_signature = None
+    _mac_audio_dirty = False
     transcribing_since = None  # Monotonic timestamp while stop_recording() is running, for the stuck watchdog.
     recording_reservation = None  # The desk recording's claim on asr_lock, for the stuck watchdog.
     level_at = 0.0  # When the microphone last sent a level.
@@ -3166,7 +3171,7 @@ class Companion:
         self.args = args
         self.loop = asyncio.get_running_loop()
         self.level = 0.0
-        self.capture = None
+        self._mac_capture_lock = asyncio.Lock()
         self.turn_detector = None
         self._turn_download_task = None
         self._turn_download_failed = False
@@ -3483,43 +3488,129 @@ class Companion:
                 with contextlib.suppress(Exception):
                     self.log("watchdog_error", error=f"{type(exc).__name__}:{exc}")
 
-    def _start_recording(self):
-        """Start recording, refreshing PortAudio on macOS when the default input device changed (e.g. dock/undock)
-        or when a device switch triggers PortAudioError."""
+    def _start_recording(self, stopped=None):
+        """Refresh PortAudio on macOS after a failed capture or a change to the default input."""
         if _desk.IS_MAC:
-            current_dev = _desk.mac_default_input_device()
-            if current_dev is not None:
-                if self._mac_input_device is not None and current_dev != self._mac_input_device:
-                    import sounddevice as sd
-                    print(f"rook: macOS default input changed ({self._mac_input_device} -> {current_dev}); "
-                          "re-initializing sounddevice", file=sys.stderr)
-                    sd._terminate()
-                    sd._initialize()
-                self._mac_input_device = current_dev
+            signature = _desk.mac_default_input_signature()
+            if self._mac_audio_dirty or (signature is not None and self._mac_input_signature is not None
+                                         and signature != self._mac_input_signature):
+                self._refresh_mac_audio()
+            if signature is not None:
+                self._mac_input_signature = signature
+            if stopped is not None and stopped():
+                return None
         try:
             return self.pipeline.start_recording()
         except Exception as exc:
             if not _desk.IS_MAC or type(exc).__name__ != "PortAudioError":
                 raise
-            import sounddevice as sd
             print(f"rook: PortAudio error on macOS ({exc}); re-initializing sounddevice", file=sys.stderr)
-            sd._terminate()
-            sd._initialize()
-            self._mac_input_device = _desk.mac_default_input_device()
+            self._refresh_mac_audio()
+            self._mac_input_signature = _desk.mac_default_input_signature()
+            if stopped is not None and stopped():
+                return None
             return self.pipeline.start_recording()
 
-    async def open_capture(self):
-        """Start the microphone. A start that ends after its caller gave up, as when the watchdog cancels a hung
-        start, is discarded at once, so no stream stays open."""
-        start = asyncio.ensure_future(asyncio.to_thread(self._start_recording))
+    def _refresh_mac_audio(self):
+        import sounddevice as sd
+
+        self._mac_audio_dirty = False
         try:
-            return await asyncio.shield(start)
-        except asyncio.CancelledError:
-            start.add_done_callback(lambda done: done.cancelled() or done.exception() is not None
-                                    or self.loop.run_in_executor(None, discard_recording, done.result()))
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            self._mac_audio_dirty = True
             raise
 
+    async def start_capture(self, end):
+        """A late start keeps ownership of the Mac audio lock until its stream has closed."""
+        lock = self._mac_capture_lock if _desk.IS_MAC else None
+        if lock is not None:
+            await lock.acquire()
+        try:
+            if end.is_set():
+                return None, None
+            began = time.monotonic()
+            abandoned = threading.Event() if lock is not None else None
+            stopped = (lambda: abandoned.is_set() or end.is_set()) if abandoned is not None else None
+            start = asyncio.create_task(asyncio.to_thread(self._start_recording, stopped))
+            try:
+                return await asyncio.shield(start), began
+            except asyncio.CancelledError:
+                late_lock, lock = lock, None
+                if abandoned is not None:
+                    abandoned.set()
+
+                async def discard_late():
+                    try:
+                        capture = await start
+                        if capture is not None:
+                            if late_lock is not None:
+                                self._mac_audio_dirty = True
+                            await asyncio.to_thread(discard_recording, capture, abort=late_lock is not None)
+                    except Exception as exc:
+                        self.log("capture_error", error=str(exc))
+                    finally:
+                        if late_lock is not None:
+                            late_lock.release()
+
+                asyncio.create_task(discard_late())
+                raise
+        finally:
+            if lock is not None:
+                lock.release()
+
+    async def finish_capture(self, capture, *, discard=False, abort=False):
+        finish = discard_recording if discard else close_recording_stream
+        if not _desk.IS_MAC:
+            await asyncio.to_thread(finish, capture)
+            return
+
+        async def close():
+            async with self._mac_capture_lock:
+                await asyncio.to_thread(finish, capture, abort=abort or self._mac_audio_dirty)
+
+        await asyncio.shield(close())
+
+    async def open_capture(self, end):
+        """On macOS, retry a stream that started without delivering audio once per recording."""
+        if not _desk.IS_MAC:
+            capture, _ = await self.start_capture(end)
+            return capture
+        for attempt in range(2):
+            capture, capture_began = await self.start_capture(end)
+            if capture is None:
+                return None
+            deadline = time.monotonic() + MAC_FIRST_AUDIO_SECONDS
+            try:
+                while self.recording and not end.is_set() and self.level_at < capture_began:
+                    if (left := deadline - time.monotonic()) <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(end.wait(), min(left, 0.05))
+                    except TimeoutError:
+                        pass
+            except asyncio.CancelledError:
+                silent = self.level_at < capture_began
+                if silent:
+                    self._mac_audio_dirty = True
+                await self.finish_capture(capture, discard=True, abort=silent)
+                raise
+            silent = self.level_at < capture_began
+            if not silent and not (attempt and end.is_set()):
+                return capture
+            if silent:
+                self._mac_audio_dirty = True
+            retry = silent and attempt == 0 and self.recording and not end.is_set()
+            if retry:
+                self.log("mac_mic_recover", reason="no_first_callback", seconds=MAC_FIRST_AUDIO_SECONDS)
+            await self.finish_capture(capture, discard=True, abort=silent)
+            if not retry or end.is_set() or not self.recording:
+                return None
+
     def recording_stuck(self, why, seconds):
+        if _desk.IS_MAC and why in ("no_audio", "no_end"):
+            self._mac_audio_dirty = True
         print(f"rook: STUCK recording ({why}) after {seconds:.0f} s; the watchdog ends it", file=sys.stderr)
         self.log("recording_stuck", why=why, seconds=round(seconds, 1))
 
@@ -9136,7 +9227,7 @@ class Companion:
         self.show("listening", level=0.0)
         shots = self.loop.create_task(self.no_shots(in_game) if self.gone_dark() and not DARK_SCREENSHOTS else
                                       self.game_screenshots(window) if in_game else self.screenshot(window))
-        result = None
+        result = capture = None
         record_ms = transcribe_ms = 0
         try:
             record_began = time.monotonic()
@@ -9144,24 +9235,25 @@ class Companion:
             self.recording_reservation = reservation  # The watchdog frees it if this task's cleanup hangs.
             try:
                 try:
-                    if not released.is_set():
-                        self.capture = await self.open_capture()
+                    capture = await self.open_capture(released)
+                    if capture is not None:
                         try:
                             await asyncio.wait_for(released.wait(), limit_seconds)
                         except TimeoutError:
                             released.set()
                         record_ms = round((time.monotonic() - record_began) * 1000)
-                        await asyncio.to_thread(close_recording_stream, self.capture)
+                        await self.finish_capture(capture)
                         self.recording = False
                         self.hush_hold = False
                         self.maybe_restore_media_duck()
-                        if getattr(released, "cancelled", False):
-                            capture, self.capture = self.capture, None
-                            if capture is not None:
-                                await asyncio.to_thread(discard_recording, capture)
-                            shots.cancel()  # A chord means typing: no screenshot is taken or kept.
-                            self.show_resting()
-                            return
+                    if getattr(released, "cancelled", False):
+                        if capture is not None:
+                            discarded, capture = capture, None
+                            await self.finish_capture(discarded, discard=True)
+                        shots.cancel()  # A chord means typing: no screenshot is taken or kept.
+                        self.show_resting()
+                        return
+                    if capture is not None:
                         if heard is not None and self.stamp is heard:
                             self.settle_cut()
                         self.transcribing_since = time.monotonic()
@@ -9169,15 +9261,14 @@ class Companion:
                         transcribe_began = time.monotonic()
                         if reservation is not None:
                             await reservation.wait()
-                        capture, self.capture = self.capture, None
                         await self.wait_tail_text()
-                        result = await asyncio.to_thread(self.pipeline.stop_recording, capture)
+                        recorded, capture = capture, None
+                        result = await asyncio.to_thread(self.pipeline.stop_recording, recorded)
                         self.transcribing_since = None
                         transcribe_ms = round((time.monotonic() - transcribe_began) * 1000)
                 except BaseException:
-                    capture, self.capture = self.capture, None
                     if capture is not None:
-                        await asyncio.to_thread(discard_recording, capture)
+                        await self.finish_capture(capture, discard=True)
                     raise
             finally:
                 if reservation is not None:
@@ -9331,6 +9422,7 @@ class Companion:
             self.listen_end, time.monotonic(), None, None, None, None, None
         )
         cancelled, callers, ended, peak = False, [], None, 0.0
+        capture = None
         loud_since = speech_since = None  # When the level last rose to the quiet floor and to speech level.
         decider = st_warm_task = smart_turn_p = smart_turn_ms = None
         smart_turn_status = "off"
@@ -9375,7 +9467,7 @@ class Companion:
             limit_seconds = self.recording_seconds()
             self.capture_finished.clear()
             gen = self.recording_gen = self.recording_gen + 1
-            self.level = 0
+            self.level, self.level_peak = 0, None
             self.recording = True
             self.recording_started.set()
             self.show("listening", level=0.0)
@@ -9391,8 +9483,8 @@ class Companion:
                         if end.is_set():
                             cancelled = True
                         else:
-                            self.capture = await self.open_capture()
-                            while not end.is_set():
+                            capture = await self.open_capture(end)
+                            while capture is not None and not end.is_set():
                                 now, level = time.monotonic(), self.level
                                 if level > peak:
                                     peak = level
@@ -9430,7 +9522,7 @@ class Companion:
                                     gate = decider.due(quiet_s, speech_seconds, now)
                                     if gate is None:
                                         infer_began = time.monotonic()
-                                        capture_ref = self.capture
+                                        capture_ref = capture
                                         audio_fn = lambda: turn_end.trim_trailing_silence(
                                             turn_end.snapshot_capture_audio(
                                                 capture_ref, max_seconds=turn_end.WINDOW_SECONDS + quiet_s
@@ -9467,7 +9559,8 @@ class Companion:
                                     break
                                 await asyncio.sleep(0.05)
                             record_ms = round((time.monotonic() - began) * 1000)
-                            await asyncio.to_thread(close_recording_stream, self.capture)
+                            if capture is not None:
+                                await self.finish_capture(capture)
                             self.listen_end = None  # From here a press does nothing, as while a recording is transcribed.
                             self.recording = False
                             self.maybe_restore_media_duck()
@@ -9475,24 +9568,23 @@ class Companion:
                             if heard_at is not None and not cancelled:  # A call that began meanwhile must not hear its voice sent.
                                 # A read that hangs sends the words: the owner was heard talking.
                                 callers = await self.microphone_busy(TURN_PROBE_SECONDS) or []
-                            if heard_at is None or cancelled or callers:
-                                capture, self.capture = self.capture, None
-                                await asyncio.to_thread(discard_recording, capture)
-                            else:
+                            if capture is not None and (heard_at is None or cancelled or callers):
+                                discarded, capture = capture, None
+                                await self.finish_capture(discarded, discard=True)
+                            elif capture is not None:
                                 self.transcribing_since = time.monotonic()
                                 self.show("transcribing")
                                 transcribe_began = time.monotonic()
                                 if reservation is not None:
                                     await reservation.wait()
-                                capture, self.capture = self.capture, None
                                 await self.wait_tail_text()
-                                result = await asyncio.to_thread(self.pipeline.stop_recording, capture)
+                                recorded, capture = capture, None
+                                result = await asyncio.to_thread(self.pipeline.stop_recording, recorded)
                                 self.transcribing_since = None
                                 transcribe_ms = round((time.monotonic() - transcribe_began) * 1000)
                     except BaseException:
-                        capture, self.capture = self.capture, None
                         if capture is not None:  # Never leave the microphone open after an error.
-                            await asyncio.to_thread(discard_recording, capture)
+                            await self.finish_capture(capture, discard=True)
                         raise
                 finally:
                     if reservation is not None:

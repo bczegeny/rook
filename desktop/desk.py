@@ -878,8 +878,14 @@ def _mac_mic_apps(timeout=0.4):
 
 def mac_default_input_device():
     """Return the current macOS CoreAudio default input AudioDeviceID (int), or None on non-macOS or error."""
+    signature = mac_default_input_signature()
+    return signature[0] if signature is not None else None
+
+
+def mac_default_input_signature():
+    """Return the default input's device ID and nominal rate. The rate can change while the ID stays the same."""
     import ctypes
-    from ctypes import c_uint32, byref
+    from ctypes import c_double, c_uint32, byref
 
     class _Addr(ctypes.Structure):
         _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
@@ -890,7 +896,12 @@ def mac_default_input_device():
         addr = _Addr(_mac_fourcc("dIn "), _mac_fourcc("glob"), 0)
         if ca.AudioObjectGetPropertyData(1, byref(addr), 0, None, byref(size), byref(dev)) != 0 or not dev.value:
             return None
-        return int(dev.value)
+        for scope in ("glob", "inpt"):
+            rate, size = c_double(), c_uint32(ctypes.sizeof(c_double))
+            addr = _Addr(_mac_fourcc("nsrt"), _mac_fourcc(scope), 0)
+            if ca.AudioObjectGetPropertyData(dev.value, byref(addr), 0, None, byref(size), byref(rate)) == 0:
+                return dev.value, rate.value
+        return dev.value, None
     except (OSError, AttributeError):
         return None
 
@@ -2851,6 +2862,29 @@ def _check():
             assert mac._choose_output_uid(mac_devs, 79, wanted="BlackHole 2ch") == "BlackHole2ch_UID"
             assert mac._choose_output_uid(mac_devs, 79, wanted="BuiltInSpeakerDevice") == "BuiltInSpeakerDevice"
             assert mac._choose_output_uid(mac_devs[:1], 79) is None
+
+            from ctypes import c_double, c_uint32, cast, POINTER
+            from types import SimpleNamespace
+            from unittest.mock import patch
+
+            def input_property(obj, addr, _unused_size, _unused_data, size, out):
+                if addr._obj.mSelector == _mac_fourcc("dIn "):
+                    assert obj == 1 and cast(size, POINTER(c_uint32))[0] == 4
+                    cast(out, POINTER(c_uint32))[0] = 17
+                    return 0
+                assert obj == 17 and addr._obj.mSelector == _mac_fourcc("nsrt")
+                assert cast(size, POINTER(c_uint32))[0] == 8
+                if addr._obj.mScope != _mac_fourcc("inpt"):
+                    return -1
+                cast(out, POINTER(c_double))[0] = 44100.0
+                return 0
+
+            core_audio = SimpleNamespace(AudioObjectGetPropertyData=input_property)
+            with patch(__name__ + "._mac_load_libs", return_value=(core_audio, None)):
+                assert mac_default_input_signature() == (17, 44100.0)
+                assert mac_default_input_device() == 17
+            with patch(__name__ + "._mac_load_libs", side_effect=OSError):
+                assert mac_default_input_signature() is None and mac_default_input_device() is None
 
             # Verify macOS streaming player against a file-backed WAV sink and null sink (zero speaker output).
             os.environ["ROOK_AUDIO_OUT"] = str(wav_out)
