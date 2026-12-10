@@ -2197,3 +2197,163 @@ def check_verify():
             os.environ.update(saved_env)
             relay.INBOX, settings.DATA, settings.CONFIG = saved_paths
     print("relay.py verify: all checks passed.")
+
+
+VOICE_BENCH_SAMPLE = "Your build finished and all tests passed."
+VOICE_BENCH_SLOW_SECONDS = 3.0
+
+
+def _bench_small_voice(voice="Miles"):
+    """Silently warm up the local small voice, then time a second conversational sentence."""
+    vpy = relay.voice_python(settings.DATA)
+    if vpy is None:
+        return None
+    code = (
+        "import json, sys, time, ptts\n"
+        "voice, sample = sys.argv[1], sys.argv[2]\n"
+        "ptts.set_num_threads(2)\n"
+        "m = ptts.TTS(None, quant='q8', lang='en')\n"
+        "with m.stream('Ready.', voice=voice) as a:\n"
+        "    for _ in a: pass\n"
+        "t0 = time.monotonic()\n"
+        "ttfa = None\n"
+        "with m.stream(sample, voice=voice) as a:\n"
+        "    for _ in a:\n"
+        "        if ttfa is None: ttfa = time.monotonic() - t0\n"
+        "tot = time.monotonic() - t0\n"
+        "print(json.dumps({'ttfa': round(ttfa if ttfa is not None else tot, 2), 'total': round(tot, 2)}))\n"
+    )
+    try:
+        done = subprocess.run([str(vpy), "-c", code, voice, VOICE_BENCH_SAMPLE],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+        if done.returncode != 0 or not done.stdout.strip():
+            return None
+        row = json.loads(done.stdout.strip().splitlines()[-1])
+        return {"label": "Fast local voice", "engine": "small", "voice": voice,
+                "ttfa": row["ttfa"], "total": row["total"]}
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
+        return None
+
+
+def _bench_medium_voice(url, voice="late-night-architect"):
+    """Silently warm up a configured medium voice server, then time a second conversational sentence."""
+    import urllib.request
+    if not url:
+        return None
+    base = url.rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=3.0) as r:
+            health = json.loads(r.read().decode("utf-8", "replace") or "{}")
+            if not health.get("loaded"):
+                return None
+    except Exception:
+        return None
+
+    def _call(text):
+        req = urllib.request.Request(
+            f"{base}/tts",
+            data=json.dumps({"text": text, "voice": voice}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=15.0) as r:
+            r.read(4096)
+            ttfa = time.monotonic() - t0
+            r.read()
+            tot = time.monotonic() - t0
+        return round(ttfa, 2), round(tot, 2)
+
+    try:
+        _call("Ready.")  # Silent warm-up.
+        ttfa, tot = _call(VOICE_BENCH_SAMPLE)
+        return {"label": "Richer local voice", "engine": "medium", "voice": voice, "ttfa": ttfa, "total": tot}
+    except Exception:
+        return None
+
+
+def _last_turn_timing(turns_path=None):
+    """Return the latest spoken/typed response's thinking vs speech timing from turns.jsonl, or None."""
+    path = Path(turns_path) if turns_path else (desk.state_dir() / "rook/turns.jsonl")
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("event") == "response" and row.get("status") == "completed":
+            first_speech = row.get("first_speech")
+            total = row.get("seconds")
+            if isinstance(first_speech, (int, float)) or isinstance(total, (int, float)):
+                return {
+                    "first_speech": round(float(first_speech), 1) if isinstance(first_speech, (int, float)) else None,
+                    "total": round(float(total), 1) if isinstance(total, (int, float)) else None,
+                }
+    return None
+
+
+def voice_bench(small_fn=None, medium_fn=None, timing_fn=None):
+    """Benchmark available local voices (after silent warm-up) and summarize thinking vs voice time."""
+    saved = relay.read_settings()[0]
+    voice = saved.get("voice") or "Miles"
+    med_url = settings.MEDIUM_VOICE_URL or saved.get("medium_voice_url") or settings.medium_voice_url()
+    med_voice = saved.get("voice_medium") or "late-night-architect"
+    effort = saved.get("agent_effort") or "default"
+    results = []
+    small = (small_fn or _bench_small_voice)(voice)
+    if small:
+        results.append(small)
+    medium = (medium_fn or _bench_medium_voice)(med_url, med_voice)
+    if medium:
+        results.append(medium)
+    timing = (timing_fn or _last_turn_timing)()
+    slow = all(r["total"] > VOICE_BENCH_SLOW_SECONDS for r in results) if results else True
+    return {"voices": results, "timing": timing, "effort": effort, "local_slow": slow}
+
+
+def format_voice_bench(report):
+    """Render a plain-English voice & response-time summary suitable for speaking or showing during onboarding."""
+    voices = report.get("voices") or []
+    lines = []
+    if voices:
+        parts = [f"{v['label']} ({v['voice']}): {v['total']:.2f}s (first audio {v['ttfa']:.2f}s)" for v in voices]
+        lines.append("Local voice speed test: " + "; ".join(parts) + ".")
+    else:
+        lines.append("No local voice model could be tested on this computer.")
+    timing = report.get("timing")
+    if timing and timing.get("first_speech") is not None:
+        voice_s = voices[0]["ttfa"] if voices else 0.0
+        think_s = max(0.0, round(timing["first_speech"] - voice_s, 1))
+        lines.append(
+            f"Recent reply breakdown: about {think_s:.1f}s thinking (effort: {report.get('effort') or 'default'}) "
+            f"and {voice_s:.2f}s generating voice. Lowering agent_effort speeds up thinking."
+        )
+    else:
+        lines.append(
+            f"Current thinking level: {report.get('effort') or 'default'}. Lowering agent_effort makes replies start faster."
+        )
+    if report.get("local_slow"):
+        lines.append("Local voice was slow on this computer; a cloud voice is available if you want faster replies.")
+    else:
+        lines.append("Ask if that feels fast enough, or if they want to switch between the fast local voice, richer local voice, or a cloud voice.")
+    return "\n".join(lines)
+
+
+def voice_bench_command(argv):
+    args = list(argv)
+    as_json = False
+    if "--json" in args:
+        args.remove("--json")
+        as_json = True
+    if args != ["bench"]:
+        relay.leave("Usage: relay.py voice bench [--json]")
+    report = voice_bench()
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_voice_bench(report))

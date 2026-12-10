@@ -63,6 +63,8 @@ relay.py pronounce sense add WORD SPELLING SENSE [--voice small|medium]|sense re
                             model that says the words right. The owner's own entries still apply.
 relay.py audition           Play two medium voices, Late-Night Architect then Fireside Alto, through the running
                             Rook. Without the medium voice it plays two small voices. It saves nothing.
+relay.py voice bench [--json]
+                            Benchmark available local voices (after silent warm-up) and show thinking vs voice timing.
 relay.py onboard --scan [--as t3|herdr|pi|none]
                             Print what onboarding detects: system, agent, memory, coding tools, machines, code
                             folders and the shared agent setup. --as prints a rehearsal stand-in for that tool.
@@ -4165,6 +4167,8 @@ def main():
         return pronounce_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "audition":
         return _onboard().audition_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "voice":
+        return _onboard().voice_bench_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "shared-agents":
         return _onboard().shared_agents_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "everystate":
