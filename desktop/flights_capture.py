@@ -709,7 +709,7 @@ def check():
     feed(sc, {"flights": roster([0])}, t[0])
     assert sc.flights is None and sc.dispatch_gl_rows(t[0]) == [], "off: nothing, and no cost"
     assert "KeyboardMode" not in inspect.getsource(ov.FlightsState), "flights never take the keyboard"
-    for case in (check_pulses, check_form_shimmer, check_ask_and_land, check_bodies, check_hidden_paths, check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_landed_stacks, check_stage_foot, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth):
+    for case in (check_pulses, check_form_shimmer, check_ask_and_land, check_bodies, check_hidden_paths, check_hover_ends, check_faults, check_give_way, check_pool, check_early_landing, check_landed_lines, check_landed_stacks, check_stage_foot, check_window_height, check_grow_bounded, check_name_cut, check_land_again, check_give_way_hover, check_small_words, check_room_change_height, check_wide_words, check_theme_wraps, check_hover_survey, check_balanced_wrap, check_bounded, check_reused_ids, check_name_cache, check_long_name, check_answers, check_list_edges, check_strand_birth, check_launch_ten):
         case()
     if core is not None:
         said = core.communicate()[0]
@@ -816,6 +816,59 @@ def check_strand_birth():
         if planet:
             assert sc.dispatch.reveal_rows(clock.t) == [], "no fan name for it"
     assert heads[0] == 0 < heads[1], ("no lit head once it is a planet", heads)
+
+
+def check_launch_ten():
+    """Ten launches in one turn on the main overlay's orrery: as one list whose threads arrive as the fan ends, and as
+    Rook sends it while the calls stream in (the list again with each new call, its known outcomes and flights kept).
+    No fan strand, head, name or "and N more" draws over the big bangs, no launch is thrown into its own planet, the
+    genesis form holds until the last planet has formed, each new launch bursts the loop, and every landed launch
+    bangs. A failed launch, shown or folded, still shows its row."""
+    for waves in (False, True):
+        sc, clock, run = live(ids=(0, 1))
+        feed(sc, {"state": "thinking", "activity": "t3_thread_launch"}, clock.t)
+        sent = [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending"} for i in range(10)]
+        failed = {} if waves else {3: "unknown", 7: "failed"}
+        events = ([(0.3 * i, "send", i + 1) for i in range(10)] + [(0.3 * i + 1.0, "land", i) for i in range(10)]
+                  if waves else [(0.0, "send", 10)] + [(1.5, "land", i) for i in range(10)] + [(None, "late", 0)])
+        start, born, ever = clock.t, set(), set()
+        while events or any(clock.t < b.bang_at + fm.BANG for b in sc.flights.flock.bodies.values() if b.bang_at):
+            ds = sc.dispatch  # The threads arrive just before the fan would end: their bangs outlast it.
+            late = ds is not None and ds.end_at < math.inf and clock.t >= ds.t0 + ds.end_at - 0.2
+            for ev in [e for e in events if (late if e[0] is None else start + e[0] <= clock.t)]:
+                events.remove(ev)
+                if ev[1] == "send":
+                    feed(sc, {"send": [dict(row) for row in sent[:ev[2]]]}, clock.t)
+                    assert sc.send_burst == 1.0, (ev, "a new launch bursts the loop")
+                elif ev[1] == "land":
+                    i = ev[2]
+                    sent[i]["outcome"] = failed.get(i, "landed")
+                    if i not in failed:
+                        sent[i]["flight"] = f"oak/t{10 + i}"
+                        born.add(10 + i)
+                    feed(sc, {"send": [{k: v for k, v in sent[i].items() if k != "name"}]}, clock.t)
+                if ev[1] == "late" or ev[1] == "land" and waves:
+                    feed(sc, {"flights": roster([0, 1, *sorted(born)])}, clock.t)
+            run(1 / FPS)
+            ds, flock = sc.dispatch, sc.flights.flock
+            banging = [b.tid for b in flock.bodies.values() if b.bang_at and b.bang_at <= clock.t < b.bang_at + fm.BANG]
+            ever.update(banging)
+            assert not banging or (sc.form == "send_genesis" and ds is not None), (waves, clock.t, sc.form, banging)
+            assert flock.throws == [], (waves, clock.t, "a launch thrown into its own planet")
+            if ds is None:
+                continue
+            last = ds  # A folded row draws nothing: it is held, or "and N more" shows for it.
+            shown = {r["id"] for r in ds.rows if not r["familiar"] and not r["more"]} | {
+                r["id"] for r in ds.folded_rows if not r.get("held")}
+            assert shown <= {f"k{i}" for i in failed}, (waves, clock.t, "a launch's own row", shown)
+            more = ds.rows[-1]
+            if more["more"]:
+                lost = any(r["outcome"] in ("not-landed", "unknown") for r in ds.folded_rows)
+                assert more["familiar"] != lost, (waves, clock.t, "and N more", lost)
+            if not any(sent[i]["outcome"] != "pending" for i in failed):
+                assert ds.eval_gl_rows(clock.t) == [] and ds.reveal_rows(clock.t) == [], (waves, clock.t, "a strand")
+        assert ever >= {f"oak/t{k}" for k in born} and len(born) == 10 - len(failed), (waves, ever, born)
+        assert waves or not last.rows[-1]["familiar"] and not last.rows[3]["familiar"], "the failed launches' rows"
 
 
 def check_list_edges():

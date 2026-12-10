@@ -117,6 +117,7 @@ const RookFlights = (() => {
       outP: 0, giveP: 0, out: 0, give: 0, fanK: 0, drop: 0, dropVel: 0,
       phase: 0, traceA: 0, spread: 1, quiet: 0,
       ripples: [], shocks: [], throws: [], beams: [], fan: null, drawable: false, visible: false,
+      heldIds: [],  // The sends held as launches (see send): ids are per call, so the last 64 cover a turn.
     };
 
     const visible = () => fl.give * fl.out > 0.001;
@@ -132,6 +133,9 @@ const RookFlights = (() => {
         : f.t0 + DISPATCH_MAX_WAIT;
       if (f.leftAt !== null) end = min(end, max(f.leftAt, land + DISPATCH_MIN_SHOW));
       if (now < end + DISPATCH_OUT) return true;
+      // A planet's big bang still plays on the shown orrery: the fan keeps it open until the planet has formed.
+      const banging = (b) => b.bangAt !== null && b.finishAt === null && now < b.bangAt + BANG;
+      if (visible() && [...bodies.values()].some(banging)) return true;
       fl.fan = null;
       return false;
     }
@@ -182,8 +186,13 @@ const RookFlights = (() => {
       // Whether this send starts a thread: a row with no planet in flight behind it.
       fl.fan.born = fl.fan.rows.some((r) => !r.flight || !bodies.has(r.flight) || bodies.get(r.flight).finishAt !== null);
       if (fl.drawable) {  // A launch (no thread yet) shows as its planet's birth alone.
+        // Rook sends the turn's whole list again as each call streams in: a launch held before stays held once its
+        // thread is known, so it is never thrown into its own new planet as a send.
         for (const r of fl.fan.rows) {
-          if (!r.flight && r.outcome !== "not-landed" && r.outcome !== "unknown") r.familiar = r.held = true;
+          if ((!r.flight || fl.heldIds.includes(r.id)) && r.outcome !== "not-landed" && r.outcome !== "unknown") {
+            r.familiar = r.held = true;
+            if (!fl.heldIds.includes(r.id)) fl.heldIds = [...fl.heldIds, r.id].slice(-64);
+          }
         }
       }
     }

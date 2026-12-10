@@ -4484,6 +4484,9 @@ class DispatchState:
                     row["settled"] = max(t, row.get("begin", 0.0) + DISPATCH_TRAVEL)
                 else:
                     row["settled"] = None
+        more = self.rows[-1]
+        if more["more"] and more.get("held") and not all(r.get("held") for r in self.folded_rows):
+            more["familiar"] = more["held"] = False  # A folded launch failed: "and N more" shows.
         if not self.leaving(now):  # A late outcome never reopens a teardown.
             self._recompute_schedule(t)
         return True
@@ -5830,6 +5833,7 @@ class Scene:
         self.monitor_width = 2000.0
         self.fanned_at = None  # The activity_at of the activity whose send fan has shown; after it, no send form.
         self.send_burst = 1.0  # Genesis: 1 bursts for a send that starts a thread, 0 breathes out to one in flight.
+        self.held_sends = {}  # Ids of the sends held as launches (see handle), so a list sent again keeps them held.
         # The companion stage (see CompanionStage): an acceleration every grain feels while the stage carries the presence, so it
         # travels as a body that trails a little; and the room a diagram lays out in there, or None for WIDTH_MAX.
         self.push = (0.0, 0.0)
@@ -5847,10 +5851,18 @@ class Scene:
                 self.state != "thinking" and self.dispatch.cut is None and not self.dispatch.leaving(t)):
             self.dispatch = None
             return False
-        if not self.dispatch.active(t):
+        if not self.dispatch.active(t) and not self._banging(t):
             self.dispatch = None
             return False
         return True
+
+    def _banging(self, t):
+        """A planet's big bang still plays on the shown orrery: its fan, long gone, keeps the orrery and the gathered
+        form until the planet has formed, so no other form plays over the bang."""
+        fl = self.flights
+        return fl is not None and fl.flock is not None and fl.visible() and any(
+            b.bang_at is not None and b.finish_at is None and t < b.bang_at + familiars.BANG
+            for b in fl.flock.bodies.values())
 
     def send_clock(self, now):
         """For the send forms: when the first strand leaves its port, and how far the form has gathered into its
@@ -5866,7 +5878,7 @@ class Scene:
         id yet, or a thread that is not in flight)."""
         fl = self.flights
         live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
-        rows = [r for r in self.dispatch.rows if not r["more"]] if self.dispatch is not None else []
+        rows = self.dispatch._tracked_rows() if self.dispatch is not None else []  # Folded rows count too.
         return not rows or any(r.get("flight") not in live or live[r["flight"]].finish_at is not None for r in rows)
 
     def dispatch_leaving(self, now=None):
@@ -6477,10 +6489,21 @@ class Scene:
                         self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
                         if (not self.dark and self.flights_view != "off" and not self.flights_faulted and self.spring_gl
                                 and self.view is None and not self.flights_panel):
-                            for row in ds.rows:  # A launch (no thread yet) shows as its planet's birth alone: no
-                                if (not row["more"] and not row["flight"]
-                                        and row["outcome"] not in ("not-landed", "unknown")):
+                            # A launch (no thread yet) shows as its planet's birth alone: no strand, head, name or
+                            # mark of its own. Rook sends the turn's whole list again as each call streams in, so a
+                            # launch held before stays held once its thread is known: never a send's strand or comet.
+                            def launch(r):
+                                return ((not r["flight"] or r["id"] in self.held_sends)
+                                        and r["outcome"] not in ("not-landed", "unknown"))
+                            for row in ds.folded_rows:
+                                row["held"] = launch(row)
+                            for row in ds.rows:  # "and N more" holds too when every folded row is a held launch.
+                                if all(r["held"] for r in ds.folded_rows) if row["more"] else launch(row):
                                     row["familiar"], row["poured"], row["held"] = True, -1.0, True
+                            self.held_sends.update(dict.fromkeys(
+                                r["id"] for r in ds._tracked_rows() if r.get("held") and r["id"] is not None))
+                            for k in list(self.held_sends)[:-64]:  # Ids are per call: the last 64 cover a turn.
+                                del self.held_sends[k]
         if msg.get("flights_view") in FLIGHT_VIEWS:
             self.flights_view = msg["flights_view"]
             if self.flights_view == "off":
