@@ -173,10 +173,33 @@
     }
   }
 
+  // 4. iOS Safari hint before pairing: add to Home Screen first so iOS cookie isolation does not require pairing twice.
+  function maybeShowIosInstallHint() {
+    const ua = navigator.userAgent || "";
+    const isIos = /iPhone|iPad|iPod/i.test(ua);
+    const standalone = Boolean(window.navigator.standalone) ||
+      (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+    if (!isIos || standalone) return;
+    const pairView = document.querySelector("#pair, [data-view='pair'], .pair");
+    if (!pairView || pairView.hidden) return;
+    const tip = document.createElement("div");
+    tip.className = "rook-pwa-banner";
+    const msg = document.createElement("span");
+    msg.textContent = "iPhone/iPad tip: tap Share → Add to Home Screen first, then open Rook from your Home Screen so you only pair once.";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "rook-pwa-btn";
+    close.textContent = "Got it";
+    close.addEventListener("click", () => tip.remove());
+    tip.append(msg, close);
+    document.body.prepend(tip);
+  }
+
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => { initPush(); handleAutoplay(); });
+    document.addEventListener("DOMContentLoaded", () => { initPush(); handleAutoplay(); maybeShowIosInstallHint(); });
   } else {
     initPush();
     handleAutoplay();
+    maybeShowIosInstallHint();
   }
 })();

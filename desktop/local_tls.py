@@ -378,9 +378,10 @@ def render_cert_help_html(https_urls: list[str] | tuple[str, ...]) -> bytes:
     </ul>
   </div>
   <div class="card">
-    <h2>3. Open Rook Over HTTPS &amp; Add to Home Screen</h2>
+    <h2>3. Add to Home Screen First, Then Pair Once</h2>
     <ul>{links}</ul>
-    <p>Once open over HTTPS, use <strong>Share → Add to Home Screen</strong> (iOS) or <strong>Install App</strong> (Android/Chrome) and tap <strong>Enable Alerts</strong>.</p>
+    <p><strong>iPhone / iPad:</strong> Open the HTTPS link above in Safari, tap <strong>Share → Add to Home Screen first</strong> (before pairing), then open the installed <strong>Rook</strong> app from your Home Screen to pair once and tap <strong>Enable Alerts</strong>. <em>(iOS keeps Safari and Home Screen app cookies separate, so adding to Home Screen first avoids pairing twice.)</em></p>
+    <p><strong>Android / Desktop:</strong> Open the HTTPS link, pair, use <strong>Install App</strong>, and tap <strong>Enable Alerts</strong>.</p>
   </div>
 </body>
 </html>
