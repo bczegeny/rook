@@ -828,8 +828,9 @@ def check_launch_ten():
     Rook sends it while the calls stream in (the list again with each new call, its known outcomes and flights kept).
     No fan strand, head, name or "and N more" draws over the big bangs, no launch is thrown into its own planet, the
     genesis form holds until the last planet has formed, each new launch bursts the loop, and every landed launch
-    bangs. A failed launch, shown or folded, still shows its row."""
-    for waves in (False, True):
+    bangs. A failed launch, shown or folded, still shows its row. The named check runs the streamed lists, as Rook
+    sends them; the sweep runs the one list with its failed launches too."""
+    for waves in (False, True) if SWEEP else (True,):
         sc, clock, run = live(ids=(0, 1))
         feed(sc, {"state": "thinking", "activity": "t3_thread_launch"}, clock.t)
         sent = [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending"} for i in range(10)]
@@ -1530,9 +1531,9 @@ def check_hover_survey():
     # Some have no honest room (see details).
     whole = {False: {3: 3, 6: 6, 10: 7, 15: 6}, True: {3: 3, 6: 6, 10: 9}}  # The main overlay's orrery at 15: 6.
     for staged in (False, True):
-        # At 15 the main window has grown. The named check samples one count a surface (the core hovers the stage at
-        # 6); the sweep, all.
-        for n in ((3, 6, 10) + (() if staged else (15,))) if SWEEP else (10,) if staged else (15,):
+        # At 15 the main window has grown. The named check hovers the main overlay at 6 (the core hovers the stage at
+        # 6); the sweep, every count on both.
+        for n in ((3, 6, 10) + (() if staged else (15,))) if SWEEP else () if staged else (6,):
             counts, least, _ = hover_survey(n, staged)
             print("hover", "stage" if staged else "main", n, "whole name, model line, nothing:", counts,
                   "least gap", round(least[0], 1), "to", least[1], flush=True)
