@@ -229,7 +229,8 @@ def check_settings():
         settings_path.write_text(json.dumps(initial, indent=2) + "\n")
 
         def run_cli(*args, med_url="http://127.0.0.1:9", **extra):
-            env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_MEDIUM_VOICE_URL")}
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("T3CODE_THREAD_ID", "ROOK_MEDIUM_VOICE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL")}
             env.update(XDG_CONFIG_HOME=str(cfg_home), XDG_RUNTIME_DIR=str(rt_dir),
                        XDG_STATE_HOME=str(base / "state"), XDG_DATA_HOME=str(base / "data"),
                        XDG_CACHE_HOME=str(base / "cache"), ROOK_NO_MODEL_DOWNLOAD="1", **extra)
@@ -461,7 +462,7 @@ def check_settings():
         assert bad_agent.returncode != 0 and "codex" in bad_agent.stderr, (bad_agent.stdout, bad_agent.stderr)
         assert run_cli("set", "agent", "claude").returncode == 0
         before_bad_voice = settings_path.read_text()
-        assert "small or medium" in run_cli("set", "voice_engine", "large").stderr
+        assert "small, medium, or cloud" in run_cli("set", "voice_engine", "large").stderr
         assert ("late-night-architect, quiet-pilot, "
                 "fireside-alto" in run_cli("set", "voice_medium", "Bob").stderr)
         assert settings_path.read_text() == before_bad_voice
@@ -525,6 +526,33 @@ def check_settings():
         assert "build_threads" not in json.loads(settings_path.read_text())
         assert run_cli("set", "medium_voice_url", "clear").returncode == 0
         assert "medium_voice_url" not in json.loads(settings_path.read_text())
+        # Cloud voice config settings validate URLs (HTTPS or loopback HTTP, no credentials) and persist through valid().
+        bad_cloud_http = run_cli("set", "cloud_voice_url", "http://remote.example/v1")
+        assert bad_cloud_http.returncode != 0 and "https://" in bad_cloud_http.stderr, (bad_cloud_http.stdout, bad_cloud_http.stderr)
+        bad_cloud_cred = run_cli("set", "cloud_voice_url", "https://alice:cloudsecret@api.openai.com/v1")
+        assert bad_cloud_cred.returncode != 0 and "cloudsecret" not in (bad_cloud_cred.stdout + bad_cloud_cred.stderr)
+        ok_cloud_https = run_cli("set", "cloud_voice_url", "https://proxy.example/v1/")
+        assert ok_cloud_https.returncode == 0 and json.loads(settings_path.read_text())["cloud_voice_url"] == "https://proxy.example/v1"
+        ok_cloud_loop = run_cli("set", "cloud_voice_url", "http://127.0.0.1:8000/v1/")
+        assert ok_cloud_loop.returncode == 0 and json.loads(settings_path.read_text())["cloud_voice_url"] == "http://127.0.0.1:8000/v1"
+        ok_cloud_model = run_cli("set", "cloud_voice_model", "gpt-4o-mini-tts")
+        ok_cloud_voice = run_cli("set", "cloud_voice", "coral")
+        assert ok_cloud_model.returncode == 0 and ok_cloud_voice.returncode == 0
+        saved_cloud = settings.valid(json.loads(settings_path.read_text()))
+        assert saved_cloud["cloud_voice_url"] == "http://127.0.0.1:8000/v1", saved_cloud
+        assert saved_cloud["cloud_voice_model"] == "gpt-4o-mini-tts", saved_cloud
+        assert saved_cloud["cloud_voice"] == "coral", saved_cloud
+        # Non-loopback http:// and credentialed URLs are stripped by settings.valid().
+        assert "cloud_voice_url" not in settings.valid({"cloud_voice_url": "http://remote.example/v1"})
+        assert "cloud_voice_url" not in settings.valid({"cloud_voice_url": "https://u:p@api.openai.com/v1"})
+        assert "http://127.0.0.1:8000/v1" in run_cli("get", "cloud_voice_url").stdout
+        assert "gpt-4o-mini-tts" in run_cli("get", "cloud_voice_model").stdout
+        assert "coral" in run_cli("get", "cloud_voice").stdout
+        cloud_nokey = run_cli("set", "voice_engine", "cloud")
+        assert cloud_nokey.returncode == 0 and "OPENAI_API_KEY is not set yet." in cloud_nokey.stdout, cloud_nokey.stdout
+        for ck in ("cloud_voice_url", "cloud_voice_model", "cloud_voice"):
+            assert run_cli("set", ck, "clear").returncode == 0
+            assert ck not in json.loads(settings_path.read_text())
         # Review 64 #3 (offline): set voice_engine medium with no server tells the truth in short sentences.
         no_srv_off = run_cli("set", "voice_engine", "medium", med_url=None)
         assert no_srv_off.returncode == 0 and "No medium voice server is set yet." in no_srv_off.stdout and "relay.py" not in no_srv_off.stdout, no_srv_off.stdout
@@ -703,6 +731,16 @@ def check_settings():
             assert live_url.returncode == 0 and "Rook now uses that voice server." in live_url.stdout, (live_url.stdout, live_url.stderr)
             assert any(c == "apply" for c, _ in asked), asked
             assert run_cli("set", "medium_voice_url", "clear", med_url=None).returncode == 0
+            # Live cloud voice engine output (without and with OPENAI_API_KEY) and cloud config apply trigger.
+            live_cloud_nokey = run_cli("set", "voice_engine", "cloud", med_url=None)
+            assert live_cloud_nokey.returncode == 0 and "OPENAI_API_KEY is not set yet." in live_cloud_nokey.stdout, live_cloud_nokey.stdout
+            live_cloud_key = run_cli("set", "voice_engine", "cloud", med_url=None, OPENAI_API_KEY="sk-test")
+            assert live_cloud_key.returncode == 0 and "Rook now speaks with its cloud voice, ash (tts-1 via api.openai.com)." in live_cloud_key.stdout, live_cloud_key.stdout
+            asked[:] = []
+            live_cloud_v = run_cli("set", "cloud_voice", "coral", med_url=None, OPENAI_API_KEY="sk-test")
+            assert live_cloud_v.returncode == 0 and "updated cloud voice" in live_cloud_v.stdout, (live_cloud_v.stdout, live_cloud_v.stderr)
+            assert any(c == "apply" for c, _ in asked), asked
+            assert run_cli("set", "cloud_voice", "clear", med_url=None).returncode == 0
             refuse.clear()
             assert run_cli("set", "voice_engine", "small", med_url=None).returncode == 0
             live_st = run_cli("set", "smart_turn", "on")

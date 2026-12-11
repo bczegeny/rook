@@ -5,6 +5,7 @@ settings logic.
 """
 import ast
 import difflib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -133,10 +134,15 @@ RECORDING_MINUTES = 10
 # The context size, in tokens, past which Rook queues itself one note with the fact, once until it drops below. It is
 # a whole number the owner sets, or off. Off by default: Rook sets no size of its own.
 CONTEXT_TRIGGER = "off"
-# Rook's two voices: small is Phonon on this computer, and medium is a remote Qwen3-TTS GPU server.
-# No default server address is shipped in code: configure medium_voice_url in settings.json or ROOK_MEDIUM_VOICE_URL.
-VOICE_ENGINES = ("small", "medium")
+# Rook's voice engines: small is Phonon on this computer, medium is a local/remote Qwen3-TTS server,
+# and cloud is an OpenAI-compatible /audio/speech endpoint (OPENAI_API_KEY + optional OPENAI_BASE_URL).
+# No default medium server address is shipped in code: configure medium_voice_url in settings.json or ROOK_MEDIUM_VOICE_URL.
+VOICE_ENGINES = ("small", "medium", "cloud")
 MEDIUM_VOICE_URL = os.environ.get("ROOK_MEDIUM_VOICE_URL", "").strip().rstrip("/")
+DEFAULT_CLOUD_VOICE_URL = "https://api.openai.com/v1"
+DEFAULT_CLOUD_VOICE_MODEL = "tts-1"
+DEFAULT_CLOUD_VOICE = "ash"
+CLOUD_VOICE_URL = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/") or DEFAULT_CLOUD_VOICE_URL
 # The two speech-to-text models a public install offers, by AirType model name. Unset keeps AirType's own choice.
 RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-tdt-0.6b-v3-int8"}
 MEDIUM_VOICES = ("late-night-architect", "quiet-pilot",
@@ -163,7 +169,7 @@ SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "them
             "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model")
-CONFIG_SETTINGS = ("medium_voice_url", "github_user", "build_threads", "plugins")
+CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins")
 # The text fields a build thread entry may hold when it is an object: its id, and what started it.
 BUILD_THREAD_FIELDS = ("thread", "machine", "provider", "model", "effort", "subagents")
 KNOWN_SETTINGS_KEYS = frozenset((*SETTINGS, *CONFIG_SETTINGS, "previous"))
@@ -178,6 +184,19 @@ DATA = desk.LazyPath(desk.data_dir)
 _LIGHT_DUSTS_CACHE = None
 
 
+def is_loopback_host(host):
+    """Return True when host is localhost or a loopback IP address."""
+    if not isinstance(host, str) or not host.strip():
+        return False
+    name = host.strip().lower().rstrip(".")
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
 def valid_medium_voice_url(value):
     """Return normalized http(s) URL with no embedded credentials, '' if empty, or None if invalid."""
     if not isinstance(value, str):
@@ -188,7 +207,22 @@ def valid_medium_voice_url(value):
     if not url.startswith(("http://", "https://")):
         return None
     parsed = urlparse(url)
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
     if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return None
+    return url
+
+
+def valid_cloud_voice_url(value):
+    """Return normalized https:// (or loopback http://) URL with no credentials, '' if empty, or None if invalid."""
+    url = valid_medium_voice_url(value)
+    if not url:
+        return url
+    parsed = urlparse(url)
+    if parsed.scheme == "http" and not is_loopback_host(parsed.hostname):
         return None
     return url
 
@@ -257,6 +291,14 @@ def valid(data):
             url = valid_medium_voice_url(value)
             if url is not None:
                 found[key] = url
+        elif key == "cloud_voice_url" and isinstance(value, str):
+            url = valid_cloud_voice_url(value)
+            if url is not None:
+                found[key] = url
+        elif key in ("cloud_voice_model", "cloud_voice") and isinstance(value, str):
+            cleaned = value.strip()
+            if "\n" not in cleaned and "\r" not in cleaned:
+                found[key] = cleaned
         elif key == "build_threads" and isinstance(value, dict):
             # Each name maps to a thread id, or to an object that holds the id as "thread", with what started it.
             threads = {}
@@ -591,6 +633,19 @@ def medium_voice_url(saved=None):
     if saved is None:
         saved, _ = read_settings()
     return (saved.get("medium_voice_url") or "").strip().rstrip("/")
+
+
+def cloud_voice_url(saved=None):
+    """Return the configured cloud voice base URL (settings.json, OPENAI_BASE_URL, or OpenAI default)."""
+    if saved is None:
+        saved, _ = read_settings()
+    saved_url = (saved.get("cloud_voice_url") or "").strip().rstrip("/")
+    if saved_url:
+        return saved_url
+    env_url = (os.environ.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    return DEFAULT_CLOUD_VOICE_URL
 
 
 def build_threads(saved=None):

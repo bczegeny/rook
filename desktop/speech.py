@@ -5,6 +5,7 @@ import argparse
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import ipaddress
 import json
 import math
 import operator
@@ -359,7 +360,7 @@ def respell(text, engine="small"):
 def load(args):
     """Return the sample rate and a function that yields s16 audio chunks for a text until stopped."""
     # Two threads each, so speech does not steal CPU from the game.
-    if args.engine in ("phonon", "qwen"):
+    if args.engine in ("phonon", "qwen", "cloud"):
         import numpy as np
         import ptts
         ptts.set_num_threads(2)
@@ -384,6 +385,10 @@ def load(args):
         if args.engine == "qwen":
             return model.sample_rate, medium(args.url, args.voice_medium, model.sample_rate, generate,
                                              pace=args.pace, temperature=args.temperature, female=female)
+        if args.engine == "cloud":
+            base_url = args.url or os.environ.get("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1"
+            return model.sample_rate, cloud(base_url, os.environ.get("OPENAI_API_KEY", ""), args.cloud_model,
+                                            args.cloud_voice, generate)
         return model.sample_rate, generate
     import torch
     from pocket_tts import TTSModel
@@ -505,6 +510,118 @@ def medium_temperature(temperature, limits=MEDIUM_TEMPERATURE):
     else:
         value = anchor + (points - 50) / 50 * (high - anchor)
     return round(max(low, min(high, value)), 4)
+
+
+def _is_loopback_host(host):
+    """Return True when host is localhost or a loopback IP address."""
+    if not isinstance(host, str) or not host.strip():
+        return False
+    name = host.strip().lower().rstrip(".")
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_cloud_url(url):
+    """Return (parsed, port, error) for an OpenAI-compatible cloud TTS base URL.
+    Requires http(s):// with no embedded credentials, and refuses cleartext http:// to non-loopback hosts."""
+    base = (url or "https://api.openai.com/v1").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None, None, f"invalid cloud voice URL {base!r}"
+    if parsed.username is not None or parsed.password is not None:
+        return None, None, "cloud voice URL must not embed credentials"
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None, None, f"invalid port in cloud voice URL {base!r}"
+    if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
+        return None, None, f"refusing to send OPENAI_API_KEY over cleartext http:// to non-loopback host {parsed.hostname}"
+    return parsed, port, None
+
+
+def cloud(url, api_key, model, voice, small, timeout=FIRST_AUDIO_SECONDS):
+    """Generic OpenAI-compatible HTTP TTS (/audio/speech streaming 24 kHz mono 16-bit PCM), falling back to the
+    local small voice whenever OPENAI_API_KEY is missing, the URL is unsafe/invalid, or the request fails/times out."""
+    parsed, port, url_error = _validate_cloud_url(url)
+    https = bool(parsed and parsed.scheme == "https")
+    connect = http.client.HTTPSConnection if https else http.client.HTTPConnection
+    base_path = parsed.path.rstrip("/") if parsed else ""
+    endpoint = base_path if base_path.endswith("/audio/speech") else f"{base_path}/audio/speech"
+    warned_url = False
+
+    def generate(text, stop, voices=None):
+        nonlocal warned_url
+        generate.problem = None
+        voices = voices or {}
+        if voices.get("voice") and not voices.get("cloud_voice"):  # An item that names a small voice (e.g. audition) gets it.
+            yield from small(text, stop, voices)
+            return
+        if url_error:
+            if not warned_url:
+                warned_url = True
+                print(f"Cloud voice disabled ({url_error}); falling back to small voice", file=sys.stderr, flush=True)
+            yield from small(text, stop, voices)
+            return
+        key = (api_key or os.environ.get("OPENAI_API_KEY", "")).strip()
+        if not key or stop.is_set():
+            if not stop.is_set():
+                yield from small(text, stop, voices)
+            return
+        chosen_voice = voices.get("cloud_voice") or voice or "ash"
+        chosen_model = voices.get("cloud_model") or model or "tts-1"
+        body = json.dumps({
+            "model": chosen_model,
+            "voice": chosen_voice,
+            "input": respell(text, "medium"),
+            "response_format": "pcm",
+        }).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "User-Agent": "rook/1.0",
+        }
+        sent_any = False
+        conn = connect(parsed.hostname, port, timeout=timeout)
+        try:
+            conn.request("POST", endpoint, body, headers)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                detail = (resp.read(200) or b"").decode("utf-8", "replace").strip()
+                print(f"Cloud voice HTTP {resp.status}: {detail}; falling back to small voice",
+                      file=sys.stderr, flush=True)
+                yield from small(text, stop, voices)
+                return
+            rem = b""
+            read_chunk = getattr(resp, "read1", resp.read)
+            while not stop.is_set():
+                chunk = read_chunk(4096)
+                if not chunk:
+                    break
+                data = rem + chunk
+                even = len(data) - (len(data) % 2)
+                if even:
+                    sent_any = True
+                    yield data[:even]
+                rem = data[even:]
+            if not sent_any and not stop.is_set():
+                print("Cloud voice returned no audio; falling back to small voice", file=sys.stderr, flush=True)
+                yield from small(text, stop, voices)
+        except Exception as exc:
+            print(f"Cloud voice failed ({exc}); falling back to small voice", file=sys.stderr, flush=True)
+            if not sent_any and not stop.is_set():
+                yield from small(text, stop, voices)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    generate.problem = None
+    return generate
 
 
 def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFMPEG, female=None):
@@ -1352,7 +1469,85 @@ def check_warm():
     finally:
         load, desk.play_pcm, sys.argv, sys.stdin, sys.stdout, sys.stderr = saved
         srv.shutdown()
+    check_cloud()
     print("Medium voice warm-up: all checks passed.")
+
+
+def check_cloud():
+    """Self-check cloud() HTTP TTS streaming, audition small-voice bypass, URL safety, and fallbacks."""
+    import contextlib
+    import http.server
+    import io
+    requests_seen, small_seen = [], []
+    cfg = {"status": 200, "chunks": [b"\x01\x02\x03", b"\x04\x05\x06"]}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            requests_seen.append((self.path, self.headers.get("Authorization"), body))
+            if cfg["status"] != 200:
+                self.send_response(cfg["status"])
+                self.send_header("Content-Length", "4")
+                self.end_headers()
+                self.wfile.write(b"oops")
+                return
+            self.send_response(200)
+            self.end_headers()
+            for part in cfg["chunks"]:
+                self.wfile.write(part)
+                self.wfile.flush()
+
+    def small_standin(text, stop, voices=None):
+        small_seen.append((text, voices))
+        yield b"\xaa\xbb"
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        gen = cloud(base, "sk-test-key", "tts-1", "ash", small_standin, timeout=2.0)
+        stop = threading.Event()
+        # 1. Loopback HTTP streams 16-bit PCM with odd-byte reassembly and Authorization header.
+        out = b"".join(gen("Hello world.", stop))
+        assert out == b"\x01\x02\x03\x04\x05\x06", out
+        assert len(requests_seen) == 1 and requests_seen[0][0] == "/v1/audio/speech", requests_seen
+        assert requests_seen[0][1] == "Bearer sk-test-key", requests_seen
+        assert requests_seen[0][2]["model"] == "tts-1" and requests_seen[0][2]["voice"] == "ash"
+        assert requests_seen[0][2]["response_format"] == "pcm"
+        # 2. Audition / small-voice override honors voices["voice"] without hitting cloud.
+        out_small = b"".join(gen("Audition line.", stop, {"voice": "Bryony"}))
+        assert out_small == b"\xaa\xbb" and len(requests_seen) == 1, (out_small, requests_seen)
+        assert small_seen[-1] == ("Audition line.", {"voice": "Bryony"}), small_seen
+        # 3. Non-200 HTTP falls back to small voice.
+        cfg["status"] = 500
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            out_err = b"".join(gen("Fallback please.", stop))
+        assert out_err == b"\xaa\xbb" and "sk-test-key" not in err.getvalue(), (out_err, err.getvalue())
+        cfg["status"] = 200
+        # 4. Missing API key falls back to small voice without hitting server.
+        before_req = len(requests_seen)
+        saved_key = os.environ.pop("OPENAI_API_KEY", None)
+        try:
+            gen_nokey = cloud(base, "", "tts-1", "ash", small_standin, timeout=2.0)
+            assert b"".join(gen_nokey("No key.", stop)) == b"\xaa\xbb"
+            assert len(requests_seen) == before_req
+        finally:
+            if saved_key is not None:
+                os.environ["OPENAI_API_KEY"] = saved_key
+        # 5. Cleartext non-loopback HTTP and embedded credentials are refused before any connection.
+        for bad_url in ("http://remote.example/v1", "https://user:secretpw@api.openai.com/v1", "ftp://api.openai.com/v1"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                gen_bad = cloud(bad_url, "sk-test-key", "tts-1", "ash", small_standin, timeout=2.0)
+                assert b"".join(gen_bad("Refused.", stop)) == b"\xaa\xbb"
+            assert "secretpw" not in err.getvalue() and "sk-test-key" not in err.getvalue(), err.getvalue()
+    finally:
+        srv.shutdown()
 
 
 def encode_render(pcm, sample_rate, dest_path, stop):
@@ -1411,11 +1606,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check-words", action="store_true", help="Check speech respellings and exit.")
     parser.add_argument("--check-warm", action="store_true", help="Check the medium voice warm-up and exit.")
-    parser.add_argument("--engine", choices=("pocket", "phonon", "qwen"), default="pocket",
-                        help="qwen speaks through the medium voice server, with Phonon and --voice as its fallback.")
-    parser.add_argument("--url", help="qwen only. The medium voice server, such as https://voice.example:8090.")
+    parser.add_argument("--engine", choices=("pocket", "phonon", "qwen", "cloud"), default="pocket",
+                        help="qwen speaks through the medium voice server; cloud speaks through an OpenAI-compatible "
+                             "/audio/speech endpoint (OPENAI_API_KEY + optional OPENAI_BASE_URL), with Phonon fallback.")
+    parser.add_argument("--url", help="qwen or cloud. Server or OpenAI-compatible base URL.")
     parser.add_argument("--voice-medium", default="late-night-architect",
                         help="qwen only. The medium voice server's voice.")
+    parser.add_argument("--cloud-model", default="tts-1",
+                        help="cloud only. OpenAI-compatible TTS model (default: tts-1).")
+    parser.add_argument("--cloud-voice", default="ash",
+                        help="cloud only. OpenAI-compatible voice name (default: ash).")
     parser.add_argument("--model", help="Default: english_7m_2026-10 for Pocket TTS, phonon-31m-en for Phonon.")
     parser.add_argument("--voice", help="Default: alba for Pocket TTS, Miles for Phonon.")
     parser.add_argument("--int8", action="store_true", help="Pocket TTS only. Phonon always loads its 8-bit weights.")
