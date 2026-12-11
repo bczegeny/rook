@@ -203,14 +203,16 @@ PICK="$*"
 # Every check, slowest first, so the slow ones start at once and none is left running alone at the end.
 run rook-mailbox "$PY" desktop/rook.py --check-mailbox
 run rook-journal "$PY" desktop/rook.py --check-journal
-run render "$SYS_PY" desktop/render.py --check
 run rook-speech "$PY" desktop/rook.py --check-speech
+run_pure check-guard "$SYS_PY" scripts/check_state_paths.py --guard "$PY" "$SYS_PY"
+run render "$SYS_PY" desktop/render.py --check
 run rook-restart "$PY" desktop/rook.py --check-restart
 run rook-desktop "$PY" desktop/rook.py --check-desktop
 run relay-settings "$SYS_PY" desktop/relay.py --check-settings
-run relay-herdr "$SYS_PY" desktop/relay.py --check-herdr
-run restart-needs "$SYS_PY" desktop/restart_needs.py --check
 run rook-start "$PY" desktop/rook.py --check-start
+run relay-herdr "$SYS_PY" desktop/relay.py --check-herdr
+run formal "$SYS_PY" scripts/check_formal.py
+run restart-needs "$SYS_PY" desktop/restart_needs.py --check
 run relay-memory "$SYS_PY" desktop/relay.py --check-memory
 run overlay-placement "$SYS_PY" desktop/overlay.py --check-placement
 run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
@@ -223,7 +225,6 @@ run pi-harness "$SYS_PY" desktop/pi_harness.py --check-pi
 run rook-dark "$PY" desktop/rook.py --check-dark
 run relay-shared-memory "$SYS_PY" desktop/relay.py --check-shared-memory
 run update-check "$SYS_PY" desktop/update_check.py --check
-run_pure check-guard "$SYS_PY" scripts/check_state_paths.py --guard "$PY" "$SYS_PY"
 run surface "$SYS_PY" desktop/surface.py --check
 run agy-harness "$PY" desktop/agy_harness.py --check
 run_pure state-paths "$SYS_PY" scripts/check_state_paths.py --paths "$SYS_PY" "$PY"
@@ -238,7 +239,6 @@ run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
 run reflect "$SYS_PY" desktop/reflect.py
 run_pure boundaries "$SYS_PY" scripts/check_boundaries.py
 run lint "$SYS_PY" scripts/check_lint.py
-run formal "$SYS_PY" scripts/check_formal.py
 run turn-end "$PY" desktop/turn_end.py --check
 run start-limit "$SYS_PY" desktop/start_limit.py --check
 run recall "$SYS_PY" desktop/recall.py --check
