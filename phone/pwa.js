@@ -17,6 +17,9 @@
 
   // 1. VPN-agnostic offline / unreachable reconnect banner.
   let vpnBanner = null;
+  let consecutiveFailures = 0;
+  let retryInterval = null;
+
   function ensureVpnBanner() {
     if (vpnBanner) return vpnBanner;
     const el = document.createElement("div");
@@ -37,23 +40,39 @@
 
   function showVpnBanner(show) {
     ensureVpnBanner().classList.toggle("hidden", !show);
+    if (show && !retryInterval) {
+      retryInterval = setInterval(() => {
+        if (document.visibilityState === "visible") checkReachability(false);
+      }, 8000);
+    } else if (!show && retryInterval) {
+      clearInterval(retryInterval);
+      retryInterval = null;
+    }
   }
 
   async function checkReachability(manual = false) {
     if (navigator.onLine === false) {
+      consecutiveFailures = 2;
       showVpnBanner(true);
       return false;
     }
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 2500);
+    const timer = setTimeout(() => ctrl.abort(), 6000);
     try {
       const res = await fetch("/manifest.webmanifest", { cache: "no-store", signal: ctrl.signal });
-      const ok = res.ok;
-      showVpnBanner(!ok);
-      if (ok && manual) window.location.reload();
-      return ok;
+      if (res.ok) {
+        const wasShowing = vpnBanner && !vpnBanner.classList.contains("hidden");
+        consecutiveFailures = 0;
+        showVpnBanner(false);
+        if (manual || wasShowing) window.location.reload();
+        return true;
+      }
+      consecutiveFailures += 1;
+      if (manual || consecutiveFailures >= 2) showVpnBanner(true);
+      return false;
     } catch {
-      showVpnBanner(true);
+      consecutiveFailures += 1;
+      if (manual || consecutiveFailures >= 2) showVpnBanner(true);
       return false;
     } finally {
       clearTimeout(timer);
@@ -151,12 +170,15 @@
       }
     }
     if (!turn) return;
-    const url = `/speech/turn/${encodeURIComponent(turn)}${preferM4a ? "?format=m4a" : ""}`;
-    const audio = new Audio(url);
+    const baseUrl = `/speech/turn/${encodeURIComponent(turn)}${preferM4a ? "?format=m4a" : ""}`;
+    const probe = new Audio(baseUrl);
     try {
-      await audio.play();
+      await probe.play();
     } catch {
-      // If iOS blocks ungestured autoplay after Face ID unlock, show a single clear tap-to-play button.
+      // Discard the rejected autoplay element so iOS never gets wedged on an aborted media load.
+      probe.pause();
+      probe.removeAttribute("src");
+      probe.load();
       const bar = document.createElement("div");
       bar.className = "rook-pwa-banner";
       const label = document.createElement("span");
@@ -165,8 +187,18 @@
       playBtn.type = "button";
       playBtn.className = "rook-pwa-btn";
       playBtn.textContent = "Play Audio";
-      playBtn.addEventListener("click", async () => {
-        try { await audio.play(); bar.remove(); } catch {}
+      playBtn.addEventListener("click", () => {
+        playBtn.disabled = true;
+        playBtn.textContent = "Loading…";
+        const sep = baseUrl.includes("?") ? "&" : "?";
+        const fresh = new Audio(`${baseUrl}${sep}t=${Date.now()}`);
+        const done = () => { bar.remove(); };
+        fresh.addEventListener("playing", done, { once: true });
+        fresh.addEventListener("ended", done, { once: true });
+        fresh.play().catch(() => {
+          playBtn.disabled = false;
+          playBtn.textContent = "Retry Audio";
+        });
       });
       bar.append(label, playBtn);
       document.body.prepend(bar);

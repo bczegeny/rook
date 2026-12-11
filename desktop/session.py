@@ -51,7 +51,7 @@ SERVE_PORT = 8447  # The HTTPS port tailscale serve gives the phone, so the serv
 # device with no tailnet. ROOK_PHONE_PORT gives it a port of its own; else it is PORT.
 LAN_ENV, LAN_PORT_ENV = "ROOK_PHONE_LISTEN", "ROOK_PHONE_PORT"
 TLS_ENV, TLS_PORT_ENV = "ROOK_PHONE_TLS", "ROOK_PHONE_TLS_PORT"
-DESKTOP_ROUTE_IDLE_SECONDS = 180  # Route proactive Web Push updates after 3 min of desktop inactivity.
+DESKTOP_ROUTE_IDLE_SECONDS = 120  # Route proactive Web Push updates after 2 min of desktop inactivity (or screen lock).
 TAILSCALE_SECONDS = 3  # How long one read of the tailnet name may wait for tailscale status.
 NAME_RETRY_SECONDS = 60  # A request with an unknown Host reads the tailnet name again, at most this often.
 ADMIT_SECONDS = 5  # A command whose admission write takes longer is refused with a 5xx, and the app retries it.
@@ -360,6 +360,7 @@ class PhoneSession:
         self.latest_turn_info = {"turn": None, "preview": "", "speech_id": None}
         self._turn_speech = {}  # turn_id: speech_id
         self._turn_text = {}  # turn_id: spoken text for lazy re-render after SpeechStore TTL expires.
+        self._turn_origin = {}  # turn_id: {"client": ..., "source": ...} for smart push gating.
 
     # Events.
     def publish(self, event):
@@ -376,6 +377,13 @@ class PhoneSession:
                 self._turn_speech[turn] = data["id"]
                 if self.latest_turn_info.get("turn") == turn:
                     self.latest_turn_info["speech_id"] = data["id"]
+            elif kind == "request" and data.get("state") == "accepted" and turn:
+                self._turn_origin[turn] = {
+                    "client": str(data.get("client") or ""),
+                    "source": str(data.get("source") or ""),
+                }
+                if len(self._turn_origin) > 64:
+                    self._turn_origin.pop(next(iter(self._turn_origin)))
             elif kind == "request" and data.get("state") == "answered" and turn:
                 raw_answer = (data.get("answer") or data.get("spoken") or data.get("text") or "").strip()
                 if raw_answer and raw_answer.upper() != "PASS":
@@ -388,10 +396,10 @@ class PhoneSession:
                         "preview": spoken[:240],
                         "speech_id": self._turn_speech.get(turn),
                     }
-                    self._maybe_send_web_push()
+                    self._maybe_send_web_push(turn=turn, kind="request")
             elif kind in ("answer", "reply", "done") and turn:
                 text = (data.get("spoken") or data.get("answer") or data.get("text") or "").strip()
-                if text:
+                if text and text.upper() != "PASS":
                     spoken = text.split("\n\n", 1)[0].strip() or text
                     self._turn_text[turn] = spoken
                     if len(self._turn_text) > 32:
@@ -401,7 +409,7 @@ class PhoneSession:
                         "preview": spoken[:240],
                         "speech_id": self._turn_speech.get(turn),
                     }
-                    self._maybe_send_web_push()
+                    self._maybe_send_web_push(turn=turn, kind=kind)
             elif kind == "notice":
                 text = (data.get("text") or data.get("summary") or "").strip()
                 if text:
@@ -410,21 +418,68 @@ class PhoneSession:
                         "preview": text[:240],
                         "speech_id": self._turn_speech.get(turn) if turn else None,
                     }
-                    self._maybe_send_web_push()
+                    self._maybe_send_web_push(turn=turn, kind="notice")
         if self.subscribers:
             self.publish(server.Event(kind, data, seq))
 
     def _desktop_idle_seconds(self):
+        """Return seconds since desktop input, preferring OS-wide HID idle time when available."""
+        candidates = []
+        platform = getattr(desk, "PLATFORM", None)
+        hid_fn = getattr(platform, "seconds_since_key", None)
+        if callable(hid_fn):
+            try:
+                hid = hid_fn()
+                if isinstance(hid, (int, float)) and hid >= 0:
+                    candidates.append(float(hid))
+            except Exception:
+                pass
         last_key = getattr(self.c, "last_key", None)
         if isinstance(last_key, (int, float)) and last_key > 0:
-            return max(0.0, time.monotonic() - last_key)
-        return DESKTOP_ROUTE_IDLE_SECONDS
+            candidates.append(max(0.0, time.monotonic() - last_key))
+        return min(candidates) if candidates else float(DESKTOP_ROUTE_IDLE_SECONDS)
 
-    def _maybe_send_web_push(self):
+    def _desktop_away(self):
+        """True when the desktop screen is locked or HID input has been idle past DESKTOP_ROUTE_IDLE_SECONDS."""
+        platform = getattr(desk, "PLATFORM", None)
+        lock_fn = getattr(platform, "screen_locked", None)
+        if callable(lock_fn):
+            try:
+                if lock_fn() is True:
+                    return True
+            except Exception:
+                pass
+        return self._desktop_idle_seconds() >= DESKTOP_ROUTE_IDLE_SECONDS
+
+    def _device_connected(self, device_id):
+        srv = self.server
+        if not srv or not device_id:
+            return False
+        streams = getattr(srv, "_streams_by_device", None)
+        if not isinstance(streams, dict):
+            return False
+        return any(not getattr(s, "closed", False) for s in streams.get(device_id, ()))
+
+    def _should_send_web_push(self, turn=None, kind="request"):
         if not self.push_subs.list():
-            return
-        always = os.environ.get("ROOK_PUSH_ALWAYS", "").strip() == "1"
-        if not always and self._desktop_idle_seconds() < DESKTOP_ROUTE_IDLE_SECONDS:
+            return False
+        if os.environ.get("ROOK_PUSH_ALWAYS", "").strip() == "1":
+            return True
+        origin = self._turn_origin.get(turn) if turn else None
+        if origin:
+            client = origin.get("client") or ""
+            source = origin.get("source") or ""
+            # Never push desktop-origin human turns back to the phone while the owner is at the desk.
+            if client == "desktop" and source in ("spoken", "typed"):
+                return False
+            # Phone-origin turns only need a push if the phone closed/backgrounded before the reply finished.
+            if client and client != "desktop":
+                return not self._device_connected(client)
+        # Proactive watcher / notice / startup updates push only when away from the desk.
+        return self._desktop_away()
+
+    def _maybe_send_web_push(self, turn=None, kind="request"):
+        if not self._should_send_web_push(turn=turn, kind=kind):
             return
         threading.Thread(
             target=webpush.notify_all,
