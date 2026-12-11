@@ -15917,6 +15917,32 @@ def check_phone_voice():
             assert faster is not None and faster[0] == "audio/ogg" and len(faster[1]) > 500
             assert len(pw_calls()) == before_pw, "Settings probe or render must not call pw-play."
 
+            # 5b. Cloud voice config flows through voice_values() and triggers a worker restart on apply.
+            relay.CONFIG.write_text(json.dumps({
+                "voice_engine": "cloud",
+                "cloud_voice_url": "https://api.openai.com/v1",
+                "cloud_voice_model": "tts-1",
+                "cloud_voice": "ash",
+            }) + "\n")
+            vv = c.voice_values()
+            assert vv["cloud_voice_url"][0] == "https://api.openai.com/v1" and vv["cloud_voice_model"][0] == "tts-1" and vv["cloud_voice"][0] == "ash", vv
+            prev_worker = c.voice
+            applied_cloud = await c.settings_request("apply", "")
+            assert applied_cloud["ok"] and c.voice is not prev_worker, applied_cloud
+            cloud_worker_1 = c.voice
+            relay.CONFIG.write_text(json.dumps({
+                "voice_engine": "cloud",
+                "cloud_voice_url": "https://api.openai.com/v1",
+                "cloud_voice_model": "gpt-4o-mini-tts",
+                "cloud_voice": "coral",
+            }) + "\n")
+            applied_cloud2 = await c.settings_request("apply", "")
+            assert applied_cloud2["ok"] and c.voice is not cloud_worker_1, applied_cloud2
+            assert applied_cloud2["settings"]["cloud_voice_model"] == "gpt-4o-mini-tts" and applied_cloud2["settings"]["cloud_voice"] == "coral"
+            # Switch back to small voice for subsequent render checks.
+            relay.CONFIG.write_text(json.dumps({"voice_engine": "small", "voice_pace": -0.45}) + "\n")
+            assert (await c.settings_request("apply", ""))["ok"]
+
             # 6. Worker dying mid-render -> returns None, logs one line without text, worker restarts.
             secret_text = "UniqueSecretPhraseNeverLogged"
             err = io.StringIO()

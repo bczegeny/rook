@@ -63,6 +63,8 @@ relay.py pronounce sense add WORD SPELLING SENSE [--voice small|medium]|sense re
                             model that says the words right. The owner's own entries still apply.
 relay.py audition           Play two medium voices, Late-Night Architect then Fireside Alto, through the running
                             Rook. Without the medium voice it plays two small voices. It saves nothing.
+relay.py voice bench [--json]
+                            Benchmark available local voices (after silent warm-up) and show thinking vs voice timing.
 relay.py onboard --scan [--as t3|herdr|pi|none]
                             Print what onboarding detects: system, agent, memory, coding tools, machines, code
                             folders and the shared agent setup. --as prints a rehearsal stand-in for that tool.
@@ -360,18 +362,19 @@ import desk
 import memory
 import settings
 from settings import (
-    AGENTS, AGENT_SETTINGS, CONFIG, CONFIG_SETTINGS, DATA, DEFAULT_THEME_PACK,
+    AGENTS, AGENT_SETTINGS, CONFIG, CONFIG_SETTINGS, DATA,
+    DEFAULT_CLOUD_VOICE, DEFAULT_CLOUD_VOICE_MODEL, DEFAULT_THEME_PACK,
     DISPLAY_SETTINGS, EFFORTS, FONTS, LISTEN_AFTER,
     LISTEN_AFTERS, MEDIUM_VOICES, MEDIUM_VOICE_URL, OVERLAY, POINT_ALIASES, POINT_SETTINGS,
     RANGES, RECORDING_MINUTES, RECORDING_MINUTES_RANGE, SETTINGS, SMART_TURN, SMART_TURNS,
     SMART_TURN_THRESHOLD, SPEAK_THOUGHTS, SPEAK_THOUGHTS_MODES, STAGES, THEMES_DIR, VOICE_ENGINES,
     _LIGHT_DUSTS_CACHE, atomic_write_text,
-    build_threads, engine_to_points, fold,
+    build_threads, cloud_voice_url, engine_to_points, fold,
     font_in_force, fonts, light_dust_in_force, light_dusts, listen_after_in_force, match_voice,
     medium_voice, medium_voice_url, points_to_engine, read_settings, recording_minutes_in_force,
     smart_turn_in_force, smart_turn_threshold_in_force, speak_thoughts_in_force, stage_in_force,
     companion_screen_in_force, theme_pack_in_force, theme_packs,
-    valid, valid_medium_voice_url, voice_python, voices, write_settings,
+    valid, valid_cloud_voice_url, valid_medium_voice_url, voice_python, voices, write_settings,
 )
 import update_check
 import watch
@@ -605,6 +608,20 @@ def settings_command(argv):
              "source": "environment" if os.environ.get("ROOK_MEDIUM_VOICE_URL") or MEDIUM_VOICE_URL
              else ("settings file" if saved_file.get("medium_voice_url") else "not set")}
         )
+        env_cloud_url = (os.environ.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
+        values["cloud_voice_url"] = (
+            {"value": cloud_voice_url(saved_file),
+             "source": "settings file" if saved_file.get("cloud_voice_url")
+             else ("environment" if env_cloud_url else "default")}
+        )
+        values["cloud_voice_model"] = (
+            {"value": saved_file.get("cloud_voice_model") or DEFAULT_CLOUD_VOICE_MODEL,
+             "source": "settings file" if saved_file.get("cloud_voice_model") else "default"}
+        )
+        values["cloud_voice"] = (
+            {"value": saved_file.get("cloud_voice") or DEFAULT_CLOUD_VOICE,
+             "source": "settings file" if saved_file.get("cloud_voice") else "default"}
+        )
         values["github_user"] = (
             {"value": saved_file.get("github_user") or None,
              "source": "settings file" if saved_file.get("github_user") else "not set"}
@@ -655,9 +672,10 @@ def settings_command(argv):
     raw_key, value = args[0], " ".join(args[1:]).strip()
     key = POINT_ALIASES.get(raw_key, raw_key)
     is_build_thread_key = key.startswith("build_threads.")
-    if key not in SETTINGS and key not in ("medium_voice_url", "github_user") and not is_build_thread_key:
+    cloud_config_keys = ("cloud_voice_url", "cloud_voice_model", "cloud_voice")
+    if key not in SETTINGS and key not in ("medium_voice_url", *cloud_config_keys, "github_user") and not is_build_thread_key:
         leave(f"{raw_key} is not a setting Rook can change itself. Such changes go through the build thread "
-                 f"with relay.py handoff. Settings: {', '.join((*DISPLAY_SETTINGS, 'medium_voice_url', 'github_user', 'build_threads.<name>'))}.")
+                 f"with relay.py handoff. Settings: {', '.join((*DISPLAY_SETTINGS, 'medium_voice_url', *cloud_config_keys, 'github_user', 'build_threads.<name>'))}.")
     label = POINT_SETTINGS[key][0] if key in POINT_SETTINGS else key
     try:
         saved, previous = read_settings(strict=True)
@@ -671,7 +689,42 @@ def settings_command(argv):
         except (OSError, ValueError) as exc:
             leave(f"Could not write {CONFIG}: {str(exc).rstrip('.')}.")
 
-    if key in ("medium_voice_url", "github_user") or is_build_thread_key:
+    if key in ("medium_voice_url", *cloud_config_keys, "github_user") or is_build_thread_key:
+        if key in cloud_config_keys:
+            clearing = not value or value.lower() == "clear"
+            if clearing:
+                left = save_checked({k: v for k, v in saved.items() if k != key}, previous, updated={key}, removed={key})
+                stored = ""
+            elif key == "cloud_voice_url":
+                stored = valid_cloud_voice_url(value)
+                if not stored:
+                    leave("cloud_voice_url must be an https:// address (or loopback http://) with no username or password.")
+                left = save_checked({**saved, key: stored}, previous, updated={key})
+            else:
+                stored = value.strip()
+                if not stored or "\n" in stored or "\r" in stored:
+                    leave(f"{key} must be a single-line value (or 'clear' to unset).")
+                left = save_checked({**saved, key: stored}, previous, updated={key})
+            note = f" (left alone: {', '.join(left)})" if left else ""
+            running = ask_rook("get")
+            if running and running.get("ok") and (running["settings"].get("voice_engine") or {}).get("value") == "cloud":
+                answer = ask_rook("apply", say)
+                if answer and answer.get("ok"):
+                    if clearing:
+                        utter(f"Cleared {key}. Rook now uses the default cloud voice setting.{note}")
+                    else:
+                        utter(f"Saved {key} = {stored}. Rook now uses the updated cloud voice.{note}")
+                    return
+                if clearing:
+                    utter(f"Cleared {key}. It takes effect at Rook's next start.{note}")
+                else:
+                    utter(f"Saved {key} = {stored}. It takes effect at Rook's next start.{note}")
+                return
+            if clearing:
+                utter(f"Cleared {key}.{note}")
+            else:
+                utter(f"Saved {key} = {stored}.{note}")
+            return
         if key == "medium_voice_url":
             clearing = not value or value.lower() == "clear"
             if clearing:
@@ -985,7 +1038,7 @@ def settings_command(argv):
     elif key == "voice_engine":
         value = value.lower()
         if value not in VOICE_ENGINES:
-            leave(f"voice_engine must be small or medium. {value} is not one of them.")
+            leave(f"voice_engine must be small, medium, or cloud. {value} is not one of them.")
     elif key == "voice_medium":
         names = [n for n in (medium_voice("/health") or {}).get("voices", ()) if isinstance(n, str)] or MEDIUM_VOICES
         # The short names first, so "Quiet" is quiet-pilot and not also the server's folder for it.
@@ -1096,6 +1149,14 @@ def settings_command(argv):
         if key == "voice_engine" and value == "medium" and not medium_voice_url():
             utter(f"Saved voice_engine = medium. No medium voice server is set yet. The small voice speaks until you set one.{left_note}")
             return
+        if key == "voice_engine" and value == "cloud":
+            c_url = cloud_voice_url(saved)
+            if not valid_cloud_voice_url(c_url):
+                utter(f"Saved voice_engine = cloud. cloud_voice_url must be https:// (or loopback http://) with no credentials, so the small voice speaks until it is fixed.{left_note}")
+                return
+            if not os.environ.get("OPENAI_API_KEY", "").strip():
+                utter(f"Saved voice_engine = cloud. OPENAI_API_KEY is not set yet. The small voice speaks until you set it.{left_note}")
+                return
         utter(f"Saved {label} = {shown}. Rook is not running, so it takes effect at Rook's next start.{left_note}")
         return
     if key not in running["settings"]:
@@ -1174,6 +1235,27 @@ def settings_command(argv):
         minutes = applied.get("recording_minutes")
         unit = "minute" if minutes == 1 else "minutes"
         utter(f"Recording limit is now {minutes} {unit}, starting from the next recording.{left_note}")
+        return
+    if applied.get("voice_engine") == "cloud":
+        c_url = applied.get("cloud_voice_url") or cloud_voice_url(saved)
+        c_model = applied.get("cloud_voice_model") or DEFAULT_CLOUD_VOICE_MODEL
+        c_voice = applied.get("cloud_voice") or DEFAULT_CLOUD_VOICE
+        if not valid_cloud_voice_url(c_url):
+            utter(f"Saved voice_engine = cloud. cloud_voice_url must be https:// (or loopback http://) with no credentials. "
+                  f"Rook still speaks with its small voice, {applied['voice']}."
+                  + (" It said the line." if answer.get("said") else "") + left_note)
+            return
+        if not os.environ.get("OPENAI_API_KEY", "").strip():
+            utter(f"Saved voice_engine = cloud ({c_voice}, model {c_model}). OPENAI_API_KEY is not set yet. "
+                  f"Rook still speaks with its small voice, {applied['voice']}."
+                  + (" It said the line." if answer.get("said") else "") + left_note)
+            return
+        host = urlparse(c_url).hostname or ""
+        origin = f" via {host}" if host else ""
+        utter(f"Rook now speaks with its cloud voice, {c_voice} ({c_model}{origin}). "
+              f"Volume is {engine_to_points('voice_volume', applied['voice_volume'])}. "
+              f"When the cloud voice cannot answer in time, a sentence uses the small voice, {applied['voice']}."
+              + (" It said the line." if answer.get("said") else "") + left_note)
         return
     if applied.get("voice_engine") == "medium":
         med_url = applied.get("medium_voice_url") if "medium_voice_url" in applied else medium_voice_url()
@@ -4165,6 +4247,8 @@ def main():
         return pronounce_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "audition":
         return _onboard().audition_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "voice":
+        return _onboard().voice_bench_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "shared-agents":
         return _onboard().shared_agents_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "everystate":

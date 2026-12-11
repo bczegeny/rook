@@ -5034,8 +5034,12 @@ class Companion:
                 f"Your voice last finished speaking {round(ago)} second{'s' if round(ago) != 1 else ''} ago." if ago < 90
                 else f"Your voice last finished speaking {relay.span(ago)} ago.")
         if v := getattr(self, "voice_settings", None):  # The voice in use, per turn, so a switch leaves the cached prompt alone.
-            medium = v.get("voice_engine") == "medium" and (relay.MEDIUM_VOICE_URL or v.get("medium_voice_url") or relay.medium_voice_url())
-            name = v.get("voice_medium") if medium else v.get("voice")  # As start_voice picks it.
+            eng = v.get("voice_engine")
+            medium = eng == "medium" and (relay.MEDIUM_VOICE_URL or v.get("medium_voice_url") or relay.medium_voice_url())
+            cloud = (eng == "cloud" and bool(os.environ.get("OPENAI_API_KEY", "").strip())
+                     and bool(relay.valid_cloud_voice_url(v.get("cloud_voice_url") or relay.settings.cloud_voice_url())))
+            name = (v.get("voice_medium") if medium else
+                    (v.get("cloud_voice") or relay.settings.DEFAULT_CLOUD_VOICE) if cloud else v.get("voice"))
             now += f" Your voice is {relay.settings.MEDIUM_VOICE_LOOKS.get(name, name) if medium else name}."
         if client:  # Where this answer plays, as can_speak_stream and the phone's speech queue decide it.
             voiced = (self.phone and self.phone.wants_voice(self.latest_turn)
@@ -7171,8 +7175,23 @@ class Companion:
         flags = {"voice": self.args.voice or "Miles", "voice_pace": self.args.voice_pace,
                  "voice_volume": self.args.voice_volume, "voice_temperature": self.args.voice_temperature,
                  "voice_engine": relay.VOICE_ENGINES[0], "voice_medium": relay.MEDIUM_VOICES[0]}
-        return {key: (saved[key], "settings file") if key in saved else (value, "command line or default")
-                for key, value in flags.items()}
+        values = {key: (saved[key], "settings file") if key in saved else (value, "command line or default")
+                  for key, value in flags.items()}
+        env_cloud = (os.environ.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
+        values["cloud_voice_url"] = (
+            (saved["cloud_voice_url"], "settings file") if saved.get("cloud_voice_url")
+            else (env_cloud, "environment") if env_cloud
+            else (relay.settings.DEFAULT_CLOUD_VOICE_URL, "default")
+        )
+        values["cloud_voice_model"] = (
+            (saved["cloud_voice_model"], "settings file") if saved.get("cloud_voice_model")
+            else (relay.settings.DEFAULT_CLOUD_VOICE_MODEL, "default")
+        )
+        values["cloud_voice"] = (
+            (saved["cloud_voice"], "settings file") if saved.get("cloud_voice")
+            else (relay.settings.DEFAULT_CLOUD_VOICE, "default")
+        )
+        return values
 
     async def start_voice(self, values):
         """Start a speech worker with these voice settings, or return None when there is no voice runtime."""
@@ -7181,10 +7200,19 @@ class Companion:
         if voice_python is None:
             return None
         model = ["--model", self.args.voice_model] if self.args.voice_model else []
-        # The medium voice speaks from the configured server, with the small voice loaded as its fallback.
+        # The medium voice speaks from the configured server, and cloud speaks via an OpenAI-compatible
+        # /audio/speech endpoint (OPENAI_API_KEY + optional OPENAI_BASE_URL), both with the small voice as fallback.
         med_url = relay.MEDIUM_VOICE_URL or values.get("medium_voice_url") or relay.medium_voice_url()
-        engine = (["--engine", "qwen", "--url", med_url, "--voice-medium", values["voice_medium"]]
-                  if values.get("voice_engine") == "medium" and med_url else ["--engine", "phonon"])
+        if values.get("voice_engine") == "cloud":
+            cloud_url = values.get("cloud_voice_url") or relay.settings.cloud_voice_url()
+            cloud_model = values.get("cloud_voice_model") or relay.settings.DEFAULT_CLOUD_VOICE_MODEL
+            cloud_voice = values.get("cloud_voice") or relay.settings.DEFAULT_CLOUD_VOICE
+            engine = ["--engine", "cloud", "--url", cloud_url, "--cloud-model", cloud_model,
+                      "--cloud-voice", cloud_voice]
+        elif values.get("voice_engine") == "medium" and med_url:
+            engine = ["--engine", "qwen", "--url", med_url, "--voice-medium", values["voice_medium"]]
+        else:
+            engine = ["--engine", "phonon"]
         voice = await asyncio.create_subprocess_exec(
             str(voice_python), str(ROOT / "desktop/speech.py"), *engine,
             "--volume", str(values["voice_volume"]), "--pace", str(values["voice_pace"]),
@@ -7221,6 +7249,13 @@ class Companion:
             voice = {key: {"value": value, "source": source} for key, (value, source) in self.voice_values().items()}
             if voice["voice_engine"]["value"] == "medium" and not (relay.MEDIUM_VOICE_URL or relay.medium_voice_url()):
                 voice["voice_engine"]["source"] += ". No medium voice server is set, so the small voice speaks"
+            if voice["voice_engine"]["value"] == "cloud":
+                if not relay.valid_cloud_voice_url(voice["cloud_voice_url"]["value"]):
+                    voice["voice_engine"]["source"] += (
+                        ". cloud_voice_url must be https:// (or loopback http://) with no credentials, so the small voice speaks"
+                    )
+                elif not os.environ.get("OPENAI_API_KEY", "").strip():
+                    voice["voice_engine"]["source"] += ". OPENAI_API_KEY is not set, so the small voice speaks"
             if self.medium_problems[0]:  # So Rook can tell the owner that the voice server is down.
                 count = self.medium_problems[0]
                 voice["voice_engine"]["source"] += (f". The medium voice failed {count} time{'s' * (count != 1)} since "
@@ -7282,14 +7317,16 @@ class Companion:
                 if health is not None and not health.get("loaded"):
                     await self.loop.run_in_executor(None, relay.medium_voice, "/load", 30)
 
-            def worker(settings):  # The settings the worker uses: the small engine ignores voice_medium and medium_voice_url.
+            def worker(settings):  # The settings the worker uses: each engine ignores the other engines' keys.
+                eng = (settings or {}).get("voice_engine")
                 return {k: v for k, v in (settings or {}).items()
-                        if k not in ("voice_medium", "medium_voice_url") or settings.get("voice_engine") == "medium"}
+                        if (k not in ("voice_medium", "medium_voice_url") or eng == "medium")
+                        and (k not in ("cloud_voice_url", "cloud_voice_model", "cloud_voice") or eng == "cloud")}
 
             def paced(settings):  # Each engine, voice and speed keeps its own caption pace.
-                medium = settings.get("voice_engine") == "medium"
-                return (settings.get("voice_engine"), settings.get("voice_medium" if medium else "voice"),
-                        settings.get("voice_pace"))
+                eng = settings.get("voice_engine")
+                vkey = "voice_medium" if eng == "medium" else "cloud_voice" if eng == "cloud" else "voice"
+                return (eng, settings.get(vkey), settings.get("voice_pace"))
             if worker(values) != worker(self.voice_settings) or not self.voice or self.voice.returncode is not None:
                 # The new worker loads beside the old one, which keeps speaking, so Rook stays responsive.
                 new = await self.start_voice(values)
