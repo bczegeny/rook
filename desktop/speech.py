@@ -530,14 +530,14 @@ def _validate_cloud_url(url):
     Requires http(s):// with no embedded credentials, and refuses cleartext http:// to non-loopback hosts."""
     base = (url or "https://api.openai.com/v1").strip().rstrip("/")
     parsed = urllib.parse.urlsplit(base)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return None, None, f"invalid cloud voice URL {base!r}"
     if parsed.username is not None or parsed.password is not None:
         return None, None, "cloud voice URL must not embed credentials"
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None, None, "invalid cloud voice URL"
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
-        return None, None, f"invalid port in cloud voice URL {base!r}"
+        return None, None, "invalid port in cloud voice URL"
     if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
         return None, None, f"refusing to send OPENAI_API_KEY over cleartext http:// to non-loopback host {parsed.hostname}"
     return parsed, port, None
@@ -1539,8 +1539,13 @@ def check_cloud():
         finally:
             if saved_key is not None:
                 os.environ["OPENAI_API_KEY"] = saved_key
-        # 5. Cleartext non-loopback HTTP and embedded credentials are refused before any connection.
-        for bad_url in ("http://remote.example/v1", "https://user:secretpw@api.openai.com/v1", "ftp://api.openai.com/v1"):
+        # 5. Cleartext non-loopback HTTP, embedded credentials, and bad schemes/ports never leak secrets or connect.
+        for bad_url in (
+            "http://remote.example/v1",
+            "https://user:secretpw@api.openai.com/v1",
+            "ftp://user:secretpw@api.openai.com/v1",
+            "https://api.openai.com:badport/v1?api_key=secretpw",
+        ):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 gen_bad = cloud(bad_url, "sk-test-key", "tts-1", "ash", small_standin, timeout=2.0)
