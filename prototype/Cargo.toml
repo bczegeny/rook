@@ -8,6 +8,7 @@ publish = false
 bytemuck = "1.25"
 miniz_oxide = "0.8"
 pollster = "1"
+naga = { version = "31", optional = true, features = ["wgsl-in", "msl-out"] }
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "vulkan"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
 

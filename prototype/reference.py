@@ -4,6 +4,7 @@ Use a scratch XDG environment on Linux. The standalone native player embeds worl
 """
 import copy
 import os
+import random
 import struct
 import sys
 import zlib
@@ -107,26 +108,42 @@ def bake():
     put(len(rows), 0, 0, 0)
     for i, (along, offset) in enumerate(ov._form("loop")):
         put(along, offset, scene.omega[i], scene.freq[i], scene.phase[i], scene.depth[i], scene.base[i],
-            scene.size[i], scene.tone[i], scene.blue_rank[i], 0, 0, scene.x[i], scene.y[i], scene.vx[i], scene.vy[i])
+            scene.size[i], scene.tone[i], scene.blue_rank[i], scene.delay[i], scene.curl[i], scene.x[i], scene.y[i], scene.vx[i], scene.vy[i])
     for row in rows:
         assert len(row) == 16
         put(*row)
     # Cache the same Pango lettering on both platforms, including family label colours.
-    for b in bodies:
-        ix, iy, iw, _ = state.geometry(b.name, fm.NAME_SIZE)[0]
-        put(ix + iw / 2, iy, 0, 0)
+    for theme in ("dark", "light"):
+        ov._use_theme(theme)
+        metrics = ov.FlightsState()
+        for b in bodies:
+            ix, iy, iw, _ = metrics.geometry(b.name, fm.NAME_SIZE)[0]
+            put(ix + iw / 2, iy, 0, 0)
     for scale in (1, 2):
-        atlas = cairo.ImageSurface(cairo.FORMAT_ARGB32, 256, 80 * scale * 20)
+        atlas = cairo.ImageSurface(cairo.FORMAT_ARGB32, 512, 80 * scale * 20)
         atlas.set_device_scale(scale, scale)
         cr = cairo.Context(atlas)
-        for family in (False, True):
-            fm.PLANET_HUES = family
-            for i, b in enumerate(bodies):
-                sprite = ov._flight_sprite(cr, b.name, scale, fm.NAME_SIZE, color=ov._name_tint(b.family))
-                assert sprite.get_width() <= 128 * scale and sprite.get_height() <= 80 * scale
-                cr.set_source_surface(sprite, 0, (i + 10 * family) * 80)
-                cr.paint()
+        for side, theme in enumerate(("dark", "light")):
+            ov._use_theme(theme)
+            for family in (False, True):
+                fm.PLANET_HUES = family
+                for i, b in enumerate(bodies):
+                    sprite = ov._flight_sprite(cr, b.name, scale, fm.NAME_SIZE, color=ov._name_tint(b.family))
+                    assert sprite.get_width() <= 128 * scale and sprite.get_height() <= 80 * scale
+                    cr.set_source_surface(sprite, 256 * side / scale, (i + 10 * family) * 80)
+                    cr.paint()
         data.extend(atlas.get_data())
+    ov._use_theme("dark")
+    with (HERE / "activities.txt").open("w") as stream:
+        for activity, forms in sorted(ov.ACTIVITY_FORMS.items()):
+            if forms in ov.devs_pack.SEND_FORMS:
+                forms = ov.SEND_CYCLE
+            print(activity, *(forms if not isinstance(forms, str) else [forms]), file=stream)
+    rng = random.Random(9)
+    with (HERE / "kicks.bin").open("wb") as stream:
+        for _ in range(4096):
+            grain, life = rng.randrange(640), rng.uniform(0.8, 1.6)
+            stream.write(struct.pack("<4f", grain, rng.uniform(-14, 14), rng.uniform(-14, 14), life))
     (HERE / "world.z").write_bytes(zlib.compress(data, 9))
     print(len(scene.idx), len(rows), flock.nb, flock.ny, scene.intensity, ov.PALETTE["size"])
 
@@ -171,6 +188,31 @@ def compare(directory, scale):
     import numpy as np
     from PIL import Image
 
+    active = cap.Camera(256 * scale, 192 * scale, scale, 128, 96)
+    for name, event in (("rook", {"state": "thinking"}), ("helix", {"state": "listening"}),
+                        ("writing2_b", {"state": "thinking", "activity": "Edit"})):
+        sc = copy.copy(scene)
+        for key, value in vars(scene).items():
+            if isinstance(value, (list, random.Random)):
+                setattr(sc, key, copy.copy(value))
+        sc.handle(event, 6.)
+        for frame in range(1, 121):
+            sc.step(6 + frame / 60)
+            if frame not in (20, 60, 120):
+                continue
+            assert sc.form == name, (sc.form, name)
+            active.gl.springs_owned = False
+            active.gl.draw_main(sc, 256, 192, (128, 96), scale, None)
+            key = directory / f"{name}-{frame}"
+            native = np.fromfile(key.with_suffix(".bgra"), np.uint8).reshape(active.H, active.W, 4)
+            ref = np.frombuffer(active.pixels, np.uint8).reshape(native.shape)
+            lit = (native[:, :, 3] > 0) | (ref[:, :, 3] > 0)
+            delta = np.abs(native.astype(float) - ref)[lit, :3]
+            actual = np.fromfile(key.with_suffix(".rows"), "<f4").reshape(-1, 12)[:640]
+            motion = np.linalg.norm(actual[:, :2] - np.array([sc.x, sc.y]).T, axis=1)
+            print(key.name, "lit RGB MAE", round(delta.mean(), 3), "p95", np.percentile(delta, 95),
+                  "motion p95/max px", np.round([np.percentile(motion, 95), motion.max()], 5))
+    active.close()
     cameras = [cap.Camera(w * scale, h * scale, scale, w // 2, cy)
                for w, h, cy in [(192, 112, 56), (768, 320, 128)]]
     for frame in range(1, 121):
@@ -222,9 +264,42 @@ def compare(directory, scale):
         cam.close()
 
 
+def compare_forms():
+    import numpy as np
+    import subprocess
+
+    forms = {name for line in (HERE / "activities.txt").read_text().splitlines() for name in line.split()[1:]}
+    forms.update((*ov.LISTEN_FORMS, "sphere", "rows", "question", "sink", "rook", *ov.devs_pack.THINK_OTHERS))
+    queries = [(form, frame) for form in sorted(forms) for frame in (42, 81, 147, 195)]
+    native = subprocess.check_output([os.environ["ROOK_PARTICLES"], "--targets"],
+                                     input="".join(f"{f} {n}\n" for f, n in queries).encode())
+    samples = np.frombuffer(native, "<f4").reshape(len(queries), 3200)
+    assert np.isfinite(samples).all()
+    fixture = copy.copy(scene)
+    fixture.rest_dim = 0.
+    fixture.form_at = fixture.state_at = 6.
+    fixture.home = False
+    fixture.form_start = None
+    for (name, frame), sample in zip(queries, samples):
+        sample, gate = sample[:2560].reshape(640, 4).copy(), sample[2560:]
+        distance = abs(sample[:, 0] - fixture.x) + abs(sample[:, 1] - fixture.y)
+        sample[:, 2] *= np.where(gate > 0, np.clip(1 - (distance - gate) / 6, 0, 1), 1)
+        fixture.form = name
+        fixture.state = "transcribing" if name == "rows" else "thinking"
+        now = 6 + frame / 60
+        fixture.level_at = now
+        x, y, light = fixture._targets(name, now)
+        ref = np.array([x, y, light, fixture._target_z]).T
+        diff = np.abs(sample - ref)
+        print(name, frame, *np.round([np.percentile(np.linalg.norm(diff[:, :2], axis=1), 95),
+                                      diff[:, :2].max(), diff[:, 2].max(), diff[:, 3].max()], 5))
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         bake()
+    elif sys.argv[1] == "--forms":
+        compare_forms()
     elif sys.argv[1] == "--bench":
         benchmark(2 if "--2x" in sys.argv else 1)
     else:

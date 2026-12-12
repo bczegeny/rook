@@ -24,16 +24,54 @@ pub fn p95(times: &mut [f64]) -> f64 {
     times[(times.len() * 95).div_ceil(100) - 1]
 }
 
+// The reference script reads logical grain targets before GPU springs and rasterization.
+pub fn targets() {
+    use std::io::{self, BufRead, Write};
+    let mut output = io::stdout().lock();
+    let mut presence = crate::presence::Presence::new([0.85, 0.035, 1., 1.]);
+    let mut time = rook_particles::Timeline::new(vec![[0.; 12]; 10], false, false);
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        let (form, age) = line.split_once(' ').unwrap();
+        presence.select("rest", 0);
+        presence.select(form, 0);
+        time.tick = age.parse::<u64>().unwrap() - 1;
+        time.level(0.);
+        time.step();
+        presence.update(&time);
+        output
+            .write_all(cast_slice(&presence.goals[..640]))
+            .unwrap();
+        output.write_all(cast_slice(&presence.gates)).unwrap();
+    }
+}
+
 pub fn run(scale: u32, capture: Option<&Path>) {
     let instance = instance();
     for (name, busy, family) in [
         ("rest", false, false),
         ("gold", true, false),
         ("family", true, true),
+        ("rook", false, false),
+        ("helix", false, false),
+        ("sphere", false, false),
+        ("tesseract", false, false),
+        ("writing2_b", false, false),
+        ("diagram", false, false),
+        ("paper", true, true),
+        ("bang", true, false),
     ] {
+        let baseline = matches!(name, "rest" | "gold" | "family");
+        if capture.is_some() && !baseline && !matches!(name, "rook" | "helix" | "writing2_b") {
+            continue;
+        }
         let mut engine = Engine::new(&instance, None, busy, family);
-        let (width, height) = if busy {
+        if !baseline {
+            engine.event(if name == "paper" { "light" } else { name });
+        }
+        let (width, height) = if busy || name == "diagram" {
             (768 * scale, 320 * scale)
+        } else if !baseline {
+            (256 * scale, 192 * scale)
         } else {
             (192 * scale, 112 * scale)
         };
@@ -58,7 +96,13 @@ pub fn run(scale: u32, capture: Option<&Path>) {
         let mut cpu = Vec::new();
         for frame in 1..=N + 30 {
             let start = Instant::now();
-            if busy {
+            if capture.is_none() && (name == "helix" || name == "sphere") {
+                engine.time.level(0.5 + 0.4 * (frame as f32 * 0.25).sin());
+            }
+            if name == "diagram" && frame % 60 == 0 {
+                engine.event(&format!("step {}", frame / 60));
+            }
+            if busy && name != "bang" {
                 if frame % 60 == 1 {
                     engine.send(2);
                 }

@@ -1,7 +1,7 @@
 struct Frame {
     view: vec4f, style: vec4f, scene: vec4f, origin: vec4f,
     // Elapsed seconds, open fraction, spiral flag and voice envelope.
-    clock: vec4f,
+    clock: vec4f, mode: vec4f, motion: vec4f, spring: vec4f, kick: vec4f, bang: vec4f,
 }
 struct Particle { a0: vec4f, a1: vec4f, a2: vec4f }
 struct Seed { id: vec4f, geometry: vec4f, color: vec4f, axis: vec4f }
@@ -21,30 +21,68 @@ fn rotate(p: vec2f, a: f32) -> vec2f {
     return mat2x2f(cos(a), sin(a), -sin(a), cos(a)) * p;
 }
 
+@group(0) @binding(9) var<storage,read> goals: array<vec4f>;
+
 fn spring(i: u32, s: Seed) -> Particle {
-    var p = rows[i];
-    var xy = p.a0.xy;
-    var velocity = p.a1.xy;
-    var glow = p.a0.z;
-    let w = s.id.z * 1.08;
+    let prev = rows[i];
+    var xy = prev.a0.xy;
+    var velocity = prev.a1.xy;
+    var glow = prev.a0.z;
+    var z = prev.a0.w;
+    var loose = prev.a2.w;
     let hash = i * 2654435761u;
     let period = 2.0 + 2.0 * f32((hash >> 8u) & 255u) / 255.0;
-    for (var n = i32(frame.scene.y) - 1; n >= 0; n--) {
-        let now = frame.clock.x + 6.0 - f32(n) / 60.0;
-        let a = s.id.x + now * TAU / 10.5;
-        let goal = vec2f(60.0 * sin(a), 52.0 * sin(a) * cos(a) + s.id.y);
-        let phase = now * s.id.w + s.geometry.x;
-        let jitter = 30.0 * vec2f(sin(phase), cos(2.0 * phase));
-        velocity += (w*w*(goal-xy) - 1.18*w*velocity + jitter) / 60.0;
-        xy += velocity / 60.0;
-        let fleck = 0.8 + 0.35 * sin(TAU * now / period + f32((hash >> 16u) & 1023u));
-        let dim = select(0.3, fleck, hash % 100u < 14u);
-        let light = (0.775 + 0.225 * cos(a)) * (dim + frame.clock.w);
-        glow = clamp(light, glow - 1.0/6.0, glow + 1.0/6.0);
+    let now = frame.clock.x + 6.0;
+    let age = frame.motion.x;
+    let pace = frame.motion.w;
+    let since = age - s.color.z*frame.motion.y;
+    let a = s.id.x + now * TAU / 10.5;
+    let loop_goal = vec4f(60.0*sin(a),52.0*sin(a)*cos(a)+s.id.y,0.775+0.225*cos(a),0);
+    var goal = loop_goal;
+    if frame.mode.y > 0.0 { goal = goals[i]; }
+    if i<640u && frame.mode.y>0.0 {
+        let gate = goals[32768u+i/4u][i%4u];
+        if gate>0.0 {
+            let dist = abs(xy-goal.xy);
+            goal.z *= saturate(1.0-(dist.x+dist.y-gate)/6.0);
+        }
     }
-    return Particle(vec4f(xy,glow,0),vec4f(velocity,0,s.geometry.z),vec4f(s.geometry.w,s.color.xy,0));
+    if i >= 640u && age == 0.0 {
+        xy = vec2f(0); velocity = vec2f(0); glow = 0.0; z = 0.0;
+    }
+    if i < 640u && frame.mode.z > 0.0 && since < frame.motion.z {
+        var old = loop_goal;
+        if frame.mode.z == 2.0 { old = goals[16384u+i]; }
+        let u = max(0.0,since)/max(frame.motion.z,0.00001);
+        let e = 1.0-pow(1.0-u,3.0);
+        let scatter = select(0.0,9.0/0.49*s.color.w*s.color.w*sin(0.5*TAU*e),goal.w<1.5);
+        goal = mix(old,goal,e)+vec4f(rotate(vec2f(scatter,0),f32(i)*2.39996),0,0);
+    }
+    let fleck = 0.8 + 0.35 * sin(TAU * now / period + f32((hash >> 16u) & 1023u));
+    let dim = select(0.3,fleck,hash%100u<14u);
+    var gain = mix(1.0,dim,smoothstep(0.0,1.0,frame.spring.z));
+    if frame.spring.w>0.0 {
+        let d = (fract((a-now*TAU/4.0)/TAU+0.5)-0.5)*TAU/0.4;
+        gain = mix(gain,1.0+1.4*exp(-d*d),smoothstep(0.0,1.0,frame.spring.w));
+    }
+    let delta = select(1.0/6.0,100.0,frame.origin.z>0.0 && frame.origin.z!=3.0 && age>0.6);
+    glow = clamp(goal.z*gain,glow-delta,glow+delta);
+    z += (goal.w-z)*(1.0-exp(-1.0/8.4));
+    if age==0.0 { loose=0.0; }
+    if f32(i)==frame.kick.x {
+        velocity+=frame.kick.yz;
+        loose=now+frame.kick.w;
+    }
+    let w = s.id.z*1.08*frame.spring.x*pace;
+    let k = w*w*select(1.0,0.03,loose>now);
+    let d = goal.xy-xy;
+    let phase = now*s.id.w+s.geometry.x;
+    let jitter = frame.spring.y*vec2f(sin(phase),cos(2.0*phase));
+    let bend = select(0.0,s.color.w*k*0.5*(1.0-since*2.0*pace),since>0.0 && since<0.5/pace);
+    velocity += (k*d-1.18*w*velocity+bend*vec2f(-d.y,d.x)+jitter)/60.0;
+    xy += velocity/60.0;
+    return Particle(vec4f(xy,glow,z),vec4f(velocity,0,s.geometry.z),vec4f(s.geometry.w,s.color.xy,loose));
 }
-
 fn peel(progress: f32, lag: f32) -> f32 {
     return progress * smoothstep(0.0, 0.44, progress - 0.10 - 0.34 * lag);
 }
@@ -138,38 +176,6 @@ fn world(s: Seed, b: Body) -> Particle {
                     vec4f(0,0,radius,base),vec4f(1,select(s.color.z,s.color.w,family),rank,0));
 }
 
-fn transition(s: Seed, b: Body, particle: Particle) -> Particle {
-    var p = particle;
-    let parent = bodies[select((u32(s.id.y)-10u)/2u, u32(s.id.y), s.id.y < 10.0)].place.xy;
-    if frame.clock.z > 0.0 {
-        let k = peel(1.0-frame.clock.y,0.0);
-        let release = smoothstep(0.0,0.6,k);
-        let width = (1.0-k)*(1.0-0.78*release);
-        let tail = fract(s.id.z*0.618033989);
-        let t = k - 1.65*k*k*(1.0-k)*tail*tail;
-        let turn = max(0.0,t-0.14);
-        let dims = vec2f(RX,RY);
-        let center = vec2f(0,24);
-        let xy = center*(1.0-k) + dims*(1.0-t)*rotate((parent-center)/dims,-5.8*turn*turn);
-        p.a0 = vec4f(xy+width*(p.a0.xy-parent),p.a0.zw);
-        p.a0.z *= smoothstep(0.0,0.59,1.0-k)*(1.0-0.55*release*tail*tail);
-        if p.a2.z < 0.0 { p.a1.z *= width; p.a0.z *= 1.0-smoothstep(0.0,0.32,k); }
-    } else {
-        let t = smoothstep(0.0,0.2,frame.clock.y-0.6-0.2*parent.x/250.0);
-        if p.a2.z < 0.0 { p.a0.z *= smoothstep(0.48,1.0,t); return p; }
-        let k = clamp((t-0.4*s.id.w)/0.6,0.0,1.0);
-        let e = 1.0-(1.0-k)*(1.0-k)*(1.0-k);
-        let f = fract(s.id.z*0.618034);
-        let d = p.a0.xy-b.place.xy;
-        let r = max(2.0,b.place.z);
-        let start = min(3.0*r,max(length(d)+0.25*r,r*(1.35+1.65*f)));
-        let a = atan2(d.y,d.x) + (-0.5+0.25*(f-0.5))*(1.0-e);
-        let xy = b.place.xy + mix(start,length(d),e)*vec2f(cos(a),sin(a));
-        p.a0 = vec4f(xy,p.a0.z*(0.12+0.88*e)*smoothstep(0.0,0.25,k),p.a0.w*e);
-    }
-    return p;
-}
-
 // Each in-flight send has its own record. Its 24-grain head and 48-grain tail follow the moving limb.
 fn comet(i: u32, slot: u32) -> Particle {
     let j = slot % 72u;
@@ -226,18 +232,24 @@ fn wave(i: u32, j: u32) -> Particle {
 fn advance(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
     if i >= u32(frame.scene.x) { return; }
+    if i < u32(frame.origin.w) {
+        if frame.scene.y>0.0 { rows[i] = spring(i,seeds[i%640u]); }
+        return;
+    }
     if i >= arrayLength(&seeds) {
         let slot = i-arrayLength(&seeds);
-        if frame.clock.z == 0.0 && frame.clock.y < 0.6 { rows[i] = wave(i,slot); }
-        else { rows[i] = comet(i,slot); }
+        if frame.bang.x>=0.0 && frame.bang.y>=-0.30 && frame.bang.y<0.57 && slot<480u {
+            rows[i]=genesis_wave(i,slot,frame.bang.y+0.30);
+        } else if frame.clock.z == 0.0 && frame.clock.y < 0.6 { rows[i] = wave(i,slot); }
+        else { rows[i] = comet(i,slot-u32(frame.scene.y>1.0)*480u); }
         return;
     }
     let s = seeds[i];
-    if i < 640u { rows[i] = spring(i,s); return; }
+
     if s.id.x == 0.0 { rows[i] = Particle(); return; }
     if s.id.x == 1.0 { rows[i] = trace(s); return; }
     let b = bodies[u32(s.id.y)];
     var p = world(s,b);
-    if frame.clock.y < 1.0 { p = transition(s,b,p); }
+    if frame.clock.y < 1.0 || frame.bang.x >= 0.0 { p = transition(s,b,p); }
     rows[i] = p;
 }

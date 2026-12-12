@@ -1,7 +1,17 @@
 mod bench;
+mod card;
+mod diagram;
 #[cfg(target_os = "linux")]
 mod feedback;
+mod film;
+mod genesis;
 mod gpu;
+#[cfg(feature = "naga")]
+mod metal;
+mod presence;
+mod sketch;
+mod thinking;
+mod voice;
 
 use gpu::Engine;
 use rook_particles::HZ;
@@ -46,26 +56,7 @@ struct App {
 
 impl Player {
     fn event(&mut self, command: &str) {
-        let t = &mut self.engine.time;
-        match command {
-            "rest" => t.opened = false,
-            "orrery" => t.opened = true,
-            "family" => t.family = true,
-            "gold" => t.family = false,
-            "send" => {
-                let target = t.hover.unwrap_or(2);
-                self.engine.send(target);
-            }
-            _ => {
-                if let Some(level) = command
-                    .strip_prefix("level ")
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|v| v.is_finite())
-                {
-                    t.level(level);
-                }
-            }
-        }
+        self.engine.event(command);
     }
 
     fn pause(&mut self, hidden: bool) {
@@ -184,7 +175,10 @@ impl ApplicationHandler<(u64, String)> for App {
                 let pos = position.to_logical::<f32>(p.window.scale_factor());
                 p.pointer = Some((pos.x - 384., pos.y - 128.));
             }
-            WindowEvent::CursorLeft { .. } => p.pointer = None,
+            WindowEvent::CursorLeft { .. } => {
+                p.pointer = None;
+                p.engine.time.hover = None;
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 ..
@@ -196,6 +190,9 @@ impl ApplicationHandler<(u64, String)> for App {
                     Key::Named(NamedKey::Escape) => el.exit(),
                     Key::Named(NamedKey::Space) => p.engine.time.opened = !p.engine.time.opened,
                     Key::Character(k) if k == "c" => p.engine.time.family = !p.engine.time.family,
+                    Key::Character(k) if k == "l" => {
+                        p.engine.presence.light = !p.engine.presence.light
+                    }
                     Key::Character(k) if k == "t" => p.event("send"),
                     _ => {}
                 }
@@ -261,7 +258,7 @@ impl ApplicationHandler<(u64, String)> for App {
         }
         let steps = steps.min(6);
         let tick = p.engine.time.tick + steps;
-        for _ in 0..steps {
+        for step in 0..steps {
             while self
                 .events
                 .front()
@@ -270,13 +267,23 @@ impl ApplicationHandler<(u64, String)> for App {
                 p.event(&self.events.pop_front().unwrap().1);
             }
             let t = &mut p.engine.time;
-            t.hover = p.pointer.and_then(|(x, y)| t.orbit.hit(x, y));
+            if let Some((x, y)) = p.pointer {
+                t.hover = t.orbit.hit(x, y);
+            }
             t.step();
+            if step + 1 < steps {
+                p.engine.draw(
+                    &output.texture.create_view(&Default::default()),
+                    p.window.scale_factor() as f32,
+                    2,
+                    None,
+                );
+            }
         }
         p.engine.draw(
             &output.texture.create_view(&Default::default()),
             p.window.scale_factor() as f32,
-            steps as u32,
+            steps.min(1) as u32,
             None,
         );
         #[cfg(target_os = "linux")]
@@ -298,6 +305,19 @@ fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     let has = |key: &str| args.iter().any(|s| s == key);
     let value = |key: &str| args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str());
+    #[cfg(feature = "naga")]
+    if has("--msl") {
+        metal::translate();
+        return;
+    }
+    if let Some(frames) = value("--film") {
+        film::render(frames.parse().unwrap());
+        return;
+    }
+    if has("--targets") {
+        bench::targets();
+        return;
+    }
     let capture = value("--capture").map(std::path::Path::new);
     if has("--bench") || capture.is_some() {
         bench::run(if has("--2x") { 2 } else { 1 }, capture);

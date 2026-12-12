@@ -15,6 +15,8 @@ pub struct Timeline {
     progress: f32,
     voice: f32,
     voice_end: u64,
+    floor: f32,
+    peak: f32,
 }
 
 impl Timeline {
@@ -30,11 +32,28 @@ impl Timeline {
             progress: if opened { 1. } else { 0. },
             voice: 0.,
             voice_end: 0,
+            floor: 1.,
+            peak: 0.,
         }
     }
 
+    pub fn raw_level(&self) -> Option<f32> {
+        (self.tick + 17 == self.voice_end).then_some(self.voice)
+    }
+
+    pub fn mic(&mut self, rms: f32) {
+        self.floor = self.floor.min(rms);
+        self.peak = rms.max(self.floor + (self.peak - self.floor) * 0.994);
+        let normalized = (rms - self.floor) / (self.peak - self.floor).max(0.003);
+        self.level(if rms < 0.015 {
+            0.
+        } else {
+            normalized.clamp(0., 1.).powf(0.55)
+        });
+    }
+
     pub fn level(&mut self, level: f32) {
-        self.voice = level.clamp(0., 1.).powf(0.55);
+        self.voice = level.clamp(0., 1.);
         self.voice_end = self.tick + 18;
     }
 
@@ -45,7 +64,7 @@ impl Timeline {
     pub fn step(&mut self) {
         self.tick += 1;
         let target = if self.tick < self.voice_end {
-            self.voice
+            self.voice.powf(0.55)
         } else {
             0.
         };

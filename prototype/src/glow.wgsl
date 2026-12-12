@@ -62,18 +62,20 @@ fn cool(c: vec3f) -> f32 {
     return vec4f(c,max(c.r,max(c.g,c.b)));
 }
 
-@group(0) @binding(8) var<storage, read> ink: array<vec4f>;
+@group(0) @binding(8) var<storage, read> ink_at: array<vec4f>;
 
 @vertex fn lettering(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> Quad {
     let b = bodies[id];
     let uv = vec2f(f32(i&1u),f32(i>>1u));
     let fold = select(1.0,1.0-peel(1.0-frame.clock.y,0.0),frame.clock.z>0.0);
-    let at = round(frame.origin.xy + (fold*b.label.xy-ink[id].xy)*frame.view.z);
+    let at = round(frame.origin.xy + (fold*b.label.xy-ink_at[id+u32(frame.mode.x)*10u].xy)*frame.view.z);
     let xy = (at + uv*vec2f(128,80)*frame.view.z)/frame.view.xy;
     let high = frame.view.z > 1.0;
     let section = (uv.y+f32(id)+10.0*frame.scene.w)/20.0;
     let coord = select(vec2f(uv.x*0.5,section/3.0),vec2f(uv.x,(1.0+2.0*section)/3.0),high);
-    return Quad(vec4f(xy*vec2f(2,-2)+vec2f(-1,1),0,1),coord,b.label.z*smoothstep(0.7,1.0,frame.clock.y));
+    var alpha = b.label.z*smoothstep(0.7,1.0,frame.clock.y);
+    if f32(id)==frame.bang.x { alpha *= bang_formed(frame.bang.y)*(1.0-smoothstep(0.0,0.8,frame.bang.z)); }
+    return Quad(vec4f(xy*vec2f(2,-2)+vec2f(-1,1),0,1),vec2f((coord.x+frame.mode.x)*0.5,coord.y),alpha);
 }
 
 @fragment fn label(q: Quad) -> @location(0) vec4f {

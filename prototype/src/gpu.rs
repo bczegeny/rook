@@ -2,8 +2,14 @@ use bytemuck::cast_slice;
 use rook_particles::Timeline;
 use wgpu::{util::DeviceExt, *};
 
-const SHADER: &str = concat!(
+use crate::{
+    diagram,
+    presence::{MAX_GRAINS, Presence, voiced},
+};
+pub const SHADER: &str = concat!(
     include_str!("motion.wgsl"),
+    include_str!("bang.wgsl"),
+    include_str!("strand.wgsl"),
     include_str!("dust.wgsl"),
     include_str!("glow.wgsl")
 );
@@ -24,7 +30,14 @@ pub struct Engine {
     bodies: Buffer,
     pub rows: Buffer,
     count: u32,
-    style: [f32; 4],
+    pub presence: Presence,
+    pub filming: bool,
+    goals: Buffer,
+    braid: Buffer,
+    arrival: (ComputePipeline, BindGroup),
+    ribbons: [Pass; 2],
+    paper: Pass,
+    layer: diagram::Layer,
     compute: ComputePipeline,
     input: BindGroup,
     dust: Pass,
@@ -145,7 +158,8 @@ impl Engine {
             })
         };
         let seeds = storage(&data[512..end], BufferUsages::STORAGE);
-        let mut initial = vec![[0f32; 12]; count as usize + 72 * SENDS + WAVE as usize];
+        let mut initial =
+            vec![[0f32; 12]; MAX_GRAINS.max(count as usize + 72 * SENDS + WAVE as usize)];
         for (row, s) in initial
             .iter_mut()
             .zip(cast_slice::<_, [f32; 16]>(&data[512..end]))
@@ -159,24 +173,34 @@ impl Engine {
             cast_slice(&initial),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let uniforms = storage(&[0; 80], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let uniforms = storage(&[0; 160], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let bodies = storage(
             &[0; (30 + SENDS) * 48],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
-        let ink = storage(&data[end..end + 160], BufferUsages::STORAGE);
+        let presence = Presence::new(style);
+        let layer = diagram::Layer::new(&device, &presence.diagram);
+        let goals = storage(
+            &vec![0; MAX_GRAINS * 32 + 640 * 4],
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        );
+        let braid = storage(
+            &[0; 128 * 6 * 4 + 4],
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        );
+        let ink = storage(&data[end..end + 320], BufferUsages::STORAGE);
         let atlas = texture(
             &device,
-            256,
+            512,
             4800,
             OUTPUT,
             TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         );
         queue.write_texture(
             atlas.as_image_copy(),
-            &data[end + 160..],
+            &data[end + 320..],
             TexelCopyBufferLayout {
-                bytes_per_row: Some(1024),
+                bytes_per_row: Some(2048),
                 ..Default::default()
             },
             atlas.size(),
@@ -206,6 +230,25 @@ impl Engine {
                 (1, seeds.as_entire_binding()),
                 (2, bodies.as_entire_binding()),
                 (3, rows.as_entire_binding()),
+                (9, goals.as_entire_binding()),
+            ],
+        );
+        let arrive = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("helix arrival"),
+            layout: None,
+            module: &module,
+            entry_point: Some("arrive"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let arrival_group = bindings(
+            &device,
+            arrive.get_bind_group_layout(0),
+            &[
+                (0, uniforms.as_entire_binding()),
+                (4, rows.as_entire_binding()),
+                (9, goals.as_entire_binding()),
+                (11, braid.as_entire_binding()),
             ],
         );
         let pipeline = |vert, frag, format, blend| {
@@ -260,6 +303,38 @@ impl Engine {
                 (4, rows.as_entire_binding()),
             ],
         );
+        let over = Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let ink_pipeline = pipeline("paper", "ink", OUTPUT, over);
+        let ink_group = bindings(
+            &device,
+            ink_pipeline.get_bind_group_layout(0),
+            &[
+                (0, uniforms.as_entire_binding()),
+                (4, rows.as_entire_binding()),
+            ],
+        );
+        let ribbons = [
+            (
+                HDR,
+                Some(BlendState {
+                    color: add,
+                    alpha: add,
+                }),
+            ),
+            (OUTPUT, over),
+        ]
+        .map(|(format, blend)| {
+            let line = pipeline("strand", "ribbon", format, blend);
+            let group = bindings(
+                &device,
+                line.get_bind_group_layout(0),
+                &[
+                    (0, uniforms.as_entire_binding()),
+                    (10, braid.as_entire_binding()),
+                ],
+            );
+            Pass(line, group)
+        });
         let labels = pipeline(
             "lettering",
             "label",
@@ -285,7 +360,7 @@ impl Engine {
             down.clone(),
             down,
             pipeline("screen", "up", HDR, None),
-            pipeline("screen", "resolve", OUTPUT, None),
+            pipeline("screen", "resolve", OUTPUT, over),
         ];
         Self {
             device,
@@ -297,7 +372,14 @@ impl Engine {
             bodies,
             rows,
             count,
-            style,
+            presence,
+            layer,
+            goals,
+            braid,
+            ribbons,
+            arrival: (arrive, arrival_group),
+            paper: Pass(ink_pipeline, ink_group),
+            filming: false,
             compute,
             input,
             dust: Pass(dust, dust_group),
@@ -353,6 +435,94 @@ impl Engine {
         });
     }
 
+    pub fn event(&mut self, command: &str) {
+        let tick = self.time.tick + 1;
+        let (key, value) = command.split_once(' ').unwrap_or((command, ""));
+        let index = value.parse::<usize>().ok();
+        let planet = index.filter(|&i| i < 10).or(self.time.hover).unwrap_or(2);
+        let p = &mut self.presence;
+        match key {
+            "light" | "dark" => p.light = key == "light",
+            "gold" | "family" => self.time.family = key == "family",
+            "orrery" => self.time.opened = true,
+            "rest" => {
+                self.time.opened = false;
+                p.select("rest", tick);
+            }
+            "hover" => self.time.hover = index.filter(|&i| i < 10),
+            "mic" => {
+                if let Ok(v) = value.parse::<f32>() {
+                    if v.is_finite() && v >= 0. {
+                        self.time.mic(v)
+                    }
+                }
+            }
+            "level" => {
+                if let Ok(v) = value.parse::<f32>() {
+                    if v.is_finite() {
+                        self.time.level(v)
+                    }
+                }
+            }
+            "send" => self.send(planet),
+            "bang" => {
+                self.time.opened = true;
+                p.select("genesis", tick);
+                p.bang = [
+                    planet as f32,
+                    -crate::genesis::SEND_FIRE - 0.4 - rook_particles::DT,
+                    -1.,
+                    0.,
+                ];
+            }
+            "return" => {
+                let b = self.time.orbit.bodies()[planet];
+                let angle = |j| std::f32::consts::TAU * j as f32 / 96.;
+                let nearest = (0..96)
+                    .min_by_key(|&j| {
+                        let (s, c) = angle(j).sin_cos();
+                        ((60. * s - b[0]).powi(2) + (52. * s * c - b[1]).powi(2)).to_bits()
+                    })
+                    .unwrap();
+                p.bang = [planet as f32, 2., 0., angle(nearest)];
+            }
+            "diagram" => {
+                let diagram = if value.is_empty() {
+                    diagram::Diagram::new()
+                } else {
+                    let Ok(bytes) = std::fs::read(value) else {
+                        eprintln!("Cannot read diagram");
+                        return;
+                    };
+                    diagram::Diagram::load(&bytes)
+                };
+                self.layer = diagram::Layer::new(&self.device, &diagram);
+                p.diagram = diagram;
+                p.select("diagram", tick);
+            }
+            "step" => {
+                if let Some(i) = index {
+                    p.diagram.step(i, p.age(tick))
+                }
+            }
+            "clear" => {
+                p.diagram.end(p.age(tick));
+                p.close = Some(tick);
+            }
+            "frame" => {
+                if let Some((w, h)) = value.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                        if (48.0..=736.).contains(&w) && (48.0..=240.).contains(&h) {
+                            p.card = [w, h];
+                        }
+                    }
+                }
+                p.select("frame", tick)
+            }
+            _ => p.select(command, tick),
+        }
+    }
+
     pub fn send(&mut self, target: usize) {
         if self.time.open() == 1. && target < 10 {
             if self
@@ -372,10 +542,25 @@ impl Engine {
         steps: u32,
         timing: Option<(&QuerySet, u32)>,
     ) {
-        let busy = self.time.open() > 0.;
+        if steps > 0 {
+            if self
+                .presence
+                .close
+                .is_some_and(|at| self.time.tick >= at + 24)
+            {
+                self.presence.select("loop", self.time.tick);
+            }
+            self.presence.update(&self.time);
+        }
+        let show_diagram = self.presence.name == "render";
+        let busy = self.time.open() > 0. && !show_diagram;
+        let wide = busy || self.presence.wide();
+        let active = self.presence.active();
         let align = |n: f32| ((n * scale).ceil() as u32).next_multiple_of(4);
-        let (width, height, cy) = if busy {
+        let (width, height, cy) = if wide {
             (align(768.), align(320.), 128.)
+        } else if active {
+            (align(256.), align(192.), 96.)
         } else {
             (align(192.), align(112.), 56.)
         };
@@ -384,7 +569,26 @@ impl Engine {
         let elapsed = self.time.tick as f64 / 60.;
         self.throws
             .retain(|&(_, tick)| self.time.tick - tick < 255 && busy);
-        let mut count = LOOP;
+        let p = &self.presence;
+        let mut count = p.count as u32;
+        if p.mode[1] > 0. {
+            self.queue
+                .write_buffer(&self.goals, (MAX_GRAINS * 32) as u64, cast_slice(&p.gates));
+            self.queue
+                .write_buffer(&self.goals, 0, cast_slice(&p.goals[..p.count]));
+        }
+        if p.mode[2] == 2. || !p.strands.is_empty() && p.name != "helix" {
+            self.queue.write_buffer(
+                &self.goals,
+                (MAX_GRAINS * 16) as u64,
+                cast_slice(&p.held[..640]),
+            );
+        }
+        if !p.strands.is_empty() {
+            self.queue
+                .write_buffer(&self.braid, 0, cast_slice(&p.strands));
+        }
+        let wave = p.bang[0] >= 0. && (-0.30..0.57).contains(&p.bang[1]);
         if busy {
             let mut bodies = self.time.orbit.bodies();
             count = self.count;
@@ -407,7 +611,7 @@ impl Engine {
             }
             self.queue
                 .write_buffer(&self.bodies, 0, cast_slice(&bodies));
-            if !self.time.closing && self.time.open() < 0.6 {
+            if wave || !self.time.closing && self.time.open() < 0.6 {
                 count += WAVE;
             }
         }
@@ -418,20 +622,36 @@ impl Engine {
                 scale,
                 ((elapsed + 6.) % (40. * std::f64::consts::PI)) as f32,
             ],
-            self.style,
+            p.style,
             [
                 count as f32,
-                steps as f32,
+                if wave { 2. } else { steps.min(1) as f32 },
                 self.time.orbit.trace_phase(),
                 self.time.family as u8 as f32,
             ],
-            [(width / 2) as f32, (cy * scale).round(), 0., 0.],
+            [
+                (width / 2) as f32,
+                (cy * scale).round(),
+                if p.strands.is_empty() {
+                    voiced(p.name) as u8 as f32
+                } else if p.name == "helix" {
+                    2.
+                } else {
+                    3. + voiced(p.name) as u8 as f32
+                },
+                p.count as f32,
+            ],
             [
                 elapsed as f32,
                 self.time.open(),
                 self.time.closing as u8 as f32,
                 self.time.envelope,
             ],
+            p.mode,
+            p.motion,
+            p.spring,
+            p.kick,
+            p.bang,
         ];
         self.queue
             .write_buffer(&self.uniforms, 0, cast_slice(&frame));
@@ -445,11 +665,36 @@ impl Engine {
                     end_of_pass_write_index: None,
                 }),
             });
+            if !p.strands.is_empty() {
+                pass.set_pipeline(&self.arrival.0);
+                pass.set_bind_group(0, &self.arrival.1, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
             pass.set_pipeline(&self.compute);
             pass.set_bind_group(0, &self.input, &[]);
             pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
         }
-        for i in 0..5 {
+        if steps > 1 {
+            // Missed ticks still advance the springs. Only the newest tick needs pixels.
+            self.queue.submit([encoder.finish()]);
+            return;
+        }
+        for i in (if p.light { 4 } else { 0 })..5 {
+            let clear = if self.filming && i == 4 {
+                let [r, g, b] = if p.light {
+                    [249., 247., 241.]
+                } else {
+                    [11., 11., 18.]
+                };
+                Color {
+                    r: r / 255.,
+                    g: g / 255.,
+                    b: b / 255.,
+                    a: 1.,
+                }
+            } else {
+                Color::TRANSPARENT
+            };
             let view = if i == 4 { out } else { &c.views[i] };
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: None,
@@ -458,7 +703,7 @@ impl Engine {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
+                        load: LoadOp::Clear(clear),
                         store: StoreOp::Store,
                     },
                 })],
@@ -471,30 +716,62 @@ impl Engine {
                 }),
                 ..Default::default()
             });
-            if i == 0 {
-                pass.set_pipeline(&self.dust.0);
-                pass.set_bind_group(0, &self.dust.1, &[]);
-                pass.draw(0..4, 0..count + LOOP);
-            } else {
-                if i == 4 {
-                    let sz = out.texture().size();
-                    let x = sz.width.saturating_sub(width) / 2;
-                    // Keep the loop at the same physical pixel as the orbit opens and closes.
-                    let y = if !busy && self.config.is_some() {
-                        (128. * scale).round() as u32 - (cy * scale).round() as u32
-                    } else {
-                        0
-                    };
-                    pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0., 1.);
+            if i == 4 {
+                let sz = out.texture().size();
+                let x = sz.width.saturating_sub(width) / 2;
+                // Anchor the form at one physical pixel when its crop changes.
+                let center = if self.filming {
+                    510.
+                } else if self.config.is_some() {
+                    128. * scale
+                } else {
+                    cy * scale
+                };
+                let y = (center.round() - (cy * scale).round()).max(0.);
+                pass.set_viewport(x as f32, y, width as f32, height as f32, 0., 1.);
+            }
+            if i == 0 || p.light {
+                if p.light {
+                    pass.set_pipeline(&self.paper.0);
+                    pass.set_bind_group(0, &self.paper.1, &[]);
+                    pass.draw(0..4, 0..count);
                 }
+                if !p.strands.is_empty() {
+                    let Pass(pipe, group) = &self.ribbons[p.light as usize];
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.draw(0..128, 0..2);
+                }
+                let Pass(pipe, group) = if p.light { &self.paper } else { &self.dust };
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(
+                    0..4,
+                    if p.light {
+                        count..2 * count
+                    } else {
+                        0..count + p.count as u32
+                    },
+                );
+            } else {
                 pass.set_pipeline(&self.glow[i - 1]);
                 pass.set_bind_group(0, &c.bindings[i - 1], &[]);
                 pass.draw(0..4, 0..1);
-                if i == 4 && busy {
-                    pass.set_pipeline(&self.labels.0);
-                    pass.set_bind_group(0, &self.labels.1, &[]);
-                    pass.draw(0..4, 0..10);
-                }
+            }
+            if i == 4 && busy {
+                pass.set_pipeline(&self.labels.0);
+                pass.set_bind_group(0, &self.labels.1, &[]);
+                pass.draw(0..4, 0..10);
+            }
+            if i == 4 && show_diagram {
+                self.layer.draw(
+                    &mut pass,
+                    &self.queue,
+                    &p.diagram,
+                    p.age(self.time.tick),
+                    scale,
+                    p.light,
+                );
             }
         }
         self.queue.submit([encoder.finish()]);
