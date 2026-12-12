@@ -1491,6 +1491,7 @@ class Familiars:
         self.open_k = 1.0  # API: how far the view has opened, 0 to 1: the orbit's line opens out of the loop with it.
         self.hush = 0.0  # API: how far a send's fan hushes the names, 0 to 1. A newborn's name still shows (see names).
         self.closing = False  # API: the view closes (open_k falls): the orrery then spirals in (see fold).
+        self.return_seats = None
         self.spin = self.spin_v = 0.0  # The orrery's pace, a share of ORRERY_SPIN, and its rate of change.
         self.ripples = []  # (orbit angle, at): a finished planet's ripple, running both ways round the orbit's line.
         self.shocks = []  # When genesis bursts: its wave runs out from the loop across the orbit (see shock).
@@ -1904,6 +1905,8 @@ class Familiars:
             closing = 1.0 - self.open_k if self.closing else 0.0
             orbit = ORRERY_SPIN * self.spin * pace * (1.0 + 9.0 * smooth(closing / 0.14))
         self.trace_phase = getattr(self, "trace_phase", 0.0) + orbit * dt
+        if not self.closing:
+            self.return_seats = None
         live = any(b.finish_at is None for b in self.bodies.values())
         self.trace_a = min(1.0, max(0.0, getattr(self, "trace_a", 0.0) + (dt if live else -dt) / 0.8))
         if self.stage.rings:  # Each ring's line eases in or out as it starts or stops holding a seat.
@@ -3290,18 +3293,37 @@ def fold(flock, rows, now, k):
     st = flock.stage
     if st is ORRERY and flock.closing:
         progress, ly = 1.0 - k, flock.loop_y
-        # Five arcs feed their leading grains. Gather along the orbit so the tails still ride the rim.
         gather = smooth((progress - 0.06) / 0.50)
         phase = getattr(flock, "trace_phase", 0.0)
+        # Keep each arc tied to its planet in the spinning ring, even if the roster changes mid-return.
+        if flock.return_seats is None:
+            seats = sorted({(b.theta - phase + TAU) % TAU for b in flock.bodies.values()
+                            if b.finish_at is None and b.last is not None and b.slot is not None})
+            if len(seats) > 5:
+                seats = [seats[i * len(seats) // 5] for i in range(5)]
+            flock.return_seats = seats
+        seats = flock.return_seats
+        arc = 0
         glow = 0.42 * gather * getattr(flock, "trace_a", 0.0)
+        rx = st.rx * flock.trace_spread
+        ry = st.ry * (0.6 + 0.4 * flock.trace_spread ** 2)
         for j, i in enumerate(_rows_at(rows, flock.trace_slot, st.trace)):
-            lag = (-5 * j % st.trace) / st.trace
+            if not seats:
+                rows[i + 2] *= k
+                continue
+            a = TAU * j / st.trace
+            while arc < len(seats) and seats[arc] < a:
+                arc += 1
+            end = seats[arc] if arc < len(seats) else seats[0] + TAU
+            start = seats[arc - 1] if arc else seats[-1] - TAU
+            lag = (end - a) / (end - start)
             u = _peel(progress, lag)
             t = u - 1.65 * u * u * (1.0 - u) * lag
-            th = phase + TAU * (j / st.trace + lag * gather / 5)
-            x, y, _ = st.at(th + 5.8 * max(0.0, t - 0.14) ** 2, flock.trace_spread)
-            rows[i] = x * (1.0 - t)
-            rows[i + 1] = ly + (y - ly) * (1.0 - t)
+            th = phase + a + (end - a) * gather
+            # Turn after the orbit's warp, just as the planet does.
+            th += st.warp * sin(2.0 * th) + 5.8 * max(0.0, t - 0.14) ** 2
+            rows[i] = rx * sin(th) * (1.0 - t)
+            rows[i + 1] = ly + (st.cy - ly + ry * cos(th)) * (1.0 - t)
             rows[i + 2] = (rows[i + 2] + glow) * smooth((1.0 - t) / 0.59)
         p = _peel(progress)
         k = 1.0 - p

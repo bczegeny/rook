@@ -1251,8 +1251,9 @@ def check_orrery_spiral():
     st = fm.ORRERY
     _, spread = fm.count_scale(12)
     rx, ry = st.rx * spread, st.ry * (0.6 + 0.4 * spread ** 2)
-    body = types.SimpleNamespace(last=(rx, st.cy), spread=spread, slot=0, grains=range(32), old=None, young=[])
-    probe = types.SimpleNamespace(stage=st, closing=True, loop_y=0, trace_slot=len(body.grains),
+    body = types.SimpleNamespace(last=(rx, st.cy), theta=fm.TAU / 4, finish_at=None,
+                                 spread=spread, slot=0, grains=range(32), old=None, young=[])
+    probe = types.SimpleNamespace(stage=st, closing=True, return_seats=None, loop_y=0, trace_slot=len(body.grains),
                                   trace_spread=spread, trace_phase=0.0, trace_a=1.0, bodies={0: body})
     trace = [v for j in range(st.trace) for v in (*st.at(fm.TAU * j / st.trace, spread)[:2], 1.0, *([0.0] * 8))]
     radii = [1.0] * len(body.grains)
@@ -1266,6 +1267,7 @@ def check_orrery_spiral():
             assert all(abs(r - 1) < 1e-6 for r in radii_now), "the ring spins at full radius"
         if step == 35:
             assert min(radii_now) < 0.85 and max(radii_now) > 0.999 and min(rim[2::11]) > 0, "lit tails feed the beams"
+            assert sum(r < 0.9 <= radii_now[i - 1] for i, r in enumerate(radii_now)) == 1, "one planet, one inward arc"
         if step == 100:
             assert not any(rim[::11] + rim[1::11] + rim[2::11]), "the ring ends at the loop"
         rows = rows[:probe.trace_slot * 11]

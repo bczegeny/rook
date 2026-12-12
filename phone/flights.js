@@ -142,7 +142,7 @@ const RookFlights = (() => {
       hoverOn: false, hoverUntil: -Infinity, hovered: null, hoverK: 0, hoverA: 0,
       outP: 0, giveP: 0, out: 0, give: 0, fanK: 0, drop: 0, dropVel: 0,
       closing: false, spin: 0, spinV: 0,  // The view closes; the orrery's pace and its rate (see stepBodies).
-      phase: 0, traceA: 0, spread: 1, quiet: 0,
+      phase: 0, traceA: 0, spread: 1, quiet: 0, returnSeats: null,
       ripples: [], shocks: [], throws: [], beams: [], fan: null, drawable: false, visible: false,
       heldIds: [],  // The sends held as launches (see send): ids are per call, so the last 64 cover a turn.
       turnFire: null,  // When this thinking turn's one genesis wave fires (see send), or null.
@@ -903,16 +903,35 @@ const RookFlights = (() => {
         tint(0);
       }
       waves(now);
-      if (fl.stage === ORRERY && fl.closing) {  // Five arcs gather along the orbit before their tails leave the rim.
+      if (fl.stage === ORRERY && fl.closing) {
         const progress = 1 - fl.out, gather = smooth((progress - 0.06) / 0.50);
+        // Freeze the closing planets' seats relative to the spinning ring, as in familiars.fold.
+        if (fl.returnSeats === null) {
+          const angles = [...bodies.values()].filter((b) => b.finishAt === null && b.last)
+            .map((b) => ((b.theta - fl.phase) % TAU + TAU) % TAU);
+          const seats = [...new Set(angles)].sort((a, b) => a - b);
+          fl.returnSeats = seats.length <= 5 ? seats
+            : Array.from({ length: 5 }, (_, i) => seats[Math.floor(i * seats.length / 5)]);
+        }
+        const seats = fl.returnSeats;
+        let arc = 0;
         const glow = 0.42 * gather * fl.traceA;
+        const rx = ORRERY.rx * fl.spread, ry = ORRERY.ry * (0.6 + 0.4 * fl.spread ** 2);
         for (let j = 0; j < TRACE; j++) {
-          const lag = (5 * (TRACE - j) % TRACE) / TRACE, u = peel(progress, lag);
+          if (!seats.length) {
+            rows[j * 6 + 2] *= fl.out;
+            continue;
+          }
+          const a = TAU * j / TRACE;
+          while (arc < seats.length && seats[arc] < a) arc++;
+          const end = arc < seats.length ? seats[arc] : seats[0] + TAU;
+          const start = arc ? seats[arc - 1] : seats[seats.length - 1] - TAU;
+          const lag = (end - a) / (end - start), u = peel(progress, lag);
           const t = u - 1.65 * u * u * (1 - u) * lag;
-          const th = fl.phase + TAU * (j / TRACE + lag * gather / 5);
-          at(ORRERY, th + 5.8 * max(0, t - 0.14) ** 2, fl.spread, p3);
-          rows[j * 6] = p3[0] * (1 - t);
-          rows[j * 6 + 1] = LOOP_Y + p3[1] * (1 - t);
+          let th = fl.phase + a + (end - a) * gather;
+          th += ORRERY.warp * sin(2 * th) + 5.8 * max(0, t - 0.14) ** 2;
+          rows[j * 6] = rx * sin(th) * (1 - t);
+          rows[j * 6 + 1] = LOOP_Y + (ORRERY.cy + ry * cos(th)) * (1 - t);
           rows[j * 6 + 2] = (rows[j * 6 + 2] + glow) * smooth((1 - t) / 0.59);
         }
       }
@@ -986,6 +1005,7 @@ const RookFlights = (() => {
       fl.give = smooth(fl.giveP);
       // Closing, until it has closed or opened again: an orrery that opens again as it spirals in comes back out.
       fl.closing = fl.out > 0 && (!out || (fl.closing && fl.out < 1));
+      if (!fl.closing) fl.returnSeats = null;
       fl.fanK += ((fan || (fl.stage === ORRERY && fl.closing) ? 1 : 0) - fl.fanK) * (1 - exp(-dt / 0.25));
       // The presence drops for a send's orrery on the grains' own mean spring (FlightsState._ride), and rises after.
       const w = 8.75 * 1.08;
