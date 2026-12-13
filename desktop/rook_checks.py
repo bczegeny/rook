@@ -17603,9 +17603,15 @@ def check_media():
                     label="watcher exited after user change",
                 )
 
-                # 4m-reduck: Pending app reopens at 50% and Rook ducks again before watcher fires -> NO 50%->25% drop,
-                # and restore() returns Chromium straight back to 100%!
-                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                # 4m-reduck: Pending app (including multi-target) reopens with TWO concurrent streams at a lower
+                # persisted target and Rook ducks again before watcher fires -> NO 50%->25% drop on either stream,
+                # and restore() returns both Chromium streams straight back to 100%!
+                lower_vol = 40000
+                lower_duck = round(lower_vol * media.DUCK_RATIO)
+                set_streams([
+                    make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576),
+                    make_stream(602, "Chromium", "chromium", vol=lower_vol, pid=2337576),
+                ])
                 c.say("First duck before close.")
                 if c.duck_task:
                     await c.duck_task
@@ -17615,21 +17621,27 @@ def check_media():
                 c.duck_wanted = False
                 c.voice_texts.clear()
                 c.voice_id = None
-                set_streams([make_stream(608, "Chromium", "chromium", vol=expected_duck, pid=2337576)])
-                c.say("Second duck while already at 50%.")
+                set_streams([
+                    make_stream(608, "Chromium", "chromium", vol=lower_duck, pid=2337576),
+                    make_stream(610, "Chromium", "chromium", vol=expected_duck, pid=2337576),
+                ])
+                c.say("Second duck while two reopened streams sit at ducked targets.")
                 if c.duck_task:
                     await c.duck_task
-                assert get_stream_vols(608) == [expected_duck, expected_duck], (
-                    f"Compounded ducking dropped Chromium below 50%: {get_stream_vols(608)}"
+                assert get_stream_vols(608) == [lower_duck, lower_duck], (
+                    f"Compounded ducking dropped stream 608 below lower target: {get_stream_vols(608)}"
+                )
+                assert get_stream_vols(610) == [expected_duck, expected_duck], (
+                    f"Compounded ducking dropped 2nd reopened Chromium stream below 50%: {get_stream_vols(610)}"
                 )
                 c.stop_voice()
                 if c.duck_task:
                     await c.duck_task
-                assert get_stream_vols(608) == [orig_vol, orig_vol], (
-                    f"Re-ducked Chromium did not restore to 100%: {get_stream_vols(608)}"
+                assert get_stream_vols(608) == [orig_vol, orig_vol] and get_stream_vols(610) == [orig_vol, orig_vol], (
+                    f"Re-ducked Chromium streams did not restore to 100%: 608={get_stream_vols(608)} 610={get_stream_vols(610)}"
                 )
                 assert not (STATE / "duck.json").exists()
-                print(f"PROOF 4m-reduck no 50->25% compounding: 608={get_stream_vols(608)}")
+                print(f"PROOF 4m-reduck multi-stream & multi-target promotion: 608={get_stream_vols(608)} 610={get_stream_vols(610)}")
 
                 # 4m-crash-shutdown: Fresh Ducker.recover() restores a reopened stream from pending_apps, and
                 # shutdown_media_duck() cleanly terminates an active watcher subprocess.

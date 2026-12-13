@@ -812,7 +812,7 @@ class Ducker:
                 return False
             by_index = {rec["index"]: rec for rec in existing}
             all_records = list(existing)
-            remaining_pending = list(pending_apps)
+            consumed_pending = set()
             to_duck = []
             promoted = False
             for stream in streams:
@@ -828,9 +828,9 @@ class Ducker:
                         to_duck.append((saved, curr))
                     continue
                 curr = list(stream["volumes"])
-                pending_match = next((p for p in remaining_pending if self._same_app(p, stream)), None)
+                pending_match = next((p for p in pending_apps if self._same_app(p, stream)), None)
                 if pending_match is not None:
-                    remaining_pending = [p for p in remaining_pending if p is not pending_match]
+                    consumed_pending.add(id(pending_match))
                     if (self._volumes_match_duck(pending_match, curr)
                             and not self._already_at_original(pending_match, curr)):
                         # This new stream inherited our ducked volume from WirePlumber/PulseAudio: keep the true
@@ -843,6 +843,8 @@ class Ducker:
                             "target": list(pending_match["target"]),
                             "ramping": False,
                         }
+                        if pending_match.get("targets"):
+                            rec["targets"] = [list(t) for t in pending_match["targets"]]
                         all_records.append(rec)
                         by_index[idx] = rec
                         if len(curr) == len(rec["target"]) and any(
@@ -868,6 +870,7 @@ class Ducker:
                 all_records.append(rec)
                 by_index[idx] = rec
                 to_duck.append((rec, orig))
+            remaining_pending = [p for p in pending_apps if id(p) not in consumed_pending]
             if (not to_duck and not promoted) or self._cancel.is_set():
                 if not self._cancel.is_set() and remaining_pending != pending_apps:
                     self._persist_state(existing, remaining_pending)

@@ -10216,6 +10216,7 @@ class Companion:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                env={**os.environ, "LC_ALL": "C"},
             )
             self.media_watch_proc = proc
             # Close the race window where the app opened a stream between restore() and subscribe starting.
