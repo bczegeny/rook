@@ -856,7 +856,7 @@ def _strand_length(strand):
     return _LENGTHS[strand]
 
 
-def _unwind(pts, orders, cx, cy, r, t, a, loop_y):
+def _unwind(pts, orders, cx, cy, r, t, a, loop_y, scale=1.0):
     """pts as they are t s into a finished planet's way home: in the reverse order of its birth (its rings first, its
     limb last) each grain lets go of its rail and flows along one gentle curve into the loop near its point a (the
     loop parameter), spread along a stretch of the loop, and gives its light to the loop as it arrives. One
@@ -876,7 +876,7 @@ def _unwind(pts, orders, cx, cy, r, t, a, loop_y):
         s = smoother(k)
         sx, sy = pts[n], pts[n + 1]
         la = a + (h - 0.5) * UNWIND_BAND
-        lx, ly = 60.0 * sin(la), loop_y + 52.0 * sin(la) * cos(la)
+        lx, ly = 60.0 * scale * sin(la), loop_y + 52.0 * scale * sin(la) * cos(la)
         dx, dy = lx - sx, ly - sy
         bow = UNWIND_BOW * (0.8 + 0.4 * f)
         mx, my = sx + 0.5 * dx - dy * bow, sy + 0.5 * dy + dx * bow  # Every grain bends the same way: one swirl.
@@ -963,16 +963,23 @@ def slot_range(slot, n):
 # Stages and budget.
 # ---------------------------------------------------------------------------------------------------------------------
 
+def panel_loop_scale(half):
+    """The Panel's loop and the points where its planets send and receive dust share this scale."""
+    return min(44.0, half * 0.2 + 8.0) / 60.0
+
+
 class Stage:
     """Where the orbit sits, in the presence's logical pixels about its centre, how big a body is, how big its name
     is against the fan's names, and whether a whisper-thin trace of the orbit shows (the companion display). tilt
     turns the orbit in the screen's plane; warp below 0 speeds a body through the orbit's ends, so bodies on a flat
     orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
-    every body and name stays 24 px inside; grains is the most grains a body takes."""
+    every body and name stays 24 px inside except on the fitted Panel; grains is the most grains a body takes."""
     def __init__(self, rx, ry, cy, size, name_scale, grain_rad=1.0, trace=0, tilt=0.0, warp=0.0, box=None,
                  grains=176, dim=1.0, names=True, stands=False, rings=None, hint=None, name_room=150.0, rooms=None,
-                 arc=0.0, base=None):
+                 arc=0.0, base=None, panel=False):
         self.base = base or self  # A fitted copy keeps its parent stage's identity for CRESCENT/ORRERY checks.
+        self.panel = panel
+        self.loop_scale = panel_loop_scale(box[0]) if panel else 1.0
         self._fitted = {}
         self.arc = arc  # A crescent: the orbit shows only this half angle about its front; see at() and whole().
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
@@ -1001,7 +1008,7 @@ class Stage:
             name_scale=self.name_scale, grain_rad=self.grain_rad, trace=self.trace, tilt=self.tilt, warp=self.warp,
             box=box, grains=self.grains,
             dim=self.dim, names=self.names, stands=self.stands, rings=rings, hint=self.hint,
-            name_room=min(self.name_room, limit), rooms=rooms, arc=self.arc, base=self.base)
+            name_room=min(self.name_room, limit), rooms=rooms, arc=self.arc, base=self.base, panel=self.panel)
         self._fitted[key] = found
         return found
 
@@ -1177,9 +1184,9 @@ CRESCENT = Stage(rx=272.0, ry=62.0, cy=20.0, size=15.0, name_scale=1.0, grain_ra
 ORRERY = Stage(rx=250.0, ry=66.0, cy=24.0, size=15.0, name_scale=1.0, grain_rad=1.12, trace=TRACE, grains=160,
                warp=-0.22, box=(370.0, -120.0, 303.0), hint=HINT_BOX)
 MAIN_ORBITS = (CRESCENT, ORRERY)
-# The fitted Panel shares the Orrery's flight paths. Leave room above it for the Overlay switch.
-PANEL = Stage(rx=250.0, ry=62.0, cy=1.0, size=13.0, name_scale=0.9, grain_rad=1.12, trace=TRACE, grains=160,
-              warp=-0.12, tilt=-0.12, box=(370.0, -112.0, 112.0), base=ORRERY)
+# The Panel shares the Orrery's motion. At the front, a hovered world needs 30 px for its moons and 21 for its name.
+PANEL = Stage(rx=250.0, ry=65.0, cy=0.0, size=10.5, name_scale=0.9, grain_rad=1.12, trace=TRACE, grains=160,
+              warp=-0.12, tilt=-0.045, box=(370.0, -112.0, 112.0), base=ORRERY, panel=True)
 EDGE_U = 0.035  # A crescent's ends: a planet fades out over this share of the round as it leaves, and in as it comes.
 HOVER_LIFT = 0.16  # On a main overlay orbit a hovered planet rises toward you by this share of its size,
 HOVER_DIM = 0.45  # the others dim by this share, and the orbit eases to a stop while the pointer rests on it.
@@ -1420,6 +1427,12 @@ class Body:
         st = self.stage
         x, y, z = self.home(now)
         size = self.size(z) * (1.0 + HOVER_LIFT * getattr(self, "lift_k", 0.0))
+        if st.panel:
+            # Keep the centre on the trace. A new world can join a wide orbit before its size catches up.
+            hw, _, bottom = st.box
+            side = (hw - abs(x) - 2.0) / SYSTEM
+            foot = (bottom - y - NAME_GAP - 14.0 * st.name_scale - 1.0) / SYSTEM_TALL
+            return x, y, z, min(size, side, foot)
         if st.box is not None:
             # The orbit gives way at the stage's edge: the planet and its moonlets stay 24 px inside. Its name never
             # pulls it: the name slides inward under it instead (see name_span).
@@ -1672,7 +1685,8 @@ class Familiars:
             if not 0.0 <= age < SHIMMER_TIME:
                 continue
             a = TAU * hu
-            d = math.hypot(x - 60.0 * sin(a), y - self.loop_y - 52.0 * sin(a) * cos(a))
+            lx, ly = self.loop_at(a)
+            d = math.hypot(x - lx, y - ly)
             f = longer * ease_out(min(1.0, age / SHIMMER_FORM_RUN))
             total += strength * (1.0 - age / SHIMMER_TIME) * exp(-0.5 * ((d - f) / sigma) ** 2)
         if total <= SHIMMER_PEAK:
@@ -2267,7 +2281,8 @@ class Familiars:
         for tid, at, a, _ in self.beams:  # A pulse leaving: the limb on its side rises for 200 ms.
             if tid == b.tid and 0.0 <= now - at < FLARE:
                 k = smooth((now - at) / 0.05) * (1.0 - smooth((now - at - FLARE + 0.05) / 0.05))
-                flare = (math.atan2(self.loop_y + 52.0 * sin(a) * cos(a) - y, 60.0 * sin(a) - x), k)
+                lx, ly = self.loop_at(a)
+                flare = (math.atan2(ly - y, lx - x), k)
         rad = self.stage.grain_rad * (1.15 + 0.12 * z)
         chunks = []
         fade = 1.0
@@ -2295,7 +2310,7 @@ class Familiars:
             formed = smooth(((now - b.born) / CONDENSE - 0.48) / 0.52)
         if b.finish_at is not None and now > b.finish_at:
             a = b.entry if b.entry is not None else 0.0
-            pts = _unwind(pts, orders, x, y, size, now - b.finish_at, a, self.loop_y)
+            pts = _unwind(pts, orders, x, y, size, now - b.finish_at, a, self.loop_y, self.stage.loop_scale)
             formed *= 1.0 - smooth((now - b.finish_at) / UNWIND_SPREAD)
         for o, k in self._sparks(b):
             pts[o] *= k
@@ -2438,12 +2453,17 @@ class Familiars:
         """The instance numbers the engine gives a grain set of n in slot."""
         return [self.gid0 + i for i in slot_range(slot, n)]
 
+    def loop_at(self, a):
+        k = self.stage.loop_scale
+        return 60.0 * k * sin(a), self.loop_y + 52.0 * k * sin(a) * cos(a)
+
     def _loop_angle(self, x, y):
-        """The loop parameter a (x = 60 sin a, y = 52 sin a cos a) of the loop's point nearest (x, y)."""
+        """The angle of the nearest point on this stage's loop."""
         best, ba = 1e18, 0.0
         for k in range(96):
             a = TAU * k / 96
-            d = (60 * sin(a) - x) ** 2 + (self.loop_y + 52 * sin(a) * cos(a) - y) ** 2
+            lx, ly = self.loop_at(a)
+            d = (lx - x) ** 2 + (ly - y) ** 2
             if d < best:
                 best, ba = d, a
         return ba
@@ -2452,12 +2472,11 @@ class Familiars:
         """Where a pulse from (x, y) lands: the loop parameter of the loop's nearest point whose straight way from
         (x, y) keeps HINT_CLEAR from the "LAST ANSWER" hint; from a seat under the hint none may, and then the point
         whose way passes it widest."""
+        if not self.stage.hint:
+            return self._loop_angle(x, y)
         near = sorted((TAU * k / 96 for k in range(96)), key=lambda a: (60 * sin(a) - x) ** 2 + (
             self.loop_y + 52 * sin(a) * cos(a) - y) ** 2)
-        hint = self.stage.hint
-        if not hint:
-            return near[0]
-        hx, hy0, hy1 = hint
+        hx, hy0, hy1 = self.stage.hint
         zone = (-hx, self.loop_y + hy0, hx, self.loop_y + hy1)
         best = (-1e9, near[0])
         for a in near:
@@ -3288,7 +3307,7 @@ def young_home_now(flock, tid, cid, going=False):
 def loop_point(flock, x, y):
     """The loop's point nearest (x, y)."""
     a = flock._loop_angle(x, y)
-    return 60.0 * sin(a), flock.loop_y + 52.0 * sin(a) * cos(a)
+    return flock.loop_at(a)
 
 
 def _rows_at(rows, slot, n):
@@ -3559,7 +3578,7 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
         if b is None or b.last is None or t < 0.0 or t > flight + BEAM_GRAINS * BEAM_LAG + 0.1:
             continue
         x, y, _, size, _ = b.last
-        lx, ly = 60.0 * sin(a), flock.loop_y + 52.0 * sin(a) * cos(a)
+        lx, ly = flock.loop_at(a)
         d = math.hypot(lx - x, ly - y) or 1.0
         ux, uy = (lx - x) / d, (ly - y) / d
         bow = BEAM_BOW * (d - size) * (1.0 if x * uy - y * ux > 0.0 else -1.0)  # It bows with the orbit's turn.
@@ -3573,7 +3592,7 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
             continue
         x, y, _, size, _ = b.last
         side = 1.0 if x >= 0.0 else -1.0
-        sx, sy = side * THROW_PORT, flock.loop_y  # It leaves the loop's lobe on the planet's side, heading outward,
+        sx, sy = side * THROW_PORT * flock.stage.loop_scale, flock.loop_y  # It leaves the loop's lobe on the planet's side, heading outward,
         dx, dy = x - sx, y - sy
         d = math.hypot(dx, dy) or 1.0
         mx, my = sx + side * max(THROW_SWING, 0.5 * d) + 0.25 * dx, sy + 0.25 * dy  # and swings round into the planet.

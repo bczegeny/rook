@@ -30,23 +30,35 @@ def _entries(path, key=None):
 
 def _mail(path):
     items, inbox = [], []
+    failed = False
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return items, inbox, False
+    except OSError:
+        return items, inbox, True
     try:
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
             db.row_factory = sqlite3.Row
-            for rows, query in (
-                (items, "SELECT summary, CASE WHEN tool = 'AskUserQuestion' THEN 'question' ELSE 'permission' END AS kind "
+            # The journal creates waits and inbox_items independently of the mailbox.
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            for table, rows, query in (
+                ("waits", items, "SELECT summary, CASE WHEN tool = 'AskUserQuestion' THEN 'question' ELSE 'permission' END AS kind "
                         "FROM waits WHERE client = 'desktop' AND kind = 'card' AND cleared IS NULL ORDER BY id"),
-                (items, "SELECT * FROM items WHERE state = 'open' ORDER BY updated DESC"),
-                (inbox, "SELECT event, text FROM inbox_items WHERE client = 'desktop' AND delivered IS NULL "
+                ("items", items, "SELECT * FROM items WHERE state IN ('open', 'snoozed') ORDER BY updated DESC"),
+                ("inbox_items", inbox, "SELECT event, text FROM inbox_items WHERE client = 'desktop' AND delivered IS NULL "
                         "AND event IN ('show', 'inbox') ORDER BY id DESC"),
             ):
+                if table != "items" and table not in tables:
+                    continue
                 try:
                     rows.extend(map(dict, db.execute(query)))
-                except sqlite3.Error:  # The mailbox and journal create their tables independently.
-                    pass
+                except sqlite3.Error:
+                    failed = True
     except (OSError, ValueError, sqlite3.Error):
-        pass
-    return items, inbox
+        failed = True
+    items.sort(key=lambda item: item.get("kind") not in ("decision", "question"))
+    return items, inbox, failed
 
 
 _URL = re.compile(r"""https?://[^\s<>"'`\\\x00-\x1f]+""", re.I)
@@ -101,9 +113,9 @@ def _history(path):
 
 
 def read(state: Path) -> dict:
-    """Return open requests, available media and previews, and the eight most recent work entries."""
+    """Return open and snoozed requests, available media and previews, and the eight most recent work entries."""
     state = Path(state)
-    needs, recent, media, previews = [], [], {}, {}
+    needs, later, recent, media, previews = [], [], [], {}, {}
 
     def show(item, source):
         if not isinstance(item, dict):
@@ -128,7 +140,7 @@ def read(state: Path) -> dict:
         if url not in previews and _preview(url, labelled):
             previews[url] = dict(title=title or urlsplit(url).netloc, kind="Preview", path="", link=url, source=source)
 
-    items, inbox = _mail(state / "mailbox.db")
+    items, inbox, mail_error = _mail(state / "mailbox.db")
     for entry in inbox + _entries(state / "inbox.json"):
         if entry.get("event") == "show":
             show(_json(entry.get("text")), "Queued")
@@ -145,7 +157,8 @@ def read(state: Path) -> dict:
             show({"path": str(path), "title": title}, "Held")
             if path in media:
                 media[path]["source"] = "Held"
-                continue
+                if item.get("state") != "snoozed":
+                    continue
         urls = set()
         for url, labelled in _urls(f"{title}\n{detail}"):
             urls.add(url)
@@ -154,8 +167,11 @@ def read(state: Path) -> dict:
         request = _json(item.get("request"))
         request_id = _text(request.get("id")) if isinstance(request, dict) else ""
         ids = " · ".join(filter(None, (_text(item.get("id")), request_id)))
-        needs.append(dict(id=_text(item.get("id")), title=title, detail="\n\n".join(filter(None, (title, detail, ids))),
-                          source=source, link=link))
+        rows = later if item.get("state") == "snoozed" else needs
+        until = item.get("snoozed_until")
+        rows.append(dict(id=_text(item.get("id")), title=title, detail="\n\n".join(filter(None, (title, detail, ids))),
+                         source=source, link=link, kind=_text(item.get("kind")),
+                         until=until if isinstance(until, (int, float)) else None))
 
     work = [e for e in _entries(state / "work.json", "entries") if e.get("state") != "dropped"]
     work.sort(key=lambda e: e.get("changed") if isinstance(e.get("changed"), (int, float)) else 0, reverse=True)
@@ -188,4 +204,5 @@ def read(state: Path) -> dict:
         if thread:
             watched[f"{machine}/{thread}"] = dict(title=_text(item.get("title")) or thread,
                                                   source="asking" if item.get("asked") else "watching", link="")
-    return dict(needs=needs, assets=[*media.values(), *previews.values()], recent=recent, watched=watched)
+    return dict(needs=needs, later=later, mail_error=mail_error, assets=[*media.values(), *previews.values()],
+                recent=recent, watched=watched)

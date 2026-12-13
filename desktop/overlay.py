@@ -3124,7 +3124,7 @@ def _rail_css():
     return """
     window.rook-rail, .rail { background: #0f1012; color: #f6f4f1; }
     .rail { border-left: 1px solid #292a30; }
-    .rail label, .rail button, .rail entry { font-family: "Adwaita Sans", sans-serif; }
+    .rail label, .rail button, .rail textview { font-family: "Adwaita Sans", sans-serif; }
     .rail button { background: none; border: none; box-shadow: none; min-width: 0; min-height: 0;
                    padding: 0; border-radius: 9px; color: #adaeb6; }
     .rail button:hover { background-color: #222328; color: #ffe9b4; }
@@ -3139,8 +3139,7 @@ def _rail_css():
     .rail-line { background: #2b2c31; min-height: 1px; margin: 12px 10px 0; }
     .rail-needs { margin: 4px 6px; padding: 0 5px 6px; border: 1px solid #504230;
                   border-radius: 14px; background-color: #231f19; }
-    .rail-needs .rail-heading { margin: 12px 10px 1px; }
-    .rail-needs .rail-head, .rail-action { color: #ffe9b4; font-size: 14px; font-weight: 600; }
+    .rail-action { color: #ffe9b4; font-size: 14px; font-weight: 600; }
     .rail-needs .rail-sub { color: #c4baaa; }
     .rail .rail-row { padding: 11px 10px; }
     .rail-dot { color: #d9a54f; margin-top: 3px; }
@@ -3155,13 +3154,18 @@ def _rail_css():
     .rail button.rail-asset { padding: 4px; }
     .rail-asset .rail-name { font-size: 13px; }
     .rail-thumb { border-radius: 9px; background-color: #20252e; color: #ffe9b4; }
-    .rail-foot { padding: 16px; border-top: 1px solid #2b2c31; }
-    .rail-compose { background: #1a1b20; padding: 10px; border-radius: 15px; border: 1px solid #3e3f46; }
+    .rail-foot { padding: 10px 14px 14px; border-top: 1px solid #2b2c31; background: #121317; }
+    .rail button.rail-excerpt { padding: 5px 6px; }
+    .rail-answer { min-height: 40px; }
+    .rail-foot textview, .rail-foot textview text { background: transparent; color: #f6f4f1; font-size: 15px; }
+    .rail-foot textview text selection { background-color: #5b4935; color: white; }
+    .rail-compose { background: #1d1e23; margin-top: 9px; padding: 8px 8px 8px 0;
+                    border-radius: 15px; border: 1px solid #414249; }
     .rail-compose:focus-within { border-color: #c9a56d; }
-    .rail-compose entry { background: none; border: none; box-shadow: none; padding: 0 5px; color: #f6f4f1;
-                          font-size: 15px; min-width: 0; }
-    .rail-compose entry:focus-visible { outline: 1px solid #c9a56d; outline-offset: 10px; }
-    .rail-compose entry placeholder { color: #bdbdc6; }
+    .rail-compose textview { padding: 8px 0; }
+    .rail-compose .rail-meta { font-size: 15px; }
+    .rail-compose flowboxchild { padding: 0; }
+    .rail-foot .term { color: #ffe9b4; padding: 4px; }
     .rail button.rail-send { min-height: 36px; min-width: 36px; background: #ffe9b4; color: #312718; border-radius: 11px; }
     .rail button.rail-send:hover { background: #fff3d7; }
     .rail button.rail-send:active { background: #d9b375; }
@@ -7129,6 +7133,9 @@ class Scene:
         """Where each grain belongs in a form right now: x and y lists, and a brightness factor list, fitted to the
         size system (see FORM_FIT)."""
         tx, ty, tb = self._form_targets(name, now)
+        if name == "send_genesis" and self.rail_half and self.game_origin is None:
+            k = familiars.panel_loop_scale(self.rail_half)
+            tx, ty = [x * k for x in tx], [y * k for y in ty]
         if name in FORM_FIT:
             k, dx, dy = FORM_FIT[name]
             tx, ty = [x * k + dx for x in tx], [y * k + dy for y in ty]
@@ -7226,12 +7233,15 @@ class Scene:
             flow = now * 2 * math.pi / LOOP_PERIOD
             rest_y = self.rest_pad - self.lift - ORB / 2
             sin, cos = math.sin, math.cos
+            # Leave room for an orbit and its moons even at the narrowest Panel width.
+            scale = familiars.panel_loop_scale(self.rail_half) if self.rail_half and self.game_origin is None else 1.0
+            rx, ry = 60.0 * scale, 52.0 * scale
             for i in self.idx:
                 along, offset = points[i]
                 a = along + flow
                 sa, ca = sin(a), cos(a)
-                tx[i] = 60 * sa
-                ty[i] = rest_y + 26 * 2 * sa * ca + offset
+                tx[i] = rx * sa
+                ty[i] = rest_y + ry * sa * ca + offset
                 # The strand through the crossing at a = 0 is in front; the other passes behind it.
                 tb[i] = 0.55 + 0.225 * (ca + 1)
             lit = tb[:] if 0 <= now - self.replay_pulse_at < REPLAY_PULSE_SECONDS else None  # Before the dim rest.
@@ -12907,8 +12917,10 @@ class Overlay(Gtk.Application):
         self._rail_size()
         if not self.rail_win.get_visible():
             self.rail_win.set_opacity(0.0)  # It unfolds as Rook's stream arrives (see _rail_fade).
+        if not self.rail_open:
+            self.rail_open = True
+            self._rail_chat(True)
         self.rail_win.set_visible(True)
-        self.rail_open = True
         self._rail_sync_layout()
         self._rail_fade(1.0, RAIL_IN * 0.6, RAIL_IN * 0.35)
         if getattr(self, "_rail_prs", None) is None:  # Its worker calls back off the main thread: GTK hears it idle.
@@ -12930,6 +12942,7 @@ class Overlay(Gtk.Application):
             return
         self._rail_preview("live")
         self._rail_cancel_remap()
+        self._rail_chat(False)
         self.rail_open, self._rail_monitor, self._rail_connector = False, None, None
         if getattr(self, "_rail_prs", None) is not None:
             self._rail_prs.stop()  # No polling while the Panel is closed.
@@ -13162,9 +13175,8 @@ class Overlay(Gtk.Application):
         feed = self._rail_data
         snap = self._rail_prs.snapshot()
         prs = [pr for pr in snap["prs"] if pr.get("state") in ("open", "draft") or pr.get("just_merged")]
-        latest = self.answers[-1] if self.answers else ""
         ages = [familiars._duration(time.time() - f["since"]) if f.get("since") else "" for f in flights]
-        shown = (feed, flights, ages, prs, snap["status"], latest, familiars.PLANET_HUES)
+        shown = (feed, flights, ages, prs, snap["status"], familiars.PLANET_HUES)
         if self._rail_shown == shown:
             return
         box = self.rail_feed
@@ -13185,21 +13197,44 @@ class Overlay(Gtk.Application):
         def rule():
             box.append(Gtk.Separator(css_classes=["rail-line"]))
 
-        def quiet(text):
-            box.append(Gtk.Label(label=text, xalign=0, wrap=True, css_classes=["rail-quiet"]))
+        def quiet(into, text):
+            into.append(Gtk.Label(label=text, xalign=0, wrap=True, css_classes=["rail-quiet"]))
 
-        if feed["needs"]:
-            needs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-needs"])
-            bar = head(needs, "Needs you", len(feed["needs"]))
-            at = self._rail_pages(bar, feed["needs"], 1, "questions")
-            needs.append(self._rail_question(feed["needs"][at]))
-            box.append(needs)
+        def drawer(title, count, note=""):
+            row = Gtk.Box(spacing=8)
+            row.append(Gtk.Label(label=title, css_classes=["rail-name"]))
+            row.append(Gtk.Label(label=str(count), css_classes=["rail-meta"]))
+            row.append(Gtk.Label(label=note, xalign=1, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                                 css_classes=["rail-meta"]))
+            arrow = Gtk.Image()
+            row.append(arrow)
+            button = Gtk.Button(child=row, css_classes=["rail-row"])
+            rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            self._rail_expand(button, rows, title, arrow)
+            box.append(button)
+            box.append(rows)
+            return rows
+
+        mail = feed["needs"]
+        later = feed["later"]
+        head(box, "Mailbox", len(mail), "Partial" if mail and feed["mail_error"] else "")
+        if not mail:
+            quiet(box, "Mailbox unavailable" if feed["mail_error"] else "Nothing needs your attention.")
+        for item in mail:
+            question = self._rail_question(item)
+            question.add_css_class("rail-needs")
+            box.append(question)
+        if later:
+            deferred = drawer("Later", len(later))
+            for item in later:
+                deferred.append(self._rail_question(item))
+        rule()
         kids = sum(len(f["children"]) for f in flights)
         head(box, "In flight", len(flights), f"{kids} subagent{'s' if kids != 1 else ''}" if kids else "")
         for flight, age in zip(flights, ages):
             box.append(self._rail_flight(flight, age))
         if not flights:
-            quiet("No active threads")
+            quiet(box, "No active threads")
         assets = feed["assets"]
         if assets:
             rule()
@@ -13207,31 +13242,20 @@ class Overlay(Gtk.Application):
             bar = head(box, "For review" if pending else "Assets", len(assets))
             self._rail_assets(box, bar, assets)
         rule()
-        head(box, "Pull requests", sum(p["state"] in ("open", "draft") for p in prs))
+        failed = sum(p.get("checks") == "failing" and not p.get("stale") for p in prs)
+        note = "Unverified" if snap["status"] not in ("idle", "ok") else f"{failed} failing" if failed else ""
+        rows = drawer("Pull requests", sum(p["state"] in ("open", "draft") for p in prs), note)
         if snap["status"] != "ok":
-            quiet(RAIL_PR_QUIET.get(snap["status"], "GitHub status unavailable"))
+            quiet(rows, RAIL_PR_QUIET.get(snap["status"], "GitHub status unavailable"))
         elif not prs:
-            quiet("No open pull requests")
+            quiet(rows, "No open pull requests")
         for pr in prs:
-            box.append(self._rail_pr_row(pr))
-        rule()
-        bar = head(box, "Recent answer")
-        if latest:
-            history = Gtk.Button(label="History", css_classes=["rail-small"])
-            history.connect("clicked", lambda *_: self._open_answer())
-            bar.append(history)
-            words = " ".join(re.sub(r"[*_`#>|]+", " ", latest).split())
-            box.append(self._rail_row(words, "", opens=self._open_answer))
-        else:
-            quiet("Your next answer will appear here.")
+            rows.append(self._rail_pr_row(pr))
         recent = feed["recent"] + [item for fid, item in feed.get("watched", {}).items() if not fl or fid not in fl.known]
         if recent:
-            work = Gtk.Expander(label="Recent work", css_classes=["rail-quiet"])
-            rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            rows = drawer("Recent work", len(recent))
             for item in recent:
                 rows.append(self._rail_row(item["title"], item["source"], item["link"] or None, below=True))
-            work.set_child(rows)
-            box.append(work)
         self._rail_shown = shown
 
     def _rail_question(self, item):
@@ -13246,7 +13270,15 @@ class Overlay(Gtk.Application):
         column.append(show)
         column.append(detail)
         actions = Gtk.Box(spacing=5, margin_start=10, margin_end=5)
-        actions.append(Gtk.Label(label=item["source"], xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+        source = item["source"]
+        if item.get("until"):
+            try:
+                source += time.strftime(" · %b %-d, %-I:%M %p", time.localtime(item["until"]))
+            except (OSError, ValueError, OverflowError):
+                pass
+        elif item.get("kind") and item["kind"] != source:
+            source = f"{item['kind'].capitalize()} · {source}"
+        actions.append(Gtk.Label(label=source, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
                                  css_classes=["rail-sub"]))
         if _rail_link(item["link"]):
             link = Gtk.Button(icon_name="insert-link-symbolic", tooltip_text=item["link"], css_classes=["rail-small"])
@@ -13258,21 +13290,123 @@ class Overlay(Gtk.Application):
         column.append(actions)
         return column
 
-    def _rail_reply(self, item):
-        # Keep any unsent draft. A mailbox ID distinguishes two questions from the same thread.
-        entry = self.rail_entry
-        prefix = item.get("id") or item["title"]
-        if not entry.get_text():
-            entry.set_text(f"Re {prefix}: ")
-        entry.grab_focus()
-        entry.set_position(-1)
+    def _rail_build_chat(self, foot):
+        """The reader and editor stay outside the scrolling feed."""
+        self.rail_answer_expanded = False
+        self._rail_prefix = ""
+        bar = Gtk.Box(spacing=4)
+        self.rail_title = Gtk.Button(label="Latest answer", hexpand=True, css_classes=["rail-action", "rail-small"])
+        self.rail_title.get_child().set_xalign(0)
+        self.rail_title.connect("clicked", lambda *_: self._rail_reader(not self.rail_answer_expanded))
+        bar.append(self.rail_title)
+        self.rail_count = Gtk.Label(css_classes=["rail-meta"])
+        bar.append(self.rail_count)
 
-    def _rail_send(self, *_):
-        text = self.rail_entry.get_text().strip()
-        if text:
-            self._emit({"event": "typed", "text": text})
-            self.rail_entry.set_text("")
+        def arrow(icon, hint, step):
+            button = Gtk.Button(icon_name=icon, tooltip_text=hint, css_classes=["rail-small"])
+            button.connect("clicked", lambda *_: self._rail_reader(True, step))
+            bar.append(button)
+            return button
+
+        self.rail_back = arrow("go-previous-symbolic", "Previous answer", -1)
+        self.rail_next = arrow("go-next-symbolic", "Next answer", 1)
+        self.rail_more = Gtk.Button(icon_name="pan-up-symbolic", tooltip_text="Expand answer", css_classes=["rail-small"])
+        self.rail_more.connect("clicked", lambda *_: self._rail_reader(not self.rail_answer_expanded))
+        bar.append(self.rail_more)
+        self.rail_summary = Gtk.Label(xalign=0, wrap=True, lines=2, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                      ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-answer"])
+        self.rail_excerpt = Gtk.Button(child=self.rail_summary, css_classes=["rail-excerpt"])
+        self.rail_excerpt.connect("clicked", lambda *_: self._rail_reader(True))
+        foot.append(bar)
+        foot.append(self.rail_excerpt)
+        self.rail_reader = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
+        foot.append(self.rail_reader)
+        compose = Gtk.Box(css_classes=["rail-compose"], spacing=6)
+        self.rail_editor = Gtk.Overlay(hexpand=True)
+        self.rail_hint = Gtk.Label(label="Type to Rook", xalign=0, margin_start=TERM_PAD_X, can_target=False,
+                                   css_classes=["rail-meta"])
+        self.rail_editor.add_overlay(self.rail_hint)
+        compose.append(self.rail_editor)
+        send = Gtk.Button(icon_name="go-up-symbolic", tooltip_text="Send to Rook", focus_on_click=False,
+                          valign=Gtk.Align.END, css_classes=["rail-send"])
+        send.connect("clicked", lambda *_: self._compose_key(None, Gdk.KEY_Return, 0, 0))
+        compose.append(send)
+        foot.append(compose)
+        self.compose.get_buffer().connect("changed", self._rail_draft)
+        self.paste_row.connect("notify::visible", self._rail_draft)
+        escape = Gtk.ShortcutController()
+        escape.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
+                                             Gtk.CallbackAction.new(self._rail_escape)))
+        self.rail_win.add_controller(escape)
+
+    def _rail_escape(self, *_):
+        if self.rail_answer_expanded:
+            self._rail_reader(False)
+        else:
             self.rail_win.set_focus(None)
+        return True
+
+    def _rail_draft(self, *_):
+        self.rail_hint.set_visible(not self.compose.get_buffer().get_char_count() and not self.paste_row.get_visible())
+
+    def _rail_chat(self, docked):
+        """Move the real controls so both modes share one draft, attachments, history and failed sends."""
+        if docked:
+            if self.answer_open or self._stage_panel:
+                self._close_answer(at_once=True)
+            self.answer_frame.remove(self.answer_scroll)
+            self.answer_frame.remove(self.compose_area)
+            self.rail_reader.append(self.answer_scroll)
+            self.rail_editor.set_child(self.compose_area)
+            self._rail_draft()
+        else:
+            self.rail_reader.remove(self.answer_scroll)
+            self.rail_editor.set_child(None)
+            self.answer_frame.append(self.answer_scroll)
+            self.answer_frame.append(self.compose_area)
+        for scroller, height, limit in ((self.answer_scroll, 64, 224), (self.compose_box, 36, 104)):
+            scroller.set_min_content_height(-1)
+            scroller.set_max_content_height(limit if docked else -1)
+            scroller.set_min_content_height(height if docked else -1)
+            scroller.set_propagate_natural_height(docked)
+        self.compose_box.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._answer_shown = None
+        self._rail_reader(False)
+
+    def _rail_reader(self, expanded, step=0):
+        if not self.answers:
+            expanded = False
+        self.rail_answer_expanded = expanded
+        self.rail_excerpt.set_visible(not expanded)
+        self.rail_reader.set_visible(expanded)
+        self.rail_more.set_icon_name("pan-down-symbolic" if expanded else "pan-up-symbolic")
+        self.rail_more.set_tooltip_text("Collapse answer" if expanded else "Expand answer")
+        if self.answers:
+            self.answer_at = self.answer_at + step if expanded else len(self.answers) - 1
+            self.answer = self.answers[self.answer_at]
+        self._show_history()
+        if expanded:
+            self._show_answer()
+
+    def _rail_summary(self):
+        count = len(self.answers)
+        self.rail_back.set_sensitive(self.answer_at > 0)
+        self.rail_next.set_sensitive(self.answer_at + 1 < count)
+        self.rail_count.set_label(f"{self.answer_at + 1} / {count}" if count else "")
+        self.rail_title.set_label("Latest answer" if self.answer_at + 1 >= count else "Answer history")
+        self.rail_more.set_sensitive(bool(count))
+        words = " ".join(_plain(_md_inline(self.answer.replace("\x00", ""))).split())
+        self.rail_summary.set_label(words or "Your next answer will appear here.")
+
+    def _rail_reply(self, item):
+        buffer = self.compose.get_buffer()
+        prefix = "Re " + (item.get("id") or item["title"]) + ": "
+        if self._rail_prefix and buffer.props.text.startswith(self._rail_prefix):
+            buffer.delete(buffer.get_start_iter(), buffer.get_iter_at_offset(len(self._rail_prefix)))
+        self._rail_prefix = prefix
+        buffer.insert(buffer.get_start_iter(), prefix)
+        self.compose.grab_focus()
+        buffer.place_cursor(buffer.get_end_iter())
 
     def _rail_flight(self, flight, age):
         row = Gtk.Box(spacing=9)
@@ -13306,11 +13440,18 @@ class Overlay(Gtk.Application):
         group.append(detail)
         return group
 
-    def _rail_expand(self, button, detail, key):
+    def _rail_expand(self, button, detail, key, arrow=None):
+        def sync():
+            expanded = key in self._rail_expanded
+            detail.set_visible(expanded)
+            if arrow is not None:
+                arrow.set_from_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
+                button.update_state([Gtk.AccessibleState.EXPANDED], [expanded])
+
         def toggle(*_):
             self._rail_expanded.symmetric_difference_update({key})
-            detail.set_visible(key in self._rail_expanded)
-        detail.set_visible(key in self._rail_expanded)
+            sync()
+        sync()
         button.connect("clicked", toggle)
 
     def _rail_pages(self, bar, items, per, kind):
@@ -13401,22 +13542,15 @@ class Overlay(Gtk.Application):
         return self._rail_row(str(pr.get("title") or ""), "  ·  ".join(parts), link, tone=tone, below=True,
                               markup=True)
 
-    def _rail_row(self, text, note, link=None, opens=None, tone=None, below=False, markup=False):
-        """One item of a rail list: a dot (in tone's colour), the text, and a quiet note beside it, or under it
-        (below), as Pango markup when markup. With a link or opens it is a button."""
+    def _rail_row(self, text, note, link=None, tone=None, below=False, markup=False):
+        """A work entry or pull request. Only a verified URL makes it a button."""
         row = Gtk.Box(spacing=10)
-        tone = tone or ("ask" if note in ("asking", "waiting") else None)
-        if opens is None:
-            dot = ["rail-dot"] + ([tone] if tone else [])
-            if markup:
-                mark = Gtk.DrawingArea(content_width=18, content_height=20, valign=Gtk.Align.START, css_classes=dot)
-                mark.set_draw_func(_rail_branch, tone)
-                row.append(mark)
-        name = Gtk.Label(label=text, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
-                         css_classes=["rail-answer" if opens else "rail-name"])
-        if opens is not None:  # Rook's latest answer: three lines of it, and a click opens it whole.
-            name.set_wrap(True)
-            name.set_lines(3)
+        if markup:
+            mark = Gtk.DrawingArea(content_width=18, content_height=20, valign=Gtk.Align.START,
+                                   css_classes=["rail-dot", tone])
+            mark.set_draw_func(_rail_branch, tone)
+            row.append(mark)
+        name = Gtk.Label(label=text, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-name"])
         if below:
             column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
             column.append(name)
@@ -13430,12 +13564,12 @@ class Overlay(Gtk.Application):
             if note:
                 row.append(Gtk.Label(label=note, ellipsize=Pango.EllipsizeMode.END, max_width_chars=14,
                                      css_classes=["rail-meta"]))
-        if link is None and opens is None:
+        if link is None:
             row.add_css_class("rail-row")
             return row
         button = Gtk.Button(child=row, focusable=False, focus_on_click=False, css_classes=["rail-row", "rail-link"],
                             tooltip_text=link)
-        button.connect("clicked", lambda *_: opens() if opens else _open_link(link))
+        button.connect("clicked", lambda *_: _open_link(link))
         return button
 
     def _build_rail(self):
@@ -13471,23 +13605,17 @@ class Overlay(Gtk.Application):
         body.append(hero)
         self._rail_pages_at = {}
         self._rail_expanded = set()
-        self._rail_data = {"needs": [], "assets": [], "recent": []}
+        self._rail_data = {"needs": [], "later": [], "mail_error": False, "assets": [], "recent": []}
         self.rail_feed = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-feed"])
         body.append(Gtk.ScrolledWindow(child=self.rail_feed, vexpand=True, hexpand=False,
                                        hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=False,
                                        propagate_natural_height=False))
-        foot = Gtk.Box(css_classes=["rail-foot"])
-        compose = Gtk.Box(hexpand=True, css_classes=["rail-compose"], spacing=6)
-        self.rail_entry = Gtk.Entry(placeholder_text="Type to Rook", hexpand=True, width_chars=1)
-        self.rail_entry.connect("activate", self._rail_send)
-        compose.append(self.rail_entry)
-        send = Gtk.Button(icon_name="go-up-symbolic", tooltip_text="Send to Rook", css_classes=["rail-send"])
-        send.connect("clicked", self._rail_send)
-        compose.append(send)
-        foot.append(compose)
+        foot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-foot"])
+        self.rail_win = win
+        self._rail_build_chat(foot)
         body.append(foot)
         win.set_child(body)
-        self.rail_win, self.rail_body = win, body
+        self.rail_body = body
 
     def _rail_status(self):
         name = getattr(self, "_rail_connector", None) or (
@@ -15460,19 +15588,21 @@ class Overlay(Gtk.Application):
                                            Gtk.CallbackAction.new(lambda *_: self._close_answer() or True)))
         win.add_controller(keys)
         self.answer_win, self.answer_frame, self.answer_scroll, self.answer_view = win, frame, scroll, view
-        self.compose, self.compose_box = compose, compose_box
+        self.compose, self.compose_box, self.compose_area = compose, compose_box, compose_area
         self._show_history()
 
     def _compose_key(self, _keys, keyval, _code, state):
-        """Enter sends the box's text to Rook, clears it and closes the panel, as its close mark does, so the keyboard
-        goes back to the app the owner was in. Shift+Enter is the text view's own new line. Whitespace alone sends
-        nothing and closes nothing."""
+        """Enter sends and clears the draft. The floating card closes, while the Panel keeps typing focus.
+        Shift+Enter inserts a line. Whitespace or an empty reply sends nothing."""
         if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter) or state & Gdk.ModifierType.SHIFT_MASK:
             return False
         # ponytail: Enter during an input method's preedit sends too; ask GTK for the preedit if that bites.
         buffer = self.compose.get_buffer()
         text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+        if not self.pasted and text.strip() == getattr(self, "_rail_prefix", "").strip():
+            return True
         if text.strip() or self.pasted:
+            self._rail_prefix = ""
             self.outbox.append((text.strip(), self.pasted))
             buffer.set_text("")
             for slot in self.pasted:  # Rook removes the files once it has read them.
@@ -15481,7 +15611,11 @@ class Overlay(Gtk.Application):
             self.pasted = []
             self.paste_row.set_visible(False)
             self._send_ready()
-            self._close_answer()
+            if getattr(self, "rail_open", False):
+                self._rail_reader(False)
+                self.compose.grab_focus()
+            else:
+                self._close_answer()
         return True
 
     def _send_ready(self):
@@ -15628,6 +15762,8 @@ class Overlay(Gtk.Application):
                                       f' / {count}</span>')
         self.history_back.set_sensitive(self.answer_at > 0)
         self.history_next.set_sensitive(self.answer_at < count - 1)
+        if getattr(self, "rail_open", False):
+            self._rail_summary()
 
     def _step_history(self, step):
         if 0 <= self.answer_at + step < len(self.answers):
@@ -15686,7 +15822,7 @@ class Overlay(Gtk.Application):
         keep = adj.get_value() if keep_scroll else 0.0
         font = _font(_terminal_family(), TERM_PX)
         ch = view.get_pango_context().get_metrics(font, None).get_approximate_char_width() / Pango.SCALE
-        width = _panel_rect(self.bounds or (0, 0, 1920, 1080), 0, 0)[2]
+        width = self.rail_width - 32 if self.rail_open else _panel_rect(self.bounds or (0, 0, 1920, 1080), 0, 0)[2]
         paragraphs = _terminal_paragraphs(_md_blocks(self.answer), ch, int((width - 2 * TERM_PAD_X) / ch) - 1)
         for anchor, raw in _fill_buffer(view.get_buffer(), paragraphs):
             view.add_child_at_anchor(self._term_button(
@@ -15709,6 +15845,8 @@ class Overlay(Gtk.Application):
         """Size the panel to its answer, up to its cap, and keep it inside its bounds: by default in the middle of
         bounds, or where the owner dragged it. It stays there while Rook is dragged aside or fans out. Its height comes from the same Pango layout the render uses, because a text view measures
         its lines only once it shows them."""
+        if getattr(self, "rail_open", False):  # A deferred refit from the floating card can arrive after a switch.
+            return
         bounds = self.bounds or (0, 0, 1920, 1080)
         centre = bounds[0] + bounds[2] / 2
         stage = self.companion_stage
@@ -15792,7 +15930,8 @@ class Overlay(Gtk.Application):
         at = self.answer_at - (0 if same else len(self.answers) - len(kept))  # Where the shown answer is now.
         self.answers = kept + [text]
         same = same and at == len(kept)  # The panel shows the newest slot, which grew.
-        if (self.answer_open or self._stage_panel) and not same and 0 <= at < len(kept):
+        reading = self.answer_open or self._stage_panel or getattr(self, "rail_answer_expanded", False)
+        if reading and not same and 0 <= at < len(kept):
             self.answer_at = at
             self._show_history()
             if self._stage_panel:
@@ -15802,11 +15941,15 @@ class Overlay(Gtk.Application):
         self._show_history()
         if self._stage_panel:
             self.stage.send(self._stage_panel_message())
-        if self.answer_open:
+        if self.answer_open or getattr(self, "rail_answer_expanded", False):
             self._show_answer(keep_scroll=same)
 
     def _open_answer(self):
         """Open the panel, with no answer yet too, so the owner can type to Rook. The stage host draws only answers."""
+        if getattr(self, "rail_open", False):
+            self._rail_reader(True)
+            self.compose.grab_focus()
+            return
         if self.answer_open or self._stage_panel:
             return
         if self.answers and self.answer_at != len(self.answers) - 1:  # The panel opens on the newest answer.
@@ -15847,7 +15990,9 @@ class Overlay(Gtk.Application):
         self._region_key = None
 
     def _toggle_answer(self):
-        if self.answer_open or self._stage_panel:
+        if getattr(self, "rail_answer_expanded", False):
+            self._rail_reader(False)
+        elif self.answer_open or self._stage_panel:
             self._close_answer()
         else:
             self._open_answer()
@@ -18706,12 +18851,12 @@ def _check_rail():
             state = os.path.join(folder, "state")
             os.mkdir(state)
             # The lists: nothing there, then damaged files, never raise.
-            empty = {"watched": {}, "assets": [], "needs": [], "recent": []}
+            empty = {"watched": {}, "assets": [], "needs": [], "later": [], "mail_error": False, "recent": []}
             assert panel_feed.read(state) == empty
             for name, text in (("watching.json", "{"), ("work.json", "[]"), ("mailbox.db", "not a database")):
                 with open(os.path.join(state, name), "w") as f:
                     f.write(text)
-            assert panel_feed.read(state) == empty
+            assert panel_feed.read(state) == dict(empty, mail_error=True)
             os.unlink(os.path.join(state, "mailbox.db"))
             # Real files: the live flights first, the watched threads not already in flight, the open mailbox items,
             # and recent work newest first with its pull request as the link. Dropped work and closed items stay out.
@@ -18730,7 +18875,8 @@ def _check_rail():
                 conn.execute(statement)
             for k, (kind, state_, summary, project) in enumerate((("decision", "open", "Ship the rail?", "zz-test"),
                                                                     ("question", "done", "Old question", None),
-                                                                    ("review", "open", "Look at the diff", None))):
+                                                                    ("review", "open", "Look at the diff", None),
+                                                                    ("question", "snoozed", "Later?", None))):
                 conn.execute("INSERT INTO items (id, kind, source_key, state, summary, project, created, updated, "
                              "observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                              (f"mb-{k}", kind, f"key-{k}", state_, summary, project, k, k, k))
@@ -18738,12 +18884,14 @@ def _check_rail():
             feed = panel_feed.read(state)
             assert list(feed["watched"]) == ["oak/t1", "oak/t2"] and feed["watched"]["oak/t2"]["source"] == "asking"
             assert [(n["title"], n["source"]) for n in feed["needs"]] == [
-                ("Look at the diff", "review"), ("Ship the rail?", "zz-test")], feed
+                ("Ship the rail?", "zz-test"), ("Look at the diff", "review")], feed
+            assert [n["id"] for n in feed["later"]] == ["mb-3"] and not feed["mail_error"]
             assert [(r["title"], r["source"], r["link"]) for r in feed["recent"]] == [
                 ("New page", "running", ""), ("Dark theme", "done", "https://github.com/acme/demo/pull/7")]
             conn.execute("BEGIN EXCLUSIVE")  # Rook is writing: the rail reads nothing this time, and waits briefly.
             began = time.monotonic()
-            assert panel_feed.read(state)["needs"] == [] and time.monotonic() - began < 2.0
+            busy = panel_feed.read(state)
+            assert busy["needs"] == [] and busy["mail_error"] and time.monotonic() - began < 2.0
             conn.rollback()
             conn.close()
 
@@ -18781,6 +18929,7 @@ def _check_rail():
             ov._place = lambda why: placed.append((why, ov._rail_spot(ov.monitor)))
             ov._move_window = lambda x, y: moved.append((x, y))
             ov._rail_refresh = ov._rail_read = ov._rail_status_line = lambda: None
+            ov._rail_chat = lambda _docked: None
 
             sizes, opacity = [], [1.0]
 
@@ -18966,10 +19115,8 @@ class _RailPoller:
 
 
 def _check_rail_lists(ov, gtk, Fake):
-    """The Panel's lists laid out with stand-in widgets: NEEDS YOU first and set apart when something waits, and left
-    out when nothing does; IN FLIGHT with each thread's subagents; PULL REQUESTS with their checks, review and merges
-    in their tones, each opening its page; a quiet line when GitHub is not signed in; and an unchanged read that
-    makes no widget. The status line counts the threads in flight."""
+    """Mailbox comes first. Expanding pull requests reveals checks, reviews and links. An unchanged read
+    creates no widgets."""
     import tempfile
     saved, opened = _open_link, []
     pr = panel_prs._pr
@@ -19009,8 +19156,11 @@ def _check_rail_lists(ov, gtk, Fake):
 
             top, text, labels = read()
             heads = [w.kw["label"] for w in labels if w.kw.get("css_classes") == ["rail-head"]]
-            assert heads == ["Needs you", "In flight", "Pull requests", "Recent answer"], heads
-            assert top[0].kw.get("css_classes") == ["rail-needs"], top[0].kw  # NEEDS YOU first, in its own box.
+            assert heads == ["Mailbox", "In flight"] and "Pull requests" in text, heads
+            assert ("add_css_class", "rail-needs") in top[1].calls, top[1].calls
+            assert ("set_visible", False) in top[-1].calls
+            next(c[2] for c in top[-2].calls if c[:2] == ("connect", "clicked"))()
+            assert ("set_visible", True) in top[-1].calls
             assert "2 subagents" in text and "2 moons" in text and "Waiting for you" in text and "gpt-5" in text, text
             subs = [c[1] for w in labels for c in w.calls if c[0] == "set_markup"]
             want = (("demo #7", "1/4 failed", "changes"), ("demo #8", "2/4 running"), ("demo #9", "3/3", "draft"),
@@ -19027,7 +19177,9 @@ def _check_rail_lists(ov, gtk, Fake):
             clicks = {w.kw["tooltip_text"]: next(c[2] for c in w.calls if c[:2] == ("connect", "clicked")) for w in prs}
             clicks["https://github.com/acme/site/pull/3"]()
             assert opened == ["https://github.com/acme/site/pull/3"] and len(prs) == 5, (opened, len(prs))
-            assert "Done. All good" in text  # The latest answer, cleaned, under RECENT.
+            ov.answer_at, ov.answer = 0, ov.answers[0]
+            ov._rail_summary()
+            assert ("set_label", "Done. All good") in ov.rail_summary.calls
             # The same read again lays nothing out.
             Fake.made.clear()
             ov._rail_read()
@@ -19045,12 +19197,13 @@ def _check_rail_lists(ov, gtk, Fake):
                 Fake.made.clear()
                 assert ov._rail_prs_updated() is False and not Fake.made
             ov.rail_open, ov.quitting, ov.rail_win = saved_open, saved_quit, saved_win
-            # Nothing waits on the owner: no NEEDS YOU at all. GitHub not signed in, with no pull request: one line.
+            # The clear state is explicit. A refresh keeps the drawer open.
             ov._rail_data["needs"], ov._rail_shown = [], None
             poller.snap = {"status": "unauthenticated", "updated": 2.0, "prs": []}
             top, text, labels = read()
-            assert "Needs you" not in " ".join(t for t in text if t) and not any(
-                w.kw.get("css_classes") == ["rail-needs"] for w in Fake.made), text
+            assert ("set_visible", True) in top[-1].calls
+            assert "Nothing needs your attention." in text and not any(
+                ("add_css_class", "rail-needs") in w.calls for w in Fake.made), text
             assert "GitHub CLI not signed in" in text and "Pull requests" in text, text
         finally:
             globals()["_open_link"] = saved
@@ -19094,6 +19247,21 @@ def _check_rail_orrery():
 
     for rw in (280, 360, 480):
         half = rw / 2.0
+        # Sweep a full orbit, including the largest seed at maximum hover. Project the tilted moon orbit
+        # onto the line to each loop grain. The outermost moon must leave a visible gap.
+        test = Scene(0.0)
+        test.rail_half, test.rest_pad = half, test.lift + ORB / 2
+        xs, ys, _ = test._targets("loop", 1.0)
+        world = familiars.Body("test", "World", "codex", 0, None, 0, familiars.PANEL.fitted(half), 1)
+        world.spec.size, world.lift_k = 1.08, 1.0
+        for angle in range(0, 360, 4):
+            world.theta = math.radians(angle)
+            x, y, _, r = world.place(0)
+            for i in test.idx[::4]:
+                dx, dy = abs(x - xs[i]), abs(y - ys[i])
+                roll = max(0.0, math.atan2(dy, dx) - math.radians(max(familiars.TILTS) / 4))
+                reach = math.hypot(math.cos(roll), familiars.MOON_ASPECT * math.sin(roll))
+                assert math.hypot(dx, dy) > r * (max(familiars.MOON_ORBIT) * reach + 0.32) + 5, (rw, angle)
         for n in (1, 4, 12, 16):
             sc, named = Scene(0.0), [0]
             sc.lift, sc.rest_pad = RAIL_LIFT, RAIL_LIFT + ORB // 2  # Docked (see Overlay._rail_spot).
@@ -19162,8 +19330,9 @@ def _check_rail_window():
             return lambda *a, **_k: self.calls.append((name, *a))
 
     gtk = types.SimpleNamespace(**{n: type(n, (Fake,), {}) for n in (
-        "Window", "Box", "Label", "Button", "Separator", "ScrolledWindow", "DrawingArea", "Image", "Entry")},
-        Orientation=Gtk.Orientation,
+        "Window", "Box", "Label", "Button", "Separator", "ScrolledWindow", "DrawingArea", "Image", "Overlay",
+        "ShortcutController")}, Shortcut=Gtk.Shortcut, ShortcutTrigger=Gtk.ShortcutTrigger, CallbackAction=Gtk.CallbackAction,
+        AccessibleState=Gtk.AccessibleState, Orientation=Gtk.Orientation,
         Align=Gtk.Align, PolicyType=Gtk.PolicyType, CssProvider=Gtk.CssProvider,
         StyleContext=types.SimpleNamespace(add_provider_for_display=lambda *_: None),
         STYLE_PROVIDER_PRIORITY_APPLICATION=Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -19177,6 +19346,8 @@ def _check_rail_window():
         globals()["Gtk"] = gtk
         ov = Overlay.__new__(Overlay)
         ov._rail_preview = ov._close_rail = lambda *_: None
+        ov.compose, ov.paste_row = types.SimpleNamespace(get_buffer=Fake), Fake()
+        gtk.Button.get_child = lambda _b: Fake()
         Overlay._build_rail(ov)
         win = ov.rail_win
         assert isinstance(win, gtk.Window) and "resizable" not in win.kw, win.kw
@@ -19188,7 +19359,7 @@ def _check_rail_window():
         assert feed["vexpand"] and not feed["hexpand"] and feed["hscrollbar_policy"] == Gtk.PolicyType.NEVER
         assert feed["propagate_natural_width"] is False and feed["propagate_natural_height"] is False
         buttons = [w.kw.get("label") for w in Fake.made if isinstance(w, gtk.Button)]
-        assert buttons == ["Overlay", None] and not hasattr(ov, "rail_pills"), buttons  # Switch and send only.
+        assert buttons == ["Overlay", "Latest answer", None, None, None, None, None] and not hasattr(ov, "rail_pills"), buttons
         _check_rail_lists(ov, gtk, Fake)
     finally:
         globals()["Gtk"] = saved_gtk
