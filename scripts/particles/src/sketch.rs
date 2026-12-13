@@ -28,6 +28,7 @@ pub const NAMES: &[&str] = &[
     "prompt2_c",
     "read7_a",
     "read7_b",
+    "spinner2_a",
     "spinner2_b",
     "spinner2_c",
     "sword3_a",
@@ -136,8 +137,10 @@ pub fn targets(
     } else {
         let age = age.max(0.);
         match name {
-            "cog2_a" | "eye2_c" | "film2_b" | "film3_c" | "power2_a" | "spinner2_b"
-            | "spinner2_c" | "tiles2_a" | "tiles2_c" => system(name, seed, now, age, out),
+            "cog2_a" | "eye2_c" | "film2_b" | "film3_c" | "power2_a" | "spinner2_a"
+            | "spinner2_b" | "spinner2_c" | "tiles2_a" | "tiles2_c" => {
+                system(name, seed, now, age, out)
+            }
             _ => tools(name, seed, age, out, gates),
         }
     }
@@ -1598,6 +1601,22 @@ fn system(name: &str, seed: &Seeds, now: f32, t: f32, out: &mut [Target]) {
                     if e > 0.5 { n } else { bn },
                     false,
                 )
+            });
+        }
+        "spinner2_a" => {
+            let roll = rz(0.3);
+            render(0.15 * wave(13.), -0.38, 1.35, &|r| {
+                let (kind, a, b, c) = system_grain(r);
+                if kind == 0 {
+                    let (s, y) = a.sin_cos();
+                    let (st, ct) = (b - 0.35 * t).sin_cos();
+                    let normal = mv(roll, [s * ct, y, s * st]);
+                    (scale(normal, 12.), 0.85, normal, false)
+                } else {
+                    let (st, ct) = (a + 0.8 * t).sin_cos();
+                    let lift = 0.9 * (1.3 * t + c).sin();
+                    (mv(roll, [b * ct, lift, b * st]), 0.95, ZERO, false)
+                }
             });
         }
         "spinner2_b" => {

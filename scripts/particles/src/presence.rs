@@ -5,7 +5,7 @@ use std::collections::HashMap;
 pub const MAX_GRAINS: usize = 16384;
 type Point = [f32; 4];
 pub fn voiced(n: &str) -> bool {
-    matches!(n, "sphere" | "helix" | "halo" | "ear" | "burst" | "ridges")
+    matches!(n, "sphere" | "helix" | "ear")
 }
 
 pub struct Presence {
@@ -157,9 +157,6 @@ impl Presence {
         let name = match command {
             "listening" | "helix" => "helix",
             "orb" | "ear" => "ear",
-            "halo" => "halo",
-            "ridges" => "ridges",
-            "burst" => "burst",
             "transcribing" | "rows" => "rows",
             "speaking" | "sphere" => "sphere",
             "permission" | "question" => "question",
@@ -331,7 +328,7 @@ impl Presence {
                 "send_genesis" => genesis::targets(now, age, fire, out),
                 "breath" => genesis::breath_targets(now, age, fire, out),
                 n if voiced(n) => {
-                    self.voice.targets(n, now, gates, out);
+                    self.voice.targets(n, now, out);
                     if self.light && n == "sphere" {
                         for p in out {
                             p[2] *= 0.7
@@ -367,8 +364,7 @@ impl Presence {
         self.strands.clear();
         if name == "helix" || self.old.0 == "helix" && age < 1.0 {
             if name != "helix" && self.mode[2] == 0. {
-                self.voice
-                    .targets("helix", now, &mut [0.; 640], &mut self.held[..640]);
+                self.voice.targets("helix", now, &mut self.held[..640]);
             }
             self.strands = self.voice.strands(now, 1.);
         }

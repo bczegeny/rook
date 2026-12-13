@@ -129,10 +129,8 @@ and wow_placement.png: WoW mode's placement inside a game window that does not f
 
 World of Warcraft mode:  --wow  (see the top of this docstring).
 
-Choose the listening form:  --listen orb|halo|helix|ridges|burst  (orb, the turning sphere, is the default).
-Give several, as in --listen helix,halo,burst, to use the next one on each turn.
-    halo: a turning gold ring; the voice sends ripples to its core.  helix: a turning double helix that swells.
-    ridges: stacked ridgelines where speech moves back into depth.  burst: a seed head whose spokes open.
+Choose the listening form with --listen orb or --listen helix. The orb is the default.
+Use --listen helix,orb to alternate on each turn.
 """
 
 import io
@@ -473,7 +471,7 @@ FORM_FOR_STATE = {"listening": "ear", "transcribing": "rows", "thinking": "latti
 # WoW mode.
 ACTIVITY_FORMS = {"find_npc": "figure2_a", "find_quest": "exclaim2_a", "find_item": "chest2_a",
                   "find_upgrades": "sword3_a", "find_price": ("coins2_a", "coins2_c"), "find_object": "pickaxe3_e",
-                  "WebSearch": ("globe3_a", "globe3_c"), "WebFetch": ("globe3_a", "globe3_c"), "Grep": "magnifier", "Glob": "magnifier", "Read": ("read7_a", "read7_b"),
+                  "WebSearch": ("globe3_a", "globe3_c"), "WebFetch": ("globe3_a", "globe3_c"), "Read": ("read7_a", "read7_b"),
                   "Edit": "writing2_b", "Write": "writing2_a", "NotebookEdit": "writing2_b", "Bash": "prompt2_c", "Skill": "cog2_a",
                   "recall": "book2_a", "note": "book2_a", "forget": "book2_a",
                   "t3_thread_send": "send_turbine", "t3_thread_launch": "send_turbine", "handoff": "send_turbine",
@@ -522,8 +520,7 @@ ACTIVITY_LABELS.update(find="SEARCHING FILES", waypoint="SETTING A WAYPOINT")
 RETRY_LABEL = "RETRYING (503)"
 # Turning speed (radians per second) of the three-dimensional forms.
 SPIN = {"lattice": 0.4, "sphere": 0.25, "globe": 0.35, "ear": 0.3, "rook": 0.45}
-# Plain thinking (no tool with its own form) takes turns between the lattice and the rook, this long each,
-# starting on the lattice.
+# Plain thinking alternates the rook with each of the theme's thinking forms.
 THINK_TURN = 4.0
 # The video-recording debug replay's arm mark: the resting loop brightens this much and fades back over this long.
 REPLAY_PULSE_GAIN, REPLAY_PULSE_SECONDS, REPLAY_PULSE_WIDTH = 0.25, 1.1, 0.55  # Band over full light, one lap (s), half-width (rad).
@@ -535,8 +532,8 @@ ROOK_RINGS = [(40, 58, 46), (40, 51, 38), (36, 51, 30), (36, 45, 30), (26, -18, 
 ROOK_MERIDIANS, ROOK_MERIDIAN_GRAINS = 9, 18
 ROOK_MERLONS, ROOK_MERLON_SHARE = 5, 0.5
 ROOK_CROWN_FLOOR, ROOK_CROWN_TOP = -44, -61
-# The listening form for each --listen style. The orb is the default; the others are waveform designs.
-LISTEN_STYLES = {"orb": "ear", "halo": "halo", "helix": "helix", "ridges": "ridges", "burst": "burst"}
+# The listening form for each --listen style.
+LISTEN_STYLES = {"orb": "ear", "helix": "helix"}
 LISTEN_FORMS = set(LISTEN_STYLES.values())
 # The helix sits this far below the other forms' centre. It is a slim band in silence, and centred like the rest it
 # floats far above the label line, which stays fixed.
@@ -979,217 +976,6 @@ def _hold(d, rise, hold, fall):
     return p * p * (3 - 2 * p)
 
 
-def _shape_figure(cr):
-    cr.arc(0, -26, 19, 0, 2 * math.pi)
-    cr.fill()
-    cr.save()
-    cr.translate(0, 56)
-    cr.scale(48, 48)
-    cr.arc(0, 0, 1, math.pi, 2 * math.pi)
-    cr.restore()
-    cr.fill()
-
-
-def _shape_exclaim(cr):
-    cr.move_to(-11, -60)
-    cr.line_to(11, -60)
-    cr.line_to(6, 20)
-    cr.line_to(-6, 20)
-    cr.close_path()
-    cr.fill()
-    cr.arc(0, 44, 11, 0, 2 * math.pi)
-    cr.fill()
-
-
-def _shape_chest(cr):
-    cr.rectangle(-52, -6, 104, 48)
-    cr.move_to(-52, -6)
-    cr.curve_to(-52, -48, 52, -48, 52, -6)
-    cr.close_path()
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_DEST_OUT)
-    cr.set_line_width(4)
-    cr.move_to(-54, -6)
-    cr.line_to(54, -6)
-    for x in (-30, 30):
-        cr.move_to(x, -40)
-        cr.line_to(x, 44)
-    cr.stroke()
-    cr.rectangle(-8, -12, 16, 16)
-    cr.fill()
-
-
-def _shape_sword(cr):
-    for points in (((0, -68), (9, -54), (9, 16), (-9, 16), (-9, -54)), ((-32, 16), (32, 16), (32, 26), (-32, 26)),
-                   ((-5, 26), (5, 26), (5, 48), (-5, 48))):
-        cr.move_to(*points[0])
-        for p in points[1:]:
-            cr.line_to(*p)
-        cr.close_path()
-        cr.fill()
-    cr.arc(0, 56, 8, 0, 2 * math.pi)
-    cr.fill()
-
-
-def _shape_coins(cr):
-    cr.translate(0, -8)
-    for dx, y in ((-4, 30), (4, 12), (-2, -6)):
-        _rounded_rect(cr, dx - 42, y, 84, 15, 7)
-        cr.fill()
-    cr.save()
-    cr.translate(-2, -14)
-    cr.scale(42, 14)
-    cr.arc(0, 0, 1, 0, 2 * math.pi)
-    cr.restore()
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_DEST_OUT)
-    cr.set_line_width(3.5)
-    for y in (28.5, 10.5):
-        cr.move_to(-50, y)
-        cr.line_to(50, y)
-    cr.stroke()
-    cr.save()
-    cr.translate(-2, -14)
-    cr.scale(30, 8.5)
-    cr.arc(0, 0, 1, 0, 2 * math.pi)
-    cr.restore()
-    cr.stroke()
-
-
-def _shape_pickaxe(cr):
-    cr.rotate(math.radians(35))
-    cr.rectangle(-5, -46, 10, 108)
-    cr.fill()
-    cr.move_to(-56, -22)
-    cr.curve_to(-32, -64, 32, -64, 56, -22)
-    cr.curve_to(28, -46, -28, -46, -56, -22)
-    cr.close_path()
-    cr.fill()
-
-
-def _shape_magnifier(cr):
-    cr.arc(-12, -12, 36, 0, 2 * math.pi)
-    cr.fill()
-    cr.save()
-    cr.translate(-12, -12)
-    cr.rotate(math.pi / 4)
-    _rounded_rect(cr, 30, -8, 46, 16, 6)
-    cr.restore()
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    cr.arc(-12, -12, 24, 0, 2 * math.pi)
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_OVER)
-    # A glint on the glass.
-    cr.set_line_width(5)
-    cr.arc(-12, -12, 15, math.radians(195), math.radians(255))
-    cr.stroke()
-
-
-def _shape_page(cr):
-    cr.move_to(-40, -56)
-    cr.line_to(16, -56)
-    cr.line_to(42, -30)
-    cr.line_to(42, 56)
-    cr.line_to(-40, 56)
-    cr.close_path()
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_DEST_OUT)
-    cr.set_line_width(6)
-    cr.move_to(13, -58)
-    cr.line_to(13, -27)
-    cr.line_to(44, -27)
-    cr.stroke()
-    for y, w in ((-38, 34), (-20, 62), (-4, 54), (12, 62), (28, 44)):
-        cr.rectangle(-28, y, w, 6)
-    cr.fill()
-
-
-def _shape_quill(cr):
-    cr.save()
-    cr.translate(6, -6)
-    cr.rotate(math.radians(40))
-    # The vane, wider on one side, then the bare shaft and the nib.
-    cr.move_to(0, -64)
-    cr.curve_to(26, -44, 24, 4, 4, 30)
-    cr.line_to(-4, 30)
-    cr.curve_to(-16, 6, -18, -40, 0, -64)
-    cr.close_path()
-    cr.fill()
-    cr.move_to(-5, 28)
-    cr.line_to(5, 28)
-    cr.line_to(3, 52)
-    cr.line_to(0, 62)
-    cr.line_to(-3, 52)
-    cr.close_path()
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    cr.set_line_width(4)
-    cr.move_to(0, -56)
-    cr.curve_to(2, -30, 2, 0, 0, 30)
-    cr.stroke()
-    cr.set_line_width(5)
-    for y, side in ((-38, 1), (-14, 1), (-26, -1), (0, -1)):
-        cr.move_to(side * 30, y - 12)
-        cr.line_to(side * 9, y)
-    cr.stroke()
-    cr.restore()
-    cr.set_operator(cairo.OPERATOR_OVER)
-    # A short stroke of ink under the nib.
-    cr.set_line_width(5)
-    cr.move_to(-62, 62)
-    cr.curve_to(-50, 54, -40, 66, -26, 58)
-    cr.stroke()
-
-
-def _shape_prompt(cr):
-    cr.set_line_width(17)
-    cr.set_line_join(cairo.LINE_JOIN_MITER)
-    cr.move_to(-50, -34)
-    cr.line_to(-14, 0)
-    cr.line_to(-50, 34)
-    cr.stroke()
-    cr.rectangle(4, 22, 46, 14)
-    cr.fill()
-
-
-def _shape_cog(cr):
-    cr.arc(0, 0, 40, 0, 2 * math.pi)
-    cr.fill()
-    for k in range(8):
-        cr.save()
-        cr.rotate(k * math.pi / 4)
-        cr.rectangle(-9, -56, 18, 20)
-        cr.restore()
-        cr.fill()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    cr.arc(0, 0, 16, 0, 2 * math.pi)
-    cr.fill()
-
-
-def _shape_book(cr):
-    # Two pages fall away from a raised spine, with text lines that follow their slant, and the cover below.
-    slope = 0.36
-    for side in (-1, 1):
-        cr.move_to(side * 5, -42)
-        cr.line_to(side * 64, -42 + 59 * slope)
-        cr.line_to(side * 64, 38)
-        cr.line_to(side * 5, 38 - 59 * slope)
-        cr.close_path()
-        cr.fill()
-        cr.set_line_width(7)
-        cr.move_to(0, 25)
-        cr.line_to(side * 66, 25 + 66 * slope)
-        cr.stroke()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    cr.set_line_width(5)
-    for y in (-27, -14, -1, 12):
-        for side in (-1, 1):
-            cr.move_to(side * 14, y + 14 * slope)
-            cr.line_to(side * 54, y + 54 * slope)
-    cr.stroke()
-
-
 def _shape_question(cr):
     layout = PangoCairo.create_layout(cr)
     layout.set_font_description(_font("Noto Serif", 128, Pango.Weight.BOLD))
@@ -1197,120 +983,6 @@ def _shape_question(cr):
     ink, _ = layout.get_pixel_extents()
     cr.move_to(-ink.x - ink.width / 2, -ink.y - ink.height / 2)
     PangoCairo.show_layout(cr, layout)
-
-
-def _shape_message(cr):
-    # Reading a thread: one speech bubble with three lines of text in it.
-    cr.set_line_width(7)
-    cr.set_line_join(cairo.LINE_JOIN_ROUND)
-    cr.set_line_cap(cairo.LINE_CAP_ROUND)
-    _rounded_rect(cr, -52, -42, 104, 66, 17)
-    cr.stroke()
-    cr.move_to(-30, 24)
-    cr.line_to(-40, 46)
-    cr.line_to(-12, 24)
-    cr.stroke()
-    for y, w in ((-22, 64), (-8, 50), (6, 58)):
-        cr.move_to(-32, y)
-        cr.line_to(-32 + w, y)
-    cr.stroke()
-
-
-def _shape_overlook(cr):
-    # Looking at threads: a small cube, as the thinking lattice is a cube, hovers over three threads drawn as rows.
-    # The cube shows only its near edges, a hexagon with a Y inside, so it reads crisply while it holds still.
-    cr.set_line_width(5.5)
-    cr.set_line_join(cairo.LINE_JOIN_ROUND)
-    cr.set_line_cap(cairo.LINE_CAP_ROUND)
-    cx, cy, r = 0, -32, 25
-    corner = [(cx + r * math.cos(math.pi / 6 + k * math.pi / 3), cy + r * math.sin(math.pi / 6 + k * math.pi / 3))
-              for k in range(6)]
-    cr.move_to(*corner[0])
-    for p in corner[1:]:
-        cr.line_to(*p)
-    cr.close_path()
-    for k in (1, 3, 5):
-        cr.move_to(cx, cy)
-        cr.line_to(*corner[k])
-    cr.stroke()
-    cr.set_line_width(6)
-    for y, w in OVERLOOK_ROWS:
-        cr.arc(-40, y, 5.5, 0, 2 * math.pi)
-        cr.fill()
-        cr.move_to(-26, y)
-        cr.line_to(-26 + w, y)
-        cr.stroke()
-
-
-def _shape_eye(cr):
-    # An open eye: the lids, the iris as a ring, the pupil, and a glint on it.
-    cr.move_to(-66, 0)
-    cr.curve_to(-30, -50, 30, -50, 66, 0)
-    cr.curve_to(30, 50, -30, 50, -66, 0)
-    cr.close_path()
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    cr.move_to(-54, 0)
-    cr.curve_to(-24, -38, 24, -38, 54, 0)
-    cr.curve_to(24, 38, -24, 38, -54, 0)
-    cr.close_path()
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_OVER)
-    cr.arc(0, 0, 24, 0, 2 * math.pi)
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    cr.arc(0, 0, 16, 0, 2 * math.pi)
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_OVER)
-    cr.arc(0, 0, 10, 0, 2 * math.pi)
-    cr.fill()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    cr.arc(-5, -5, 3.5, 0, 2 * math.pi)
-    cr.fill()
-
-
-def _shape_film(cr):
-    # A strip of film: its outline, a row of sprocket holes along each edge, and a play mark in its frame.
-    cr.set_line_width(6)
-    cr.rectangle(-66, -42, 132, 84)
-    cr.stroke()
-    for k in range(6):
-        for y in (-32, 25):
-            cr.rectangle(-54 + k * 21, y, 7, 7)
-    cr.fill()
-    cr.move_to(-12, -17)
-    cr.line_to(18, 0)
-    cr.line_to(-12, 17)
-    cr.close_path()
-    cr.fill()
-
-
-def _shape_branch(cr):
-    # A git branch: two commits on the main line, and a branch that curves away to a third.
-    cr.set_line_width(8)
-    cr.move_to(-26, -34)
-    cr.line_to(-26, 34)
-    cr.move_to(-26, 22)
-    cr.curve_to(-26, -6, 30, 0, 30, -26)
-    cr.stroke()
-    for x, y in ((-26, -46), (-26, 46), (30, -38)):
-        cr.arc(x, y, 15, 0, 2 * math.pi)
-        cr.fill()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    for x, y in ((-26, -46), (-26, 46), (30, -38)):
-        cr.arc(x, y, 7, 0, 2 * math.pi)
-        cr.fill()
-
-
-def _shape_tiles(cr):
-    # Tiled windows: one tall window on the left and two stacked on the right, each with a title bar.
-    for x, y, w, h in ((-64, -48, 66, 96), (10, -48, 54, 44), (10, 4, 54, 44)):
-        _rounded_rect(cr, x, y, w, h, 6)
-        cr.fill()
-    cr.set_operator(cairo.OPERATOR_CLEAR)
-    for x, y, w, h in ((-58, -34, 54, 76), (16, -34, 42, 24), (16, 18, 42, 24)):
-        cr.rectangle(x, y, w, h)
-    cr.fill()
 
 
 def _shape_power(cr):
@@ -1339,55 +1011,19 @@ def _shape_hourglass(cr):
     cr.stroke()
 
 
-# The figure, exclaim, chest, sword, and pickaxe are World of Warcraft shapes, used only by WoW mode's tools.
-SHAPES = {"figure": _shape_figure, "exclaim": _shape_exclaim, "chest": _shape_chest, "sword": _shape_sword,
-          "pickaxe": _shape_pickaxe, "coins": _shape_coins, "question": _shape_question, "magnifier": _shape_magnifier, "page": _shape_page,
-          "scan": _shape_page,  # Read's flat page, for a variant without the Devs forms; Devs draws its own scan.
-          # The WoW tools' flat shapes, for a variant without the Devs forms; Devs draws its own (icons_wow2.py).
-          "figure2_a": _shape_figure, "exclaim2_a": _shape_exclaim, "chest2_a": _shape_chest,
-          "sword2_a": _shape_sword, "sword3_a": _shape_sword,
-          # The system tools' flat shapes, for a variant without the Devs forms (icons_system2.py, icons_system3.py).
-          "prompt3_b": _shape_prompt, "prompt2_c": _shape_prompt, "book2_a": _shape_book,
-          "message2_c": _shape_message, "message3_a": _shape_message,
-          "overlook3_b": _shape_overlook, "overlook3_d": _shape_overlook, "cog2_a": _shape_cog,
-          "eye2_c": _shape_eye, "branch3_a": _shape_branch, "film2_b": _shape_film, "film3_c": _shape_film,
-          "git4_a": _shape_branch, "git4_b": _shape_branch, "git4_c": _shape_branch,
-          "git4_d": _shape_branch, "git4_e": _shape_branch,  # Git round four (icons_git4.py).
-          "tiles2_a": _shape_tiles, "tiles2_c": _shape_tiles, "power2_a": _shape_power,
-          "pickaxe3_e": _shape_pickaxe, "coins2_a": _shape_coins, "coins2_c": _shape_coins,
-          "pickaxe2_a": _shape_pickaxe,
-          "prism3": _shape_magnifier,  # File search's flat shape, for a variant without the Devs forms.
-          "read7_a": _shape_page, "read7_b": _shape_page,  # Read's Tome and Spectacles: the flat page without Devs forms.
-          "quill": _shape_quill, "writing2_a": _shape_quill, "writing2_b": _shape_quill, "prompt": _shape_prompt, "cog": _shape_cog, "book": _shape_book,
-          "message": _shape_message, "overlook": _shape_overlook, "eye": _shape_eye,
-          "film": _shape_film, "branch": _shape_branch, "tiles": _shape_tiles, "power": _shape_power,
-          "hourglass": _shape_hourglass}
+SHAPES = {"question": _shape_question, "power": _shape_power, "power2_a": _shape_power, "hourglass": _shape_hourglass}
 # Every formed shape rests, alive only through its grains' own drift. These two have grains that flow along a path, as
 # the resting loop's do, because the flow is what they mean; see Scene._shape_motion.
 SHAPE_MOTION = {"hourglass", "spinner"}
 # One size system for the thinking forms: each form's scale, then its shift in x and y, so tall forms stand about
 # 110 to 116 px high, round ones about 100 px across, wide ones at most 128 px wide, and every form's foot sits 40 px
 # above the label line, as the hourglass's does. The hourglass is the standard and keeps its own size.
-FORM_FIT = {"coins": (1.3, 0, 9.7), "eye": (1.05, 0, 19.7), "prompt": (1.22, 0, 13.0), "chest": (1.2, 0, 5.9),
-            "globe": (1.16, 0, 8.0), "spinner": (1.15, 0, 8.2),
-            "message": (1.12, 0, 9.2), "film": (1.0, 0, 12.7), "magnifier": (1.1, 0, 8.9), "lattice": (1.08, 0, 7.2),
-            "tiles": (1.0, 0, 9.8), "book": (1.0, 0, 9.2), "figure": (1.0, 0, 1.5),
-            "pickaxe": (1.0, -11, 6.8), "overlook": (1.0, 0, 4.6), "cog": (0.94, 0, 5.3), "page": (1.0, 0, 1.8),
-            "exclaim": (1.0, 0, 3.8), "power": (1.0, 0, 2.2), "quill": (1.0, 7, -5.0), "branch": (1.0, 0, -1.8),
-            "sword": (0.9, 0, 1.1), "rook": (0.86, 0, 0.0)}
-# The overlook's thread rows as (y, length).
-OVERLOOK_ROWS = ((18, 74), (34, 56), (50, 66))
+FORM_FIT = {"globe": (1.16, 0, 8.0), "spinner": (1.15, 0, 8.2), "lattice": (1.08, 0, 7.2),
+            "power": (1.0, 0, 2.2), "rook": (0.86, 0, 0.0)}
 
 
 def _by_angle(points):
     return sorted(points, key=lambda p: math.atan2(p[1], p[0]))
-
-
-# The filled shapes put this share of their grains on their edges, not the usual 0.55, so they read as objects drawn
-# in outline, as the outline shapes do, and not as boxes of noise. Their cut-out lines are edges too. The chest, the
-# coins and the page cut their straight lines with DEST_OUT: cairo 1.18 paints a straight stroke on whole pixels under
-# CLEAR instead of clearing it, so those lines never showed.
-EDGE_SHARE = {"coins": 0.85, "chest": 0.85, "coins2_a": 0.85, "coins2_c": 0.85, "chest2_a": 0.85, "page": 0.85, "scan": 0.85, "read7_a": 0.85, "read7_b": 0.85, "book": 0.85, "book2_a": 0.85, "tiles": 0.85, "tiles2_a": 0.85, "tiles2_c": 0.85}
 
 
 def _mask_points(name, rng, count=GRAINS):
@@ -1408,9 +1044,15 @@ def _mask_points(name, rng, count=GRAINS):
                 (inner if solid else edge).append((x, y))
     points = []
     for _ in range(count):
-        x, y = rng.choice(edge if rng.random() < EDGE_SHARE.get(name, 0.55) or not inner else inner)
+        x, y = rng.choice(edge if rng.random() < 0.55 or not inner else inner)
         points.append((x + rng.random() - ORB / 2, y + rng.random() - ORB / 2, 0.0))
     return points
+
+
+def _uses_devs_form(name):
+    # Other variants use their own geometry where available and keep the Devs icons elsewhere.
+    return name in devs_pack.BUILDERS and (
+        PARTICLE_VARIANT == "C" or name not in (*SHAPES, "ear", "helix", "lattice", "rows"))
 
 
 def _form_points(name):
@@ -1418,9 +1060,7 @@ def _form_points(name):
     if name in _DATA_FORMS:
         return _DATA_FORMS[name]
     rng = random.Random(sum(map(ord, name)))
-    if PARTICLE_VARIANT == "C" and name in devs_pack.BUILDERS:
-        return devs_pack.BUILDERS[name](GRAINS, rng)
-    if name in devs_pack.SEND_FORMS:
+    if _uses_devs_form(name):
         return devs_pack.BUILDERS[name](GRAINS, rng)
     if name == "hourglass" and PARTICLE_VARIANT == "C":
         # Variant C: lathed 3D hourglass with circular caps, curved glass ribs, waist ring, 3D sand cones, and trickle.
@@ -1664,16 +1304,6 @@ def _form_points(name):
             a = rng.uniform(0, 2 * math.pi)
             points.append((44 * math.cos(lat) * math.cos(a), 44 * math.sin(lat), 44 * math.cos(lat) * math.sin(a)))
         return _by_angle(points)
-    # The waveform listening forms. Each entry starts with the grain's silent x and y, for _by_angle.
-    if name == "halo":
-        # A slim ring of dust. Every fourth grain belongs to a fainter echo ring just inside it (exact pre-engine form).
-        points = []
-        for n in range(GRAINS):
-            a = 2 * math.pi * (n + rng.random()) / GRAINS
-            echo = n % 4 == 0
-            off = -7 + rng.gauss(0, 0.9) if echo else max(-3.0, min(3.0, rng.gauss(0, 1.1)))
-            points.append((40 * math.cos(a), 40 * math.sin(a), a, echo, off))
-        return _by_angle(points)
     if name == "helix":
         # Two strands twisted around a horizontal axis, and rungs between them.
         # In Variant C, strands have 3D braided tube cross-sections and 18 crisp 3D base-pair rungs.
@@ -1704,52 +1334,12 @@ def _form_points(name):
             y = (v if v is not None else 1) * radius * math.sin(7.8 * u + turn)
             points.append((74 * u, y, u, turn, v, off, radius, swell, lag))
         return _by_angle(points)
-    if name == "ridges":
-        # Seven ridgelines, front (j = 0, lowest) to back. Lines further back are shorter and hold fewer grains.
-        persp = [1 - 0.075 * j for j in range(7)]
-        counts = [round(GRAINS * p / sum(persp)) for p in persp]
-        counts[0] += GRAINS - sum(counts)
-        points = []
-        for j, (p, count) in enumerate(zip(persp, counts)):
-            for k in range(count):
-                xn = -1 + 2 * (k + rng.random()) / count
-                ends = 1 - xn * xn
-                # A soft hump for any sound, and a sharper peak with shoulders that only loud sound raises.
-                hump = math.exp(-(xn / 0.42) ** 2) * ends
-                peak = (math.exp(-(xn / 0.15) ** 2) + 0.45 * math.exp(-((abs(xn) - 0.42) / 0.12) ** 2)) * ends
-                ripples = (math.sin(7.5 * xn + 1.9 * j) * ends, math.sin(13 * xn - 0.7 * j) * ends)
-                points.append((72 * p * xn, 30 - 11 * j, j, hump, peak, *ripples, rng.gauss(0, 0.35)))
-        return _by_angle(points)
-    if name == "burst":
-        # A seed head: a dense core, and 28 fine spokes of 17 grains, each ending in a small tuft.
-        spokes, per = 28, 17
-        core = GRAINS - spokes * per
-        points = []
-        for n in range(GRAINS):
-            if n < core:
-                r, a = abs(rng.gauss(0, 4.5)), rng.uniform(0, 2 * math.pi)
-                points.append((r * math.cos(a), r * math.sin(a), None, a, r, 0.0, 0.0, 0, 0.0, 0.0))
-                continue
-            s, k = divmod(n - core, per)
-            a = -math.pi / 2 + 2 * math.pi * s / spokes + rng.uniform(-0.03, 0.03)
-            # Partner spokes, mirrored about the vertical, hear the same band of the spectrum.
-            band = min(s, spokes - s)
-            weight = 0.55 + 0.45 * abs(math.sin(band * 12.9898 + 4.1))
-            u, side = (0.28 + 0.72 * (k + 0.5) / 14, 0.0) if k < 14 else (1 + rng.uniform(0, 0.08),
-                                                                          rng.uniform(-1.8, 1.8))
-            # The whole spoke stretches as one, so its grains stay evenly spaced along it.
-            points.append((20 * u * math.cos(a), 20 * u * math.sin(a), s, a, u, side, weight,
-                           int(band / (spokes / 2) * 7), 5 + 4 * (s * 0.618 % 1), s * 2.4))
-        return _by_angle(points)
     raise KeyError(name)
 
 
 _FORMS = {}
 _DATA_FORMS = {}  # A user dust pack's own forms, "pack:<pack>/<icon>": [(x, y, z), ...] (see Scene.use_pack_forms).
 DATA_SWAY = 0.3  # The most a pack's own form turns either way, in radians.
-
-
-_FORMS_3D_C = frozenset(devs_pack.BUILDERS.keys())
 
 
 def _form(name):
@@ -5962,11 +5552,6 @@ class Scene:
         self.cohesion = 1.0
         self.loosen = 0.0
         self.helix_fade = 0.0  # How far the grains have reached the helix, so its strands come and go with them.
-        self.ripple_env, self.ripple_at = 0.0, now  # The ripples ring's voice envelope and when it last moved.
-        self.ring_turn = 0.0  # How far the ripples ring's rim has turned, in radians.
-        # Its ripple slots as [start, loudness, life, turn], how near the next ripple is, and the last one's turn.
-        self.ripples = [[-math.inf, 0.0, 1.0, 1.0] for _ in range(devs_pack.RIPPLE_SLOTS)]
-        self.ripple_due, self.ripple_spin = 1.0, 1.0
         self.form, self.prev, self.form_at = "cloud", "cloud", -math.inf
         self.prev_at = -math.inf  # When the form before this one began, so it holds as it was showing (see _move).
         self.form_start = None  # (icon, its grains' places at the change): where they wait (see _start_places).
@@ -7292,7 +6877,7 @@ class Scene:
         if name in ("render", "render_old"):
             return self._render_targets(self.render_form if name == "render" else self.render_old, now)
         points = _form(name)
-        if PARTICLE_VARIANT == "C" and name in devs_pack.BUILDERS:
+        if _uses_devs_form(name):
             out = devs_pack.eval_targets(name, points, self, now)
             if out is not None:
                 tx, ty, tb, tz = out
@@ -7300,8 +6885,8 @@ class Scene:
                 return tx, ty, tb
         if name == "frame":
             return self._frame_targets(points, now)
-        if name in LISTEN_FORMS and name != "ear":
-            return self._wave_targets(name, points, now)
+        if name == "helix":
+            return self._wave_targets(points, now)
         if name == "loop":
             tx, ty, tb = [0.0] * GRAINS, [0.0] * GRAINS, [0.0] * GRAINS
             flow = now * 2 * math.pi / LOOP_PERIOD
@@ -7532,133 +7117,25 @@ class Scene:
             tb[i] = arrive + (1 - arrive) * ease(u, 0.0, 0.15) * (1 - ease(u, 0.8, 1.0)) * 1.2
         return tx, ty, tb
 
-    def _wave_targets(self, name, points, now):
-        """The waveform listening forms. heard[0] is the voice now; the mean of heard is the voice held over
-        the last half second, so a short burst and a sustained phrase look different."""
+    def _wave_targets(self, points, now):
+        """The baseline helix swells with the voice over the last half second."""
         heard = self.heard
         held = sum(heard) / len(heard)
-        breath = math.sin(now * 2 * math.pi / 5.5)
-        sin, cos, pi = math.sin, math.cos, math.pi
+        sin, cos = math.sin, math.cos
         tx, ty, tb = [0.0] * GRAINS, [0.0] * GRAINS, [1.0] * GRAINS
-        if name == "halo":
-            # The waveform bent into a ring: the voice pushes the radius out and in, mirrored left and right,
-            # strongest at the top and bottom. The echo ring answers a moment later (exact pre-engine motion).
-            spin = now * 0.12
-            radius = 40 + 1.5 * breath + 7 * held
-            p1, p2 = now * 3.0, now * 4.7
-            # A slow three-lobed sway, sin(3 th - now / 2), from the grain's own sine and cosine.
-            sway_s, sway_c = 1.3 * cos(now * 0.5), 1.3 * sin(now * 0.5)
-            for i, (_, _, a, echo, off) in enumerate(points):
-                th = a + spin
-                c, s = cos(th), sin(th)
-                m = abs((th - pi / 2) % (2 * pi) - pi)  # 0 at the top, pi at the bottom, on either side
-                lv = heard[6] if echo else heard[0]
-                # A fine waveform, about 24 crests a side, so a loud syllable throws out a crown of spikes.
-                # In silence a faint trace of it stays, so the ring reads as a waveform at rest.
-                wave = 0.7 * sin(24 * m + p1) + 0.3 * sin(37 * m - p2)
-                d = 30 * (lv + 0.06) * (0.3 + 0.7 * s * s) * wave
-                if d < 0:
-                    d *= 0.4
-                r = (radius + off * (1 + 0.5 * lv) + d + sway_s * (3 * s - 4 * s * s * s)
-                     - sway_c * (4 * c * c * c - 3 * c))
-                tx[i], ty[i] = r * c, r * s
-                tb[i] = (0.5 if echo else 1.0) + 0.03 * abs(d)
-        elif name == "helix":
-            if PARTICLE_VARIANT == "C":
-                # Variant C: true 3D rotating double helix with braided strand tubes, visible base-pair rungs, and perspective.
-                twist, spin = 0.105 * (1 + 0.35 * held), now * 1.1
-                yaw = 0.26 + 0.32 * sin(now * 0.35)
-                pitch = 0.24
-                cy_r, sy_r = cos(yaw), sin(yaw)
-                cp_r, sp_r = cos(pitch), sin(pitch)
-                tz = [0.0] * GRAINS
-                for i, (x, _, u, turn, v, off, radius, swell, lag) in enumerate(points):
-                    lv = heard[lag]
-                    r = radius * (1 + swell * lv)
-                    ph = twist * x + spin + turn
-                    s, c = sin(ph), cos(ph)
-                    if v is None:
-                        oy, oz = off
-                        px = x
-                        py = r * s + oy
-                        pz = r * c + oz
-                        rung_scale = 1.0
-                    else:
-                        px = x
-                        py = v * r * s
-                        pz = v * r * c
-                        # Keep base-pair rungs clearly visible even in silence, brightening with voice.
-                        rung_scale = 0.68 + 0.32 * lv
-                    x1 = px * cy_r + pz * sy_r
-                    z1 = pz * cy_r - px * sy_r
-                    y2 = py * cp_r - z1 * sp_r
-                    z2 = py * sp_r + z1 * cp_r
-                    persp = 1.0 / (1.0 - z2 / 320.0)
-                    tx[i], ty[i] = x1 * persp, HELIX_DROP + y2 * persp
-                    zn = max(-1.0, min(1.0, z2 / 48.0))
-                    d_norm = 0.5 + 0.5 * zn
-                    tb[i] = rung_scale * (0.34 + 0.98 * (d_norm ** 1.12))
-                    tz[i] = zn
-                self._target_z = tz
-                return tx, ty, tb
-            # A slender turning double helix. The voice swells its middle and tightens the twist a little;
-            # each swell spreads from the middle to the tapered ends.
-            twist, spin = 0.105 * (1 + 0.35 * held), now * 1.1
-            for i, (x, _, u, turn, v, off, radius, swell, lag) in enumerate(points):
-                lv = heard[lag]
-                r = radius * (1 + swell * lv)
-                ph = twist * x + spin + turn
-                s, c = sin(ph), cos(ph)
-                tx[i] = x
-                if v is None:
-                    ty[i], tb[i] = HELIX_DROP + r * s + off, max(PALETTE["depth_floor"], 0.7 + 0.45 * c)
-                else:
-                    ty[i], tb[i] = HELIX_DROP + v * r * s, 0.3 + 0.18 * v * c + 0.6 * lv
-        elif name == "ridges":
-            # Each line further back shows the voice from a moment earlier, so speech moves back into depth.
-            lv = [heard[4 * j] for j in range(7)]
-            height = [44 * (1 - 0.075 * j) for j in range(7)]
-            calm = [(1.3 * sin(now * (0.55 + 0.07 * j) + 2.3 * j), 0.8 * sin(now * (0.9 + 0.05 * j) + 1.1 * j))
-                    for j in range(7)]
-            mound = 3 + 0.8 * breath
-            top = [[99.0] * 40 for _ in range(7)]
-            for i, (x, base, j, hump, peak, r1, r2, off) in enumerate(points):
-                level = lv[j]
-                rise = height[j] * (level * 0.55 * hump + level * level * 0.6 * peak) + mound * hump
-                a, b = calm[j]
-                y = base - rise - a * r1 - b * r2 + off
-                tx[i], ty[i] = x, y
-                tb[i] = (1 - 0.09 * j) * (1 + 0.04 * rise)
-                k = min(39, max(0, int((x + 80) / 4)))
-                if y < top[j][k]:
-                    top[j][k] = y
-            # A raised line hides the lines behind it, like a ridge in front of a valley: horizon[j] is the
-            # highest point of every nearer line, in 4 px columns.
-            horizon = [top[0]]
-            for j in range(1, 6):
-                horizon.append([min(a, b) for a, b in zip(horizon[-1], top[j])])
-            horizon.insert(0, None)
-            for i, p in enumerate(points):
-                j = p[2]
-                if j and ty[i] > horizon[j][min(39, max(0, int((tx[i] + 80) / 4)))] - 1:
-                    tb[i] *= 0.15
-        elif name == "burst":
-            # A seed head. The voice lengthens every spoke, each by its own band, so a loud syllable opens it
-            # like a bloom and it settles back.
-            spin = now * 0.09
-            length = 20 + 2 * breath + 5 * held
-            core = 1 + 0.3 * heard[0]
-            for i, (_, _, s, a, u, side, weight, lag, f, ph) in enumerate(points):
-                if s is None:
-                    th, r = a + spin * 1.7, u * core + 0.6 * sin(now * 1.3 + a * 3)
-                    tx[i], ty[i], tb[i] = r * cos(th), r * sin(th), 1.25
-                    continue
-                th = a + spin
-                ln = length + 48 * heard[lag] * weight * (0.78 + 0.22 * sin(now * f + ph))
-                c, sn = cos(th), sin(th)
-                r = u * ln
-                tx[i], ty[i] = r * c - side * sn, r * sn + side * c
-                tb[i] = (1.15 if side else 0.55 + 0.35 * u) * (1 + 0.012 * (ln - 20))
+        # A slender turning double helix. The voice swells its middle and tightens the twist a little;
+        # each swell spreads from the middle to the tapered ends.
+        twist, spin = 0.105 * (1 + 0.35 * held), now * 1.1
+        for i, (x, _, u, turn, v, off, radius, swell, lag) in enumerate(points):
+            lv = heard[lag]
+            r = radius * (1 + swell * lv)
+            ph = twist * x + spin + turn
+            s, c = sin(ph), cos(ph)
+            tx[i] = x
+            if v is None:
+                ty[i], tb[i] = HELIX_DROP + r * s + off, max(PALETTE["depth_floor"], 0.7 + 0.45 * c)
+            else:
+                ty[i], tb[i] = HELIX_DROP + v * r * s, 0.3 + 0.18 * v * c + 0.6 * lv
         return tx, ty, tb
 
     def _frame_targets(self, points, now):
@@ -12953,9 +12430,11 @@ class Overlay(Gtk.Application):
         else:
             GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP, self._on_stdin)
             self._rail_serve()
-        # Building every form up front (about 150 ms, most of it the send forms) keeps a first-time form from stalling
-        # a frame.
-        for name in [*SHAPES, *SPIN, "cloud", "sink", "rows", FORM_FOR_STATE["listening"], *devs_pack.SEND_FORMS]:
+        # Build the active icons before their first frame, including those without a flat silhouette.
+        activities = {name for value in ACTIVITY_FORMS.values()
+                      for name in (value if isinstance(value, tuple) else (value,))}
+        for name in [*SHAPES, *SPIN, "cloud", "sink", "rows", FORM_FOR_STATE["listening"],
+                     *devs_pack.SEND_FORMS, *devs_pack.THINK_OTHERS, *activities]:
             _form(name)
         self._timer = GLib.timeout_add(TICK_MS, self._tick)
         self.hold()
@@ -20553,7 +20032,7 @@ def _check_render():
     for tool, name in (("Grep", "prism3"), ("Glob", "prism3"), ("find", "prism3"), ("waypoint", "prism")):
         seeker = _simulate(_thinking_on(tool), 3.0, lift=0)[0]
         assert seeker.form == name and devs_pack.eval_targets(name, _form(name), seeker, 3.0) is not None, tool
-    assert "prism" not in devs_pack.THINK_OTHERS
+    assert devs_pack.THINK_OTHERS == ("lattice", "astrolabe", "spinner2_a")
     flip = pack_player.FlipbookPresence({"icons": {}, "states": {"thinking": {"rook": "rook"}}})
     flip.set_state("find", 0.0)
     assert flip.state == "thinking"
@@ -20585,67 +20064,11 @@ def _check_render():
         shown.append(seeker.form)
     assert set(shown) == set(coins), shown
 
-    # Devs listening shows only the helix (the owner, 2026-11-25). The ripples ring stays built as the halo style.
+    # Devs uses the helix unless the owner selects the orb.
     cycle = devs_pack.STATES["listening"]["cycle"]
     assert [devs_pack.ICONS[n].get("form", n) for n in cycle] == ["helix"], cycle
-    assert devs_pack.BUILDERS["halo"] is devs_pack.build_listen_ripples and LISTEN_STYLES["halo"] == "halo"
-    # In silence every ripple grain waits dark on the ring, and the core rests as a dim dot at the centre. At full
-    # voice ripples light inside and the core grows brighter.
-    saved_listen = FORM_FOR_STATE["listening"]
-    FORM_FOR_STATE["listening"] = "halo"
-    core_ids = [i for i, p in enumerate(_form("halo")) if p[2] == -1]
-    rest_core = 0.0
-    try:
-        for mic, lit_inside in ((lambda t: 0.002, 0), (lambda t: 1.0 if t > 1.0 else 0.002, 80)):
-            sc_c, t_c = _simulate(LISTEN, 2.0, mic, lift=0)
-            assert sc_c.form == "halo", sc_c.form
-            tx, ty, tb, _ = devs_pack.eval_targets("halo", _form("halo"), sc_c, t_c)
-            r = [math.hypot(x, y) for x, y in zip(tx, ty)]
-            inside = sum(1 for d, b in zip(r, tb) if d < 30 and b > 0.05)
-            core = sum(1 for d, b in zip(r, tb) if d < 1.5 * devs_pack.CORE_R and b > 0.05)
-            core_tb = sum(tb[i] for i in core_ids) / len(core_ids)
-            if lit_inside:
-                assert inside >= lit_inside and core >= 20, f"level 1 lit {inside} grains inside, {core} at the core"
-                assert core_tb > 2.5 * rest_core, f"the core glows {core_tb:.2f} at level 1, {rest_core:.2f} at rest"
-            else:
-                rest_core = core_tb
-                assert all(0.3 < tb[i] < 0.5 and r[i] < devs_pack.CORE_R for i in core_ids), "the resting core is off"
-                assert inside == len(core_ids), f"{inside - len(core_ids)} grains lit inside the ring in silence"
-                assert all(abs(d - devs_pack.HALO_RING) < 2.6 for i, d in enumerate(r) if i not in core_ids), \
-                    "a quiet grain left the ring"
-                # The rim turns in silence: its grains' mean angle advances over 1 s of quiet steps, and still no
-                # grain lights inside the ring.
-                rim = [i for i, p in enumerate(_form("halo")) if p[2] is None]
-                sc_n, t_n = _simulate(LISTEN, 3.0, mic, lift=0)
-                tx_n, ty_n, tb_n, _ = devs_pack.eval_targets("halo", _form("halo"), sc_n, t_n)
-                turned = sum((math.atan2(ty_n[i], tx_n[i]) - math.atan2(ty[i], tx[i]) + math.pi) % (2 * math.pi)
-                             - math.pi for i in rim) / len(rim)
-                assert 0.15 < turned < 0.4, f"the quiet rim turned {turned:.3f} rad in 1 s"
-                lit = sum(1 for x, y, b in zip(tx_n, ty_n, tb_n) if math.hypot(x, y) < 30 and b > 0.05)
-                assert lit == len(core_ids), f"{lit - len(core_ids)} grains lit inside the turning ring in silence"
-        # The ripples clear, and the core eases back to rest, as fast at 120 Hz as at 60 Hz, because they run on the
-        # real dt. Through the whole run, no grain's place lies beyond the rim's own spread.
-        inner = [i for i, p in enumerate(_form("halo")) if p[2] is not None and p[2] >= 0]
-        cleared = []
-        for hz in (60, 120):
-            sc_c, t_c, far = Scene(0.0), 0.0, 0.0
-            sc_c.handle({"state": "listening"}, 0.0)
-            while t_c < 5.0:
-                if t_c < 3.0:
-                    sc_c.handle({"level": 1.0 if t_c > 1.0 else 0.002}, t_c)
-                sc_c.step(t_c)
-                if t_c >= 1.0:
-                    tx, ty, tb, _ = devs_pack.eval_targets("halo", _form("halo"), sc_c, t_c)
-                    far = max(far, max(map(math.hypot, tx, ty)))
-                    if (t_c >= 3.0 and all(tb[i] <= 0.01 for i in inner)
-                            and all(tb[i] <= 0.46 for i in core_ids)):
-                        break
-                t_c += 1 / hz
-            assert far < devs_pack.HALO_RING + 2.0, f"a grain's place lay {far:.2f} px out at {hz} Hz"
-            cleared.append(t_c - 3.0)
-        assert abs(cleared[0] - cleared[1]) <= 1 / 60 and 0.3 < cleared[0] < 0.8, f"ripples cleared in {cleared} s"
-    finally:
-        FORM_FOR_STATE["listening"] = saved_listen
+    assert devs_pack.ICONS["listen"]["form"] == LISTEN_STYLES["helix"]
+    assert LISTEN_FORMS <= devs_pack.BUILDERS.keys()
 
     web = {"diagram": {"title": "Web", "graph": "browser > dns:globe > server* > page"}}
     scene.handle({"state": "thinking"}, 0.0)
@@ -21141,7 +20564,7 @@ def _check_render():
         s_nv_d.step(0.95)
         assert not s_nv_d.flipbook.changing(0.95)
         # Search state: WebSearch & WebFetch -> Nova 'search' (Devs 'globe'); find -> Nova 'find' (Devs 'prism3');
-        # write (Edit/Write/NotebookEdit) -> Nova 'quill' (Devs 'quill'); missing state falls back to thinking.
+        # write (Edit/Write/NotebookEdit) -> Nova 'quill'; missing state falls back to thinking.
         s_nv_d.handle({"state": "thinking", "activity": "Grep"}, 0.96)
         s_nv_d.step(0.97)
         assert pack_player.map_overlay_state(s_nv_d) == "find" and s_nv_d.flipbook.cur["name"] == "find"

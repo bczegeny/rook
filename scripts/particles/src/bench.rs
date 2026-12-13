@@ -54,7 +54,7 @@ pub fn run(scale: u32, capture: Option<&Path>) {
         ("rook", false, false),
         ("helix", false, false),
         ("sphere", false, false),
-        ("tesseract", false, false),
+        ("spinner2_a", false, false),
         ("writing2_b", false, false),
         ("diagram", false, false),
         ("paper", true, true),

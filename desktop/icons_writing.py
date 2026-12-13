@@ -1,6 +1,4 @@
-"""Writing icons, round two: four Devs concepts for writing or editing a file (Edit, Write, NotebookEdit), writing2_a
-to writing2_d, for the owner to pick from. Today's form is devs_pack's quill, and ACTIVITY_FORMS still maps the three
-tools to it, so none of these shows live.
+"""Devs icons for writing and editing files.
 
 - A, Nib: a fountain pen writes three lines of words onto a blank page, the ink settling out of its nib. With the
   page full, the words lift off as dust and the pen goes back to the top.
@@ -8,8 +6,6 @@ tools to it, so none of these shows live.
   new one in its place. Then it moves on to another word.
 - C, Pencil: a pencil writes a line under a line of words, turns over, rubs a word out with its eraser, turns
   back and writes it again. Then the new line lifts away as dust and the pencil writes it once more.
-- D, Flourish: a feather quill signs a flourish in the air: a tall loop and a run of waves. The gold ink stays, then
-  lifts away as dust from its first stroke on, while the quill goes back to sign again.
 
 They are icons_wow2 sketches: gold dust on lit 3D solids, the send morph in from the resting loop, and motion that
 comes from the object itself. No sketch has a glowing bead, a roving point or anything under it. Grains on a face
@@ -489,142 +485,11 @@ def _writing2_c():
 
 
 # ---------------------------------------------------------------------------
-# D: Flourish. A feather quill signs in the air.
-# ---------------------------------------------------------------------------
-
-FL_KNOTS = ((-50.0, 14.0), (-36.0, 4.0), (-24.0, -14.0), (-20.0, -28.0), (-27.0, -30.0), (-31.0, -20.0),
-            (-27.0, -2.0), (-20.0, 12.0), (-12.0, 14.0), (-4.0, 4.0), (2.0, -4.0), (9.0, 4.0), (15.0, 12.0),
-            (22.0, 4.0), (28.0, -4.0), (35.0, 4.0), (41.0, 12.0), (49.0, 6.0), (56.0, -8.0))  # A tall loop, waves, a flick.
-FL_V, FL_REST, FL_BACK, FL_LIFT = 55.0, 0.4, 1.3, 0.8  # Pen speed; rest when signed; back to the start; ink lift.
-FL_QUILL = 52.0  # The quill's length.
-
-
-def _flourish_path(per=24):
-    """The flourish through FL_KNOTS (a Catmull-Rom curve), and each point's distance along it."""
-    k = (FL_KNOTS[0], *FL_KNOTS, FL_KNOTS[-1])
-    raw = []
-    for i in range(1, len(k) - 2):
-        p0, p1, p2, p3 = k[i - 1], k[i], k[i + 1], k[i + 2]
-        for j in range(per):
-            t = j / per
-            raw.append(tuple(0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t * t
-                                    + (-a + 3 * b - 3 * c + d) * t ** 3) for a, b, c, d in zip(p0, p1, p2, p3)))
-    raw.append(FL_KNOTS[-1])
-    ss = [0.0]
-    for p, q in zip(raw, raw[1:]):
-        ss.append(ss[-1] + math.dist(p, q))
-    return raw, ss
-
-
-def _quill(rng, n):
-    """A feather quill, its cut point at the origin and its shaft up along -y with a slight curve: a bare calamus, a
-    rachis, and barbs that sweep up off both sides, the left vane wider. The vane curls a little toward the viewer."""
-    pts = []
-
-    def shaft(s):
-        return 2.0 * s * s, -FL_QUILL * s
-
-    n_shaft = round(n * 0.22)
-    for k in range(n_shaft):
-        s = 0.04 + 0.96 * (k + rng.random()) / n_shaft
-        x, y = shaft(s)
-        side = 0.7 if s < 0.3 else 0.4
-        pts.append((x + side * (1 if k % 2 else -1), y, 0.0, 0.0, 0.0, 1.0, 1.0, s))
-    per = []
-    for side, width, count in ((-1, 8.5, 14), (1, 5.0, 14)):
-        for j in range(count):
-            s = 0.3 + 0.68 * (j + 0.5) / count
-            per.append((side, s, width * sin(math.pi * min(1.0, (s - 0.28) / 0.72)) ** 0.55))
-    left = n - n_shaft
-    total = sum(w for _, _, w in per)
-    for i, (side, s, w) in enumerate(per):
-        c = min(left, round((n - n_shaft) * w / total) if i < len(per) - 1 else left)
-        left -= c
-        x0, y0 = shaft(s)
-        for k in range(c):
-            f = (k + 0.6 + rng.uniform(-0.2, 0.2)) / (c + 0.4)
-            pts.append((x0 + side * w * f, y0 - 0.1 * FL_QUILL * f, 1.6 * f * f, *_unit((side * -0.3 * f, 0.15, 1.0)),
-                        0.55 + 0.2 * (1.0 - f), s))
-    return pts
-
-
-def _writing2_d():
-    """Flourish: the quill signs a tall loop and a run of waves in the air, ending in a flick, and the gold ink
-    stays where its point passed. Signed, it rests a beat. The ink lifts away as dust from its first stroke on, while
-    the quill glides back to the start to sign again."""
-    arrive = (0.0, 0.3)  # The ink (unseen), the quill.
-    lock = _lock(arrive)
-    start = lock + 0.1
-    path, ss = _flourish_path()
-    length = ss[-1]
-    sign = length / FL_V
-    back = sign + FL_REST
-    period = back + FL_BACK + 0.3
-    R = _aim(_unit((0.5, -0.78, 0.38)))  # The feather leans up and right, as a quill is held.
-
-    def at(s):
-        """The flourish's point s units along it."""
-        s = min(length, max(0.0, s))
-        lo, hi = 0, len(ss) - 1
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            lo, hi = (mid, hi) if ss[mid] <= s else (lo, mid)
-        f = (s - ss[lo]) / ((ss[hi] - ss[lo]) or 1.0)
-        return path[lo][0] + (path[hi][0] - path[lo][0]) * f, path[lo][1] + (path[hi][1] - path[lo][1]) * f
-
-    def tip_at(c):
-        if c < 0.0:
-            return (*path[0], 4.0)
-        if c < sign:
-            return (*at(FL_V * c), 0.0)
-        (x1, y1), (x0, y0) = path[-1], path[0]
-        lift = 3.0 * _smooth((c - sign) / 0.3)
-        f = _smooth((c - back) / FL_BACK)
-        return (x1 + (x0 - x1) * f, y1 + (y0 - y1) * f - 8.0 * sin(math.pi * f),
-                lift + (4.0 - lift) * f + 8.0 * sin(math.pi * f))
-
-    def parts(rng):
-        ink, n = [], 410
-        for k in range(n):
-            s = length * (k + 0.5 + rng.uniform(-0.3, 0.3)) / n
-            x, y = at(s)
-            ink.append((x + rng.gauss(0, 0.45), y + rng.gauss(0, 0.45), rng.gauss(0, 0.4), 0.0, 0.0, 0.0, 1.05,
-                        s / length))
-        return [ink, _quill(rng, 640 - n)]
-
-    def frame(T):
-        c = _cycle(T, start, period)
-        x, y, z = tip_at(c)
-        rock = 0.04 * sin(TAU * c / 1.7) if 0.0 <= c < sign else 0.0
-        quill = _pose(_mm(_rz(rock), R), O3, (x, y - 10.0 * (1.0 - _al(T, arrive[1])), z))
-        seen = c - LAG
-
-        def ink(rec):
-            g = rec[3]
-            if c < 0.0:
-                return (*g[:6], 0.0)
-            w = g[7] * sign
-            off = back + 0.9 * g[7] + 0.2 * rec[2]
-            if seen < w or c >= off + FL_LIFT:
-                return (*g[:6], 0.0)
-            if c >= off:
-                u = _smooth((c - off) / FL_LIFT)
-                return (g[0] + 3.0 * (rec[2] - 0.5) * u, g[1] - (8.0 + 5.0 * rec[2]) * u, g[2] + 6.0 * u,
-                        0.0, 0.0, 0.0, (1.0 - u) ** 2)
-            k = _smooth((seen - w) / 0.1)
-            return g[0], g[1], g[2] + 1.5 * (1.0 - k), 0.0, 0.0, 0.0, k
-
-        return _view(-0.12 + _sway(T, 0.04), -0.08), (ink, quill), None
-    return _Sketch("Flourish", arrive, parts, frame)
-
-
-# ---------------------------------------------------------------------------
 # The registry, in devs_pack's contract, through icons_wow2's machinery (its build, evaluation and fit).
 # ---------------------------------------------------------------------------
 
-SKETCHES = {"writing2_a": _writing2_a, "writing2_b": _writing2_b, "writing2_c": _writing2_c,
-            "writing2_d": _writing2_d}
-SPANS = {"writing2_a": 8.0, "writing2_b": 17.0, "writing2_c": 8.0, "writing2_d": 8.0}  # A full turn of each.
+SKETCHES = {"writing2_a": _writing2_a, "writing2_b": _writing2_b, "writing2_c": _writing2_c}
+SPANS = {"writing2_a": 8.0, "writing2_b": 17.0, "writing2_c": 8.0}  # A full turn of each.
 
 
 def _fit(name):

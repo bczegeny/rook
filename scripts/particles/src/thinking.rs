@@ -1,7 +1,7 @@
 use std::{f32::consts::TAU, sync::OnceLock};
 
 /// Alternate the rook with each of the forms that follow it.
-pub const THINK: &[&str] = &["rook", "lattice", "astrolabe", "tesseract"];
+pub const THINK: &[&str] = &["rook", "lattice", "astrolabe", "spinner2_a"];
 
 const GRAINS: usize = 640;
 type Seed = [f32; 8];
@@ -17,30 +17,11 @@ pub const FORMS: &[&str] = &[
     "rows",
     "hourglass",
     "aperture",
-    "quill",
-    "scan",
     "spinner",
     "cloud",
     "question",
     "sink",
     "power",
-    "figure",
-    "exclaim",
-    "chest",
-    "sword",
-    "pickaxe",
-    "coins",
-    "magnifier",
-    "page",
-    "prompt",
-    "cog",
-    "book",
-    "message",
-    "overlook",
-    "eye",
-    "film",
-    "branch",
-    "tiles",
 ];
 
 fn seeds() -> &'static [Seed] {
@@ -99,8 +80,6 @@ pub fn targets(name: &str, now: f32, age: f32, out: &mut [[f32; 4]]) -> bool {
         "rows" => rows(points, out, now, age),
         "hourglass" => hourglass(points, out, age),
         "aperture" => aperture(points, out, now),
-        "quill" => quill(points, out, now, age),
-        "scan" => scan(points, out, now, age),
         "spinner" => {
             let head = age * 1.25;
             evaluate(points, out, |[phase, side, ..]| {
@@ -329,91 +308,5 @@ fn aperture(points: &[Seed], out: &mut [[f32; 4]], now: f32) {
             }
         };
         view.target(p, 300., 44., boost)
-    });
-}
-
-fn quill(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
-    const LIFE: f32 = 3.2;
-    const SHOWN: f32 = LIFE * 0.86;
-    const TIP: [f32; 2] = [-6., 47.];
-    const HEIGHTS: [f32; 8] = [17., 9., 21., 11., 15., 8., 19., 12.];
-    let stroke = |time: f32| {
-        let u = 5.2 * time;
-        let u = u - 0.55 * u.sin();
-        let (s, c) = u.sin_cos();
-        let lift = -HEIGHTS[(u / TAU) as usize % HEIGHTS.len()] * (1. - c) * 0.5;
-        [8. * s - 0.35 * lift, lift]
-    };
-    let [ox, oy] = stroke(age);
-    let arrive = (1. - age).max(0.);
-    let view = View::new(0.22 * (now * 0.5).sin(), 0.10);
-    let (roll_s, roll_c) = (0.25 * (now * 0.5 * 0.8 + 1.).sin()).sin_cos();
-    let (lean_s, lean_c) = 34_f32.to_radians().sin_cos();
-    evaluate(points, out, |[a, b, c, kind, ..]| {
-        let (p, boost) = if kind == 3. {
-            let ink_age = (a + age / LIFE).fract() * LIFE;
-            let written = age - ink_age;
-            if ink_age >= SHOWN || written < 0. {
-                ([TIP[0] + ox + 2. * b, TIP[1] + oy + b, 0.], 0.25 * arrive)
-            } else {
-                let [x, y] = stroke(written);
-                let fade = ((SHOWN - ink_age) / 0.7).min(1.);
-                (
-                    [TIP[0] + x - 26. * ink_age + 0.3 * b, TIP[1] + y + b, 0.],
-                    (1. + 0.55 * (-ink_age / 0.25).exp()) * fade,
-                )
-            }
-        } else {
-            let u = a * roll_c - c * roll_s;
-            let z = a * roll_s + c * roll_c;
-            (
-                [
-                    TIP[0] + ox + u * lean_c + b * lean_s,
-                    TIP[1] + oy + u * lean_s - b * lean_c,
-                    z,
-                ],
-                [1.1, 1.5, 0.95][kind as usize],
-            )
-        };
-        view.target(p, 320., 30., boost)
-    });
-}
-
-fn scan(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
-    const PERIOD: f32 = 3.;
-    const SWEEP: f32 = 2.4;
-    const TOP: f32 = -44.;
-    const SPAN: f32 = 88.;
-    const RADIUS: f32 = 40.;
-    let phase = age % PERIOD;
-    let view = View::new(-0.35 + 0.30 * (TAU * now / (2. * PERIOD)).sin(), -0.30);
-    let (s, c) = 0.12_f32.sin_cos();
-    let bead = if phase <= SWEEP + 0.25 {
-        TOP + SPAN * (phase / SWEEP).min(1.)
-    } else {
-        TOP
-    };
-    let scan = bead - RADIUS * (s - c * view.sp / view.cp);
-    let ring = smooth(phase / 0.3) * smooth((SWEEP + 0.25 - phase) / 0.25);
-    let settle = smooth((phase - SWEEP) / 0.7);
-    evaluate(points, out, |[kind, a, b, ..]| {
-        let (p, boost) = match kind as u8 {
-            1 => {
-                let y = -36. + 12. * b;
-                let elapsed = phase - SWEEP * (y - TOP) / SPAN;
-                let lit = if elapsed < 0. {
-                    0.5
-                } else {
-                    1.15 + 1.1 * (-elapsed / 0.22).exp()
-                };
-                ([a, y, 0.], lit + (0.5 - lit) * settle)
-            }
-            2 => ([a, scan + b * s, b * c], 0.95 * ring),
-            _ => (
-                [a, scan + RADIUS * s + b, RADIUS * c],
-                (2.7 - 0.2 * (a * a + b * b)) * ring,
-            ),
-        };
-        view.target(p, 320., 44., boost)
     });
 }
