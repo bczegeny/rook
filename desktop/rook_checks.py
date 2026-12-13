@@ -16811,16 +16811,31 @@ def check_media():
     pactl_state = scratch / "pactl-state.json"
     pactl_fault = scratch / "pactl-fault.json"
     pactl_log = scratch / "pactl-calls.jsonl"
+    pactl_events = scratch / "pactl-events.log"
+    pactl_events.write_text("")
     fake_pactl = bin_dir / "pactl"
     fake_pactl.write_text(
         f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
+        "import json, pathlib, sys, time\n"
         f"STATE = pathlib.Path({str(pactl_state)!r})\n"
         f"FAULT = pathlib.Path({str(pactl_fault)!r})\n"
         f"LOG = pathlib.Path({str(pactl_log)!r})\n"
+        f"EVENTS = pathlib.Path({str(pactl_events)!r})\n"
         "args = sys.argv[1:]\n"
         "with LOG.open('a') as f:\n"
         "    f.write(json.dumps(args) + '\\n')\n"
+        "if args[:1] == ['subscribe']:\n"
+        "    pos = EVENTS.stat().st_size if EVENTS.exists() else 0\n"
+        "    while True:\n"
+        "        if EVENTS.exists():\n"
+        "            with EVENTS.open('r') as ef:\n"
+        "                ef.seek(pos)\n"
+        "                chunk = ef.read()\n"
+        "                pos = ef.tell()\n"
+        "            if chunk:\n"
+        "                sys.stdout.write(chunk)\n"
+        "                sys.stdout.flush()\n"
+        "        time.sleep(0.02)\n"
         "fault = json.loads(FAULT.read_text()) if FAULT.exists() else {}\n"
         "data = json.loads(STATE.read_text()) if STATE.exists() else []\n"
         "if args[:3] == ['-f', 'json', 'list'] and args[3:4] == ['source-outputs']:\n"
@@ -17136,6 +17151,7 @@ def check_media():
             )
             c.media_ducker = media.Ducker(STATE / "duck.json", steps=2, step_seconds=0.01)
             c.duck_retry_seconds = 0.05
+            c.media_watch_settle_seconds = 0.02
             c.capture_finished.set()
             call_active = [False]
 
@@ -17404,7 +17420,8 @@ def check_media():
                 c.voice_texts.clear()
                 c.voice_id = None
 
-                # 4k. Stream gone while ducked -> drop note cleanly without error.
+                # 4k. Stream gone while ducked -> remembers app in pending_apps (WirePlumber persists the ducked volume),
+                # then restores the app's next stream when it reopens and deletes duck.json cleanly.
                 set_streams([make_stream(501, "Spotify", "spotify", vol=orig_vol, pid=sp_proc.pid)])
                 c.say("Player closes mid speech.")
                 if c.duck_task:
@@ -17412,7 +17429,14 @@ def check_media():
                 assert (STATE / "duck.json").exists()
                 set_streams([])
                 res = c.media_ducker.restore(immediate=True)
-                assert res["dropped"] == ["Spotify"] and not res["restored"], res
+                assert res["dropped"] == ["Spotify"] and res["waiting_apps"] == ["Spotify"] and not res["restored"], res
+                assert res["pending"] == 0 and (STATE / "duck.json").exists()
+                saved_note = json.loads((STATE / "duck.json").read_text())
+                assert saved_note["streams"] == [] and len(saved_note["pending_apps"]) == 1, saved_note
+                # App reopens with a new stream index inheriting WirePlumber's persisted ducked volume -> restored!
+                set_streams([make_stream(502, "Spotify", "spotify", vol=expected_duck, pid=sp_proc.pid)])
+                res2 = c.media_ducker.restore_pending_apps()
+                assert res2["restored"] == ["Spotify"] and get_stream_vols(502) == [orig_vol, orig_vol], res2
                 assert not (STATE / "duck.json").exists()
                 c.duck_wanted = False
                 c.voice_texts.clear()
@@ -17505,6 +17529,132 @@ def check_media():
                 if c.duck_task:
                     await c.duck_task
                 assert get_stream_vols(601) == [orig_vol, orig_vol]
+
+                # 4m-recycled: Chromium recycles its sink-input mid-speech (601 -> 604 inheriting 50% from WirePlumber).
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Browser recycles stream mid speech.")
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(601) == [expected_duck, expected_duck]
+                set_streams([make_stream(604, "Chromium", "chromium", vol=expected_duck - 78, pid=2337576)])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(604) == [orig_vol, orig_vol], f"Recycled Chromium stream stuck: {get_stream_vols(604)}"
+                assert not (STATE / "duck.json").exists()
+
+                # 4m-sibling: Chromium spawns a second stream mid-speech (605 at 50%) while 601 stays open -> both restore.
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Browser spawns sibling mid speech.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([
+                    make_stream(601, "Chromium", "chromium", vol=expected_duck, pid=2337576),
+                    make_stream(605, "Chromium", "chromium", vol=expected_duck, pid=2337576),
+                ])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(601) == [orig_vol, orig_vol] and get_stream_vols(605) == [orig_vol, orig_vol]
+                assert not (STATE / "duck.json").exists()
+
+                # 4m-watch: Chromium closes mid-speech, reopens AFTER restore() -> pactl subscribe watcher restores it!
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Browser closes before restore.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                assert c.media_ducker.has_pending_apps() and (STATE / "duck.json").exists()
+                await wait_until(lambda: c.media_watch_proc is not None, label="pactl subscribe watcher started")
+                # Chromium later opens stream 606 initialized at WirePlumber's persisted 50% (with cubic rounding).
+                set_streams([make_stream(606, "Chromium", "chromium", vol=expected_duck - 78, pid=2337576)])
+                with pactl_events.open("a") as ef:
+                    ef.write("Event 'new' on sink-input #606\nEvent 'change' on sink-input #606\n")
+                await wait_until(
+                    lambda: get_stream_vols(606) == [orig_vol, orig_vol] and not (STATE / "duck.json").exists(),
+                    label="pactl watcher restored reopened Chromium stream",
+                )
+                await wait_until(
+                    lambda: c.media_watch_task is None or c.media_watch_task.done(),
+                    label="pactl watcher exited after restoring",
+                )
+                print(f"PROOF 4m-watch Chromium reopened after restore: 606={get_stream_vols(606)}")
+
+                # 4m-user: Chromium closes mid-speech, user manually raises volume to 48000 -> watcher respects user change.
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Browser closes then user edits mixer.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                await wait_until(lambda: c.media_watch_proc is not None, label="watcher started for user test")
+                set_streams([make_stream(607, "Chromium", "chromium", vol=48000, pid=2337576)])
+                with pactl_events.open("a") as ef:
+                    ef.write("Event 'new' on sink-input #607\n")
+                await wait_until(lambda: not (STATE / "duck.json").exists(), label="user volume cleared pending_apps")
+                assert get_stream_vols(607) == [48000, 48000], "User manual volume was overwritten!"
+                await wait_until(
+                    lambda: c.media_watch_task is None or c.media_watch_task.done(),
+                    label="watcher exited after user change",
+                )
+
+                # 4m-reduck: Pending app reopens at 50% and Rook ducks again before watcher fires -> NO 50%->25% drop,
+                # and restore() returns Chromium straight back to 100%!
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("First duck before close.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([])
+                res_drop = c.media_ducker.restore(immediate=True)
+                assert res_drop["waiting_apps"] == ["Chromium"]
+                c.duck_wanted = False
+                c.voice_texts.clear()
+                c.voice_id = None
+                set_streams([make_stream(608, "Chromium", "chromium", vol=expected_duck, pid=2337576)])
+                c.say("Second duck while already at 50%.")
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(608) == [expected_duck, expected_duck], (
+                    f"Compounded ducking dropped Chromium below 50%: {get_stream_vols(608)}"
+                )
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(608) == [orig_vol, orig_vol], (
+                    f"Re-ducked Chromium did not restore to 100%: {get_stream_vols(608)}"
+                )
+                assert not (STATE / "duck.json").exists()
+                print(f"PROOF 4m-reduck no 50->25% compounding: 608={get_stream_vols(608)}")
+
+                # 4m-crash-shutdown: Fresh Ducker.recover() restores a reopened stream from pending_apps, and
+                # shutdown_media_duck() cleanly terminates an active watcher subprocess.
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Crash with pending app.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                await wait_until(lambda: c.media_watch_proc is not None, label="watcher started for shutdown test")
+                watch_proc = c.media_watch_proc
+                await c.shutdown_media_duck()
+                assert watch_proc.returncode is not None and c.media_watch_proc is None, "watcher process leaked!"
+                assert (STATE / "duck.json").exists(), "pending_apps note dropped on shutdown while app still closed!"
+                set_streams([make_stream(609, "Chromium", "chromium", vol=expected_duck, pid=2337576)])
+                rec_app = media.Ducker(STATE / "duck.json", steps=2, step_seconds=0.0).recover()
+                assert rec_app and rec_app["restored"] == ["Chromium"] and get_stream_vols(609) == [orig_vol, orig_vol]
+                assert not (STATE / "duck.json").exists()
+                c.media_ducker._records = []
+                c.media_ducker._pending_apps = []
+
+                # Restore Chromium stream for subsequent call-active check.
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
                 # Direct reply during a browser call (microphone active) must NOT duck at all.
                 call_active[0] = True
                 set_fault(source_outputs=[{"corked": False, "properties": {
