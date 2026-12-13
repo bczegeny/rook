@@ -2918,20 +2918,23 @@ def _hypr_socket(request, raw=False):
         return None
 
 
+# Over a fullscreen game, both surfaces share the overlay layer. Keep the Panel below the dust
+# even when the compositor moves it to that layer after the dust has already mapped.
 NO_ANIM_RULE = ('/eval hl.layer_rule({ name = "rook-overlay-no-anim", '
-                'match = { namespace = "^(rook-overlay|rook-rail)$" }, no_anim = true })')
+                'match = { namespace = "^(rook-overlay|rook-rail)$" }, no_anim = true }) '
+                'hl.layer_rule({ name = "rook-rail-order", match = { namespace = "^rook-rail$" }, order = 1 })')
 
 
 def _no_layer_anim(why):
     """Hyprland must not animate Rook's layers: a send's narrow slid Rook in from the side, and the panel's own fade
-    (Overlay._rail_fade) must not fight Hyprland's. A runtime layer rule for the rook-overlay and rook-rail namespaces
-    only, in Hyprland's Lua (0.56 takes no keyword for it). A config reload drops it, so it is set again then. Skipped
+    (Overlay._rail_fade) must not fight Hyprland's. Reapply both the animation and stacking rules for Rook's
+    namespaces when Hyprland reloads its config and drops the runtime rules. Skipped
     without Hyprland; a failure is one log line, and Rook goes on."""
     if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return False
     answer = _hypr_socket(NO_ANIM_RULE, raw=True)
     if answer != "ok":
-        print(f"Hyprland may still animate Rook's layer ({why}): {answer or 'no answer'}", file=sys.stderr, flush=True)
+        print(f"Hyprland did not apply Rook's layer rules ({why}): {answer or 'no answer'}", file=sys.stderr, flush=True)
     return answer == "ok"
 
 
@@ -13374,8 +13377,6 @@ class Overlay(Gtk.Application):
         if layer != self._rail_layer:
             LayerShell.set_layer(self.rail_win, layer)
             self._rail_layer = layer
-            if self.rail_win.get_visible():
-                self._rail_raise()
         reserved = zone if self.rail_side == "left" else 0
         shift = self._rail_reserved_left - reserved
         self._rail_reserved_left = reserved
@@ -13388,17 +13389,6 @@ class Overlay(Gtk.Application):
                 start, end, at, seconds = self._rail_glide
                 self._rail_glide = ((start[0] + shift, start[1]), (end[0] + shift, end[1]), at, seconds)
         LayerShell.set_exclusive_zone(self.rail_win, zone)
-
-    def _rail_raise(self):
-        """Keep the transparent dust surface above a Panel that has joined the fullscreen overlay layer."""
-        if self._rail_layer == LayerShell.Layer.OVERLAY and self.win.get_visible():
-            self.win.set_visible(False)
-            self.win.set_visible(True)
-            self._region_key = None
-
-    def _rail_mapped(self, *_):
-        self._rail_mapped_at = time.monotonic()
-        self._rail_raise()
 
     def _rail_focus(self, win, _property):
         if self.wow and not win.is_active():
@@ -14055,7 +14045,7 @@ class Overlay(Gtk.Application):
         if hasattr(LayerShell, "set_respect_close"):  # Hyprland's close reaches close-request, and _rail_closing.
             LayerShell.set_respect_close(win, True)
         win.connect("close-request", self._rail_closing)
-        win.connect("map", self._rail_mapped)
+        win.connect("map", lambda *_: setattr(self, "_rail_mapped_at", time.monotonic()))
         win.connect("unmap", self._rail_unmapped)
         win.connect("notify::is-active", self._rail_focus)
         LayerShell.set_namespace(win, "rook-rail")
@@ -19530,8 +19520,7 @@ def _check_rail_docking():
             ov.wow = ov.game_focused = False
             ov.companion_screen = None
             visible, placed, moved, built, area_w, panel_focus = [False], [], [], [], [ORB_W], [False]
-            ov.win = types.SimpleNamespace(get_visible=lambda: visible[0], get_display=lambda: None,
-                                            set_visible=lambda v: visible.__setitem__(0, v))
+            ov.win = types.SimpleNamespace(get_visible=lambda: visible[0], get_display=lambda: None)
             # Hyprland's home for Rook on this monitor, as _placement gives it.
             globals()["_placement"] = lambda *_a: (ov.monitor, 2190, 0, 196, 1440.0, 72, None, (0, 0, 5120, 1410))
             ov.area = types.SimpleNamespace(set_content_height=lambda _h: None,
@@ -19686,6 +19675,8 @@ def _check_rail_docking():
                 ov._close_rail()
                 fade_ends(ov)
                 ov._close_answer = ov._cancel_game_leave = ov._apply_state = lambda: None
+                # Hyprland draws order 1 behind the default 0. Focus changes must leave the dust mapped.
+                assert 'namespace = "^rook-rail$" }, order = 1' in NO_ANIM_RULE
                 for side in ("left", "right"):
                     ov.wow = ov.game_focused = ov.in_game = True
                     assert ask({"action": "open", "side": side})["open"] is True and zones[-1] == 0
