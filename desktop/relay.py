@@ -149,8 +149,6 @@ relay.py work add WISH --project NAME [--machine NAME] [--thread ID] [--title TI
                             the watcher marks it sent when the send names the thread, or a new thread with the
                             same title. Prints the entry's number. A thread's own add needs no --thread. --role
                             also prints the model to launch with, as relay.py models pick does.
-relay.py panel open|close|toggle|status [--width N]
-                            Open the right-edge Panel or close it to return to Overlay. Width is 280 to 480 px.
 relay.py status             What is in flight, in one call, from Rook's own records: what runs, what finished that
                             ⟦owner⟧ has not heard, what waits on ⟦him⟧, what Rook holds for delivery, the watch
                             jobs, and each agent's health and quota. Each part always prints. It reads no thread and
@@ -2870,6 +2868,9 @@ def _plugin_help():
 def _usage():
     text = __doc__.strip()
     helps, edits = _optional_help()
+    if sys.platform == "linux":
+        helps.append("relay.py panel open|close|toggle|status [--width N]\n"
+                     "                            Open the right-edge Panel or return to Overlay. Width is 280 to 480 px.")
     for old, new in edits:
         text = text.replace(old, new, 1)
     if helps:
