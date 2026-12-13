@@ -5203,9 +5203,7 @@ class FlightsState:
                 # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang).
                 # This send's strand draws back into its port as it lights.
                 self.flock.bang(f["id"], at)
-            elif now > ds.t0 + row["begin"]:  # A thread that exists wakes after the beam left: it is thrown now.
-                row["thrown"] = True  # Before then, _throw throws it at the fire, as it does a planet in flight.
-                self.flock.throw(f["id"], now)
+            # Else a thread that exists wakes: its planet condenses at its seat, and _throw gives it the ball's beam.
             if row.get("poured") is None:  # A launch's strand never left (see Scene.handle): it stays in its port.
                 row["poured"] = now - ds.t0
             return b
@@ -5235,14 +5233,15 @@ class FlightsState:
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         for row in ds.rows if ds is not None and self.visible() else ():
             if (row.get("thrown") or row.get("launch") or row["more"] or not row.get("flight")
-                    or now > ds.t0 + row["begin"]):
-                continue  # Thrown already, a new planet's, folded, or its strand has left for its name.
+                    or now > ds.t0 + row["begin"] and not row.get("held")):
+                continue  # Thrown already, a new planet's, folded, or its strand has left for its name. A held wake
+                # has no strand: its beam waits for its planet, however late it comes.
             b = self.flock.bodies.get(row["flight"])
             if b is None or b.last is None or b.finish_at is not None or (
                     b.bang_at is not None and now < b.bang_at + familiars.BANG):
                 continue  # Not a planet in flight: the strand keeps its name.
             row["familiar"] = row["thrown"] = True
-            self.flock.throw(b.tid, ds.t0 + row["begin"])
+            self.flock.throw(b.tid, max(now, ds.t0 + row["begin"]))
         # No other throw is left to come: a send torn down, or one a later send replaced.
         due = {(r["flight"], ds.t0 + r["begin"]) for r in ds.rows if r.get("thrown")} if ds is not None else set()
         if any(th[1] > now and th not in due for th in self.flock.throws):

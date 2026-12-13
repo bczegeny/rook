@@ -918,7 +918,7 @@ def check_wake_send():
     in flight is thrown as a comet, with no strand.
     A wake that failed has no planet, and its row draws nothing either."""
     wake = {"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}
-    for ids in ((0, 1), ()):
+    for ids, wakes in (((0, 1), 1.2), ((), 1.2), ((), 2.4), ((0, 1), 2.8)):  # Its planet before, near or after the fire.
         sc, clock, run = live(ids=ids)
         assert (sc.flights is None) == (not ids)
         feed(sc, {"state": "thinking", "activity": "t3_thread_send"}, clock.t)
@@ -928,7 +928,7 @@ def check_wake_send():
         row = sc.dispatch.rows[0]
         assert row.get("held") and sc.send_burst == 0.0, (ids, "the wake is held for its planet, with no big bang")
         for k in range(round(3.5 * FPS)):
-            if k == round(1.2 * FPS):
+            if k == round(wakes * FPS):
                 assert sc.dispatch_active(clock.t), ids
                 feed(sc, {"send": [{"id": "k5", "outcome": "landed"}]}, clock.t)
                 feed(sc, {"flights": roster([*ids, 5])}, clock.t)
