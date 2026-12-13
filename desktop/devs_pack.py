@@ -916,72 +916,6 @@ def build_ear_3d(grains: int, rng: random.Random):
     return _by_angle(pts[:grains])
 
 
-# The writing pen: where its nib touches the paper, its lean from upright, and how the written line moves.
-QUILL_TIP = (-6.0, 47.0)
-QUILL_LEAN = math.radians(34.0)
-QUILL_NIB, QUILL_GRIP, QUILL_GRIP_R = 60.0, 104.0, 10.5
-QUILL_OMEGA, QUILL_PAPER, QUILL_SWING = 5.2, 26.0, 8.0  # Loop rate (rad/s), paper speed (px/s), loop width (px).
-QUILL_HEIGHTS = (17.0, 9.0, 21.0, 11.0, 15.0, 8.0, 19.0, 12.0)  # Letter heights, so the line reads as script.
-QUILL_LIFE, QUILL_SHOWN = 3.2, 0.86  # Seconds a grain of ink lives, and the share of it spent on the line.
-
-
-def build_quill_3d(grains: int, rng: random.Random):
-    """A fountain pen leaning on the paper: curved nib with slit and breather hole, a round grip, and ink grains."""
-    sin, cos, tau = math.sin, math.cos, 2 * math.pi
-    tip_x, tip_y = QUILL_TIP
-    ax, ay = sin(QUILL_LEAN), -cos(QUILL_LEAN)
-    px_, py_ = cos(QUILL_LEAN), sin(QUILL_LEAN)
-    pts = []
-
-    def pen(u, v, w, kind="pen"):
-        pts.append((tip_x + u * px_ + v * ax, tip_y + u * py_ + v * ay, u, v, w, kind))
-
-    def nib_w(v):
-        return 11.0 * sin(0.5 * math.pi * v / 44.0) ** 0.85 if v < 44.0 else 11.0 - 1.5 * (v - 44.0) / 16.0
-
-    def nib_z(u):
-        return 4.2 - 0.035 * u * u  # The nib bows toward the viewer.
-
-    # The nib's two edges, its slit, breather hole, shoulder line, and a bright point at the tip.
-    for side in (-1.0, 1.0):
-        for k in range(66):
-            v = QUILL_NIB * (k + 0.5 + rng.uniform(-0.2, 0.2)) / 66
-            u = side * nib_w(v)
-            pen(u, v, nib_z(u) + rng.gauss(0, 0.2))
-    for k in range(22):
-        pen(rng.gauss(0, 0.2), 24.0 * (k + 0.5) / 22, nib_z(0.0))
-    for k in range(18):
-        a = tau * k / 18
-        pen(2.6 * cos(a), 27.0 + 2.6 * sin(a), nib_z(0.0))
-    for k in range(20):
-        u = -9.0 + 18.0 * (k + 0.5) / 20
-        pen(u, 44.0 - 5.0 * (1.0 - (u / 9.0) ** 2), nib_z(u))
-    for k in range(10):
-        pen(rng.gauss(0, 0.7), abs(rng.gauss(0, 0.9)), nib_z(0.0), "tip")
-    # The round grip: three rings and six lines along it.
-    for v, count in ((QUILL_NIB, 30), (QUILL_NIB + 6.0, 30), (QUILL_GRIP, 30)):
-        for k in range(count):
-            a = tau * (k + 0.5 + rng.uniform(-0.15, 0.15)) / count
-            pen(QUILL_GRIP_R * cos(a), v, QUILL_GRIP_R * sin(a), "grip")
-    for m in range(6):
-        a = tau * (m + 0.5) / 6
-        for k in range(14):
-            v = QUILL_NIB + (QUILL_GRIP - QUILL_NIB) * (k + 0.5) / 14
-            pen(QUILL_GRIP_R * cos(a), v, QUILL_GRIP_R * sin(a), "grip")
-    # The rest are ink: each grain leaves the nib in turn and rides the written line away.
-    ink = grains - len(pts)
-    for k in range(ink):
-        phase = (k + rng.random()) / ink
-        pts.append((tip_x - 66.0 * phase, tip_y, phase, rng.gauss(0, 0.55), 0.0, "ink"))
-    return _by_angle(pts[:grains])
-
-
-# Reading a file: a ring of light descends round a turning page of text, lighting each line as it passes, because
-# reading is a pass down the file. The ring's white-hot bead stays level with the line it lights.
-RING_ROWS, RING_R, RING_TILT = (-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0), 40.0, 0.12  # The rows, ring radius, tilt.
-RING_PERIOD, RING_SWEEP = 3.0, 2.4  # The loop, and the ring's pass down the page.
-
-
 def _read_words(rng, x0, x1, count):
     """count grains spread evenly over words of random length from x0 to x1, so a line of dust reads as text."""
     words, x = [], x0
@@ -1003,55 +937,9 @@ def _read_words(rng, x0, x1, count):
     return out
 
 
-def build_scan_3d(grains: int, rng: random.Random):
-    """Seven rows of words, the ring, and the ring's white-hot bead at its front. A record is (x, y, kind, a, b):
-    a word grain's x and row, or a ring grain's angle."""
-    pts, last = [], len(RING_ROWS) - 1
-    for row, y in enumerate(RING_ROWS):
-        for x in _read_words(rng, -30.0, 8.0 if row == last else 30.0, 34 if row == last else 50):
-            pts.append((x, y + rng.gauss(0, 0.45), 1, x, row))
-    for k in range(250):
-        a = _TAU * (k + 0.5 + rng.uniform(-0.2, 0.2)) / 250
-        pts.append((RING_R * math.cos(a), RING_ROWS[0] - 8.0, 2, a, rng.gauss(0, 0.5)))
-    while len(pts) < grains:
-        pts.append((0.0, RING_ROWS[0] - 8.0, 3, rng.gauss(0, 1.8), rng.gauss(0, 1.4)))
-    return _by_angle(pts[:grains])
-
-
-# The listening ripples: a slowly turning gold ring of radius 40 px, as the old halo. While the voice is up, gold
-# ripples are born just inside the rim and contract to a bright core at the centre, each turning against the last.
-# Each of the RIPPLE_SLOTS slots has its own grains and carries one ripple at a time. A louder voice keeps more busy.
-HALO_RING = 40.0
-RIPPLE_SLOTS, RIPPLE_GRAINS, CORE_GRAINS = 6, 52, 36
-RIPPLE_BIRTH, RIPPLE_END, CORE_R = 0.9 * HALO_RING, 5.0, 6.4
-
-
 def _smooth(x: float) -> float:
     x = 1.0 if x >= 1.0 else x if x > 0.0 else 0.0
     return x * x * (3.0 - 2.0 * x)
-
-
-def build_listen_ripples(grains: int, rng: random.Random):
-    """The ring's grains are (x, y, None, angle, offset). A ripple grain is (x, y, slot, cos, sin, offset, lum): the
-    cosine and sine of its angle on the ripple, its offset across it, and its brightness. The brightness makes two
-    bright arcs on each ripple, so its turn shows. A core grain is (x, y, -1, cos, sin, reach): reach is its share
-    of the core's radius. The first two values are where a ripple grain waits dark when not in use: on the ring, so
-    forms change by angle. The core's grains always sit at the core."""
-    sin, cos, tau = math.sin, math.cos, 2 * math.pi
-    pts = []
-    for s in range(RIPPLE_SLOTS):
-        for k in range(RIPPLE_GRAINS):
-            a = tau * (k + rng.uniform(-0.3, 0.3)) / RIPPLE_GRAINS + 2.4 * s
-            ca, sa = cos(a), sin(a)
-            pts.append((HALO_RING * ca, HALO_RING * sa, s, ca, sa, rng.gauss(0, 0.4), 0.8 + 0.3 * cos(2 * a)))
-    for k in range(CORE_GRAINS):
-        a = 2.39996 * k  # The golden angle spreads the core's grains evenly over its disc.
-        pts.append((HALO_RING * cos(a), HALO_RING * sin(a), -1, cos(a), sin(a), math.sqrt((k + 0.5) / CORE_GRAINS)))
-    ring = grains - len(pts)
-    for k in range(ring):
-        a = tau * (k + rng.random()) / ring
-        pts.append((HALO_RING * cos(a), HALO_RING * sin(a), None, a, max(-1.5, min(1.5, rng.gauss(0, 0.7)))))
-    return _by_angle(pts[:grains])
 
 
 # ---------------------------------------------------------------------------
@@ -1062,7 +950,6 @@ def build_listen_ripples(grains: int, rng: random.Random):
 BUILDERS = {
     "helix": build_helix_3d,
     "ear": build_ear_3d,
-    "halo": build_listen_ripples,
     "hourglass": build_hourglass_3d,
     "send_turbine": build_send_turbine_3d,
     "send_array": build_send_array_3d,
@@ -1073,8 +960,6 @@ BUILDERS = {
     "tesseract": build_tesseract_3d,
     "lattice": build_lattice_3d,
     "aperture": build_aperture_3d,
-    "quill": build_quill_3d,
-    "scan": build_scan_3d,
 }
 
 
@@ -1154,74 +1039,6 @@ def eval_targets(name: str, points, scene, now: float):
             tx[i], ty[i] = x1 * p, y2 * p
             b_d, zn = _depth_shade(z2, 28.0)
             tb[i], tz[i] = b_d * boost, zn
-        return tx, ty, tb, tz
-
-    if name == "halo":
-        # The voice envelope, on the frame's real dt: it rises within about 30 ms and falls at a steady 1.6 per
-        # second, so the ripples clear about 0.5 s after the voice stops at any frame rate. The slow fall also
-        # bridges the gaps between syllables and between the mic's 50 ms levels.
-        dt = max(0.0, now - scene.ripple_at)
-        level, env = scene.heard[0], scene.ripple_env
-        env = env + (level - env) * (1.0 - math.exp(-dt / 0.03)) if level > env else max(level, env - 1.6 * dt)
-        scene.ripple_env, scene.ripple_at = env, now
-        # A ripple is born at once when the voice starts, then about 1 a second at a murmur and 4 at full voice.
-        # It takes a slot whose last ripple ended at least 0.4 s ago, so that slot's grains are back on the rim.
-        if env < 0.05:
-            scene.ripple_due = 1.0
-        elif dt > 0.0:
-            scene.ripple_due += dt * (0.6 + 3.4 * env * env)
-            free = [r for r in scene.ripples if now - r[0] > r[2] + 0.4]
-            if scene.ripple_due >= 1.0 and free:
-                scene.ripple_due, scene.ripple_spin = 0.0, -scene.ripple_spin
-                min(free, key=lambda r: r[0])[:] = [now, env, 1.2 - 0.4 * env, scene.ripple_spin]
-        # Each live ripple contracts from just inside the rim to the core, easing in, and fades as it nears the core.
-        # All of them dim with the envelope. tol is how far a grain may trail its moving place and still light.
-        live = _smooth((env - 0.03) / 0.3)
-        spin = float(meta.get("spin", 0.8))
-        waves = []
-        for start, loud, life, turn in scene.ripples:
-            age = now - start
-            if age >= life:
-                waves.append(None)
-                continue
-            s = age / life
-            r = RIPPLE_BIRTH - (RIPPLE_BIRTH - RIPPLE_END) * s * s
-            glow = (0.8 + 0.6 * loud) * live * _smooth(age / 0.18) * _smooth((r - RIPPLE_END) / 12.0)
-            a, speed = turn * spin * age, 2.0 * (RIPPLE_BIRTH - RIPPLE_END) * s / life + spin * r
-            waves.append((r, cos(a), sin(a), glow, 3.0 + 0.16 * speed))
-        # The core never goes out: in silence it rests as a dim dot, 0.8 times its base size at 28 percent of its
-        # full-voice glow, and it eases back there on the envelope's release.
-        core_r, core_glow = CORE_R * (0.8 + 0.2 * live + 0.35 * env), 0.45 + (0.55 + 0.6 * env) * live
-        # The rim turns once in about 25 s, and up to a third faster with the voice. It turns on the real dt, capped
-        # so a long gap does not jump it. Three soft glints orbit at 2.5 times the rim's speed, so the turn shows.
-        scene.ring_turn += min(dt, 0.1) * float(meta.get("rim_spin", 0.25)) * (1.0 + 0.35 * env)
-        turn, glint = scene.ring_turn, 7.5 * scene.ring_turn
-        gc, gs = cos(glint), sin(glint)
-        ring_tb = 1.0 + 0.12 * env
-        xs, ys = scene.x, scene.y
-        tx, ty, tb, tz = [0.0] * grains, [0.0] * grains, [0.0] * grains, [0.0] * grains
-        for i, p in enumerate(points):
-            c = p[2]
-            if c is None:
-                r, ca, sa = HALO_RING + p[4], cos(p[3] + turn), sin(p[3] + turn)
-                # w is cos(3 a - glint), from the grain's own cosine and sine; the sixth power narrows it to a glint.
-                w = 0.5 + 0.5 * ((4 * ca * ca - 3) * ca * gc + (3 - 4 * sa * sa) * sa * gs)
-                w *= w * w
-                tx[i], ty[i], tb[i] = r * ca, r * sa, ring_tb * (0.8 + 0.8 * w * w)
-                continue
-            wave = waves[c] if c >= 0 else (core_r * p[5], 1.0, 0.0, core_glow, 3.0)
-            if wave is None:
-                tx[i], ty[i] = p[0], p[1]  # A grain not in use waits dark on the rim.
-                continue
-            r, ca, sa, glow, tol = wave
-            if c >= 0:
-                r += p[5]
-            gx, gy = r * (p[3] * ca - p[4] * sa), r * (p[4] * ca + p[3] * sa)
-            tx[i], ty[i] = gx, gy
-            # A grain lights only near its place, so none streaks across the ring on its way there.
-            near = 1.0 - max(0.0, abs(xs[i] - gx) + abs(ys[i] - gy) - tol) / 6.0
-            if glow > 0.0 and near > 0.0:
-                tb[i] = glow * near * (p[6] if c >= 0 else 1.0)
         return tx, ty, tb, tz
 
     if name == "ear":
@@ -1448,94 +1265,6 @@ def eval_targets(name: str, points, scene, now: float):
             p = 1.0 / (1.0 - z2 / persp_d)
             tx[i], ty[i] = x1 * p, y2 * p
             b_d, zn = _depth_shade(z2, 44.0)
-            tb[i], tz[i] = b_d * boost, zn
-        return tx, ty, tb, tz
-
-    if name == "scan":
-        # Reading a file: the ring descends round the turning page, and each row lights as the bead passes it.
-        exp = math.exp
-        d = max(0.0, now - scene.form_at)
-        tx, ty, tb, tz = [], [], [], []
-
-        def put(x, y, z, boost, view):
-            x1, y2, z2 = _rot_yx(x, y, z, *view)
-            p = 1.0 / (1.0 - z2 / persp_d)
-            b_d, zn = _depth_shade(z2, 44.0)
-            tx.append(x1 * p)
-            ty.append(y2 * p)
-            tb.append(b_d * boost)
-            tz.append(zn)
-
-        ph = d % RING_PERIOD
-        yaw = float(meta.get("yaw_base", -0.35)) + 0.30 * sin(2 * pi * now / (2 * RING_PERIOD))
-        pitch = float(meta.get("pitch", -0.30))
-        view = (cos(yaw), sin(yaw), cos(pitch), sin(pitch))
-        ct, st = cos(RING_TILT), sin(RING_TILT)
-        top, span = RING_ROWS[0] - 8.0, RING_ROWS[-1] - RING_ROWS[0] + 16.0
-        bead = top + span * min(1.0, ph / RING_SWEEP) if ph <= RING_SWEEP + 0.25 else top  # The bead's height.
-        # The ring rides higher than its bead, which tilt and view carry down to the row it lights.
-        scan = bead - RING_R * (st + ct * -sin(pitch) / cos(pitch))
-        ring = _smooth(ph / 0.3) * _smooth((RING_SWEEP + 0.25 - ph) / 0.25)
-        settle = _smooth((ph - RING_SWEEP) / 0.7)  # After the pass the rows dim, ready to be read again.
-        for _, _, kind, a, b in points:
-            if kind == 1:
-                passed = RING_SWEEP * (RING_ROWS[b] - top) / span
-                lit = 0.5 if ph < passed else 1.15 + 1.1 * exp(-(ph - passed) / 0.22)
-                lit += (0.5 - lit) * settle
-                put(a, RING_ROWS[b], 0.0, lit, view)
-            elif kind == 2:
-                rx, rz = (RING_R + b) * cos(a), (RING_R + b) * sin(a)
-                put(rx, scan + rz * st, rz * ct, 0.95 * ring, view)
-            else:
-                put(a, scan + RING_R * st + b, RING_R * ct, (2.7 - 0.2 * (a * a + b * b)) * ring, view)
-        return tx, ty, tb, tz
-
-    if name == "quill":
-        # The pen writes looped script: its tip circles while the paper carries the ink line to the left.
-        d = max(0.0, now - scene.form_at)
-        arrive = max(0.0, 1.0 - d)
-        spin = float(meta.get("spin", 0.5))
-        yaw = 0.22 * sin(now * spin)
-        pitch = float(meta.get("pitch", 0.10))
-        cy_r, sy_r, cp_r, sp_r = cos(yaw), sin(yaw), cos(pitch), sin(pitch)
-        roll = 0.25 * sin(now * spin * 0.8 + 1.0)
-        cr_, sr_ = cos(roll), sin(roll)
-        tip_x, tip_y = QUILL_TIP
-        ax, ay = sin(QUILL_LEAN), -cos(QUILL_LEAN)
-        px_, py_ = cos(QUILL_LEAN), sin(QUILL_LEAN)
-        heights, swing, paper = QUILL_HEIGHTS, QUILL_SWING, QUILL_PAPER
-        # The pen speeds over the loop tops, where it barely moves on the paper, so the ink lies evenly.
-        u_now = QUILL_OMEGA * d - 0.55 * sin(QUILL_OMEGA * d)
-        oy = -heights[int(u_now / (2 * pi)) % len(heights)] * (1.0 - cos(u_now)) * 0.5
-        ox = swing * sin(u_now) - 0.35 * oy  # The script slants forward.
-        shown = QUILL_LIFE * QUILL_SHOWN
-        tx, ty, tb, tz = [0.0] * grains, [0.0] * grains, [0.0] * grains, [0.0] * grains
-        for i, (_, _, a, b, c, kind) in enumerate(points):
-            if kind == "ink":
-                age = ((a + d / QUILL_LIFE) % 1.0) * QUILL_LIFE
-                t0 = d - age
-                if age >= shown or t0 < 0.0:
-                    # Not written yet, or done: wait unseen at the nib.
-                    px, py, pz, boost = tip_x + ox + 2.0 * b, tip_y + oy + b, 0.0, 0.25 * arrive
-                else:
-                    u0 = QUILL_OMEGA * t0 - 0.55 * sin(QUILL_OMEGA * t0)
-                    h = heights[int(u0 / (2 * pi)) % len(heights)]
-                    lift = -h * (1.0 - cos(u0)) * 0.5
-                    px = tip_x + swing * sin(u0) - 0.35 * lift - paper * age + 0.3 * b
-                    py = tip_y + lift + b
-                    pz = 0.0
-                    fresh = math.exp(-age / 0.25)
-                    boost = (1.0 + 0.55 * fresh) * min(1.0, (shown - age) / 0.7)
-            else:
-                u, w = a * cr_ - c * sr_, a * sr_ + c * cr_
-                px = tip_x + ox + u * px_ + b * ax
-                py = tip_y + oy + u * py_ + b * ay
-                pz = w
-                boost = 1.5 if kind == "tip" else 0.95 if kind == "grip" else 1.1
-            x1, y2, z2 = _rot_yx(px, py, pz, cy_r, sy_r, cp_r, sp_r)
-            p = 1.0 / (1.0 - z2 / persp_d)
-            tx[i], ty[i] = x1 * p, y2 * p
-            b_d, zn = _depth_shade(z2, 30.0)
             tb[i], tz[i] = b_d * boost, zn
         return tx, ty, tb, tz
 

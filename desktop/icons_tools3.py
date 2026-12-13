@@ -1,8 +1,4 @@
-"""Devs 3D concepts for the daily tool icons, round three, after the owner's review of round two on 2026-11-27.
-
-prompt3_b is Glyph with a gentle sway. globe3_a, _b and _c are fresh concepts for web search and fetch. message3_a
-is a new take on Writing. overlook3_a, _b and _c grow from Field: the cube above three thread rows on a floor. The
-round-two forms in icons_tools2.py stay as they are. ACTIVITY_FORMS maps no tool to these forms yet.
+"""Devs icons for web searches, messages and thread lists.
 
 Every concept moves by the object itself, in Devs dust. No form has a glowing bead, a roving point or a ground
 element under the object. devs_pack registers BUILDERS and the evaluators in one line at its end. Import this module
@@ -23,8 +19,7 @@ _age, _turn, _slab, _bubble, _words, _cube, _sphere, _fib = (t2._age, t2._turn, 
                                                              t2._cube, t2._sphere, t2._fib)
 
 # Each form's scale, so it stands about 105 px high or 120 px wide on screen, as the other Devs forms do.
-FIT = {"prompt3_b": 1.15, "globe3_a": 1.1, "globe3_b": 1.05, "globe3_c": 1.1, "message3_a": 1.1,
-       "overlook3_a": 1.0, "overlook3_b": 1.0, "overlook3_c": 0.95, "overlook3_d": 0.95}
+FIT = {"globe3_a": 1.1, "globe3_c": 1.1, "message3_a": 1.1, "overlook3_b": 1.0, "overlook3_d": 0.95}
 
 
 class _Pose(t2._Pose):
@@ -39,46 +34,6 @@ class _Pose(t2._Pose):
 def _bez(p, c, q, s):
     """The point a share s along the quadratic curve from p through the pull of c to q."""
     return tuple((1 - s) ** 2 * a + 2 * (1 - s) * s * b + s * s * e for a, b, e in zip(p, c, q))
-
-
-# ---------------------------------------------------------------------------
-# prompt: running a command (Bash)
-# ---------------------------------------------------------------------------
-
-# B: Glyph, calmer. Round two's solid ">_" and its dust flowing down the strokes, with a sway of at most 14 degrees,
-# so the prompt always faces the viewer. The cursor blinks: its face and walls dim and come back, as a cursor does.
-GLYPH_YAW, GLYPH_SWAY, GLYPH_BLINK = -0.12, 0.12, 1.1  # The sway's centre and reach in radians; the blink in seconds.
-
-
-def build_prompt3_b(grains, rng):
-    # Round two's glyph. The cursor's walls get their own kind, so they blink with its face.
-    return [(*p[:3], "bar", p[4]) if p[3] == "wall" and p[0] > 0.0 and p[1] > 38.0 else p
-            for p in t2.build_prompt2_b(grains, rng)]
-
-
-def eval_prompt3_b(name, points, scene, now):
-    d = _age(scene, now)
-    pose = _Pose(name, scene, now, GLYPH_YAW + GLYPH_SWAY * sin(TAU * d / 9.0), -0.12 + 0.04 * sin(TAU * d / 11.0),
-                 span=40.0)
-    blink = 0.3 + 0.7 * _smooth((0.5 + 0.5 * cos(TAU * d / GLYPH_BLINK) - 0.3) / 0.4)
-    tx_, ty_ = t2.GLYPH_TIP
-    for rec in points:
-        if rec[3] in ("wall", "bar"):
-            pose.put(rec[0], rec[1], rec[2], rec[4] * (blink if rec[3] == "bar" else 1.0))
-            continue
-        side, u, w, length = rec[4:]
-        span = t2.GLYPH_OVER if side else 1.0
-        s = (u + t2.GLYPH_FLOW * d / length) % span
-        b = 1.15 * _smooth((s - 0.06) / 0.08) * _smooth((span - s) / 0.05)  # Dark at first, while it flies back.
-        if side:
-            ex, ey = t2.GLYPH_ENDS[0 if side < 0 else 1]
-            dx, dy = (tx_ - ex) / length, (ty_ - ey) / length
-            x, y = ex + (tx_ - ex) * s - dy * w, ey + (ty_ - ey) * s + dx * w
-        else:
-            x0, x1, y0 = t2.GLYPH_BAR
-            x, y, b = x0 + (x1 - x0) * s, y0 + w, b * blink
-        pose.put(x, y, t2.GLYPH_DEEP / 2, b, gate=True)
-    return pose.out()
 
 
 # ---------------------------------------------------------------------------
@@ -154,81 +109,6 @@ def eval_globe3_a(name, points, scene, now):
             x, y = lx + (x - lx) * LENS_ZOOM, ly + (y - ly) * LENS_ZOOM  # rest of the disc is out of its view.
             b, gate = (b * 1.3 if math.hypot(x - lx, y - ly) < LENS_R - 1.0 else 0.0), True
         pose.put(x, y, z, b, gate=gate, back=0.3)
-    return pose.out()
-
-
-# B: Unfold. A globe of meridians and parallels turns once and stops. Its meridians open out: the sphere unrolls
-# toward the viewer into a flat page. The back meridian becomes the page's sides, the polar rings its top and foot,
-# the parallels its lines of text, and the other meridians' dust flows into those lines. Then it folds back up.
-UNF_R, UNF_W, UNF_H, UNF_EDGE = 40.0, 50.0 / math.pi, 26.0, 1.25  # Globe radius; page scale across and down; poles.
-UNF_ROWS = (0.9, 0.45, 0.0, -0.45, -0.9)  # The parallels that become the page's lines.
-UNF_MERIDIANS = tuple(k * math.pi / 3 for k in (-2, -1, 0, 1, 2))  # Inner meridians; the back one is at pi.
-UNF_TURN, UNF_OPEN, UNF_HOLD, UNF_LEAD = 4.2, 1.1, 1.9, 2.4  # The turn, the open or close, the page's hold; start.
-UNF_P = UNF_TURN + 2 * UNF_OPEN + UNF_HOLD
-
-
-def build_globe3_b(grains, rng):
-    """A record ends (lon, lat on the globe, lon, lat on the page, lag, look)."""
-    pts = []
-
-    def put(lon0, lat0, lon1, lat1, kind, look):
-        pts.append((*_sphere(lon0, lat0, UNF_R), kind, lon0, lat0, lon1, lat1, rng.random(), look))
-
-    for side in (-1, 1):  # The polar rings: the page's top and foot.
-        for k in range(40):
-            lon = -math.pi + TAU * (k + 0.5) / 40
-            put(lon, side * UNF_EDGE, lon, side * UNF_EDGE, "edge", 0.95)
-    for k in range(60):  # The back meridian, which splits into the page's two sides.
-        lon, lat = (math.pi if k % 2 else -math.pi), -UNF_EDGE + 2 * UNF_EDGE * (k + 0.5) / 60
-        put(lon, lat, lon, lat, "edge", 0.95)
-    per = (grains - len(pts)) // len(UNF_ROWS)
-    for row, lat in enumerate(UNF_ROWS):
-        n = per if row < len(UNF_ROWS) - 1 else grains - len(pts)
-        free = [-math.pi + TAU * m / 100.0 for m in _words(rng, 100.0, n)]  # Words as on a page 100 px wide.
-        lo = UNF_EDGE if row == 0 else lat + 0.225  # The band of the meridian this row's dust comes from.
-        hi = -UNF_EDGE if row == len(UNF_ROWS) - 1 else lat - 0.225
-        for lon_m in UNF_MERIDIANS:  # The places nearest each meridian take its dust.
-            free.sort(key=lambda m: abs(m - lon_m))
-            for i in range(8):
-                put(lon_m, lo + (hi - lo) * (i + 0.5) / 8, free[i], lat + rng.gauss(0, 0.035), "text", 1.0)
-            del free[:8]
-        for m in free:
-            j = rng.gauss(0, 0.035)
-            put(m, lat + j, m, lat + j, "text", 1.0)
-    return dp._by_angle(pts)
-
-
-def _unroll(lon, lat, u):
-    """A point of the globe at lon, lat, a share u of the way unrolled into the page: the sphere opens through ever
-    wider cylinders, and its parallels straighten into lines."""
-    a = 1.0 - u
-    cl = cos(lat) * a + u
-    y = -UNF_R * sin(lat) * a - UNF_H * lat * u
-    w = UNF_R * a + UNF_W * u
-    if a < 1e-6:
-        return w * lon, y, 0.0
-    rho, th = w / a, lon * a
-    return cl * rho * sin(th), y, -2.0 * cl * rho * sin(th / 2) ** 2 + w * (cos(lat) - 1.0) + UNF_R * a
-
-
-def eval_globe3_b(name, points, scene, now):
-    d = _age(scene, now)
-    t = (d + UNF_LEAD) % UNF_P
-    spin, u = 0.0, 0.0
-    if t < UNF_TURN:
-        spin = TAU * _smooth(t / UNF_TURN)
-    elif t < UNF_TURN + UNF_OPEN:
-        u = _smooth((t - UNF_TURN) / UNF_OPEN)
-    elif t < UNF_TURN + UNF_OPEN + UNF_HOLD:
-        u = 1.0
-    else:
-        u = 1.0 - _smooth((t - UNF_P + UNF_OPEN) / UNF_OPEN)
-    pose = _Pose(name, scene, now, 0.0, -0.22, span=UNF_R)
-    for rec in points:
-        lon0, lat0, lon1, lat1, lag, look = rec[4:]
-        k = _smooth(1.6 * u - 0.6 * lag)  # Each grain flows to its line a beat apart, so the dust streams.
-        x, y, z = _unroll(lon0 + (lon1 - lon0) * k + spin, lat0 + (lat1 - lat0) * k, u)
-        pose.put(x, y, z + 10.0 * u, look * (1.0 + 0.15 * u * (rec[3] == "text")), back=0.3)
     return pose.out()
 
 
@@ -394,34 +274,6 @@ def _put_cube(pose, rec, d, lean=0.0, cube_y=CUBE_Y, bob=1.5):
     pose.put(x, y + cube_y + bob * sin(TAU * d / 4.0), z, rec[5])
 
 
-# A: Review. The cards lie still, and the cube looks over them one at a time, far to near: it tips toward a card,
-# and that card rises a little and tilts up toward the viewer, its words brightening, then settles back.
-REVIEW_P = 1.9  # Seconds on each card.
-
-
-def build_overlook3_a(grains, rng):
-    return dp._by_angle(_cards(grains, rng))
-
-
-def eval_overlook3_a(name, points, scene, now):
-    d = _age(scene, now)
-    pose = _Pose(name, scene, now, -0.15 + 0.06 * sin(TAU * d / 10.0), -0.55, span=44.0)
-    c = (d / REVIEW_P + 2.6) % 3.0
-    looks = []
-    for row in range(3):
-        g = (c - row - 0.5 + 1.5) % 3.0 - 1.5  # How far the look is from this card, in cards.
-        looks.append(max(0.0, cos(math.pi * g / 1.6)) ** 2)
-    lean = 0.22 * sum(g * (row - 1) for row, g in enumerate(looks))
-    for rec in points:
-        if rec[4] < 0:
-            _put_cube(pose, rec, d, lean)
-            continue
-        g = looks[rec[4]]
-        pose.put(*_on_floor(rec[6:], CARD_PLACES[rec[4]], 5.0 * g, 0.38 * g),
-                 rec[5] * (1.0 + 0.22 * g * (rec[3] != "edge")))
-    return pose.out()
-
-
 # B: Cycle. The cards come on toward the viewer one place at a time, as threads take turns. The near card rises and
 # tumbles back over the others to the far place, turning over once, so all three always show and its words dim
 # while they face away. The cube turns above.
@@ -454,41 +306,24 @@ def eval_overlook3_b(name, points, scene, now):
     return pose.out()
 
 
-# C: Tiers. The cards stand on three rising steps, tipped up toward the viewer, so every line reads. Each thread's
-# line of words runs slowly along its card at its own pace, as threads run on, and the cube turns above the top step.
-TIER_TILT, TIER_RISE, TIER_SPEEDS, TIER_CUBE_Y = 0.5, 11.0, (3.2, 4.6, 3.8), -46.0
+# D: Field. The three rows lie on a floor seen from above, and come on toward the viewer, one after another, the far
+# one gathering out of the distance and the near one fading as it passes. The cube hovers over them and turns.
+FIELD_FLOOR, FIELD_DEEP, FIELD_SPEED, FIELD_CUBE_Y = 30.0, 90.0, 9.0, -36.0
 
 
-def build_overlook3_c(grains, rng):
-    return dp._by_angle(_cards(grains, rng, TIER_CUBE_Y))
-
-
-def eval_overlook3_c(name, points, scene, now):
-    d = _age(scene, now)
-    pose = _Pose(name, scene, now, -0.15 + 0.06 * sin(TAU * d / 10.0), -0.45, span=44.0)
-    for rec in points:
-        row = rec[4]
-        if row < 0:
-            _put_cube(pose, rec, d, cube_y=TIER_CUBE_Y)
-            continue
-        lift, b, card, gate = TIER_RISE * (2 - row) - 8.0, rec[5], rec[6:], False
-        if rec[3] == "text":  # The line runs left along its card, and its words come round from the right end.
-            length = CARD_ENDS[row] + 30.0
-            s = (card[0] + 30.0 - TIER_SPEEDS[row] * d) % length
-            b *= _smooth(s / 5.0) * _smooth((length - s) / 5.0)
-            card, gate = (s - 30.0, *card[1:]), True
-        pose.put(*_on_floor(card, CARD_PLACES[row] * 0.8, lift, TIER_TILT), b, gate=gate)
-    return pose.out()
-
-
-# ---------------------------------------------------------------------------
-# Registry
-# ---------------------------------------------------------------------------
-
-# D: Field, straight (the owner, 2026-11-27). v2's Field with the view held still, facing the rows: no side-to-side sway.
-# The rows still come on toward the viewer and the cube still turns above them.
 def build_overlook3_d(grains, rng):
-    return t2.build_overlook2_b(grains, rng)
+    pts = []
+    _cube(pts, 15.0, 250, rng, "cube")
+    pts = [(x, y + FIELD_CUBE_Y, z, k, b) for x, y, z, k, b in pts]
+    left = grains - len(pts)
+    for row in range(3):
+        z0 = -FIELD_DEEP / 2 + FIELD_DEEP * (row + 0.5) / 3
+        for x, y in t2._fill(lambda x, y: True, (-4.0, -4.0, 4.0, 4.0), 22, rng):
+            pts.append((-44.0 + x, FIELD_FLOOR + y, z0, "mark", row, x, y, 0.0))
+        n = (left - 66) // 3 if row < 2 else grains - len(pts)
+        for m in _words(rng, 82.0, n):
+            pts.append((-34.0 + m, FIELD_FLOOR, z0, "text", row, m, 0.0, rng.gauss(0, 0.5)))
+    return dp._by_angle(pts)
 
 
 def eval_overlook3_d(name, points, scene, now):
@@ -498,25 +333,25 @@ def eval_overlook3_d(name, points, scene, now):
     for rec in points:
         kind = rec[3]
         if kind == "cube":
-            x, y, z = _turn(rec[0], rec[1] - t2.FIELD_CUBE_Y, rec[2], spin)
-            pose.put(x, y + t2.FIELD_CUBE_Y - 2.0 * sin(TAU * d / 3.6), z, rec[4])
+            x, y, z = _turn(rec[0], rec[1] - FIELD_CUBE_Y, rec[2], spin)
+            pose.put(x, y + FIELD_CUBE_Y - 2.0 * sin(TAU * d / 3.6), z, rec[4])
             continue
         row = rec[4]
-        z0 = -t2.FIELD_DEEP / 2 + t2.FIELD_DEEP * (row + 0.5) / 3
-        z = (z0 + t2.FIELD_SPEED * d + t2.FIELD_DEEP / 2) % t2.FIELD_DEEP - t2.FIELD_DEEP / 2
-        fade = _smooth((z + t2.FIELD_DEEP / 2) / 18.0) * _smooth((t2.FIELD_DEEP / 2 - z) / 18.0)
+        z0 = -FIELD_DEEP / 2 + FIELD_DEEP * (row + 0.5) / 3
+        z = (z0 + FIELD_SPEED * d + FIELD_DEEP / 2) % FIELD_DEEP - FIELD_DEEP / 2
+        fade = _smooth((z + FIELD_DEEP / 2) / 18.0) * _smooth((FIELD_DEEP / 2 - z) / 18.0)
         if kind == "mark":
-            pose.put(-44.0 + rec[5], t2.FIELD_FLOOR, z + rec[6], 1.05 * fade, gate=True)
+            pose.put(-44.0 + rec[5], FIELD_FLOOR, z + rec[6], 1.05 * fade, gate=True)
         else:
-            pose.put(rec[0], t2.FIELD_FLOOR, z + rec[7], 1.15 * fade, gate=True)
+            pose.put(rec[0], FIELD_FLOOR, z + rec[7], 1.15 * fade, gate=True)
     return pose.out()
 
 
-FORMS = ("prompt3_b", "globe3_a", "globe3_b", "globe3_c", "message3_a", "overlook3_a", "overlook3_b", "overlook3_c", "overlook3_d")
+FORMS = ("globe3_a", "globe3_c", "message3_a", "overlook3_b", "overlook3_d")
 BUILDERS = {name: globals()[f"build_{name}"] for name in FORMS}
 EVAL = {name: globals()[f"eval_{name}"] for name in FORMS}
-NAMES = {"prompt3_b": "Glyph", "globe3_a": "Lens", "globe3_b": "Unfold", "globe3_c": "Results", "message3_a": "Ink",
-         "overlook3_a": "Review", "overlook3_b": "Cycle", "overlook3_c": "Tiers", "overlook3_d": "Field straight"}
+NAMES = {"globe3_a": "Lens", "globe3_c": "Results", "message3_a": "Ink",
+         "overlook3_b": "Cycle", "overlook3_d": "Field straight"}
 
 
 def extend(eval_targets):
@@ -529,14 +364,13 @@ def extend(eval_targets):
 
 if __name__ == "__main__":
     # Each concept has the Devs grain count and a manifest entry, finite targets, no grain past the bright cap, and
-    # stays inside the Devs form box over 12 s. Glyph's sway stays within 15 degrees.
+    # stays inside the Devs form box over 12 s.
     # Run it as scripts/capped /usr/bin/python desktop/icons_tools3.py
     import random
     import types
 
     import icons_tools3 as tools  # The registered module, as devs_pack loaded it.
 
-    assert abs(GLYPH_YAW) + GLYPH_SWAY <= math.radians(15.0)
     trouble = []
     for name in tools.BUILDERS:
         pts = tools.BUILDERS[name](640, random.Random(sum(map(ord, name))))

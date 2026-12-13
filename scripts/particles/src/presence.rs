@@ -5,7 +5,7 @@ use std::collections::HashMap;
 pub const MAX_GRAINS: usize = 16384;
 type Point = [f32; 4];
 pub fn voiced(n: &str) -> bool {
-    matches!(n, "sphere" | "helix" | "halo" | "ear" | "burst" | "ridges")
+    matches!(n, "sphere" | "helix" | "ear")
 }
 
 pub struct Presence {
@@ -323,7 +323,7 @@ impl Presence {
                 ),
                 "breath" => genesis::breath_targets(now, age, fire, out),
                 n if voiced(n) => {
-                    self.voice.targets(form, n, now, gates, out);
+                    self.voice.targets(form, n, now, out);
                     if self.light && n == "sphere" {
                         for p in out {
                             p[2] *= 0.7
@@ -363,7 +363,6 @@ impl Presence {
                     self.pack.form("helix"),
                     "helix",
                     now,
-                    &mut [0.; 640],
                     &mut self.held[..640],
                 );
             }
@@ -376,9 +375,6 @@ pub(crate) fn form_name(command: &str) -> Option<&'static str> {
     Some(match command {
         "listening" | "helix" => "helix",
         "orb" | "ear" => "ear",
-        "halo" => "halo",
-        "ridges" => "ridges",
-        "burst" => "burst",
         "transcribing" | "rows" => "rows",
         "speaking" | "sphere" => "sphere",
         "permission" | "question" => "question",

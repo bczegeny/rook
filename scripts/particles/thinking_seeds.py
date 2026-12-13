@@ -10,9 +10,7 @@ from reference import ov
 # Keep this order in sync with FORMS in thinking.rs.
 FORMS = (
     "rook", "lattice", "astrolabe", "tesseract", "prism", "globe", "rows", "hourglass",
-    "aperture", "quill", "scan", "spinner", "cloud", "question", "sink", "power",
-    "figure", "exclaim", "chest", "sword", "pickaxe", "coins", "magnifier", "page",
-    "prompt", "cog", "book", "message", "overlook", "eye", "film", "branch", "tiles",
+    "aperture", "spinner", "cloud", "question", "sink", "power",
 )
 
 
@@ -30,15 +28,6 @@ def seed(name, point):
     if name == "aperture":
         _, _, kind, angle, a, b = point
         return angle, a, b, ("ring", "arm", "ember").index(kind)
-    if name == "quill":
-        _, _, a, b, c, kind = point
-        return a, b, c, ("pen", "tip", "grip", "ink").index(kind)
-    if name == "scan":
-        _, _, kind, a, b = point
-        if kind == 2:
-            radius = 40.0 + b
-            return kind, radius * math.cos(a), radius * math.sin(a)
-        return kind, a, b
     if name == "spinner":
         return point[2:]
     return point

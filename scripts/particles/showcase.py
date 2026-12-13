@@ -12,12 +12,11 @@ CHAPTERS = [
         ("rest", "At rest", 3.5), ("listening", "Listening", 4),
         ("transcribing", "Transcribing", 2.5), ("rook", "Thinking", 3),
         ("lattice", "Lattice", 2.5), ("astrolabe", "Astrolabe", 2.5),
-        ("tesseract", "Tesseract", 2.5), ("speaking", "Speaking", 4),
+        ("spinner2_a", "Orbit", 2.5), ("speaking", "Speaking", 4),
         ("permission", "Permission", 2.5), ("error", "Error", 2.5),
     ]),
     ("Listening", [
-        ("ear", "Orb", 2.5), ("ridges", "Ridges", 2.5), ("burst", "Burst", 2.5),
-        ("halo", "Ripples", 3), ("helix", "Helix", 3),
+        ("ear", "Orb", 2.5), ("helix", "Helix", 3),
     ]),
     ("Tools", [
         ("globe3_a", "Web search", 2.5), ("globe3_c", "Search results", 2.5),
@@ -83,7 +82,7 @@ def score():
             if command == "rest" or chapter == "Diagrams":
                 cues.append((tick, "light" if light else "dark"))
             cues.append((tick, command))
-            if command in ("listening", "speaking", "ear", "ridges", "burst", "halo", "helix"):
+            if command in ("listening", "speaking", "ear", "helix"):
                 for i in range(0, length - 12, 3):
                     t = i / FPS
                     energy = (0.5 + 0.5 * math.sin(15 * t + 1.8 * math.cos(7 * t))) ** 2

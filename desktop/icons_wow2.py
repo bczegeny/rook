@@ -1,9 +1,5 @@
-"""Round two of the gold-dust icons for WoW mode's six game lookups: figure (find_npc), exclaim (find_quest), chest
-(find_item), sword (find_upgrades), coins (find_price) and pickaxe (find_object). Each icon has three sketches,
-<icon>2_a, _b and _c in themes/devs/manifest.json, for the owner to pick from; overlay.ACTIVITY_FORMS names the
-picks. Round three adds new swords (sword3_a to _c) and a logical dig (pickaxe3_c and _d), not yet mapped.
+"""Gold-dust icons for the six WoW lookups.
 
-What makes all eighteen Devs, and nothing else is shared:
 - Gold dust on true 3D solids. Grains sit on the object's surfaces, lit by one key light from the upper left. A
   surface that faces away goes dark, so a box reads as a solid box, not as a front and a back outline.
 - The send forms' morph (devs_pack.eval_send_tech). The grains first ride the resting loop. Each part then leaves the
@@ -517,10 +513,7 @@ def _cycle(T, start, period):
 
 
 # ---------------------------------------------------------------------------
-# figure (find_npc): a solid bust, and rings that loop round it. The owner liked the rings of the last round, not
-# its dot. Explored: the loop as a ring (A), two lassos (B), a climbing coil (C), ripples at the feet, and a halo at
-# the shoulders. The ripples dropped: they read as a sonar ping, not as rings round the person. The halo read as a
-# saint.
+# Rings of dust circle the figure during an NPC search.
 # ---------------------------------------------------------------------------
 
 FIG_PROFILE = tuple((36.0 * math.sqrt(max(0.0, 1.0 - ((y - 25.0) / 46.0) ** 2)), y)
@@ -625,39 +618,8 @@ def _figure_b():
     return _Sketch("Lassos", arrive, parts, frame, hides=(2, 3))
 
 
-def _figure_c():
-    """A coil of dust winds up round the bust from its feet to its head, turning so its loops climb, as a search that
-    spirals in on the person."""
-    arrive = (0.0, 0.25, 0.5)  # The body, the head, the coil.
-
-    def parts(rng):
-        body, head = _fig_parts(rng, 225, 105)
-        return [body, head, _loose(310, rng, 1.0)]
-
-    def frame(T):
-        V = _view(0.0, -0.22)
-        al = _al(T, arrive[2])
-
-        def coil(rec):
-            g = rec[3]
-            u = g[7]
-            a = TAU * 1.8 * u - 2.1 * T
-            r = (47.0 - 15.0 * u) * (0.75 + 0.25 * al)
-            taper = _smooth(u / 0.12) * _smooth((1.0 - u) / 0.14)
-            even = _even_line(V, (-r * sin(a) * 11.3, -74.0, r * cos(a) * 11.3))
-            return (r * cos(a) + g[0], 28.0 - 74.0 * u + g[1], r * sin(a) + g[2], 0.0, 0.0, 0.0,
-                    (0.3 + 0.8 * taper) * even)
-
-        body = (I3, (0.0, 8.0 * (1.0 - _al(T, arrive[0])), 0.0), 1.0)
-        head = (I3, (0.0, -10.0 * (1.0 - _al(T, arrive[1])), 0.0), 1.0)
-        return V, (body, head, coil), _fig_hide(V)
-    return _Sketch("Coil", arrive, parts, frame, hides=(2,))
-
-
 # ---------------------------------------------------------------------------
-# exclaim (find_quest): a solid faceted "!", a tapered diamond bar over a diamond dot. Explored: the in-game marker's
-# turn (A), a pop-up from flat (B), a hop (C), a drip from bar to dot, and a bell's rock. The drip dropped: a small
-# falling drop is a moving dot. The rock dropped: its swinging dot was the same fault.
+# A faceted exclamation mark turns above the quest label.
 # ---------------------------------------------------------------------------
 
 BANG_TOP, BANG_FOOT, BANG_DOT, BANG_BASE = -50.0, 8.0, 27.0, 37.0
@@ -691,90 +653,8 @@ def _exclaim_a():
     return _Sketch("Marker", arrive, parts, frame)
 
 
-def _bang_ground(rng, n, rx=24.0, rz=11.0):
-    """A flat patch of dust on the ground under the mark."""
-    return [(rx * math.sqrt(s) * cos(TAU * t), BANG_BASE + 1.0, rz * math.sqrt(s) * sin(TAU * t), 0.0, 0.0, 0.0,
-             0.5, t) for s, t in _even(n, rng)]
-
-
-def _exclaim_b():
-    """A pop-up: the "!" lies flat on the ground and springs upright about its foot, like a page in a pop-up book.
-    It overshoots, quivers, stands, then folds down to pop again."""
-    arrive = (0.0, 0.25)  # The bar, the dot.
-    lock = _lock(arrive)
-
-    def parts(rng):
-        return list(_bang(rng, 440, 200))
-
-    def tilt(T):
-        c = _cycle(T, lock, 3.1)
-        if c < 0.0:
-            return math.pi / 2
-        if c < 0.42:
-            return math.pi / 2 * (1.0 - _ease_back(c / 0.42, 2.2))
-        if c < 2.25:
-            return -0.07 * exp(-(c - 0.42) / 0.3) * sin(13.0 * (c - 0.42))
-        if c < 2.6:
-            return math.pi / 2 * ((c - 2.25) / 0.35) ** 2
-        return math.pi / 2
-
-    def frame(T):
-        M = _mm(_ry(0.32), _rx(tilt(T)))
-        base = (0.0, BANG_BASE, 0.0)
-        return _view(0.0, -0.42), (_pose(M, base, (0.0, BANG_BASE + 10.0 * (1.0 - _al(T, arrive[0])), 0.0)),
-                                   _pose(M, base, (0.0, BANG_BASE - 10.0 * (1.0 - _al(T, arrive[1])), 0.0))), None
-    return _Sketch("Pop-up", arrive, parts, frame)
-
-
-def _exclaim_c():
-    """A hop: the "!" crouches, springs up with a quarter turn, lands and squashes. The bar lags the dot a beat, so
-    the mark stretches in the air and settles on landing, and the dust at its foot puffs out and back."""
-    arrive = (0.0, 0.15, 0.4)
-    lock = _lock(arrive)
-    P, AIR = 2.4, 0.46
-
-    def parts(rng):
-        bar, dot = _bang(rng, 370, 180)
-        return [_bang_ground(rng, 90), bar, dot]
-
-    def jump(c):
-        """(height, squash, turn) c seconds into a hop."""
-        if c < 0.0:
-            return 0.0, 1.0, 0.0
-        if c < 0.16:
-            return 0.0, 1.0 - 0.2 * _smooth(c / 0.16), 0.0
-        if c < 0.16 + AIR:
-            f = (c - 0.16) / AIR
-            return 88.0 * f * (1.0 - f), 1.0 + 0.12 * (1.0 - 2.0 * f) ** 2, _smooth(f)
-        a = c - 0.16 - AIR
-        return 0.0, 1.0 - 0.17 * exp(-a / 0.11) * cos(16.0 * a), 1.0
-
-    def frame(T):
-        c = _cycle(T, lock + 0.2, P)
-        hops = int((T - lock - 0.2) // P) if c >= 0.0 else 0
-        out = []
-        for lag in (0.035, 0.0):  # The bar lags the dot.
-            h, s, turn = jump(c - lag if c >= lag else (-1.0 if c < 0.0 else 0.0))
-            M = _mm(_ry(0.4 + 1.2 * (hops + turn)), _sc(1.0 / math.sqrt(s), s))
-            out.append(_pose(M, (0.0, BANG_BASE, 0.0), (0.0, BANG_BASE - h, 0.0)))
-        out[0] = (out[0][0], (out[0][1][0], out[0][1][1] + 12.0 * (1.0 - _al(T, arrive[1])), out[0][1][2]), 1.0)
-        out[1] = (out[1][0], (out[1][1][0], out[1][1][1] - 12.0 * (1.0 - _al(T, arrive[2])), out[1][1][2]), 1.0)
-        land = c - 0.16 - AIR if c >= 0.16 + AIR else -1.0
-
-        def ground(rec):
-            g = rec[3]
-            puff = exp(-land / 0.22) * _smooth(land / 0.05) if land >= 0.0 else 0.0
-            k = 1.0 + 0.45 * puff
-            return g[0] * k, g[1] - 7.0 * puff * (1.0 - g[0] ** 2 / 700.0), g[2] * k, 0.0, 0.0, 0.0, 1.0 + 0.6 * puff
-        return _view(0.0, -0.3), (ground, *out), None
-    return _Sketch("Hop", arrive, parts, frame)
-
-
 # ---------------------------------------------------------------------------
-# chest (find_item): a solid chest with a barrel lid on a hinge at the back. Explored: a lid that opens on a heap of
-# dust (A), a sealed lid that lifts a crack and lets dust out (B), an open chest that overflows (C), a chest built
-# plank by plank, and a lid that bursts open on a plume. The planks dropped: the build is the morph, not the hold.
-# The plume dropped: a tall plume over the chest blurred its silhouette.
+# The chest lid opens on a heap of dust.
 # ---------------------------------------------------------------------------
 
 CW, CD, RIM, CFOOT = 30.0, 17.0, -4.0, 24.0  # Half width, half depth, the rim's height and the foot's.
@@ -863,84 +743,8 @@ def _chest_a():
     return _Sketch("Open hoard", arrive, parts, frame)
 
 
-def _chest_b():
-    """The sealed chest: the lid lifts a crack, rattles and drops shut with a bounce. While it is up, dust sifts out of
-    the seam along the front and falls away down the chest's face."""
-    arrive = (0.0, 0.2, 0.45)  # The body, the lid, the dust inside.
-    lock = _lock(arrive)
-    P = 2.8
-
-    def lift(c):
-        if c < 0.0:
-            return 0.0
-        if c < 0.35:
-            return _ease_out(c / 0.35)
-        if c < 0.95:
-            return 1.0 + 0.08 * sin(38.0 * (c - 0.35)) * exp(-(c - 0.35) / 0.25)
-        if c < 1.15:
-            return 1.0 - ((c - 0.95) / 0.2) ** 2
-        return 0.18 * sin(math.pi * min(1.0, (c - 1.15) / 0.18))
-
-    def parts(rng):
-        return [_chest_body(rng, 250), _chest_lid(rng, 250), _loose(140, rng, 1.0, 0.2)]
-
-    def frame(T):
-        c = _cycle(T, lock + 0.2, P)
-
-        def spill(rec):
-            g = rec[3]
-            x0 = -24.0 + 48.0 * rec[2]
-            age = c - 0.12 - 0.75 * g[7]
-            if c < 0.0 or age < 0.0 or age > 0.75:
-                return x0 * 0.8, RIM + 4.0, 6.0, 0.0, 0.0, 0.0, 0.0  # Unseen, inside.
-            y = RIM - 3.0 * age + 0.5 * 150.0 * age * age
-            glow = _smooth(age / 0.08) * (1.0 - _smooth((age - 0.4) / 0.35)) * 1.1
-            return x0 + g[0] * 3.0, y, CD + 2.0 + 13.0 * age + g[2], 0.0, 0.0, 0.0, glow
-
-        lid = _lid_pose(0.24 * lift(c), -14.0 * (1.0 - _al(T, arrive[1])))
-        return _view(*CHEST_VIEW), ((I3, O3, 1.0), lid, spill), None
-    return _Sketch("Sealed", arrive, parts, frame)
-
-
-def _chest_c():
-    """The overflow: the lid stands open and the heap spills. Dust rolls over the front rim, pours down the chest's
-    face and spreads into a pile at its foot, then fades as more comes."""
-    arrive = (0.0, 0.2, 0.45, 0.5)  # The body, the lid, the heap, the stream.
-    lock = _lock(arrive)
-
-    def parts(rng):
-        return [_chest_body(rng, 200), _chest_lid(rng, 150), _loose(130, rng, 1.0, 0.3), _loose(160, rng, 1.0, 0.5)]
-
-    def frame(T):
-        o = _ease_back((T - lock) / 0.8, 1.2) if T > lock else 0.0
-        flow = _smooth((T - lock - 0.5) / 0.6)
-
-        def stream(rec):
-            g = rec[3]
-            c = (g[7] + 0.3 * T) % 1.0
-            xs = (rec[2] - 0.5) * 16.0
-            if c < 0.35:  # Rolling to the front rim over the heap.
-                f = c / 0.35
-                x, y, z = xs * (0.5 + 0.5 * f), RIM - 15.0 * (1.0 - f * f), (CD - 3.0) * f
-            elif c < 0.72:  # Falling down the face.
-                f = (c - 0.35) / 0.37
-                x, y, z = xs, RIM + (CFOOT - RIM) * f * f, CD + 1.5 + 5.0 * f
-            else:  # Spreading into the pile.
-                f = (c - 0.72) / 0.28
-                x, y, z = xs * (1.0 + 0.5 * f), CFOOT - 2.0 * (1.0 - f), CD + 6.5 + 10.0 * f
-            glow = flow * _smooth(c / 0.08) * (1.0 - _smooth((c - 0.8) / 0.2)) * 1.1
-            return x + g[0], y + g[1], z + g[2], 0.0, 0.0, 0.0, glow
-
-        lid = _lid_pose(2.0 * o, -14.0 * (1.0 - _al(T, arrive[1])))
-        return _view(*CHEST_VIEW), ((I3, O3, 1.0), lid, _heap(15.0 * min(1.0, o) ** 0.8, _smooth(o * 2.0), T, 0.09),
-                                    stream), None
-    return _Sketch("Overflow", arrive, parts, frame)
-
-
 # ---------------------------------------------------------------------------
-# sword (find_upgrades): a solid sword with a diamond blade, a guard, a grip and a faceted pommel. Explored: drawn up
-# out of a pool of dust (A), two swords that cross and clash (B), a twirl (C), a blade that sharpens from a blur,
-# and a sword that climbs in steps. The blur dropped: a soft blade read as a smudge. The steps read as an arrow.
+# The sword has a diamond blade, a guard, a grip and a faceted pommel.
 # ---------------------------------------------------------------------------
 
 def _sword(rng, n_blade, n_guard, n_grip, n_pommel):
@@ -953,101 +757,6 @@ def _sword(rng, n_blade, n_guard, n_grip, n_pommel):
                               (0.0, c, -5.2)],
                    [(t, a, b) for t in (0, 1) for a, b in ((2, 3), (3, 4), (4, 5), (5, 2))], rng, 0.45)
     return [blade, guard, grip, pommel]
-
-
-POOL_Y = 33.0
-
-
-def _sword_a():
-    """Drawn from dust: a pool of dust lies on the ground, and the sword rises out of it point first. Each grain stays
-    in the pool until the blade carries its place up through the surface, so the dust streams up into the steel.
-    Then it turns slowly over the pool."""
-    arrive = (0.0, 0.2, 0.25, 0.3, 0.35)  # The pool, then the sword's blade, guard, grip and pommel, into the pool.
-    rise_at = MORPH + 0.35 + FLY + 0.2
-
-    def parts(rng):
-        return [_loose(100, rng, 1.0, 0.3), *_sword(rng, 300, 100, 60, 80)]
-
-    def frame(T):
-        r = _ease_back((T - rise_at) / 1.5, 0.7) if T > rise_at else 0.0
-        off = 100.0 * (1.0 - r)
-        hold = max(0.0, T - rise_at - 1.5)
-        R = _ry(0.35 + 0.7 * sin(0.8 * hold) * _smooth(hold / 1.2))
-        bob = 1.5 * sin(1.6 * hold)
-        swirl = 0.55 * T
-
-        def pool(rec, rad=None):
-            g = rec[3]
-            a = TAU * g[7] + swirl
-            rad = 3.0 + 25.0 * math.sqrt(rec[2]) if rad is None else rad
-            return rad * cos(a) + g[0], POOL_Y + g[1], rad * sin(a) + g[2], 0.0, 0.0, 0.0, 0.55
-
-        def steel(rec):
-            x, y, z, nx, ny, nz, _ = _place((R, (0.0, off + bob, 0.0), 1.0), rec)
-            up = 1.0 - _smooth((y - POOL_Y + 2.0) / 6.0)
-            if up >= 1.0:
-                return x, y, z, nx, ny, nz, 1.0
-            px, py, pz, *_ = pool(rec)
-            if up < 0.5:
-                return px + (x - px) * up, py + (y - py) * up, pz + (z - pz) * up, 0.0, 0.0, 0.0, 0.55
-            return px + (x - px) * up, py + (y - py) * up, pz + (z - pz) * up, nx, ny, nz, up
-        return _view(0.0, -0.3), (pool, steel, steel, steel, steel), None
-    return _Sketch("Drawn", arrive, parts, frame)
-
-
-def _sword_b():
-    """Crossed swords, for gear held against gear: two blades swing in from either side and cross with a clash. The
-    pair turns slowly, and now and then the blades part and clash again."""
-    arrive = (0.0, 0.15)
-    lock = _lock(arrive)
-    X, MID, S = (0.0, -6.0, 0.0), (0.0, -24.0, 0.0), 0.86  # Where they cross, the blade's middle, their scale.
-
-    def parts(rng):
-        return [sum(_sword(rng, 175, 60, 35, 50), []), sum(_sword(rng, 175, 60, 35, 50), [])]
-
-    def frame(T):
-        hold = max(0.0, T - lock)
-        c = _cycle(hold, 1.2, 2.8)
-        apart = 0.0
-        if 0.0 <= c < 0.4:
-            apart = _smooth(c / 0.4)
-        elif 0.4 <= c < 0.7:
-            apart = 1.0
-        elif 0.7 <= c < 1.05:
-            apart = 1.0 - _ease_back((c - 0.7) / 0.35, 2.6)
-        Y = _ry(0.45 * sin(0.55 * hold))
-        poses = []
-        for k, side in ((0, 1.0), (1, -1.0)):
-            a = side * (0.62 + 0.22 * apart + 0.9 * (1.0 - _al(T, arrive[k])))
-            M = _mm(Y, _rz(a), _sc(S))
-            to = _mv(Y, (side * 9.0 * apart, X[1], side * 3.2))
-            poses.append(_pose(M, MID, to))
-        return _view(0.0, -0.18), tuple(poses), None
-    return _Sketch("Crossed", arrive, parts, frame)
-
-
-def _sword_c():
-    """The flourish: the sword twirls a full turn about its balance point, sweeping through depth as it goes, and
-    lands upright with a small settle. Then it holds and twirls again."""
-    arrive = (0.0, 0.1, 0.15, 0.2)
-    lock = _lock(arrive)
-
-    def parts(rng):
-        return _sword(rng, 300, 120, 90, 130)
-
-    def frame(T):
-        c = _cycle(T, lock + 0.5, 3.6)
-        if c < 0.0:
-            th = 0.0
-        elif c < 2.1:
-            f = c / 2.1
-            th = TAU * f * f * f * (f * (6.0 * f - 15.0) + 10.0)
-        else:
-            th = TAU + 0.13 * exp(-(c - 2.1) / 0.25) * sin(11.0 * (c - 2.1))
-        M = _mm(_ry(0.42 + 0.2 * sin(th)), _rz(th))
-        poses = tuple(_pose(M, (0.0, -10.0, 0.0), (0.0, -10.0 + 10.0 * (1.0 - _al(T, a)), 0.0)) for a in arrive)
-        return _view(0.0, -0.16), poses, None
-    return _Sketch("Flourish", arrive, parts, frame)
 
 
 # ---------------------------------------------------------------------------
@@ -1221,11 +930,7 @@ def _coins_c():
 
 
 # ---------------------------------------------------------------------------
-# pickaxe (find_object): a solid pick with a round haft, a collar and two curved horns. Explored: a swing that
-# strikes the ground and throws up dust (A), taps that chip a rock (B), quick chops that dig a pile (C), a pick that
-# spins on its haft to point the way, a pry that levers up a clod, and a pick thrown end over end. The spin dropped:
-# edge on, its head shrank to a bright knot, an orb. The clod was a dense knot too. The throw read as the sword's
-# flourish.
+# The pick has a round haft, a collar and two curved horns.
 # ---------------------------------------------------------------------------
 
 def _bez(a, b, c):
@@ -1251,65 +956,8 @@ def _swing_pose(alpha, grip_at, scale=0.8, yaw=0.3):
     return _pose(_mm(_ry(yaw), _rz(alpha), _sc(scale)), (0.0, 36.0, 0.0), _mv(_ry(yaw), grip_at))
 
 
-def _pickaxe_a():
-    """The strike: the pick rises slowly over the grip, hangs, swings down hard and bites the ground. Dust leaps up
-    from the strike in arcs, lands, and drifts back to lie still before the next blow."""
-    arrive = (0.0, 0.15, 0.3)  # The dust on the ground, the haft, the head.
-    lock = _lock(arrive)
-    GRIP, RAISED, STRIKE, P = (30.0, 32.0, 0.0), 0.28, -1.13, 1.9
-    HIT = (-26.0, 40.0)  # Where the horn bites.
-
-    def parts(rng):
-        dust = []
-        for s, t in _even(130, rng):
-            r, a = 26.0 * math.sqrt(s), TAU * t
-            dust.append((HIT[0] + 1.2 * r * cos(a), 40.0, 0.5 * r * sin(a), 0.0, 0.0, 0.0, 0.6, t))
-        return [dust, *_pick(rng, 150, 360)]
-
-    def alpha(c):
-        if c < 0.0:
-            return RAISED
-        if c < 0.25:
-            return STRIKE + 0.1 * sin(math.pi * c / 0.25) * exp(-c / 0.15)
-        if c < 0.55:
-            return STRIKE
-        if c < 1.35:
-            return STRIKE + (RAISED - STRIKE) * _smooth((c - 0.55) / 0.8)
-        if c < 1.5:
-            return RAISED
-        return RAISED + (STRIKE - RAISED) * ((c - 1.5) / 0.4) ** 2
-
-    def frame(T):
-        c = _cycle(T, lock - 1.35, P)
-        hit = c if c >= 0.0 and T >= lock + 0.4 - 1e-9 else -1.0  # Seconds since the last blow.
-        pick = _swing_pose(alpha(c), GRIP)
-        pick = (pick[0], (pick[1][0], pick[1][1] - 12.0 * (1.0 - _al(T, arrive[1])), pick[1][2]), 1.0)
-
-        def dust(rec):
-            g = rec[3]
-            dx, dz = g[0] - HIT[0], g[2]
-            near = 1.0 - min(1.0, math.hypot(dx, 2.0 * dz) / 32.0)
-            h = (8.0 + 30.0 * rec[2]) * (0.25 + 0.75 * near)
-            tau = 0.3 + 0.25 * math.sqrt(h / 38.0)
-            out = 4.0 + 16.0 * rec[2]
-            ux, uz = _unit((dx, 0.0, dz))[0::2] if dx or dz else (1.0, 0.0)
-            if hit < 0.0:
-                return g[0], g[1], g[2], 0.0, 0.0, 0.0, 1.0
-            if hit < tau:
-                f = hit / tau
-                return (g[0] + ux * out * f, 40.0 - 4.0 * h * f * (1.0 - f), g[2] + uz * out * f, 0.0, 0.0, 0.0,
-                        1.0 + 0.6 * (1.0 - f))
-            back = 1.0 - _smooth((hit - tau) / 0.9)
-            return g[0] + ux * out * back, 40.0, g[2] + uz * out * back, 0.0, 0.0, 0.0, 1.0
-        return _view(0.0, -0.22), (dust, pick, pick), None
-    return _Sketch("Strike", arrive, parts, frame)
-
-
-ROCK_C, ROCK_R = (-14.0, 20.0, 0.0), 21.0
-
-
-def _rock(rng, n, c=ROCK_C, r=ROCK_R, floor=40.0):
-    """A faceted rock: an icosahedron with its corners pushed in and out, centred at c, cut flat at floor."""
+def _rock(rng, n, c, r, floor):
+    """A faceted rock with uneven corners, centred at c and cut flat at floor."""
     t = (1.0 + math.sqrt(5.0)) / 2.0
     base = [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t), (0, -1, -t), (0, 1, -t),
             (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1)]
@@ -1323,113 +971,11 @@ def _rock(rng, n, c=ROCK_C, r=ROCK_R, floor=40.0):
     return _poly(n, verts, tris, rng, 0.42)
 
 
-def _pickaxe_b():
-    """The ore node: a faceted rock, and a pick that taps it in a steady rhythm. Each blow jolts the rock and knocks
-    chips of dust off its struck face; they tumble down, then creep back up and close over the face."""
-    arrive = (0.0, 0.2, 0.35)  # The rock with its chips, the haft, the head.
-    lock = _lock(arrive)
-    GRIP, UP, TAP, P = (40.0, 34.0, 0.0), 0.12, -0.62, 1.4
-    HIT = (2.0, 4.0, 0.0)
-
-    def parts(rng):
-        rock = _rock(rng, 300)
-        rock.sort(key=lambda g: math.dist(g[:3], HIT))
-        return [rock, *_pick(rng, 110, 230)]
-
-    def alpha(c):
-        if c < 0.0:
-            return UP
-        if c < 0.2:
-            return TAP + 0.08 * sin(math.pi * c / 0.2)
-        if c < 1.0:
-            return TAP + (UP - TAP) * _smooth((c - 0.2) / 0.8)
-        if c < 1.1:
-            return UP
-        return UP + (TAP - UP) * ((c - 1.1) / 0.3) ** 2
-
-    def frame(T):
-        c = _cycle(T, lock - 1.0, P)
-        hit = c if c >= 0.0 and T >= lock + 0.4 - 1e-9 else -1.0
-        jolt = 1.8 * exp(-hit / 0.09) * sin(40.0 * hit) if hit >= 0.0 else 0.0
-        pick = _swing_pose(alpha(c), GRIP, 0.68, 0.25)
-        pick = (pick[0], (pick[1][0], pick[1][1] - 12.0 * (1.0 - _al(T, arrive[1])), pick[1][2]), 1.0)
-
-        def rock(rec):
-            g = rec[3]
-            x, y, z = g[0] + jolt, g[1], g[2]
-            chip = math.dist(g[:3], HIT) < 11.0 and hit >= 0.0
-            if not chip:
-                return x, y, z, g[3], g[4], g[5], 1.0
-            r = rec[2]
-            fall = 0.45 + 0.2 * r
-            if hit < fall:
-                f = hit / fall
-                ox, oy = g[0] + (14.0 + 18.0 * r) * f, g[1] - (16.0 + 16.0 * r) * 4.0 * f * (1.0 - f) * 0.6
-                oy += (40.0 - g[1]) * f * f
-                return ox, oy, g[2] + 6.0 * (r - 0.5) * f, 0.0, 0.0, 0.0, 1.1
-            back = _smooth((hit - fall) / 0.7)
-            ox, oy = g[0] + (14.0 + 18.0 * r) * (1.0 - back), 40.0 + (g[1] - 40.0) * back
-            return ox, oy, g[2] * back + 3.0 * (r - 0.5) * (1.0 - back), *(v * back for v in g[3:6]), 1.0
-        return _view(0.0, -0.22), (rock, pick, pick), None
-    return _Sketch("Ore node", arrive, parts, frame)
-
-
-def _pickaxe_c():
-    """The dig: the pick chops at the ground in a quick, steady rhythm, and each chop throws a spadeful of dust in an
-    arc onto a pile beside the hole. After four chops the pile slumps and slides back into the hole."""
-    arrive = (0.0, 0.15, 0.3)  # The dust, the haft, the head.
-    lock = _lock(arrive)
-    GRIP, UP, CHOP, BEAT, P = (30.0, 32.0, 0.0), -0.5, -1.13, 0.72, 3.6
-    HOLE, PILE = (-26.0, 40.0), (-62.0, 40.0)
-
-    def parts(rng):
-        return [_loose(140, rng, 0.85, 0.4), *_pick(rng, 160, 340)]
-
-    def alpha(c):
-        if c < 0.0 or c >= 4 * BEAT:
-            return UP + (CHOP - UP) * 0.15 if c >= 4 * BEAT else UP
-        b = c % BEAT
-        if b < 0.18:
-            return UP + (CHOP - UP) * (b / 0.18) ** 2
-        if b < 0.3:
-            return CHOP
-        return CHOP + (UP - CHOP) * _smooth((b - 0.3) / 0.42)
-
-    def frame(T):
-        c = _cycle(T, lock + 0.1, P)
-        pick = _swing_pose(alpha(c), GRIP)
-        pick = (pick[0], (pick[1][0], pick[1][1] - 12.0 * (1.0 - _al(T, arrive[1])), pick[1][2]), 1.0)
-        slump = _smooth((c - 4 * BEAT + 0.1) / 0.7) if c >= 0.0 else 0.0
-
-        def dust(rec):
-            g = rec[3]
-            u, r = g[7], rec[2]
-            # In the hole: loose dust round where the horn bites.
-            hx, hz = HOLE[0] + 34.0 * (r - 0.5), 16.0 * (u * 7.0 % 1.0 - 0.5)
-            # On the pile: a round mound, filled in from its foot up as the chops come.
-            a, rad = TAU * (u * 13.0 % 1.0), math.sqrt(1.0 - u * 0.9)
-            px, pz = PILE[0] + 19.0 * rad * cos(a), 11.0 * rad * sin(a)
-            py = 40.0 - 10.0 * (1.0 - rad * rad)
-            k = int(u * 4.0)
-            since = c - k * BEAT - 0.18  # Seconds since this grain's chop bit.
-            if c < 0.0 or since < 0.0:
-                return hx + g[0], 40.0, hz + g[2], 0.0, 0.0, 0.0, 0.4
-            if since < 0.42:
-                f = since / 0.42
-                return (hx + (px - hx) * f, 40.0 + (py - 40.0) * f - 30.0 * 4.0 * f * (1.0 - f), hz + (pz - hz) * f,
-                        0.0, 0.0, 0.0, 1.05)
-            return (px + (hx - px) * slump + g[0], py + (40.0 - py) * slump, pz + (hz - pz) * slump + g[2],
-                    0.0, 0.0, 0.0, 0.9 - 0.35 * slump)
-        return _view(0.0, -0.22), (dust, pick, pick), None
-    return _Sketch("Dig", arrive, parts, frame)
-
-
 # ---------------------------------------------------------------------------
 # Round three, after the owner's review on 2026-11-27. The rule: nothing lies under a 3D object, no pool, floor,
 # shadow, puff or pile. It floats free, as the other Devs forms do.
 #
-# sword (find_upgrades), three new drawn swords. Live, find_upgrades turns to prices 2.2 s in, so each sword has
-# landed by about 1.9 s and starts its own motion inside that turn.
+# The sword starts to turn before the prices appear at 2.2 seconds.
 # ---------------------------------------------------------------------------
 
 def _bands(gs, k):
@@ -1465,90 +1011,11 @@ def _sword3_a():
     return _Sketch("Forged", arrive, parts, frame)
 
 
-MOUTH = 30.0  # sword3_b's sheath mouth, a level no one sees: steel below it is in the sheath.
-
-
-def _sword3_b():
-    """Unsheathed: the sword hangs point down in a sheath no one sees, only its hilt showing. It is drawn straight up,
-    its steel appearing as it slides out of the sheath's mouth. Clear of it, the sword turns over to stand point up
-    and sways, then turns back and slides home, to be drawn again."""
-    arrive = (0.0, 0.12, 0.17, 0.22)  # The blade pours into the sheath, then the guard, grip and pommel set on it.
-    lock = _lock(arrive)
-    DRAW, P, LAG = 70.0, 5.3, 0.35  # LAG: a grain trails its place by about this long on its spring.
-
-    def parts(rng):
-        return _sword(rng, 370, 120, 80, 70)
-
-    def motion(c):
-        """(drawn, turned over), each 0 to 1, c seconds into a draw."""
-        if 0.0 <= c < 0.7:
-            return _smooth(c / 0.7), 0.0
-        if 0.7 <= c < 4.2:
-            return 1.0, _ease_back((c - 0.7) / 1.0, 1.0) if c < 3.4 else 1.0 - _smooth((c - 3.4) / 0.8)
-        if 4.2 <= c < 4.9:
-            return 1.0 - _smooth((c - 4.2) / 0.7), 0.0
-        return 0.0, 0.0
-
-    def sheathed(pose, trail):
-        """Steel shows once the place its grain trails behind, trail below its own, is out of the sheath, so no grain
-        lights below the mouth while it catches up."""
-        def f(rec):
-            x, y, z, nx, ny, nz, glow = _place(pose, rec)
-            return x, y, z, nx, ny, nz, glow * (1.0 - _smooth((y + trail - MOUTH + 1.0) / 2.5))
-        return f
-
-    def frame(T):
-        c = _cycle(T, lock - 0.3, P)
-        draw, flip = motion(c)
-        trail = DRAW * (draw - motion(c - LAG)[0]) if c >= LAG else 0.0
-        top = MOUTH - 0.5 - DRAW * draw  # Where the blade meets the guard.
-        M = _mm(_ry(0.38 + 0.3 * sin(1.1 * T)), _rz(math.pi * (1.0 + flip)))  # It turns over about its middle.
-        return _view(0.0, -0.18), tuple(
-            sheathed(_pose(M, (0.0, -12.0, 0.0), (0.0, top + 12.0 - 8.0 * (1.0 - _al(T, a)), 0.0)), trail)
-            for a in arrive), None
-    return _Sketch("Unsheathed", arrive, parts, frame)
-
-
-def _sword3_c():
-    """Tempered: the blade is forged edge by edge. Its four ridges set first, from the guard to the tip, then its faces
-    fill in between them, each band landing hot and cooling. While the sword sways, a temper band of its own steel
-    runs up the blade from the guard to the tip now and then."""
-    K = 4
-    arrive = (0.0, 0.05, 0.1, *(0.18 + 0.07 * j for j in range(K)), *(0.45 + 0.07 * j for j in range(K)))
-    lock = _lock(arrive)
-
-    def parts(rng):
-        blade, guard, grip, pommel = _sword(rng, 370, 120, 80, 70)
-        faces = 370 - round(370 * 0.5)  # _sweep lists its faces' grains first, then its ridges'.
-        return [pommel, grip, guard, *_bands(blade[faces:], K), *_bands(blade[:faces], K)]
-
-    def temper(pose, at, e):
-        def f(rec):
-            x, y, z, nx, ny, nz, glow = _place(pose, rec)
-            return x, y, z, nx, ny, nz, glow * (1.0 + e * (0.5 * exp(-((rec[3][7] - at) / 0.13) ** 2) - 0.2))
-        return f
-
-    def frame(T):
-        hold = max(0.0, T - lock)
-        R = _mm(_rz(0.07 * sin(0.7 * hold)), _ry(0.4 + 0.5 * sin(0.85 * hold) * _smooth(hold / 1.2)))
-        bob = 1.6 * sin(1.6 * hold) * _smooth(hold / 1.0)
-        c = _cycle(T, lock - 0.2, 2.6)
-        poses = []
-        for p, a in enumerate(arrive):
-            pose = _cooling(_pose(R, to=(0.0, bob + 7.0 * (1.0 - _al(T, a)), 0.0)), a, T)
-            if p >= 3 and 0.0 <= c < 0.85:
-                pose = temper(pose, -0.3 + 1.6 * c / 0.85, sin(math.pi * c / 0.85))
-            poses.append(pose)
-        return _view(0.0, -0.18), tuple(poses), None
-    return _Sketch("Tempered", arrive, parts, frame)
-
-
 # ---------------------------------------------------------------------------
-# pickaxe (find_object), round three: sketch C's quick chops, made logical. The pick chops at an ore chunk that floats
-# free. What a chop knocks off flies away and fades; nothing knocked off comes back.
+# The pick chips away at a floating chunk of ore.
 # ---------------------------------------------------------------------------
 
-PICK_GRIP, PICK_UP, PICK_CHOP, PICK_BEAT = (30.0, 32.0, 0.0), -0.5, -1.13, 0.72  # As the dig's (sketch C).
+PICK_GRIP, PICK_UP, PICK_CHOP, PICK_BEAT = (30.0, 32.0, 0.0), -0.5, -1.13, 0.72
 
 
 def _chop(c):
@@ -1603,80 +1070,6 @@ def _pick_pose(T, c, arrive):
     return pick[0], (pick[1][0], pick[1][1] - 12.0 * (1.0 - _al(T, arrive)), pick[1][2]), 1.0
 
 
-def _pickaxe3_c():
-    """Chips: four quick chops and a breath at an ore chunk floating free. Each bite jolts the chunk, knocks it round a
-    little, and throws a spray of chips off its struck face; they fly out, slow, and fade into loose dust that drifts
-    away. The chunk keeps turning, so every chop meets a fresh face."""
-    arrive = (0.0, 0.0, 0.15, 0.3)  # The chunk, its chips (unseen at the struck face), the haft, the head.
-    lock = _lock(arrive)
-    P = 3.6
-    bites = tuple(j * PICK_BEAT + 0.18 for j in range(4))
-
-    def parts(rng):
-        return [_rock(rng, 270, O3, CHUNK_R, math.inf), _loose(60, rng, 1.0, 0.4), *_pick(rng, 110, 200)]
-
-    def frame(T):
-        c = _cycle(T, lock + 0.1, P)
-        hit = _since(c, bites)
-        knocks = (int((T - lock - 0.1) // P) * 4 + sum(1 for b in bites if b <= c)) if c >= 0.0 else 0
-        turn = 0.08 * T + 0.22 * (knocks - 1 + _ease_out(hit / 0.3) if hit >= 0.0 else knocks)
-        jolt = 1.6 * exp(-hit / 0.09) * sin(40.0 * hit) if hit >= 0.0 else 0.0
-        chunk = _pose(_mm(_ry(turn), _rx(0.3)), O3, tuple(k - jolt * f for k, f in zip(CHUNK_C, FACE)))
-        pick = _pick_pose(T, c, arrive[2])
-        return _view(0.0, -0.22), (chunk, _chips(c, bites), pick, pick), None
-    return _Sketch("Chips", arrive, parts, frame)
-
-
-def _pickaxe3_d():
-    """Split: three chops each knock chips off the floating chunk, and it shrinks toward the struck face. The fourth
-    splits what is left in two. The halves tumble apart and crumble into dust, and while the pick rests raised the
-    drifting dust gathers into a fresh chunk for the next round."""
-    arrive = (0.0, 0.0, 0.15, 0.3)
-    lock = _lock(arrive)
-    P = 4.2
-    bites = tuple(j * PICK_BEAT + 0.18 for j in range(4))
-    split = bites[3]
-    side = _unit((FACE[1], -FACE[0], 0.0))  # Across the stroke: the halves part this way.
-
-    def parts(rng):
-        return [_rock(rng, 270, O3, CHUNK_R, math.inf), _loose(60, rng, 1.0, 0.4), *_pick(rng, 110, 200)]
-
-    def frame(T):
-        c = _cycle(T, lock + 0.1, P)
-        knocks = sum(1 for b in bites[:3] if b <= c)
-        size = 1.0 - 0.14 * (knocks - 1 + _ease_out((c - bites[knocks - 1]) / 0.15)) if knocks else 1.0
-        hit = _since(c, bites[:3])
-        jolt = 1.6 * exp(-hit / 0.09) * sin(40.0 * hit) if hit >= 0.0 and c < split else 0.0
-        R = _mm(_ry(0.1 * T), _rx(0.3))
-        mid = tuple(s + (k - s) * size - jolt * f for s, k, f in zip(STRIKE_AT, CHUNK_C, FACE))
-        sp = c - split
-        gather = _smooth((c - 3.0) / 0.95)
-
-        def chunk(rec):
-            g = rec[3]
-            p, nrm = _mv(R, g[:3]), _mv(R, g[3:6])
-            if sp < 0.0:
-                return mid[0] + size * p[0], mid[1] + size * p[1], mid[2] + size * p[2], *nrm, 1.0
-            # The halves part across the stroke and tumble apart, then crumble into drifting dust.
-            s = 1.0 if p[0] * side[0] + p[1] * side[1] + p[2] * side[2] >= 0.0 else -1.0
-            part = _ease_out(sp / 0.5)
-            q = _mv(_rz(s * 0.9 * part), p)
-            crumble = _smooth((sp - 0.2) / 0.55)
-            a, b = TAU * rec[2], g[7] * 5.17 % 1.0
-            scatter = 9.0 * crumble
-            dust = [mid[i] + size * q[i] + side[i] * s * 13.0 * part - FACE[i] * 4.0 * part for i in range(3)]
-            dust = (dust[0] + scatter * cos(a) * sqrt(b), dust[1] + scatter * sin(a) * sqrt(b) - 3.0 * sp,
-                    dust[2] + scatter * (b - 0.5))
-            fresh = tuple(CHUNK_C[i] + p[i] for i in range(3))
-            x, y, z = (d + (h - d) * gather for d, h in zip(dust, fresh))
-            loose = crumble * (1.0 - gather)
-            return (x, y, z, *(nrm if loose < 0.5 else (0.0, 0.0, 0.0)), 1.0 - 0.25 * loose)
-
-        pick = _pick_pose(T, c, arrive[2])
-        return _view(0.0, -0.22), (chunk, _chips(c, bites[:3]), pick, pick), None
-    return _Sketch("Split", arrive, parts, frame)
-
-
 def _pickaxe3_e():
     """Whittle (the owner's pick of Split, without the split): four chops each knock chips off the floating chunk and it
     shrinks toward the struck face. Then the pick rests raised over the small chunk, which keeps turning, and that is
@@ -1709,21 +1102,15 @@ def _pickaxe3_e():
 
 # ---------------------------------------------------------------------------
 # The registry, in devs_pack's contract: BUILDERS[name](grains, rng) gives the grain records and EVAL[name](points,
-# scene, now) gives (tx, ty, tb, tz), as an eval_targets branch does. The recommended sketch for every icon is A.
+# scene, now) gives (tx, ty, tb, tz), as an eval_targets branch does.
 # ---------------------------------------------------------------------------
 
 ICONS = {
-    "figure": ("find_npc", (_figure_a, _figure_b, _figure_c)),
-    "exclaim": ("find_quest", (_exclaim_a, _exclaim_b, _exclaim_c)),
-    "chest": ("find_item", (_chest_a, _chest_b, _chest_c)),
-    "sword": ("find_upgrades", (_sword_a, _sword_b, _sword_c)),
-    "coins": ("find_price", (_coins_a, _coins_b, _coins_c)),
-    "pickaxe": ("find_object", (_pickaxe_a, _pickaxe_b, _pickaxe_c)),
+    "figure2_a": _figure_a, "figure2_b": _figure_b, "exclaim2_a": _exclaim_a, "chest2_a": _chest_a,
+    "coins2_a": _coins_a, "coins2_b": _coins_b, "coins2_c": _coins_c, "sword3_a": _sword3_a, "pickaxe3_e": _pickaxe3_e,
 }
-ROUND3 = {"sword3_a": _sword3_a, "sword3_b": _sword3_b, "sword3_c": _sword3_c, "pickaxe3_c": _pickaxe3_c,
-          "pickaxe3_d": _pickaxe3_d, "pickaxe3_e": _pickaxe3_e}
 BUILDERS, EVAL = {}, {}
-for _name, _make in [(f"{i}2_{l}", m) for i, (_, ms) in ICONS.items() for l, m in zip("abc", ms)] + [*ROUND3.items()]:
+for _name, _make in ICONS.items():
     SKETCHES[_name] = _make()
     BUILDERS[_name] = lambda grains, rng, n=_name: _build(n, grains, rng)
     EVAL[_name] = (lambda points, scene, now, n=_name:

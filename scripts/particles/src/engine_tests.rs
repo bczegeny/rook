@@ -35,9 +35,6 @@ fn states_and_activities() {
         ("rest", "loop"),
         ("listening", "helix"),
         ("ear", "ear"),
-        ("halo", "halo"),
-        ("ridges", "ridges"),
-        ("burst", "burst"),
         ("transcribing", "rows"),
         ("speaking", "sphere"),
         ("waiting", "question"),
@@ -68,7 +65,14 @@ fn states_and_activities() {
     }
     let at = t.tick;
     p.select("thinking", at);
-    for (turn, form) in ["rook", "lattice", "rook", "astrolabe", "rook", "tesseract"]
+    for (turn, form) in [
+        "rook",
+        "lattice",
+        "rook",
+        "astrolabe",
+        "rook",
+        "spinner2_a",
+    ]
         .iter()
         .enumerate()
     {

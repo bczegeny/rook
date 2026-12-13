@@ -1,4 +1,4 @@
-"""Bake Devs activity geometry from the Linux reference at 306e50bc.
+"""Bake Devs activity geometry and the Orbit spinner from the Linux reference.
 
 Run with DISPLAY and WAYLAND_DISPLAY unset and PYTHONDONTWRITEBYTECODE=1.
 Point XDG cache, data, config and state at separate folders under /tmp/rook-sketch.
@@ -13,7 +13,6 @@ from reference import ov, scene
 
 import devs_pack as dp
 import icons_system2 as system
-import icons_tools2 as tools
 import icons_wow2 as sketches
 import icons_writing as writing
 
@@ -21,6 +20,7 @@ import icons_writing as writing
 def names():
     forms = {name for value in ov.ACTIVITY_FORMS.values()
              for name in ((value,) if isinstance(value, str) else value)}
+    forms.add("spinner2_a")
     return sorted(forms - set(dp.SEND_FORMS) - {"power", "prism", "hourglass"})
 
 

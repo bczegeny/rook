@@ -16,25 +16,9 @@ def ear(point):
     return x, y, z, lag
 
 
-def halo(point):
-    x, y, slot, a, b, *tail = point
-    if slot is None:
-        return x, y, -2, a, b, 0, 0
-    offset, *light = tail
-    return x, y, slot, a, b, offset, light[0] if light else 1
-
-
-def burst(point):
-    _, _, spoke, angle, reach, side, weight, lag, frequency, phase = point
-    return spoke is None, angle, reach, side, weight, lag, frequency, phase
-
-
 def bake():
     data = bytearray()
-    forms = (
-        ("helix", helix), ("ear", ear), ("halo", halo), ("ridges", tuple),
-        ("burst", burst), ("sphere", tuple),
-    )
+    forms = (("helix", helix), ("ear", ear), ("sphere", tuple))
     for name, encode in forms:
         for point in ov._form(name):
             row = encode(point)
