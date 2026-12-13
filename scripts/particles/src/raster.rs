@@ -226,9 +226,10 @@ impl Raster {
                 (5, BindingResource::TextureView(&views[[0, 1, 2, 0][i]])),
                 (6, BindingResource::Sampler(&self.sampler)),
             ];
-            if i < 2 {
+            if i != 2 {
                 resources.push((0, self.uniforms.as_entire_binding()));
-            } else {
+            }
+            if i >= 2 {
                 resources.push((
                     7,
                     BindingResource::TextureView(&views[if i == 2 { 1 } else { 3 }]),

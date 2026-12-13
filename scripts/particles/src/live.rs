@@ -1,5 +1,5 @@
-//! GTK supplies the live scene, including its own roster, timing and interrupted transitions.
-//! The preview player and GTK use the same particle, ribbon, bloom and tone pipelines.
+//! The host supplies the live scene, including its own roster, timing and interrupted transitions.
+//! The preview player, GTK and Metal use the same particle, ribbon, bloom and tone pipelines.
 use crate::{live_filament::Filament, raster::*};
 use std::{cell::RefCell, panic::AssertUnwindSafe, slice, time::Duration};
 use wgpu::*;
@@ -34,11 +34,16 @@ fn buffer(device: &Device, size: u64, usage: BufferUsages) -> Buffer {
 
 impl Live {
     fn new() -> Self {
-        let adapter = pollster::block_on(instance().request_adapter(&RequestAdapterOptions {
-            power_preference: PowerPreference::LowPower,
-            ..Default::default()
-        }))
-        .expect("no native GPU");
+        Self::with_adapter(
+            &pollster::block_on(instance().request_adapter(&RequestAdapterOptions {
+                power_preference: PowerPreference::LowPower,
+                ..Default::default()
+            }))
+            .expect("no native GPU"),
+        )
+    }
+
+    fn with_adapter(adapter: &Adapter) -> Self {
         let info = adapter.get_info();
         assert_ne!(info.device_type, DeviceType::Cpu, "software adapter");
         let (device, queue) =
@@ -132,6 +137,19 @@ impl Live {
             .as_ref()
             .unwrap()
             .create_view(&Default::default());
+        self.encode(cmd, &out, main, count, light, strands, diagram);
+    }
+
+    fn encode(
+        &self,
+        cmd: &mut CommandEncoder,
+        out: &TextureView,
+        main: u32,
+        count: u32,
+        light: bool,
+        strands: bool,
+        diagram: bool,
+    ) {
         let r = &self.raster;
         let crop = r.crop.as_ref().unwrap();
         for i in (if light { 4 } else { 0 })..5 {
@@ -139,7 +157,7 @@ impl Live {
                 self.filament
                     .draw(&mut pass(cmd, &crop.views[0], LoadOp::Load), 1);
             }
-            let view = if i == 4 { &out } else { &crop.views[i] };
+            let view = if i == 4 { out } else { &crop.views[i] };
             let mut p = pass(cmd, view, LoadOp::Clear(Color::TRANSPARENT));
             if i == 0 || light {
                 if light {
@@ -336,3 +354,7 @@ unsafe extern "C" fn rook_frame_v1(
     }))
     .is_ok()
 }
+
+#[cfg(target_os = "macos")]
+#[path = "metal_layer.rs"]
+mod metal_layer;
