@@ -26,6 +26,10 @@ dry_run() {
 }
 
 source="https://example.invalid/rook.git"
+out="$(dry_run --build-particles)"
+[[ "$out" == *"librook_particles.a"* && "$out" == *"Would try Cargo"* ]]
+out="$(ROOK_BUILD_PARTICLES=1 dry_run --no-particles)"
+[[ "$out" == *"Skipped native particles"* && "$out" != *"Would try Cargo"* ]]
 expected="$(dry_run --source "$source" --from-cache "$cache" --voice small)"
 for form in split equals; do
   if [ "$form" = split ]; then

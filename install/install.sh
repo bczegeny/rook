@@ -43,6 +43,10 @@ SERVICE_CHOICE=""
 PREFIX="$DEFAULT_PREFIX"
 DRY_RUN=0
 FROM_CACHE=""
+PARTICLES=auto
+[ "${ROOK_BUILD_PARTICLES:-}" != 1 ] || PARTICLES=build
+PARTICLES_VERSION=0.1.0
+PARTICLES_STATIC=""
 ASSUME_YES=0
 USE_EXISTING_ENV=0
 REPLACE_UNITS=0
@@ -141,6 +145,8 @@ Options:
   --from PATH|URL            Alias for --source.
   --recogniser-source PATH   AirType wheel, folder, or git URL (default: AirType's public repo at a pinned commit).
   --from-cache DIR           Use local cached packages and models from DIR.
+  --no-particles             Skip native particle installation. Keep existing files.
+  --build-particles          Try a local Cargo build if no verified prebuilt library is available.
   --use-existing-env         Use an existing unrecorded Python environment as it is (install nothing into it).
   --replace-units            Replace existing modified or unrecorded Rook systemd unit files.
   --dry-run                  Print every step and change nothing.
@@ -339,6 +345,10 @@ while [ "$#" -gt 0 ]; do
       PREFIX="${1#*=}"; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
+    --no-particles)
+      PARTICLES=skip; shift ;;
+    --build-particles)
+      PARTICLES=build; shift ;;
     --use-existing-env)
       USE_EXISTING_ENV=1; shift ;;
     --replace-units)
@@ -582,6 +592,7 @@ payload = {
     "unit_marker": marker,
     "created_config_dir": bool(existing.get("created_config_dir", False)),
     "created_state_dir": bool(existing.get("created_state_dir", False)),
+    "created_native_dir": bool(existing.get("created_native_dir", False)),
     "entries": existing.get("entries") if isinstance(existing.get("entries"), list) else [],
     "kept": existing.get("kept") if isinstance(existing.get("kept"), list) else [],
 }
@@ -1511,6 +1522,114 @@ if [ "$DRY_RUN" -eq 0 ] && [ -f "$PREFIX/install/rook-recover.py" ]; then
   fi
 fi
 
+stage_prebuilt_particles() {
+  local target="$1" lib="$2" sha="$3" archive url sums
+  local name="rook-particles-$PARTICLES_VERSION-$target.tar.gz"
+  archive="${ROOK_PARTICLES_TARBALL:-}"
+  if [ -z "$archive" ] && [ -n "$FROM_CACHE" ]; then
+    archive="$FROM_CACHE/particles/$name"
+    [ -f "$archive" ] || archive="${archive%.gz}.zst"
+  fi
+  if [ -n "$archive" ]; then
+    [ -f "$archive" ] || return 1
+    sums="$(dirname "$archive")/SHA256SUMS.txt"
+    if [ -z "$sha" ] && [ -f "$sums" ]; then
+      sha="$(awk -v name="$(basename "$archive")" '$2 == name { print $1 }' "$sums")" || return 1
+    fi
+  else
+    # A release pin must exist before the first request, including requests to a mirror.
+    [[ "$sha" =~ ^[0-9a-f]{64}$ && ! "$sha" =~ ^0+$ ]] || return 1
+    archive="$DL_TMP/$name"
+    url="${ROOK_PARTICLES_URL:-https://github.com/topmass/rook/releases/download/particles-v$PARTICLES_VERSION/$name}"
+    curl -q -fsSL --proto '=https' --max-time 20 -A 'OpenAI File Downloader, XaiImageApiFetch/1.0' \
+      -o "$archive" -- "$url" || return 1
+  fi
+  python3 - "$archive" "$sha" "$PARTICLES_VERSION" "$target" "$lib" "$DL_TMP" <<'PY'
+import hashlib, io, json, subprocess, sys, tarfile
+from pathlib import Path
+
+archive, expected, version, target, name, stage = sys.argv[1:]
+try:
+    data = Path(archive).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        sys.exit("  The particle archive has no matching SHA-256 checksum.")
+    if data.startswith(b"\x28\xb5\x2f\xfd"):
+        data = subprocess.check_output(["zstd", "-dc"], input=data)
+    # Read regular members into memory. Never extract paths or links from a tarball.
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        if sorted(tar.getnames()) != sorted([name, "particles-manifest.json", "SHA256SUMS.txt"]) or any(
+                not member.isfile() for member in tar):
+            sys.exit("  The particle archive has unexpected entries.")
+        meta = json.load(tar.extractfile("particles-manifest.json"))
+        library = tar.extractfile(name).read()
+        digest = hashlib.sha256(library).hexdigest()
+        required = dict(version=version, abi_version=2, target=target, filename=name,
+                        raw_bytes=len(library), sha256=digest)
+        if not library or not isinstance(meta, dict) or not required.items() <= meta.items() or (
+                tar.extractfile("SHA256SUMS.txt").read() != f"{digest}  {name}\n".encode()):
+            sys.exit("  The particle library does not match its manifest or checksum.")
+    (Path(stage) / name).write_bytes(library)
+except (OSError, EOFError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    sys.exit(f"  Cannot read the particle archive ({error}).")
+PY
+}
+
+install_particles() {
+  local native="$DATA_DIR/native" target lib destination sha
+  if [ "$PARTICLES" = skip ]; then
+    say "  Skipped native particles (--no-particles)."
+    return
+  fi
+  # Pin each gzip archive from the release SHA256SUMS.txt after publication.
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) target=x86_64-unknown-linux-gnu; sha="" ;;
+    Linux-aarch64) target=aarch64-unknown-linux-gnu; sha="" ;;
+    Darwin-arm64) target=aarch64-apple-darwin; sha="" ;;
+    *) say "  This platform uses the fallback renderer."; return ;;
+  esac
+  lib=librook_particles.so
+  destination="$native/librook_particles_v2.so"
+  if [ "$IS_MAC" -eq 1 ]; then
+    lib=librook_particles.a
+    destination="$native/$lib"
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "  Would check for a verified $target particle library for $destination."
+    [ "$PARTICLES" != build ] || say "  Would try Cargo if needed (--build-particles)."
+    return
+  fi
+  if [ -L "$native" ] || [ -L "$destination" ] || { [ -e "$destination" ] && ! unit_is_owned "$destination"; }; then
+    say "  Kept the existing native particle path untouched at $destination."
+    return
+  fi
+  if ! stage_prebuilt_particles "$target" "$lib" "${ROOK_PARTICLES_SHA256:-$sha}"; then
+    if [ "$PARTICLES" != build ] || ! (
+      if [ -n "$FROM_CACHE" ]; then export CARGO_NET_OFFLINE=true; fi
+      CARGO_TARGET_DIR="$DL_TMP/target" CARGO_BUILD_BUILD_DIR="$DL_TMP/target" \
+        sh "$PREFIX/scripts/package-particles.sh" --lib-only --out "$DL_TMP"
+    ); then
+      if [ -f "$destination" ]; then
+        say "  Kept the installed particle library at $destination."
+        if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
+      else
+        say "  No verified native particles available. Rook will use OpenGL on Linux or WebKit on Mac."
+      fi
+      return
+    fi
+  fi
+  if [ ! -d "$native" ]; then
+    mkdir -m 700 "$native" || { say "  Cannot create $native. Skipped native particles."; return; }
+    manifest_mark_created_root created_native_dir
+  fi
+  python3 -c 'import hashlib,json,sys; print(json.dumps({"sha256": hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()}))' \
+    "$DL_TMP/$lib" >"$DL_TMP/particle-meta.json"
+  manifest_record_entry "$destination" file particles "$DL_TMP/particle-meta.json"
+  copy_file_atomic "$DL_TMP/$lib" "$destination"
+  if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
+  say "  OK: Native particle library at $destination."
+}
+install_particles
+
 REQ_SUFFIX=""
 EVDEV_IMPORT="evdev, "
 if [ "$IS_MAC" -eq 1 ]; then
@@ -2209,7 +2328,8 @@ if [ "$VOICE" = "medium" ]; then
       fi
     }
     if [ "$MEDIUM_SKIP" -eq 0 ]; then
-      ROOK_PYTHON="$ROOK_VENV/bin/python" sh "$PREFIX/install/medium-voice.sh" $MEDIUM_FLAG 2>"$MEDIUM_LOG" \
+      if [ -n "$FROM_CACHE" ] && [ -d "$FROM_CACHE/uv" ]; then UV_ENV_VARS+=("UV_OFFLINE=1"); fi
+      env "${UV_ENV_VARS[@]}" ROOK_PYTHON="$ROOK_VENV/bin/python" sh "$PREFIX/install/medium-voice.sh" $MEDIUM_FLAG 2>"$MEDIUM_LOG" \
         || MEDIUM_OK=0
       if [ "$MEDIUM_PLIST_OURS" -eq 1 ] && [ -f "$MEDIUM_PLIST" ] && [ ! -L "$MEDIUM_PLIST" ]; then
         python3 -c 'import hashlib,json,sys; print(json.dumps({"sha256": hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()}))' \
@@ -2515,7 +2635,7 @@ if [ "$IS_MAC" -eq 1 ]; then
       # Rebuilt on every run from the installed checkout. The signing certificate stays the same, so grants survive.
       mkdir -p "$(dirname "$MAC_APP")"
       STAGE_TMP="$(make_stage_dir "$(dirname "$MAC_APP")" ".rook-stage-app")"
-      sh "$PREFIX/macos/RookHelper/build.sh" "$STAGE_TMP/Rook.app" \
+      ROOK_PARTICLES_STATIC="$PARTICLES_STATIC" sh "$PREFIX/macos/RookHelper/build.sh" "$STAGE_TMP/Rook.app" \
         || die "Could not build and sign Rook.app." "Check the clang and codesign output above."
       printf '{}\n' >"$STAGE_TMP/meta.json"
       manifest_record_entry "$MAC_APP" "dir" "mac_app" "$STAGE_TMP/meta.json"
