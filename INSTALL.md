@@ -60,6 +60,24 @@ Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/pyt
 - Remove: `bash "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/install/uninstall.sh" --dry-run`, then without `--dry-run`. Add `--purge` to remove settings and logs too. It prints each cache it leaves, with its size and how to remove it.
 - `install/install.sh --help` lists every install option, such as `--voice small`, `--service no` or `--dry-run`.
 
+## Native particles
+
+**Rook tries a verified library** before it uses OpenGL on Linux or WebKit on Mac. The installer skips downloads until a release has a pinned SHA-256 hash. Use `--no-particles` to skip installation and preserve existing files.
+
+**For an offline install**, put the matching `.tar.gz` and trusted release `SHA256SUMS.txt` in `DIR/particles/`. Pass `--from-cache DIR`. Alternatively, set `ROOK_PARTICLES_TARBALL` to the archive path. A custom HTTPS `ROOK_PARTICLES_URL` needs the archive hash in `ROOK_PARTICLES_SHA256` or a matching installer pin. For a `.tar.zst` archive, install zstd and supply its own SHA-256 hash.
+
+**For a local build**, pass `--build-particles` or set `ROOK_BUILD_PARTICLES=1`. The installer tries Cargo only if the prebuilt library is unavailable. With `--from-cache`, Cargo uses its existing offline cache. Linux loads `$XDG_DATA_HOME/rook/native/librook_particles_v2.so`. The Mac helper links `librook_particles.a` from that directory.
+
+**To package a release**, run `scripts/package-particles.sh --version 0.1.0 --out dist`. Use `--check` to inspect the target without Cargo. The script creates `rook-particles-<version>-<target>.tar.gz` and, when zstd is available, a `.tar.zst` archive. Each archive contains the stripped library, its `SHA256SUMS.txt`, and `particles-manifest.json`. The manifest records ABI 2, the target, version, filename, SHA-256 and raw and gzipped library sizes. The external manifest also lists each archive's size in bytes.
+
+**Push a `particles-v<version>` tag** or select that tag in the release workflow. The workflow publishes both targets with one manifest and one checksum list. Copy the gzip archive hashes into `install/install.sh` alongside the matching `PARTICLES_VERSION`. The installer verifies the archive before it reads the manifest and verifies the library before installation.
+
+## Python package storage
+
+**Keep the uv cache** on the same filesystem as Rook so uv can share package data. The Rook and small voice environments now use one NumPy 2.5.5 wheel per platform. This avoids a separate 56,387,772-byte unpacked NumPy 2.5.4 cache entry on Linux x86-64 with Python 3.12.
+
+**The default link mode** and `--link-mode=hardlink` each used 172,032 exclusive bytes for two NumPy environments in a Btrfs test. The installer preserves your uv settings and shared cache. Disabling or pruning that cache can prevent offline reinstalls.
+
 ## Models and licences
 
 Rook ships no model weights. It downloads these at install, or when you turn an optional feature on. Each keeps its own licence.
