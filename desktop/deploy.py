@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import asdict, dataclass, replace
-import fcntl
 from fnmatch import fnmatch
 import io
 import json
@@ -30,6 +29,8 @@ import tempfile
 import time
 from typing import Callable, Iterator, Optional
 import uuid
+
+import desk
 
 ROOT = Path(__file__).resolve().parent.parent
 STATES = ("probed", "moved", "started", "ready", "failed", "rolled_back")
@@ -79,7 +80,10 @@ def read_record(path: Path) -> Optional[DeployRecord]:
 
 def write_record(record: DeployRecord, path: Path) -> None:
     """Replace the record in one rename, mode 0600."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if desk.IS_WINDOWS:
+        desk.ensure_dir(path.parent)
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w") as out:
@@ -91,12 +95,12 @@ def write_record(record: DeployRecord, path: Path) -> None:
 
 
 @contextlib.contextmanager
-def held(lock: Path) -> Iterator[int]:
+def held(lock: Path, wait=True) -> Iterator[int]:
     """Hold the deploy lock, waiting for a deploy or recovery that holds it. Yields its file descriptor."""
     lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(lock, os.O_WRONLY | os.O_CREAT, 0o600)
+    fd = desk.open_file(lock, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        desk.lock_file(fd, wait=wait)
         yield fd
     finally:
         os.close(fd)
@@ -105,7 +109,7 @@ def held(lock: Path) -> Iterator[int]:
 def git(checkout: Path, *args: str, text: bool = True) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=text, timeout=GIT_SECONDS,
-                          env={**env, "GIT_TERMINAL_PROMPT": "0"})
+                          env={**env, "GIT_TERMINAL_PROMPT": "0"}, **desk.subprocess_kwargs())
 
 
 def commit_of(checkout: Path, rev: str) -> Optional[str]:
@@ -133,7 +137,7 @@ def probe(root: Path, python: str) -> Optional[str]:
     """Run root's rook.py --probe. Return None when it passes, else the reason."""
     try:
         done = subprocess.run([python, str(root / "desktop/rook.py"), "--probe"], cwd=root, capture_output=True,
-                              text=True, timeout=PROBE_SECONDS, stdin=subprocess.DEVNULL)
+                              text=True, timeout=PROBE_SECONDS, stdin=subprocess.DEVNULL, **desk.subprocess_kwargs())
     except subprocess.TimeoutExpired:
         return f"the probe took over {PROBE_SECONDS} seconds"
     except OSError as error:
@@ -147,17 +151,17 @@ def probe(root: Path, python: str) -> Optional[str]:
 def sync_recover(source: Path, target: Path) -> None:
     """Copy the candidate's recovery tool to the data folder, when it parses: a broken copy would undo nothing."""
     try:
-        text = source.read_text()
+        text = source.read_text(encoding="utf-8")
         compile(text, str(source), "exec")
     except (OSError, SyntaxError, ValueError):
         return
     with contextlib.suppress(OSError):
-        if target.read_text() == text:
+        if target.read_text(encoding="utf-8") == text:
             return
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
     try:
-        with os.fdopen(fd, "w") as out:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(text)
         os.replace(temp, target)
     except BaseException:
@@ -216,7 +220,7 @@ def rook_python(ask: Ask) -> str:
     answer = ask("probe python", wait=5)
     if isinstance(answer, dict) and answer.get("ok") and answer.get("python") and Path(answer["python"]).exists():
         return answer["python"]
-    venv = data_dir() / "venv/bin/python"
+    venv = desk.venv_python(data_dir() / "venv")
     return str(venv) if venv.exists() else sys.executable
 
 
@@ -249,10 +253,51 @@ def _probe_candidate(checkout: Path, is_git: bool, candidate: Optional[str], pyt
         if problem:
             return (f"The probe of {candidate[:7] if candidate else 'this install'} failed, so nothing moved and the "
                     f"running Rook goes on:\n{problem}")
-        if recover and is_git and (text := git(checkout, "show", f"{candidate}:{RECOVER}").stdout):
+        if recover and is_git and desk.IS_WINDOWS:
+            # The recovery copy must work even when the new checkout no longer imports.
+            desk.ensure_dir(recover.parent)
+            sync_recover(Path(desk.__file__), recover.with_name("desk.py"))
+            sync_recover(Path(__file__), recover)
+        elif recover and is_git and (text := git(checkout, "show", f"{candidate}:{RECOVER}").stdout):
             (root / "rook-recover.py").write_text(text)
             sync_recover(root / "rook-recover.py", recover)
     return None
+
+
+def recovery_path():
+    return data_dir() / ("recovery/recover.py" if desk.IS_WINDOWS else "recover.py")
+
+
+def windows_ready(attempt, commit):
+    """A helper restart ends the update worker with the old job. The new generation confirms its own attempt."""
+    path = data_dir() / "deploy.json"
+    with contextlib.suppress(BlockingIOError):  # An external deploy still holds the lock and checks ready itself.
+        with held(data_dir() / "deploy.lock", wait=False):
+            record = read_record(path)
+            if (record and record.attempt == attempt and record.candidate == commit
+                    and record.state in ("moved", "started")):
+                write_record(record.but(state="ready"), path)
+
+
+def windows_rollback(path, say=print):
+    """The caller holds deploy.lock throughout the check and the move. Never roll back an unrelated checkout."""
+    record = read_record(path)
+    if not record or not record.previous or not record.candidate:
+        return False
+    if record.finished:
+        return False
+    if record.state not in ("moved", "started", "failed"):
+        return False
+    checkout = Path(record.checkout)
+    if commit_of(checkout, "HEAD") != record.candidate:
+        return False
+    done = git(checkout, "checkout", "-q", "--detach", record.previous)
+    if done.returncode:
+        say(done.stderr.strip())
+        return False
+    write_record(record.but(state="rolled_back", rolled_back=True), path)
+    say(f"Rolled Rook back to {record.previous[:7]}.")
+    return True
 
 
 def preflight(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional[str] = None,
@@ -262,7 +307,7 @@ def preflight(commit: Optional[str], checkout: Path, steps: Steps, *, python: Op
     Return None when ready to proceed, else the error message for the caller."""
     record_path = record_path or data_dir() / "deploy.json"
     lock = lock or data_dir() / "deploy.lock"
-    recover = recover or data_dir() / "recover.py"
+    recover = recover or recovery_path()
     is_git = (checkout / ".git").exists()
     with held(lock):
         if (old := read_record(record_path)) and not old.finished:
@@ -289,7 +334,7 @@ def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional
     version."""
     record_path = record_path or data_dir() / "deploy.json"
     lock = lock or data_dir() / "deploy.lock"
-    recover = recover or data_dir() / "recover.py"
+    recover = recover or recovery_path()
     is_git = (checkout / ".git").exists()
     if is_git and not commit:
         say("Usage: relay.py deploy COMMIT")
@@ -382,6 +427,11 @@ def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional
             say(f"{error}. This install is not a git checkout, so there is no build to roll back to.")
             return 1
         say(f"{error}. Rolling back to {previous[:7]}.")
+        if desk.IS_WINDOWS:
+            # Retain this process's lock. A separate recovery process would deadlock trying to acquire it.
+            if windows_rollback(record_path, say) and restarted and "--no-service" not in recover_args:
+                steps.ask("restart", wait=5)
+            return 1
         tool = recover if recover.exists() else checkout / RECOVER
         # A restart that never happened, such as one whose wait ran out, left the old Rook running: only the checkout
         # moves back.
@@ -391,3 +441,14 @@ def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional
                               timeout=120)
         say((done.stdout + done.stderr).strip() or f"The recovery tool exited {done.returncode}.")
         return 1
+
+
+if __name__ == "__main__" and desk.IS_WINDOWS and sys.argv[1:] == ["--no-service"]:
+    record_path = data_dir() / "deploy.json"
+    before = read_record(record_path)
+    with held(data_dir() / "deploy.lock"):
+        current = read_record(record_path)
+        if not before or not current or before.finished or current.attempt != before.attempt:
+            sys.exit(2)
+        # A concurrent external deploy can complete its own rollback while this failed start waits for the lock.
+        sys.exit(0 if current.rolled_back or windows_rollback(record_path) else 2)

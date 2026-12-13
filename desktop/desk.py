@@ -1,4 +1,4 @@
-"""Platform seam for Rook's desk services: Linux (Omarchy/Hyprland/PipeWire/systemd) and macOS.
+"""Platform seam for Rook's desk services: Linux, macOS and Windows.
 
 Chosen once at import. On Linux, every function matches Rook's existing behaviour. On macOS,
 milestone 1 provides paths, a sleep-counting monotonic clock, audio output (afplay on a
@@ -12,6 +12,10 @@ from pathlib import Path
 import sys
 import threading
 
+IS_WINDOWS = sys.platform == "win32"
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 NOT_YET = "Not on this system yet."
@@ -69,11 +73,11 @@ CALL_ROLES = frozenset({"communication", "phone"})
 NON_CALL_ROLES = frozenset({"production", "music", "video", "game", "event", "notification"})
 CALL_BROWSERS = frozenset({
     "chromium", "chrome", "google-chrome", "brave", "vivaldi", "edge", "microsoft-edge", "opera",
-    "firefox", "zen", "librewolf", "floorp", "waterfox", "helium",
+    "firefox", "zen", "librewolf", "floorp", "waterfox", "helium", "msedge",
 })
 CALL_APPS = frozenset({
     "discord", "vesktop", "webcord", "armcord", "legcord", "dorion", "equibop",
-    "zoom", "slack", "teams", "teams-for-linux",
+    "zoom", "slack", "teams", "ms-teams", "teams-for-linux",
     "telegram", "telegram-desktop", "signal", "signal-desktop",
     "element", "element-desktop", "mumble",
     "teamspeak", "ts3client_linux_amd64", "ts5client",
@@ -105,7 +109,7 @@ def _stream_tokens(props):
     raw_bin = str(props.get("application.process.binary") or "").strip()
     bin_base = os.path.basename(raw_bin).lower() if raw_bin else ""
     tokens = set()
-    for val in (raw_app, bin_base):
+    for val in (raw_app.removesuffix(".exe"), bin_base.removesuffix(".exe")):
         if val:
             tokens.add(val)
             first = val.split()[0]
@@ -2003,13 +2007,378 @@ class _Mac(_Linux):
         sys.exit(code)
 
 
-PLATFORM = _Mac() if IS_MAC else _Linux()
+class _Windows(_Linux):
+    supports_overlay = supports_capture = supports_hyprland = False
+
+    def runtime_dir(self):
+        return self.cache_dir() / "rook/run"
+
+    def python_exe(self):
+        return sys.executable
+
+    python3_exe = python_exe
+
+    def find_tool(self, name):
+        import shutil
+        return shutil.which(name) if Path(name).suffix else shutil.which(f"{name}.exe") or shutil.which(name)
+
+    def ffmpeg_exe(self):
+        return self.find_tool("ffmpeg") or "ffmpeg.exe"
+
+    def tailscale_exe(self):
+        installed = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale/tailscale.exe"
+        return str(installed) if installed.is_file() else self.find_tool("tailscale") or "tailscale.exe"
+
+    def uptime_seconds(self):
+        import ctypes
+        tick = ctypes.windll.kernel32.GetTickCount64
+        tick.restype = ctypes.c_uint64
+        return tick() / 1000.0
+
+    def process_cwd(self, pid, fallback=None):
+        return fallback or os.getcwd()
+
+    def desktop_capabilities(self, timeout=1.0):
+        return {"hyprland": False, "overlay": False, "capture": False, "grim": False}
+
+    def find_session(self):
+        return []
+
+    def has_keys(self):
+        return False
+
+    def has_media(self):
+        return False
+
+    def seconds_since_key(self):
+        return None
+
+    def screen_locked(self):
+        return None
+
+    def hyprland_json(self, command, timeout=0.5):
+        return None
+
+    def sink_inputs(self, timeout=0.5):
+        return None
+
+    def talk_key_access(self):
+        return None
+
+    def microphone_busy(self, timeout=0.4):
+        return None
+
+    def audio_device(self, direction="input", timeout=2.0):
+        return {"name": None, "kind": "unknown"}
+
+    def desktop_theme(self):
+        return None
+
+    def service_health(self, timeout=5.0):
+        return {"active": self.service_state("rook.service") == "active", "restarts": None}
+
+    def sink_input_watch_command(self):
+        return None
+
+    def copy_clipboard(self, text):
+        try:
+            import pyperclip
+            pyperclip.copy(text)
+        except Exception as error:
+            return f"Could not copy to the clipboard: {error}"
+        return None
+
+    def service_state(self, unit):
+        if unit == "rook.service":
+            import relay
+            if relay.ask_rook("ready", wait=2) is not None:
+                return "active"
+        return "inactive"
+
+    def service_restart(self, try_only=False):
+        import relay
+        answer = relay.ask_rook("restart", wait=5)
+        if answer is None:
+            return (0, "") if try_only else (1, "Rook is not running.")
+        return (0, "") if answer.get("ok") else (1, answer.get("error", "Rook did not restart."))
+
+
+PLATFORM = _Windows() if IS_WINDOWS else _Mac() if IS_MAC else _Linux()
+
+
+def local_date(pattern, at=None):
+    """Format the local day without a leading zero on every platform."""
+    import time
+    local = time.localtime(at)
+    return time.strftime(pattern.replace("{day}", str(local.tm_mday)), local)
+
+
+def venv_python(venv_dir):
+    return Path(venv_dir) / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
+
+
+def pid_alive(pid):
+    if pid <= 0 or pid > 0xffffffff:
+        return False
+    if IS_WINDOWS:
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x1000, False, pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied.
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def subprocess_kwargs(new_group=False):
+    if IS_WINDOWS:
+        import subprocess
+        return {"creationflags": subprocess.CREATE_NO_WINDOW | (subprocess.CREATE_NEW_PROCESS_GROUP if new_group else 0)}
+    return {"start_new_session": True} if new_group else {}
+
+
+def group_alive(pgid):
+    if IS_WINDOWS:
+        return pid_alive(pgid)
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def kill_tree(proc, force=False):
+    import signal
+    if not IS_WINDOWS:
+        os.killpg(proc if isinstance(proc, int) else proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+        return
+    if proc.returncode is not None:
+        return
+    if not force:
+        if proc.stdin and not getattr(proc.stdin, "closed", False):
+            proc.stdin.close()
+        return
+    import subprocess
+    try:
+        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+        done = subprocess.run([str(taskkill), "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                              timeout=5, **subprocess_kwargs())
+        if not done.returncode:
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    proc.kill()
+
+
+def lock_file(fd_or_file, wait=True):
+    if not IS_WINDOWS:
+        import fcntl
+        fcntl.flock(fd_or_file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return
+    _windows_lock(fd_or_file, wait)
+
+
+def unlock_file(fd_or_file):
+    if not IS_WINDOWS:
+        import fcntl
+        fcntl.flock(fd_or_file, fcntl.LOCK_UN)
+        return
+    _windows_lock(fd_or_file, None)
+
+
+def _windows_lock(file, wait):
+    """Lock the first byte on a synchronous handle. LockFileEx waits without a retry limit."""
+    import ctypes
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(file if isinstance(file, int) else file.fileno()))
+    position = ctypes.create_string_buffer(32)  # Zeroed OVERLAPPED, offset 0 on both 32- and 64-bit Windows.
+    if wait is None:
+        ok = kernel.UnlockFileEx(handle, 0, 1, 0, position)
+    else:
+        ok = kernel.LockFileEx(handle, 2 if wait else 3, 0, 1, 0, position)
+    if not ok:
+        error = ctypes.get_last_error()
+        if wait is False and error == 33:  # ERROR_LOCK_VIOLATION
+            raise BlockingIOError("Another process holds the lock.")
+        raise ctypes.WinError(error)
+
+
+def pipe_reader(stream, size):
+    """Return a timed pipe read for Windows, where select only accepts sockets."""
+    import queue
+    chunks = queue.SimpleQueue()
+
+    def pump():
+        try:
+            while chunk := os.read(stream.fileno(), size):
+                chunks.put(chunk)
+        except (OSError, ValueError) as error:
+            chunks.put(error)
+        finally:
+            chunks.put(b"")
+
+    def read(timeout):
+        try:
+            chunk = chunks.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if isinstance(chunk, Exception):
+            raise chunk
+        return chunk
+
+    threading.Thread(target=pump, daemon=True).start()
+    return read
+
+
+def reject_reparse(path):
+    """Reject redirected Windows ancestors as well as the final name, including broken links."""
+    import stat
+    path = Path(path).absolute()
+    for part in (*reversed(path.parents), path) if IS_WINDOWS else (path,):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(f"Refusing redirected path {part}")
+
+
+def _windows_private(handle, directory=False):
+    """Set a protected DACL containing only the current token's user. The handle needs WRITE_DAC."""
+    import ctypes as c
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    security = c.WinDLL("advapi32", use_last_error=True)
+    handle = c.c_void_p(handle)
+    attrs = (c.c_ulong * 2)()
+    if not kernel.GetFileInformationByHandleEx(handle, 9, attrs, c.sizeof(attrs)):  # FileAttributeTagInfo
+        raise c.WinError(c.get_last_error())
+    if attrs[0] & 0x400 or bool(attrs[0] & 0x10) != directory:
+        raise OSError("Refusing a reparse point or unexpected file type.")
+    flags = c.c_ulong()
+    if not kernel.GetVolumeInformationByHandleW(handle, None, 0, None, None, c.byref(flags), None, 0):
+        raise c.WinError(c.get_last_error())
+    if not flags.value & 8:  # FILE_PERSISTENT_ACLS
+        raise OSError("The volume cannot store private file permissions.")
+    user = c.create_string_buffer(512)  # TOKEN_USER and its SID.
+    length = c.c_ulong()
+    if not security.GetTokenInformation(c.c_void_p(-4), 1, user, len(user), c.byref(length)):
+        raise c.WinError(c.get_last_error())
+    sid = c.c_void_p.from_buffer(user)
+    owner, descriptor = c.c_void_p(), c.c_void_p()
+    result = security.GetSecurityInfo(handle, 1, 1, c.byref(owner), None, None, None, c.byref(descriptor))
+    if result:
+        raise c.WinError(result)
+    try:
+        if not owner or not security.EqualSid(owner, sid):
+            raise PermissionError("The current user does not own this path.")
+    finally:
+        kernel.LocalFree(descriptor)
+    acl = c.create_string_buffer(512)
+    if not security.InitializeAcl(acl, len(acl), 2) or not security.AddAccessAllowedAceEx(
+            acl, 2, 3 if directory else 0, 0x1f01ff, sid):  # FILE_ALL_ACCESS, inheritable for folders.
+        raise c.WinError(c.get_last_error())
+    result = security.SetSecurityInfo(handle, 1, 0x80000004, None, None, acl, None)  # Protected DACL.
+    if result:
+        raise c.WinError(result)
+
+
+def _windows_open(path, flags, directory=False):
+    import _winapi
+    import msvcrt
+    reject_reparse(path)
+    access = 0x80  # FILE_READ_ATTRIBUTES
+    if directory or flags & (os.O_WRONLY | os.O_RDWR):
+        access |= 0x60000  # READ_CONTROL | WRITE_DAC
+    if not directory:
+        access |= 0xc0000000 if flags & os.O_RDWR else 0x40000000 if flags & os.O_WRONLY else 0x80000000
+    disposition = 1 if flags & os.O_EXCL else 4 if flags & os.O_CREAT else 3
+    # OPEN_REPARSE_POINT also protects the final name if it changed since lstat. Truncate only after validation.
+    handle = _winapi.CreateFile(str(path), access, 7, 0, disposition, 0x02200000, 0)
+    try:
+        if directory or flags & (os.O_WRONLY | os.O_RDWR):
+            _windows_private(handle, directory)
+        else:
+            import ctypes
+            attrs = (ctypes.c_ulong * 2)()
+            if not ctypes.windll.kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(handle), 9, attrs, 8) \
+                    or attrs[0] & 0x410:
+                raise OSError(f"Refusing unsafe file {path}")
+        if directory:
+            return
+        fd = msvcrt.open_osfhandle(handle, os.O_BINARY | flags & (os.O_APPEND | os.O_RDWR | os.O_WRONLY))
+        handle = None  # The descriptor now owns the handle.
+        if flags & os.O_TRUNC:
+            try:
+                os.ftruncate(fd, 0)
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+    finally:
+        if handle is not None:
+            _winapi.CloseHandle(handle)
+
+
+def open_file(path, flags, mode=0o600):
+    """Open a private file without following a link."""
+    if IS_WINDOWS:
+        return _windows_open(path, flags)
+    return os.open(path, flags | O_NOFOLLOW, mode)
+
+
+def fchmod(fd, mode):
+    if not IS_WINDOWS:
+        return os.fchmod(fd, mode)
+    import ctypes
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.ReOpenFile.restype = ctypes.c_void_p
+    handle = kernel.ReOpenFile(ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0x60080, 7, 0x00200000)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        _windows_private(handle)
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
+def ensure_private_file(path):
+    """Require an existing regular file and restrict it to this user."""
+    import stat
+    path = Path(path)
+    reject_reparse(path)
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise OSError(f"Refusing unsafe file {path}")
+    fd = open_file(path, os.O_WRONLY | O_NONBLOCK)
+    try:
+        if not IS_WINDOWS:
+            fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    return path
 
 
 def ensure_dir(path):
     """Create a private directory (mode 0700) owned by this user, refusing symlinks."""
     import stat
     folder = Path(path)
+    if IS_WINDOWS:
+        reject_reparse(folder)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _windows_open(folder, 0, directory=True)
+        return folder
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = folder.lstat()
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
@@ -2018,12 +2387,111 @@ def ensure_dir(path):
     return folder
 
 
+def tcp_inbox():
+    return IS_WINDOWS or os.environ.get("ROOK_FORCE_TCP_INBOX") == "1"
+
+
+def inbox_file(path):
+    return Path(f"{path}.json") if tcp_inbox() else Path(path)
+
+
+async def serve_inbox(path, handler):
+    """Authenticate loopback clients before the normal request reader sees any bytes."""
+    import asyncio
+    import hmac
+    import json
+    import secrets
+    import tempfile
+    if not tcp_inbox():
+        server = await asyncio.start_unix_server(handler, path)
+        Path(path).chmod(0o600)
+        return server
+
+    token = secrets.token_hex(32)
+
+    async def accept(reader, writer):
+        try:
+            try:
+                header = json.loads(await asyncio.wait_for(reader.readline(), 2))
+            except (OSError, ValueError, RecursionError):
+                return
+            key = header.get("token") if isinstance(header, dict) else None
+            if isinstance(key, str) and key.isascii() and hmac.compare_digest(key, token):
+                await handler(reader, writer)
+        finally:
+            writer.close()
+
+    target = inbox_file(path)
+    reject_reparse(target)
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    try:
+        fd, temp = tempfile.mkstemp(dir=target.parent, prefix=".rook-inbox-")
+        try:
+            with os.fdopen(fd, "w") as out:
+                fchmod(fd, 0o600)
+                json.dump({"port": server.sockets[0].getsockname()[1], "token": token}, out)
+            os.replace(temp, target)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    except BaseException:
+        server.close()
+        raise
+    return server
+
+
+def _inbox_address(path):
+    import json
+    with os.fdopen(open_file(inbox_file(path), os.O_RDONLY), "rb") as file:
+        try:
+            record = json.loads(file.read(4096))
+            port, token = record["port"], record["token"]
+            if type(port) is int and 0 < port <= 65535 and isinstance(token, str) and token:
+                return ("127.0.0.1", port), (json.dumps({"token": token}) + "\n").encode()
+        except (ValueError, KeyError, TypeError, RecursionError):
+            pass
+    raise OSError("The inbox address is invalid.")
+
+
+def connect_inbox(path, timeout):
+    import socket
+    if tcp_inbox():
+        address, header = _inbox_address(path)
+        sock = socket.socket(socket.AF_INET)
+    else:
+        address, header = str(path), None
+        sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(address)
+        if header:
+            sock.sendall(header)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+async def open_inbox(path):
+    import asyncio
+    if not tcp_inbox():
+        return await asyncio.open_unix_connection(path)
+    address, header = _inbox_address(path)
+    reader, writer = await asyncio.open_connection(*address)
+    try:
+        writer.write(header)
+        await writer.drain()
+    except BaseException:
+        writer.close()
+        raise
+    return reader, writer
+
+
 def paste_folder():
     """A descriptor of $XDG_RUNTIME_DIR/rook-paste, where the overlay leaves pasted images for Rook: made 0700 when
     missing, never reached through a link, and only when this user owns it. Every open, listing and removal in it goes
     through this descriptor. None without XDG_RUNTIME_DIR or when the folder is not safe: then nothing is pasted."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if not runtime:
+    if IS_WINDOWS or not runtime:
         return None
     path = os.path.join(runtime, "rook-paste")
     try:
@@ -2124,23 +2592,33 @@ def refuse_real_state():
     that a check only reads, and a copy per check would cost hundreds of MB. A working folder inside a git repository
     is refused even when that repository is the home folder itself, because git and the memory tools would then work
     on that repository."""
-    import pwd
-
     def refuse(problem):
         sys.exit(f"Check refused: {problem}. Run checks through scripts/release-checks.")
 
     for name in ("CLAUDE_PROJECT_DIR", *CHECK_GIT_LOCATORS):
         if name in os.environ:
             refuse(f"{name} is set, and it can lead a check to a real project")
-    uid = os.getuid()
-    real = [Path(f"/run/user/{uid}")]
-    if f"/run/user/{uid}/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""):
-        refuse(f"DBUS_SESSION_BUS_ADDRESS names the user bus in /run/user/{uid}, which reaches the owner's desktop")
-    try:
-        real.append(Path(os.path.realpath(pwd.getpwuid(uid).pw_dir)))
-    except KeyError:  # No passwd entry, as in some containers. HOME is the scratch one here, so it cannot stand in.
-        pass
+    if IS_WINDOWS:
+        import ctypes
+        profile = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 40, None, 0, profile):  # CSIDL_PROFILE
+            refuse("Windows could not identify the user profile")
+        real = [Path(profile.value).resolve()]
+    else:
+        import pwd
+        uid = os.getuid()
+        real = [Path(f"/run/user/{uid}")]
+        if f"/run/user/{uid}/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""):
+            refuse(f"DBUS_SESSION_BUS_ADDRESS names the user bus in /run/user/{uid}, which reaches the owner's desktop")
+        try:
+            real.append(Path(os.path.realpath(pwd.getpwuid(uid).pw_dir)))
+        except KeyError:  # No passwd entry, as in some containers. HOME is the scratch one here, so it cannot stand in.
+            pass
     folders = {name: os.environ.get(name) for name in CHECK_FOLDERS}
+    if IS_WINDOWS:
+        folders = {name: value for name, value in folders.items() if value is not None}
+        folders["USERPROFILE"] = os.environ.get("USERPROFILE") or Path.home()
+        folders["the home folder"] = Path.home()
     folders |= {name: os.environ[name] for name in CHECK_AGENT_FOLDERS if name in os.environ}
     folders |= {"the working folder": os.getcwd(), "the runtime folder": runtime_dir(), "the config folder": config_dir(),
                 "the state folder": state_dir(), "the data folder": data_dir(), "the cache folder": cache_dir()}
@@ -2149,7 +2627,9 @@ def refuse_real_state():
             refuse(f"{label} is not set")
         path = Path(os.path.realpath(folder))
         base = next((p for p in (path, *path.parents) if (p / CHECK_SCRATCH_MARK).is_file()), None)
-        if base is None or base.stat().st_uid != uid or any(r == base or base in r.parents for r in real):
+        if IS_WINDOWS and base:
+            reject_reparse(base / CHECK_SCRATCH_MARK)
+        if base is None or (not IS_WINDOWS and base.stat().st_uid != uid) or any(r == base or base in r.parents for r in real):
             refuse(f"{label} {path} is not inside a check's scratch folder")
     work = Path(os.path.realpath(os.getcwd()))
     for folder in (work, *work.parents):
@@ -2388,6 +2868,106 @@ class MacTalkRouter:
         return None
 
 
+def _check_portability():
+    import asyncio
+    import json
+    import socket
+    import tempfile
+    import time
+    from unittest.mock import patch
+    import relay
+
+    windows = _Windows()
+    with patch.dict(os.environ):
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+            os.environ.pop(key, None)
+        assert windows.runtime_dir() == Path.home() / ".cache/rook/run"
+        assert windows.config_dir() == Path.home() / ".config"
+        assert windows.data_dir() == Path.home() / ".local/share"
+        assert windows.state_dir() == Path.home() / ".local/state"
+        assert windows.process_cwd(1, "fallback") == "fallback"
+        assert windows.python_exe() == windows.python3_exe() == sys.executable
+    for win, rel in ((True, "Scripts/python.exe"), (False, "bin/python")):
+        with patch.dict(globals(), IS_WINDOWS=win):
+            assert venv_python("voice") == Path("voice") / rel
+    assert pid_alive(os.getpid()) and not pid_alive(0)
+    at = time.mktime((2025, 4, 3, 14, 5, 6, 0, 0, -1))
+    assert local_date("{day} %m", at) == "3 04"
+    assert relay.time_of_day(at, seconds=True).startswith("2:05:06")
+
+    async def inbox_check(path):
+        received = []
+
+        async def echo(reader, writer):
+            received.append(await reader.read())
+            writer.write(b"ok")
+            await writer.drain()
+            writer.close()
+
+        async with await serve_inbox(path, echo) as server:
+            meta = json.loads(inbox_file(path).read_text())
+            assert server.sockets[0].getsockname() == ("127.0.0.1", meta["port"])
+            if not IS_WINDOWS:
+                assert inbox_file(path).stat().st_mode & 0o777 == 0o600
+            for header in (b"{}", b'{"token":"wrong"}', b'{"token":null}', b"rook-settings:stop"):
+                reader, writer = await asyncio.open_connection("127.0.0.1", meta["port"])
+                writer.write(header + b"\nprivate")
+                writer.write_eof()
+                assert await asyncio.wait_for(reader.read(), 1) == b""
+                writer.close()
+            assert not received
+            reader, writer = await open_inbox(path)
+            writer.write(b"first")
+            writer.write_eof()
+            assert await asyncio.wait_for(reader.read(), 1) == b"ok"
+            writer.close()
+
+            def send():
+                with connect_inbox(path, 2) as sock:
+                    sock.sendall(b"second")
+                    sock.shutdown(socket.SHUT_WR)
+                    assert sock.recv(8) == b"ok"
+
+            await asyncio.to_thread(send)
+            assert received == [b"first", b"second"]
+
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, ROOK_FORCE_TCP_INBOX="1"):
+        run = ensure_dir(Path(folder) / "run")
+        lock = run / "rook.lock"
+        with os.fdopen(open_file(lock, os.O_CREAT | os.O_WRONLY), "w") as first, open(lock, "a") as second:
+            lock_file(first.fileno())
+            try:
+                lock_file(second, wait=False)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("The second lock succeeded while the first was held.")
+            acquired = threading.Event()
+
+            def wait():
+                lock_file(second)
+                acquired.set()
+                unlock_file(second)
+
+            thread = threading.Thread(target=wait, daemon=True)
+            thread.start()
+            assert not acquired.wait(0.05)
+            unlock_file(first)
+            thread.join(2)
+            assert acquired.is_set()
+        ensure_private_file(lock)
+        if not IS_WINDOWS:
+            link = run / "link"
+            link.symlink_to(lock)
+            try:
+                ensure_private_file(link)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("A link was accepted as a private file.")
+        asyncio.run(inbox_check(run / "rook.sock"))
+
+
 def _check():
     """Self-check platform paths, clock, size command, Linux seam, macOS streaming playback, and Mac talk key."""
     import json
@@ -2400,6 +2980,10 @@ def _check():
     assert uptime_seconds() > 0
     assert Path(python_exe()).exists()
     assert Path(python3_exe()).exists()
+    _check_portability()
+    if IS_WINDOWS:
+        print("Desk platform seam: all checks passed.")
+        return
     assert Path(false_exe()).exists()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="rkd-") as folder:
         base = Path(folder)

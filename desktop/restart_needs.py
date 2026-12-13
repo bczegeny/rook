@@ -20,6 +20,8 @@ import subprocess
 import sys
 import time
 
+import desk
+
 ROOT = Path(__file__).resolve().parent.parent
 
 # The long-lived processes, by entry file, and the smallest step that loads new code into each. A restart starts every
@@ -391,7 +393,7 @@ def _git(*args, data=None, root=ROOT):
         # No inherited GIT_ variable may point git anywhere but root, as in release-checks.
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         done = subprocess.run(["git", "-C", str(root), *args], input=data, capture_output=True, timeout=GIT_SECONDS,
-                              env={**env, "GIT_TERMINAL_PROMPT": "0"})
+                              env={**env, "GIT_TERMINAL_PROMPT": "0"}, **desk.subprocess_kwargs())
     except subprocess.TimeoutExpired:
         raise ValueError(f"git {args[0]} took over {GIT_SECONDS} seconds.") from None
     if done.returncode:
@@ -400,7 +402,6 @@ def _git(*args, data=None, root=ROOT):
 
 
 def record_path():
-    import desk  # Only for the runtime folder: the analysis itself needs nothing beyond the standard library.
     return desk.runtime_dir() / RECORD
 
 
@@ -444,7 +445,7 @@ def record_start(root=ROOT, path=None):
     commit = head(root)
     try:
         temp = path.with_suffix(".tmp")
-        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
+        with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
             json.dump({"commit": commit, "at": time.time(), "pid": os.getpid()}, out)
         temp.replace(path)
     except OSError:
@@ -456,9 +457,8 @@ def started(path=None):
     """The running Rook's start record, or None when there is none or its process has ended."""
     try:
         facts = json.loads((record_path() if path is None else Path(path)).read_text())
-        os.kill(int(facts["pid"]), 0)
-    except PermissionError:
-        return facts
+        if not desk.pid_alive(int(facts["pid"])):
+            return None
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return facts
@@ -655,8 +655,6 @@ def check():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import desk
         desk.refuse_real_state()
         check()
     else:

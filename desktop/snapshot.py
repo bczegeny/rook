@@ -17,7 +17,6 @@ scripts/release-checks snapshot.
 import argparse
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, dataclass
-import fcntl
 import hashlib
 import io
 import json
@@ -86,6 +85,8 @@ def safe_relpath(text):
     or None."""
     if not isinstance(text, str) or not text or "\\" in text or "\0" in text or text.startswith("/"):
         return None
+    if desk.IS_WINDOWS and ":" in text:
+        return None
     parts = text.split("/")
     if any(part in ("", ".", "..") for part in parts) or NEVER & set(parts) or SKIP_PARTS & set(parts):
         return None
@@ -120,7 +121,7 @@ def machine_id():
         raise SnapshotError(f"{path} does not hold a machine id. Remove it, and a new one is made.") from None
     made = str(uuid.uuid4())
     try:
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        with os.fdopen(desk.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
             file.write(made + "\n")
     except FileExistsError:  # Another command made it first.
         return machine_id()
@@ -139,10 +140,10 @@ def sha256(data):
 def lock(stack, path, wait=True):
     """Hold an flock on path for the life of stack. False when wait is False and another process holds it."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    fd = desk.open_file(path, os.O_WRONLY | os.O_CREAT, 0o600)
     stack.callback(os.close, fd)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        desk.lock_file(fd, wait=wait)
     except BlockingIOError:
         return False
     return True
@@ -177,6 +178,8 @@ def gather(scratch):
             continue
         for folder, dirs, files in os.walk(root):
             here = Path(folder)
+            if desk.IS_WINDOWS:
+                desk.reject_reparse(here)
             dirs[:] = sorted(d for d in dirs if not (here / d).is_symlink() and d not in SKIP_PARTS
                              and (here != root or d in WALK[area]))
             for name in sorted(files):
@@ -184,6 +187,8 @@ def gather(scratch):
                 rel = safe_relpath(path.relative_to(root).as_posix())
                 if rel is None or path.is_symlink() or not path.is_file() or not (cls := classify(area, rel)):
                     continue
+                if desk.IS_WINDOWS:
+                    desk.reject_reparse(path)
                 data = db_copy(path, scratch) if (area, rel.as_posix()) == ("state", "mailbox.db") else path.read_bytes()
                 found.append((area, rel.as_posix(), cls, data, path.stat().st_mode & 0o777))
     return found
@@ -237,16 +242,17 @@ def snapshot(path, recipients=(), plain=False):
     temp.unlink(missing_ok=True)
     try:
         if plain:
-            with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+            with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
                 file.write(blob)
         else:
             if any(not isinstance(r, str) or not r or r.startswith("-") for r in recipients):
                 raise SnapshotError("An age recipient must not be empty or start with '-'.")
             keys = [arg for r in recipients for arg in ("-r", r)] or ["-p"]
-            done = subprocess.run([age, *keys, "-o", os.path.abspath(temp)], input=blob, stdout=subprocess.DEVNULL)
+            done = subprocess.run([age, *keys, "-o", os.path.abspath(temp)], input=blob, stdout=subprocess.DEVNULL,
+                                  **desk.subprocess_kwargs())
             if done.returncode:
                 raise SnapshotError(f"age stopped with exit {done.returncode}, so no snapshot was written.")
-            temp.chmod(0o600)
+            desk.ensure_private_file(temp)
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
@@ -258,7 +264,8 @@ def open_snapshot(path, identity=None, plain=False):
     raw = Path(path).read_bytes()
     if raw.startswith(AGE_MAGIC):
         keys = ["-i", os.path.abspath(identity)] if identity else []
-        done = subprocess.run([age_bin(), "-d", *keys, "--", os.path.abspath(path)], stdout=subprocess.PIPE)
+        done = subprocess.run([age_bin(), "-d", *keys, "--", os.path.abspath(path)], stdout=subprocess.PIPE,
+                              **desk.subprocess_kwargs())
         if done.returncode:
             raise SnapshotError(f"age could not decrypt {path} (exit {done.returncode}). Nothing was changed.")
         raw = done.stdout
@@ -303,6 +310,8 @@ def target(entry):
     path = areas()[entry.area]
     for part in PurePosixPath(entry.relpath).parts:
         path = path / part
+        if desk.IS_WINDOWS:
+            desk.reject_reparse(path)
         if path.is_symlink():
             raise SnapshotError(f"{path} is a symlink, so the restore will not write through it. Nothing was changed.")
     return path
@@ -374,6 +383,8 @@ def restore(path, include_executable=False, force=False, identity=None, plain=Fa
         state = areas()["state"]
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
         work_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=state, prefix=".restore-")))
+        if desk.IS_WINDOWS:
+            desk.ensure_dir(work_dir)
         stage, saved = work_dir / "stage", work_dir / "backup"
         stage.mkdir()
         saved.mkdir()

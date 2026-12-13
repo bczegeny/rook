@@ -1,4 +1,4 @@
-"""The Mac start limit: a start that keeps failing stops after five tries in 300 s, as systemd's start limit does
+"""The Mac and Windows start limit: a start that keeps failing stops after five tries in 300 s, as systemd's start limit does
 on Linux. launchd restarts Rook after every exit but a clean one (KeepAlive SuccessfulExit=false), so on the fifth
 failure Rook first runs the recovery tool in the data folder. When it put back the build before a deploy, Rook exits 1
 and launchd starts that build. Otherwise Rook posts one notification and exits 0, and launchd lets it rest. A good
@@ -45,6 +45,16 @@ def failed(now=None):
         print("Rook failed to start after a deploy, so the recovery tool put the build before it back.",
               file=sys.stderr, flush=True)
         os._exit(1)  # launchd starts the build that was put back.
+    if sys.platform == "win32":
+        text = f"Rook stopped after {LIMIT} failed starts. See the details in .local/state/rook/rook.err.log."
+        print(text, file=sys.stderr, flush=True)
+        if helper := os.environ.get("ROOK_HELPER"):
+            try:
+                subprocess.run([helper, "notify", "--title", "Rook stopped", "--body", text],
+                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        os._exit(0)
     label = os.environ.get("ROOK_LAUNCHD_LABEL") or "com.rook.companion"
     text = (f"Rook failed to start {LIMIT} times, so it stopped: the reason is in ~/Library/Logs/rook.err.log, and "
             f"launchctl kickstart gui/{os.getuid()}/{label} starts it again.")
@@ -60,11 +70,15 @@ def failed(now=None):
 def recovered():
     """Run the recovery tool, which restarts nothing here: this exit does. Return whether it rolled a deploy back."""
     tool = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "rook/recover.py"
+    options = {}
+    if sys.platform == "win32":
+        tool = tool.parent / "recovery/recover.py"
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
     if not tool.is_file():
         return False
     try:
         return subprocess.run([sys.executable, str(tool), "--no-service"], capture_output=True,
-                              timeout=60).returncode == 0
+                              timeout=60, **options).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -75,8 +89,8 @@ def cleared():
 
 
 def install(platform=None):
-    """On a Mac, count every uncaught error as a failed start. Return whether it is on."""
-    if (platform or sys.platform) != "darwin":
+    """On macOS and Windows, count every uncaught error as a failed start. Return whether it is on."""
+    if (platform or sys.platform) not in ("darwin", "win32"):
         return False
     default = sys.excepthook
 
