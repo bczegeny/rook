@@ -7265,7 +7265,7 @@ def check_speech():
         # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.
         shown_to, recorded = [], []
         c = Companion.__new__(Companion)
-        c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", journal_down=False,
+        c.__dict__.update(replay_rec=None, overlay_last={}, panel_media={}, phone=None, session="s", journal_down=False,
                           overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=shown_to.append)),
                           journal=SimpleNamespace(answer=lambda turns, text: recorded.append(text)))
         Companion.show(c, "result", details="It is Lyeve now.", level=0.5)
@@ -7380,7 +7380,12 @@ def check_speech():
                     await Companion.read_mac_helper(c, helper)
                 del piped[:]
                 c.make_mac_talk_router = lambda: None
+                cleared = []
+                c.panel_media["m1"] = "/tmp/example.png"
+                c.phone = SimpleNamespace(server=SimpleNamespace(clear_media=lambda: cleared.append(True)))
                 await helper_says(b'{"type": "keys_ready", "keys": ["RightAlt"]}\n', b'{"type": "ready"}\n')
+                assert not c.panel_media and cleared == [True], (c.panel_media, cleared)
+                c.phone = None
                 assert [json.loads(line) for line in piped] == [
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}}]
                 # The panel's typing box: RookHelper's typed line is the owner's typed request, as on Linux.
