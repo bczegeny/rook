@@ -4002,6 +4002,7 @@ def _check_viewer():
 
         def show(path, close=None, preview=False):
             events.clear()
+            drawn.clear()
             ov._show_media({"path": path, "title": os.path.basename(path)}, preview=preview)
             if close:
                 ov._close_media(close)
@@ -4113,6 +4114,11 @@ def _check_viewer():
             ov._step_viewer(time.monotonic())
             assert not visible[0] and ov.view_scene is None
             ov.companion_stage = None
+            # The Panel keeps its orbit while a preview opens in the free desktop area.
+            ov._rail_connector = "DP-1"
+            assert show(b, preview=True) == [] and ov.view_scene.view is not None and ov.scene.view is None
+            ov._close_media("click")
+            assert not events
         finally:
             LayerShell.set_keyboard_mode, LayerShell.set_monitor = saved
             ov._drop_media()
@@ -13865,8 +13871,11 @@ class Overlay(Gtk.Application):
         title = " ".join(title.split()) if isinstance(title, str) else ""
         self._media_job += 1
         job, bounds, scale = self._media_job, self.bounds or (0, 0, 1920, 1080), self._monitor_scale()
-        place = self._focused_place() if self.companion_stage is not None else None
-        if place is not None:  # Companion Screen mode: on the focused monitor, sized for it.
+        # Keep the orbit in the Panel. Replacements stay in the scene that owns the current viewer.
+        separate = self.view_scene is not None or (self.scene.view is None
+                                                   and (self.companion_stage is not None or self._rail_pinned()))
+        place = self._focused_place() if separate else None
+        if place is not None:
             bounds, scale = place[2], place[3]
 
         def preview_ready(result, error):
@@ -13909,10 +13918,9 @@ class Overlay(Gtk.Application):
             return
         self._jump_home()
         self.flight = self.return_at = None
-        if self.companion_stage is not None:
-            # Companion Screen mode: the viewer opens on the focused monitor, as overlay mode shows it there, in a scene
-            # of its own whose frame gathers at the box. Rook stays on the companion screen with its captions.
-            self.view_place = place or self._focused_place()
+        if place is not None:
+            # The viewer gathers its own frame while the Panel or companion screen keeps the presence.
+            self.view_place = place
             if self.view_scene is None:
                 self.view_scene = Scene(now)
                 self.view_scene.handle({"state": "ready"}, now)
