@@ -1111,7 +1111,142 @@ def _mac_session(keys):
     return values
 
 
-class _Mac(_Linux):
+def uses_helper():
+    return IS_MAC or IS_WINDOWS
+
+
+def helper_exe():
+    if path := os.environ.get("ROOK_HELPER") or os.environ.get("ROOK_MAC_HELPER"):
+        return path
+    if IS_MAC:
+        return str(mac_app() / "Contents/MacOS/RookHelper")
+    native = data_dir() / "rook/native/rook-helper.exe"
+    installed = data_dir() / "rook/rook-helper.exe"
+    return str(installed if not native.is_file() and installed.is_file() else native)
+
+
+class _HelperDesktop(_Linux):
+    def _helper_command(self, *args):
+        return [helper_exe(), *args]
+
+    async def capture_focused(self, max_width, timeout):
+        """Return the focused window's name and JPEG, or None. Reap the helper on timeout or cancellation."""
+        import asyncio
+        import base64
+        import contextlib
+        import json
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self._helper_command("--capture-focused", "--max-width", str(int(max_width))),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, **subprocess_kwargs())
+        except OSError:
+            return None
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except BaseException as exc:  # A hung helper, or a caller that stopped waiting, never leaves it running.
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+            if isinstance(exc, TimeoutError):
+                return None
+            raise
+        try:
+            item = json.loads(out.decode().strip().splitlines()[-1])
+            jpeg = base64.b64decode(item["jpeg"], validate=True)
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            return None
+        app, title = item.get("app"), item.get("title")
+        named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
+        return (named, jpeg) if proc.returncode == 0 and jpeg else None
+
+    @staticmethod
+    def scale_pcm(data, volume):
+        if volume == 1.0 or not data:
+            return data
+        from array import array
+        arr = array("h")
+        arr.frombytes(data)
+        for idx in range(len(arr)):
+            val = int(round(arr[idx] * volume))
+            arr[idx] = -32768 if val < -32768 else (32767 if val > 32767 else val)
+        return arr.tobytes()
+
+    @staticmethod
+    def _play_queued(sink, backend, sample_rate, generate, text, stop, voiced, on_start, on_length, played, levels):
+        import queue
+        error = None
+        chunks, made, finished, halt = queue.Queue(), [0, 0, 0], threading.Event(), threading.Event()
+        done_playing = threading.Event()
+
+        def stop_player():
+            while not done_playing.is_set():
+                if stop.wait(0.01):
+                    sink.abort()
+                    chunks.put(None)
+                    return
+
+        stopper = threading.Thread(target=stop_player, daemon=True)
+        stopper.start()
+
+        def produce():
+            try:
+                for audio in generate(text, stop):
+                    if stop.is_set() or halt.is_set():
+                        return
+                    voiced(made, audio)
+                    chunks.put(audio)
+                finished.set()
+            except Exception as exc:
+                chunks.put(exc)
+            finally:
+                chunks.put(None)
+
+        producer = threading.Thread(target=produce, daemon=True)
+        producer.start()
+        told = False
+        try:
+            while (audio := chunks.get()) is not None:
+                if isinstance(audio, Exception):
+                    raise audio
+                if stop.is_set():
+                    break
+                if not played[0]:
+                    on_start()
+                if levels is not None:
+                    levels.push(audio)
+                sink.write(audio, stop)
+                if stop.is_set():
+                    break
+                voiced(played, audio)
+                if finished.is_set() and not told:
+                    told = True
+                    on_length(round(made[2] / sample_rate, 2))
+            if finished.is_set() and not told and not stop.is_set():
+                told = True
+                on_length(round(made[2] / sample_rate, 2))
+            if not stop.is_set():
+                sink.drain(stop)
+            if levels is not None:
+                levels.finish()
+        except Exception as exc:
+            if not stop.is_set():
+                error = f"{backend} could not play the reply: {exc}"
+        finally:
+            halt.set()
+            done_playing.set()
+            stopper.join()
+            if stop.is_set() or error:
+                sink.abort()
+            sink.close()
+            if levels is not None:
+                levels.close()
+            producer.join()  # The next item shares the same voice model.
+        return error
+
+
+class _Mac(_HelperDesktop):
     supports_overlay = False
     supports_capture = False
     supports_hyprland = False
@@ -1468,42 +1603,6 @@ class _Mac(_Linux):
         state = self.helper_access()
         return None if state is None else state.get("microphone") == "allowed"
 
-    async def capture_focused(self, max_width, timeout):
-        """(name, jpeg) for the front window of the front app, at most max_width pixels wide, or None. Rook.app's helper
-        captures that window only, never a screen region, and needs Screen Recording. A helper still running after
-        timeout seconds, or whose caller stops waiting, is killed and reaped."""
-        import asyncio
-        import base64
-        import contextlib
-        import json
-        helper = os.environ.get("ROOK_MAC_HELPER")
-        if not helper:
-            return None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                helper, "--capture-focused", "--max-width", str(int(max_width)), stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        except OSError:
-            return None
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-        except BaseException as exc:  # A hung helper, or a caller that stopped waiting, never leaves it running.
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
-            if isinstance(exc, TimeoutError):
-                return None
-            raise
-        try:
-            item = json.loads(out.decode().strip().splitlines()[-1])
-            jpeg = base64.b64decode(item["jpeg"], validate=True)
-        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
-            return None
-        app, title = item.get("app"), item.get("title")
-        named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
-        return (named, jpeg) if proc.returncode == 0 and jpeg else None
-
     def audio_device(self, direction="input", timeout=10.0):
         """The default input (or output) device, from system_profiler: virtual for a CoreAudio virtual device such as
         a loopback driver, real for built-in, USB, Bluetooth and other hardware, unknown for an aggregate."""
@@ -1644,23 +1743,10 @@ class _Mac(_Linux):
 
     def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
         import ctypes
-        import queue
-        import threading
         import time
         import wave
         # Stream 16-bit mono PCM through native CoreAudio AudioQueue (no PortAudio), or a null/file sink when ROOK_AUDIO_OUT is set.
         sink_spec = (os.environ.get("ROOK_AUDIO_OUT") or "").strip()
-
-        def scale_pcm(data):
-            if volume == 1.0 or not data:
-                return data
-            from array import array
-            arr = array("h")
-            arr.frombytes(data)
-            for idx in range(len(arr)):
-                val = int(round(arr[idx] * volume))
-                arr[idx] = -32768 if val < -32768 else (32767 if val > 32767 else val)
-            return arr.tobytes()
 
         class _FileSink:
             def __init__(self):
@@ -1683,7 +1769,7 @@ class _Mac(_Linux):
             def write(self, data, _stop):
                 if self._closed or not data:
                     return
-                scaled = scale_pcm(data)
+                scaled = _HelperDesktop.scale_pcm(data, volume)
                 if self._wav is not None:
                     self._wav.writeframes(scaled)
                 elif self._raw is not None:
@@ -1895,72 +1981,12 @@ class _Mac(_Linux):
                             self._at.AudioQueueStop(q, 1 if (stop.is_set() or self._aborted) else 0)
                         self._at.AudioQueueDispose(q, 1)
 
-        error = None
         try:
             sink = _FileSink() if sink_spec else _AudioQueueSink()
         except Exception as exc:
             return None if stop.is_set() else f"CoreAudio could not play the reply: {exc}"
-        chunks, made, finished, halt = queue.Queue(), [0, 0, 0], threading.Event(), threading.Event()
-        done_playing = threading.Event()
-
-        def stop_player():
-            while not done_playing.is_set():
-                if stop.wait(0.05):
-                    sink.abort()
-                    return
-
-        stopper = threading.Thread(target=stop_player, daemon=True)
-        stopper.start()
-
-        def produce():
-            try:
-                for audio in generate(text, stop):
-                    if stop.is_set() or halt.is_set():
-                        return
-                    voiced(made, audio)
-                    chunks.put(audio)
-                finished.set()
-            except Exception as exc:
-                chunks.put(exc)
-            finally:
-                chunks.put(None)
-
-        producer = threading.Thread(target=produce, daemon=True)
-        producer.start()
-        told = False
-        try:
-            while (audio := chunks.get()) is not None:
-                if isinstance(audio, Exception):
-                    raise audio
-                if stop.is_set():
-                    break
-                if not played[0]:
-                    on_start()
-                if levels is not None:
-                    levels.push(audio)
-                sink.write(audio, stop)
-                voiced(played, audio)
-                if finished.is_set() and not told:
-                    told = True
-                    on_length(round(made[2] / sample_rate, 2))
-            if finished.is_set() and not told and not stop.is_set():
-                told = True
-                on_length(round(made[2] / sample_rate, 2))
-            if not stop.is_set():
-                sink.drain(stop)
-            if levels is not None:
-                levels.finish()
-        except Exception as exc:
-            if not stop.is_set():
-                error = f"CoreAudio could not play the reply: {exc}"
-        finally:
-            done_playing.set()
-            sink.close()
-            if levels is not None:
-                levels.close()
-            halt.set()
-            producer.join()
-        return error
+        return self._play_queued(sink, "CoreAudio", sample_rate, generate, text, stop, voiced, on_start,
+                                 on_length, played, levels)
 
     def copy_clipboard(self, text):
         import subprocess
@@ -2007,7 +2033,7 @@ class _Mac(_Linux):
         sys.exit(code)
 
 
-class _Windows(_Linux):
+class _Windows(_HelperDesktop):
     supports_overlay = supports_capture = supports_hyprland = False
 
     def runtime_dir(self):
@@ -2039,46 +2065,221 @@ class _Windows(_Linux):
         return fallback or os.getcwd()
 
     def desktop_capabilities(self, timeout=1.0):
-        return {"hyprland": False, "overlay": False, "capture": False, "grim": False}
+        return {"hyprland": False, "overlay": False, "capture": Path(helper_exe()).is_file(), "grim": False}
 
     def find_session(self):
         return []
 
+    sound_settings = "Windows Settings > System > Sound"
+    _player_pass = threading.local()
+
     def has_keys(self):
-        return False
+        return Path(helper_exe()).is_file()
 
     def has_media(self):
-        return False
+        return os.environ.get("ROOK_DISABLE_MEDIA") != "1" and Path(helper_exe()).is_file()
+
+    def stage_command(self):
+        return None
 
     def seconds_since_key(self):
+        import ctypes as c
+        info = (c.c_uint32 * 2)(8, 0)  # LASTINPUTINFO has a size and a 32-bit tick count.
+        if c.windll.user32.GetLastInputInfo(info):
+            return ((round(self.uptime_seconds() * 1000) - info[1]) & 0xffffffff) / 1000
         return None
 
     def screen_locked(self):
-        return None
+        import ctypes as c
+        user = c.WinDLL("user32", use_last_error=True)
+        user.OpenInputDesktop.restype = c.c_void_p
+        desktop = c.c_void_p(user.OpenInputDesktop(0, False, 0x0100))  # DESKTOP_SWITCHDESKTOP
+        if not desktop:
+            return True if c.get_last_error() == 5 else None
+        try:
+            return not user.SwitchDesktop(desktop)
+        finally:
+            user.CloseDesktop(desktop)
 
     def hyprland_json(self, command, timeout=0.5):
-        return None
+        if command != "monitors":
+            return None
+        import ctypes as c
+        from ctypes import wintypes as w
+        user = c.windll.user32
+        monitors = []
+        callback = c.WINFUNCTYPE(w.BOOL, w.HANDLE, w.HDC, c.POINTER(w.RECT), w.LPARAM)
+
+        class MonitorInfo(c.Structure):
+            _fields_ = [("size", w.DWORD), ("bounds", w.RECT), ("work", w.RECT), ("flags", w.DWORD),
+                        ("device", w.WCHAR * 32)]
+
+        @callback
+        def collect(handle, dc, rect, data):
+            info = MonitorInfo(c.sizeof(MonitorInfo))
+            if user.GetMonitorInfoW(w.HANDLE(handle), c.byref(info)):
+                name = info.device.removeprefix("\\\\.\\")
+                monitors.append({"name": name, "description": info.device + (" (primary)" if info.flags & 1 else "")})
+            return True
+
+        return monitors if user.EnumDisplayMonitors(None, None, collect, 0) else None
+
+    def _helper(self, *args, timeout):
+        import subprocess
+        try:
+            result = subprocess.run(self._helper_command(*args), stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=timeout, **subprocess_kwargs())
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return None, str(error)
+        if result.returncode:
+            return None, result.stderr.decode(errors="replace").strip() or "The helper failed."
+        return result.stdout, None
+
+    def _rows(self, *args, timeout):
+        import json
+        output, _ = self._helper(*args, timeout=timeout)
+        try:
+            rows = json.loads(output) if output else None
+        except ValueError:
+            return None
+        return rows if isinstance(rows, list) and all(isinstance(r, dict) for r in rows) else None
 
     def sink_inputs(self, timeout=0.5):
-        return None
+        return self._rows("audio", "sessions", timeout=timeout)
+
+    def set_sink_input_volume(self, index, values, timeout=0.5):
+        if isinstance(values, (list, tuple)):
+            if not values:
+                return False, "No channel volumes given."
+            values = max(values)
+        output, error = self._helper("audio", "set-volume", str(index), str(int(values)), timeout=timeout)
+        return output is not None, error
+
+    def sink_input_watch_command(self):
+        return self._helper_command("audio", "watch") if self.has_media() else None
 
     def talk_key_access(self):
-        return None
+        return self.has_keys()
 
     def microphone_busy(self, timeout=0.4):
-        return None
+        rows = self._rows("audio", "capture-sessions", timeout=timeout)
+        if rows is None or any(not isinstance(row.get("properties"), dict) or "index" not in row for row in rows):
+            return None
+        return call_streams(rows)
+
+    def mpris_list(self, timeout=0.5):
+        import time
+        rows = self._rows("media", "list", timeout=timeout) or []
+        self._player_pass.rows = {row["bus"]: row for row in rows if row.get("bus")}
+        self._player_pass.stale_at = time.monotonic() + timeout
+        return [{"bus": bus, "pid": row.get("pid"), "process": row.get("app")}
+                for bus, row in self._player_pass.rows.items()]
+
+    def mpris_properties(self, bus_name, interface="org.mpris.MediaPlayer2.Player", timeout=0.5):
+        import time
+        mine = self._player_pass
+        if time.monotonic() >= getattr(mine, "stale_at", 0) or bus_name not in mine.rows:
+            self.mpris_list(timeout)
+        row = mine.rows.get(bus_name)
+        if not row:
+            return {}
+        if interface == "org.mpris.MediaPlayer2":
+            return {"Identity": row.get("app")}
+        mine.rows.pop(bus_name)
+        return {"PlaybackStatus": row.get("status"), "Metadata": {
+            "xesam:title": row.get("title"), "xesam:artist": [row.get("artist")], "xesam:album": row.get("album")}}
+
+    def mpris_call(self, bus_name, method, timeout=1.0):
+        if method == "PlayPause":
+            status = self.mpris_properties(bus_name, timeout=timeout).get("PlaybackStatus")
+            if not status:
+                return False, "The player did not report its playback state."
+            method = "Pause" if status == "Playing" else "Play"
+        if method not in ("Pause", "Play"):
+            return False, NOT_YET
+        self._player_pass.stale_at = 0
+        output, error = self._helper("media", method.lower(), bus_name, timeout=timeout)
+        return output is not None, error
 
     def audio_device(self, direction="input", timeout=2.0):
-        return {"name": None, "kind": "unknown"}
+        try:
+            import sounddevice as sd
+            device = sd.query_devices(kind=direction)
+        except (ImportError, OSError):
+            return {"name": None, "kind": "unknown"}
+        except sd.PortAudioError:
+            return {"name": None, "kind": "none"}
+        name = device["name"]
+        virtual = ("stereo mix", "what u hear", "virtual audio cable", "vb-audio virtual cable", "cable output",
+                   "voicemeeter output", "loopback")
+        return {"name": name, "kind": "virtual" if any(v in name.lower() for v in virtual) else "real"}
+
+    def mic_access(self):
+        try:
+            import winreg
+            path = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+            for root, key in ((winreg.HKEY_LOCAL_MACHINE, path), (winreg.HKEY_CURRENT_USER, path + r"\NonPackaged")):
+                with winreg.OpenKey(root, key) as handle:
+                    if winreg.QueryValueEx(handle, "Value")[0] == "Deny":
+                        return False
+            return True
+        except OSError:
+            return None
 
     def desktop_theme(self):
-        return None
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                return "light" if winreg.QueryValueEx(key, "AppsUseLightTheme")[0] else "dark"
+        except OSError:
+            return None
 
     def service_health(self, timeout=5.0):
         return {"active": self.service_state("rook.service") == "active", "restarts": None}
 
-    def sink_input_watch_command(self):
-        return None
+    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
+        if stop.is_set():
+            return None
+        stream = None
+        try:
+            import sounddevice as sd
+            device = next((api["default_output_device"] for api in sd.query_hostapis()
+                           if api["name"] == "Windows WASAPI"), -1)
+            if device < 0:
+                return "Windows has no default WASAPI output device."
+            stream = sd.RawOutputStream(device=device, samplerate=sample_rate, channels=1, dtype="int16",
+                                        extra_settings=sd.WasapiSettings(auto_convert=True))
+            stream.start()
+            if levels is not None:
+                levels.latency = stream.latency
+        except Exception as exc:
+            if stream is not None:
+                stream.close()
+            return None if stop.is_set() else f"WASAPI could not play the reply: {exc}"
+
+        class WasapiSink:
+            aborted = False
+
+            def write(self, audio, stop):
+                pcm = _HelperDesktop.scale_pcm(audio, volume)
+                if not stop.is_set():
+                    stream.write(pcm)
+
+            def drain(self, stop):
+                if not stop.is_set():
+                    stream.stop()
+
+            def abort(self):
+                if not self.aborted:
+                    self.aborted = True
+                    stream.abort()
+
+            def close(self):
+                stream.close()
+
+        return self._play_queued(WasapiSink(), "WASAPI", sample_rate, generate, text, stop, voiced, on_start,
+                                 on_length, played, levels)
 
     def copy_clipboard(self, text):
         try:
@@ -2276,12 +2477,16 @@ def _windows_private(handle, directory=False):
     if not security.GetTokenInformation(c.c_void_p(-4), 1, user, len(user), c.byref(length)):
         raise c.WinError(c.get_last_error())
     sid = c.c_void_p.from_buffer(user)
+    default_owner = c.create_string_buffer(512)  # An elevated token can create files owned by Administrators.
+    if not security.GetTokenInformation(c.c_void_p(-4), 4, default_owner, len(default_owner), c.byref(length)):
+        raise c.WinError(c.get_last_error())
+    owner_sid = c.c_void_p.from_buffer(default_owner)
     owner, descriptor = c.c_void_p(), c.c_void_p()
     result = security.GetSecurityInfo(handle, 1, 1, c.byref(owner), None, None, None, c.byref(descriptor))
     if result:
         raise c.WinError(result)
     try:
-        if not owner or not security.EqualSid(owner, sid):
+        if not owner or not (security.EqualSid(owner, sid) or security.EqualSid(owner, owner_sid)):
             raise PermissionError("The current user does not own this path.")
     finally:
         kernel.LocalFree(descriptor)
@@ -2289,7 +2494,7 @@ def _windows_private(handle, directory=False):
     if not security.InitializeAcl(acl, len(acl), 2) or not security.AddAccessAllowedAceEx(
             acl, 2, 3 if directory else 0, 0x1f01ff, sid):  # FILE_ALL_ACCESS, inheritable for folders.
         raise c.WinError(c.get_last_error())
-    result = security.SetSecurityInfo(handle, 1, 0x80000004, None, None, acl, None)  # Protected DACL.
+    result = security.SetSecurityInfo(handle, 1, c.c_ulong(0x80000004), None, None, acl, None)  # Protected DACL.
     if result:
         raise c.WinError(result)
 
@@ -2874,7 +3079,7 @@ def _check_portability():
     import socket
     import tempfile
     import time
-    from unittest.mock import patch
+    from unittest.mock import Mock, patch
     import relay
 
     windows = _Windows()
@@ -2894,6 +3099,74 @@ def _check_portability():
     at = time.mktime((2025, 4, 3, 14, 5, 6, 0, 0, -1))
     assert local_date("{day} %m", at) == "3 04"
     assert relay.time_of_day(at, seconds=True).startswith("2:05:06")
+
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, ROOK_DISABLE_MEDIA="0"):
+        helper = Path(folder) / "rook-helper.py"
+        helper.write_text("""import json, os, sys
+args = sys.argv[1:]
+if args == ["audio", "sessions"]:
+    print('[{"index":9,"app":"Spotify","volumes":[65536]}]')
+elif args == ["audio", "capture-sessions"]:
+    if os.environ.get("FAIL_CAPTURE"):
+        sys.exit(1)
+    print(json.dumps([{"index": i, "properties": {"application.name": app, "application.process.id": "9999999"}}
+                      for i, app in enumerate(["Discord", "OBS", "Discord"])]))
+elif args == ["media", "list"]:
+    print('[{"bus":"org.mpris.MediaPlayer2.VLC","app":"VLC","status":"Playing","title":"Film"}]')
+elif args == ["--capture-focused", "--max-width", "800"]:
+    print('{"app":"Editor","title":"Note","jpeg":"YWJj"}')
+elif args not in (["audio", "set-volume", "9", "32768"], ["media", "pause", "org.mpris.MediaPlayer2.VLC"],
+                  ["media", "play", "org.mpris.MediaPlayer2.VLC"]):
+    sys.exit(2)
+""")
+        os.environ["ROOK_HELPER"] = str(helper)
+        assert windows.sink_input_watch_command() == [str(helper), "audio", "watch"]
+        with patch.object(windows, "_helper_command", lambda *args: [sys.executable, helper_exe(), *args]):
+            assert windows.sink_inputs()[0]["volumes"] == [65536]
+            assert windows.set_sink_input_volume(9, [32768]) == (True, None)
+            assert [row["stream"] for row in windows.microphone_busy()] == [0, 2]
+            with patch.dict(os.environ, FAIL_CAPTURE="1"):
+                assert windows.microphone_busy() is None
+            assert windows.microphone_busy(timeout=0.001) is None
+            bus = windows.mpris_list()[0]["bus"]
+            assert windows.mpris_properties(bus)["Metadata"]["xesam:title"] == "Film"
+            assert all(windows.mpris_call(bus, method)[0] for method in ("Pause", "Play"))
+            assert asyncio.run(windows.capture_focused(800, 2)) == ("Editor: Note", b"abc")
+
+    sd = Mock()
+    sd.query_hostapis.return_value = [{"name": "Windows WASAPI", "default_output_device": 4}]
+    stream, levels = sd.RawOutputStream.return_value, Mock()
+    stream.latency = 0.027
+    pcm = b"\x00\x10" * 1200
+
+    def voiced(span, audio):
+        span[0] += len(audio) // 2
+        span[2] = span[0]
+
+    with patch.dict(sys.modules, sounddevice=sd):
+        stop, played, started, lengths = threading.Event(), [0, 0, 0], [], []
+        args = (24000, 0.5, lambda *_: [pcm], "Hi", stop, voiced, lambda: started.append(1), lengths.append, played)
+        assert windows.play_pcm(*args, levels=levels) is None
+        sd.WasapiSettings.assert_called_once_with(auto_convert=True)
+        sd.RawOutputStream.assert_called_once_with(device=4, samplerate=24000, channels=1, dtype="int16",
+                                                   extra_settings=sd.WasapiSettings.return_value)
+        assert levels.latency == stream.latency and started == [1] and lengths == [0.05] and played[0] == 1200
+        stream.write.assert_called_once_with(b"\x00\x08" * 1200)
+        stream.stop.assert_called_once()
+        stream.reset_mock()
+        aborted = threading.Event()
+
+        def blocked_write(audio):
+            stop.set()
+            assert aborted.wait(1)
+
+        stream.write.side_effect = blocked_write
+        stream.abort.side_effect = aborted.set
+        assert windows.play_pcm(*args) is None
+        stream.abort.assert_called_once()
+        stream.stop.assert_not_called()
+        stream.close.assert_called_once()
+        assert played[0] == 1200
 
     async def inbox_check(path):
         received = []

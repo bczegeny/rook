@@ -846,15 +846,16 @@ def onboard_scan(as_tool=None):
               f"key you saved doesn't work on a Mac, so I listen for {' and '.join(map(settings.key_words, mac_keys))}"
               f".\" The apply sets {','.join(mac_keys)}.")
         keys = mac_keys
+    if desk.IS_WINDOWS:
+        keys = settings.helper_talk_keys(keys)
+        print("Windows talk keys: " + ", ".join(settings.WINDOWS_TALK_KEY_NAMES) + ".")
     print(f"Talk keys now: {', '.join(keys) or 'none'}.")
     if desk.IS_MAC:
         print("Talk keys to offer on a Mac, by name and value: " + ", ".join(
             f"{settings.key_words(k)} ({k})" for k in MAC_TALK_KEYS) + ".")
     name, shown = None, False
     if keys:  # The overlay shows the key until Rook listens. No overlay: nothing.
-        name = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", keys[0]).replace("Ctrl", "Control")
-        if platform.system() == "Darwin":
-            name = name.replace("Alt", "Option").replace("Meta", "Command")
+        name = settings.key_words(keys[0])
         shown = relay.guide({"text": f"Hold {name} to answer", "until": "listening"})
     print("Hello. Say: \"Hi, I'm Rook. Well, that's my name, but you can call me whatever you want. I'm going to "
           "live on your computer and work alongside you, so let's take a few minutes to get to know each other. "
@@ -895,6 +896,7 @@ def onboard_scan(as_tool=None):
     # On a Mac, Rook.app's helper captures once the Mac user allows Screen Recording, read from inside Rook.
     access = desk.PLATFORM.helper_access() if desk.IS_MAC else None  # None: it cannot read the grant here.
     capture = (access is not None and access.get("screen") is True if desk.IS_MAC else
+               Path(desk.helper_exe()).is_file() if desk.IS_WINDOWS else
                desk.PLATFORM.supports_capture and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))
     # Each claim is true in the code: no harness keeps a session on disk (Antigravity's copy sits in the runtime
     # folder, which is memory on Linux but disk on a Mac, and is wiped at each launch and session end).
@@ -1041,9 +1043,9 @@ def onboard_command(argv):
         sys.exit(f"{pronouns} are not pronouns Rook knows. Choose {', '.join(settings.OWNER_PRONOUNS)}.")
     # Left out, the talk keys and the permission mode keep what is saved (rook included), else the defaults.
     keys = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0] if choices["key"] is None else None  # "Keep it".
-    if desk.IS_MAC and keys is not None:  # On a Mac, "keep it" keeps the saved keys RookHelper hears.
-        keys = [k for k in keys if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
-    offered = MAC_TALK_KEYS if desk.IS_MAC else TALK_KEYS
+    if desk.uses_helper() and keys is not None:
+        keys = settings.helper_talk_keys(keys)
+    offered = MAC_TALK_KEYS if desk.IS_MAC else settings.WINDOWS_TALK_KEY_NAMES if desk.IS_WINDOWS else TALK_KEYS
     wanted = [offered[0]] if choices["key"] is None else [k.strip() for k in choices["key"].split(",") if k.strip()]
     key = [next((k for k in offered if fold(k) == fold(name)), None) for name in wanted]  # Several keys: a comma list.
     if not key or None in key:
@@ -1355,6 +1357,8 @@ def onboard_command(argv):
 # turn works. Each row checks the real thing where it can. Checks that must run as Rook runs them go through the
 # running Rook (its probe request). It never reads a credential, and never clicks or approves anything.
 VERIFY_ROWS = ("python", "models", "speech", "service", "desktop", "agent", "input", "output", "mic", "keys")
+if desk.IS_WINDOWS:
+    VERIFY_ROWS += ("rook-helper", "webview2", "voice")
 VERIFY_SETTLE = 10  # Seconds between the two reads of the service's restart count: it must stay up.
 TALK_SECONDS = 150  # How long --talk waits for the first spoken turn and its answer (onboarding starts there).
 TALK_EARLY = 120  # A spoken turn that began up to this many seconds before the command still counts: the person may
@@ -1448,11 +1452,38 @@ def install_again():
     return "Run the install again, as in step 3 of INSTALL.md."
 
 
+def row_helper(ctx):
+    helper = Path(desk.helper_exe())
+    if not helper.is_file():
+        return False, f"Rook cannot find rook-helper.exe at {helper}.", install_again()
+    return True, f"Rook uses {helper}.", None
+
+
+def row_webview2(ctx):
+    import winreg
+    client = r"\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for base in (r"SOFTWARE\WOW6432Node", "SOFTWARE"):
+            with contextlib.suppress(OSError):
+                with winreg.OpenKey(root, base + client) as key:
+                    version = winreg.QueryValueEx(key, "pv")[0]
+                    if version and version != "0.0.0.0":
+                        return True, f"Windows has WebView2 {version}.", None
+    return False, "Rook cannot find WebView2.", "Run winget install Microsoft.EdgeWebView2Runtime."
+
+
+def row_voice(ctx):
+    python = voice_python(ctx)
+    if not python.is_file() or bounded([python, "-c", "import ptts, sounddevice, numpy"], 15)[0] != 0:
+        return False, f"Rook cannot load the voice packages with {python}.", install_again()
+    return True, f"The voice environment loads at {python}.", None
+
+
 def row_python(ctx):
     python = rook_python(ctx)
     if not python.exists():
         return False, f"Rook's Python environment is missing at {python}.", install_again()
-    modules = "airtype, sounddevice, soundfile" + ("" if desk.IS_MAC else ", evdev")
+    modules = "airtype, sounddevice, soundfile" + ("" if desk.uses_helper() else ", evdev")
     code, out = bounded([python, "-c", f"import {modules}"], 60)
     if code != 0:
         return False, f"Rook's Python cannot load its packages: {out.splitlines()[-1] if out else 'no answer'}.", install_again()
@@ -1510,7 +1541,8 @@ def row_speech(ctx):
     import tempfile
     ffmpeg = desk.find_tool("ffmpeg")
     if not ffmpeg:
-        command = "brew install ffmpeg" if desk.IS_MAC else "sudo pacman -S --needed ffmpeg"
+        command = ("winget install Gyan.FFmpeg" if desk.IS_WINDOWS else
+                   "brew install ffmpeg" if desk.IS_MAC else "sudo pacman -S --needed ffmpeg")
         return False, "The speech round trip needs ffmpeg.", f"Install ffmpeg: {command}"
     if not row_models(ctx)[0]:  # Never a download: the recogniser's loader fetches a missing model by itself.
         return False, "The speech round trip needs every model on disk first.", install_again()
@@ -1518,7 +1550,7 @@ def row_speech(ctx):
         return False, f"The small voice's environment is missing at {voice_python(ctx)}.", install_again()
     env = {**os.environ, "HF_HUB_OFFLINE": "1"}
     env["PATH"] = os.pathsep.join([str(Path(ffmpeg).absolute().parent), *os.get_exec_path(env)])
-    if desk.IS_MAC:  # The Mac's runtime folder (~/.cache/rook/run) exists only once Rook has started.
+    if desk.uses_helper():  # A fresh install can verify speech before the launcher starts.
         desk.ensure_dir(desk.runtime_dir())
     with tempfile.TemporaryDirectory(prefix="rook-verify-", dir=desk.runtime_dir()) as folder:
         wav = Path(folder) / "speech.wav"
@@ -1551,6 +1583,13 @@ def row_speech(ctx):
 def row_service(ctx):
     state = desk.PLATFORM.service_health()
     running = ctx["running"]
+    if desk.IS_WINDOWS:
+        if not running or not state["active"]:
+            return False, "The Windows launcher has no running Rook session.", "Start Rook and run relay.py verify again."
+        time.sleep(ctx["settle"])
+        if not desk.PLATFORM.service_health()["active"]:
+            return False, "Rook stopped during the check.", "Check the launcher log in .local/state/rook."
+        return True, "Rook answers through the Windows launcher.", None
     start = ("launchctl kickstart -k gui/$(id -u)/com.rook.companion" if desk.IS_MAC else
              "systemctl --user start rook.service")
     if state is None:
@@ -1571,12 +1610,13 @@ def row_service(ctx):
 
 
 def row_desktop(ctx):
-    if desk.IS_MAC:
+    if desk.uses_helper():
         if not ctx["running"]:
             return None, "Needs Rook running.", None
         if (ask_rook("probe desktop") or {}).get("panel"):
             return True, "Rook's panel runs, at the top centre of the screen.", None
-        return False, "Rook's panel is not running.", f"Restart Rook: {MAC_KICK}"
+        return False, "Rook's panel is not running.", ("Run relay.py restart." if desk.IS_WINDOWS else
+                                                      f"Restart Rook: {MAC_KICK}")
     if not ctx["running"]:
         return None, "Needs Rook running.", None
     probe = ask_rook("probe desktop") or {}
@@ -1693,6 +1733,8 @@ def row_mic(ctx):
     if desk.IS_MAC:
         return row_mic_mac(ctx)
     access = (ask_rook("probe mic") or {}).get("access") if ctx["running"] else desk.PLATFORM.mic_access()
+    if access is None and desk.IS_WINDOWS:
+        return None, "Windows did not report microphone access.", "Check Settings > Privacy & security > Microphone."
     if access is None:
         return None, *NO_ANSWER
     if not access:
@@ -1705,7 +1747,14 @@ def row_keys(ctx):
         return row_keys_mac(ctx)
     if not ctx["running"]:
         return None, "Needs Rook running.", None
-    access = (ask_rook("probe keys") or {}).get("access")
+    probe = ask_rook("probe keys") or {}
+    if desk.IS_WINDOWS:
+        if probe.get("ready") is None:
+            return None, "The Windows helper has not reported its talk keys.", "Run relay.py verify --only desktop."
+        if not probe["ready"]:
+            return False, probe.get("reason") or "The talk key listener failed.", "Run relay.py restart."
+        return True, "Rook listens for " + ", ".join(map(settings.key_words, probe.get("keys") or ())) + ".", None
+    access = probe.get("access")
     if access is None:
         return None, *NO_ANSWER
     if not access:
@@ -1744,11 +1793,9 @@ def early_turns(rows):
 def row_talk(ctx):
     """One real first turn: the person holds the talk key and speaks; Rook's own log shows each link of the chain."""
     key = settings.talk_keys_in_force(ctx["saved"], settings.HOLD_KEYS)[0]
-    if desk.IS_MAC:  # The keys RookHelper really armed.
-        key = [k for k in key if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
-    name = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", key[0]).replace("Ctrl", "Control") if key else "the talk key"
-    if desk.IS_MAC:
-        name = name.replace("Alt", "Option").replace("Meta", "Command")
+    if desk.uses_helper():
+        key = settings.helper_talk_keys(key)
+    name = settings.key_words(key[0]) if key else "the talk key"
     if not ctx["running"]:  # Without Rook nothing can answer: say so now, not after the wait.
         return False, "Rook is not running, so no spoken turn can reach it.", \
             "Run relay.py verify --only service, fix what it says, then run relay.py verify --only talk again."
@@ -1793,6 +1840,8 @@ def row_talk(ctx):
 ROW_CHECKS = {"python": row_python, "models": row_models, "speech": row_speech, "service": row_service,
               "desktop": row_desktop, "agent": row_agent, "input": row_input, "output": row_output, "mic": row_mic,
               "keys": row_keys, "talk": row_talk}
+if desk.IS_WINDOWS:
+    ROW_CHECKS.update({"rook-helper": row_helper, "webview2": row_webview2, "voice": row_voice})
 
 
 def verify(rows, say=print, settle=VERIFY_SETTLE, talk_seconds=TALK_SECONDS):

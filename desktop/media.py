@@ -27,7 +27,7 @@ MUSIC_APPS = frozenset({
     "audacious", "elisa", "lollypop", "cmus", "mpd", "mopidy", "amberol", "gapless", "tidal-hifi",
     "youtube-music", "pear-desktop", "feishin", "sonixd", "supersonic", "plexamp", "quodlibet",
     "deadbeef", "cantata", "musikcube", "shortwave", "goodvibes", "nuclear",
-    "spotify.exe", "musicbee", "musicbee.exe", "itunes", "itunes.exe", "wmplayer", "wmplayer.exe",
+    "applemusic", "tidal", "foobar2000", "spotify.exe", "musicbee", "musicbee.exe", "itunes", "itunes.exe", "wmplayer", "wmplayer.exe",
 })
 
 # Known music web sites (matched against xesam:url or a browser window title). Checked before video sites

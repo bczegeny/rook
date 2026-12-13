@@ -894,6 +894,11 @@ def talk_keys_in_force(saved, flag):
     return [name.strip() for name in (flag or "").split(",") if name.strip()], "--hold-key"
 
 
+def helper_talk_keys(names):
+    allowed = WINDOWS_TALK_KEY_NAMES if desk.IS_WINDOWS else MAC_TALK_KEY_NAMES
+    return [name for name in names if name in allowed] or [WINDOWS_TALK_KEY if desk.IS_WINDOWS else MAC_TALK_KEY]
+
+
 def key_words(name):
     """A talk key name as a person says it, such as Right Control, or on a Mac Right Option and Right Command."""
     words = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", name).replace("Ctrl", "Control")

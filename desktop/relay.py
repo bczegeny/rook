@@ -489,8 +489,10 @@ def companion_screen_said(value):
         return mon, ""
     listed = "; ".join(f"{m.get('name')} ({m.get('description') or 'no description'})"
                        for m in (monitors if isinstance(monitors, list) else []) if isinstance(m, dict))
+    missing = ("Rook could not list the connected monitors." if desk.IS_WINDOWS else
+               "Rook could not ask Hyprland for its monitors.")
     return None, (f" No monitor that matches {value!r} is connected now, so Rook follows the focused monitor until one "
-                  "is. " + (f"Connected monitors: {listed}." if listed else "Rook could not ask Hyprland for its monitors."))
+                  "is. " + (f"Connected monitors: {listed}." if listed else missing))
 
 
 def settings_command(argv):
@@ -498,7 +500,8 @@ def settings_command(argv):
     if command == "screens":
         monitors = desk.hyprland_json("monitors")
         if not isinstance(monitors, list) or not monitors:
-            leave("Rook could not ask Hyprland for its monitors, so it cannot list them.")
+            leave("Rook could not list the connected monitors." if desk.IS_WINDOWS else
+                  "Rook could not ask Hyprland for its monitors, so it cannot list them.")
         pinned = desk.companion_screen_monitor(monitors, companion_screen_in_force(read_settings()[0])[0])
         for mon in monitors:
             mark = " (companion screen)" if mon is pinned else ""
@@ -1044,10 +1047,14 @@ def settings_command(argv):
                 fit = held + fit if change == "+" else [k for k in held if k not in fit]
             elif change:
                 held = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0]
-                if desk.IS_MAC:  # A change starts from the keys Rook really armed.
-                    held = [k for k in held if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
+                if desk.uses_helper():
+                    held = settings.helper_talk_keys(held)
                 fit = held + fit if change == "+" else [k for k in held if k not in fit]
             value = list(dict.fromkeys(fit))
+        if desk.IS_WINDOWS and key == "side_keys" and value:
+            leave("The Windows helper does not support side keys.")
+        if desk.IS_WINDOWS and key == "talk_keys" and not value:
+            leave("Windows needs at least one talk key.")
         if desk.IS_MAC and key == "side_keys" and value:
             leave("Side keys are not supported on a Mac yet.")
         if desk.IS_MAC and key == "talk_keys":  # The list saved, previous included, is the list RookHelper arms.
@@ -1248,7 +1255,7 @@ def settings_command(argv):
         return
     if key == "talk_keys":
         keys = applied.get("talk_keys") or []
-        keys = list(map(settings.key_words, keys)) if desk.IS_MAC else keys
+        keys = list(map(settings.key_words, keys)) if desk.uses_helper() else keys
         utter(f"Rook now listens while {' or '.join(keys)} is held." if keys else "Rook now has no talk key.")
         return
     if key == "recording_minutes":
@@ -3620,11 +3627,16 @@ def update_command(argv):
     if os.environ.get("ROOK_AGENT") and not install:
         sys.exit("Rook updates itself only with relay.py update --install, when its owner asks.")
     try:
-        entries = json.loads((desk.data_dir() / "rook/install-manifest.json").read_text()).get("entries") or []
+        manifest = json.loads((desk.data_dir() / "rook/install-manifest.json").read_text(encoding="utf-8-sig"))
+        entries = manifest.get("entries") or []
     except (OSError, ValueError, AttributeError):
-        entries = []
-    if not any(isinstance(e, dict) and e.get("created") is True and isinstance(e.get("path"), str)
-               and os.path.realpath(e["path"]) == str(ROOT) for e in entries):
+        manifest, entries = {}, []
+    if desk.IS_WINDOWS:
+        if not (manifest.get("version") == 1 and manifest.get("prefix") == str(ROOT)
+                and str(ROOT) in (manifest.get("created") or [])):
+            sys.exit(f"The Windows installer does not own {ROOT}. Update it with git.")
+    elif not any(isinstance(e, dict) and e.get("created") is True and isinstance(e.get("path"), str)
+                 and os.path.realpath(e["path"]) == str(ROOT) for e in entries):
         sys.exit(f"{ROOT} was not made by install/install.sh, so relay.py update leaves it alone. Update it with git.")
 
     def git(*args):
@@ -3650,9 +3662,10 @@ def update_command(argv):
     if new == old:
         print(f"Rook is already at {new[:7]}.")
         return
-    changed = git("diff", "--name-only", old, new, "--", "install/requirements-rook.txt",
-                  "install/requirements-voice.txt", "install/requirements-rook-macos.txt",
-                  "install/requirements-voice-macos.txt").stdout.split()
+    requirements = ("install/requirements-rook-windows.txt", "install/requirements-voice-windows.txt") if desk.IS_WINDOWS else (
+        "install/requirements-rook.txt", "install/requirements-voice.txt", "install/requirements-rook-macos.txt",
+        "install/requirements-voice-macos.txt")
+    changed = git("diff", "--name-only", old, new, "--", *requirements).stdout.split()
     # On a Mac, new helper sources need a new Rook.app. The installer's own build step rebuilds and signs it with the
     # same identity, so the permission grants survive. It leaves a Rook.app it did not make as it is. An install made
     # with --service no has neither Rook.app nor its launchd agent in the manifest, and the update keeps that choice.
@@ -3661,14 +3674,24 @@ def update_command(argv):
     note = settings.render(f"{OWNER_START} asked you to install the update, so Rook moved from {old[:7]} to {new[:7]}. "
                            f"Tell {OWNER} in one short sentence that the update is in, and name {new[:7]}.")
 
+    def spawn_detached_windows(command, env=None):
+        """Break out of the expiring generation's Job Object so deploy/upgrade survives exit 75."""
+        kwargs = desk.subprocess_kwargs(new_group=True)
+        flags = kwargs.get("creationflags", 0)
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        try:
+            return subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, **{**kwargs, "creationflags": flags | breakaway})
+        except PermissionError:
+            return subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, **kwargs)
+
     def detached(job):
         """A child waits for the grant so the agent can end its turn and release Rook."""
         if desk.IS_WINDOWS:
-            # Only the wait belongs to this job. The launcher starts the next generation on exit 75.
+            # Break away from the generation's Job Object so deploy waits for the new Rook and rolls back on failure.
             code = "import sys; sys.path.insert(0, sys.argv[1]); import relay; relay._finish_update(*sys.argv[2:])"
-            subprocess.Popen([sys.executable, "-I", "-c", code, str(SCRIPT.parent), new, note],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             **desk.subprocess_kwargs(new_group=True))
+            spawn_detached_windows([sys.executable, "-I", "-c", code, str(SCRIPT.parent), new, note])
             print("Rook will restart after this turn ends.")
             return
         if os.fork():
@@ -3684,8 +3707,22 @@ def update_command(argv):
         finally:
             os._exit(0)
 
-    if desk.IS_WINDOWS and git("diff", "--name-only", old, new, "--", "install/requirements-*-windows.txt").stdout:
-        sys.exit("This update needs the Windows installer. The checkout has not moved.")
+    if desk.IS_WINDOWS and (changed or git("diff", "--name-only", old, new, "--", "windows/rook-helper",
+                                          "scripts/particles", "install/install.ps1").stdout):
+        # The installer moves to this exact revision, stages .exe.new and requests one launcher restart.
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(ROOT / "install/install.ps1"),
+                   "-Prefix", str(ROOT), "-Upgrade", "-Yes"]
+        env = {**os.environ, "ROOK_REF": new, "GIT_TERMINAL_PROMPT": "0"}
+        if install:
+            # The installer requests the authorized update restart after the agent's turn releases its grant.
+            env.pop("ROOK_AGENT", None)
+            spawn_detached_windows(command, env=env)
+            print("The Windows installer will update Rook and restart it when idle.")
+            return
+        done = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, **desk.subprocess_kwargs())
+        if done.returncode:
+            sys.exit("The Windows upgrade failed. Check the installer output before retrying.")
+        return
     # A plain move goes through relay.py deploy: it probes first, and moves back if the new Rook never gets ready.
     if desk.IS_WINDOWS or not (changed or helper):
         import deploy

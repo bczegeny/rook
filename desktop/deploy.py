@@ -16,7 +16,7 @@ Standard library only: relay.py loads it for its own command.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatch
 import io
 import json
@@ -37,6 +37,7 @@ STATES = ("probed", "moved", "started", "ready", "failed", "rolled_back")
 READY_SECONDS = 45  # A good start answers ready in a few seconds. The cap counts toward the 2-minute rule.
 PROBE_SECONDS = 90
 GIT_SECONDS = 30
+HANDLED_SECONDS = 120
 # What the probe reads: the code, the prompt's files, and the theme manifests the overlay reads as it loads.
 EXPORTED = ("desktop", "prompts", "themes")
 RECOVER = "install/rook-recover.py"
@@ -61,6 +62,7 @@ class DeployRecord:
     checkout: str
     at: float
     error: Optional[str] = None
+    handled: bool = field(default=False, compare=False)  # Recovery metadata does not change the deploy.
 
     def but(self, **changes) -> DeployRecord:
         return replace(self, at=time.time(), **changes)
@@ -80,13 +82,11 @@ def read_record(path: Path) -> Optional[DeployRecord]:
 
 def write_record(record: DeployRecord, path: Path) -> None:
     """Replace the record in one rename, mode 0600."""
-    if desk.IS_WINDOWS:
-        desk.ensure_dir(path.parent)
-    else:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    desk.ensure_dir(path.parent)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w") as out:
+            desk.fchmod(fd, 0o600)
             json.dump(asdict(record), out)
         os.replace(temp, path)
     except BaseException:
@@ -97,9 +97,10 @@ def write_record(record: DeployRecord, path: Path) -> None:
 @contextlib.contextmanager
 def held(lock: Path, wait=True) -> Iterator[int]:
     """Hold the deploy lock, waiting for a deploy or recovery that holds it. Yields its file descriptor."""
-    lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    desk.ensure_dir(lock.parent)
     fd = desk.open_file(lock, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
+        desk.fchmod(fd, 0o600)
         desk.lock_file(fd, wait=wait)
         yield fd
     finally:
@@ -158,10 +159,11 @@ def sync_recover(source: Path, target: Path) -> None:
     with contextlib.suppress(OSError):
         if target.read_text(encoding="utf-8") == text:
             return
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    desk.ensure_dir(target.parent)
     fd, temp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
+            desk.fchmod(fd, 0o600)
             out.write(text)
         os.replace(temp, target)
     except BaseException:
@@ -268,6 +270,13 @@ def recovery_path():
     return data_dir() / ("recovery/recover.py" if desk.IS_WINDOWS else "recover.py")
 
 
+def recovery_command(recover):
+    if desk.IS_WINDOWS:
+        python, script = (str(path).replace("'", "''") for path in (sys.executable, recover))
+        return f"& '{python}' '{script}'"
+    return f"python3 {recover}"
+
+
 def windows_ready(attempt, commit):
     """A helper restart ends the update worker with the old job. The new generation confirms its own attempt."""
     path = data_dir() / "deploy.json"
@@ -279,14 +288,14 @@ def windows_ready(attempt, commit):
                 write_record(record.but(state="ready"), path)
 
 
-def windows_rollback(path, say=print):
+def windows_rollback(path, say=print, *, handled=False):
     """The caller holds deploy.lock throughout the check and the move. Never roll back an unrelated checkout."""
     record = read_record(path)
     if not record or not record.previous or not record.candidate:
         return False
     if record.finished:
         return False
-    if record.state not in ("moved", "started", "failed"):
+    if record.state not in ("probed", "moved", "started", "failed"):
         return False
     checkout = Path(record.checkout)
     if commit_of(checkout, "HEAD") != record.candidate:
@@ -295,7 +304,7 @@ def windows_rollback(path, say=print):
     if done.returncode:
         say(done.stderr.strip())
         return False
-    write_record(record.but(state="rolled_back", rolled_back=True), path)
+    write_record(record.but(state="rolled_back", rolled_back=True, handled=handled), path)
     say(f"Rolled Rook back to {record.previous[:7]}.")
     return True
 
@@ -314,7 +323,7 @@ def preflight(commit: Optional[str], checkout: Path, steps: Steps, *, python: Op
             answer = steps.ask("ready", wait=5)
             if not (isinstance(answer, dict) and answer.get("ready") is True):
                 return (f"Deploy attempt {old.attempt} did not finish, and Rook is not ready. Roll it back first with: "
-                        f"python3 {recover}")
+                        f"{recovery_command(recover)}")
         candidate = None
         if is_git:
             if git(checkout, "status", "--porcelain", "--untracked-files=no").stdout.strip():
@@ -348,7 +357,7 @@ def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional
             answer = steps.ask("ready", wait=5)
             if not (isinstance(answer, dict) and answer.get("ready") is True):
                 say(f"Deploy attempt {old.attempt} did not finish, and Rook is not ready. Roll it back first with: "
-                    f"python3 {recover}")
+                    f"{recovery_command(recover)}")
                 return 1
         previous = candidate = None
         if is_git:
@@ -430,7 +439,10 @@ def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional
         if desk.IS_WINDOWS:
             # Retain this process's lock. A separate recovery process would deadlock trying to acquire it.
             if windows_rollback(record_path, say) and restarted and "--no-service" not in recover_args:
-                steps.ask("restart", wait=5)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    if (steps.ask("restart", wait=5) or {}).get("ok"):
+                        return 1
+                say("Rook did not answer. The launcher will use the restored build on its next start.")
             return 1
         tool = recover if recover.exists() else checkout / RECOVER
         # A restart that never happened, such as one whose wait ran out, left the old Rook running: only the checkout
@@ -443,12 +455,68 @@ def run(commit: Optional[str], checkout: Path, steps: Steps, *, python: Optional
         return 1
 
 
-if __name__ == "__main__" and desk.IS_WINDOWS and sys.argv[1:] == ["--no-service"]:
-    record_path = data_dir() / "deploy.json"
-    before = read_record(record_path)
+def _restart_running():
+    """The recovery copy has desk.py and no checkout imports."""
+    import socket
+    try:
+        with desk.connect_inbox(desk.runtime_dir() / "rook.sock", timeout=5) as sock:
+            sock.sendall(b"rook-settings:restart\n")
+            sock.shutdown(socket.SHUT_WR)
+            with sock.makefile("rb") as reply:
+                return json.load(reply).get("ok") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def windows_recover(args):
+    if args not in ([], ["--no-service"]):
+        return 2
+    path = data_dir() / "deploy.json"
     with held(data_dir() / "deploy.lock"):
-        current = read_record(record_path)
-        if not before or not current or before.finished or current.attempt != before.attempt:
-            sys.exit(2)
-        # A concurrent external deploy can complete its own rollback while this failed start waits for the lock.
-        sys.exit(0 if current.rolled_back or windows_rollback(record_path) else 2)
+        record = read_record(path)
+        if record and record.rolled_back and not record.handled and isinstance(record.at, (int, float)) \
+                and 0 <= time.time() - record.at < HANDLED_SECONDS:
+            write_record(replace(record, handled=True), path)
+            return 0
+        if not windows_rollback(path, handled=bool(args)):
+            return 2
+        if not args and not _restart_running():
+            print("Rook did not answer. Its next start will use the restored build.")
+        return 0
+
+
+def _check_windows_recovery():
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, XDG_DATA_HOME=folder):
+        path = data_dir() / "deploy.json"
+        record = DeployRecord("test", "previous", "candidate", "probed", False, folder, time.time())
+        write_record(record, path)
+        real_read = read_record
+
+        def locked_read(path):
+            try:
+                with held(path.with_name("deploy.lock"), wait=False):
+                    raise AssertionError("Recovery read the record outside the lock.")
+            except BlockingIOError:
+                return real_read(path)
+
+        with patch.dict(globals(), read_record=locked_read, commit_of=lambda *_: "candidate"), \
+                patch(__name__ + ".git", return_value=subprocess.CompletedProcess([], 0)) as move, \
+                patch(__name__ + "._restart_running") as restart:
+            assert windows_recover([]) == 0 and real_read(path).rolled_back
+            move.assert_called_once_with(Path(folder), "checkout", "-q", "--detach", "previous")
+            restart.assert_called_once_with()
+            assert windows_recover(["--no-service"]) == 0
+            assert windows_recover(["--no-service"]) == 2
+            write_record(replace(record, rolled_back=True, at=time.time() - HANDLED_SECONDS), path)
+            assert windows_recover(["--no-service"]) == 2
+            write_record(record, path)
+            assert windows_recover(["--no-service"]) == 0 and restart.call_count == 1
+    print("Windows recovery checks passed.")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--check"]:
+        _check_windows_recovery()
+    elif desk.IS_WINDOWS and (sys.argv[1:] or Path(__file__).name == "recover.py"):
+        sys.exit(windows_recover(sys.argv[1:]))
