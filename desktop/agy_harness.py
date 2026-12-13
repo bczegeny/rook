@@ -25,6 +25,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,7 @@ import time
 
 import antigravity_home  # Rook's private agy folder: its skills, instructions and command guard.
 import desk
+import harness
 from harness import Harness, image_type
 import machine
 import plugin_loader
@@ -46,8 +48,8 @@ OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves
 ROOT = Path(__file__).resolve().parents[1]
 APP = "antigravity-acp"  # agy's data folder, conversations included, under --gemini-dir. Only agy writes it.
 # The owner's own agy sign-in to T3's tool server: agy keeps each tool server's OAuth sign-in here, keyed by its URL. They
-# sign in once in interactive agy (/mcp, Authenticate). A Rook session uses it through a link in its private data
-# folder, so the token stays in this one file (mode 0600), and no copy can go stale.
+# sign in once in interactive agy (/mcp, Authenticate). POSIX links the token file. Windows synchronizes it at launch,
+# turn boundaries and exit inside agy's private data folder.
 T3_TOKENS = desk.LazyPath(lambda: Path.home() / ".gemini/antigravity-cli/mcp_oauth_tokens.json")
 # When T3 rejects that sign-in, agy drops it, and the T3 tools vanish with no error. Neon is told what that means.
 T3_LOST = (f"\n\nYour T3 tools come from {OWNER}'s own Antigravity sign-in to T3. If they are gone, or a T3 tool says it "
@@ -56,7 +58,7 @@ T3_LOST = (f"\n\nYour T3 tools come from {OWNER}'s own Antigravity sign-in to T3
 # Rook's effort names, as Claude Code takes them, and agy's thinking levels. Neon has no max, so max is xhigh.
 EFFORTS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 # No update of the owner's agy install, and no browser: a missing sign-in shows as an error instead.
-ENV = ["env", "AGY_CLI_DISABLE_AUTO_UPDATE=1", f"BROWSER={desk.false_exe()}"]
+ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1", "BROWSER": desk.false_exe()}
 INITIALIZE = {"protocolVersion": 1, "clientInfo": {"name": "rook", "version": "1"},
               "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}
 # The watchdog: a turn ends when agy has sent nothing for this long with a prompt open and no card waiting on the owner.
@@ -232,6 +234,16 @@ def claude_tool(call, servers):
 def program_of(word):
     """The program a command word starts: a bare name, or a path that is exactly the one PATH finds for its name.
     Any other path, such as ./ls or /tmp/x/cat, gives None, so it is never taken for the safe program."""
+    if desk.IS_WINDOWS or "\\" in word or ntpath.splitdrive(word)[0]:
+        name = ntpath.basename(word).lower()
+        if name.endswith((".bat", ".cmd", ".ps1")) or ":" in name:
+            return None
+        if ntpath.dirname(word):
+            found = shutil.which(name)
+            if not ntpath.isabs(word) or not any(
+                    path and ntpath.normcase(word) == ntpath.normcase(path) for path in (found, sys.executable)):
+                return None
+        return name.removesuffix(".exe")
     name = os.path.basename(word)
     if "/" not in word or word == shutil.which(name) or word in ("/usr/bin/python", "/usr/bin/python3", sys.executable):
         return name
@@ -240,6 +252,8 @@ def program_of(word):
 
 def safe_shell(command):
     """Whether a shell command only reads, is one of Rook's own scripts, or is a thread send (SENDS)."""
+    if desk.IS_WINDOWS and antigravity_home.unsupported_shell(command):
+        return False
     head = command[:found.start()] if (found := antigravity_home.heredoc(command)) else command
     if re.search(r"[;&<>`$()\\\n]", head):
         return False
@@ -283,6 +297,8 @@ def decide(name, tool_input, denied):
                                    or antigravity_home.hidden_program(command)
                                    or antigravity_home.shell_writes_rook(command, tool_input.get("Cwd")))):
         return "deny"
+    if name == "Bash" and desk.IS_WINDOWS and antigravity_home.unsupported_shell(command):
+        return "ask"
     if PERMISSIONS == "full":
         return "allow"
     if PERMISSIONS == "ask":
@@ -483,6 +499,8 @@ def retrying(folder, session, after_ns=0, after_fs_ns=0):
 
 
 def clear():
+    if desk.IS_WINDOWS:
+        desk.reject_reparse(antigravity_home.HOME / APP)
     shutil.rmtree(antigravity_home.HOME / APP, ignore_errors=True)
 
 
@@ -490,6 +508,8 @@ def signed_in(url):
     """Whether the owner's own agy sign-in to the tool server at url is there and not expired. Only the entry's presence
     and expiry are used; the token is never printed, logged or copied."""
     try:
+        if desk.IS_WINDOWS:
+            desk.reject_reparse(T3_TOKENS)
         entry = json.loads(T3_TOKENS.read_text()).get(url)
     except (OSError, ValueError, AttributeError):
         return False
@@ -565,7 +585,7 @@ class Antigravity(Harness):
         """None when agy is installed, else why not, in one sentence, which also goes to the journal. Rook starts no
         agy to check: each start unpacks about 1 GB. The real launch reports a missing sign-in itself, and Rook then
         falls back with setup_problem's sentence."""
-        if shutil.which("agy"):
+        if plugin_loader.cli("agy"):
             return None
         print("antigravity: not ready: agy is not installed.", file=sys.stderr)
         return "agy is not installed. Install the Antigravity CLI, or ask Rook to use Claude Code."
@@ -581,7 +601,7 @@ class Antigravity(Harness):
             # cards. Rook adds no allow list of its own (the owner, 2026-11-25).
             PERMISSIONS = "full" if self.permission_mode in ("rook", "full") else "ask"
         self.prompt, self.denied = prompt, denied
-        self.servers = {name: server for name, server in servers.items() if "command" in server}
+        self.servers = harness.native_servers({name: server for name, server in servers.items() if "command" in server})
         self.names, self.t3 = list(servers), "t3" in servers
         url = servers.get("t3", {}).get("url")
         self.t3_url = url if url and signed_in(url) else None
@@ -595,15 +615,20 @@ class Antigravity(Harness):
         entries = {name: {"command": server["command"], "args": server.get("args", []),
                           "tools": {tool: {"eager": True} for tool in antigravity_home.EAGER_TOOLS.get(name, eager.get(name, ()))}}
                    for name, server in self.servers.items()}
-        if self.t3_url:  # The sign-in, by a link: agy reads it there, and nothing else is copied out.
-            (home / APP).mkdir(parents=True, exist_ok=True)
-            (home / APP / "mcp_oauth_tokens.json").unlink(missing_ok=True)
-            (home / APP / "mcp_oauth_tokens.json").symlink_to(T3_TOKENS)
+        credentials = []
+        if self.t3_url:
+            tokens = desk.ensure_dir(home / APP) / "mcp_oauth_tokens.json"
+            if desk.IS_WINDOWS:
+                credentials.append((T3_TOKENS, tokens))
+            else:
+                tokens.unlink(missing_ok=True)
+                tokens.symlink_to(T3_TOKENS)
             entries["t3"] = {"url": self.t3_url, "enabledTools": list(antigravity_home.T3_TOOLS),
                              "tools": {name: {"eager": True} for name in antigravity_home.T3_EAGER}}
         config = home / "config/mcp_config.json"
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text(json.dumps({"mcpServers": entries}))
+        with os.fdopen(desk.open_file(config, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w") as out:
+            json.dump({"mcpServers": entries}, out)
         if self.permission_mode == "inherit":  # The private folder hides the person's own settings: copy how agy asks.
             try:
                 own = json.loads(OWN_SETTINGS.read_text())
@@ -611,10 +636,12 @@ class Antigravity(Harness):
                 own = {}
             own = {key: own[key] for key in OWN_KEYS if isinstance(own, dict) and key in own}
             if own:
-                (home / APP).mkdir(parents=True, exist_ok=True)
-                (home / APP / "settings.json").write_text(json.dumps(own))
-        return [*ENV, "agy", "acp", "--gemini-dir", str(home), "--app-data-dir", APP,
-                *(["--dangerously-skip-permissions"] if self.permission_mode == "full" else [])]
+                path = desk.ensure_dir(home / APP) / "settings.json"
+                with os.fdopen(desk.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w") as out:
+                    json.dump(own, out)
+        return self.launch(["agy", "acp", "--gemini-dir", str(home), "--app-data-dir", APP,
+                            *(["--dangerously-skip-permissions"] if self.permission_mode == "full" else [])],
+                           ENV, credentials)
 
     def resumable(self, resume_id):
         """Whether agy's data folder still holds the session resume_id names."""
@@ -659,12 +686,14 @@ class Antigravity(Harness):
     def begin(self, process, session, uuid, text):
         """Start the handshake, and queue the setup turn until the session exists."""
         self.reset_connection(process, uuid)
-        self.cwd = desk.process_cwd(getattr(process, "pid", None))
+        self.cwd = desk.process_cwd(getattr(process, "pid", None), getattr(self, "workspace", None))
         self.call("initialize", INITIALIZE)
         self.outbox.append((uuid, [{"type": "text", "text": text}]))
+        self.launched()
 
     def turn(self, process, session, uuid, text, shots, steer):
         """Send one turn: the images, then the text. A prompt sent while one runs steers it."""
+        self.refresh_credentials()
         blocks = [{"type": "image", "mimeType": image_type(shot), "data": base64.b64encode(shot).decode()}
                   for shot in shots] + [{"type": "text", "text": text}]
         # A card still open means the owner moved on without answering it, perhaps without seeing it. agy waits for that
@@ -935,6 +964,8 @@ class Antigravity(Harness):
                 for converted in self.flush():  # Flush anything queued while the worker thread ran.
                     yield converted
                 for converted in self.handle(message, prepared):
+                    if converted["type"] == "result":
+                        self.refresh_credentials()
                     if (converted["type"] == "result" and not self.setup_done
                             and self.setup_uuid in converted["user_message_uuids"]):
                         self.setup_done = True
@@ -945,6 +976,8 @@ class Antigravity(Harness):
                 waiting.cancel()
             if self.process is process and not self.setup_done:
                 print(f"antigravity: setup ended unanswered {self.progress()}", file=sys.stderr)
+            if self.process is process:
+                self.finish_launch()
             if self.process is process and not self.keep_on_stop:  # Not the files of a newer launch, or a kept session.
                 clear()
 
