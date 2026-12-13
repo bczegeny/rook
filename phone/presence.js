@@ -74,12 +74,7 @@ const RookPresence = (() => {
     return out;
   }
 
-  async function load(target, options = {}) {
-    canvas = target;
-    animateAtRest = options.animateAtRest ?? false;
-    anchorTop = options.anchorTop ?? null;
-    const res = await fetch("/forms.json", { cache: "force-cache" });
-    data = await res.json();
+  function useCanvas() {
     dust = QUIET ? null : DustGL(canvas, data.look);
     stats.gl = Boolean(dust);
     if (!dust) {  // A canvas that once gave a WebGL context gives no 2D one: draw on a fresh one.
@@ -93,6 +88,17 @@ const RookPresence = (() => {
       dust = DustGL(canvas, data.look);
       draw();
     });
+  }
+
+  async function load(target, options = {}) {
+    canvas = target;
+    animateAtRest = options.animateAtRest ?? false;
+    anchorTop = options.anchorTop ?? null;
+    const res = await fetch("/forms.json", { cache: "force-cache" });
+    data = await res.json();
+    const bridge = !QUIET && animateAtRest && window.webkit?.messageHandlers?.rookMetal;
+    if (bridge) dust = metalDust(bridge);
+    else useCanvas();
     N = data.grains;
     const gr = data.grain;
     g = {
@@ -516,6 +522,86 @@ const RookPresence = (() => {
     const top = Math.max(1, ...rgb);
     const color = rgb.map((v) => Math.round(255 * (light && hue.light ? v : (v / top) ** (1 / 2.2)))).join(",");
     return `rgb(${color})`;
+  }
+
+  // RookHelper paints these padded GPU rows underneath the transparent page. Both paths use
+  // the same springs, flight clock, camera, hit boxes and interrupted transitions.
+  function metalDust(bridge) {
+    let packet;
+    let pending = 0;
+    let stopped = false;
+    function fallback() {
+      if (stopped) return;
+      stopped = true;
+      stats.metal = false;
+      // Hide the previous drawable even if encoding failed before the bridge saw this frame.
+      try { bridge.postMessage("").catch(() => {}); } catch {}
+      useCanvas();
+      fit();
+    }
+
+    function submit(s) {
+      if (stopped || !canvas.width || !canvas.height || pending >= 2) return;
+      const count = s.N + s.extraN;
+      const length = 12 + count * 12 + (s.strands.length ? 769 : 0);
+      if (!packet || packet.length < length) packet = new Float32Array(length);
+      // Leave room for bloom. Expand before a grain crosses the compact surface.
+      let compact = !s.extraN && !s.strands.length && s.top === 110;
+      packet.fill(0, 12, 12 + 12 * s.N);
+      for (const i of s.idx) {
+        const k = 12 + i * 12;
+        packet[k] = s.x[i];
+        packet[k + 1] = s.y[i];
+        packet[k + 2] = s.depth[i];
+        packet[k + 3] = s.zn[i];
+        packet[k + 4] = s.vx[i];
+        packet[k + 5] = s.vy[i];
+        packet[k + 7] = s.g.base[i];
+        packet[k + 8] = s.g.size[i];
+        packet[k + 9] = s.g.tone[i];
+        packet[k + 10] = s.g.blue[i];
+        if (Math.abs(s.x[i]) > 92 || Math.abs(s.y[i]) > 66) compact = false;
+      }
+      for (let j = 0, k = 12 + 12 * s.N; j < s.extraN; j++, k += 12) {
+        for (let c = 0; c < 6; c++) packet[k + c] = s.extra[j * 6 + c];
+        const tint = s.extraHues?.[j] || 0;
+        const family = Math.trunc(-tint) - 16;
+        const tone = j % 5 < 2 ? 2 : j % 3;
+        packet[k + 6] = family > 0 ? (-tint % 1) * 64 : 0;
+        packet[k + 7] = 0.55 + 0.4 * ((j * 0.618034) % 1);
+        packet[k + 8] = 1;
+        packet[k + 9] = tint > 0 ? 4 * Math.floor(tint) + tone + tint % 1 : tone;
+        packet[k + 10] = family > 0 ? -family : 2;
+        packet[k + 11] = tint < 0 && family <= 0 ? -tint : 0;
+      }
+      let at = 12 + count * 12;
+      for (const strand of s.strands) for (const point of strand) {
+        packet.set(point, at);
+        at += 6;
+      }
+      if (s.strands.length) packet[at] = 1;
+      packet.set([compact ? Math.round(256 * s.scale) : canvas.width,
+                  compact ? Math.round(200 * s.scale) : canvas.height, s.scale, s.t % 3600,
+                  s.intensity, s.share, s.err, (s.top - (compact ? 10 : 0)) * s.scale,
+                  count, s.light, s.strands.length, compact]);
+      const bytes = new Uint8Array(packet.buffer, 0, length * 4);
+      let encoded;
+      if (bytes.toBase64) encoded = bytes.toBase64();
+      else {
+        let raw = "";
+        for (let k = 0; k < bytes.length; k += 8192) raw += String.fromCharCode(...bytes.subarray(k, k + 8192));
+        encoded = btoa(raw);
+      }
+      pending++;
+      bridge.postMessage(encoded).then((ok) => {
+        pending--;
+        if (!ok) fallback();
+        else if (!stopped) stats.metal = true;
+      }, fallback);
+    }
+    return { draw(s) {
+      try { submit(s); } catch { fallback(); }
+    } };
   }
 
   // The overlay's grain model for the dark theme: additive squares, bucketed by tone and by one of seven levels.

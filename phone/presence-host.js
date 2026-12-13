@@ -1012,6 +1012,7 @@
         connected: state.connected,
         pack: pack || "devs",
         gl: Boolean(presence?.stats?.gl),
+        metal: Boolean(presence?.stats?.metal),
         form: presence?.form ? presence.form() : null,
         forms: presence?.forms ? presence.forms().length : 0,
         answers: answers.length,

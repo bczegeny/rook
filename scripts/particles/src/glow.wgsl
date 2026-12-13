@@ -48,18 +48,22 @@ fn cool(c: vec3f) -> f32 {
 @fragment fn resolve(q: Quad) -> @location(0) vec4f {
     let pixel = floor(q.uv * vec2f(textureDimensions(source)));
     let bloom = textureSample(tap,linear_filter,q.uv).rgb;
-    let rgb = textureLoad(source,vec2i(pixel),0).rgb + 0.48*bloom*mix(vec3f(1,0.78,0.3),vec3f(0.86),cool(bloom));
+    let hdr = textureLoad(source,vec2i(pixel),0);
+    let layer = select(0.0, hdr.a, frame.mode.y < -1.0);
+    let rgb = hdr.rgb + 0.48*bloom*mix(vec3f(1,0.78,0.3),vec3f(0.86),cool(bloom));
     let y = dot(rgb,LUMA);
-    if y <= 0.00001 { return vec4f(0); }
+    if y <= 0.00001 && layer <= 0.0 { return vec4f(0); }
     let mapped = 1.0-exp(-1.52*y);
     let t = y/(y+1.55);
     let hot = min(0.48,t*t*0.88);
     let highlight = mix(vec3f(1,0.89,0.54),vec3f(0.93,0.95,1),cool(rgb));
-    let lin = saturate(mix(rgb/y,highlight,hot)*mapped);
+    let lin = saturate(mix(rgb/max(y,0.00001),highlight,hot)*mapped);
     let sr = select(1.055*pow(lin,vec3f(1.0/2.4))-0.055,12.92*lin,lin<=vec3f(0.0031308));
     let tri = 2.0*fract(52.9829189*fract(dot(pixel,vec2f(0.06711056,0.00583715))))-1.0;
     let c = saturate(sr + sign(tri)*(1.0-sqrt(1.0-abs(tri)))*(0.5/255.0));
-    return vec4f(c,max(c.r,max(c.g,c.b)));
+    let alpha = max(c.r,max(c.g,c.b));
+    let shadow = min(0.72,layer)*(1.0-alpha);
+    return vec4f(c+vec3f(0.14,0.24,0.32)*shadow,alpha+shadow);
 }
 
 @group(0) @binding(8) var<storage, read> ink_at: array<vec4f>;

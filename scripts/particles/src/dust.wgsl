@@ -164,6 +164,12 @@ fn dust_globe(uv: vec2f, world: vec4f, power_in: f32, light: bool) -> vec4f {
         mid = select(vec3f(1.0, 0.66, 0.13), DUST_AMBER_MID, light);
         hi = select(vec3f(1.0, 0.92, 0.62), DUST_SPARKLE_CORE, light);
     }
+    if (light && frame.mode.y < 0.0) {
+        // The page mixes its light palette in linear HDR before the final tone pass.
+        lo = pow(lo, vec3f(2.2));
+        mid = pow(mid, vec3f(2.2));
+        hi = pow(hi, vec3f(2.2));
+    }
     let color = mix(mix(lo, mid, clamp(tone, 0.0, 1.0)), hi, crest);
     let density = (0.055 + 0.945 * cover) * (0.22 + 0.92 * mote) + 0.29 * crest;
     let power = power_in * smoothstep(0.12, 0.48, z);
@@ -200,7 +206,10 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let hk = select(0.0, fract(a2.y), hue > 0);  // blended in by this weight.
     let hi = max(hue, 1) - 1;
     let is_spark = ((gid * 2654435761u) % 100u) < DUST_SPARK_CUT;
-    if (d_val <= 0.002 || (spark && (!is_spark || a2.z < 0.0))) {
+    // The Mac page supplies exact palette slots for its coloured planet grains.
+    let pigment = select(-1, i32(g.a2.w) - 1, frame.mode.y < 0.0);
+    let planet = pigment >= 0 && pigment < 9;
+    if (d_val <= 0.002 || (spark && (!is_spark || a2.z < 0.0 || planet))) {
         out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
         out.uv = vec2f(0.0);
         out.color = vec3f(0.0);
@@ -219,6 +228,10 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
         out.world = vec4f(-a2.z, a1.y, a1.x, a0.w);
         rad = a1.z * scale;
         col = vec3f(d_val * intensity);
+    } else if (planet) {
+        rad = (1.30 + 0.45 * b) * scale;
+        let color = select(DUST_HUE_TONES[pigment], pow(DUST_HUE_LIGHT[pigment], vec3f(2.2)), frame.mode.y < -1.0);
+        col = mix(color, DUST_EMBER, err) * d_val * intensity * 1.15;
     } else if (spark) {
         rad = 3.5 * scale * min(1.0, size_k);
         col = sp_col * (0.28 * tw * d_val * intensity);
@@ -261,6 +274,10 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
             vdir = a1.xy / spd;
         }
     }
+    if (frame.mode.y < -1.0 && a2.z > 1.0 && !spark) {
+        rad *= 1.25;
+        out.world.w = min(0.72, select(0.6, 0.9, pigment == 2) * d_val * intensity);
+    }
     let q = dust_corner(vertex, frame.origin.xy + a0.xy * scale, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
@@ -271,15 +288,21 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
 
 @fragment
 fn grain(v: DustOut) -> @location(0) vec4f {
-    let u2 = dot(v.uv, v.uv);
+    var u2 = dot(v.uv, v.uv);
     if (u2 >= 1.0) {
         discard;
     }
     if (v.world.x > 0.0) {
-        return dust_globe(v.uv, v.world, v.color.x, false);
+        return dust_globe(v.uv, v.world, v.color.x, frame.mode.y < -1.0);
+    }
+    var shadow = 0.0;
+    if (v.world.w > 0.0) {
+        let offset = v.uv - vec2f(0.16, 0.20);
+        shadow = v.world.w * (1.0 - smoothstep(0.04, 0.80, dot(offset, offset)));
+        u2 = min(1.0, u2 * 1.5625);
     }
     let w = exp(-v.falloff * u2) * (1.0 - u2);
-    return vec4f(v.color * w, 0.0);
+    return vec4f(v.color * w, shadow);
 }
 
 // The light theme: light_mode 2, the shadows, then light_mode 1, the cores, of _draw_soft_light.

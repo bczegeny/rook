@@ -17,10 +17,23 @@ entitlements="$here/Rook.entitlements"
 mkdir -p "$macos_dir"
 cp "$here/Info.plist" "$out/Contents/Info.plist"
 
+# Link the renderer into the signed helper. A host without Cargo can still build the WebKit helper.
+set --
+manifest="$here/../../scripts/particles/Cargo.toml"
+if [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$PATH:$HOME/.cargo/bin"; fi
+if [ -f "$manifest" ] && command -v cargo >/dev/null 2>&1 &&
+    cargo rustc --manifest-path "$manifest" --lib --locked --release -j 4 --crate-type staticlib; then
+  target=$(cargo metadata --manifest-path "$manifest" --locked --format-version 1 --no-deps |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+  set -- -DROOK_METAL "$target/release/librook_particles.a" -framework Metal -framework QuartzCore
+else
+  echo "The native particles build is unavailable. Rook will use WebKit." >&2
+fi
+
 clang -O2 -fobjc-arc -Wall -Wextra -mmacosx-version-min=14.0 \
   -framework Cocoa -framework WebKit -framework CoreGraphics \
   -framework AVFoundation -framework ApplicationServices -framework ScreenCaptureKit \
-  "$here/main.m" -o "$macos_dir/RookHelper"
+  "$here/main.m" "$@" -o "$macos_dir/RookHelper"
 
 if [ -n "${ROOK_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --entitlements "$entitlements" \
