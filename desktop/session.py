@@ -344,7 +344,7 @@ class PhoneSession:
         self.voice_turns = {}  # turn: device_id for phone turns whose answers should be rendered as speech.
         self.speech_workers = {}  # turn: (device_id, asyncio.Queue, asyncio.Task) for ordered rendering.
         self.named_at = None  # When the tailnet name was last read, on the monotonic clock.
-        self.local_presence_token = secrets.token_urlsafe(24) if desk.IS_MAC or sys.platform == "win32" else None
+        self.local_presence_token = secrets.token_urlsafe(24) if desk.IS_MAC or desk.IS_WINDOWS else None
         self.images = {}  # (device_id, command id): the images sent for that request, until it claims them.
         self.pinned = set()  # (device_id, command id) of admitted requests: their images wait for the turn, unpruned.
         self.recount = {}  # (device_id, command id): when expect_images cleared its images, so each upload counts.
