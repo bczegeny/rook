@@ -20,6 +20,10 @@ pub struct Engine {
     pub queue: Queue,
     pub config: Option<SurfaceConfiguration>,
     pub time: Timeline,
+    pub(crate) rest_y: f32,
+    pub(crate) loop_scale: f32,
+    pub(crate) form_y: f32,
+    last_rest_y: f32,
     throws: Vec<(usize, u64)>,
     uniforms: Buffer,
     bodies: Buffer,
@@ -61,12 +65,17 @@ impl Engine {
     ) -> Self {
         let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
             compatible_surface: surface.map(|v| v.0),
+            power_preference: PowerPreference::LowPower,
             ..Default::default()
         }))
         .expect("No compatible GPU");
         let info = adapter.get_info();
         eprintln!("{:?} {}", info.backend, info.name);
-        let features = adapter.features() & Features::TIMESTAMP_QUERY;
+        let features = if cfg!(any(test, feature = "player")) {
+            adapter.features() & Features::TIMESTAMP_QUERY
+        } else {
+            Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features: features,
             ..Default::default()
@@ -123,7 +132,7 @@ impl Engine {
             cast_slice(&initial),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let uniforms = storage(&[0; 160], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let uniforms = storage(&[0; 176], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let bodies = storage(
             &[0; (orbit::THROWS + SENDS) * 48],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -253,6 +262,10 @@ impl Engine {
             queue,
             config,
             time,
+            rest_y: 0.,
+            loop_scale: 1.,
+            form_y: 0.,
+            last_rest_y: 0.,
             throws: Vec::new(),
             uniforms,
             bodies,
@@ -395,7 +408,9 @@ impl Engine {
                 let nearest = (0..96)
                     .min_by_key(|&j| {
                         let (s, c) = angle(j).sin_cos();
-                        ((60. * s - b[0]).powi(2) + (52. * s * c - b[1]).powi(2)).to_bits()
+                        let x = 60. * self.loop_scale * s - b[0];
+                        let y = 52. * self.loop_scale * s * c - (b[1] - self.rest_y);
+                        (x * x + y * y).to_bits()
                     })
                     .unwrap();
                 self.time.orbit.event(planet, 2., 0., angle(nearest));
@@ -429,7 +444,7 @@ impl Engine {
         steps: u32,
         timing: Option<(&QuerySet, u32)>,
     ) {
-        self.render(Some(out), scale, steps, timing, None)
+        self.render(Some(out), scale, steps, timing, None, None)
     }
     pub(crate) fn render(
         &mut self,
@@ -438,6 +453,7 @@ impl Engine {
         steps: u32,
         timing: Option<(&QuerySet, u32)>,
         origin: Option<[f32; 2]>,
+        readback: Option<&Buffer>,
     ) {
         if steps > 0 {
             if self
@@ -448,6 +464,7 @@ impl Engine {
                 self.presence.select("loop", self.time.tick);
             }
             self.presence.update(&self.time);
+            self.presence.form_y = self.form_y;
         }
         self.time.orbit.streams(self.time.closing);
         let show_diagram = self.presence.name == "render";
@@ -565,8 +582,15 @@ impl Engine {
             p.motion,
             p.spring,
             p.kick,
-            [wave_age.unwrap_or(-1.), 0., 0., 0.],
+            [
+                wave_age.unwrap_or(-1.),
+                self.rest_y - self.last_rest_y,
+                p.held_y,
+                0.,
+            ],
+            [self.rest_y, self.loop_scale, p.form_y, self.time.orbit.y],
         ];
+        self.last_rest_y = self.rest_y;
         self.queue
             .write_buffer(&self.uniforms, 0, cast_slice(&frame));
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -704,6 +728,21 @@ impl Engine {
                     p.light,
                 );
             }
+        }
+        if let Some(buffer) = readback {
+            encoder.copy_texture_to_buffer(
+                out.texture().as_image_copy(),
+                TexelCopyBufferInfo {
+                    buffer,
+                    layout: TexelCopyBufferLayout {
+                        bytes_per_row: Some(
+                            (width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT),
+                        ),
+                        ..Default::default()
+                    },
+                },
+                out.texture().size(),
+            );
         }
         self.queue.submit([encoder.finish()]);
     }

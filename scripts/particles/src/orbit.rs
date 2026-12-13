@@ -125,6 +125,7 @@ impl Planet {
 }
 
 pub struct Orbit {
+    pub(crate) y: f32,
     planets: Vec<Planet>,
     seats: Option<Vec<f64>>,
     name_spans: Vec<[f64; 2]>,
@@ -156,6 +157,7 @@ impl Orbit {
             p.place(phase, size);
         }
         Self {
+            y: 0.,
             seats: None,
             name_spans: place_names(&planets),
             planets,
@@ -240,6 +242,7 @@ impl Orbit {
             planets.push(p);
         }
         let mut next = Self::from_planets(planets, self.trace_phase);
+        next.y = self.y;
         next.seats = self.seats.clone();
         next.hover_k = self.hover_k;
         next.hover_a = self.hover_a;
@@ -364,7 +367,7 @@ impl Orbit {
                 continue;
             }
             let place = planet.place;
-            let (dx, dy) = (f64::from(x) - place.x, f64::from(y) - place.y);
+            let (dx, dy) = (f64::from(x) - place.x, f64::from(y - self.y) - place.y);
             let reach = REACH * place.radius;
             let distance = dx * dx + dy * dy;
             if dx.abs() <= reach && dy.abs() <= reach && distance < best {
@@ -396,6 +399,7 @@ impl Orbit {
                 depth,
                 radius,
             } = planet.place;
+            let y = y + f64::from(self.y);
             bodies[SYSTEMS + index][..2].copy_from_slice(&planet.range.map(|v| v as f32));
             bodies[SYSTEMS + index][4..8].copy_from_slice(&planet.event);
             let pointed = self.hover == Some(index);
@@ -430,7 +434,7 @@ impl Orbit {
                 depth,
                 planet.lift,
                 left + planet.name_half,
-                planet.place.name_top(),
+                planet.place.name_top() + f64::from(self.y),
                 alpha,
                 planet.name_half,
             ]
@@ -472,11 +476,19 @@ impl Orbit {
         bodies
     }
 
-    pub(crate) fn layout(&self, out: &mut String, open: f32, closing: bool, offset: f32) {
+    pub(crate) fn layout(
+        &self,
+        out: &mut String,
+        open: f32,
+        closing: bool,
+        offset: f32,
+        rest_y: f32,
+    ) {
         use std::fmt::Write;
         let rows = self.bodies();
         let progress = if closing { 1. - open as f64 } else { 0. };
         let k = 1. - peel(progress, 0.);
+        let anchor = f64::from(offset + rest_y) + k * f64::from(self.y - rest_y);
         let (sin, cos) = swirl(progress, 0.).1.sin_cos();
         let aspect = rows[SYSTEMS - 2][1] as f64 / rows[SYSTEMS - 2][2] as f64;
         let mut comma = "";
@@ -498,10 +510,10 @@ impl Orbit {
             } = p.place;
             let dy = y - 24.;
             let px = k * (x * cos + dy * aspect * sin);
-            let py = offset as f64 + k * (24. + dy * cos - x / aspect * sin);
+            let py = anchor + k * (24. + dy * cos - x / aspect * sin);
             let [left, right] = self.name_spans[i];
             write!(out,r#"{comma}{{"id":{},"index":{i},"x":{px:.4},"y":{py:.4},"depth":{depth:.4},"radius":{:.4},"label_left":{:.4},"label_right":{:.4},"label_top":{:.4},"label_alpha":{alpha:.4},"behind":{},"moons":{}}}"#,
-                p.id,radius*k,left*k,right*k,p.place.name_top()*k+offset as f64,p.behind>0.5,p.moon_sizes.len()).unwrap();
+                p.id,radius*k,left*k,right*k,p.place.name_top()*k+anchor,p.behind>0.5,p.moon_sizes.len()).unwrap();
             comma = ",";
         }
     }

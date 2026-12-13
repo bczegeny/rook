@@ -11,6 +11,8 @@ pub fn voiced(n: &str) -> bool {
 pub struct Presence {
     pub(crate) pack: crate::pack::Pack,
     pub(crate) extra: f32,
+    pub(crate) form_y: f32,
+    pub(crate) held_y: f32,
     pub name: &'static str,
     since: u64,
     old: (&'static str, u64),
@@ -54,6 +56,8 @@ impl Presence {
         Self {
             pack: crate::pack::Pack::new(crate::json::Json::Null).unwrap(),
             extra: 0.,
+            form_y: 0.,
+            held_y: 0.,
             name: "loop",
             since: 0,
             old: ("loop", 0),
@@ -112,6 +116,7 @@ impl Presence {
         }
         if self.since == 0 || self.age(tick) >= 0.31 * self.delay() {
             self.old = (self.name, self.since);
+            self.held_y = self.form_y;
         }
         self.start = (sketch::NAMES.contains(&name)
             && !voiced(self.old.0)

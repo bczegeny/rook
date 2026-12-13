@@ -5366,6 +5366,7 @@ class FlightsState:
             self.flock.native, self.flock.due = True, None
             self.flock.stage, self.flock.last_t = want, now
             self.measured = True
+            self._ride(scene, now, dt, fan)
             self.native_open = out and give
             if self.native_open:
                 self.native_away = away
@@ -5786,8 +5787,9 @@ class Scene:
             for b in fl.flock.bodies.values())
 
     def _infold(self):
-        """The orrery spirals into the send's gathered form after its fan (familiars.fold): the form holds where it is
-        until the orrery has gone. Only then does the turn's next form start, or the presence rise to its rest."""
+        """Keep the gathered send form while the Orrery folds into it."""
+        if self.engine and self.home:
+            return False  # Rust folds into the rising loop as soon as the fan finishes.
         fl = self.flights
         return (self.dispatch is not None and fl is not None and not fl.staged and fl.flock is not None
                 and (fl.native_away if self.engine else fl.flock.stage is familiars.ORRERY) and fl.visible())
@@ -11579,6 +11581,8 @@ class _ParticleEngine:
         self.layout_buf, self.length = ctypes.create_string_buffer(4096), size()
         self.layout, self.sent, self.events, self.ids = {}, {}, set(), []
         self.level_at = -math.inf
+        self.layout_bytes = None
+        self.anchor = self.glide = self.wide = 0.0
         self.handle = None  # A viewer or flipbook alone never starts Vulkan.
 
     def close(self):
@@ -11678,6 +11682,27 @@ class _ParticleEngine:
                 self.sent.pop("selection", None)  # A birth selects genesis in Rust.
         self.events = due
 
+    def _crop(self, scene, width, height, centre, scale):
+        """Keep the crop on whole device pixels. The springs stay in working-centre coordinates."""
+        cx, cy = centre
+        orbit = scene.flights and scene.flights.visible()
+        if self.wide:
+            return 0, 0, width, height
+        if orbit:
+            w, h, y = 768, 360, cy + scene.flights_y_offset()
+        elif self.glide or not scene.home or self.layout.get("active"):
+            w, h, y = 256, 208, cy
+        else:
+            w, h, y = 192, 128, cy + scene.rest_y_offset()
+        w = min(width, math.ceil(w * scale / 64) * 64)
+        # The bloom pass samples at quarter resolution. Keep its grid fixed across crops.
+        h = min(height, math.ceil(h * scale / 4) * 4)
+        x = min((width - w) // 4, max(0, round((cx * scale - w / 2) / 4))) * 4
+        if self.glide or orbit and (not scene.home or abs(scene.flights_y_offset() - scene.rest_y_offset()) > 1):
+            return x, 0, w, height
+        y = min((height - h) // 4, max(0, round((y * scale - h / 2) / 4))) * 4
+        return x, y, w, h
+
     def draw(self, scene, width, height, centre, scale):
         if not self.handle:
             self.handle = self.lib.rook_engine_new(None, 0)
@@ -11685,33 +11710,51 @@ class _ParticleEngine:
                 raise RuntimeError("could not start the Rust particle engine")
         self.select(scene)
         self.change("theme", value="light" if PALETTE is THEMES["light"] else "dark")
-        offset = scene.dispatch_y_offset() if scene.dispatch else scene.rest_y_offset() if scene.home else 0.0
-        self.change("offset_y", value=offset)
+        rest_y = scene.rest_y_offset()
+        self.change("rest_y", value=rest_y)
+        self.change("loop_scale", value=familiars.panel_loop_scale(scene.rail_half)
+                    if scene.rail_half and scene.game_origin is None else 1.0)
+        form_y = scene.dispatch_y_offset() if scene.dispatch else 0.0
+        self.change("form_y", value=form_y)
+        self.change("orbit_y", value=scene.flights_y_offset())
         viewport = "wide" if width >= WIDTH * scale else "compact"
         self.change("viewport", value="auto" if scene.flights_staged else viewport)
         self.flights(scene)
+        dt = 1 / 60 if self.last is None else min(0.1, max(0.0, scene.last - self.last))
+        self.last = scene.last
+        anchor = 0.0 if scene.home and not scene.dispatch else form_y - rest_y
+        self.glide = 1.2 if anchor != self.anchor else max(0.0, self.glide - dt)
+        self.anchor = anchor
+        self.wide = 1.2 if scene.dispatch or scene.state == "frame" else max(0.0, self.wide - dt)
+        x, y, visible, height = self._crop(scene, width, height, centre, scale)
+        self.origin = x, y
+        # Pad only the readback when the window itself is narrower than an aligned crop.
+        width = (visible + 63) // 64 * 64
         size = width * height * 4
         if self.pixels is None or len(self.pixels) != size:
             self.pixels = ctypes.create_string_buffer(size)
-        dt = 1 / 60 if self.last is None else min(0.1, max(0.0, scene.last - self.last))
-        self.last = scene.last
         self.length.value = 0
         ok = self.lib.rook_engine_step_render_rgba(
-            self.handle, dt, width, height, scale, centre[0] * scale, centre[1] * scale, self.pixels, size,
+            self.handle, dt, width, height, scale, centre[0] * scale - x, centre[1] * scale - y, self.pixels, size,
             self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
         if not ok and self.length.value > len(self.layout_buf):
             self.layout_buf = ctypes.create_string_buffer(self.length.value)
             ok = self.lib.rook_engine_layout(self.handle, self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
         if not ok:
             raise RuntimeError("Rust could not render the particle frame")
-        self.layout = json.loads(self.layout_buf[:self.length.value])
+        was_open = self.layout.get("open", 0)
+        data = self.layout_buf[:self.length.value]
+        if data != self.layout_bytes:
+            self.layout = json.loads(data)
+            self.layout_bytes = data
+        self.update_input = bool(was_open or self.layout["open"])
         if scene.form != self.layout["form"]:
             scene.prev, scene.prev_at = scene.form, scene.form_at
             scene.form, scene.form_at = self.layout["form"], scene.last
         if scene.flights:
             scene.flights.native_layout(scene, self.layout)
         # GSK can retain this frame after the next tick reuses the buffer. PyGObject copies bytes in bulk.
-        return Gdk.MemoryTexture.new(width, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+        return Gdk.MemoryTexture.new(visible, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
                                      GLib.Bytes.new(self.pixels.raw), width * 4)
 
 
@@ -12608,7 +12651,7 @@ class Overlay(Gtk.Application):
         self.reader = self.reader_box = None
         self.reader_ready = False
         self._buffer = b""
-        self._region_key = None
+        self._region_key = self._idle_geometry = None
         self._caption_drawn = False
         self._caption_key = None  # What the caption area last queued to draw.
         self._caption_h = CAPTION_H  # The caption area's height: taller while a code guide shows in a turn.
@@ -14779,11 +14822,12 @@ class Overlay(Gtk.Application):
             scene.springs_on_gpu = scene.spring_gl = False
             scene.spring_steps.clear()
             return False
-        if scene.engine and scene.flights:
+        if scene.engine and scene.engine.update_input:
             self._update_input_region()
         if isinstance(self._dust_gl, _NativeDust) and (scene.engine or self._dust_gl.native_rows is not None):
             self._dust_gl.sample(self.area.get_frame_clock(), "Panel" if self._rail_pinned() else "Overlay")
-        snap.append_texture(texture, Graphene.Rect().init(0, 0, texture.get_width() / scale,
+        x, y = scene.engine.origin if scene.engine else (0, 0)
+        snap.append_texture(texture, Graphene.Rect().init(x / scale, y / scale, texture.get_width() / scale,
                                                            texture.get_height() / scale))
         try:
             self._append_labels(snap, w, h, scale)
@@ -15260,9 +15304,13 @@ class Overlay(Gtk.Application):
         k = stage.zoom
         self._springs_to(gl)
         texture = gl.draw_main(scene, bw / k, bh / k, centre, scale * k, scene.main_scrim(scale * k, *centre))
-        if scene.engine and scene.flights:
+        if scene.engine and scene.engine.update_input:
             self._update_input_region()
-        snap.append_texture(texture, Graphene.Rect().init(bx, by, bw, bh))
+        rect = bx, by, bw, bh
+        if scene.engine:
+            x, y = scene.engine.origin
+            rect = bx + x / scale, by + y / scale, texture.get_width() / scale, texture.get_height() / scale
+        snap.append_texture(texture, Graphene.Rect().init(*rect))
         if fan:  # The fan's names, at the presence's size and set at that size, in the panel.
             snap.save()
             snap.translate(Graphene.Point().init(bx, by))
@@ -16796,7 +16844,14 @@ class Overlay(Gtk.Application):
             self._caption_h = caption_h
             self.caption_area.set_content_height(caption_h)
         self._step_home(now)
-        self._update_input_region()
+        # A settled native loop keeps its input region until its allocation or contents change.
+        idle = (self.scene.engine and home and stage is None and not self.scene.captions
+                and not self.card.get_visible() and not (self.scene.flights and self.scene.flights.visible()))
+        geometry = (self.area.get_width(), self.area.get_height(), self.column.get_width(),
+                    self.scene.rest_pad, self._dispatch_cx) if idle else None
+        if not idle or self._region_key is None or geometry != self._idle_geometry:
+            self._update_input_region()
+        self._idle_geometry = geometry
         self._sync_reader()
         self._step_viewer(now)
         if self._surface is not None:
@@ -20312,16 +20367,29 @@ def _check_rust_engine():
     assert isinstance(gl, _NativeDust) and gl.engine, "Set ROOK_PARTICLES_LIB to the absolute v2 library path"
     engine, scene = gl.engine, Scene(0.0)
     scene.spring_gl = True
+    scene.lift = 360
+    assert scene.rest_y_offset() < -300
     centre = (WIDTH / 2, scene.lift + ORB / 2)
     times = []
 
-    def frames(count):
+    def centroid(texture):
+        alpha = engine.pixels.raw[3::4]
+        stride = len(alpha) // texture.get_height()
+        rows = [sum(alpha[i:i + texture.get_width()]) for i in range(0, len(alpha), stride)]
+        return engine.origin[1] + sum(y * a for y, a in enumerate(rows)) / sum(rows)
+
+    def frames(count, track=None):
         for _ in range(count):
             start = time.perf_counter()
             scene.step(scene.last + 1 / 60, engine=gl.engine)
-            texture = gl.draw_main(scene, WIDTH, 320, centre, 1, None)
+            texture = gl.draw_main(scene, WIDTH, 640, centre, 1, None)
             times.append((time.perf_counter() - start) * 1000)
-            assert texture.get_width() == WIDTH and gl.engine is engine and not scene.spring_steps
+            assert gl.engine is engine and not scene.spring_steps
+            if scene.state == "frame" or scene.flights and scene.flights.visible():
+                assert texture.get_width() == WIDTH
+            assert len(engine.pixels) == ((texture.get_width() + 63) // 64 * 256) * texture.get_height()
+            if track is not None:
+                track.append(centroid(texture))
         pixels = engine.pixels.raw
         assert any(pixels[3::4])
         assert all(max(b, g, r) <= a for b, g, r, a in struct.iter_unpack("4B", pixels) if b or g or r)
@@ -20338,7 +20406,17 @@ def _check_rust_engine():
               patch.object(devs_pack, "eval_helix_strands", forbidden),
               patch.dict(FORM_FOR_STATE, listening="helix"),
               patch.object(engine, "command", wraps=engine.command) as sent):
-            dark = frames(8)
+            rest = []
+            dark = frames(8, rest)
+            assert all(abs(y - scene.rest_pad) < 10 for y in rest)
+            assert len(engine.pixels) == 192 * 128 * 4 and not engine.update_input
+            # Render the identical tick with the full glide height.
+            engine.glide = 1.2
+            tall = gl.draw_main(scene, WIDTH, 640, centre, 1, None)
+            assert (tall.get_width(), tall.get_height()) == (256, 640)
+            delta = abs(centroid(tall) - rest[-1])
+            assert round(centroid(tall)) == round(rest[-1]) and delta < 0.05, delta
+            engine.glide = 0.0
             assert scene.form == "loop"
             sent.reset_mock()
             with patch.object(engine, "command", forbidden):
@@ -20347,15 +20425,31 @@ def _check_rust_engine():
             light = frames(4)
             assert light[0] / light[2] < dark[0] / dark[2]
             _use_theme("dark")
+            down = []
+            frames(1, down)
             scene.handle({"state": "listening", "level": 0.06}, scene.last)
-            frames(42)
+            frames(45, down)
             assert scene.form == "helix"
-            scene.handle({"state": "speaking", "level": 0.7}, scene.last)
-            frames(42)
-            assert scene.form == "sphere"
+            active = [down[-1]]
             scene.handle({"state": "thinking", "think": {"turn": 0.3, "other": 2}}, scene.last)
-            frames(22)
+            frames(22, active)
             assert scene.form == "spinner2_a"
+            scene.handle({"state": "speaking", "level": 0.7}, scene.last)
+            frames(42, active)
+            assert scene.form == "sphere" and all(abs(y - centre[1]) < 25 for y in active)
+            assert len(engine.pixels) == 256 * 208 * 4
+            up = [active[-1]]
+            scene.handle({"state": "ready"}, scene.last)
+            frames(50, up)
+            assert scene.form == "loop" and abs(up[-1] - scene.rest_pad) < 10
+            frames(25, up)
+            assert len(engine.pixels) == 192 * 128 * 4
+            print(f"Same-tick crop change {delta:.4f} px")
+            for name, path, limit in (("down", down, 35), ("active", active, 25), ("up", up, 35)):
+                peak = max(abs(a - b) for a, b in zip(path, path[1:]))
+                assert peak <= limit, (path[0], peak, path[-1])
+                print(f"{name} {path[0]:.3f} to {path[-1]:.3f}, peak {peak:.3f} px/frame")
+            scene.handle({"state": "thinking"}, scene.last)
             scene.handle({"activity": "Read"}, scene.last)
             frames(2)
             assert scene.form in ACTIVITY_FORMS["Read"]
@@ -20385,7 +20479,7 @@ def _check_rust_engine():
             assert engine.layout["closing"] and 0 < fl.out < 1 and not fl.boxes
             assert engine.layout["planets"][0]["x"] != p["x"]
             frames(82)
-            assert not fl.visible() and not fl.spots
+            assert not fl.visible() and not fl.spots and not engine.update_input
             pack = desk.config_dir() / "rook/themes/blue"
             pack.mkdir(parents=True)
             (pack / "manifest.json").write_text(json.dumps({"kind": "points", "icons": {}, "states": {},
@@ -20405,7 +20499,7 @@ def _check_rust_engine():
         marker.touch()
         assert type(_NativeDust.create(None, ctx)) is _DustGL
         steady = sorted(times[1:])
-        print(f"GTK + Rust at {WIDTH}x320, {len(steady)} warm frames: {sum(steady) / len(steady):.3f} ms mean, "
+        print(f"GTK + Rust on a {WIDTH}x640 canvas, {len(steady)} warm frames: {sum(steady) / len(steady):.3f} ms mean, "
               f"{steady[int(len(steady) * 0.95)]:.3f} ms p95")
     finally:
         engine.close()

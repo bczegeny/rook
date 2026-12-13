@@ -72,7 +72,7 @@ fn cool(c: vec3f) -> f32 {
     let b = bodies[id];
     let uv = vec2f(f32(i&1u),f32(i>>1u));
     let fold = select(1.0,1.0-peel(1.0-frame.clock.y,0.0),frame.clock.z>0.0);
-    let at = round(frame.origin.xy + (fold*b.label.xy-ink_at[id+u32(frame.mode.x)*10u].xy)*frame.view.z);
+    let at = round(frame.origin.xy + (mix(vec2f(0,frame.rest_y),b.label.xy,fold)-ink_at[id+u32(frame.mode.x)*10u].xy)*frame.view.z);
     let xy = (at + uv*vec2f(128,80)*frame.view.z)/frame.view.xy;
     let high = frame.view.z > 1.0;
     let section = (uv.y+f32(id)+10.0*frame.scene.w)/20.0;

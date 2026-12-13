@@ -56,14 +56,19 @@ Send one object per command.
 {"cmd":"throw","index":0}                Throw when fully open.
 {"cmd":"bang","index":0}
 {"cmd":"return","index":0}
-{"cmd":"offset_y","value":12}
+{"cmd":"offset_y","value":12}            Shift the whole viewport.
+{"cmd":"rest_y","value":-380}            Move the loop and rebase existing grains by the change.
+{"cmd":"loop_scale","value":1}           Scale the loop from 0.1 to 2. Default 1.
+{"cmd":"form_y","value":0}               Move non-loop targets.
+{"cmd":"orbit_y","value":-380}           Set the Orrery centre.
 {"cmd":"viewport","value":"wide"}        wide, compact or auto
 
 The roster accepts 0 to 16 planets. Each needs a unique string or uint32 id.
 Omit seat for even spacing. Seats use radians. Moons accept up to six relative sizes.
 Family 0 is gold, 1 Codex, 2 Antigravity and 3 Claude. Kind selects a numeric grain template.
 Planet indices start at zero. The host draws labels within the reported spans.
-Coordinates include offset_y and use logical pixels relative to (cx,cy) or (width/2,top).
+All Y commands default to zero. Layout offset_y includes orbit_y and the viewport shift.
+Coordinates use logical pixels relative to (cx,cy) or (width/2,top).
 The hit test returns -1 for a miss or during transitions.
 
 {"form":"loop","wide":true,"compact":false,"active":true,"open":1,"closing":false,

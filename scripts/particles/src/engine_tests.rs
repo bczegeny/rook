@@ -154,6 +154,7 @@ fn frame_times() {
                 1,
                 (i >= 90).then(|| (&query, 2 * (i - 90))),
                 Some([w as f32 * 0.5, cy]),
+                None,
             );
             if i >= 90 {
                 cpu.push(start.elapsed().as_secs_f64() * 1000.)
@@ -210,6 +211,95 @@ fn read(g: &Engine, source: &Buffer) -> Vec<u8> {
     staging.get_mapped_range(..).unwrap().to_vec()
 }
 
+#[test]
+fn vertical_glide() {
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(br#"{"cmd":"rest_y","value":-380}"#).unwrap();
+    let mut pixels = vec![0; 740 * 640 * 4];
+    let mut last = 100_f32;
+    for (state, form, frames, target, limit) in [
+        ("rest", "loop", 10, 100., 10.),
+        ("listening", "helix", 45, 480., 35.),
+        ("thinking", "rook", 25, 480., 25.),
+        ("spinner2_a", "spinner2_a", 25, 480., 25.),
+        ("speaking", "sphere", 42, 480., 25.),
+        ("rest", "loop", 50, 100., 35.),
+    ] {
+        h.command(format!(r#"{{"cmd":"state","state":"{state}"}}"#).as_bytes())
+            .unwrap();
+        let start = last;
+        let mut peak = 0_f32;
+        for frame in 1..=frames {
+            assert!(h.pixels(DT, 740, 640, 1., 370., 480., &mut pixels));
+            assert_eq!(h.gpu.presence.name, form);
+            let mut mass = 0_u64;
+            let mut moment = 0_u64;
+            for (y, row) in pixels.chunks_exact(740 * 4).enumerate() {
+                let alpha: u64 = row[3..].iter().step_by(4).map(|&a| u64::from(a)).sum();
+                mass += alpha;
+                moment += y as u64 * alpha;
+            }
+            let y = moment as f32 / mass as f32;
+            let step = y - last;
+            assert!(step.abs() <= limit, "{form} frame {frame}: {last} -> {y}");
+            if limit < 35. {
+                assert!((y - target).abs() <= limit, "{form} frame {frame}: {y}");
+            } else if (125.0..455.).contains(&last) {
+                // The spring may overshoot as it settles at either end.
+                assert!(step * (target - last) > 0., "{form} frame {frame}: {step}");
+            }
+            peak = peak.max(step.abs());
+            last = y;
+        }
+        println!("{form}: {start:.3} -> {last:.3}, peak {peak:.3} px/frame");
+        assert!((last - target).abs() < if form == "loop" { 10. } else { 25. });
+    }
+    // A panel move can redraw at the same tick. Rebase the existing grains exactly once.
+    h.command(br#"{"cmd":"rest_y","value":-320}"#).unwrap();
+    let before = pixels.clone();
+    assert!(h.pixels(0., 740, 640, 1., 370., 420., &mut pixels));
+    assert!(pixels.iter().zip(before).all(|(a, b)| a.abs_diff(b) <= 1));
+}
+
+#[test]
+fn anchored_orrery() {
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(br#"{"cmd":"rest_y","value":-380}"#).unwrap();
+    h.command(br#"{"cmd":"orbit_y","value":-380}"#).unwrap();
+    h.command(roster(1).as_bytes()).unwrap();
+    h.command(br#"{"cmd":"open"}"#).unwrap();
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    for anchor in [-380., 0., -380.] {
+        h.command(format!(r#"{{"cmd":"orbit_y","value":{anchor}}}"#).as_bytes())
+            .unwrap();
+        let mut pixels = vec![0; 740 * 640 * 4];
+        assert!(h.pixels(DT, 740, 640, 1., 370., 480., &mut pixels));
+        let layout = Json::parse(h.layout().as_bytes()).unwrap();
+        assert_eq!(layout["offset_y"].number(), Some(anchor));
+        let p = &layout["planets"].list().unwrap()[0];
+        let (x, y) = (p["x"].number().unwrap(), p["y"].number().unwrap());
+        assert!((y - anchor - 24.).abs() <= 66.);
+        assert_eq!(unsafe { rook_engine_hit_test(&mut h, x, y) }, 0);
+        assert_eq!(h.hit(x, y + 380.), -1);
+        let pixel = (480. + y).round() as usize * 740 + (370. + x).round() as usize;
+        assert!(pixels[pixel * 4 + 3] > 0);
+    }
+    h.command(br#"{"cmd":"close"}"#).unwrap();
+    let [start, end, ..] = h.gpu.time.orbit.bodies()[SYSTEMS];
+    let mut last: Option<f32> = None;
+    for _ in 0..119 {
+        assert!(h.tick(DT, None, 1., 0., 0.));
+        let data = read(&h.gpu, &h.gpu.rows);
+        let rows = &bytemuck::cast_slice::<_, [f32; 12]>(&data)[start as usize..end as usize];
+        let y = rows.iter().map(|p| p[1]).sum::<f32>() / rows.len() as f32;
+        if let Some(prev) = last {
+            assert!((y - prev).abs() < 10.);
+        }
+        last = Some(y);
+    }
+    assert!((last.unwrap() + 380.).abs() < 0.1);
+}
+
 // Compare actual GPU rows before and after folding the very same planet and moons.
 #[test]
 fn shared_swirl_return() {
@@ -217,7 +307,7 @@ fn shared_swirl_return() {
     h.command(roster(1).as_bytes()).unwrap();
     let g = &mut h.gpu;
     g.time.progress = 1.;
-    g.render(None, 1., 1, None, None);
+    g.render(None, 1., 1, None, None, None);
     let data = read(g, &g.rows);
     let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
     let bodies = g.time.orbit.bodies();
@@ -237,7 +327,7 @@ fn shared_swirl_return() {
     g.time.closing = true;
     for fraction in [0.9, 0.7, 0.5, 0.25, 0.05] {
         g.time.progress = fraction;
-        g.render(None, 1., 0, None, None);
+        g.render(None, 1., 0, None, None, None);
         let folded = read(g, &g.rows);
         let actual = bytemuck::cast_slice::<_, [f32; 12]>(&folded);
         let progress = 1. - g.time.open() as f64;

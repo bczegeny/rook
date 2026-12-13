@@ -55,7 +55,7 @@ fn planet_return(s: Seed, particle: Particle, age: f32, entry: f32) -> Particle 
     let delay = UNWIND_SPREAD * (0.75*(1.0-s.id.w) + 0.25*f);
     let travel = bang_smoother((age-delay) / UNWIND_TRAVEL);
     let a = entry + (h - 0.5) * 0.9;
-    let loop_xy = vec2f(60.0*sin(a), 52.0*sin(a)*cos(a));
+    let loop_xy = loop_point(a);
     let direction = loop_xy - p.a0.xy;
     let bow = 0.22 * (0.8 + 0.4*f);
     let xy = mix(p.a0.xy, loop_xy, travel) + 2.0*(1.0-travel)*travel*bow*vec2f(-direction.y, direction.x);
@@ -108,7 +108,8 @@ fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
     var light = 1.4*(1.0-0.4*u)*smoothstep(0.0, 0.06, age)*(1.0-smoothstep(0.71, 0.87, age));
     light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band);
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
-    return Particle(vec4f(p.xy*spread*(1.0-0.02*band),light,0.45*p.z),
+    let xy = mix(vec2f(0,frame.form_y),p.xy,spread*(1.0-0.02*band));
+    return Particle(vec4f(xy,light,0.45*p.z),
                     vec4f(velocity,1.064,0.6),vec4f(1,2,1,0));
 }
 
@@ -120,7 +121,8 @@ fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     let seat = bodies[group.x].place.xy;
     let range = vec2u(bodies[SYSTEMS+group.x].place.xy);
     let aspect = bodies[ORBIT].place.y / bodies[ORBIT].place.z;
-    let dy = seat.y-24.0;
+    let orbit_cy = frame.orbit_y+24.0;
+    let dy = seat.y-orbit_cy;
     let t = vec2f(dy*aspect,-seat.x/aspect);
     let tangent = t/max(length(t),1e-20);
     var extent = 0.0;
@@ -145,8 +147,8 @@ fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
         if reach>1e-6 { tail = 0.75*(0.5-0.5*along/reach)+0.25*order; }
         let turn = swirl(progress,tail);
         let r = 1.0-peel(turn.x,0.0);
-        let center = vec2f(0,24) + vec2f(seat.x,dy)*cos(turn.y) + t*sin(turn.y);
-        p.a0 = vec4f(r*center+width*offset,p.a0.z*light*(1.0-0.35*release*tail),p.a0.w);
+        let center = vec2f(0,orbit_cy-frame.rest_y) + vec2f(seat.x,dy)*cos(turn.y) + t*sin(turn.y);
+        p.a0 = vec4f(vec2f(0,frame.rest_y)+r*center+width*offset,p.a0.z*light*(1.0-0.35*release*tail),p.a0.w);
         if p.a2.z<0.0 {p.a1.z*=width; p.a0.z*=1.0-smoothstep(0.0,0.32,k);}
         rows[i]=p;
     }

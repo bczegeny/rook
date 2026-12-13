@@ -6,7 +6,8 @@ struct StrandVertex {
 @group(0) @binding(10) var<storage, read> braid: array<f32>;
 
 fn strand_point(i: u32) -> vec2f {
-    return vec2f(braid[i*6u],braid[i*6u+1u]);
+    let y = select(frame.form_y,frame.held_y,frame.origin.z>=3.0);
+    return vec2f(braid[i*6u],braid[i*6u+1u]+y);
 }
 
 @vertex fn strand(@builtin(vertex_index) v: u32, @builtin(instance_index) side: u32) -> StrandVertex {
@@ -39,8 +40,9 @@ fn strand_point(i: u32) -> vec2f {
 @compute @workgroup_size(1) fn arrive() {
     let leaving = frame.origin.z>=3.0;
     let offset = select(0u,16384u,leaving);
+    let shift = vec2f(0,select(frame.form_y,frame.held_y,leaving)-frame.shift_y);
     var d = 0.0;
-    for(var i=0u;i<640u;i+=8u){d+=distance(particles[i].a0.xy,goals[offset+i].xy);}
+    for(var i=0u;i<640u;i+=8u){d+=distance(particles[i].a0.xy,goals[offset+i].xy+shift);}
     let fade = saturate((12.0-d/80.0)/9.0);
     if leaving {arrival[768u]=min(arrival[768u],fade);}
     else {arrival[768u]=max(select(arrival[768u],0.0,frame.motion.x==0.0),fade);}

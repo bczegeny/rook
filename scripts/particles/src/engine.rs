@@ -18,7 +18,7 @@ pub(crate) struct EngineHandle {
     wide: Option<bool>,
     turns: HashMap<String, usize>,
     mapped: Option<(String, usize)>,
-    output: Option<(Texture, Buffer)>,
+    output: Option<(TextureView, Buffer)>,
 }
 
 pub(crate) unsafe fn input<'a>(data: *const u8, len: usize) -> Option<&'a [u8]> {
@@ -146,6 +146,10 @@ impl EngineHandle {
                 }
                 g.planet_event(key, i);
             }
+            "rest_y" => g.rest_y = value.number().or(cmd[key].number())?,
+            "loop_scale" => g.loop_scale = value.number().or(cmd[key].number())?.clamp(0.1, 2.),
+            "form_y" => g.form_y = value.number().or(cmd[key].number())?,
+            "orbit_y" => g.time.orbit.y = value.number().or(cmd[key].number())?,
             "offset_y" => self.offset = value.number().or(cmd[key].number())?,
             "viewport" => {
                 self.wide = match name()? {
@@ -219,10 +223,11 @@ impl EngineHandle {
             p.active() || self.visible(),
             t.open(),
             t.closing,
-            self.offset
+            self.offset + t.orbit.y
         );
         if self.visible() {
-            t.orbit.layout(&mut out, t.open(), t.closing, self.offset);
+            t.orbit
+                .layout(&mut out, t.open(), t.closing, self.offset, g.rest_y);
         }
         out.push_str("]}");
         out
@@ -268,6 +273,7 @@ impl EngineHandle {
         let n = (self.fraction + 1e-6).floor() as u32;
         self.fraction -= n as f64;
         let origin = Some([cx, cy + self.offset * scale]);
+        let readback = self.output.as_ref().map(|(_, buffer)| buffer);
         for remaining in (1..=n).rev() {
             self.gpu.time.step();
             self.gpu.render(
@@ -276,10 +282,11 @@ impl EngineHandle {
                 1,
                 None,
                 origin,
+                readback,
             );
         }
         if n == 0 && out.is_some() {
-            self.gpu.render(out, scale, 0, None, origin)
+            self.gpu.render(out, scale, 0, None, origin, readback)
         }
         true
     }
@@ -299,7 +306,7 @@ impl EngineHandle {
         if self
             .output
             .as_ref()
-            .is_none_or(|(t, _)| (t.width(), t.height()) != (width, height))
+            .is_none_or(|(v, _)| (v.texture().width(), v.texture().height()) != (width, height))
         {
             let device = &self.gpu.device;
             self.output = Some((
@@ -309,7 +316,8 @@ impl EngineHandle {
                     height,
                     OUTPUT,
                     TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                ),
+                )
+                .create_view(&Default::default()),
                 device.create_buffer(&BufferDescriptor {
                     label: None,
                     size,
@@ -318,29 +326,11 @@ impl EngineHandle {
                 }),
             ));
         }
-        let view = self
-            .output
-            .as_ref()
-            .unwrap()
-            .0
-            .create_view(&Default::default());
+        let view = self.output.as_ref().unwrap().0.clone();
         if !self.tick(dt, Some(&view), scale, cx, cy) {
             return false;
         }
-        let (tex, read) = self.output.as_ref().unwrap();
-        let mut cmd = self.gpu.device.create_command_encoder(&Default::default());
-        cmd.copy_texture_to_buffer(
-            tex.as_image_copy(),
-            TexelCopyBufferInfo {
-                buffer: read,
-                layout: TexelCopyBufferLayout {
-                    bytes_per_row: Some(stride),
-                    ..Default::default()
-                },
-            },
-            tex.size(),
-        );
-        self.gpu.queue.submit([cmd.finish()]);
+        let (_, read) = self.output.as_ref().unwrap();
         read.map_async(MapMode::Read, .., |_| {});
         let ok = self
             .gpu
@@ -352,11 +342,15 @@ impl EngineHandle {
             .is_ok();
         let copied = ok
             && if let Ok(data) = read.get_mapped_range(..) {
-                for (dst, src) in out
-                    .chunks_exact_mut(width as usize * 4)
-                    .zip(data.chunks_exact(stride as usize))
-                {
-                    dst.copy_from_slice(&src[..dst.len()]);
+                if stride == width * 4 {
+                    out.copy_from_slice(&data[..out.len()]);
+                } else {
+                    for (dst, src) in out
+                        .chunks_exact_mut(width as usize * 4)
+                        .zip(data.chunks_exact(stride as usize))
+                    {
+                        dst.copy_from_slice(&src[..dst.len()]);
+                    }
                 }
                 true
             } else {
