@@ -215,6 +215,7 @@ run formal "$SYS_PY" scripts/check_formal.py
 run restart-needs "$SYS_PY" desktop/restart_needs.py --check
 run relay-memory "$SYS_PY" desktop/relay.py --check-memory
 run overlay-placement "$SYS_PY" desktop/overlay.py --check-placement
+named overlay-docking "$SYS_PY" desktop/overlay.py --check-rail-docking
 run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
 run relay "$SYS_PY" desktop/relay.py --check
 run watch "$SYS_PY" desktop/watch.py
