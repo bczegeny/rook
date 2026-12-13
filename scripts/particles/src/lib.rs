@@ -22,6 +22,7 @@ pub struct Timeline {
     pub tick: u64,
     pub orbit: Orbit,
     pub opened: bool,
+    pub want_crescent: bool,
     pub closing: bool,
     pub family: bool,
     pub hover: Option<usize>,
@@ -39,6 +40,7 @@ impl Timeline {
             tick: 0,
             orbit: Orbit::new(seeds),
             opened,
+            want_crescent: false,
             family,
             closing: false,
             hover: None,
@@ -84,16 +86,27 @@ impl Timeline {
         };
         let tau = if target > self.envelope { 0.04 } else { 0.12 };
         self.envelope += (target - self.envelope) * (1. - (-DT / tau).exp());
-        self.progress = if self.opened {
+        if self.progress == 0. && self.orbit.crescent != self.want_crescent {
+            self.orbit.set_crescent(self.want_crescent);
+        }
+        let want_open = self.opened && self.orbit.crescent == self.want_crescent;
+        let close_secs = if self.orbit.crescent { 0.25 } else { 2. };
+        self.progress = if want_open {
             (self.progress + DT / 0.56).min(1.)
         } else {
-            (self.progress - DT / 2.).max(0.)
+            (self.progress - DT / close_secs).max(0.)
         };
-        if self.progress < 0.00001 && !self.opened {
+        if self.progress < 0.00001 && !want_open {
             self.progress = 0.;
+            if self.orbit.crescent != self.want_crescent {
+                self.orbit.set_crescent(self.want_crescent);
+            }
         }
-        // A reversal follows the same spiral back until the orbit is fully open.
-        self.closing = self.progress > 0. && self.progress < 1. && (!self.opened || self.closing);
+        // Only the full Orrery swirls in on close; the resting crescent fades out cleanly in place.
+        self.closing = !self.orbit.crescent
+            && self.progress > 0.
+            && self.progress < 1.
+            && (!want_open || self.closing);
         if self.progress > 0. {
             if self.progress < 1. {
                 self.hover = None;

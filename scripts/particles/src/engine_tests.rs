@@ -581,3 +581,59 @@ fn genesis_pulse_skips_bang() {
     assert_eq!(p.name, "send_genesis");
     assert!((p.age(50) - 40. * DT).abs() < 1e-5);
 }
+
+#[test]
+fn crescent_hover_fades_out() {
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(br#"{"cmd":"rest_y","value":-380}"#).unwrap();
+    h.command(br#"{"cmd":"orbit_y","value":-380}"#).unwrap();
+    h.command(roster(6).as_bytes()).unwrap();
+    h.command(br#"{"cmd":"orrery","open":true,"crescent":true}"#)
+        .unwrap();
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    let open = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(open["open"].number(), Some(1.));
+    assert_eq!(open["closing"].flag(), Some(false));
+    let planets = open["planets"].list().unwrap();
+    assert_eq!(planets.len(), 6);
+    // Every planet sits on the front half-crescent below the resting loop (depth > 0, y > -380).
+    for p in planets {
+        assert!(p["depth"].number().unwrap() > 0.0);
+        assert!(p["y"].number().unwrap() > -380.0);
+        assert_eq!(p["behind"].flag(), Some(false));
+    }
+    let y0 = planets[0]["y"].number().unwrap();
+
+    // Stopping hover fades out cleanly in 0.25s with closing=false and no swirl toward the loop.
+    h.command(br#"{"cmd":"orrery","open":false,"crescent":true}"#)
+        .unwrap();
+    assert!(h.tick(0.12, None, 1., 0., 0.));
+    let mid = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(mid["closing"].flag(), Some(false));
+    assert!(mid["open"].number().unwrap() > 0.1 && mid["open"].number().unwrap() < 0.9);
+    assert!((mid["planets"].list().unwrap()[0]["y"].number().unwrap() - y0).abs() < 5.0);
+    assert!(h.tick(0.18, None, 1., 0., 0.));
+    let shut = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(shut["open"].number(), Some(0.));
+    assert!(shut["planets"].list().unwrap().is_empty());
+
+    // Switching to full Orrery (crescent=false) keeps the full ring and 2s swirl-close.
+    h.command(br#"{"cmd":"orbit_y","value":0}"#).unwrap();
+    h.command(br#"{"cmd":"orrery","open":true,"crescent":false}"#)
+        .unwrap();
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    let full = Json::parse(h.layout().as_bytes()).unwrap();
+    assert!(
+        full["planets"]
+            .list()
+            .unwrap()
+            .iter()
+            .any(|p| p["depth"].number().unwrap() < 0.0)
+    );
+    h.command(br#"{"cmd":"orrery","open":false,"crescent":true}"#)
+        .unwrap();
+    assert!(h.tick(0.25, None, 1., 0., 0.));
+    let swirling = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(swirling["closing"].flag(), Some(true));
+    assert!(swirling["open"].number().unwrap() > 0.7);
+}

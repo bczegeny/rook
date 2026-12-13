@@ -2,7 +2,7 @@ struct Frame {
     view: vec4f, style: vec4f, scene: vec4f, origin: vec4f,
     // Elapsed seconds, open fraction, spiral flag and voice envelope.
     clock: vec4f, mode: vec4f, motion: vec4f, spring: vec4f, kick: vec4f,
-    wave_age: f32, shift_y: f32, held_y: f32, pad: f32,
+    wave_age: f32, shift_y: f32, held_y: f32, crescent: f32,
     rest_y: f32, loop_scale: f32, form_y: f32, orbit_y: f32,
 }
 struct Particle { a0: vec4f, a1: vec4f, a2: vec4f }
@@ -101,22 +101,43 @@ fn swirl(progress: f32, lag: f32) -> vec2f {
     return vec2f(q, 7.0*q*(0.4+0.6*q));
 }
 
+fn arc_u(theta: f32) -> f32 {
+    return fract((theta + 3.14159265) / TAU);
+}
+
 fn orbit(a: f32) -> vec3f {
-    let th = a - 0.22 * sin(2.0 * a);
+    let crescent = frame.crescent > 0.0;
+    let th = select(a - 0.22 * sin(2.0 * a), asin((2.0 * arc_u(a) - 1.0) * sin(1.5)), crescent);
     let radii = bodies[ORBIT].place.yz;
-    return vec3f(radii.x * sin(th), frame.orbit_y + 24.0 + radii.y * cos(th), cos(th));
+    let cy = select(24.0, 20.0, crescent);
+    return vec3f(radii.x * sin(th), frame.orbit_y + cy + radii.y * cos(th), cos(th));
 }
 
 fn trace(s: Seed) -> Particle {
     let a = TAU*s.id.z/150.0;
     let angle = a + frame.scene.z;
     let pt = orbit(angle);
+    let crescent = frame.crescent > 0.0;
     let progress = 1.0 - frame.clock.y;
     var xy = pt.xy;
-    if frame.clock.z == 0.0 {
+    if !crescent && frame.clock.z == 0.0 {
         xy = mix(pt.xy, vec2f(0,frame.orbit_y), 0.75*progress*progress*progress);
     }
     var v = 0.30 * (0.55 + 0.45 * (0.5 + 0.5 * pt.z));
+    if crescent {
+        let u = arc_u(angle);
+        v *= smoothstep(0.0, 0.035, u) * smoothstep(0.0, 0.035, 1.0 - u);
+        if frame.clock.y < 1.0 {
+            if frame.crescent < 1.5 {
+                let drawn = 0.56 * (1.0 - progress * progress * progress);
+                let d = abs(u - 0.5);
+                let lead = (drawn - d) / 0.025;
+                v *= smoothstep(0.0, 0.05, drawn - d) * (1.0 + 2.5 * exp(-0.5 * lead * lead));
+            } else {
+                v *= frame.clock.y;
+            }
+        }
+    }
     for (var i = 0; i < i32(bodies[ORBIT].place.x); i++) {
         let b = bodies[i];
         let r = b.place.z * 1.95 * 1.25;

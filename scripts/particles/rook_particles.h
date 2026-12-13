@@ -50,7 +50,7 @@ Send one object per command.
 {"cmd":"clear"}
 {"cmd":"roster","planets":[{"id":"t1","seat":1.57,"size":1,"rhythm":1,"lap":30,"family":2,
                             "moons":[0.21,0.18],"name_half":36,"kind":3,"seed":42}]}
-{"cmd":"orrery","open":true}
+{"cmd":"orrery","open":true,"crescent":false}  crescent=true shows the top half-crescent hover peek and fades out cleanly
 {"cmd":"colors","value":"family"}        family or gold
 {"cmd":"hover","index":0}                Use null to clear.
 {"cmd":"throw","index":0}                Throw when fully open.

@@ -82,7 +82,16 @@ fn transition(s: Seed, b: Body, particle: Particle) -> Particle {
         }
     }
     if frame.clock.z == 0.0 && frame.clock.y < 1.0 {
-        let t = smoothstep(0.0,0.2,frame.clock.y-0.6-0.2*parent.x/250.0);
+        if frame.crescent >= 1.5 {
+            p.a0.z *= frame.clock.y;
+            return p;
+        }
+        let u = bodies[SYSTEMS+parent_index].place.z;
+        let t = select(
+            smoothstep(0.0,0.2,frame.clock.y-0.6-0.2*parent.x/250.0),
+            smoothstep(0.0,0.45,frame.clock.y-1.1*abs(u-0.5)),
+            frame.crescent > 0.0
+        );
         if p.a2.z < 0.0 { p.a0.z *= smoothstep(0.48,1.0,t); return p; }
         let k = clamp((t-0.4*s.id.w)/0.6,0.0,1.0);
         let e = 1.0-(1.0-k)*(1.0-k)*(1.0-k);

@@ -1,4 +1,4 @@
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use crate::json::{Json, quote};
 
@@ -30,6 +30,20 @@ const NAME_ROW: f64 = 14.0 + 8.0;
 const NAME_SPACE: f64 = 24.0;
 const MOON_ORBIT: f64 = 2.35;
 const MOON_ASPECT: f64 = 0.68;
+const CRESCENT_ARC: f64 = 1.5;
+const EDGE_U: f64 = 0.035;
+
+fn arc_u(theta: f64) -> f64 {
+    (theta + PI).rem_euclid(TAU) / TAU
+}
+
+fn whole(crescent: bool, theta: f64) -> f64 {
+    if !crescent {
+        return 1.0;
+    }
+    let u = arc_u(theta);
+    smooth(u / EDGE_U) * smooth((1.0 - u) / EDGE_U)
+}
 
 #[derive(Clone, Copy, Default)]
 struct Place {
@@ -104,17 +118,27 @@ impl Planet {
         }
     }
 
-    fn place(&mut self, trace_phase: f64, (shrink, spread): (f64, f64)) {
-        let seat = self.seat + trace_phase;
-        let (sin, depth) = (seat - 0.22 * (2.0 * seat).sin()).sin_cos();
+    fn place(&mut self, trace_phase: f64, (shrink, spread): (f64, f64), crescent: bool) {
+        let raw = self.seat + trace_phase;
+        let th = if crescent {
+            ((2.0 * arc_u(raw) - 1.0) * CRESCENT_ARC.sin()).asin()
+        } else {
+            raw - 0.22 * (2.0 * raw).sin()
+        };
+        let (sin, depth) = th.sin_cos();
+        let (rx, ry, cy, top) = if crescent {
+            (272.0, 62.0, 20.0, -67.0)
+        } else {
+            (250.0, 66.0, 24.0, -120.0)
+        };
         let radius = 15.0 * shrink * (1.0 + 0.16 * depth) * self.size * (1.0 + 0.16 * self.lift);
         let side = (EDGE - SYSTEM_WIDTH * radius).max(0.0);
         let foot = 303.0 - 24.0 - self.low - NAME_GAP - 14.0;
         self.place = Place {
-            x: soft_limit(250.0 * spread * sin, -side, side),
+            x: soft_limit(rx * spread * sin, -side, side),
             y: soft_limit(
-                24.0 + 66.0 * (0.6 + 0.4 * spread * spread) * depth,
-                -120.0 + 24.0 + REACH * radius,
+                cy + ry * (0.6 + 0.4 * spread * spread) * depth,
+                top + 24.0 + REACH * radius,
                 foot,
             ),
             depth,
@@ -126,6 +150,7 @@ impl Planet {
 
 pub struct Orbit {
     pub(crate) y: f32,
+    pub(crate) crescent: bool,
     planets: Vec<Planet>,
     seats: Option<Vec<f64>>,
     name_spans: Vec<[f64; 2]>,
@@ -148,16 +173,17 @@ impl Orbit {
                 p
             })
             .collect();
-        Self::from_planets(planets, 0.)
+        Self::from_planets(planets, 0., false)
     }
 
-    fn from_planets(mut planets: Vec<Planet>, phase: f64) -> Self {
+    fn from_planets(mut planets: Vec<Planet>, phase: f64, crescent: bool) -> Self {
         let size = scale(planets.len());
         for p in &mut planets {
-            p.place(phase, size);
+            p.place(phase, size, crescent);
         }
         Self {
             y: 0.,
+            crescent,
             seats: None,
             name_spans: place_names(&planets),
             planets,
@@ -166,6 +192,18 @@ impl Orbit {
             hover_k: 0.0,
             hover_a: 0.0,
         }
+    }
+
+    pub(crate) fn set_crescent(&mut self, crescent: bool) {
+        if self.crescent == crescent {
+            return;
+        }
+        self.crescent = crescent;
+        let size = scale(self.len());
+        for p in &mut self.planets {
+            p.place(self.trace_phase, size, crescent);
+        }
+        self.name_spans = place_names(&self.planets);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -241,7 +279,7 @@ impl Orbit {
             }
             planets.push(p);
         }
-        let mut next = Self::from_planets(planets, self.trace_phase);
+        let mut next = Self::from_planets(planets, self.trace_phase, self.crescent);
         next.y = self.y;
         next.seats = self.seats.clone();
         next.hover_k = self.hover_k;
@@ -345,7 +383,7 @@ impl Orbit {
                 }
             }
             planet.phase += dt * planet.rhythm;
-            planet.place(self.trace_phase, size);
+            planet.place(self.trace_phase, size, self.crescent);
 
             let Place {
                 x,
@@ -354,7 +392,7 @@ impl Orbit {
                 radius,
             } = planet.place;
             let r = REACH * radius;
-            let behind = depth < 0.0 && x.abs() < 70.0 + r && y.abs() < 32.0 + r;
+            let behind = !self.crescent && depth < 0.0 && x.abs() < 70.0 + r && y.abs() < 32.0 + r;
             planet.behind = ramp(planet.behind, f64::from(u8::from(behind)), dt / 0.5);
         }
     }
@@ -363,7 +401,10 @@ impl Orbit {
         let mut nearest = None;
         let mut best = f64::INFINITY;
         for (index, planet) in self.planets.iter().enumerate() {
-            if planet.event[2] >= 0. || planet.event[1] < 0. {
+            if planet.event[2] >= 0.
+                || planet.event[1] < 0.
+                || whole(self.crescent, planet.seat + self.trace_phase) < 0.05
+            {
                 continue;
             }
             let place = planet.place;
@@ -382,10 +423,15 @@ impl Orbit {
         let mut bodies = vec![[0.0; 12]; THROWS];
         let (_, spread) = scale(self.len());
         let seats = self.seats.as_deref().unwrap_or_default();
+        let (rx, ry) = if self.crescent {
+            (272., 62.)
+        } else {
+            (250., 66.)
+        };
         bodies[SYSTEMS - 2][..4].copy_from_slice(&[
             self.len() as f32,
-            (250. * spread) as f32,
-            (66. * (0.6 + 0.4 * spread * spread)) as f32,
+            (rx * spread) as f32,
+            (ry * (0.6 + 0.4 * spread * spread)) as f32,
             seats.len() as f32,
         ]);
         for (j, &seat) in seats.iter().enumerate() {
@@ -400,7 +446,13 @@ impl Orbit {
                 radius,
             } = planet.place;
             let y = y + f64::from(self.y);
-            bodies[SYSTEMS + index][..2].copy_from_slice(&planet.range.map(|v| v as f32));
+            let raw = planet.seat + self.trace_phase;
+            let edge = whole(self.crescent, raw);
+            bodies[SYSTEMS + index][..3].copy_from_slice(&[
+                planet.range[0] as f32,
+                planet.range[1] as f32,
+                arc_u(raw) as f32,
+            ]);
             bodies[SYSTEMS + index][4..8].copy_from_slice(&planet.event);
             let pointed = self.hover == Some(index);
             let dim = if pointed {
@@ -408,7 +460,7 @@ impl Orbit {
             } else {
                 1.0 - 0.45 * self.hover_k
             };
-            let light = (1.0 - 0.85 * smooth(planet.behind)) * dim;
+            let light = (1.0 - 0.85 * smooth(planet.behind)) * dim * edge;
             let spin = TAU * planet.phase / planet.lap;
             let grain_rad = 1.12 * (1.15 + 0.12 * depth);
             let [left, right] = self.name_spans[index];
@@ -420,7 +472,7 @@ impl Orbit {
             } else {
                 0.90 * dim * smooth((depth + 0.25) / 0.4)
             };
-            let mut alpha = (0.70 + 0.3 * (0.5 + 0.5 * depth)) * name_light;
+            let mut alpha = (0.70 + 0.3 * (0.5 + 0.5 * depth)) * name_light * edge;
             if alpha <= 0.01 || (!pointed && fit < 32.0 && fit < 2.0 * planet.name_half - 0.5) {
                 alpha = 0.0;
             }
@@ -508,9 +560,10 @@ impl Orbit {
                 depth,
                 radius,
             } = p.place;
-            let dy = y - 24.;
+            let cy = if self.crescent { 20. } else { 24. };
+            let dy = y - cy;
             let px = k * (x * cos + dy * aspect * sin);
-            let py = anchor + k * (24. + dy * cos - x / aspect * sin);
+            let py = anchor + k * (cy + dy * cos - x / aspect * sin);
             let [left, right] = self.name_spans[i];
             write!(out,r#"{comma}{{"id":{},"index":{i},"x":{px:.4},"y":{py:.4},"depth":{depth:.4},"radius":{:.4},"label_left":{:.4},"label_right":{:.4},"label_top":{:.4},"label_alpha":{alpha:.4},"behind":{},"moons":{}}}"#,
                 p.id,radius*k,left*k,right*k,p.place.name_top()*k+anchor,p.behind>0.5,p.moon_sizes.len()).unwrap();

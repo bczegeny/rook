@@ -113,7 +113,12 @@ impl EngineHandle {
                 }
             }
             "roster" => g.roster(cmd["planets"].list().or(value.list())?)?,
-            "orrery" => g.time.opened = cmd["open"].flag().or(value.flag())?,
+            "orrery" => {
+                g.time.opened = cmd["open"].flag().or(value.flag())?;
+                if cmd["crescent"] != Json::Null {
+                    g.time.want_crescent = cmd["crescent"].flag()?;
+                }
+            }
             "open" => g.time.opened = true,
             "close" => g.time.opened = false,
             "family" => g.time.family = value.flag()?,

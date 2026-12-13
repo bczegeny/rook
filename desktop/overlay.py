@@ -11664,7 +11664,8 @@ class _ParticleEngine:
             self.change("roster", planets=planets)
             self.roster_key, self.ids = key, ids
         opened = bool(fl and fl.native_open)
-        self.change("orrery", open=opened)
+        crescent = bool(fl and fl.flock and fl.flock.stage.base is familiars.CRESCENT)
+        self.change("orrery", open=opened, crescent=crescent)
         self.change("colors", value="family" if familiars.PLANET_HUES else "gold")
         hover = flock.hovered if opened and self.layout.get("open") == 1 else None
         self.change("hover", index=ids.index(hover) if hover in ids else None)
@@ -20482,6 +20483,7 @@ def _check_rust_engine():
             frames(36)
             p = engine.layout["planets"][0]
             assert p["moons"] == 1 and fl.spots and len(fl.boxes) == 4
+            assert all(pl["depth"] > 0 and pl["y"] > engine.layout["offset_y"] for pl in engine.layout["planets"])
             left, top, right, _ = fl.box(fl.spots[0])
             assert abs(left - p["label_left"]) < 0.01 and abs(right - p["label_right"]) < 0.01
             assert abs(top + fl.y_anchor - p["label_top"]) < 0.01
@@ -20491,24 +20493,35 @@ def _check_rust_engine():
             frames(10)
             assert fl.flock.hovered == p["id"] and engine.layout["hover"] == p["index"]
             fl.clear_hover()
-            frames(40)
-            assert engine.layout["closing"] and 0 < fl.out < 1 and not fl.boxes
-            assert engine.layout["planets"][0]["x"] != p["x"]
-            frames(82)
+            frames(8)
+            assert not engine.layout["closing"] and 0 < fl.out < 1 and not fl.boxes
+            frames(12)
             assert not fl.visible() and not fl.spots and not engine.update_input
-            # Existing-thread wake send: selects Rust's ball-and-pulse ("breath"), never bangs, and throws a beam.
+            # Existing-thread wake send during an active turn: opens full Orrery, selects Rust's ball-and-pulse
+            # ("breath"), never bangs, throws a beam, and swirls closed once the send finishes.
             before = len(sent.call_args_list)
             scene.handle({"state": "thinking", "activity": "t3_thread_send"}, scene.last)
+            frames(2)
             scene.handle({"send": [{"id": "w1", "name": "Wake", "flight": "t9", "outcome": "pending"}]}, scene.last)
             frames(40)
             assert scene.send_burst == 0.0 and scene.form == "send_genesis" and engine.layout["form"] == "breath"
+            assert fl.flock.stage.base is familiars.ORRERY
             scene.handle({"send": [{"id": "w1", "outcome": "landed"}], "flights": [
                 {"id": "t9", "state": "working", "name": "Wake", "agent": "codex"}]}, scene.last)
             frames(120)
             cmds = [c.args[0] for c in sent.call_args_list[before:]]
             assert "bang" not in cmds and "throw" in cmds, cmds
+            scene.handle({"state": "ready", "flights": [
+                {"id": "t9", "state": "working", "name": "Wake", "agent": "codex"}]}, scene.last)
+            for _ in range(180):
+                frames(1)
+                if engine.layout["closing"]:
+                    break
+            assert engine.layout["closing"] and 0 < fl.out < 1
+            frames(125)
+            assert not fl.visible()
             scene.handle({"state": "ready", "flights": []}, scene.last)
-            frames(20)
+            frames(5)
             pack = desk.config_dir() / "rook/themes/blue"
             pack.mkdir(parents=True)
             (pack / "manifest.json").write_text(json.dumps({"kind": "points", "icons": {}, "states": {},
