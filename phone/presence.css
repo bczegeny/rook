@@ -58,17 +58,21 @@ body.pack-mode #dust {
   block-size: 220px;
 }
 
-#flights > div, #label, #read-more, #caption {
+#flights > div, #label, #read-more, #guide, #caption {
   color: #ffe9b4;
   -webkit-text-stroke: 2.8px rgb(9 12 26 / 0.92);
   paint-order: stroke fill;
 }
 
 @media (prefers-color-scheme: light) {
-  #flights > div, #label, #read-more {
+  #flights > div, #label, #read-more, #guide {
     color: #172033;
     -webkit-text-stroke: 1.8px rgb(245 248 255 / 0.92);
   }
+
+  #dust[data-light-dust="black"] { filter: brightness(0.16) grayscale(1); }
+  #dust[data-light-dust="umber"] { filter: grayscale(1) sepia(1) brightness(0.3); }
+  #dust[data-light-dust="gold"] { filter: grayscale(1) sepia(1) saturate(3); }
 }
 
 /* The threads' names under their planets and the pointed one's detail line, in the label's colours. The page sets
@@ -222,7 +226,7 @@ body.pack-mode #dust {
 }
 
 /* LAST ANSWER over the resting loop and READ MORE under clickable captions use the label's lettering and colours. */
-#read-more {
+#read-more, #guide {
   inline-size: 528px;
   margin: 10px auto 0;
   text-align: center;
@@ -231,6 +235,33 @@ body.pack-mode #dust {
   opacity: 0;
   transition: opacity 0.18s;
 }
+
+#guide {
+  max-inline-size: calc(100% - 40px);
+  opacity: 1;
+}
+
+#guide > div {
+  overflow: clip;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+#guide-code:not(:empty) {
+  font: var(--weight) calc(1.8 * var(--size)) / 1.25 var(--face);
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+  margin-block-end: 11px;
+}
+
+#caption:empty ~ #guide {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: 234px;
+}
+
+#caption:empty ~ #guide.home { inset-block-start: 156px; }
+#guide.dropped { margin-block-start: 106px; }
 
 body.caption-hover #read-more {
   opacity: 0.9;
@@ -258,6 +289,147 @@ body.caption-hover #caption {
 #swarm-hit[hidden] {
   display: none;
 }
+
+#swarm-hit.replay::after {
+  content: "";
+  position: absolute;
+  inset: 43px 14px 55px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse, oklch(85% 0.15 84 / 0.4), transparent 70%);
+  animation: replay 1.1s ease-out both;
+}
+
+@keyframes replay {
+  0%, 100% { opacity: 0; }
+  45% { opacity: 1; }
+}
+
+#permission, #stop {
+  --rim: oklch(78% 0.14 78);
+  --gold: oklch(94% 0.08 90);
+  --surface: oklch(16% 0.01 270 / 0.98);
+  --ink: oklch(89% 0.022 90);
+  --button-ink: oklch(16% 0.01 270);
+  position: absolute;
+  pointer-events: auto;
+  background: var(--surface);
+  color: var(--gold);
+  font: 600 14px / 1.45 var(--face);
+  border: 1px solid color-mix(in oklch, var(--rim) 65%, transparent);
+  border-radius: 10px;
+}
+
+@media (prefers-color-scheme: light) {
+  #permission, #stop {
+    --rim: oklch(48% 0.095 74);
+    --gold: oklch(28% 0.04 64);
+    --surface: oklch(98% 0.014 90 / 0.99);
+    --ink: oklch(32% 0.02 64);
+    --button-ink: oklch(99% 0.008 90);
+  }
+}
+
+/* Stop touches the swarm's pointer box so the pointer can reach it without leaving Rook. */
+#stop {
+  inset-block-start: 92px;
+  inset-inline-start: calc(50% + 89px);
+}
+
+#permission:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-sizing: border-box;
+  inset-block-start: 228px;
+  inset-inline: 0;
+  margin-inline: auto;
+  inline-size: min(440px, 100% - 32px);
+  max-block-size: min(440px, 100vh - 244px);
+  padding: 16px 18px;
+  overflow-wrap: anywhere;
+}
+
+body:has(#answer-panel:not([hidden])) #permission {
+  display: none;
+}
+
+#permission header, #permission footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+#permission header {
+  font: var(--label-weight) var(--label-size) / 1.4 var(--face);
+  letter-spacing: var(--track);
+  text-transform: uppercase;
+}
+
+#permission-count {
+  margin-inline-start: auto;
+  flex: none;
+  border-radius: 4px;
+  padding: 3px 7px;
+  background: color-mix(in oklch, var(--rim) 18%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+#permission-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  color: var(--ink);
+  font: 400 13px / 1.5 ui-monospace, "SF Mono", Menlo, monospace;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+#permission-body .question {
+  display: grid;
+  gap: 7px;
+  font: 400 14px / 1.4 var(--face);
+  color: var(--gold);
+}
+
+.question + .question { margin-block-start: 16px; }
+.question button { text-align: start; }
+.question small { display: block; font-weight: 400; }
+#permission footer { justify-content: end; }
+
+#permission :is(button, input), #stop {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  min-block-size: 36px;
+  padding: 6px 14px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+#permission :is(button, input) {
+  font: inherit;
+  border: 1px solid color-mix(in oklch, var(--rim) 50%, transparent);
+  background: transparent;
+  color: inherit;
+}
+
+#permission input { cursor: text; }
+#permission input::placeholder { color: color-mix(in oklch, var(--gold) 72%, transparent); }
+#permission button:disabled { opacity: 0.5; cursor: default; }
+
+#permission :is(.allow, [aria-pressed="true"]) {
+  background: var(--rim);
+  color: var(--button-ink);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #permission button:enabled:hover, #stop:hover {
+    border-color: var(--gold);
+    box-shadow: inset 0 0 0 1px var(--surface);
+  }
+}
+
+#permission button:enabled:active, #stop:active { opacity: 0.75; }
+#permission :focus-visible, #stop:focus-visible { outline: 2px solid var(--gold); outline-offset: -2px; }
 
 /* The last-answer panel, with the Linux panel's numbers (desktop/overlay.py: TERM_*, _term_css, _terminal_paragraphs):
    the same dark terminal surface in both themes, gold as its one accent, set in the terminal font at 13 px. It sits

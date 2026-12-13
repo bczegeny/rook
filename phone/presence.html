@@ -13,12 +13,21 @@
 </head>
 <body>
 <canvas id="dust" aria-hidden="true"></canvas>
-<button id="swarm-hit" type="button" aria-label="Show the last answer"></button>
+<div id="swarm">
+  <button id="swarm-hit" type="button" aria-label="Show the last answer"></button>
+  <button id="stop" type="button" hidden>Stop</button>
+</div>
 <div id="flights" aria-hidden="true"></div>
 <div id="planet-hits" aria-hidden="true"></div>
 <div id="label" aria-hidden="true"><div></div><div></div></div>
 <div id="caption" aria-hidden="true"></div>
 <div id="read-more" aria-hidden="true">READ MORE</div>
+<div id="guide" hidden role="status"><div id="guide-code"></div><div id="guide-text"></div></div>
+<section id="permission" hidden aria-labelledby="permission-title">
+  <header><span id="permission-title"></span><span id="permission-count" hidden></span></header>
+  <div id="permission-body"></div>
+  <footer></footer>
+</section>
 <section id="answer-panel" hidden aria-label="Last answer">
   <header class="term-head">
     <span class="title"><b>rook</b> · last answer</span>

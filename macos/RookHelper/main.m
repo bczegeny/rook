@@ -62,6 +62,10 @@ static void emitJSON(NSDictionary *payload) {
     [[NSFileHandle fileHandleWithStandardOutput] writeData:line];
 }
 
+static BOOL isJSONBool(id value) {
+    return [value isKindOfClass:[NSNumber class]] && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
 // Pure state machine for one macOS talk key with the chord rule. European layouts type @ and accents with Option,
 // and every modifier key starts shortcuts, so a modifier press stays pending: it sends "down" only after
 // kTalkKeySettle seconds alone (tick:) or on a clean release. Any other key or modifier while pending drops the
@@ -473,7 +477,7 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 }
 
 @interface PresencePanel : NSPanel
-@property (nonatomic, assign) BOOL takesKeys;  // Only while the answer panel is open, for copying and Escape.
+@property (nonatomic, assign) BOOL takesKeys;  // The answer panel and permission questions can take the keyboard.
 @end
 
 @implementation PresencePanel
@@ -705,7 +709,8 @@ static BOOL isLoopbackURL(NSURL *url) {
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
-    if (![message.name isEqualToString:@"rookPanel"] || ![message.body isKindOfClass:[NSDictionary class]]) return;
+    if (!message.frameInfo.isMainFrame || ![message.name isEqualToString:@"rookPanel"]
+        || ![message.body isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *body = (NSDictionary *)message.body;
     NSString *action = [body[@"action"] isKindOfClass:[NSString class]] ? body[@"action"] : @"";
     if ([action isEqualToString:@"panel_state"]) {
@@ -762,6 +767,22 @@ static BOOL isLoopbackURL(NSURL *url) {
         NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : @"";
         NSArray *images = [body[@"images"] isKindOfClass:[NSArray class]] ? body[@"images"] : @[];  // base64, in order.
         if (text.length > 0 || images.count > 0) emitJSON(@{@"type": @"typed", @"text": text, @"images": images});
+    } else if ([action isEqualToString:@"permission"]) {
+        NSString *card = body[@"card"];
+        NSDictionary *answers = body[@"answers"];
+        if (![card isKindOfClass:[NSString class]] || !card.length || !isJSONBool(body[@"allow"])
+            || ![answers isKindOfClass:[NSDictionary class]]) return;
+        for (id key in answers) {
+            if (![key isKindOfClass:[NSString class]] || ![answers[key] isKindOfClass:[NSString class]]) return;
+        }
+        emitJSON(@{@"event": action, @"allow": body[@"allow"], @"card": card, @"answers": answers});
+    } else if ([action isEqualToString:@"interrupt"] || [action isEqualToString:@"debug_replay"]) {
+        emitJSON(@{@"event": action});
+    } else if ([action isEqualToString:@"loop_click"] && isJSONBool(body[@"shift"])) {
+        emitJSON(@{@"event": action, @"shift": body[@"shift"]});
+    } else if ([action isEqualToString:@"answer_closed"] && [body[@"answer"] isKindOfClass:[NSString class]]
+               && isJSONBool(body[@"newest"])) {
+        emitJSON(@{@"event": action, @"answer": body[@"answer"], @"newest": body[@"newest"]});
     } else if ([action isEqualToString:@"copy_text"]) {
         NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : nil;
         if (text.length > 0) {
