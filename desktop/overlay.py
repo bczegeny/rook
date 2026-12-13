@@ -16876,9 +16876,12 @@ class Overlay(Gtk.Application):
             self._viewer_clock = None
             self._restart_timer()
             return False
-        now = time.monotonic()
-        if now - self._clock_at >= 1 / self._clock_fps() - 0.004:
-            self._clock_at, self._clock_ran = now, True
+        # Keep the display cadence when a callback arrives late. After a stall, skip missed frames.
+        now = _clock.get_frame_time() / 1e6 if _clock is not None else time.monotonic()
+        period = 1 / self._clock_fps()
+        due = self._clock_at + period
+        if now >= due - 0.004:
+            self._clock_at, self._clock_ran = max(due, now - period / 2), True
             self._tick(clocked=True)
         return True
 
