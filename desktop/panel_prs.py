@@ -790,8 +790,10 @@ def _check_poller(folder):
 
 
 def _check():
+    import desk
     from tempfile import TemporaryDirectory
 
+    desk.refuse_real_state()
     with TemporaryDirectory(prefix="rook-panel-prs-") as scratch:
         _check_local(Path(scratch))
         _check_github()
