@@ -643,8 +643,9 @@ def check():
     widget = types.SimpleNamespace(compute_bounds=lambda _w: (True, win), get_visible=lambda: False,
                                    get_width=lambda: ov.WIDTH)
     stub = types.SimpleNamespace(scene=sc, companion_stage=None, area=widget, win=None, card=widget, answer="a",
-                                 in_game=False, details="", answer_open=False, caption_area=widget, _rail_pinned=lambda: False,
-                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
+                                 in_game=False, details="", answer_open=False, caption_area=widget,
+                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False,
+                                 _rail_pinned=lambda: False)
     assert len(ov.Overlay._input_rects(stub)) == 3, "the region grows by each body's box while the view is open"
     point(sc, t[0], tid="oak/t1")
     run_for(0.6)
@@ -827,8 +828,9 @@ def rects(sc, stage=None):
     widget = types.SimpleNamespace(compute_bounds=lambda _w: (True, win), get_visible=lambda: False,
                                    get_width=lambda: ov.WIDTH)
     stub = types.SimpleNamespace(scene=sc, companion_stage=stage, area=widget, win=None, card=widget, answer="a",
-                                 in_game=False, details="", answer_open=False, caption_area=widget, _rail_pinned=lambda: False,
-                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
+                                 in_game=False, details="", answer_open=False, caption_area=widget,
+                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False,
+                                 _rail_pinned=lambda: False)
     return ov.Overlay._input_rects(stub)
 
 
@@ -2045,7 +2047,7 @@ def check_hidden_paths():
         run(1 / FPS)
         win = types.SimpleNamespace(get_visible=lambda: False, set_visible=lambda _v: None)
         stub = types.SimpleNamespace(win=win, scene=sc, _place=lambda _why: None, monitor=None, left=0, top=0,
-                                     _rail_push=lambda _push: None, _rail_cancel_remap=lambda: None)
+                                     _rail_push=lambda _p: None, _rail_cancel_remap=lambda: None)
         for _ in range(2):
             ov.Overlay._replace(stub, "the monitors changed")
             clock.t += 0.3
