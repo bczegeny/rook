@@ -703,8 +703,8 @@ def starter_runs():
     costly = {p["spoken"] for p in (*picks.values(), plan_lead, plan_review) if p and p["note"]}
     notes = "".join(f" {spoken} costs more, so it stays for that one job." for spoken in sorted(costly))
     return (f"  Then. Say: \"I'd run {runs}.{planning}{notes} You can change these any time in the models file in my "
-            "settings folder, or just by asking me.\" Name only the ones they chose, and include the planning line when "
-            "they pick the Architect. Ask: \"Shall I set them up?\"\n")
+            "settings folder, or just by asking me.\" Name only the ones they chose (and their cost notes), and include "
+            "the planning line when they pick the Architect. Ask: \"Shall I set them up?\"\n")
 
 
 # The offer of starters for one project, in its own turn.

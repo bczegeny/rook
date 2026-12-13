@@ -1002,12 +1002,17 @@ def check_settings():
                 and "For planning, Fable 5.2 writes the plan and Astra 6.2 reviews it." in scan.stdout \
                 and "--starters architect,lead[,designer]" in scan.stdout, scan.stdout
             # Single-model provider (Antigravity/Neon only): planning falls back to a fresh-context review pass.
-            neon_only = scratch / "neon-only-bin"
-            neon_only.mkdir()
-            (neon_only / "agy").write_text("#!/bin/sh\nexit 0\n")
-            (neon_only / "agy").chmod(0o755)
-            solo = run_cli("onboard", "--scan", "--as", "herdr", env={"PATH": f"{neon_only}:/usr/bin"})
-            assert "For planning, Neon writes the plan and reviews it in a fresh pass." in solo.stdout, solo.stdout
+            models_file = cfg_home / "rook/models.toml"
+            all_models = models_file.read_text()
+            try:
+                models_file.write_text(
+                    "[providers.claudeAgent]\navailable = false\n[providers.codex]\navailable = false\n"
+                    "[providers.antigravity]\navailable = true\n"
+                )
+                solo = run_cli("onboard", "--scan", "--as", "herdr")
+                assert "For planning, Neon writes the plan and reviews it in a fresh pass." in solo.stdout, solo.stdout
+            finally:
+                models_file.write_text(all_models)
             # The t3 stand-in's projects all live in ~/Code: the scan notices it and offers no new project.
             assert "I notice most of your projects live in your Code folder." in scan.stdout \
                 and "Make no new project for them" in scan.stdout and "--first-project" not in scan.stdout, scan.stdout
@@ -1034,7 +1039,7 @@ def check_settings():
                                                                    "--option", "thought_level=high"]
             lead_brief = began["thread-demo"]["brief"]
             assert "standing Project Lead and Tech Builder thread for demo" in lead_brief and str(demo) in lead_brief \
-                and "Architect: demo" in lead_brief and "## Model routing" in lead_brief \
+                and "standing Architect thread" in lead_brief and "## Model routing" in lead_brief \
                 and "Post-work checker: first of" in lead_brief and "⟦" not in lead_brief \
                 and "Change nothing in this first task." in lead_brief, lead_brief
             arch_brief = began["thread-architect-demo"]["brief"]
