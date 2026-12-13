@@ -606,6 +606,10 @@ class _Linux:
             return False, msg or f"pactl exited with code {done.returncode}."
         return True, None
 
+    def sink_input_watch_command(self):
+        import shutil
+        return ["pactl", "subscribe"] if shutil.which("pactl") else None
+
     def desktop_theme(self):
         import subprocess
         try:
@@ -1528,6 +1532,9 @@ class _Mac(_Linux):
         return self._mac_player_command(player, ("volume", str(max(0, min(100, round(max(values) * 100 / 65536))))),
                                         timeout)
 
+    def sink_input_watch_command(self):
+        return None
+
     def desktop_theme(self):
         import subprocess
         try:
@@ -2272,6 +2279,10 @@ def silence_sentence(device=None):
 
 def set_sink_input_volume(index, values, timeout=0.5):
     return PLATFORM.set_sink_input_volume(index, values, timeout=timeout)
+
+
+def sink_input_watch_command():
+    return PLATFORM.sink_input_watch_command()
 
 
 def desktop_theme():
