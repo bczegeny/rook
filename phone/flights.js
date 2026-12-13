@@ -18,7 +18,7 @@ const RookFlights = (() => {
   const easeOut = (p) => 1 - (1 - clamp01(p)) ** 3;
 
   // desktop/familiars.py, by the same names.
-  const ORRERY_SPIN = 0.09, SPIN_EASE = 0.7, INFOLD = 2.0;
+  const ORRERY_SPIN = 0.09, SPIN_EASE = 0.7, INFOLD = 2.0, SWIRL = 7.0, TRAIL = 0.2;
   const ORBIT = 0.052, GLIDE = 1.8, CONDENSE = 1.6, THIN = 1.0, NAME_OUT = 0.25, NAME_GAP = 8;
   const SYSTEM = 2.67, SYSTEM_TALL = 1.92, BARE = 1.95, BARE_TALL = 1.45;
   const EDGE_U = 0.035, HOVER_LIFT = 0.16, HOVER_DIM = 0.45, NAME_LIGHT = 0.9, NAME_MID = 0.85;
@@ -634,8 +634,15 @@ const RookFlights = (() => {
       }
     }
 
-    // The orbit spins at full radius before the leading grains and their names leave the rim.
-    const peel = (progress, lag = 0) => progress * smooth((progress - 0.10 - 0.34 * lag) / 0.44);
+    // The orbit spins at full radius before the leading grains and their names leave the rim. The radius eases in and
+    // out, so it never drops in a burst while the swirl is still slow.
+    const peel = (progress, lag = 0) => smooth((progress - 0.10 - 0.34 * lag) / (0.90 - 0.34 * lag));
+    // [progress, turn] for a grain lag behind the lead, as familiars._swirl: the turn leads from the first frame and
+    // the radius follows, and the lag opens and closes again, so a planet stretches into its trail and arrives whole.
+    const swirl = (progress, lag = 0) => {
+      const q = progress - TRAIL * lag * 4 * progress * (1 - progress);
+      return [q, SWIRL * q * (0.4 + 0.6 * q)];
+    };
     const infoldScale = () => (fl.stage === ORRERY && fl.closing ? 1 - peel(1 - fl.out) : 1);
 
     function trace(now) {
@@ -759,15 +766,21 @@ const RookFlights = (() => {
         // Turn the seat in the orbit's own proportions. Its moons and rings narrow into the same stream.
         const p = peel(1 - k);
         k = 1 - p;
-        const release = smooth(p / 0.6), light = smooth(k / 0.59);
+        const release = smooth((1 - fl.out - 0.15) / 0.5), light = smooth(k / 0.59);
         const aspect = ORRERY.rx * b.spread / (ORRERY.ry * (0.6 + 0.4 * b.spread ** 2));
         const dy = y - ORRERY.cy, width = k * (1 - 0.60 * release);
+        // The way the seat turns: grains at the back trail and the front leads, so the planet stretches into its trail.
+        const norm = hypot(dy * aspect, x / aspect) || 1, tx = dy * aspect / norm, ty = -x / aspect / norm;
+        const along = [];
+        for (let j = from; j < n; j++) along.push((rows[j * 6] - x) * tx + (rows[j * 6 + 1] - LOOP_Y - y) * ty);
+        const reach = along.reduce((m, v) => max(m, abs(v)), 0);
         for (let j = from; j < n; j++) {
-          const i = j * 6, tail = (((j - from) * 0.618033989) % 1) ** 1.5;
-          const t = p - 1.65 * p * p * k * tail, angle = 5.8 * max(0, t - 0.14) ** 2;
+          const i = j * 6, mix = ((j - from) * 0.618033989) % 1;  // A planet with no extent trails in grain order.
+          const tail = reach > 1e-6 ? 0.75 * (0.5 - 0.5 * along[j - from] / reach) + 0.25 * mix : mix;
+          const [q, angle] = swirl(1 - fl.out, tail), r = 1 - peel(q);
           const c = cos(angle), s = sin(angle);
-          rows[i] = (1 - t) * (x * c + dy * aspect * s) + width * (rows[i] - x);
-          rows[i + 1] = LOOP_Y + k * ORRERY.cy + (1 - t) * (dy * c - x / aspect * s) + width * (rows[i + 1] - LOOP_Y - y);
+          rows[i] = r * (x * c + dy * aspect * s) + width * (rows[i] - x);
+          rows[i + 1] = LOOP_Y + r * ORRERY.cy + r * (dy * c - x / aspect * s) + width * (rows[i + 1] - LOOP_Y - y);
           rows[i + 2] *= light * (1 - 0.35 * release * tail);
           if (hues[j] < -16) {
             hues[j] = Math.trunc(hues[j]) + (hues[j] % 1) * width;
@@ -932,7 +945,7 @@ const RookFlights = (() => {
           const lag = min(1, (end - a) / sweep), u = peel(progress, lag);
           const t = u - 1.65 * u * u * (1 - u) * lag;
           let th = fl.phase + a + min(end - a, (a - start) * sweep / (span - sweep)) * gather;
-          th += ORRERY.warp * sin(2 * th) + 5.8 * max(0, t - 0.14) ** 2;
+          th += ORRERY.warp * sin(2 * th) + swirl(progress, lag)[1];
           rows[j * 6] = rx * sin(th) * (1 - t);
           rows[j * 6 + 1] = LOOP_Y + (ORRERY.cy + ry * cos(th)) * (1 - t);
           const trail = glow * smooth((1 - lag) / 0.35);

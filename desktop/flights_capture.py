@@ -1265,7 +1265,7 @@ def check_orrery_spiral():
         radii_now = [math.hypot(x / rx, (y - st.cy) / ry) for x, y in zip(rim[::11], rim[1::11])]
         if step <= 10:
             assert all(abs(r - 1) < 1e-6 for r in radii_now), "the ring spins at full radius"
-        if step == 35:
+        if step == 40:  # It swirls first and draws in after, so a tail is inside by 40%.
             assert min(radii_now) < 0.85 and max(radii_now) > 0.999 and min(rim[2::11]) > 0, "lit tails feed the beams"
             assert sum(r < 0.9 <= radii_now[i - 1] for i, r in enumerate(radii_now)) == 1, "one planet, one inward arc"
         if step in (35, 45):
@@ -1281,7 +1281,7 @@ def check_orrery_spiral():
         points = [(x / rx, (y - cy) / ry) for x, y in zip(rows[::11], rows[1::11])]
         for j, (x, y) in enumerate(points):
             radius = math.hypot(x, y)
-            assert radii[j] - 0.03 < radius <= radii[j], (step, j, "each grain draws in smoothly")
+            assert radii[j] - 0.03 < radius <= radii[j] + 1e-9, (step, j, "each grain draws in smoothly")
             radii[j] = radius
         if step == 65:
             angles = [math.atan2(-y, x) for x, y in points]

@@ -3316,8 +3316,22 @@ def _rows_at(rows, slot, n):
 
 
 def _peel(progress, lag=0.0):
-    """Spin at full radius first. Each following grain leaves the rim a little later."""
-    return progress * smooth((progress - 0.10 - 0.34 * lag) / 0.44)
+    """Spin at full radius first. Each following grain leaves the rim a little later. The radius eases in and out,
+    so it never drops in a burst while the swirl is still slow."""
+    start = 0.10 + 0.34 * lag
+    return smooth((progress - start) / (1.0 - start))
+
+
+SWIRL = 7.0  # Radians the closing orrery turns past its own spin.
+TRAIL = 0.2  # How far a planet's last grain runs behind its lead, in closing progress.
+
+
+def _swirl(progress, lag=0.0):
+    """(progress, turn) for a grain lag behind the lead. The turn leads from the first frame and the radius follows,
+    so the orrery never draws in before it spins. The lag opens and closes again, so a planet stretches into its
+    trail and arrives whole."""
+    progress -= TRAIL * lag * 4.0 * progress * (1.0 - progress)
+    return progress, SWIRL * progress * (0.4 + 0.6 * progress)
 
 
 def infold_scale(flock):
@@ -3368,16 +3382,15 @@ def fold(flock, rows, now, k):
             t = u - 1.65 * u * u * (1.0 - u) * lag
             th = phase + a + min(end - a, (a - start) * sweep / (span - sweep)) * gather
             # Turn after the orbit's warp, just as the planet does.
-            th += st.warp * sin(2.0 * th) + 5.8 * max(0.0, t - 0.14) ** 2
+            th += st.warp * sin(2.0 * th) + _swirl(progress, lag)[1]
             rows[i] = rx * sin(th) * (1.0 - t)
             rows[i + 1] = ly + (st.cy - ly + ry * cos(th)) * (1.0 - t)
             trail = glow * smooth((1.0 - lag) / 0.35)
             rows[i + 2] = ((rows[i + 2] + 0.12 * glow) * rim + trail) * smooth((1.0 - t) / 0.59)
         p = _peel(progress)
         k = 1.0 - p
-        release = smooth(p / 0.6)
+        release = smooth((progress - 0.15) / 0.5)  # The planet gives its shape to its trail as it turns.
         width = k * (1.0 - 0.60 * release)
-        cy = ly + (st.cy - ly) * k
         light = smooth(k / 0.59)
         for b in flock.bodies.values():
             if b.last is None or b.slot is None:
@@ -3386,18 +3399,27 @@ def fold(flock, rows, now, k):
             # Turn the seat in the orbit's own proportions. Keep local offsets in screen pixels.
             aspect = st.rx * b.spread / (st.ry * (0.6 + 0.4 * b.spread ** 2))
             dy = y - st.cy
+            # The way the seat turns: grains at the back trail and the front leads, so the planet stretches into
+            # its trail instead of scattering.
+            tx, ty = dy * aspect, -x / aspect
+            norm = math.hypot(tx, ty) or 1.0
+            tx, ty = tx / norm, ty / norm
             slots = [(b.slot, len(b.grains))]
             if b.old is not None:
                 slots.append((b.old[0], len(b.old[1])))
             slots.extend((yg.slot, yg.grains) for yg in b.young if yg.slot is not None)
             for slot, count in slots:
-                for j, i in enumerate(_rows_at(rows, slot, count)):
-                    tail = ((j * 0.618033989) % 1.0) ** 1.5
-                    t = p - 1.65 * p * p * k * tail
-                    angle = 5.8 * max(0.0, t - 0.14) ** 2
+                at = _rows_at(rows, slot, count)
+                along = [(rows[i] - x) * tx + (rows[i + 1] - y) * ty for i in at]
+                reach = max(map(abs, along), default=0.0)
+                for j, i in enumerate(at):
+                    mix = (j * 0.618033989) % 1.0  # A planet with no extent trails in grain order.
+                    tail = 0.75 * (0.5 - 0.5 * along[j] / reach) + 0.25 * mix if reach > 1e-6 else mix
+                    q, angle = _swirl(progress, tail)
+                    r = 1.0 - _peel(q)
                     c, s = cos(angle), sin(angle)
-                    rows[i] = (1.0 - t) * (x * c + dy * aspect * s) + width * (rows[i] - x)
-                    rows[i + 1] = cy + (1.0 - t) * (dy * c - x / aspect * s) + width * (rows[i + 1] - y)
+                    rows[i] = r * (x * c + dy * aspect * s) + width * (rows[i] - x)
+                    rows[i + 1] = ly + (st.cy - ly) * r + r * (dy * c - x / aspect * s) + width * (rows[i + 1] - y)
                     rows[i + 2] *= light * (1.0 - 0.35 * release * tail)
                     if rows[i + 10] < 0.0:
                         rows[i + 6] *= width
