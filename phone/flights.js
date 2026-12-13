@@ -761,14 +761,14 @@ const RookFlights = (() => {
         k = 1 - p;
         const release = smooth(p / 0.6), light = smooth(k / 0.59);
         const aspect = ORRERY.rx * b.spread / (ORRERY.ry * (0.6 + 0.4 * b.spread ** 2));
-        const dy = y - ORRERY.cy, width = k * (1 - 0.78 * release);
+        const dy = y - ORRERY.cy, width = k * (1 - 0.60 * release);
         for (let j = from; j < n; j++) {
-          const i = j * 6, tail = (((j - from) * 0.618033989) % 1) ** 2;
+          const i = j * 6, tail = (((j - from) * 0.618033989) % 1) ** 1.5;
           const t = p - 1.65 * p * p * k * tail, angle = 5.8 * max(0, t - 0.14) ** 2;
           const c = cos(angle), s = sin(angle);
           rows[i] = (1 - t) * (x * c + dy * aspect * s) + width * (rows[i] - x);
           rows[i + 1] = LOOP_Y + k * ORRERY.cy + (1 - t) * (dy * c - x / aspect * s) + width * (rows[i + 1] - LOOP_Y - y);
-          rows[i + 2] *= light * (1 - 0.55 * release * tail);
+          rows[i + 2] *= light * (1 - 0.35 * release * tail);
           if (hues[j] < -16) {
             hues[j] = Math.trunc(hues[j]) + (hues[j] % 1) * width;
             rows[i + 2] *= 1 - smooth(p / 0.32);
@@ -915,7 +915,8 @@ const RookFlights = (() => {
         }
         const seats = fl.returnSeats;
         let arc = 0;
-        const glow = 0.42 * gather * fl.traceA;
+        const rim = 1 - smooth((progress - 0.15) / 0.40);
+        const glow = 0.55 * gather * fl.traceA;
         const rx = ORRERY.rx * fl.spread, ry = ORRERY.ry * (0.6 + 0.4 * fl.spread ** 2);
         for (let j = 0; j < TRACE; j++) {
           if (!seats.length) {
@@ -926,13 +927,16 @@ const RookFlights = (() => {
           while (arc < seats.length && seats[arc] < a) arc++;
           const end = arc < seats.length ? seats[arc] : seats[0] + TAU;
           const start = arc ? seats[arc - 1] : seats[seats.length - 1] - TAU;
-          const lag = (end - a) / (end - start), u = peel(progress, lag);
+          // Only the dust just behind the planet peels away. Spread the rest across the vacated rim.
+          const span = end - start, sweep = min(TAU / 5, 0.65 * span);
+          const lag = min(1, (end - a) / sweep), u = peel(progress, lag);
           const t = u - 1.65 * u * u * (1 - u) * lag;
-          let th = fl.phase + a + (end - a) * gather;
+          let th = fl.phase + a + min(end - a, (a - start) * sweep / (span - sweep)) * gather;
           th += ORRERY.warp * sin(2 * th) + 5.8 * max(0, t - 0.14) ** 2;
           rows[j * 6] = rx * sin(th) * (1 - t);
           rows[j * 6 + 1] = LOOP_Y + (ORRERY.cy + ry * cos(th)) * (1 - t);
-          rows[j * 6 + 2] = (rows[j * 6 + 2] + glow) * smooth((1 - t) / 0.59);
+          const trail = glow * smooth((1 - lag) / 0.35);
+          rows[j * 6 + 2] = ((rows[j * 6 + 2] + 0.12 * glow) * rim + trail) * smooth((1 - t) / 0.59);
         }
       }
       if (fl.give < 1) for (let j = 0; j < n; j++) rows[j * 6 + 2] *= fl.give;

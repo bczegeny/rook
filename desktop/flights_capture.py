@@ -1268,6 +1268,12 @@ def check_orrery_spiral():
         if step == 35:
             assert min(radii_now) < 0.85 and max(radii_now) > 0.999 and min(rim[2::11]) > 0, "lit tails feed the beams"
             assert sum(r < 0.9 <= radii_now[i - 1] for i, r in enumerate(radii_now)) == 1, "one planet, one inward arc"
+        if step in (35, 45):
+            angles = sorted(math.atan2(x / rx, (y - st.cy) / ry)
+                            for x, y, v, r in zip(rim[::11], rim[1::11], rim[2::11], radii_now)
+                            if r > 0.99 and v > 0.01)
+            assert len(angles) > 8 and max((a - angles[i - 1]) % fm.TAU for i, a in enumerate(angles)) < fm.TAU / 8, (
+                step, "the lit rim still surrounds the loop as one planet draws its trail")
         if step == 100:
             assert not any(rim[::11] + rim[1::11] + rim[2::11]), "the ring ends at the loop"
         rows = rows[:probe.trace_slot * 11]

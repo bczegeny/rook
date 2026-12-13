@@ -42,6 +42,8 @@
     ],
     "presence": [
       "desktop/overlay.py",
+      "desktop/panel_feed.py",
+      "desktop/panel_prs.py",
       "desktop/devs_pack.py",
       "desktop/icons_wow2.py",
       "desktop/icons_system2.py",

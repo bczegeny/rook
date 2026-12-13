@@ -156,6 +156,7 @@ import urllib.parse
 from array import array
 from bisect import bisect_right
 from collections import OrderedDict
+from functools import lru_cache
 from ctypes import CDLL
 
 # gtk4-layer-shell must load before libwayland-client, or layer-shell setup fails.
@@ -178,6 +179,8 @@ gi.require_version("PangoCairo", "1.0")
 import cairo
 import devs_pack  # Data-driven Devs theme pack manifest and 3D form registry.
 import icons_wow2  # The icons' shared evaluator: where an icon's grains wait before they leave (Scene.form_start).
+import panel_feed
+import panel_prs  # The Panel's pull requests and their checks, polled only while it is open.
 import pack_player  # Switchable theme pack loader and flipbook atlas player (FORMAT.md).
 import constellation  # A diagram the model writes as one line, drawn by the presence's own grains.
 import desk  # The companion_screen monitor match, shared with relay.py.
@@ -2912,14 +2915,15 @@ def _hypr_socket(request, raw=False):
         return None
 
 
-NO_ANIM_RULE = ('/eval hl.layer_rule({ name = "rook-overlay-no-anim", match = { namespace = "^rook-overlay$" }, '
-                'no_anim = true })')
+NO_ANIM_RULE = ('/eval hl.layer_rule({ name = "rook-overlay-no-anim", '
+                'match = { namespace = "^(rook-overlay|rook-rail)$" }, no_anim = true })')
 
 
 def _no_layer_anim(why):
-    """Hyprland must not animate Rook's layer when it resizes: a send's narrow slid Rook in from the side. A runtime
-    layer rule for the rook-overlay namespace only, in Hyprland's Lua (0.56 takes no keyword for it). A config reload
-    drops it, so it is set again then. Skipped without Hyprland; a failure is one log line, and Rook goes on."""
+    """Hyprland must not animate Rook's layers: a send's narrow slid Rook in from the side, and the panel's own fade
+    (Overlay._rail_fade) must not fight Hyprland's. A runtime layer rule for the rook-overlay and rook-rail namespaces
+    only, in Hyprland's Lua (0.56 takes no keyword for it). A config reload drops it, so it is set again then. Skipped
+    without Hyprland; a failure is one log line, and Rook goes on."""
     if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return False
     answer = _hypr_socket(NO_ANIM_RULE, raw=True)
@@ -3112,6 +3116,59 @@ def _term_css():
     .rook-term .chip {{ border: 1px solid rgba({amber}, 0.45); border-radius: 4px; padding: 2px; }}
     .rook-term .compose flowboxchild {{ padding: 0; }}
     """
+
+
+def _rail_css():
+    """GTK styles for the right-edge Panel. Keep the same dark stage behind the transparent swarm."""
+    tones = "\n".join(f".rail-dot.{name} {{ color: {colour}; }}" for name, colour in RAIL_TONES.items())
+    return """
+    window.rook-rail, .rail { background: #0f1012; color: #f6f4f1; }
+    .rail { border-left: 1px solid #292a30; }
+    .rail label, .rail button, .rail entry { font-family: "Adwaita Sans", sans-serif; }
+    .rail button { background: none; border: none; box-shadow: none; min-width: 0; min-height: 0;
+                   padding: 0; border-radius: 9px; color: #adaeb6; }
+    .rail button:hover { background-color: #222328; color: #ffe9b4; }
+    .rail button:active { background-color: #343136; }
+    .rail button:focus-visible { outline: 1px solid #ffe9b4; }
+    .rail-hero { background-image: linear-gradient(to bottom, #0b0c0f, #0f1012); }
+    .rail-status { margin-left: 20px; color: #ffe9b4; font-size: 13px; font-weight: 600; }
+    .rail button.rail-switch { margin: 8px 10px; padding: 7px 10px; font-size: 13px; font-weight: 500; }
+    .rail-feed { padding: 0 10px 14px; }
+    .rail-head { color: #f6f4f1; font-size: 16px; font-weight: 700; letter-spacing: -0.2px; }
+    .rail-heading { margin: 17px 10px 7px; }
+    .rail-line { background: #2b2c31; min-height: 1px; margin: 12px 10px 0; }
+    .rail-needs { margin: 4px 6px; padding: 0 5px 6px; border: 1px solid #504230;
+                  border-radius: 14px; background-color: #231f19; }
+    .rail-needs .rail-heading { margin: 12px 10px 1px; }
+    .rail-needs .rail-head, .rail-action { color: #ffe9b4; font-size: 14px; font-weight: 600; }
+    .rail-needs .rail-sub { color: #c4baaa; }
+    .rail .rail-row { padding: 11px 10px; }
+    .rail-dot { color: #d9a54f; margin-top: 3px; }
+    .rail-dot.ask { color: #ffe9b4; }
+    .rail-name { color: #f6f4f1; font-size: 14.5px; font-weight: 600; }
+    .rail-answer { color: #dedde1; font-size: 14.5px; }
+    .rail-meta, .rail-sub, .rail-quiet { color: #adaeb6; font-size: 12.5px; font-feature-settings: "tnum"; }
+    .rail-quiet { margin: 5px 10px 8px; }
+    .rail button.rail-small { padding: 4px 6px; font-size: 13px; }
+    .rail button.rail-action { color: #ffe9b4; }
+    .rail-assets { margin: 5px 6px 0; }
+    .rail button.rail-asset { padding: 4px; }
+    .rail-asset .rail-name { font-size: 13px; }
+    .rail-thumb { border-radius: 9px; background-color: #20252e; color: #ffe9b4; }
+    .rail-foot { padding: 16px; border-top: 1px solid #2b2c31; }
+    .rail-compose { background: #1a1b20; padding: 10px; border-radius: 15px; border: 1px solid #3e3f46; }
+    .rail-compose:focus-within { border-color: #c9a56d; }
+    .rail-compose entry { background: none; border: none; box-shadow: none; padding: 0 5px; color: #f6f4f1;
+                          font-size: 15px; min-width: 0; }
+    .rail-compose entry:focus-visible { outline: 1px solid #c9a56d; outline-offset: 10px; }
+    .rail-compose entry placeholder { color: #bdbdc6; }
+    .rail button.rail-send { min-height: 36px; min-width: 36px; background: #ffe9b4; color: #312718; border-radius: 11px; }
+    .rail button.rail-send:hover { background: #fff3d7; }
+    .rail button.rail-send:active { background: #d9b375; }
+    .rail scrollbar { background: transparent; border: none; }
+    .rail scrollbar slider { background-color: #67646a; min-width: 3px; border-radius: 2px; }
+    .rail undershoot, .rail overshoot { background: none; }
+    """ + tones
 
 
 class _TermView(Gtk.TextView):
@@ -5281,11 +5338,11 @@ class FlightsState:
     Views: hover opens the full view (the OVERLAY stage, with names) while the pointer is on the resting loop, or the
     answer panel is open at rest on the desktop, and closes it VIEW_HOVER_GRACE s after both end; always keeps the
     model's relaxed ALWAYS stage out, and a hover folds it into the loop and opens the full view from there; the
-    companion stage shows its COMPANION stage always, with the landed lines. Flights show only while the loop rests (or
+    companion stage shows its COMPANION stage always, with the landed lines. The Panel keeps its orrery open. Elsewhere flights show only while the loop rests (or
     a send fan gives one its birth), and ease out and in around everything else. Hidden, they cost nothing per frame:
     events still apply, at once and unseen. No GTK: the overlay, the captures and the checks drive it the same way."""
 
-    def __init__(self, view="hover", staged=False):
+    def __init__(self, view="hover", staged=False, rail_half=None):
         self.view = view
         self.flock = None  # The Familiars of the stage in use: made on first use, and again when the stage changes.
         self.staged = staged  # On the companion stage.
@@ -5308,6 +5365,7 @@ class FlightsState:
         self.fan_k = 0.0  # How far a send on the main overlay holds the view (its names give way to the fan's).
         self._geometry = {}
         self._widths = {}  # Ink widths for the model's measures (see width).
+        self.rail_half = rail_half  # Half the docked rail's width when Rook lives in the rail; None on the desktop.
 
     # ---- the model ----
     def _ride(self, scene, now, dt, fan):
@@ -5315,7 +5373,8 @@ class FlightsState:
         they move at once. Shown, the orbit's centre rides the grains' own spring (Scene._move), at their mean pull: when
         the turn ends it rises with the loop's grains from their mean start, and folds into the loop as they go home."""
         goal = scene.dispatch_y_offset() if fan else scene.rest_y_offset()
-        if self.staged or self.y_anchor is None or not self.visible():  # The companion stage: always about its loop.
+        if self.staged or self.rail_half is not None or self.y_anchor is None or not self.visible():
+            # The companion stage and the Panel: always about the loop (docked, the working centre is the loop's).
             self.y_anchor, self.y_vel = goal, 0.0
             return
         if not fan and (scene.form != "loop" or now - scene.form_at < 0.15 * scene.delay_scale):
@@ -5328,12 +5387,14 @@ class FlightsState:
 
     def _stage(self, hovered, away=False):
         """The stage to show: the companion's; on the main overlay the orrery round a send's presence away from the top
-        (away), else the crescent while hovered or sending, or the always view's ring seats."""
+        (away), else the crescent while hovered or sending, or the always view's ring seats. Docked in the Panel: its
+        own orrery, at rest, hovered and sending alike, fitted to the rail."""
         if self.staged:
             return familiars.COMPANION
-        if away:
-            return familiars.ORRERY
-        return familiars.ALWAYS if self.view == "always" and not hovered else familiars.CRESCENT
+        if self.rail_half:
+            return familiars.PANEL.fitted(self.rail_half)
+        return familiars.ORRERY if away else (
+            familiars.ALWAYS if self.view == "always" and not hovered else familiars.CRESCENT)
 
     def _flock(self, stage=None):
         if self.flock is None:
@@ -5505,7 +5566,7 @@ class FlightsState:
         """A send fan holds the flights, so a flight may be born from its strand: only when flights can draw, on the
         companion stage where it shows at the resting loop's height, and on the main overlay always, its orbit coming
         round the presence. Not while the orrery spirals in after its fan (Scene._infold): the fan has ended."""
-        return (not scene.dark and scene.view is None and scene.spring_gl and not scene.flights_panel
+        return (scene._flights_can_draw()
                 and scene.dispatch_active(now) and (scene.dispatch.active(now) or scene._banging(now)) and (
                     not scene.flights_staged or abs(scene.dispatch_y_offset() - scene.rest_y_offset()) < 1.0))
 
@@ -5590,16 +5651,17 @@ class FlightsState:
         away = fan and self._away(scene)  # whole where it has the room.
         want = self._stage(hovered or fan, away)
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
-        out = (staged or hovered or fan or (self.view == "always" and scene.game_origin is None)
+        docked = self.rail_half is not None and scene.game_origin is None  # The Panel shows its orrery always.
+        out = (staged or hovered or fan or docked or (self.view == "always" and scene.game_origin is None)
                ) and want is self.flock.stage
         # Only the GL dust frame draws flights: while Cairo draws the swarm (no GL, a flipbook pack, the reading surface,
         # a flight home after a drag) they ease out and then cost nothing.
         resting = scene.home and scene.form == "loop" and not scene.dispatch_active(now)
-        # On the companion stage the orbit stays through Rook's turn as it is: only the centre changes, so the planets
-        # never blink with a state, but gives way to a diagram or a card's frame. Elsewhere flights give way to every
-        # form but the resting loop and a send fan.
-        give = not scene.dark and scene.view is None and scene.spring_gl and not scene.flights_panel and (
-            (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
+        # On the companion stage and in the Panel the orbit stays through Rook's turn as it is: only the centre changes,
+        # so the planets never blink with a state, but gives way to a diagram or a card's frame. Elsewhere flights give
+        # way to every form but the resting loop and a send fan.
+        give = scene._flights_can_draw() and (
+            ((self.staged or docked) and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
             or scene._infold())  # The orrery spirals in after its send, not faded in place.
         if not self.flock.bodies and not (self.staged and self.flock.landed):
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
@@ -5896,6 +5958,7 @@ class Scene:
         self.flights_hidden = False  # The overlay is hiding (dark, or a game without the game mode): set by the window.
         self.flights_panel = False  # The answer panel is open or opening, which flights give way to: set by the window.
         self.flights_card = False  # The answer panel is open at rest on the desktop: it holds the hover view open.
+        self.rail_half = None  # Half the docked rail's width while docked, passed to FlightsState when lazily created.
         # The media viewer's act, while it shows (see Portal), and how far its look has taken over the swarm's.
         self.view = None
         self.view_mix = 0.0
@@ -5950,6 +6013,11 @@ class Scene:
         self.companion_home = None  # The panel scene's presence: its centre from the scene's own centre, and its size.
         self.activity_detail = ""  # What the running tool works on, a file name or a command, from rook.py.
         self.retrying = False  # True while the harness reports an active HTTP 503 capacity retry.
+
+    def _flights_can_draw(self):
+        """Desktop sends keep their orbit through the open answer card, including while docked in the Panel."""
+        desktop_send = self.dispatch is not None and not self.flights_staged and self.game_origin is None
+        return not self.dark and self.view is None and self.spring_gl and (not self.flights_panel or desktop_send)
 
     def dispatch_active(self, now=None):
         """True while a multi-thread dispatch fan is animating in the active thinking turn, or tearing down after it;
@@ -6614,8 +6682,7 @@ class Scene:
                             ds.burst_fire = self.genesis_fire if spent else ds.t0 + ds.rows[0]["begin"]
                             if not spent:
                                 self.genesis_fire = ds.burst_fire
-                        if (not self.dark and self.flights_view != "off" and not self.flights_faulted and self.spring_gl
-                                and self.view is None and not self.flights_panel):
+                        if self.flights_view != "off" and not self.flights_faulted and self._flights_can_draw():
                             ds.orrery = True  # The orrery alone shows the send: births and comets, never a fan row.
                             # A launch (no thread yet), or a send that wakes a thread with no planet in flight (see
                             # _send_new), shows as its planet's birth alone: no strand, head, name or mark of its own.
@@ -6648,7 +6715,7 @@ class Scene:
         if (isinstance(msg.get("flights"), list) and self.flights_view != "off" and not self.flights_faulted
                 and (msg["flights"] or self.flights)):
             if self.flights is None:  # Made only once a thread is in flight: until then flights cost nothing.
-                self.flights = FlightsState(self.flights_view, self.flights_staged)
+                self.flights = FlightsState(self.flights_view, self.flights_staged, self.rail_half)
             try:  # A fault turns flights off; the rest of this message still applies.
                 self.flights.apply(msg["flights"], now, self)
             except Exception as error:
@@ -8511,7 +8578,7 @@ class Scene:
             sprite, sw, sh = self._label_sprite(cr, "READ MORE")
             bx, by, bw, bh = self.caption_box
             # Under the lines; on the companion stage's foot line (centred there), beside the line's end.
-            beside = CAPTION_COLUMN is not None and not want
+            beside = CAPTION_LEFT and not want
             mx, my = (bx + bw + READ_MORE_GAP, by + bh / 2) if beside else (bx + bw / 2, by + bh + READ_MORE_GAP)
             if PALETTE["label_plate"]:
                 ix, iy, iw, ih = self._label_ink(cr, "READ MORE")
@@ -12222,6 +12289,151 @@ class _MainArea(Gtk.DrawingArea):
             Gtk.DrawingArea.do_snapshot(self, snapshot)
 
 
+# The rail, which the owner calls the Panel: a black column on the right edge of the monitor that Rook moves into
+# (relay.py panel; the floating mode is the Overlay). It reserves its width with a layer-shell exclusive zone, so
+# Hyprland moves the tiled windows aside on every workspace. Rook's own window stays on the overlay layer above it, so
+# the presence, its dust and its captions draw in the rail's top.
+RAIL_WIDTH = 360  # The rail's width in logical px, unless relay.py panel open --width N asks for another.
+RAIL_MIN, RAIL_MAX, RAIL_SHARE = 280, 480, 0.30  # Its narrowest and widest, and never wider than this share of the monitor.
+RAIL_HERO = 250  # The pinned orbit above the scrolling feed.
+RAIL_TOP = 18  # Docked, Rook's window sits this far below the rail's top.
+RAIL_LIFT = 30  # Docked, the working forms start this far below the window's top, and the loop rests at their centre.
+RAIL_IN, RAIL_OUT = 0.8, 0.7  # Seconds of the glide into the rail, and back home.
+# The glide runs on a shallow arc: it dips RAIL_ARC of the distance across below the straight line, at most RAIL_ARC_MAX
+# px. The grains feel the window's motion as a spring in the world would (its acceleration, and RAIL_DRAG of its
+# speed), held under RAIL_PUSH, so they stream behind it as a wake and whip ahead as it lands (see _rail_glide_at).
+RAIL_ARC, RAIL_ARC_MAX = 0.06, 140
+RAIL_DRAG, RAIL_PUSH = 10.0, 9000.0
+RAIL_FEED_SECONDS = 3  # How often the open rail reads its lists again.
+RAIL_DEMOS = ("live", "rest", "listen", "think", "speak", "orrery")
+RAIL_SOCKET = desk.LazyPath(lambda: os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-rail.sock"))
+RAIL_STATE = desk.LazyPath(lambda: os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "rook"))
+RAIL_SAYS = {"ready": "resting", "result": "resting", "hidden": "resting", "listening": "listening",
+             "transcribing": "listening", "thinking": "thinking", "permission": "waiting on you",
+             "speaking": "speaking", "error": "something went wrong"}
+# Stand-in threads for the orrery preview. They live only in the preview's own scene.
+RAIL_DEMO_FLIGHTS = [{"id": f"rail-demo/{k}", "name": name, "agent": "codex", "model": None, "state": state,
+                      "since": 0, "children": []}
+                     for k, (name, state) in enumerate((("Dark theme", "working"), ("Phone app", "working"),
+                                                        ("Release checks", "asking"), ("Docs", "working")))]
+RAIL_DEMO_LINE = "This is how I sound from my new home on the right edge."
+# The Panel's status colours, quiet inside its obsidian and warm gold: a dot's and a pull request's tags. pass is a
+# muted sage, run warm amber, fail a muted coral, merged soft lavender, draft graphite, flash (just merged) bright gold,
+# open the plain amber of a dot. Something waiting on the owner takes the link gold (.rail-dot.ask).
+RAIL_TONES = {"pass": "#89d9b1", "run": "#e3b25e", "fail": "#ffa38e", "merged": "#ab9fd4", "draft": "#adaeb6",
+              "flash": "#f6d58c", "open": "#d9a54f"}
+# What the pull requests say when there are none, by the poller's status (panel_prs.PullRequestPoller).
+RAIL_PR_QUIET = {"idle": "reading pull requests", "missing_gh": "GitHub CLI not installed",
+                 "unauthenticated": "GitHub CLI not signed in", "error": "GitHub did not answer",
+                 "partial": "Some pull requests could not be verified."}
+
+
+def _rail_width(want, mon_w):
+    """The rail's width: want, or RAIL_WIDTH, kept within RAIL_MIN..RAIL_MAX and never over RAIL_SHARE of mon_w."""
+    try:
+        width = RAIL_WIDTH if want is None else int(want)
+    except (TypeError, ValueError, OverflowError):
+        width = RAIL_WIDTH
+    width = max(RAIL_MIN, min(RAIL_MAX, width))
+    return min(width, int(mon_w * RAIL_SHARE)) if mon_w else width
+
+
+def _rail_left(mon_w, rail_w, win_w=WIDTH):
+    """Rook's left margin while docked: the presence at the centre of a rail rail_w wide on the right of mon_w.
+    ponytail: assumes no other exclusive bar on the right edge; read hyprctl layers if one ever sits there."""
+    return round(mon_w - rail_w / 2 - win_w / 2)
+
+
+def _rail_path(start, end, p):
+    """The glide's place at progress p (0..1): eased in and out (smootherstep, still at both ends) on a shallow arc that
+    dips below the straight line from start to end."""
+    p = min(1.0, max(0.0, p))
+    e = p * p * p * (p * (6 * p - 15) + 10)
+    dip = min(RAIL_ARC_MAX, RAIL_ARC * abs(end[0] - start[0])) * math.sin(math.pi * e)
+    return start[0] + (end[0] - start[0]) * e, start[1] + (end[1] - start[1]) * e + dip
+
+
+def _rail_glide_at(start, end, t0, now, seconds):
+    """Where a glide from start to end stands at now (see _rail_path), whether it has arrived, and the stream's push
+    on the grains, in px/s^2: against the window's acceleration and RAIL_DRAG of its speed, held under RAIL_PUSH."""
+    p = (now - t0) / seconds if seconds > 0 else 1.0
+    if p >= 1.0:
+        return tuple(round(v) for v in end), True, (0.0, 0.0)
+    h = 1 / 120  # Seconds either side for the window's speed and acceleration.
+    (x0, y0), (x1, y1), (x2, y2) = (_rail_path(start, end, p + j * h / seconds) for j in (-1, 0, 1))
+    px = -((x2 - 2 * x1 + x0) / (h * h) + RAIL_DRAG * (x2 - x0) / (2 * h))
+    py = -((y2 - 2 * y1 + y0) / (h * h) + RAIL_DRAG * (y2 - y0) / (2 * h))
+    k = min(1.0, RAIL_PUSH / m) if (m := math.hypot(px, py)) > 0 else 0.0
+    return (round(x1), round(y1)), False, (px * k, py * k)
+
+
+def _rail_link(value):
+    return bool(panel_feed._link(value))
+
+
+def _rail_branch(area, cr, w, h, tone):
+    """The pull-request fork. Colour echoes the check state, including a pending or failed run."""
+    colour = Gdk.RGBA()
+    colour.parse(RAIL_TONES[tone])
+    cr.set_source_rgb(colour.red, colour.green, colour.blue)
+    cr.set_line_width(1.6)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    for x, y in ((3, 4), (3, 16), (15, 16)):
+        cr.arc(x, y, 2, 0, math.tau)
+        cr.stroke()
+    cr.move_to(3, 6)
+    cr.line_to(3, 14)
+    cr.move_to(15, 14)
+    cr.line_to(15, 8)
+    cr.curve_to(15, 5, 14, 4, 11, 4)
+    cr.line_to(8, 4)
+    cr.move_to(10, 2)
+    cr.line_to(8, 4)
+    cr.line_to(10, 6)
+    cr.stroke()
+
+
+def _rail_planet(area, cr, w, h, flight):
+    """A stationary miniature of the thread's own shell and rings, painted only with the row."""
+    tid = flight["id"]
+    sp = familiars.planet_spec(tid)
+    grains = familiars.build_planet(tid, 160, 28.0)
+    family = familiars.family_of(flight.get("agent"), flight.get("model"))
+    body = types.SimpleNamespace(spec=sp, phase=sp.phase)
+    pts = familiars._planet_shape(grains, familiars.Body.mats(body), 0, 0, 10 if sp.ring_r else 13, 1, 1, 1)
+    hue = _name_tint(family) or (1.0, 0.83, 0.52)
+    cr.translate(w / 2, h / 2)
+    for i in range(0, len(pts), 11):
+        x, y, light = pts[i:i + 3]
+        if light > 0:
+            cr.set_source_rgba(*hue[:3], min(1, 0.3 + light))
+            cr.arc(x, y, 0.55 + 0.47 * pts[i + 6], 0, math.tau)
+            cr.fill()
+
+
+@lru_cache(maxsize=24)
+def _rail_thumbnail(path, video, mtime):
+    """Decode only the thumbnail, away from GTK. A missing decoder leaves the file's icon."""
+    try:
+        if not video:
+            return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 280, 160, True)
+        poster = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+                                 "-threads", "1", "-i", path, "-frames:v", "1", "-an", "-vf",
+                                 "scale=280:160:force_original_aspect_ratio=decrease", "-f", "image2pipe",
+                                 "-vcodec", "png", "-"], capture_output=True, timeout=3, check=True)
+        stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(poster.stdout))
+        return GdkPixbuf.Pixbuf.new_from_stream(stream, None)
+    except (GLib.Error, OSError, subprocess.SubprocessError):
+        return None
+
+
+def _rail_span(text, tone):
+    """Text in one of RAIL_TONES as Pango markup, escaped."""
+    return f'<span foreground="{RAIL_TONES[tone]}">{GLib.markup_escape_text(text)}</span>'
+
+
 class Overlay(Gtk.Application):
     replay_on = False  # The debug_replay setting: a left click on the resting loop goes to Rook while it is on.
 
@@ -12331,6 +12543,19 @@ class Overlay(Gtk.Application):
         self._media_job, self._media_loaded = 0, None
         self._media_ended_at = None
         self._viewer_region = None
+        # The rail (relay.py rail): its window, whether it is open and how wide, the glide in progress, the preview
+        # showing and the live scene it stands in for, its socket, and its timers.
+        self.rail_win, self.rail_open, self.rail_width = None, False, RAIL_WIDTH
+        self._rail_glide = self.rail_demo = self._rail_live = self._rail_sock = self._rail_monitor = None
+        self._rail_connector = None
+        self._rail_timer = self._rail_pulse = self._rail_beat = self._rail_watch = 0
+        self._rail_shown = None  # The lists the rail shows, so an unchanged read lays nothing out again.
+        self._rail_prs = None  # The Panel's PullRequestPoller: made when it first opens, running only while it is open.
+        # The panel's fade (from, to, start, seconds) and its timer; the monitor its layer is set on; when it last
+        # mapped; the scene the stream's push is on; glide/remap timer ids, wake hold time, and recent close-remaps.
+        self._rail_fading, self._rail_fade_id, self._rail_on, self._rail_mapped_at, self._rail_pushed = (
+            None, 0, None, 0.0, None)
+        self._rail_glide_id, self._rail_remap_id, self._rail_wake_until, self._rail_remaps = 0, 0, 0.0, []
 
     # ---- window ----
     def do_activate(self):
@@ -12358,6 +12583,7 @@ class Overlay(Gtk.Application):
             self._run_demo()
         else:
             GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP, self._on_stdin)
+            self._rail_serve()
         # Building every form up front (about 150 ms, most of it the send forms) keeps a first-time form from stalling
         # a frame.
         for name in [*SHAPES, *SPIN, "cloud", "sink", "rows", FORM_FOR_STATE["listening"], *devs_pack.SEND_FORMS]:
@@ -12511,6 +12737,8 @@ class Overlay(Gtk.Application):
         working heights. While the owner has Rook dragged aside, Rook first flies home and is placed when it lands.
         A move to another monitor is logged with why, so the journal shows every follow."""
         self._widen_to = None  # A wider window's margin, worked out from the old place, must not land after this.
+        if getattr(self, "_rail_glide", None) is not None:
+            return  # Rook glides into or out of the rail, and is placed when it lands.
         if self.scene.view is not None:
             # The viewer holds Rook where it is; it is placed again once the swarm is home.
             return
@@ -12530,6 +12758,8 @@ class Overlay(Gtk.Application):
         monitor, left, top, lift, height, self.scene.rest_pad, game, self.bounds = placed
         pinned = self._pinned()
         in_game = in_game and not pinned  # The companion screen wins over the game window.
+        if (docked := self._rail_spot(monitor, pinned or in_game)) is not None:
+            monitor, left, top, lift, self.scene.rest_pad = docked  # The open rail is Rook's home.
         self._use_stage(CompanionStage(self.bounds[2:]) if pinned and self.bounds else None)
         old = self.monitor.get_connector() if self.monitor is not None else None
         new = monitor.get_connector() if monitor is not None else None
@@ -12582,6 +12812,757 @@ class Overlay(Gtk.Application):
         if DUST_SURFACE and self._surface is None and self.win.get_mapped():
             GLib.idle_add(self._surface_up, why)  # After a failure, each placement tries the surface again.
 
+    # ---- the rail ----
+    def _rail_pinned(self):
+        """The rail monitor's connector name while Rook is docked there (not in a game or on a companion screen)."""
+        if (getattr(self, "rail_open", False) and not getattr(self, "in_game", False)
+                and getattr(self, "companion_stage", None) is None):
+            return getattr(self, "_rail_connector", None)
+        return None
+
+    def _rail_live_monitor(self):
+        """The rail's live Gdk.Monitor, rebinding by connector after sleep or wake, or None when it is gone."""
+        mon = getattr(self, "_rail_monitor", None)
+        if mon is not None and (not hasattr(mon, "is_valid") or mon.is_valid()):
+            return mon
+        connector = getattr(self, "_rail_connector", None)
+        display = self.win.get_display() if getattr(self, "win", None) is not None else None
+        if connector and display is not None:
+            for item in display.get_monitors():
+                if (not hasattr(item, "is_valid") or item.is_valid()) and item.get_connector() == connector:
+                    self._rail_monitor = item
+                    return item
+        self._rail_monitor = None
+        return None
+
+    def _rail_sync_layout(self):
+        """Fit captions, permission cards and flights inside the docked rail, or restore normal desktop bounds."""
+        global CAPTION_COLUMN
+        docked = getattr(self, "rail_open", False) and getattr(self, "companion_stage", None) is None
+        if getattr(self, "companion_stage", None) is None:
+            column = max(200, self.rail_width - 36) if docked else None
+            if column != CAPTION_COLUMN:
+                CAPTION_COLUMN = column
+                for scene in (getattr(self, "scene", None), getattr(self, "_rail_live", None)):
+                    if scene is not None:
+                        scene.refont()
+        if (card := getattr(self, "card", None)) is not None:
+            shift = max(0, round(CARD_W / 2 - self.rail_width / 2 + 12)) if docked else 0
+            card.set_margin_end(12 + 2 * shift)
+        half = self.rail_width / 2.0 if docked else None
+        for scene in (getattr(self, "scene", None), getattr(self, "_rail_live", None)):
+            if scene is not None:
+                scene.rail_half = half
+                if scene.flights is not None:
+                    scene.flights.rail_half = half
+
+    def _rail_spot(self, monitor, elsewhere=False):
+        """Docked: Rook's (monitor, left, top, lift, rest pad), its presence at the centre of the open rail's top, on
+        the rail's monitor. None while the rail is closed, or while Rook lives elsewhere (the companion screen or the
+        game)."""
+        if not getattr(self, "rail_open", False) or elsewhere:
+            return None
+        monitor = self._rail_live_monitor()
+        if monitor is None:
+            return None
+        return (monitor, _rail_left(monitor.get_geometry().width, self.rail_width), RAIL_TOP, RAIL_LIFT,
+                RAIL_LIFT + ORB // 2)
+
+    def _open_rail(self, width=None):
+        """Open the rail on Rook's monitor, width px wide (see _rail_width), and glide Rook into its top. False when
+        Hyprland lists no monitor for it."""
+        monitor = self.monitor or _placement(self.win.get_display())[0]
+        if monitor is None:
+            return False
+        self.rail_width, self._rail_monitor = _rail_width(width, monitor.get_geometry().width), monitor
+        self._rail_connector = monitor.get_connector()
+        self._rail_cancel_remap()
+        self._rail_remaps = []
+        if self.rail_win is None:
+            self._build_rail()
+        if self._rail_on is not monitor:  # gtk4-layer-shell remaps a mapped window it moves: only on a new monitor.
+            self.rail_win.set_visible(False)
+            LayerShell.set_monitor(self.rail_win, monitor)
+            self._rail_on = monitor
+        self._rail_size()
+        if not self.rail_win.get_visible():
+            self.rail_win.set_opacity(0.0)  # It unfolds as Rook's stream arrives (see _rail_fade).
+        self.rail_win.set_visible(True)
+        self.rail_open = True
+        self._rail_sync_layout()
+        self._rail_fade(1.0, RAIL_IN * 0.6, RAIL_IN * 0.35)
+        if getattr(self, "_rail_prs", None) is None:  # Its worker calls back off the main thread: GTK hears it idle.
+            self._rail_prs = panel_prs.PullRequestPoller(
+                os.fspath(RAIL_STATE), on_update=lambda: GLib.idle_add(self._rail_prs_updated))
+        self._rail_prs.start()
+        self._rail_shown = None
+        self._rail_read()
+        self._rail_refresh()
+        self._rail_status_line()
+        if not self._rail_timer:
+            self._rail_timer = GLib.timeout_add_seconds(1, self._rail_tick)
+        self._rail_move(self._rail_spot(monitor, self.companion_stage is not None or self.in_game), RAIL_IN)
+        return True
+
+    def _close_rail(self):
+        """Give the rail's room back to the tiled windows, hide it, end any preview, and glide Rook home."""
+        if not self.rail_open:
+            return
+        self._rail_preview("live")
+        self._rail_cancel_remap()
+        self.rail_open, self._rail_monitor, self._rail_connector = False, None, None
+        if getattr(self, "_rail_prs", None) is not None:
+            self._rail_prs.stop()  # No polling while the Panel is closed.
+        self._rail_sync_layout()
+        LayerShell.set_exclusive_zone(self.rail_win, 0)
+        self._rail_fade(0.0, RAIL_OUT * 0.6)  # Hidden once it has faded (see _rail_fade_step).
+        if self._rail_timer:
+            GLib.source_remove(self._rail_timer)
+            self._rail_timer = 0
+        placed = _placement(self.win.get_display(), self.wow and self.game_focused, self.companion_screen)
+        home = None if placed[1] is None else (placed[0], placed[1], placed[2], placed[3], placed[5])
+        self._rail_move(home, RAIL_OUT)
+
+    def _rail_move(self, spot, seconds):
+        """Glide Rook's window from where it is to spot, (monitor, left, top, lift, rest pad), on _rail_path's arc over
+        seconds with its grains streaming behind (_rail_push), then place it as usual. With no spot, no place yet, the
+        companion stage, or a hidden window, place it now."""
+        if spot is None or self.left is None or self.companion_stage is not None or not self.win.get_visible():
+            if getattr(self, "_rail_glide_id", 0):
+                GLib.source_remove(self._rail_glide_id)
+                self._rail_glide_id = 0
+            self._rail_glide, self._rail_wake_until = None, 0.0
+            self._rail_push((0.0, 0.0))
+            self._place("the rail opened" if self.rail_open else "the rail closed")
+            return
+        _, left, top, lift, self.scene.rest_pad = spot
+        if lift != self.scene.lift:  # The forms move to their new heights on their own springs as Rook glides.
+            self.scene.lift = lift
+            self.area.set_content_height(lift + ORB_H)
+        # Widen the drawing area to the column's full WIDTH (zero window resize or margin shift) so the stream wake
+        # never clips at ORB_W / 2 during the glide or its post-landing settle.
+        self.area.set_content_width(WIDTH)
+        now = time.monotonic()
+        self._rail_wake_until = now + seconds + 0.5
+        if not getattr(self, "_rail_glide_id", 0):
+            self._rail_glide_id = GLib.timeout_add(TICK_MS, self._rail_glide_step)
+        self._rail_glide = ((self.left, self.top), (left, top), now, seconds)
+
+    def _rail_glide_step(self):
+        if self._rail_glide is None:
+            self._rail_glide_id = 0
+            self._rail_push((0.0, 0.0))  # Cut short (see _replace): no push left on the grains.
+            return False
+        start, end, t0, seconds = self._rail_glide
+        now = time.monotonic()
+        (x, y), done, push = _rail_glide_at(start, end, t0, now, seconds)
+        self._move_window(x, y)
+        self._rail_push(push)
+        if not done:
+            return True
+        self._rail_glide, self._rail_glide_id, self.home_xy = None, 0, (x, y)
+        self._rail_wake_until = now + 0.5  # Hold WIDTH until the landing whip and trailing grains settle.
+        self._place("Rook glided into the rail" if self.rail_open else "Rook glided home from the rail")
+        return False
+
+    def _rail_push(self, push):
+        """The stream's push on the grains of the scene drawn now, and none left on a scene a preview swapped out. The
+        companion stage pushes its own, and the listening helix glides as one piece (see CompanionStage.step)."""
+        was, self._rail_pushed = getattr(self, "_rail_pushed", None), None
+        if was is not None:
+            was.push = (0.0, 0.0)
+        scene = getattr(self, "scene", None)
+        if push == (0.0, 0.0) or scene is None or getattr(self, "companion_stage", None) is not None or (
+                scene.state == "listening" or "helix" in (scene.form, scene.prev) or scene.helix_fade > 0.0):
+            return
+        scene.push, self._rail_pushed = push, scene
+
+    def _rail_size(self):
+        """The panel's width, its reserved room. Height 0 takes the monitor's full height from the anchors."""
+        self.rail_body.set_size_request(self.rail_width, -1)
+        self.rail_win.set_default_size(self.rail_width, 0)
+        LayerShell.set_exclusive_zone(self.rail_win, self.rail_width)  # Hyprland moves the tiled windows aside.
+
+    def _rail_fade(self, goal, seconds, wait=0.0):
+        """Fade the panel from where it stands to goal (0 or 1) over seconds, after wait, on the main loop. A new fade
+        takes over from where the last one stands, so a quick toggle reverses it."""
+        self._rail_fading = (self.rail_win.get_opacity(), goal, time.monotonic() + wait, seconds)
+        if not self._rail_fade_id:
+            self._rail_fade_id = GLib.timeout_add(TICK_MS, self._rail_fade_step)
+
+    def _rail_fade_step(self):
+        start, goal, t0, seconds = self._rail_fading
+        p = min(1.0, max(0.0, (time.monotonic() - t0) / seconds)) if seconds > 0 else 1.0
+        self.rail_win.set_opacity(start + (goal - start) * p * p * (3 - 2 * p))
+        if p < 1.0:
+            return True
+        self._rail_fade_id = 0
+        if goal == 0.0 and not self.rail_open:
+            self.rail_win.set_visible(False)
+        return False
+
+    def _rail_cancel_remap(self):
+        if getattr(self, "_rail_remap_id", 0):
+            GLib.source_remove(self._rail_remap_id)
+            self._rail_remap_id = 0
+
+    def _rail_remap(self, why):
+        """Give the open panel a new layer surface, on its live monitor, keeping its fade, and log why."""
+        self._rail_remap_id = 0
+        if not self.rail_open or self.rail_win is None:
+            return False
+        live = self._rail_live_monitor()
+        if live is None:
+            self._close_rail()
+            return False
+        self.rail_win.set_visible(False)
+        if self._rail_on is not live:
+            LayerShell.set_monitor(self.rail_win, live)
+            self._rail_on = live
+        self._rail_size()
+        self.rail_win.set_visible(True)
+        print(f"the panel mapped again on {live.get_connector()}: {why}", file=sys.stderr, flush=True)
+        return False
+
+    def _rail_closing(self, _win):
+        """Hyprland closed the panel's surface (respect_close): keep the window, and schedule one debounced remap while
+        open. Repeated closes in a short window cap out so _rail_tick's 3 s layer check handles persistent recovery."""
+        if self.rail_open and not getattr(self, "_rail_remap_id", 0):
+            now = time.monotonic()
+            remaps = [t for t in getattr(self, "_rail_remaps", ()) if now - t < 10.0]
+            self._rail_remaps = remaps
+            if len(remaps) < 3:
+                remaps.append(now)
+                self._rail_remap_id = GLib.timeout_add(300, self._rail_remap, "Hyprland closed its surface")
+        return True
+
+    def _rail_unmapped(self, _win):
+        if self.rail_open and self.rail_win.get_visible():
+            print("the panel lost its surface while open", file=sys.stderr, flush=True)
+
+    def _rail_preview(self, mode):
+        """Show a form in the rail (one of RAIL_DEMOS) in a scene of its own, so Rook's real scene, its turn and its
+        flights stay as they are. live puts the real scene back."""
+        now = time.monotonic()
+        if mode in (None, "live"):
+            if self._rail_live is not None:
+                self._spring_back()  # The preview's grains off the chip, so the real scene's own go up next.
+                self.scene, self._rail_live, self._home_was = self._rail_live, None, None
+            self.rail_demo = None
+            self._rail_status_line()
+            return
+        if self._rail_live is None:
+            self._spring_back()  # The real grains back from the chip before their scene steps aside.
+            live, preview = self.scene, Scene(now)
+            for name in ("lift", "rest_pad", "monitor_width", "spring_back", "game_origin", "game_scale", "rail_half"):
+                setattr(preview, name, getattr(live, name))
+            if live.pack_name != preview.pack_name:
+                preview.set_pack(live.pack_name, now)
+            self.scene, self._rail_live = preview, live
+            self._rail_sync_layout()
+        self.rail_demo = mode
+        flights = {"flights_view": "always", "flights": RAIL_DEMO_FLIGHTS} if mode == "orrery" else {"flights": []}
+        self.scene.handle({"state": {"rest": "ready", "listen": "listening", "think": "thinking", "speak": "speaking",
+                                     "orrery": "ready"}[mode], **flights}, now)
+        if mode in ("listen", "speak") and not self._rail_pulse:
+            self._rail_pulse = GLib.timeout_add(50, self._rail_pulse_step)
+        self._rail_status_line()
+
+    def _rail_pulse_step(self):
+        """A listen or speak preview's voice: a level that rises and falls, and the speak preview's line again once it
+        has gone."""
+        if self.rail_demo not in ("listen", "speak"):
+            self._rail_pulse = 0
+            return False
+        now = time.monotonic()
+        level = abs(math.sin(now * 6.3) * math.sin(now * 1.7))
+        msg = {"level": level * (0.12 if self.rail_demo == "listen" else 0.8)}
+        if self.rail_demo == "speak" and all(c.gone(now) for c in self.scene.captions):
+            msg.update(caption=RAIL_DEMO_LINE, seconds=3.5)
+        self.scene.handle(msg, now)
+        return True
+
+    def _rail_tick(self):
+        """Each second while the rail is open: its status line, and every RAIL_FEED_SECONDS its lists."""
+        if not self.rail_open:
+            self._rail_timer = 0
+            return False
+        self._rail_beat = (self._rail_beat + 1) % RAIL_FEED_SECONDS
+        self._rail_status_line()
+        if self._rail_beat == 0:
+            self._rail_refresh()
+            if self._off_screen(rail=True):
+                self._rail_remap("Hyprland showed no panel layer")
+        return True
+
+    def _rail_status_line(self):
+        """Leave the header clear at rest."""
+        if self.rail_win is None:
+            return
+        scene = self._rail_live or self.scene
+        if self.rail_demo:
+            self.rail_status.set_label(f"demo · {self.rail_demo}")
+            return
+        says = RAIL_SAYS.get(scene.state, scene.state)
+        self.rail_status.set_label("" if says == "resting" else says.capitalize())
+
+    def _rail_prs_updated(self):
+        """The pull request poller has new rows (an idle call on the main thread): lay the lists out again."""
+        if not getattr(self, "rail_open", False) or getattr(self, "quitting", False) or self.rail_win is None:
+            return False
+        self._rail_read()
+        return False
+
+    def _rail_refresh(self):
+        """Read the mailbox and media log off the frame clock. Only one read can be pending."""
+        if getattr(self, "_rail_reading", False):
+            return
+        self._rail_reading = True
+
+        def publish(data):
+            self._rail_reading = False
+            if data is not None and self.rail_open and not self.quitting:
+                self._rail_data = data
+                self._rail_read()
+            return False
+
+        def read():
+            try:
+                data = panel_feed.read(os.fspath(RAIL_STATE))
+            except Exception as error:
+                print(f"Panel kept its lists: {error}", file=sys.stderr, flush=True)
+                data = None
+            GLib.idle_add(publish, data)
+        threading.Thread(target=read, daemon=True).start()
+
+    def _rail_read(self):
+        """The pinned stage and editor stay mounted while only changed feed content is replaced."""
+        fl = (self._rail_live or self.scene).flights
+        flights = [f for f in fl.known.values() if f.get("state") != "landed"] if fl is not None else []
+        feed = self._rail_data
+        snap = self._rail_prs.snapshot()
+        prs = [pr for pr in snap["prs"] if pr.get("state") in ("open", "draft") or pr.get("just_merged")]
+        latest = self.answers[-1] if self.answers else ""
+        ages = [familiars._duration(time.time() - f["since"]) if f.get("since") else "" for f in flights]
+        shown = (feed, flights, ages, prs, snap["status"], latest, familiars.PLANET_HUES)
+        if self._rail_shown == shown:
+            return
+        box = self.rail_feed
+        while (child := box.get_first_child()) is not None:
+            box.remove(child)
+
+        def head(into, title, count=0, note=""):
+            row = Gtk.Box(spacing=9, css_classes=["rail-heading"])
+            row.append(Gtk.Label(label=title, xalign=0, css_classes=["rail-head"]))
+            if count:
+                row.append(Gtk.Label(label=str(count), css_classes=["rail-meta"]))
+            row.append(Gtk.Box(hexpand=True))
+            if note:
+                row.append(Gtk.Label(label=note, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-meta"]))
+            into.append(row)
+            return row
+
+        def rule():
+            box.append(Gtk.Separator(css_classes=["rail-line"]))
+
+        def quiet(text):
+            box.append(Gtk.Label(label=text, xalign=0, wrap=True, css_classes=["rail-quiet"]))
+
+        if feed["needs"]:
+            needs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-needs"])
+            bar = head(needs, "Needs you", len(feed["needs"]))
+            at = self._rail_pages(bar, feed["needs"], 1, "questions")
+            needs.append(self._rail_question(feed["needs"][at]))
+            box.append(needs)
+        kids = sum(len(f["children"]) for f in flights)
+        head(box, "In flight", len(flights), f"{kids} subagent{'s' if kids != 1 else ''}" if kids else "")
+        for flight, age in zip(flights, ages):
+            box.append(self._rail_flight(flight, age))
+        if not flights:
+            quiet("No active threads")
+        assets = feed["assets"]
+        if assets:
+            rule()
+            pending = sum(a["source"] in ("Queued", "Held") for a in assets)
+            bar = head(box, "For review" if pending else "Assets", len(assets))
+            self._rail_assets(box, bar, assets)
+        rule()
+        head(box, "Pull requests", sum(p["state"] in ("open", "draft") for p in prs))
+        if snap["status"] != "ok":
+            quiet(RAIL_PR_QUIET.get(snap["status"], "GitHub status unavailable"))
+        elif not prs:
+            quiet("No open pull requests")
+        for pr in prs:
+            box.append(self._rail_pr_row(pr))
+        rule()
+        bar = head(box, "Recent answer")
+        if latest:
+            history = Gtk.Button(label="History", css_classes=["rail-small"])
+            history.connect("clicked", lambda *_: self._open_answer())
+            bar.append(history)
+            words = " ".join(re.sub(r"[*_`#>|]+", " ", latest).split())
+            box.append(self._rail_row(words, "", opens=self._open_answer))
+        else:
+            quiet("Your next answer will appear here.")
+        recent = feed["recent"] + [item for fid, item in feed.get("watched", {}).items() if not fl or fid not in fl.known]
+        if recent:
+            work = Gtk.Expander(label="Recent work", css_classes=["rail-quiet"])
+            rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            for item in recent:
+                rows.append(self._rail_row(item["title"], item["source"], item["link"] or None, below=True))
+            work.set_child(rows)
+            box.append(work)
+        self._rail_shown = shown
+
+    def _rail_question(self, item):
+        """A question opens its full text. Only an explicit send takes a reply to Rook."""
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        title = Gtk.Label(label=item["title"], xalign=0, wrap=True, lines=2, ellipsize=Pango.EllipsizeMode.END,
+                          wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["rail-name"])
+        show = Gtk.Button(child=title, css_classes=["rail-row"], tooltip_text="Show question details")
+        detail = Gtk.Label(label=item["detail"], visible=False, selectable=True, xalign=0, wrap=True,
+                           wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["rail-quiet"])
+        self._rail_expand(show, detail, ("question", item.get("id") or item["title"]))
+        column.append(show)
+        column.append(detail)
+        actions = Gtk.Box(spacing=5, margin_start=10, margin_end=5)
+        actions.append(Gtk.Label(label=item["source"], xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                                 css_classes=["rail-sub"]))
+        if _rail_link(item["link"]):
+            link = Gtk.Button(icon_name="insert-link-symbolic", tooltip_text=item["link"], css_classes=["rail-small"])
+            link.connect("clicked", lambda *_: _open_link(item["link"]))
+            actions.append(link)
+        reply = Gtk.Button(label="Reply", css_classes=["rail-small", "rail-action"])
+        reply.connect("clicked", lambda *_: self._rail_reply(item))
+        actions.append(reply)
+        column.append(actions)
+        return column
+
+    def _rail_reply(self, item):
+        # Keep any unsent draft. A mailbox ID distinguishes two questions from the same thread.
+        entry = self.rail_entry
+        prefix = item.get("id") or item["title"]
+        if not entry.get_text():
+            entry.set_text(f"Re {prefix}: ")
+        entry.grab_focus()
+        entry.set_position(-1)
+
+    def _rail_send(self, *_):
+        text = self.rail_entry.get_text().strip()
+        if text:
+            self._emit({"event": "typed", "text": text})
+            self.rail_entry.set_text("")
+            self.rail_win.set_focus(None)
+
+    def _rail_flight(self, flight, age):
+        row = Gtk.Box(spacing=9)
+        planet = Gtk.DrawingArea(content_width=40, content_height=40)
+        planet.set_draw_func(_rail_planet, flight)
+        row.append(planet)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, spacing=3)
+        row.append(column)
+        kids = flight["children"]
+        doing = flight.get("doing")
+        if not doing or doing == flight["name"]:
+            doing = flight["model"] or flight["agent"] or flight["state"]
+        if flight["state"] == "asking":
+            doing = "Waiting for you"
+        note = "  ·  ".join(filter(None, (flight["machine"], doing)))
+        for text, right, style in ((flight["name"], age, "rail-name"),
+                                   (note, f"{len(kids)} moon{'s' if len(kids) > 1 else ''}" if kids else "", "rail-sub")):
+            line = Gtk.Box(spacing=6)
+            line.append(Gtk.Label(label=text, xalign=0, ellipsize=Pango.EllipsizeMode.END, hexpand=True, css_classes=[style]))
+            if right:
+                line.append(Gtk.Label(label=right, css_classes=["rail-meta" if style == "rail-name" else "rail-action"]))
+            column.append(line)
+        summary = "\n".join(filter(None, (flight["name"], note, flight["model"],
+                                   *(c["name"] or c["doing"] or c["id"] for c in kids))))
+        detail = Gtk.Label(label=summary, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                           visible=False, css_classes=["rail-quiet"])
+        group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        button = Gtk.Button(child=row, tooltip_text=summary, css_classes=["rail-row"])
+        self._rail_expand(button, detail, ("flight", flight["id"]))
+        group.append(button)
+        group.append(detail)
+        return group
+
+    def _rail_expand(self, button, detail, key):
+        def toggle(*_):
+            self._rail_expanded.symmetric_difference_update({key})
+            detail.set_visible(key in self._rail_expanded)
+        detail.set_visible(key in self._rail_expanded)
+        button.connect("clicked", toggle)
+
+    def _rail_pages(self, bar, items, per, kind):
+        start = min(self._rail_pages_at.get(kind, 0), (len(items) - 1) // per) * per
+
+        def turn(by):
+            self._rail_pages_at[kind] = start // per + by
+            self._rail_shown = None
+            self._rail_read()
+
+        if len(items) > per:
+            for by, icon, hint, enabled in ((-1, "go-previous-symbolic", f"Previous {kind}", start > 0),
+                                            (1, "go-next-symbolic", f"Next {kind}", start + per < len(items))):
+                button = Gtk.Button(icon_name=icon, tooltip_text=hint, sensitive=enabled, css_classes=["rail-small"])
+                button.connect("clicked", lambda _, step=by: turn(step))
+                bar.append(button)
+        return start
+
+    def _rail_assets(self, box, bar, assets):
+        """Page through full-size targets without growing the column or loading offscreen thumbnails."""
+        per = 2 if self.rail_width < 330 else 3
+        start = self._rail_pages(bar, assets, per, "assets")
+        strip = Gtk.Box(spacing=2, homogeneous=True, css_classes=["rail-assets"])
+        for asset in assets[start:start + per]:
+            path, url = asset["path"], asset["link"]
+            tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            icon = {"Image": "image-x-generic-symbolic", "Video": "media-playback-start-symbolic",
+                    "Preview": "insert-link-symbolic"}[asset["kind"]]
+            thumb = Gtk.Box(height_request=66, css_classes=["rail-thumb"], overflow=Gtk.Overflow.HIDDEN)
+            thumb.append(Gtk.Image(icon_name=icon, pixel_size=23, hexpand=True))
+            tile.append(thumb)
+            tile.append(Gtk.Label(label=asset["title"], xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                                  css_classes=["rail-name"]))
+            caption = asset["kind"] + (" · Shown" if asset["source"] == "Shown" else "")
+            tile.append(Gtk.Label(label=caption, xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-meta"]))
+            button = Gtk.Button(child=tile, tooltip_text=f"{asset['title']}\n{asset['source']} · {url or path}",
+                                css_classes=["rail-asset"])
+            if path:
+                button.connect("clicked", lambda _, spec=asset: self._show_media(spec))
+                self._rail_load_thumb(thumb, path, asset["kind"] == "Video")
+            elif _rail_link(url):
+                button.connect("clicked", lambda _, link=url: _open_link(link))
+            strip.append(button)
+        for _ in range(per - len(assets[start:start + per])):
+            strip.append(Gtk.Box())
+        box.append(strip)
+
+    def _rail_load_thumb(self, thumb, path, video):
+        def paint(pixbuf):
+            if pixbuf is not None and thumb.get_root() is self.rail_win:
+                thumb.remove(thumb.get_first_child())
+                picture = Gtk.Picture.new_for_pixbuf(pixbuf)
+                picture.set_content_fit(Gtk.ContentFit.COVER)
+                picture.set_hexpand(True)
+                thumb.append(picture)
+            return False
+
+        def load():
+            try:
+                result = _rail_thumbnail(path, video, os.stat(path).st_mtime_ns)
+            except OSError:
+                return
+            GLib.idle_add(paint, result)
+        threading.Thread(target=load, daemon=True).start()
+
+    def _rail_pr_row(self, pr):
+        """A pull request: its status dot and title, and under it its repository and number, its checks while it is
+        open, and its review or state. A click opens it on GitHub."""
+        state, checks, note = pr.get("state"), pr.get("checks"), str(pr.get("checks_note") or "")
+        if pr.get("stale"):
+            tone, tag, checks = "run", "Unverified", "none"
+        elif pr.get("just_merged"):
+            tone, tag = "flash", "just merged"
+        elif state in ("merged", "draft", "closed"):
+            tone, tag = {"closed": "draft"}.get(state, state), state
+        else:
+            tone = {"failing": "fail", "running": "run", "passing": "pass"}.get(checks, "open")
+            tag = pr.get("review") or ""
+        parts = [GLib.markup_escape_text(f"{pr.get('short_repo') or pr.get('repo')} #{pr.get('number')}")]
+        if state in ("open", "draft") and checks in ("passing", "running", "failing"):
+            badge = {"passing": note or "passing", "failing": note or "failing",
+                     "running": f"{note} running" if "/" in note else "running"}[checks]
+            parts.append(_rail_span("CI " + badge, {"passing": "pass", "running": "run", "failing": "fail"}[checks]))
+        if tag:
+            parts.append(_rail_span(tag, {"approved": "pass", "changes": "fail", "review": "draft"}.get(tag, tone)))
+        url = pr.get("url")
+        link = url if _rail_link(url) else None
+        return self._rail_row(str(pr.get("title") or ""), "  ·  ".join(parts), link, tone=tone, below=True,
+                              markup=True)
+
+    def _rail_row(self, text, note, link=None, opens=None, tone=None, below=False, markup=False):
+        """One item of a rail list: a dot (in tone's colour), the text, and a quiet note beside it, or under it
+        (below), as Pango markup when markup. With a link or opens it is a button."""
+        row = Gtk.Box(spacing=10)
+        tone = tone or ("ask" if note in ("asking", "waiting") else None)
+        if opens is None:
+            dot = ["rail-dot"] + ([tone] if tone else [])
+            if markup:
+                mark = Gtk.DrawingArea(content_width=18, content_height=20, valign=Gtk.Align.START, css_classes=dot)
+                mark.set_draw_func(_rail_branch, tone)
+                row.append(mark)
+        name = Gtk.Label(label=text, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                         css_classes=["rail-answer" if opens else "rail-name"])
+        if opens is not None:  # Rook's latest answer: three lines of it, and a click opens it whole.
+            name.set_wrap(True)
+            name.set_lines(3)
+        if below:
+            column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+            column.append(name)
+            if note:
+                sub = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-sub"])
+                (sub.set_markup if markup else sub.set_label)(note)
+                column.append(sub)
+            row.append(column)
+        else:
+            row.append(name)
+            if note:
+                row.append(Gtk.Label(label=note, ellipsize=Pango.EllipsizeMode.END, max_width_chars=14,
+                                     css_classes=["rail-meta"]))
+        if link is None and opens is None:
+            row.add_css_class("rail-row")
+            return row
+        button = Gtk.Button(child=row, focusable=False, focus_on_click=False, css_classes=["rail-row", "rail-link"],
+                            tooltip_text=link)
+        button.connect("clicked", lambda *_: opens() if opens else _open_link(link))
+        return button
+
+    def _build_rail(self):
+        """The Panel takes keyboard focus only on demand, for typing."""
+        win = Gtk.Window(application=self)  # Resizable: GTK takes the full height Hyprland configures.
+        win.set_hide_on_close(True)
+        win.set_opacity(0.0)
+        LayerShell.init_for_window(win)
+        if hasattr(LayerShell, "set_respect_close"):  # Hyprland's close reaches close-request, and _rail_closing.
+            LayerShell.set_respect_close(win, True)
+        win.connect("close-request", self._rail_closing)
+        win.connect("map", lambda *_: setattr(self, "_rail_mapped_at", time.monotonic()))
+        win.connect("unmap", self._rail_unmapped)
+        LayerShell.set_namespace(win, "rook-rail")
+        LayerShell.set_layer(win, LayerShell.Layer.TOP)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, edge, True)
+        css = Gtk.CssProvider()
+        css.load_from_string(_rail_css())
+        Gtk.StyleContext.add_provider_for_display(win.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        win.add_css_class("rook-rail")
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail"])
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-hero"])
+        hero.set_size_request(-1, RAIL_HERO)
+        controls = Gtk.Box()
+        self.rail_status = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-status"])
+        controls.append(self.rail_status)
+        overlay = Gtk.Button(label="Overlay", css_classes=["rail-switch"], tooltip_text="Switch to the floating overlay")
+        overlay.connect("clicked", lambda *_: self._close_rail())
+        controls.append(overlay)
+        hero.append(controls)
+        body.append(hero)
+        self._rail_pages_at = {}
+        self._rail_expanded = set()
+        self._rail_data = {"needs": [], "assets": [], "recent": []}
+        self.rail_feed = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-feed"])
+        body.append(Gtk.ScrolledWindow(child=self.rail_feed, vexpand=True, hexpand=False,
+                                       hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=False,
+                                       propagate_natural_height=False))
+        foot = Gtk.Box(css_classes=["rail-foot"])
+        compose = Gtk.Box(hexpand=True, css_classes=["rail-compose"], spacing=6)
+        self.rail_entry = Gtk.Entry(placeholder_text="Type to Rook", hexpand=True, width_chars=1)
+        self.rail_entry.connect("activate", self._rail_send)
+        compose.append(self.rail_entry)
+        send = Gtk.Button(icon_name="go-up-symbolic", tooltip_text="Send to Rook", css_classes=["rail-send"])
+        send.connect("clicked", self._rail_send)
+        compose.append(send)
+        foot.append(compose)
+        body.append(foot)
+        win.set_child(body)
+        self.rail_win, self.rail_body = win, body
+
+    def _rail_status(self):
+        name = getattr(self, "_rail_connector", None) or (
+            self.monitor.get_connector() if self.monitor is not None else None)
+        return {"ok": True, "open": self.rail_open, "width": self.rail_width, "monitor": name, "demo": self.rail_demo}
+
+    def _rail_do(self, msg):
+        """One command from relay.py rail (see _rail_serve), and its reply."""
+        action = msg.get("action") if isinstance(msg, dict) else None
+        if action == "toggle":
+            action = "close" if self.rail_open else "open"
+        no_monitor = {"ok": False, "error": "Hyprland lists no monitor to put the panel on."}
+        if action == "open":
+            if not self._open_rail(msg.get("width")):
+                return no_monitor
+        elif action == "close":
+            self._close_rail()
+        elif action == "demo":
+            mode = msg.get("mode")
+            if mode not in RAIL_DEMOS:
+                return {"ok": False, "error": f"demo takes one of: {', '.join(RAIL_DEMOS)}."}
+            if mode != "live" and not self.rail_open and not self._open_rail(msg.get("width")):
+                return no_monitor
+            self._rail_preview(mode)
+        elif action != "status":
+            return {"ok": False, "error": "The panel takes open, close, toggle, demo or status."}
+        return self._rail_status()
+
+    def _rail_serve(self):
+        """Listen at RAIL_SOCKET for relay.py rail, private to the owner, replacing a stale socket from an earlier
+        run. A socket that cannot be made leaves only the rail unreachable."""
+        import stat
+        path = os.fspath(RAIL_SOCKET)
+        try:
+            if stat.S_ISSOCK(os.lstat(path).st_mode):
+                os.unlink(path)
+        except OSError:
+            pass
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(path)
+            os.chmod(path, 0o600)
+            sock.listen(4)
+            sock.setblocking(False)
+        except OSError as error:
+            sock.close()
+            print(f"the rail cannot be reached: {error}", file=sys.stderr, flush=True)
+            return
+        self._rail_sock = sock
+        self._rail_watch = GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, sock.fileno(), GLib.IO_IN, self._rail_accept)
+
+    def _rail_accept(self, _fd, _cond):
+        """One connection: one JSON line in, one JSON line out."""
+        try:
+            conn, _ = self._rail_sock.accept()
+        except (OSError, AttributeError):
+            return self._rail_sock is not None
+        with conn:
+            try:
+                # ponytail: read on the main loop with a short timeout; a client that never sends stalls it 0.5 s.
+                conn.settimeout(0.5)
+                data = b""
+                while b"\n" not in data and len(data) < 65536 and (chunk := conn.recv(4096)):
+                    data += chunk
+                try:
+                    msg = json.loads(data.split(b"\n", 1)[0] or b"null")
+                except ValueError:
+                    msg = None
+                try:
+                    reply = self._rail_do(msg)
+                except Exception as error:
+                    print(f"the rail failed a command: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+                    reply = {"ok": False, "error": f"The overlay failed: {type(error).__name__}: {error}"}
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+            except OSError:
+                pass
+        return True
+
+    def _rail_unserve(self):
+        self._rail_cancel_remap()
+        if getattr(self, "_rail_prs", None) is not None:
+            self._rail_prs.stop()
+        for name in ("_rail_watch", "_rail_glide_id", "_rail_fade_id"):
+            source = getattr(self, name, 0)
+            setattr(self, name, 0)
+            if source:
+                GLib.source_remove(source)
+        sock, self._rail_sock = getattr(self, "_rail_sock", None), None
+        if sock is not None:
+            sock.close()
+            try:
+                os.unlink(RAIL_SOCKET)
+            except OSError:
+                pass
+
     # ---- staying on screen ----
     # A layer surface lives on one output. When that output goes away (an external monitor drops out while it
     # sleeps), Hyprland closes the surface, and gtk4-layer-shell ignores the close by default, so GTK still thinks the
@@ -12589,7 +13570,25 @@ class Overlay(Gtk.Application):
     def _replace(self, why):
         """Give the window a new layer surface on the monitor _place picks, and log why."""
         shown = self.win.get_visible()
+        if getattr(self, "_rail_glide_id", 0):
+            GLib.source_remove(self._rail_glide_id)
+            self._rail_glide_id = 0
+        self._rail_glide, self._rail_wake_until = None, 0.0
+        self._rail_push((0.0, 0.0))
+        self._rail_cancel_remap()
         self.win.set_visible(False)
+        if getattr(self, "rail_open", False):
+            live = self._rail_live_monitor()
+            if live is None:
+                self._close_rail()
+            elif self.rail_win is not None:
+                self.rail_width = _rail_width(self.rail_width, live.get_geometry().width)
+                self.rail_win.set_visible(False)
+                LayerShell.set_monitor(self.rail_win, live)
+                self._rail_on = live
+                self._rail_size()
+                self.rail_win.set_visible(True)
+                self._rail_sync_layout()
         if self.scene.flights is not None:
             self.scene.flights.clear_hover()
         self._place(f"placed again: {why}")
@@ -12609,15 +13608,17 @@ class Overlay(Gtk.Application):
         self._replace("the monitors changed")
         return False
 
-    def _off_screen(self):
-        """True when the window has been mapped for a while, Hyprland has a monitor, and no monitor holds the overlay's
-        layer. Without Hyprland's answer it is False, so nothing changes."""
-        if not self.win.get_mapped() or time.monotonic() - self._mapped_at < 2.0:
+    def _off_screen(self, rail=False):
+        """True when the window (with rail, the open panel) has been mapped for a while, Hyprland has a monitor, and no
+        monitor holds its layer. Without Hyprland's answer it is False, so nothing changes."""
+        win, since, name = ((self.rail_win, self._rail_mapped_at, "rook-rail") if rail
+                            else (self.win, self._mapped_at, "rook-overlay"))
+        if (rail and not self.rail_open) or win is None or not win.get_mapped() or time.monotonic() - since < 2.0:
             return False
         layers = _hypr_socket("j/layers")
         if not isinstance(layers, dict) or not layers:
             return False
-        return not any(layer.get("namespace") == "rook-overlay" for monitor in layers.values()
+        return not any(layer.get("namespace") == name for monitor in layers.values()
                        for level in (monitor.get("levels") or {}).values() for layer in level)
 
     def _check_screen(self):
@@ -13657,6 +14658,8 @@ class Overlay(Gtk.Application):
         monitors = _hypr_socket("j/monitors")
         # While the companion screen is connected Rook belongs there, so this also brings Rook back when it is plugged in.
         pin = desk.companion_screen_monitor(monitors, self.companion_screen)
+        if not pin and self._rail_pinned():
+            return True  # Rook is docked in the rail: focus on another monitor never pulls it away.
         name = pin["name"] if pin else next((m.get("name") for m in monitors if m.get("focused")), None) \
             if isinstance(monitors, list) else None
         if name and self.monitor is not None and name != self.monitor.get_connector() and self._focus_move is None:
@@ -13684,10 +14687,12 @@ class Overlay(Gtk.Application):
                 stage is not None and old is not None and (stage.w, stage.h) == (old.w, old.h)):
             return
         self.companion_stage, self._hud = stage, {}
-        column = COMPANION_COLUMN if stage is not None else None
+        column = COMPANION_COLUMN if stage is not None else (
+            max(200, self.rail_width - 36) if getattr(self, "rail_open", False) else None)
         if (stage is None) != (old is None) or column != CAPTION_COLUMN:
             CAPTION_LEFT, CAPTION_COLUMN = stage is not None, column  # The stage's column, one line a page.
             self.scene.refont()
+        self._rail_sync_layout()
         scene = self.scene
         scene.push, scene.diagram_room, scene.label_offset, scene.label_fade = (0.0, 0.0), None, None, 1.0
         if stage is None:
@@ -13932,6 +14937,8 @@ class Overlay(Gtk.Application):
             return False
         if (pin := self._pinned()) and self._focus_name != pin["name"]:
             return False  # Rook lives on its companion screen: focus elsewhere never moves or regathers it.
+        if not pin and (rail_mon := self._rail_pinned()) and self._focus_name != rail_mon:
+            return False  # Rook is docked in the rail: focus elsewhere never moves or regathers it.
         if self.scene.is_home(now, self._held()):
             self._place(f"at rest, {self._focus_why}")
             return False
@@ -14025,6 +15032,8 @@ class Overlay(Gtk.Application):
             except ValueError:
                 continue
             if isinstance(msg, dict):
+                if getattr(self, "rail_demo", None):
+                    self._rail_preview("live")  # Rook speaks: a preview in the rail gives way to it at once.
                 try:
                     self.handle(msg)
                 except Exception as exc:
@@ -15207,8 +16216,7 @@ class Overlay(Gtk.Application):
         self.scene.flights_staged = self.companion_stage is not None
         self.scene.flights_hidden = not show
         stage = self.companion_stage
-        # At rest on the desktop the answer panel holds the flights' hover view open (FlightsState.step). On the stage,
-        # docked, in the game, and through a turn or a send, flights give way to it as before.
+        # The answer card holds the hover view open at rest. Desktop sends keep their own orbit over the card.
         holds = (stage is None and not self.in_game and self.scene.home
                  and self.scene.form == "loop" and not self.scene.dispatch_active(now))
         self.scene.flights_card = self.answer_open and holds
@@ -15245,6 +16253,7 @@ class Overlay(Gtk.Application):
             if self.quitting:
                 self._cancel_game_leave()
                 self._drop_media()
+                self._rail_unserve()
                 self.quit()
                 return False
             if self.win.get_visible():
@@ -15318,9 +16327,13 @@ class Overlay(Gtk.Application):
 
     def _flights_grow(self):
         """How far the drawing area grows down for the flights' rows of seats: never past the monitor's bottom (1440 px
-        tall when the monitor is not known), and nothing on a fault, which turns flights off."""
+        tall when the monitor is not known), and nothing on a fault, which turns flights off. Docked, the Panel's orrery
+        runs down the hero to its stage's foot, past the window's usual height."""
         try:
             grow = self.scene.flights.extra_height()
+            if getattr(self, "rail_open", False) and self.companion_stage is None and (
+                    box := self.scene.flights.flock.stage.box):
+                grow = max(grow, math.ceil(box[2] + self.scene.rest_pad - self.scene.lift - ORB_H))
         except Exception as error:
             self.scene.flights_fault("size", error)
             return 0
@@ -15331,8 +16344,8 @@ class Overlay(Gtk.Application):
         """A scene or active dispatch fan gets the width it needs without ever shifting the presence on screen."""
         if getattr(self, "companion_stage", None) is not None:
             return  # The window covers the companion stage, which has room for all of it (see _use_stage).
-        if self.carry is not None or self.flight is not None:
-            # Never resize or shift margins mid-drag or mid-flight; apply once the drag/flight completes.
+        if self.carry is not None or self.flight is not None or getattr(self, "_rail_glide", None) is not None:
+            # Never resize or shift margins mid-drag, mid-flight or mid-glide; apply once it completes.
             return
         reach = self.scene.render_reach(now)
         if reach is not None:
@@ -15340,10 +16353,14 @@ class Overlay(Gtk.Application):
             win_w = WIDTH
         elif self.scene.dispatch_active(now):
             win_w = self.scene.dispatch_canvas_width()
-            size = (win_w, self.scene.lift + ORB_H)
+            fl = getattr(self.scene, "flights", None)  # Docked, the Panel's orrery stays out round a send.
+            grow = self._flights_grow() if getattr(self, "rail_open", False) and fl is not None and fl.visible() else 0
+            size = (win_w, self.scene.lift + ORB_H + grow)
         else:
             guide = self.scene.guide_shown and self.scene.guide_shown[2]  # At home it may be wider than the loop.
             width = min(WIDTH, max(ORB_W, 2 * math.ceil(self.scene.guide_w / 2 + GUIDE_MARGIN))) if guide else ORB_W
+            if now < getattr(self, "_rail_wake_until", 0.0):
+                width = WIDTH  # Hold full column width until the glide wake and landing whip settle.
             grow = 0
             if self.scene.flights is not None and self.scene.flights.visible():
                 width = WIDTH  # The flights' orbit, inside the window the loop already has.
@@ -15367,6 +16384,8 @@ class Overlay(Gtk.Application):
             cur_left = self.left if self.left is not None else (self.home_xy[0] if self.home_xy else 0)
             pres_x = cur_left + old_cx
             bx, bw = (self.bounds[0], self.bounds[2]) if self.bounds is not None else (0, int(self.scene.monitor_width or 2000))
+            if getattr(self, "rail_open", False) and (rmon := self._rail_live_monitor()) is not None:
+                bw = rmon.get_geometry().width - bx  # Docked: the fan may reach over the rail, not past the edge.
             if win_w == WIDTH:
                 new_left = int(round(pres_x - WIDTH / 2.0))
                 new_cx = None
@@ -17075,7 +18094,7 @@ def _check_placement():
                     assert isinstance(_hypr_socket("j/monitors"), list), "late socket must answer j/monitors"
                     # The no-animation rule: one Lua request, for Rook's namespace only.
                     assert _no_layer_anim("check") is True and evals == [NO_ANIM_RULE], evals
-                    assert 'namespace = "^rook-overlay$"' in NO_ANIM_RULE and "no_anim = true" in NO_ANIM_RULE
+                    assert 'namespace = "^(rook-overlay|rook-rail)$"' in NO_ANIM_RULE and "no_anim = true" in NO_ANIM_RULE
                     # Characterisation quirk pin: _check_focus requires self.monitor is not None, so after a
                     # compositor-less start it does NOT recover monitor placement by itself.
                     timers.clear()
@@ -17508,6 +18527,7 @@ def _check_placement():
         assert ov.toggled == [True], (answer, on, ov.toggled)
     _check_answer_while_busy()
     _check_links()
+    _check_rail()
     # The companion stage's Stop card on hover: Rook stays in the middle, and the card touches its pointer box.
     stage, margins = CompanionStage(), {}
     lower = types.SimpleNamespace(set_halign=lambda _a: None, set_valign=lambda _a: None,
@@ -17526,6 +18546,719 @@ def _check_placement():
     assert abs(margins["start"] + 12 - (x + (w - CARD_W) / 2)) <= 1, (margins, stage.panel())
     print("placement and focus following (monitors, fractional scale, reserved, follow, start order): ok")
     _check_companion_stage()
+
+
+def _check_rail():
+    """The rail, offscreen and with no window: its width and Rook's docked place, the glide, a fan that widens the
+    docked window, the lists read from scratch state files (missing, damaged and locked too), the socket's commands,
+    and a preview that leaves the real scene, its turn and its flights as they were."""
+    import sqlite3
+    import tempfile
+    import mailbox  # The real schema, so the read matches what Rook writes.
+
+    class _Mon:
+        def __init__(self, name, width):
+            self.name, self.width = name, width
+
+        def get_connector(self):
+            return self.name
+
+        def get_geometry(self):
+            return types.SimpleNamespace(width=self.width)
+
+    # Width and place: the default, the clamps, a bad value, and the monitor's share.
+    assert (_rail_width(None, 5120), _rail_width(100, 5120), _rail_width(9999, 5120), _rail_width("x", 5120),
+            _rail_width(400, 1000), _rail_width(320, None), _rail_width(float("inf"), 5120)) == (
+        360, 280, 480, 360, 300, 320, 360)
+    assert _rail_left(5120, 360) == 4570 and _rail_left(1920, 360) == 1370 and _rail_left(5120, 480) == 4510
+    assert _rail_left(5120, 360) + WIDTH / 2 == 5120 - 360 / 2  # The presence sits at the rail's centre.
+    # The glide: from the desktop's centre into the rail and back on a shallow arc, arriving exactly. The stream's push
+    # starts and ends at nothing, trails the window on the way and whips ahead as it lands, and never passes RAIL_PUSH.
+    home, docked = (5120 // 2 - WIDTH // 2, 0), (_rail_left(5120, 360), RAIL_TOP)
+    xs = [_rail_glide_at(home, docked, 0.0, k * RAIL_IN / 40, RAIL_IN) for k in range(41)]
+    assert xs[0][:2] == (home, False) and xs[-1] == (docked, True, (0.0, 0.0)) and not any(g[1] for g in xs[:-1])
+    assert all(a[0][0] <= b[0][0] for a, b in zip(xs, xs[1:])) and xs[20][0][0] == round((home[0] + docked[0]) / 2)
+    assert xs[20][0][1] - (home[1] + docked[1]) / 2 == RAIL_ARC_MAX  # The arc's dip, below the line between.
+    pushes = [g[2] for g in xs]
+    assert all(math.hypot(*p) <= RAIL_PUSH + 1e-6 for p in pushes) and math.hypot(*pushes[0]) < RAIL_PUSH * 0.1
+    assert all(p[0] < 0 for p in pushes[2:24]) and any(p[0] > 0 for p in pushes[30:40]), pushes
+    back = [_rail_glide_at(docked, home, 0.0, k * RAIL_OUT / 40, RAIL_OUT)[2] for k in range(41)]
+    assert all(p[0] > 0 for p in back[2:24]) and back[-1] == (0.0, 0.0)
+    assert _rail_glide_at(docked, home, 0.0, RAIL_OUT, RAIL_OUT) == (home, True, (0.0, 0.0))
+    assert tuple(map(round, _rail_path(home, docked, -1.0))) == home
+    assert tuple(map(round, _rail_path(home, docked, 2.0))) == docked
+    # The wake on the grains (Python's springs): against the same scene without the push, the resting grains stream
+    # behind, staggered by their own springs, stay well inside Rook's window, and are back on their springs after.
+    wakes = []
+    for pushed in (True, False):
+        sc, t = Scene(0.0), 0.0
+        sc.handle({"state": "ready"}, 0.0)
+        while t < 2.0:
+            t += 1 / 60
+            sc.step(t)
+        t0, frames = t, []
+        while t < t0 + RAIL_IN + 0.8:
+            sc.push = _rail_glide_at(home, docked, t0, t, RAIL_IN)[2] if pushed else (0.0, 0.0)
+            t += 1 / 60
+            sc.step(t)
+            frames.append([(sc.x[i], sc.y[i]) for i in sc.idx])
+        wakes.append(frames)
+    gaps = [[(a[0] - b[0], a[1] - b[1]) for a, b in zip(fa, fb)] for fa, fb in zip(*wakes)]
+    peak = max(gaps, key=lambda g: -min(d[0] for d in g))
+    assert -WIDTH / 2 + 160 < min(d[0] for d in peak) < -80, min(d[0] for d in peak)
+    assert max(d[0] for d in peak) - min(d[0] for d in peak) > 30  # Staggered: a wake, not one body moved.
+    assert max(abs(d[1]) for g in gaps for d in g) < 60 and max(d[0] for g in gaps for d in g) < 80
+    assert max(math.hypot(*d) for d in gaps[-1]) < 3.0, "the grains were not back on their springs"
+    _check_rail_chip(home, docked)
+
+    def fade_ends(ov):
+        """The panel's fade (see Overlay._rail_fade), run to its end at once."""
+        start, goal, t0, seconds = ov._rail_fading
+        ov._rail_fading = (start, goal, t0 - seconds - 1.0, seconds)
+        if ov._rail_fade_id:
+            assert ov._rail_fade_step() is False
+
+    saved_ls = (LayerShell.set_monitor, LayerShell.set_exclusive_zone, LayerShell.set_margin, LayerShell.set_anchor)
+    saved_glib = (GLib.timeout_add, GLib.timeout_add_seconds, GLib.source_remove, GLib.idle_add)
+    saved_family = list(_TERM_FAMILY)
+    zones, margins, on_monitor, idles = [], [], [], []
+    LayerShell.set_monitor = lambda _w, m: on_monitor.append(m)
+    GLib.idle_add = lambda fn, *a: idles.append((fn, a)) or 9
+    LayerShell.set_exclusive_zone = lambda _w, px: zones.append(px)
+    LayerShell.set_margin = lambda _w, e, v: margins.append((int(e), v))
+    LayerShell.set_anchor = lambda *_: None
+    GLib.timeout_add = GLib.timeout_add_seconds = lambda *_: 7
+    GLib.source_remove = lambda _id: True
+    _TERM_FAMILY[:] = TERM_FONTS  # No call to the desktop for the font.
+    try:
+        # A send's fan widens the docked window: the presence keeps its pixel over the rail, the window stays on the
+        # monitor, and the presence stays inside it, though the free area Hyprland reports ends at the rail.
+        ov = Overlay.__new__(Overlay)
+        widths = [WIDTH]
+        ov.companion_stage = ov.carry = ov.flight = ov._rail_glide = ov._widen_to = ov._dispatch_cx = None
+        ov.rail_open, ov._rail_monitor, ov._centred, ov._win_width = True, _Mon("DP-1", 5120), False, WIDTH
+        ov.left, ov.bounds = _rail_left(5120, 360), (0, 0, 5120 - 360, 1410)
+        ov.home_xy, ov.win = (ov.left, RAIL_TOP), None
+        ov.column = types.SimpleNamespace(set_size_request=lambda w, _h: widths.append(w), get_width=lambda: widths[-1])
+        ov.area = types.SimpleNamespace(get_content_width=lambda: 0, get_content_height=lambda: 0,
+                                        set_content_width=lambda _w: None, set_content_height=lambda _h: None)
+        ov.scene = types.SimpleNamespace(render_reach=lambda _n: None, dispatch_active=lambda _n: True,
+                                         dispatch_canvas_width=lambda: 1400, lift=RAIL_LIFT, monitor_width=4760.0,
+                                         dispatch=types.SimpleNamespace(layout_for_canvas=lambda *_: None))
+        Overlay._size_canvas(ov, 0.0)
+        Overlay._size_canvas(ov, 0.0)  # GTK has laid the wide window out: its margin moves.
+        assert ov._win_width == 1400 and ov.left + ov._dispatch_cx == 5120 - 180, (ov.left, ov._dispatch_cx)
+        assert 0 <= ov._dispatch_cx <= 1400 and ov.left + 1400 <= 5120, (ov.left, ov._dispatch_cx)
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="rkr-") as folder:
+            state = os.path.join(folder, "state")
+            os.mkdir(state)
+            # The lists: nothing there, then damaged files, never raise.
+            empty = {"watched": {}, "assets": [], "needs": [], "recent": []}
+            assert panel_feed.read(state) == empty
+            for name, text in (("watching.json", "{"), ("work.json", "[]"), ("mailbox.db", "not a database")):
+                with open(os.path.join(state, name), "w") as f:
+                    f.write(text)
+            assert panel_feed.read(state) == empty
+            os.unlink(os.path.join(state, "mailbox.db"))
+            # Real files: the live flights first, the watched threads not already in flight, the open mailbox items,
+            # and recent work newest first with its pull request as the link. Dropped work and closed items stay out.
+            with open(os.path.join(state, "watching.json"), "w") as f:
+                json.dump([{"thread": "t1", "machine": "oak", "title": "Tech"},
+                           {"thread": "t2", "machine": "oak", "title": "Docs", "asked": ["run 3"]}], f)
+            with open(os.path.join(state, "work.json"), "w") as f:
+                json.dump({"next_id": 4, "entries": [
+                    {"id": 1, "title": "Dark theme", "state": "done", "changed": 5.0,
+                     "links": ["https://example.com/acme-demo", "https://github.com/acme/demo/pull/7"]},
+                    {"id": 2, "wish": "an old idea", "state": "dropped", "changed": 9.0},
+                    {"id": 3, "title": "New page", "state": "running", "changed": 8.0, "links": ["t3://thread/x"]}]}, f)
+            db = os.path.join(state, "mailbox.db")
+            conn = sqlite3.connect(db)
+            for statement in mailbox.SCHEMA_STATEMENTS:
+                conn.execute(statement)
+            for k, (kind, state_, summary, project) in enumerate((("decision", "open", "Ship the rail?", "zz-test"),
+                                                                    ("question", "done", "Old question", None),
+                                                                    ("review", "open", "Look at the diff", None))):
+                conn.execute("INSERT INTO items (id, kind, source_key, state, summary, project, created, updated, "
+                             "observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (f"mb-{k}", kind, f"key-{k}", state_, summary, project, k, k, k))
+            conn.commit()
+            feed = panel_feed.read(state)
+            assert list(feed["watched"]) == ["oak/t1", "oak/t2"] and feed["watched"]["oak/t2"]["source"] == "asking"
+            assert [(n["title"], n["source"]) for n in feed["needs"]] == [
+                ("Look at the diff", "review"), ("Ship the rail?", "zz-test")], feed
+            assert [(r["title"], r["source"], r["link"]) for r in feed["recent"]] == [
+                ("New page", "running", ""), ("Dark theme", "done", "https://github.com/acme/demo/pull/7")]
+            conn.execute("BEGIN EXCLUSIVE")  # Rook is writing: the rail reads nothing this time, and waits briefly.
+            began = time.monotonic()
+            assert panel_feed.read(state)["needs"] == [] and time.monotonic() - began < 2.0
+            conn.rollback()
+            conn.close()
+
+            # The socket, in a scratch runtime folder, with a stand-in rail window: open, status, previews, close.
+            saved_runtime, saved_placement = os.environ.get("XDG_RUNTIME_DIR"), _placement
+            os.environ["XDG_RUNTIME_DIR"] = folder
+            ov = Overlay.__new__(Overlay)
+            real = Scene(0.0)
+            real.handle({"state": "ready", "flights": [{"id": "oak/t0", "name": "Tech", "agent": "codex", "model": None,
+                                                         "state": "working", "since": 0, "children": []}]}, 0.0)
+            flights, known = real.flights, dict(real.flights.known)
+            ov.scene, ov.monitor, ov.left, ov.top, ov.answers, ov.in_game = real, _Mon("DP-1", 5120), 2190, 0, [], False
+            ov.rail_win, ov.rail_open, ov.rail_width = None, False, RAIL_WIDTH
+            ov._rail_glide = ov.rail_demo = ov._rail_live = ov._rail_sock = ov._rail_monitor = None
+            ov._rail_connector = None
+            ov._rail_timer = ov._rail_pulse = ov._rail_beat = ov._rail_watch = 0
+            ov._rail_fading, ov._rail_fade_id, ov._rail_on, ov._rail_mapped_at, ov._rail_pushed = None, 0, None, 0.0, None
+            ov._rail_glide_id, ov._rail_remap_id, ov._rail_wake_until, ov._rail_remaps = 0, 0, 0.0, []
+            ov._rail_prs, saved_poller = None, panel_prs.PullRequestPoller
+            panel_prs.PullRequestPoller = _RailPoller  # A stand-in: no gh, no network, no thread.
+            _RailPoller.made.clear()
+            card_end = [12]
+            ov.card = types.SimpleNamespace(set_margin_end=lambda v: card_end.__setitem__(0, v))
+            ov.companion_stage, ov._home_was, ov._buffer = None, None, b""
+            ov.wow = ov.game_focused = False
+            ov.companion_screen = None
+            visible, placed, moved, built, area_w = [False], [], [], [], [ORB_W]
+            ov.win = types.SimpleNamespace(get_visible=lambda: visible[0], get_display=lambda: None)
+            # Hyprland's home for Rook on this monitor, as _placement gives it.
+            globals()["_placement"] = lambda *_a: (ov.monitor, 2190, 0, 196, 1440.0, 72, None, (0, 0, 5120, 1410))
+            ov.area = types.SimpleNamespace(set_content_height=lambda _h: None,
+                                            set_content_width=lambda w: area_w.__setitem__(0, w),
+                                            get_content_width=lambda: area_w[0], get_content_height=lambda: 0)
+            ov._spring_back = lambda: None
+            ov._place = lambda why: placed.append((why, ov._rail_spot(ov.monitor)))
+            ov._move_window = lambda x, y: moved.append((x, y))
+            ov._rail_refresh = ov._rail_read = ov._rail_status_line = lambda: None
+
+            sizes, opacity = [], [1.0]
+
+            def build():
+                shown = [False]
+                ov.rail_win = types.SimpleNamespace(set_visible=lambda v: shown.__setitem__(0, v),
+                                                    get_visible=lambda: shown[0],
+                                                    set_default_size=lambda *wh: sizes.append(wh), shown=shown,
+                                                    get_opacity=lambda: opacity[0],
+                                                    set_opacity=lambda v: opacity.__setitem__(0, v))
+                ov.rail_body = types.SimpleNamespace(set_size_request=lambda *_: None)
+                built.append(1)
+
+            ov._build_rail = build
+            try:
+                ov._rail_serve()
+                path = os.path.join(folder, "rook-rail.sock")
+                assert ov._rail_sock is not None and os.stat(path).st_mode & 0o777 == 0o600
+
+                def ask(msg):
+                    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    client.connect(path)
+                    client.sendall(json.dumps(msg).encode() + b"\n")
+                    assert ov._rail_accept(None, None) is True
+                    with client, client.makefile() as answer:
+                        return json.loads(answer.readline())
+
+                assert ask({"action": "status"}) == {"ok": True, "open": False, "width": 360, "monitor": "DP-1",
+                                                     "demo": None}
+                assert ask({"action": "open", "width": 9999}) == {"ok": True, "open": True, "width": 480,
+                                                                  "monitor": "DP-1", "demo": None}
+                assert zones == [480] and ov.rail_win.shown[0] and built == [1]
+                # The pull request poller: made once the Panel first opens, on Rook's state folder, and started. Its
+                # update comes off the main thread, so it reaches the lists as an idle call that runs once.
+                (poller,) = _RailPoller.made
+                assert ov._rail_prs is poller and poller.calls == ["start"]
+                assert poller.state_dir == os.fspath(RAIL_STATE)
+                idles.clear()
+                poller.on_update()
+                assert len(idles) == 1 and idles[0][0] == ov._rail_prs_updated and idles[0][0]() is False
+                # Full height: height 0 takes the monitor's from the anchors (1 shrank the panel to its content).
+                assert sizes == [(480, 0)] and opacity[0] == 0.0 and ov._rail_fading[1] == 1.0
+                fade_ends(ov)
+                assert opacity[0] == 1.0 and ov._rail_fade_id == 0
+                assert placed[-1] == ("the rail opened", (ov.monitor, 4510, RAIL_TOP, RAIL_LIFT, RAIL_LIFT + ORB // 2))
+                # Docked layout fits captions, permission card and flights inside the rail and never clips mon_w.
+                assert CAPTION_COLUMN == 444 and card_end[0] == 12
+                assert real.flights.rail_half == 240.0
+                assert real.flights._stage(True).rx <= 212.0 and real.flights._stage(False, True).rx <= 212.0
+                # Narrow rail shifts the 440 px permission card left so its right edge stays inside mon_w. Open again
+                # on the same monitor, the panel keeps its surface: no remap.
+                assert ask({"action": "open", "width": 360})["width"] == 360
+                assert on_monitor == [ov.monitor] and sizes[-1] == (360, 0) and ov.rail_win.shown[0]
+                # A quick toggle mid-fade reverses from where the fade stands, never stuck hidden or see-through.
+                assert ask({"action": "toggle"})["open"] is False and ov._rail_fading[:2] == (1.0, 0.0)
+                assert poller.calls[-1] == "stop"  # No polling while the Panel is closed.
+                opacity[0] = 0.4
+                assert ask({"action": "toggle"})["open"] is True and ov._rail_fading[:2] == (0.4, 1.0)
+                assert poller.calls[-1] == "start" and _RailPoller.made == [poller]
+                assert ov.rail_win.shown[0] and ov._rail_fade_id
+                fade_ends(ov)
+                assert opacity[0] == 1.0 and ov.rail_win.shown[0] and on_monitor == [ov.monitor]
+                assert CAPTION_COLUMN == 324 and card_end[0] == 12 + 2 * round(CARD_W / 2 - 180 + 12)
+                assert real.flights._stage(True).rx <= 152.0 and real.flights._stage(False, True).rx <= 152.0
+                # ALWAYS.fitted solves cleanly for n=1..20 across every rail width (280..480) without ValueError.
+                for rw in (280, 360, 480):
+                    st = familiars.ALWAYS.fitted(rw / 2.0)
+                    for count in (1, 4, 12, 20):
+                        st.use(st.room_for(count))
+                        assert st.seat(count - 1) is not None
+                # Multi-monitor focus on another screen never pulls or regathers Rook while docked in the rail.
+                ov._focus_name, ov._focus_why, ov._focus_move = "eDP-1", "test", None
+                regathered = []
+                ov._regather = lambda why: regathered.append(why)
+                assert ov._follow_focus() is False and not regathered
+                # Monitor sleep/disconnect: _replace clears glide, closes the rail and runs _place on a live monitor.
+                visible[0] = True
+                ov.win = types.SimpleNamespace(get_visible=lambda: visible[0],
+                                               set_visible=lambda v: visible.__setitem__(0, v), get_display=lambda: None)
+                dead = _Mon("DP-1", 5120)
+                dead.is_valid = lambda: False
+                ov._rail_monitor = dead
+                placed.clear()
+                ov._replace("monitor slept")
+                assert not ov.rail_open and ov._rail_glide is None and placed and placed[-1][0].startswith("placed again")
+                assert poller.calls[-1] == "stop"
+                fade_ends(ov)
+                assert not ov.rail_win.shown[0] and opacity[0] == 0.0
+                visible[0] = False
+                assert ask({"action": "open", "width": 9999})["width"] == 480
+                assert ask({"action": "demo", "mode": "think"})["demo"] == "think"
+                assert ov.scene is not real and ov.scene.state == "thinking" and real.state == "ready"
+                assert ask({"action": "demo", "mode": "orrery"})["demo"] == "orrery"
+                assert ov.scene.flights is not flights and real.flights is flights and flights.known == known
+                assert ov.scene.flights.rail_half == 240.0 and ov.scene.flights._stage(False).box[0] <= 240.0
+                assert ask({"action": "demo", "mode": "bogus"})["ok"] is False and ov.rail_demo == "orrery"
+                assert ask({"action": "jump"})["ok"] is False
+                # Rook speaks while a preview shows: the real scene is back before the message reaches it.
+                seen = []
+                ov.handle = lambda msg: seen.append((ov.scene, msg))
+                read, write = os.pipe()
+                os.write(write, b'{"state": "listening"}\n')
+                Overlay._on_stdin(ov, read, None)
+                os.close(read)
+                os.close(write)
+                assert seen == [(real, {"state": "listening"})] and ov.rail_demo is None and ov._rail_live is None
+                assert ask({"action": "demo", "mode": "listen"})["demo"] == "listen" and ov.scene is not real
+                assert ask({"action": "demo", "mode": "live"})["demo"] is None and ov.scene is real
+                assert real.flights is flights and flights.known == known
+                # The glide: a shown window moves there over RAIL_OUT, then is placed where it landed.
+                visible[0] = True
+                ov.left, ov.top = _rail_left(5120, 480), RAIL_TOP  # Docked, as the glide in left it.
+                fade_ends(ov)
+                assert ask({"action": "toggle"})["open"] is False and zones[-1] == 0 and ov.rail_win.shown[0]
+                assert ov._rail_fading[1] == 0.0  # The panel folds away, and hides once it has.
+                assert ov._rail_glide is not None and ov._rail_glide[:2] == ((4510, RAIL_TOP), (2190, 0))
+                assert area_w[0] == WIDTH, f"glide must widen area to WIDTH ({WIDTH}), got {area_w[0]}"
+                start, end, t0, seconds = ov._rail_glide
+                ov._rail_glide = (start, end, t0 - seconds / 2, seconds)
+                assert ov._rail_glide_step() is True and start[0] > moved[-1][0] > end[0]
+                assert real.push != (0.0, 0.0) and ov._rail_pushed is real and real.push[0] > 0  # The stream.
+                ov._rail_glide = (start, end, t0 - seconds, seconds)
+                assert ov._rail_glide_step() is False and moved[-1] == end and ov.home_xy == end
+                assert placed[-1] == ("Rook glided home from the rail", None) and ov._rail_glide is None
+                assert ov._rail_glide_id == 0 and real.push == (0.0, 0.0) and ov._rail_pushed is None
+                # After landing, _size_canvas holds WIDTH until _rail_wake_until passes, then shrinks to ORB_W.
+                ov._centred, ov._win_width, ov._widen_to, ov._dispatch_cx = True, WIDTH, None, None
+                ov.carry = ov.flight = None
+                ov.column = types.SimpleNamespace(set_size_request=lambda *_: None, get_width=lambda: WIDTH)
+                Overlay._size_canvas(ov, ov._rail_wake_until - 0.1)
+                assert area_w[0] == WIDTH, "landing settle must keep area at WIDTH"
+                Overlay._size_canvas(ov, ov._rail_wake_until + 0.1)
+                assert area_w[0] == ORB_W, f"area should return to ORB_W after settle, got {area_w[0]}"
+                fade_ends(ov)
+                assert not ov.rail_win.shown[0] and opacity[0] == 0.0
+                assert ask({"action": "status"})["open"] is False
+                assert CAPTION_COLUMN is None and card_end[0] == 12 and real.flights.rail_half is None
+                assert ask({"action": "open"})["open"] is True and poller.calls[-1] == "start"
+                ov._rail_unserve()
+                assert not os.path.exists(path) and poller.calls[-1] == "stop"  # Quitting stops it too.
+                ov._close_rail()  # The desktop's layout back for the checks after this one.
+                assert CAPTION_COLUMN is None and real.flights.rail_half is None
+            finally:
+                ov._rail_unserve()
+                panel_prs.PullRequestPoller = saved_poller
+                globals()["_placement"] = saved_placement
+                if saved_runtime is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = saved_runtime
+        _check_rail_window()
+        _check_rail_orrery()
+        # The rail's CSS parses without a complaint.
+        complaints = []
+        provider = Gtk.CssProvider()
+        provider.connect("parsing-error", lambda _p, _s, error: complaints.append(error.message))
+        provider.load_from_string(_rail_css())
+        assert not complaints, complaints
+    finally:
+        LayerShell.set_monitor, LayerShell.set_exclusive_zone, LayerShell.set_margin, LayerShell.set_anchor = saved_ls
+        GLib.timeout_add, GLib.timeout_add_seconds, GLib.source_remove, GLib.idle_add = saved_glib
+        _TERM_FAMILY[:] = saved_family
+    print("panel (width, docked place, arc glide and stream, wide fan, lists, socket, fades, surface, previews): ok")
+
+
+class _RailPoller:
+    """A stand-in panel_prs.PullRequestPoller for the checks: it records its calls and serves a set snapshot."""
+    made = []
+
+    def __init__(self, state_dir, t3_db=None, on_update=None, **_kw):
+        self.state_dir, self.on_update, self.calls = state_dir, on_update, []
+        self.snap = {"prs": [], "updated": None, "status": "idle"}
+        _RailPoller.made.append(self)
+
+    def start(self):
+        self.calls.append("start")
+
+    def stop(self, wait=False):
+        self.calls.append("stop")
+
+    def snapshot(self):
+        return {**self.snap, "prs": [dict(pr) for pr in self.snap["prs"]]}
+
+
+def _check_rail_lists(ov, gtk, Fake):
+    """The Panel's lists laid out with stand-in widgets: NEEDS YOU first and set apart when something waits, and left
+    out when nothing does; IN FLIGHT with each thread's subagents; PULL REQUESTS with their checks, review and merges
+    in their tones, each opening its page; a quiet line when GitHub is not signed in; and an unchanged read that
+    makes no widget. The status line counts the threads in flight."""
+    import tempfile
+    saved, opened = _open_link, []
+    pr = panel_prs._pr
+    with tempfile.TemporaryDirectory(prefix="rkl-") as empty:
+        ov._rail_data = panel_feed.read(empty)
+        ov._rail_data["needs"] = [dict(title="Ship the rail?", detail="Check first.", source="zz-test",
+                                       link="https://github.com/acme/demo/pull/7")]
+        globals()["_open_link"] = opened.append
+        try:
+            sc = Scene(0.0)
+            sc.handle({"state": "thinking", "flights": [
+                {"id": "oak/t0", "name": "Tech", "agent": "codex", "model": "gpt-5", "state": "working", "since": 0,
+                 "children": [{"id": "a"}, {"id": "b"}]},
+                {"id": "oak/t1", "name": "Docs", "agent": "claude", "model": None, "state": "asking", "since": 0,
+                 "children": []}]}, 0.0)
+            poller = _RailPoller(os.fspath(RAIL_STATE))
+            poller.snap = {"status": "ok", "updated": 1.0, "prs": [
+                pr(("acme", "demo", 7), "Fix the build", checks="failing", checks_note="1/4 failed", review="changes"),
+                pr(("acme", "demo", 8), "Add the dark theme", checks="running", checks_note="2/4"),
+                pr(("acme", "demo", 9), "Notes", state="draft", checks="passing", checks_note="3/3", review="approved"),
+                pr(("acme", "site", 3), "Ship it", state="merged", checks="passing", just_merged=True),
+                pr(("acme", "site", 2), "An older merge", state="merged")]}
+            ov.scene, ov._rail_live, ov.answers, ov._rail_shown = sc, None, ["**Done.** All good"], None
+            ov._rail_prs = poller
+            ov.rail_demo, ov.rail_status = None, gtk.Label()
+            ov._rail_status_line()
+            assert ov.rail_status.calls[-1] == ("set_label", "Thinking"), ov.rail_status.calls
+
+            def read():
+                ov.rail_feed = gtk.Box()
+                Fake.made.clear()
+                ov._rail_read()
+                labels = [w for w in Fake.made if isinstance(w, gtk.Label)]
+                text = [w.kw.get("label") for w in labels] + [c[1] for w in labels for c in w.calls
+                                                               if c[0] in ("set_markup", "set_label")]
+                return [c[1] for c in ov.rail_feed.calls if c[0] == "append"], text, labels
+
+            top, text, labels = read()
+            heads = [w.kw["label"] for w in labels if w.kw.get("css_classes") == ["rail-head"]]
+            assert heads == ["Needs you", "In flight", "Pull requests", "Recent answer"], heads
+            assert top[0].kw.get("css_classes") == ["rail-needs"], top[0].kw  # NEEDS YOU first, in its own box.
+            assert "2 subagents" in text and "2 moons" in text and "Waiting for you" in text and "gpt-5" in text, text
+            subs = [c[1] for w in labels for c in w.calls if c[0] == "set_markup"]
+            want = (("demo #7", "1/4 failed", "changes"), ("demo #8", "2/4 running"), ("demo #9", "3/3", "draft"),
+                    ("site #3", "just merged"))
+            assert not any("site #2" in t for t in subs)  # Older merges leave the open queue.
+            for words in want:
+                assert any(all(w in t for w in words) for t in subs), (words, subs)
+            assert not any("site #3" in t and "passing" in t for t in subs)  # A merge shows no checks.
+            dots = [w.kw["css_classes"] for w in Fake.made if isinstance(w, gtk.DrawingArea) and "css_classes" in w.kw]
+            for tone in ("fail", "run", "draft", "flash"):
+                assert ["rail-dot", tone] in dots, (tone, dots)
+            prs = [w for w in Fake.made
+                   if isinstance(w, gtk.Button) and "github.com/acme" in str(w.kw.get("tooltip_text"))]
+            clicks = {w.kw["tooltip_text"]: next(c[2] for c in w.calls if c[:2] == ("connect", "clicked")) for w in prs}
+            clicks["https://github.com/acme/site/pull/3"]()
+            assert opened == ["https://github.com/acme/site/pull/3"] and len(prs) == 5, (opened, len(prs))
+            assert "Done. All good" in text  # The latest answer, cleaned, under RECENT.
+            # The same read again lays nothing out.
+            Fake.made.clear()
+            ov._rail_read()
+            assert not Fake.made
+            # Unsafe or empty PR URLs never become clickable buttons; case-insensitive https links still open.
+            for bad in ("", "file:///etc/passwd", "javascript:alert(1)"):
+                row = ov._rail_pr_row({**pr(("acme", "demo", 10), "Bad URL"), "url": bad})
+                assert not isinstance(row, gtk.Button), (bad, type(row))
+            upper = ov._rail_pr_row({**pr(("acme", "demo", 11), "Upper URL"), "url": "HTTPS://github.com/acme/demo/pull/11"})
+            assert isinstance(upper, gtk.Button)
+            # Stale poller idle callbacks do nothing once the panel is closed, quitting, or has no window.
+            saved_open, saved_quit, saved_win = getattr(ov, "rail_open", False), getattr(ov, "quitting", False), ov.rail_win
+            for ro, q, w in ((False, False, saved_win), (True, True, saved_win), (True, False, None)):
+                ov.rail_open, ov.quitting, ov.rail_win, ov._rail_shown = ro, q, w, None
+                Fake.made.clear()
+                assert ov._rail_prs_updated() is False and not Fake.made
+            ov.rail_open, ov.quitting, ov.rail_win = saved_open, saved_quit, saved_win
+            # Nothing waits on the owner: no NEEDS YOU at all. GitHub not signed in, with no pull request: one line.
+            ov._rail_data["needs"], ov._rail_shown = [], None
+            poller.snap = {"status": "unauthenticated", "updated": 2.0, "prs": []}
+            top, text, labels = read()
+            assert "Needs you" not in " ".join(t for t in text if t) and not any(
+                w.kw.get("css_classes") == ["rail-needs"] for w in Fake.made), text
+            assert "GitHub CLI not signed in" in text and "Pull requests" in text, text
+        finally:
+            globals()["_open_link"] = saved
+
+
+def _check_rail_orrery():
+    """The Panel's orrery, offscreen: docked, the flights open on their own (with the hover view set) on the PANEL
+    stage, a live 3D orbit with names fitted to the rail, and every grain and name stays inside the rail and the hero
+    for 1 to 16 threads at 280, 360 and 480 px. It stays out through listening, thinking, speaking, a send and a new
+    thread's birth, gives way to a diagram, the answer panel and the viewer, and once the Panel closes the desktop's
+    hover view is back."""
+    def flights(n, extra=()):
+        return [{"id": f"oak/t{k}", "name": f"Thread {k} with a longer name", "agent": "codex", "model": "gpt-5",
+                 "state": "asking" if k == 2 else "working", "since": 0,
+                 "children": [{"id": f"c{k}-{j}"} for j in range(2 * (k % 3 == 0))]} for k in range(n)] + list(extra)
+
+    def run(sc, t, seconds, half, msgs=()):
+        """Steps the scene, and returns how many frames drew grains, all of them inside the rail and the hero."""
+        lit, script = 0, sorted(msgs, key=lambda m: m[0])
+        top, foot = -(RAIL_LIFT + ORB // 2), familiars.PANEL.box[2]
+        for k in range(int(seconds * 30)):
+            now = t + k / 30
+            while script and script[0][0] <= now:
+                sc.handle(script.pop(0)[1], now)
+            sc.spring_gl = True
+            sc.step(now)
+            fl = sc.flights
+            rows = fl.gl_rows(now, sc.flights_y_offset())
+            grains = [(rows[i], rows[i + 1]) for i in range(0, len(rows), 11) if rows[i + 2] > 0.01]
+            lit += bool(grains)
+            if half is None:  # On the desktop: no rail to keep inside.
+                continue
+            for x, y in grains:
+                assert -half <= x <= half and top <= y <= foot, (half, len(fl.known), sc.state, round(x), round(y))
+            spots = [s for s in fl.spots if s[3] > 0.01] if fl.out > 0.99 else []
+            named[0] += any(s[7] == "name" for s in spots)
+            for spot in spots:
+                x0, y0, x1, y1 = fl.box(spot)
+                assert -half <= x0 and x1 <= half and top <= y0 and y1 <= foot, (half, spot[0], x0, x1, y0, y1)
+        return lit, t + seconds
+
+    for rw in (280, 360, 480):
+        half = rw / 2.0
+        for n in (1, 4, 12, 16):
+            sc, named = Scene(0.0), [0]
+            sc.lift, sc.rest_pad = RAIL_LIFT, RAIL_LIFT + ORB // 2  # Docked (see Overlay._rail_spot).
+            late = n == 4  # Flights already in flight when the Panel opens.
+            if not late:
+                sc.rail_half = half
+            sc.handle({"state": "ready", "flights": flights(n)}, 0.0)
+            fl = sc.flights
+            if late:
+                run(sc, 0.0, 1.0, None)
+                assert not fl.visible() and fl.flock.stage is familiars.CRESCENT  # The desktop's hover view: shut.
+                sc.rail_half = fl.rail_half = half  # As Overlay._rail_sync_layout does.
+            lit, t = run(sc, 1.0, 3.0, half)
+            st = fl.flock.stage
+            assert fl.view == "hover" and fl.out == 1.0 and fl.give == 1.0 and lit, (rw, n, fl.out, fl.give)
+            assert st is familiars.PANEL.fitted(half) and st.base is familiars.ORRERY and not st.stands and st.names
+            assert st.box[0] <= half and st.rx <= half - 28 and st.dim == 1.0, (rw, n, st.box, st.rx)
+            for state in ("listening", "thinking", "speaking", "ready"):  # Through the turn as it is.
+                sc.handle({"state": state}, t)
+                lit, t = run(sc, t, 1.0, half)
+                assert fl.give == 1.0 and fl.out == 1.0 and lit, (state, fl.give, fl.out)
+            assert named[0], (rw, n, "no name showed")  # One behind the loop shows its name only when pointed at.
+            if n == 4 and rw == 360:
+                # A send round the docked loop, and a new thread born from it: the orbit stays out, its new planet
+                # takes a seat in the rail, and a report's pulse flies in.
+                _, t = run(sc, t, 2.0, half, [
+                    (t, {"state": "thinking", "activity": "t3_thread_launch"}),
+                    (t + 0.2, {"send": [{"id": "s1", "name": "New work"}]}),
+                    (t + 0.6, {"send": [{"id": "s1", "outcome": "landed"}],
+                               "flights": flights(n, [{"id": "oak/new", "name": "New work", "agent": "claude",
+                                                       "state": "working", "since": 0, "children": []}])})])
+                assert "oak/new" in fl.flock.bodies and fl.give == 1.0 and not sc.flights_faulted
+                sc.handle({"flight_pulse": {"id": "oak/t0", "way": "in"}}, t)
+                assert fl.flock.beams
+                _, t = run(sc, t, 2.0, half, [(t, {"state": "ready", "send": []})])
+                assert fl.flock.bodies["oak/new"].last is not None and fl.out == 1.0
+        # It gives way to a diagram or a card's frame, the answer panel and the viewer.
+        for attr, value in (("form", "render"), ("flights_panel", True), ("view", object())):
+            saved = getattr(sc, attr)
+            for want in (0.0, 1.0):
+                setattr(sc, attr, value if want == 0.0 else saved)
+                for k in range(90):
+                    fl.step(sc, t + k / 30, False)
+                t += 3.0
+                assert fl.give == want, (attr, fl.give)
+        # The Panel closes: the desktop's hover view folds the orrery away and is back on its crescent.
+        sc.rail_half = fl.rail_half = None
+        sc.lift, sc.rest_pad = 196, REST_PAD
+        run(sc, t, 2.0, None)
+        assert not fl.visible() and fl.flock.stage is familiars.CRESCENT and fl.y_anchor is not None
+    print("panel orrery (always out, fitted at 280/360/480 px for 1-16 threads, through the turn, sends, births): ok")
+
+
+def _check_rail_window():
+    """The panel's window, built with stand-in widgets: resizable so it takes the full height Hyprland gives it, the
+    feed unable to widen it, the overlay button, and a close from Hyprland that maps it again. The layer check finds a
+    missing rook-rail layer, the tick maps it again, and relay.py answers to panel and to its old name, rail."""
+    class Fake:
+        made = []
+
+        def __init__(self, *_a, **kw):
+            self.kw, self.calls = kw, []
+            Fake.made.append(self)
+
+        def __getattr__(self, name):
+            return lambda *a, **_k: self.calls.append((name, *a))
+
+    gtk = types.SimpleNamespace(**{n: type(n, (Fake,), {}) for n in (
+        "Window", "Box", "Label", "Button", "Separator", "ScrolledWindow", "DrawingArea", "Image", "Entry")},
+        Orientation=Gtk.Orientation,
+        Align=Gtk.Align, PolicyType=Gtk.PolicyType, CssProvider=Gtk.CssProvider,
+        StyleContext=types.SimpleNamespace(add_provider_for_display=lambda *_: None),
+        STYLE_PROVIDER_PRIORITY_APPLICATION=Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    names = ("init_for_window", "set_namespace", "set_layer", "set_keyboard_mode", "set_anchor", "set_respect_close")
+    saved = {n: getattr(LayerShell, n, None) for n in names}
+    saved_gtk, saved_hypr = Gtk, _hypr_socket
+    layer = []
+    try:
+        for n in names:
+            setattr(LayerShell, n, lambda *a, n=n: layer.append((n, *a[1:])))
+        globals()["Gtk"] = gtk
+        ov = Overlay.__new__(Overlay)
+        ov._rail_preview = ov._close_rail = lambda *_: None
+        Overlay._build_rail(ov)
+        win = ov.rail_win
+        assert isinstance(win, gtk.Window) and "resizable" not in win.kw, win.kw
+        assert ("set_hide_on_close", True) in win.calls and ("set_opacity", 0.0) in win.calls
+        assert ("set_respect_close", True) in layer and ("set_layer", LayerShell.Layer.TOP) in layer
+        signals = {c[1]: c[2] for c in win.calls if c[0] == "connect"}
+        assert set(signals) == {"close-request", "map", "unmap"}, signals
+        feed = next(w for w in Fake.made if isinstance(w, gtk.ScrolledWindow)).kw
+        assert feed["vexpand"] and not feed["hexpand"] and feed["hscrollbar_policy"] == Gtk.PolicyType.NEVER
+        assert feed["propagate_natural_width"] is False and feed["propagate_natural_height"] is False
+        buttons = [w.kw.get("label") for w in Fake.made if isinstance(w, gtk.Button)]
+        assert buttons == ["Overlay", None] and not hasattr(ov, "rail_pills"), buttons  # Switch and send only.
+        _check_rail_lists(ov, gtk, Fake)
+    finally:
+        globals()["Gtk"] = saved_gtk
+        for n, fn in saved.items():
+            if fn is None:
+                delattr(LayerShell, n)
+            else:
+                setattr(LayerShell, n, fn)
+
+    # Hyprland closes the open panel's surface: close-request keeps the window and schedules one debounced remap,
+    # deduplicating rapid closes and capping bursts so a failing output cannot busy-loop.
+    shown, sizes, logged = [True], [], []
+    mon = types.SimpleNamespace(get_connector=lambda: "DP-1", is_valid=lambda: True)
+    ov.rail_win = types.SimpleNamespace(set_visible=lambda v: (shown.__setitem__(0, v), logged.append(v)),
+                                        get_visible=lambda: shown[0], get_mapped=lambda: shown[0],
+                                        set_default_size=lambda *wh: sizes.append(wh))
+    ov.rail_body = types.SimpleNamespace(set_size_request=lambda *_: None)
+    ov.rail_open, ov.rail_width, ov._rail_monitor, ov._rail_on, ov._rail_mapped_at = True, 360, mon, mon, 0.0
+    ov._rail_remap_id, ov._rail_remaps = 0, []
+    ov._rail_beat, ov._rail_refresh, ov._rail_status_line = RAIL_FEED_SECONDS - 1, lambda: None, lambda: None
+    saved_zone, saved_timeout = LayerShell.set_exclusive_zone, GLib.timeout_add
+    timeouts = []
+    LayerShell.set_exclusive_zone = lambda *_: None
+    GLib.timeout_add = lambda ms, fn, *a: timeouts.append((ms, fn, a)) or len(timeouts)
+    try:
+        assert Overlay._rail_closing(ov, None) is True and len(timeouts) == 1 and timeouts[0][0] == 300
+        assert Overlay._rail_closing(ov, None) is True and len(timeouts) == 1  # Deduplicated while pending.
+        _, fn, args = timeouts.pop()
+        assert fn(*args) is False and ov._rail_remap_id == 0 and logged == [False, True] and shown[0] and sizes == [(360, 0)]
+        # Burst of repeated closes caps at 3 remaps in 10 s instead of busy-looping.
+        for _ in range(5):
+            assert Overlay._rail_closing(ov, None) is True
+            if timeouts:
+                _, fn, args = timeouts.pop()
+                assert fn(*args) is False
+        assert len(ov._rail_remaps) == 3 and not timeouts
+        # The layer check: the open panel mapped long enough, with no rook-rail layer in Hyprland's list, is off.
+        listed = {"DP-1": {"levels": {"2": [{"namespace": "rook-overlay"}]}}}
+        globals()["_hypr_socket"] = lambda _r, raw=False: listed
+        ov._rail_mapped_at = time.monotonic() - 5.0
+        assert Overlay._off_screen(ov, rail=True) is True
+        logged.clear()
+        assert Overlay._rail_tick(ov) is True and logged == [False, True]  # The tick maps it again.
+        listed["DP-1"]["levels"]["2"].append({"namespace": "rook-rail"})
+        assert Overlay._off_screen(ov, rail=True) is False
+        listed["DP-1"]["levels"]["2"].pop()
+        ov._rail_mapped_at = time.monotonic()
+        assert Overlay._off_screen(ov, rail=True) is False  # Within the map grace.
+        ov._rail_mapped_at, ov.rail_open, ov._rail_remaps = 0.0, False, []
+        assert Overlay._off_screen(ov, rail=True) is False and Overlay._rail_closing(ov, None) is True and not timeouts
+    finally:
+        LayerShell.set_exclusive_zone = saved_zone
+        globals()["_hypr_socket"], GLib.timeout_add = saved_hypr, saved_timeout
+
+    # relay.py panel, and rail as its old name, against a stand-in overlay on a scratch socket.
+    import select
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="rkp-") as folder:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(os.path.join(folder, "rook-rail.sock"))
+        sock.listen(2)
+        relay = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay.py")
+        with sock:
+            for word, reply, said in (("panel", {"ok": True, "open": False}, "The panel is closed."),
+                                      ("rail", {"ok": True, "open": True, "width": 360, "monitor": "DP-1"},
+                                       "The panel is open, 360 px wide on DP-1.")):
+                proc = subprocess.Popen([sys.executable, relay, word, "status"], stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True,
+                                        env={**os.environ, "XDG_RUNTIME_DIR": folder, "ROOK_AGENT": ""})
+                assert select.select([sock], [], [], 10)[0], f"relay.py {word} never asked"
+                conn, _ = sock.accept()
+                with conn, conn.makefile("rw") as f:
+                    assert json.loads(f.readline()) == {"action": "status"}
+                    f.write(json.dumps(reply) + "\n")
+                out, err = proc.communicate(timeout=10)
+                assert proc.returncode == 0 and out.strip() == said, (word, out, err)
+
+
+def _check_rail_chip(home, docked):
+    """The stream on the chip: the same glide's push through _SPRING_COMP (it compiles, the springs stay on the chip
+    throughout and nothing reads them back) lands the grains where Python's springs do. Skipped where this machine has
+    no surfaceless EGL."""
+    ctx, why = _surfaceless_gl()
+    if ctx is None:
+        print(f"panel stream on the chip: skipped, {why}")
+        return
+    ctx.make_current()
+    try:
+        gl = _DustGL(None, ctx)
+    finally:
+        ctx.clear_current()
+    cpu, chip, reads = Scene(0.0), Scene(0.0), []
+    chip.spring_back = lambda: (reads.append(1), gl.read_springs(chip))
+    for sc in (cpu, chip):
+        sc.handle({"state": "ready"}, 0.0)
+    t, t0, gone, before, worst, wake = 0.0, 2.0, 0.0, None, 0.0, 0.0
+    peak, rest = t0 + RAIL_IN * 0.45, None
+    while t < t0 + RAIL_IN + 0.6:
+        push = _rail_glide_at(home, docked, t0, t, RAIL_IN)[2] if t >= t0 else (0.0, 0.0)
+        gone = max(gone, math.hypot(*push))
+        if t >= t0 and before is None:
+            before = len(reads)  # The resting third's hand-over is done: a read back from here on is a stall.
+            rest = list(cpu.x)
+        if rest is not None and peak <= t < peak + 1 / 60 or t + 1 / 60 >= t0 + RAIL_IN + 0.6:
+            gl.read_springs(chip)  # The wake at its longest, and the grains landed: the chip's against Python's.
+            worst = max([worst] + [math.hypot(cpu.x[i] - chip.x[i], cpu.y[i] - chip.y[i]) for i in cpu.idx])
+            wake = max([wake] + [abs(cpu.x[i] - rest[i]) for i in cpu.idx])
+        t += 1 / 60
+        for sc in (cpu, chip):
+            sc.push = push
+        chip.spring_gl = True
+        cpu.step(t)
+        chip.step(t)
+        ctx.make_current()
+        try:
+            gl.step_springs(chip)
+        finally:
+            ctx.clear_current()
+    assert chip.springs_on_gpu and gone > RAIL_PUSH * 0.9 and len(reads) == before, (chip.springs_on_gpu, gone, reads)
+    assert cpu.idx == chip.idx and worst < 1.0 and wake > 80.0, (worst, wake)
+    print(f"panel stream on the chip (no read back, a {wake:.0f} px wake, {worst:.3f} px from Python's springs): ok")
 
 
 def _check_links():
@@ -18446,6 +20179,19 @@ def _check_render():
         sa.step(t)
         if k >= 60 and sa.dispatch_active(t):
             assert sa.form in devs_pack.SEND_FORMS, (t, sa.form, "the answer cut the fan")
+    # With the typing box open, both targets stay on the orbit in the overlay and the pinned Panel.
+    for half in (None, 180.0):
+        sa = Scene(0.0)
+        sa.rail_half, sa.spring_gl, sa.flights_panel = half, True, True
+        sa.handle({"state": "thinking", "activity": "t3_pending_request",
+                   "flights": [{"id": fid, "state": "working"} for fid in ("a", "b")]}, 0.0)
+        sa.handle({"activity": "t3_thread_send", "send": [{"name": "Opus", "flight": "a"},
+                                                         {"name": "Neon", "flight": "b"}]}, 0.1)
+        for t in (0.1, 0.2, 0.3, 0.4):
+            sa.flights.step(sa, t, False)
+            sa.flights.gl_rows(t, sa.flights_y_offset())
+        assert sa.dispatch.orrery and not sa.dispatch.eval_gl_rows(1.2), half
+        assert all(row.get("thrown") for row in sa.dispatch.rows), half
     sa = Scene(0.0)
     sa.handle({"state": "thinking", "activity": "t3_thread_read"}, 0.0)
     sa.step(0.5)
@@ -19323,17 +21069,12 @@ def _check_send_window_gl():
         SEND_CYCLE[:] = saved
 
 
-def _check_send_window_gl_one():
-    """The same send drawn by the chip (_DustGL, its springs on the chip) in a GL context with no window: across the
-    widen and the narrow, the lit dust's mean x on the screen never jumps, and no frame is blank. Skipped where this
-    machine has no surfaceless EGL."""
+def _surfaceless_gl():
+    """A GL 4.4 context with no window, for the checks: (context, None), or (None, why) where this machine has none."""
     try:
         egl = ctypes.CDLL("libEGL.so.1")
     except OSError:
-        egl = None
-    if egl is None:
-        print("send window on the chip: skipped, no libEGL")
-        return
+        return None, "no libEGL"
     egl.eglGetPlatformDisplay.restype = egl.eglCreateContext.restype = ctypes.c_void_p
     egl.eglGetPlatformDisplay.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
     egl.eglInitialize.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
@@ -19344,14 +21085,22 @@ def _check_send_window_gl_one():
     cfg, n = ctypes.c_void_p(), ctypes.c_int()
     if not (dpy and egl.eglInitialize(dpy, None, None) and egl.eglBindAPI(0x30A2) and egl.eglChooseConfig(
             dpy, (ctypes.c_int * 5)(0x3040, 8, 0x3033, 0, 0x3038), ctypes.byref(cfg), 1, ctypes.byref(n)) and n.value):
-        print("send window on the chip: skipped, no surfaceless EGL")
-        return
+        return None, "no surfaceless EGL"
     context = egl.eglCreateContext(dpy, cfg, None, (ctypes.c_int * 7)(0x3098, 4, 0x30FB, 4, 0x30FD, 1, 0x3038))
     if not context:
-        print("send window on the chip: skipped, no GL 4.4 context")
+        return None, "no GL 4.4 context"
+    return types.SimpleNamespace(make_current=lambda: egl.eglMakeCurrent(dpy, None, None, context),
+                                 clear_current=lambda: egl.eglMakeCurrent(dpy, None, None, None)), None
+
+
+def _check_send_window_gl_one():
+    """The same send drawn by the chip (_DustGL, its springs on the chip) in a GL context with no window: across the
+    widen and the narrow, the lit dust's mean x on the screen never jumps, and no frame is blank. Skipped where this
+    machine has no surfaceless EGL."""
+    ctx, why = _surfaceless_gl()
+    if ctx is None:
+        print(f"send window on the chip: skipped, {why}")
         return
-    ctx = types.SimpleNamespace(make_current=lambda: egl.eglMakeCurrent(dpy, None, None, context),
-                                clear_current=lambda: egl.eglMakeCurrent(dpy, None, None, None))
     saved_pal = PALETTE
     _use_theme("dark")
     try:
@@ -19843,6 +21592,9 @@ def main():
         return 0
     if "--check-viewer" in args:
         _check_viewer()
+        return 0
+    if "--check-rail" in args:
+        _check_rail()
         return 0
     return Overlay(demo="--demo" in args, theme=theme, wow="--wow" in args, pack=pack).run(None)
 
