@@ -298,6 +298,33 @@ fn anchored_orrery() {
         last = Some(y);
     }
     assert!((last.unwrap() + 380.).abs() < 0.1);
+
+    // Mid-turn infold: closing while a non-loop form is active must fold to form_y (0), not rest_y (-380).
+    h.command(br#"{"cmd":"form","form":"send_genesis"}"#).unwrap();
+    h.command(br#"{"cmd":"form_y","value":0}"#).unwrap();
+    h.command(br#"{"cmd":"orbit_y","value":0}"#).unwrap();
+    h.command(br#"{"cmd":"open"}"#).unwrap();
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    h.command(br#"{"cmd":"close"}"#).unwrap();
+    let [start, end, ..] = h.gpu.time.orbit.bodies()[SYSTEMS];
+    let mut last: Option<f32> = None;
+    let mut layout_y: Option<f32> = None;
+    for _ in 0..119 {
+        assert!(h.tick(DT, None, 1., 0., 0.));
+        let data = read(&h.gpu, &h.gpu.rows);
+        let rows = &bytemuck::cast_slice::<_, [f32; 12]>(&data)[start as usize..end as usize];
+        let y = rows.iter().map(|p| p[1]).sum::<f32>() / rows.len() as f32;
+        if let Some(prev) = last {
+            assert!((y - prev).abs() < 10.);
+        }
+        last = Some(y);
+        let layout = Json::parse(h.layout().as_bytes()).unwrap();
+        if let Some(p) = layout["planets"].list().and_then(|ps| ps.first()) {
+            layout_y = p["y"].number();
+        }
+    }
+    assert!(last.unwrap().abs() < 0.1, "got {:?}", last);
+    assert!(layout_y.unwrap().abs() < 1.0, "got {:?}", layout_y);
 }
 
 // Compare actual GPU rows before and after folding the very same planet and moons.

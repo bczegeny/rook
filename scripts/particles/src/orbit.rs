@@ -482,13 +482,13 @@ impl Orbit {
         open: f32,
         closing: bool,
         offset: f32,
-        rest_y: f32,
+        fold_y: f32,
     ) {
         use std::fmt::Write;
         let rows = self.bodies();
         let progress = if closing { 1. - open as f64 } else { 0. };
         let k = 1. - peel(progress, 0.);
-        let anchor = f64::from(offset + rest_y) + k * f64::from(self.y - rest_y);
+        let anchor = f64::from(offset + fold_y) + k * f64::from(self.y - fold_y);
         let (sin, cos) = swirl(progress, 0.).1.sin_cos();
         let aspect = rows[SYSTEMS - 2][1] as f64 / rows[SYSTEMS - 2][2] as f64;
         let mut comma = "";

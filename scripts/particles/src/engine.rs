@@ -226,8 +226,9 @@ impl EngineHandle {
             self.offset + t.orbit.y
         );
         if self.visible() {
+            let fold_y = if p.name == "loop" { g.rest_y } else { p.form_y };
             t.orbit
-                .layout(&mut out, t.open(), t.closing, self.offset, g.rest_y);
+                .layout(&mut out, t.open(), t.closing, self.offset, fold_y);
         }
         out.push_str("]}");
         out

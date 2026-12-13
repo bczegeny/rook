@@ -147,8 +147,9 @@ fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
         if reach>1e-6 { tail = 0.75*(0.5-0.5*along/reach)+0.25*order; }
         let turn = swirl(progress,tail);
         let r = 1.0-peel(turn.x,0.0);
-        let center = vec2f(0,orbit_cy-frame.rest_y) + vec2f(seat.x,dy)*cos(turn.y) + t*sin(turn.y);
-        p.a0 = vec4f(vec2f(0,frame.rest_y)+r*center+width*offset,p.a0.z*light*(1.0-0.35*release*tail),p.a0.w);
+        let fold_y = select(frame.rest_y,frame.form_y,frame.mode.y > 0.0);
+        let center = vec2f(0,orbit_cy-fold_y) + vec2f(seat.x,dy)*cos(turn.y) + t*sin(turn.y);
+        p.a0 = vec4f(vec2f(0,fold_y)+r*center+width*offset,p.a0.z*light*(1.0-0.35*release*tail),p.a0.w);
         if p.a2.z<0.0 {p.a1.z*=width; p.a0.z*=1.0-smoothstep(0.0,0.32,k);}
         rows[i]=p;
     }

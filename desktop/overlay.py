@@ -11582,6 +11582,7 @@ class _ParticleEngine:
         self.layout, self.sent, self.events, self.ids = {}, {}, set(), []
         self.level_at = -math.inf
         self.layout_bytes = None
+        self.origin, self.update_input = (0, 0), False
         self.anchor = self.glide = self.wide = 0.0
         self.handle = None  # A viewer or flipbook alone never starts Vulkan.
 
@@ -11682,7 +11683,7 @@ class _ParticleEngine:
                 self.sent.pop("selection", None)  # A birth selects genesis in Rust.
         self.events = due
 
-    def _crop(self, scene, width, height, centre, scale):
+    def _crop(self, scene, width, height, centre, scale, at_rest):
         """Keep the crop on whole device pixels. The springs stay in working-centre coordinates."""
         cx, cy = centre
         orbit = scene.flights and scene.flights.visible()
@@ -11690,15 +11691,16 @@ class _ParticleEngine:
             return 0, 0, width, height
         if orbit:
             w, h, y = 768, 360, cy + scene.flights_y_offset()
-        elif self.glide or not scene.home or self.layout.get("active"):
-            w, h, y = 256, 208, cy
+        elif self.glide or not at_rest or self.layout.get("active"):
+            w, h, y = 256, 208, (cy + scene.rest_y_offset() if at_rest else cy)
         else:
             w, h, y = 192, 128, cy + scene.rest_y_offset()
         w = min(width, math.ceil(w * scale / 64) * 64)
         # The bloom pass samples at quarter resolution. Keep its grid fixed across crops.
         h = min(height, math.ceil(h * scale / 4) * 4)
         x = min((width - w) // 4, max(0, round((cx * scale - w / 2) / 4))) * 4
-        if self.glide or orbit and (not scene.home or abs(scene.flights_y_offset() - scene.rest_y_offset()) > 1):
+        if (self.glide or (not orbit and at_rest and self.layout.get("active"))
+                or orbit and (not scene.home or abs(scene.flights_y_offset() - scene.rest_y_offset()) > 1)):
             return x, 0, w, height
         y = min((height - h) // 4, max(0, round((y * scale - h / 2) / 4))) * 4
         return x, y, w, h
@@ -11708,7 +11710,9 @@ class _ParticleEngine:
             self.handle = self.lib.rook_engine_new(None, 0)
             if not self.handle:
                 raise RuntimeError("could not start the Rust particle engine")
+        prev_selection = self.sent.get("selection")
         self.select(scene)
+        selection_changed = self.sent.get("selection") != prev_selection
         self.change("theme", value="light" if PALETTE is THEMES["light"] else "dark")
         rest_y = scene.rest_y_offset()
         self.change("rest_y", value=rest_y)
@@ -11722,11 +11726,12 @@ class _ParticleEngine:
         self.flights(scene)
         dt = 1 / 60 if self.last is None else min(0.1, max(0.0, scene.last - self.last))
         self.last = scene.last
-        anchor = 0.0 if scene.home and not scene.dispatch else form_y - rest_y
+        at_rest = (scene.home and not scene.dispatch) or (not selection_changed and self.layout.get("form") == "loop")
+        anchor = 0.0 if at_rest else form_y - rest_y
         self.glide = 1.2 if anchor != self.anchor else max(0.0, self.glide - dt)
         self.anchor = anchor
         self.wide = 1.2 if scene.dispatch or scene.state == "frame" else max(0.0, self.wide - dt)
-        x, y, visible, height = self._crop(scene, width, height, centre, scale)
+        x, y, visible, height = self._crop(scene, width, height, centre, scale, at_rest)
         self.origin = x, y
         # Pad only the readback when the window itself is narrower than an aligned crop.
         width = (visible + 63) // 64 * 64
@@ -20442,6 +20447,11 @@ def _check_rust_engine():
             scene.handle({"state": "ready"}, scene.last)
             frames(50, up)
             assert scene.form == "loop" and abs(up[-1] - scene.rest_pad) < 10
+            # Keep the resting loop in view if glide expires while Rust still reports active.
+            engine.glide = 0.0
+            engine.layout = {**engine.layout, "active": True}
+            lagged = gl.draw_main(scene, WIDTH, 640, centre, 1, None)
+            assert lagged.get_height() == 640 and abs(centroid(lagged) - scene.rest_pad) < 10
             frames(25, up)
             assert len(engine.pixels) == 192 * 128 * 4
             print(f"Same-tick crop change {delta:.4f} px")

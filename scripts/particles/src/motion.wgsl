@@ -147,8 +147,9 @@ fn trace(s: Seed) -> Particle {
             let t = u - 1.65*u*u*(1.0-u)*lag;
             var th = angle + min(end-a,(a-start)*sweep/(span-sweep))*gather;
             th += -0.22*sin(2.0*th) + swirl(progress,lag).y;
+            let fold_y = select(frame.rest_y,frame.form_y,frame.mode.y > 0.0);
             let rim_pt = vec2f(0,frame.orbit_y+24.0)+bodies[ORBIT].place.yz*vec2f(sin(th),cos(th));
-            xy = mix(rim_pt,vec2f(0,frame.rest_y),t);
+            xy = mix(rim_pt,vec2f(0,fold_y),t);
             let rim = 1.0-smoothstep(0.15,0.55,progress);
             let glow = 0.55*gather;
             let trail = glow*smoothstep(0.0,0.35,1.0-lag);
@@ -220,7 +221,7 @@ fn comet(i: u32, slot: u32) -> Particle {
     let send = bodies[THROWS + slot/72u].place;
     let b = bodies[u32(send.x)].place;
     let side = select(-1.0,1.0,b.x >= 0.0);
-    let start = vec2f(side*58.0,frame.form_y);
+    let start = vec2f(side*58.0,select(frame.rest_y,frame.form_y,frame.mode.y > 0.0));
     let d = b.xy-start;
     let mid = start + vec2f(side*max(70.0,0.5*length(d)),0) + 0.25*d;
     let end = b.xy-normalize(b.xy-mid)*b.z;
