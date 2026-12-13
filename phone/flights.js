@@ -153,7 +153,7 @@ const RookFlights = (() => {
     const native = () => typeof RookPresence !== "undefined" && RookPresence.stats.metalV2;
     const metalBoxes = [];
     let roster = [], metalOpen = false, metalHover = null, metalColors = null;
-    let metalContext = null, snapshot = null, rosterDirty = true;
+    let metalContext = null, snapshot = null, layoutFresh = false, rosterDirty = true;
     const returning = new Set();
 
     // Keep a returning planet in Rust's roster until its last grains reach the loop.
@@ -202,18 +202,17 @@ const RookFlights = (() => {
       const hover = fl.hoverOn || now < fl.hoverUntil;
       const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
         (fan || ctx.resting && (hover || fl.view === "always")));
-      const prevSnapshot = snapshot;
       if (metalOpen !== open) {
         metalOpen = open;
-        snapshot = null;  // Wait for a fresh post-transition layout before firing throws.
+        layoutFresh = false;  // Wait for a fresh post-transition layout before firing throws.
         RookPresence.sendCommand({ cmd: "orrery", open });
       }
-      const drop = open ? (fan ? DROP : 0) : (prevSnapshot?.open ? fl.drop : 0);
+      const drop = open ? (fan ? DROP : 0) : (snapshot?.open ? fl.drop : 0);
       if (fl.drop !== drop) {
         fl.drop = drop;
         RookPresence.sendCommand({ cmd: "offset_y", value: drop });
         // A bang selects Genesis even if the host already reported the end of the turn.
-        if (!drop && ctx.resting && prevSnapshot?.form === "send_genesis") {
+        if (!drop && ctx.resting && snapshot?.form === "send_genesis") {
           RookPresence.sendCommand({ cmd: "state", state: "rest" });
         }
       }
@@ -227,7 +226,7 @@ const RookFlights = (() => {
         metalHover = hit;
         RookPresence.sendCommand({ cmd: "hover", index: hit });
       }
-      if (fan && open && snapshot?.open === 1 && !snapshot.closing) {
+      if (fan && open && layoutFresh && snapshot?.open === 1 && !snapshot.closing) {
         for (const row of fl.fan.rows) {
           if (row.familiar || now < fl.fan.t0 + row.begin || !bodies.has(row.flight)) continue;
           const index = roster.findIndex((p) => p.id === row.flight);
@@ -241,6 +240,7 @@ const RookFlights = (() => {
 
     function metalLayout(layout, now) {
       snapshot = layout;
+      layoutFresh = true;
       if (returning.size) {
         for (const id of returning) if (!layout.planets.some((p) => p.id === id)) {
           returning.delete(id);
