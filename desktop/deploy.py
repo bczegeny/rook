@@ -517,6 +517,7 @@ def _check_windows_recovery():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
+        desk.refuse_real_state()
         _check_windows_recovery()
     elif desk.IS_WINDOWS and (sys.argv[1:] or Path(__file__).name == "recover.py"):
         sys.exit(windows_recover(sys.argv[1:]))

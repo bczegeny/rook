@@ -12435,35 +12435,40 @@ class Companion:
         router = self.make_mac_talk_router()
         if helper_proc.stdout is None:
             return
-        async for event in messages(helper_proc.stdout, private=True):  # Any length: a typed paste can be long.
-            if not isinstance(event, dict):
-                continue
-            kind = event.get("type") or event.get("event")
-            if kind in ("keys_ready", "keys_unavailable"):
-                self.mac_keys = {**event, "type": kind}  # relay.py verify's keys row reads it through probe keys.
-            elif kind == "talk_keys_armed" and self.mac_keys \
-                    and self.mac_keys.get("type") == "keys_ready":
-                self.mac_keys = {**self.mac_keys, "keys": event.get("keys")}
-            elif kind == "talk_keys_refused":
-                self.log("talk_keys_refused", reason=event.get("reason"))
-            elif kind == "ready":
-                self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
-                self.send_answers()
-            elif kind == "typed":  # The owner typed on the panel's card.
-                images = []
-                for data in event.get("images") if isinstance(event.get("images"), list) else ():
-                    try:  # The page's pasted images, as base64.
-                        images.append(base64.b64decode(data, validate=True))
-                    except (TypeError, ValueError):
-                        self.log("paste_lost", error="not base64")
-                self.typed(event.get("text"), images)
-            elif kind == "talk_key":
-                self.last_key = time.monotonic()
-                self.save_presence()
-                router.handle({**event, "type": kind})
-            elif kind in ("permission", "interrupt", "debug_replay", "loop_click", "answer_closed",
-                          "shown", "closed", "show_error", "open_media", "rendered"):
-                self.panel_event({**event, "event": kind}, helper=True)
+        try:
+            async for event in messages(helper_proc.stdout, private=True):  # Any length: a typed paste can be long.
+                if not isinstance(event, dict):
+                    continue
+                kind = event.get("type") or event.get("event")
+                if kind in ("keys_ready", "keys_unavailable"):
+                    self.mac_keys = {**event, "type": kind}  # relay.py verify's keys row reads it through probe keys.
+                elif kind == "talk_keys_armed" and self.mac_keys \
+                        and self.mac_keys.get("type") == "keys_ready":
+                    self.mac_keys = {**self.mac_keys, "keys": event.get("keys")}
+                elif kind == "talk_keys_refused":
+                    self.log("talk_keys_refused", reason=event.get("reason"))
+                elif kind == "ready":
+                    self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
+                    self.send_answers()
+                elif kind == "typed":  # The owner typed on the panel's card.
+                    images = []
+                    for data in event.get("images") if isinstance(event.get("images"), list) else ():
+                        try:  # The page's pasted images, as base64.
+                            images.append(base64.b64decode(data, validate=True))
+                        except (TypeError, ValueError):
+                            self.log("paste_lost", error="not base64")
+                    self.typed(event.get("text"), images)
+                elif kind == "talk_key":
+                    self.last_key = time.monotonic()
+                    self.save_presence()
+                    router.handle({**event, "type": kind})
+                elif kind in ("permission", "interrupt", "debug_replay", "loop_click", "answer_closed",
+                              "shown", "closed", "show_error", "open_media", "rendered"):
+                    self.panel_event({**event, "event": kind}, helper=True)
+        finally:
+            self.panel_media.clear()
+            if self.phone and self.phone.server and hasattr(self.phone.server, "clear_media"):
+                self.phone.server.clear_media()
 
     async def run(self):
         # Restore any music left ducked by an earlier crash first, before voice, socket, or agent launch.

@@ -63,8 +63,11 @@ pub fn launch(args: &[String]) -> Result {
         return Err("Supply the Python executable.".into());
     }
     let exe = env::current_exe()?;
-    let state = PathBuf::from(env::var_os("USERPROFILE").ok_or("Missing user profile.")?)
-        .join(".local/state/rook");
+    let state = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("rook"),
+        None => PathBuf::from(env::var_os("USERPROFILE").ok_or("Missing user profile.")?)
+            .join(".local/state/rook"),
+    };
     fs::create_dir_all(&state)?;
     let old = exe.with_extension("exe.old");
     let mut restoring = false;

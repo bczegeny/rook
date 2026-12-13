@@ -361,9 +361,12 @@ if ($Service -eq 'yes') {
         Save-Startup
     }
 }
-if ($running -and (Test-Path -LiteralPath "$helper.new")) {
-    & $python $relay restart --reason 'Windows helper upgrade'
-    if ($LASTEXITCODE) { throw 'The helper update is staged. Retry relay.py restart when Rook is idle.' }
+if ($running -and ($Upgrade -or (Test-Path -LiteralPath "$helper.new"))) {
+    $reason = if (Test-Path -LiteralPath "$helper.new") { 'Windows helper upgrade' } else { 'Windows upgrade' }
+    $restartArgs = @($relay, 'restart', '--reason', $reason)
+    if ($Upgrade) { $restartArgs += @('--timeout', '1h') }
+    & $python @restartArgs
+    if ($LASTEXITCODE) { throw 'The update is installed. Retry relay.py restart when Rook is idle.' }
 } elseif (!$running -and $Service -eq 'yes') {
     Start-Process -FilePath $helper -ArgumentList $launch -WorkingDirectory $Prefix
 }
