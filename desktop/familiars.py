@@ -1686,6 +1686,9 @@ class Familiars:
                 continue
             a = TAU * hu
             lx, ly = self.loop_at(a)
+            reach = 0.5 * longer / (math.hypot(lx, ly) or 1.0)
+            if reach < 1.0:  # A form smaller than the loop, such as genesis's ball: the bump starts at its edge.
+                lx, ly = lx * reach, ly * reach
             d = math.hypot(x - lx, y - ly)
             f = longer * ease_out(min(1.0, age / SHIMMER_FORM_RUN))
             total += strength * (1.0 - age / SHIMMER_TIME) * exp(-0.5 * ((d - f) / sigma) ** 2)
@@ -3231,7 +3234,7 @@ THROW_HEAD = 2.4  # The thrown orb's light, against the loop's rest grain.
 THROW_ORB = 24  # Grains in the orb of energy at its head, ...
 THROW_TRAIL = 48  # ... and in its unbroken tail.
 THROW_TAIL = 0.2  # Seconds of its own way the tail holds behind the orb.
-THROW_PORT = 58.0  # Where it leaves: the loop's lobe tip on the planet's side, px from the loop's centre.
+THROW_PORT = 9.0  # Where it leaves: the genesis ball's edge on the planet's side, px from the loop's centre.
 THROW_SWING = 70.0  # The least it swings out from the lobe before it curves in, px, so a near planet still gets an arc.
 LOOP_REST = 1.0  # The loop's rest grain's brightness in dust rows: a limb's lit arc matches it.
 QUIET = 0.8  # The other planets' light while one asks.
@@ -3614,7 +3617,7 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
             continue
         x, y, _, size, _ = b.last
         side = 1.0 if x >= 0.0 else -1.0
-        sx, sy = side * THROW_PORT * flock.stage.loop_scale, flock.loop_y  # It leaves the loop's lobe on the planet's side, heading outward,
+        sx, sy = side * THROW_PORT * flock.stage.loop_scale, flock.loop_y  # It leaves the ball's edge on the planet's side, heading outward,
         dx, dy = x - sx, y - sy
         d = math.hypot(dx, dy) or 1.0
         mx, my = sx + side * max(THROW_SWING, 0.5 * d) + 0.25 * dx, sy + 0.25 * dy  # and swings round into the planet.
