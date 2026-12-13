@@ -5189,10 +5189,10 @@ class FlightsState:
         self.known = {f["id"]: f for f in flights}
 
     def _born(self, f, now, scene):
-        """A new flight. Shown, it takes its own seat: when the fan shows its send, or a send's genesis burst just
+        """A new flight. Shown, it takes its own seat: when the fan shows its launch, or a send's genesis burst just
         left, it is born there in a big bang as the burst's wave reaches it, and that row's strand draws back and its
-        head and name give way to it; else it condenses there. Hidden, it simply takes its seat, unless a send's fan is
-        opening the view: then it is born so too."""
+        head and name give way to it; else it condenses there, and a send to it takes the ball's beam. Hidden, it
+        simply takes its seat, unless a send's fan is opening the view: then it is born so too."""
         if not self.visible() and not self._fan_at_loop(scene, now):
             return self._add(f, now)
         self._wave(scene, now)  # Its send's wave is due before the planet's bang is timed to it.
@@ -5203,9 +5203,11 @@ class FlightsState:
             b = self._add(f, now)
             b.origin = (0.0, 0.0)
             row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
-            # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang). This
-            # send's strand draws back into its port as it lights.
-            self.flock.bang(f["id"], at)
+            if row.get("launch"):
+                # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang).
+                # This send's strand draws back into its port as it lights.
+                self.flock.bang(f["id"], at)
+            # Else a thread that exists wakes: its planet condenses at its seat, and _throw gives it the ball's beam.
             if row.get("poured") is None:  # A launch's strand never left (see Scene.handle): it stays in its port.
                 row["poured"] = now - ds.t0
             return b
@@ -5234,14 +5236,16 @@ class FlightsState:
         throws a comet into that planet, and the planet glows as it lands (Familiars.throw)."""
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         for row in ds.rows if ds is not None and self.visible() else ():
-            if row["familiar"] or row["more"] or not row.get("flight") or now > ds.t0 + row["begin"]:
-                continue  # Thrown already, a new planet's, folded, or its strand has left for its name.
+            if (row.get("thrown") or row.get("launch") or row["more"] or not row.get("flight")
+                    or now > ds.t0 + row["begin"] and not row.get("held")):
+                continue  # Thrown already, a new planet's, folded, or its strand has left for its name. A held wake
+                # has no strand: its beam waits for its planet, however late it comes.
             b = self.flock.bodies.get(row["flight"])
             if b is None or b.last is None or b.finish_at is not None or (
                     b.bang_at is not None and now < b.bang_at + familiars.BANG):
                 continue  # Not a planet in flight: the strand keeps its name.
             row["familiar"] = row["thrown"] = True
-            self.flock.throw(b.tid, ds.t0 + row["begin"])
+            self.flock.throw(b.tid, max(now, ds.t0 + row["begin"]))
         # No other throw is left to come: a send torn down, or one a later send replaced.
         due = {(r["flight"], ds.t0 + r["begin"]) for r in ds.rows if r.get("thrown")} if ds is not None else set()
         if any(th[1] > now and th not in due for th in self.flock.throws):
@@ -5748,8 +5752,8 @@ class Scene:
         self.dispatch_hold = DISPATCH_HOLD
         self.monitor_width = 2000.0
         self.fanned_at = None  # The activity_at of the activity whose send fan has shown; after it, no send form.
-        self.send_burst = 1.0  # Genesis: 1 bursts for a send that starts a thread, 0 breathes out to one in flight.
-        self.held_sends = {}  # Ids of the sends held as launches (see handle), so a list sent again keeps them held.
+        self.send_burst = 1.0  # Genesis: 1 bursts for a send that starts a thread, 0 pulses to a thread that exists.
+        self.held_sends = {}  # Ids of the sends held (see handle), so a list sent again keeps them held: True a launch.
         self.genesis_fire = None  # When this thinking turn's one big bang fires (see handle), or None.
         # The companion stage (see CompanionStage): an acceleration every grain feels while the stage carries the presence, so it
         # travels as a body that trails a little; and the room a diagram lays out in there, or None for WIDTH_MAX.
@@ -5806,12 +5810,10 @@ class Scene:
         return ds.t0 + ds.rows[0]["begin"], gather
 
     def _send_new(self):
-        """Whether this send starts a thread: a row with no planet in flight behind it (a launch, whose thread has no
-        id yet, or a thread that is not in flight)."""
-        fl = self.flights
-        live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
+        """Whether this send starts a thread: a launch among its rows. Only a launch gets the big bang: a send to a
+        thread that exists, in flight or not, gets the ball's pulse."""
         rows = self.dispatch._tracked_rows() if self.dispatch is not None else []  # Folded rows count too.
-        return not rows or any(r.get("flight") not in live or live[r["flight"]].finish_at is not None for r in rows)
+        return not rows or any(r["launch"] for r in rows)
 
     def dispatch_leaving(self, now=None):
         if self.dispatch is None:
@@ -6430,6 +6432,8 @@ class Scene:
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
                     if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
+                        for r in ds._tracked_rows():  # A launch names no thread yet; sent again with its id, it still is.
+                            r["launch"] = not r["flight"] or bool(self.held_sends.get(r["id"]))
                         new = 1.0 if self._send_new() and not spent else 0.0
                         self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
                         if spent:
@@ -6440,10 +6444,10 @@ class Scene:
                                 self.genesis_fire = ds.burst_fire
                         if self.flights_view != "off" and not self.flights_faulted and self._flights_can_draw():
                             ds.orrery = True  # The orrery alone shows the send: births and comets, never a fan row.
-                            # A launch (no thread yet), or a send that wakes a thread with no planet in flight (see
-                            # _send_new), shows as its planet's birth alone: no strand, head, name or mark of its own.
+                            # A launch (no thread yet), or a send that wakes a thread with no planet in flight, shows
+                            # as its planet's birth alone (FlightsState._born): no strand, head, name or mark of its own.
                             # Rook sends the turn's whole list again as each call streams in, so a send held before
-                            # stays held once its planet is in: never a send's strand or comet.
+                            # stays held once its planet is in: never a send's strand.
                             fl = self.flights
                             live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
 
@@ -6456,8 +6460,8 @@ class Scene:
                             for row in ds.rows:  # "and N more" holds too when every folded row is a held launch.
                                 if all(r["held"] for r in ds.folded_rows) if row["more"] else launch(row):
                                     row["familiar"], row["poured"], row["held"] = True, -1.0, True
-                            self.held_sends.update(dict.fromkeys(
-                                r["id"] for r in ds._tracked_rows() if r.get("held") and r["id"] is not None))
+                            self.held_sends.update({
+                                r["id"]: r["launch"] for r in ds._tracked_rows() if r.get("held") and r["id"] is not None})
                             for k in list(self.held_sends)[:-64]:  # Ids are per call: the last 64 cover a turn.
                                 del self.held_sends[k]
         if isinstance(msg.get("planet_colors"), bool):  # Read by every frame's rows and names: a change shows at once.
