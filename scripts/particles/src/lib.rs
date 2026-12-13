@@ -13,6 +13,8 @@ mod raster;
 mod sketch;
 mod thinking;
 mod voice;
+#[cfg(windows)]
+pub use live::VisualEngine;
 pub use orbit::Orbit;
 
 pub const HZ: u64 = 60;
