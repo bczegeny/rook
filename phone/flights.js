@@ -219,7 +219,10 @@ const RookFlights = (() => {
       }
       if (fan && open && !fl.fan.born && !fl.fan.pulsed) {
         fl.fan.pulsed = true;
-        RookPresence.sendCommand({ cmd: "form", form: "breath" });
+        const active = snapshot?.form || ctx.form;
+        if (active !== "breath" && active !== "send_genesis") {
+          RookPresence.sendCommand({ cmd: "form", form: "breath" });
+        }
       }
       if (metalColors !== fl.planetColors) {
         metalColors = fl.planetColors;

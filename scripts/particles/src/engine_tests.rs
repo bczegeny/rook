@@ -605,23 +605,39 @@ fn crescent_hover_fades_out() {
     let y0 = planets[0]["y"].number().unwrap();
 
     // Stopping hover fades out cleanly in 0.25s with closing=false and no swirl toward the loop.
+    // A comet thrown on a closing crescent must stay a comet (not route into the Orrery opening ripple).
+    h.command(br#"{"cmd":"throw","index":1}"#).unwrap();
     h.command(br#"{"cmd":"orrery","open":false,"crescent":true}"#)
         .unwrap();
-    assert!(h.tick(0.12, None, 1., 0., 0.));
+    assert!(h.tick(0.14, None, 1., 0., 0.));
     let mid = Json::parse(h.layout().as_bytes()).unwrap();
     assert_eq!(mid["closing"].flag(), Some(false));
-    assert!(mid["open"].number().unwrap() > 0.1 && mid["open"].number().unwrap() < 0.9);
+    assert!(mid["open"].number().unwrap() > 0.1 && mid["open"].number().unwrap() < 0.6);
     assert!((mid["planets"].list().unwrap()[0]["y"].number().unwrap() - y0).abs() < 5.0);
+    let bodies = h.gpu.time.orbit.bodies();
+    let end = bodies[SYSTEMS + 5][1] as usize;
+    let rows = read(&h.gpu, &h.gpu.rows);
+    let comet_rows = &bytemuck::cast_slice::<_, [f32; 12]>(&rows)[end..end + 72];
+    // Comet grains use radius 1.12 (vs ripple wave radius 1.064) and light > 0.5.
+    assert!(comet_rows.iter().any(|p| p[2] > 0.5 && (p[6] - 1.12).abs() < 0.01));
     assert!(h.tick(0.18, None, 1., 0., 0.));
     let shut = Json::parse(h.layout().as_bytes()).unwrap();
     assert_eq!(shut["open"].number(), Some(0.));
     assert!(shut["planets"].list().unwrap().is_empty());
 
-    // Switching to full Orrery (crescent=false) keeps the full ring and 2s swirl-close.
+    // Upgrading breath -> bang mid-gather syncs the planet's bang delay to the remaining gather time.
     h.command(br#"{"cmd":"orbit_y","value":0}"#).unwrap();
     h.command(br#"{"cmd":"orrery","open":true,"crescent":false}"#)
         .unwrap();
-    assert!(h.tick(0.6, None, 1., 0., 0.));
+    h.command(br#"{"cmd":"form","form":"breath"}"#).unwrap();
+    assert!(h.tick(1.0, None, 1., 0., 0.));
+    h.command(br#"{"cmd":"bang","index":0}"#).unwrap();
+    let birth_age = h.gpu.time.orbit.bodies()[SYSTEMS][5];
+    let expected = -(crate::genesis::SEND_FIRE - 1.0) - 0.4 - DT;
+    assert!(
+        (birth_age - expected).abs() < 0.05,
+        "birth_age={birth_age} expected={expected}"
+    );
     let full = Json::parse(h.layout().as_bytes()).unwrap();
     assert!(
         full["planets"]

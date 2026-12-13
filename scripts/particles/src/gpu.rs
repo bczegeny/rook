@@ -395,9 +395,10 @@ impl Engine {
             "bang" => {
                 self.time.opened = true;
                 p.select("genesis", tick);
+                let remaining = (crate::genesis::SEND_FIRE - p.age(tick)).max(0.);
                 self.time.orbit.event(
                     planet,
-                    -crate::genesis::SEND_FIRE - 0.4 - crate::DT,
+                    -remaining - 0.4 - crate::DT,
                     -1.,
                     0.,
                 );

@@ -96,11 +96,12 @@
   }
 
   function flightContext(now) {
-    const sending = /^send_/.test(presence.form() || "");
+    const form = presence.form() || "";
+    const sending = /^(?:send_|breath$)/.test(form);
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
     return { resting: moodAndKind()[0] === "resting", thinking: state.rook === "thinking",
-             drawable: !state.dark && !panelOpen, measure: measureName };
+             drawable: !state.dark && !panelOpen, form, measure: measureName };
   }
 
   let nameContext;
