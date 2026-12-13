@@ -187,9 +187,12 @@
     NSNumber *result = @NO;
     if (message.frameInfo.mainFrame && [message.body isKindOfClass:NSDictionary.class] &&
         [message.frameInfo.request.URL.path isEqualToString:@"/presence"]) {
+        id cmd = message.body[@"cmd"];
+        BOOL nonFatal = [cmd isKindOfClass:NSString.class] &&
+            ([cmd isEqualToString:@"throw"] || [cmd isEqualToString:@"comet"]);
         @try { result = [self handle:message.body]; }
         @catch (NSException *exception) { NSLog(@"Rook Metal: %@", exception.name); }
-        if (result == (__bridge NSNumber *)kCFBooleanFalse) {
+        if (result == (__bridge NSNumber *)kCFBooleanFalse && !nonFatal) {
             _failed = YES;
             [self stop];
         }

@@ -2328,8 +2328,10 @@ if [ "$VOICE" = "medium" ]; then
       fi
     }
     if [ "$MEDIUM_SKIP" -eq 0 ]; then
-      if [ -n "$FROM_CACHE" ] && [ -d "$FROM_CACHE/uv" ]; then UV_ENV_VARS+=("UV_OFFLINE=1"); fi
-      env "${UV_ENV_VARS[@]}" ROOK_PYTHON="$ROOK_VENV/bin/python" ROOK_PYTHON_PIN="$PYTHON_PIN" sh "$PREFIX/install/medium-voice.sh" $MEDIUM_FLAG 2>"$MEDIUM_LOG" \
+      MEDIUM_ENV=("ROOK_PYTHON=$ROOK_VENV/bin/python" "ROOK_PYTHON_PIN=$PYTHON_PIN")
+      if [ "${#UV_ENV_VARS[@]}" -gt 0 ]; then MEDIUM_ENV=("${UV_ENV_VARS[@]}" "${MEDIUM_ENV[@]}"); fi
+      if [ -n "$FROM_CACHE" ] && [ -d "$FROM_CACHE/uv" ]; then MEDIUM_ENV+=("UV_OFFLINE=1"); fi
+      env "${MEDIUM_ENV[@]}" sh "$PREFIX/install/medium-voice.sh" $MEDIUM_FLAG 2>"$MEDIUM_LOG" \
         || MEDIUM_OK=0
       if [ "$MEDIUM_PLIST_OURS" -eq 1 ] && [ -f "$MEDIUM_PLIST" ] && [ ! -L "$MEDIUM_PLIST" ]; then
         python3 -c 'import hashlib,json,sys; print(json.dumps({"sha256": hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()}))' \

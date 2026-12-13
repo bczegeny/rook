@@ -202,16 +202,18 @@ const RookFlights = (() => {
       const hover = fl.hoverOn || now < fl.hoverUntil;
       const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
         (fan || ctx.resting && (hover || fl.view === "always")));
+      const prevSnapshot = snapshot;
       if (metalOpen !== open) {
         metalOpen = open;
+        snapshot = null;  // Wait for a fresh post-transition layout before firing throws.
         RookPresence.sendCommand({ cmd: "orrery", open });
       }
-      const drop = open ? (fan ? DROP : 0) : (snapshot?.open ? fl.drop : 0);
+      const drop = open ? (fan ? DROP : 0) : (prevSnapshot?.open ? fl.drop : 0);
       if (fl.drop !== drop) {
         fl.drop = drop;
         RookPresence.sendCommand({ cmd: "offset_y", value: drop });
         // A bang selects Genesis even if the host already reported the end of the turn.
-        if (!drop && ctx.resting && snapshot?.form === "send_genesis") {
+        if (!drop && ctx.resting && prevSnapshot?.form === "send_genesis") {
           RookPresence.sendCommand({ cmd: "state", state: "rest" });
         }
       }

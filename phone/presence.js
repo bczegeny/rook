@@ -564,6 +564,7 @@ const RookPresence = (() => {
     try {
       const result = await metal.postMessage(command);
       if (result === true || command.cmd === "hit_test" && Number.isInteger(result)) return result;
+      if (result === false && (command.cmd === "throw" || command.cmd === "comet")) return false;
     } catch {}
     metalFailed();
   }

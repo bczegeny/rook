@@ -237,17 +237,26 @@ unsafe extern "C" fn rook_metal_engine_tick(
             s.surface.configure(&g.device, cfg);
         }
         let texture = match s.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => t,
+            CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => Some(t),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => None,
+            CurrentSurfaceTexture::Outdated => {
+                s.surface.configure(&g.device, cfg);
+                None
+            }
             _ => return false,
         };
-        let view = texture.texture.create_view(&Default::default());
-        if !s
-            .handle
-            .tick(dt, Some(&view), scale, width as f32 * 0.5, top)
-        {
+        if let Some(texture) = texture {
+            let view = texture.texture.create_view(&Default::default());
+            if !s
+                .handle
+                .tick(dt, Some(&view), scale, width as f32 * 0.5, top)
+            {
+                return false;
+            }
+            s.handle.gpu.queue.present(texture);
+        } else if !s.handle.tick(dt, None, scale, width as f32 * 0.5, top) {
             return false;
         }
-        s.handle.gpu.queue.present(texture);
         !s.failed.load(Ordering::Acquire) && unsafe { s.handle.write_layout(layout, cap, len) }
     }))
     .unwrap_or(false)
