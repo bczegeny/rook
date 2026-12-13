@@ -3982,6 +3982,8 @@ def _check_viewer():
         ov.scene, ov.quitting, ov.left, ov.top, ov.bounds, ov.monitor = Scene(0.0), False, 0, 0, (0, 0, 1920, 1080), None
         ov._media_job, ov._media_loaded, ov._staged, ov._video_clock, ov._viewer_region = 0, None, None, None, None
         ov.media = ov.media_leaving = ov.media_path = None
+        ov.rail_open = True
+        ov.rail_status = types.SimpleNamespace(set_label=drawn.append)
         ov.media_title, ov.media_paused, ov._media_ended_at, ov.opacity = "", False, None, 1.0
         ov.flight = ov.return_at = None
         ov.wow = ov.in_game = ov._viewer_hover = ov._scrubbing = False
@@ -3998,17 +4000,27 @@ def _check_viewer():
         LayerShell.set_keyboard_mode = lambda _win, mode: modes.append(mode)
         LayerShell.set_monitor = lambda *_: None
 
-        def show(path, close=None):
+        def show(path, close=None, preview=False):
             events.clear()
-            ov._show_media({"path": path, "title": os.path.basename(path)})
+            ov._show_media({"path": path, "title": os.path.basename(path)}, preview=preview)
             if close:
                 ov._close_media(close)
             until = time.monotonic() + 5
             while ov._media_loaded is None and time.monotonic() < until:
+                if preview:
+                    GLib.MainContext.default().iteration(False)
+                    if ov.media_path == path or "Preview unavailable" in drawn:
+                        break
                 time.sleep(0.01)
             ov._step_viewer(time.monotonic())
             return [(e["event"], os.path.basename(e["path"]), e.get("why")) for e in events]
         try:
+            # A preview never releases a staged file or answers a pending Show.
+            assert show(a, preview=True) == [] and ov.media_path == a
+            assert show(b, preview=True) == [] and ov.media_path == b
+            ov._close_media("click")
+            assert not events
+            assert show(os.path.join(tmp, "missing.png"), preview=True) == [] and "Preview unavailable" in drawn
             assert show(a) == [("shown", "still0.png", None)]
             assert show(b) == [("closed", "still0.png", "replaced"), ("shown", "still1.png", None)]
             assert ov.media_path == b and visible[0]
@@ -12436,6 +12448,8 @@ def _rail_span(text, tone):
 
 class Overlay(Gtk.Application):
     replay_on = False  # The debug_replay setting: a left click on the resting loop goes to Rook while it is on.
+    _delivery_loading = False
+    _media_preview = False
 
     def __init__(self, demo=False, theme=None, wow=False, pack=None):
         super().__init__(flags=Gio.ApplicationFlags.NON_UNIQUE)
@@ -13329,7 +13343,7 @@ class Overlay(Gtk.Application):
             button = Gtk.Button(child=tile, tooltip_text=f"{asset['title']}\n{asset['source']} · {url or path}",
                                 css_classes=["rail-asset"])
             if path:
-                button.connect("clicked", lambda _, spec=asset: self._show_media(spec))
+                button.connect("clicked", lambda _, spec=asset: self._show_media(spec, preview=True))
                 self._rail_load_thumb(thumb, path, asset["kind"] == "Video")
             elif _rail_link(url):
                 button.connect("clicked", lambda _, link=url: _open_link(link))
@@ -13836,13 +13850,17 @@ class Overlay(Gtk.Application):
             return self.monitor.get_scale()
         return float(self.win.get_scale_factor() or 1)
 
-    def _show_media(self, spec):
+    def _show_media(self, spec, *, preview=False):
         """{"show": {"path": ..., "title": ...}} shows a file; {"show": "close"} closes the viewer. The file is checked
         and decoded in a worker thread, and the swarm moves only once it is ready; a refused file moves nothing."""
         if spec == "close":
             self._close_media("rook")
             return
         path = spec.get("path") if isinstance(spec, dict) else None
+        if preview and (self._delivery_loading or (self.media is not None and self.media_path == path
+                                                  and self._vs().view and self._vs().view.closing is None)):
+            return  # A click cannot interrupt a delivery or replace its own open file.
+        self._delivery_loading = not preview
         title = spec.get("title") if isinstance(spec, dict) else None
         title = " ".join(title.split()) if isinstance(title, str) else ""
         self._media_job += 1
@@ -13851,21 +13869,43 @@ class Overlay(Gtk.Application):
         if place is not None:  # Companion Screen mode: on the focused monitor, sized for it.
             bounds, scale = place[2], place[3]
 
+        def preview_ready(result, error):
+            # Panel clicks never write into Rook's delivery slot, even if a slow decode finishes last.
+            if job != self._media_job or not self.rail_open:
+                if result is not None:
+                    result[2].close()
+            elif error:
+                self.rail_status.set_label("Preview unavailable")
+            else:
+                self._start_view(path, title, *result, preview=True)
+            return False
+
         def load():
+            result = error = None
             try:
-                self._media_loaded = (job, path, title, (*_load_media(path, bounds, scale), place), None)
-            except _MediaError as error:
-                self._media_loaded = (job, path, title, None, str(error))
-            except Exception as error:  # A broken file must never take the overlay down.
-                self._media_loaded = (job, path, title, None, f"Rook could not open that file: {error}.")
+                result = (*_load_media(path, bounds, scale), place)
+            except _MediaError as exc:
+                error = str(exc)
+            except Exception as exc:  # A broken file must never take the overlay down.
+                error = f"Rook could not open that file: {exc}."
+            if preview:
+                GLib.idle_add(preview_ready, result, error)
+            else:
+                self._media_loaded = (job, path, title, result, error)
         threading.Thread(target=load, daemon=True).start()
 
-    def _start_view(self, path, title, box, media_rect, media, place=None):
+    def _view_event(self, event):
+        # Rook uses viewer events to acknowledge Shows and delete their temporary files.
+        if not self._media_preview:
+            self._emit(event)
+
+    def _start_view(self, path, title, box, media_rect, media, place=None, *, preview=False):
         now = time.monotonic()
         if self.quitting or self.left is None:  # Dark does not refuse it.
             media.close()
-            self._emit({"event": "show_error", "path": path,
-                        "error": "Rook cannot place the viewer: Hyprland named no monitor."})
+            if not preview:
+                self._emit({"event": "show_error", "path": path,
+                            "error": "Rook cannot place the viewer: Hyprland named no monitor."})
             return
         self._jump_home()
         self.flight = self.return_at = None
@@ -13897,10 +13937,11 @@ class Overlay(Gtk.Application):
                 old.pause()
             self.media_leaving = (old, surface, version)
             if not was_closing:
-                self._emit({"event": "closed", "path": self.media_path, "why": "replaced"})
+                self._view_event({"event": "closed", "path": self.media_path, "why": "replaced"})
         elif old is not None:
             old.close()
         self.media, self.media_path, self.media_title = media, path, title
+        self._media_preview = preview
         self.media_paused, self._media_ended_at = False, None
         monitor = self.view_place[0] if self.view_place is not None else self.monitor
         if monitor is not None:
@@ -13908,14 +13949,15 @@ class Overlay(Gtk.Application):
         self._viewer_hovered(self._viewer_hover and replacing)  # A new viewer waits for the pointer to come.
         self.viewer.set_visible(True)
         self._viewer_region = None
-        self._emit({"event": "shown", "path": path, "kind": media.kind, "width": media.size[0],
-                    "height": media.size[1]})
+        self._view_event({"event": "shown", "path": path, "kind": media.kind, "width": media.size[0],
+                          "height": media.size[1]})
 
     def _close_media(self, why):
         """Close the viewer: fade the media out and ease the box and edge dust away. Only Rook's own close drops a file
         still loading. A hand close, an end or an error closes what shows, and a newer show still opens."""
         if why == "rook":
             self._media_job += 1
+            self._delivery_loading = False
         view = self._vs().view
         if view is None or view.closing is not None:
             return
@@ -13925,7 +13967,7 @@ class Overlay(Gtk.Application):
         self._viewer_hover = False
         LayerShell.set_keyboard_mode(self.viewer, LayerShell.KeyboardMode.NONE)
         self._viewer_region = None
-        self._emit({"event": "closed", "path": self.media_path, "why": why})
+        self._view_event({"event": "closed", "path": self.media_path, "why": why})
 
     def _drop_media(self):
         if self._video_clock is not None:
@@ -13966,15 +14008,17 @@ class Overlay(Gtk.Application):
             if job != self._media_job:
                 if result is not None:
                     result[2].close()
-            elif error:
-                self._emit({"event": "show_error", "path": path if isinstance(path, str) else "", "error": error})
             else:
-                self._start_view(path, title, *result)
+                self._delivery_loading = False
+                if error:
+                    self._emit({"event": "show_error", "path": path if isinstance(path, str) else "", "error": error})
+                else:
+                    self._start_view(path, title, *result)
         view, media = self._vs().view, self.media
         if view is not None and media is not None and media.kind == "video":
             media.poll()
             if media.error:
-                self._emit({"event": "show_error", "path": self.media_path, "error": media.error})
+                self._view_event({"event": "show_error", "path": self.media_path, "error": media.error})
                 media.error = None
                 self._close_media("error")
             elif view.closing is None:
@@ -14176,7 +14220,7 @@ class Overlay(Gtk.Application):
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
         except OSError as error:
-            self._emit({"event": "show_error", "path": self.media_path, "error": f"Rook could not open it: {error}."})
+            self._view_event({"event": "show_error", "path": self.media_path, "error": f"Rook could not open it: {error}."})
 
     def _media_texture(self, media, surface, version):
         """The media frame as a GPU texture, made once per frame: the box and the media cost the CPU nothing more."""
