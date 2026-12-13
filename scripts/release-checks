@@ -265,6 +265,7 @@ named medium-voice "$PY" desktop/medium_voice.py --check
 named install-options bash install/test_install_options.sh
 named flights "$SYS_PY" desktop/flights_capture.py check
 named overlay-render "$SYS_PY" desktop/overlay.py --check-render
+named rust-engine "$SYS_PY" desktop/overlay.py --check-rust-engine
 named read-icons "$SYS_PY" desktop/icons_read.py
 named read-icons7 "$SYS_PY" desktop/icons_read7.py
 named git-icons4 "$SYS_PY" desktop/icons_git4.py
@@ -284,6 +285,7 @@ for name in $names; do
         echo "ok    $name (cached, $age ago)"
     elif [ "$code" -eq 0 ]; then
         echo "ok    $name ($secs s)"
+        [ "$name" = rust-engine ] && cat "$X/out-$name.txt"
         echo "$secs $name" >> "$X/times"
         if [ -f "$X/key-$name" ]; then  # Kept whole or not at all: a private file, then a rename into place.
             key=$(cat "$X/key-$name")
