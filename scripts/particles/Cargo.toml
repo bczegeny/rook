@@ -1,0 +1,24 @@
+[package]
+name = "rook-particles"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bytemuck = "1.25"
+miniz_oxide = "0.8"
+pollster = "1"
+naga = { version = "31", optional = true, features = ["wgsl-in", "msl-out"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "vulkan"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }

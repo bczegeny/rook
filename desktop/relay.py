@@ -2868,6 +2868,9 @@ def _plugin_help():
 def _usage():
     text = __doc__.strip()
     helps, edits = _optional_help()
+    if sys.platform == "linux":
+        helps.append("relay.py panel open|close|toggle|status [--width N]\n"
+                     "                            Open the right-edge Panel or return to Overlay. Width is 280 to 480 px.")
     for old, new in edits:
         text = text.replace(old, new, 1)
     if helps:
@@ -3874,6 +3877,48 @@ def reload_overlay_command(argv):
         restore_stop_signals(prior_signals)
 
 
+def rail_command(argv):
+    """relay.py panel (and its old name, relay.py rail): open, close or toggle Rook's panel on the right edge,
+    preview a form in it, or say how it stands. It talks to the overlay's own socket, never to Rook, so it works while
+    Rook is busy."""
+    demos = ("live", "rest", "listen", "think", "speak", "orrery")  # overlay.RAIL_DEMOS
+    usage = f"Usage: relay.py panel [open|close|toggle|status|demo {'|'.join(demos)}] [--width N]"
+    argv, width = list(argv), None
+    if "--width" in argv:
+        at = argv.index("--width")
+        try:
+            width = int(argv[at + 1])
+        except (IndexError, ValueError):
+            sys.exit("--width takes a number of pixels, such as --width 360.")
+        del argv[at:at + 2]
+    action = argv[0] if argv else "status"
+    msg = {"action": action}
+    if action == "demo" and len(argv) == 2 and argv[1] in demos:
+        msg["mode"] = argv[1]
+    elif action not in ("open", "close", "toggle", "status") or len(argv) > 1:
+        sys.exit(usage)
+    if width is not None:
+        msg["width"] = width
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-rail.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(5)
+            sock.connect(path)
+            sock.sendall(json.dumps(msg).encode() + b"\n")
+            with sock.makefile(encoding="utf-8") as answer:
+                reply = json.loads(answer.readline() or "null")
+    except (OSError, ValueError):
+        sys.exit(f"The overlay is not running, or is older than the panel: nothing answers at {path}.")
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        sys.exit((reply or {}).get("error") if isinstance(reply, dict) else "The overlay gave no answer.")
+    if not reply.get("open"):
+        print("The panel is closed.")
+        return
+    where = f" on {reply['monitor']}" if reply.get("monitor") else ""
+    demo = f", previewing {reply['demo']}" if reply.get("demo") else ""
+    print(f"The panel is open, {reply.get('width')} px wide{where}{demo}.")
+
+
 def record_send(write, *args, **kwargs):
     """One write to Rook's record of sends. A record that cannot be written never stops a handoff."""
     import sqlite3
@@ -4240,6 +4285,8 @@ def main():
         return
     if sys.argv[1:] == ["refresh"]:
         return refresh_command()
+    if len(sys.argv) >= 2 and sys.argv[1] in ("panel", "rail"):
+        return rail_command(sys.argv[2:])
     if len(sys.argv) >= 3 and sys.argv[1:3] == ["reload", "overlay"]:
         return reload_overlay_command(sys.argv[3:])
     if sys.argv[1:] == ["daily-restart"]:

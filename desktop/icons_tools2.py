@@ -1,6 +1,4 @@
-"""Devs 3D concepts for the daily tool icons, round two: prompt (Bash), globe (web), message (a thread's messages),
-overlook (the threads and projects) and book (memory). Each icon has three candidates, named <icon>2_a, _b and _c.
-They are design candidates only: ACTIVITY_FORMS still maps every tool to its old form, so none of them shows live.
+"""Devs icons for the console, messages and memory.
 
 Each concept moves by its own idea, in Devs dust: grains that flow, gather, part, stream and settle. No form has a
 glowing bead or a roving point. The overlay's own spring morph carries the grains in from the resting loop and back.
@@ -18,14 +16,12 @@ import math
 import devs_pack as dp
 
 TAU = 2.0 * math.pi
-sin, cos, exp = math.sin, math.cos, math.exp
-_smooth, _ease_back = dp._smooth, dp._ease_back
+sin, cos = math.sin, math.cos
+_smooth = dp._smooth
 
 
 # Each form's scale, so it stands about 105 px high or 120 px wide on screen, as the rook and Today's icons do.
-FIT = {"prompt2_a": 1.15, "prompt2_b": 1.15, "prompt2_c": 1.1, "globe2_a": 1.12, "globe2_b": 1.05, "globe2_c": 1.12,
-       "message2_a": 1.15, "message2_b": 1.15, "message2_c": 1.05, "overlook2_a": 1.1, "overlook2_b": 0.95,
-       "overlook2_c": 1.1, "book2_a": 1.0, "book2_b": 1.05, "book2_c": 0.95}
+FIT = {"prompt2_c": 1.1, "message2_c": 1.05, "book2_a": 1.0, "book2_b": 1.05}
 
 
 def _age(scene, now):
@@ -171,21 +167,6 @@ def _slab(pts, outline, depth, n, rng, kind, face=0.55, extra=()):
         pts.append((x, y, -depth / 2, kind, 0.6, *extra))
 
 
-def _chevron(p0, p1, p2, h):
-    """The outline of a chevron stroke of half-width h, mitred at p1."""
-    def unit(a, b):
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        length = math.hypot(dx, dy)
-        return dx / length, dy / length
-    u1, u2 = unit(p0, p1), unit(p1, p2)
-    n1, n2 = (-u1[1], u1[0]), (-u2[1], u2[0])
-    k = h / (1.0 + n1[0] * n2[0] + n1[1] * n2[1])
-    m = (n1[0] + n2[0], n1[1] + n2[1])
-    return [(p0[0] + h * n1[0], p0[1] + h * n1[1]), (p1[0] + k * m[0], p1[1] + k * m[1]),
-            (p2[0] + h * n2[0], p2[1] + h * n2[1]), (p2[0] - h * n2[0], p2[1] - h * n2[1]),
-            (p1[0] - k * m[0], p1[1] - k * m[1]), (p0[0] - h * n1[0], p0[1] - h * n1[1])]
-
-
 def _cube(pts, half, n, rng, kind):
     """A solid cube of side 2 * half at the origin: its twelve edges dense, its six faces lightly dusted."""
     corners = [(sx, sy, sz) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
@@ -211,116 +192,6 @@ def _words(rng, length, n):
 # ---------------------------------------------------------------------------
 # prompt: running a command (Bash)
 # ---------------------------------------------------------------------------
-
-# A: Typed. A solid chevron, and the command line typed into existence: each word of dust gathers out of a faint
-# drifting cloud. The line runs (the chevron kicks), and every line rises one row and slides to the margin, receding
-# into depth as output. The top row lifts away as loose dust, and its grains come back dark as the next cloud.
-TYPE_P, TYPE_START, TYPE_SPAN, TYPE_RUN, TYPE_RISE = 3.0, 0.15, 1.3, 2.0, 0.8
-TYPE_ROW, TYPE_DEEP, TYPE_Y, TYPE_X, TYPE_MARGIN = 20.0, 12.0, 24.0, -24.0, -52.0
-TYPE_LINES, TYPE_ENDS = 4, (44.0, 26.0, 50.0, 36.0)
-TYPE_TOP = TYPE_LINES - 2  # The highest output row; above it a row lifts away, then flies back dark.
-TYPE_CHEVRON = _chevron((-54.0, 10.0), (-35.0, 24.0), (-54.0, 38.0), 4.4)
-TYPE_LEAD = 0.55  # The first cycle starts this long after the form, so the morph lands before the typing.
-
-
-def build_prompt2_a(grains, rng):
-    pts = []
-    _slab(pts, TYPE_CHEVRON, 9.0, 170, rng, "chev")
-    left = grains - len(pts)
-    for j in range(TYPE_LINES):
-        n = left // TYPE_LINES + (1 if j < left % TYPE_LINES else 0)
-        length = TYPE_ENDS[j] - TYPE_X
-        age = min(TYPE_TOP, (-1 - j) % TYPE_LINES)  # Its row as the form arrives.
-        for x in _words(rng, length, n):
-            pts.append((TYPE_X + x + (TYPE_MARGIN - TYPE_X) * min(age, 1), TYPE_Y - TYPE_ROW * age, 0.0, "line",
-                        j, x, x / length, rng.gauss(0, 3.0), rng.gauss(-1.5, 2.4), rng.random(), rng.gauss(0, 0.9)))
-    return dp._by_angle(pts)
-
-
-def eval_prompt2_a(name, points, scene, now):
-    d = _age(scene, now)
-    n, ph = divmod(d - TYPE_LEAD, TYPE_P)
-    n, run = int(n), ph - TYPE_RUN
-    pose = _Pose(name, scene, now, -0.30 + 0.14 * sin(TAU * d / 8.0), -0.12, span=40.0)
-    flash = exp(-run / 0.25) if run >= 0.0 else 0.0
-    drift = 0.9 * d
-    for rec in points:
-        if rec[3] == "chev":
-            pose.put(rec[0] + 2.5 * flash, rec[1], rec[2], rec[4] * (1.05 + 0.5 * flash))
-            continue
-        j, x, f, ox, oy, lag, h = rec[4:]
-        age = (n - j) % TYPE_LINES
-        A = age + (_smooth((run - 0.2 * lag) / TYPE_RISE) if run > 0.0 else 0.0)
-        a = drift + 7.0 * f
-        cx, cy = TYPE_X + x + ox * cos(a) - oy * sin(a), TYPE_Y + 0.6 * ox * sin(a) + oy * cos(a)  # Its cloud place.
-        if A >= TYPE_TOP + 1:  # Dark on its way back, then the faint cloud as the old line rises.
-            pose.put(cx, cy, 0.0, 0.1 * (A - TYPE_TOP - 1), gate=True)
-            continue
-        top = min(A, TYPE_TOP)
-        gx = TYPE_X + x + (TYPE_MARGIN - TYPE_X) * min(A, 1.0)
-        gy, gz, b = TYPE_Y - TYPE_ROW * top + h, -TYPE_DEEP * top, 1.25 - 0.15 * top
-        if age == 0:
-            k = _smooth((ph - TYPE_START - TYPE_SPAN * f) / 0.25)  # Gathers out of the cloud as it is typed.
-            gx, gy = cx + (gx - cx) * k, cy + (gy - cy) * k
-            b = 0.1 + (b + 0.45 * flash - 0.1) * k
-        elif A > TYPE_TOP:  # The top row lifts away as loose dust.
-            u = A - TYPE_TOP
-            gx += 1.4 * ox * u
-            gy += -18.0 * u + oy * u - 10.0 * u * u * lag
-            gz -= 10.0 * u
-            b *= (1.0 - u) ** 2
-        pose.put(gx, gy, gz, b)
-    return pose.out()
-
-
-# B: Glyph. The prompt itself, ">_", as bold solid letters with depth. They turn slowly to show it, and the dust in
-# their faces flows along each stroke: down both arms into the chevron's point, and on along the cursor.
-GLYPH_ENDS, GLYPH_TIP, GLYPH_HALF = ((-48.0, -30.0), (-48.0, 30.0)), (-12.0, 0.0), 7.5
-GLYPH_BAR, GLYPH_BAR_HALF = (2.0, 46.0, 28.0), 6.0
-GLYPH_DEEP, GLYPH_FLOW, GLYPH_OVER = 14.0, 9.0, 1.14  # Depth; flow in px/s; how far an arm runs past the point.
-
-
-def build_prompt2_b(grains, rng):
-    pts = []
-    arm = math.dist(GLYPH_ENDS[0], GLYPH_TIP)
-    for side, end in zip((-1, 1), GLYPH_ENDS):  # Each arm's face: (side, share along, offset across, length).
-        for k in range(110):
-            u, w = GLYPH_OVER * (k + rng.random()) / 110, rng.uniform(-GLYPH_HALF, GLYPH_HALF)
-            pts.append((end[0] + (GLYPH_TIP[0] - end[0]) * u, end[1] * (1.0 - u), GLYPH_DEEP / 2, "face", side, u, w,
-                        arm))
-    x0, x1, y = GLYPH_BAR
-    for k in range(150):
-        pts.append((x0 + (x1 - x0) * (k + 0.5) / 150, y, GLYPH_DEEP / 2, "face", 0, (k + rng.random()) / 150,
-                    rng.uniform(-GLYPH_BAR_HALF, GLYPH_BAR_HALF), x1 - x0))
-    bar = [(x0, y - GLYPH_BAR_HALF), (x1, y - GLYPH_BAR_HALF), (x1, y + GLYPH_BAR_HALF), (x0, y + GLYPH_BAR_HALF)]
-    walls = []
-    _slab(walls, _chevron(GLYPH_ENDS[0], GLYPH_TIP, GLYPH_ENDS[1], GLYPH_HALF), GLYPH_DEEP, 160, rng, "wall", face=0.0)
-    _slab(walls, bar, GLYPH_DEEP, grains - len(pts) - len(walls), rng, "wall", face=0.0)
-    return dp._by_angle(pts + walls)
-
-
-def eval_prompt2_b(name, points, scene, now):
-    d = _age(scene, now)
-    pose = _Pose(name, scene, now, -0.15 + 0.5 * sin(TAU * d / 7.0), -0.12, span=40.0)
-    tx_, ty_ = GLYPH_TIP
-    for rec in points:
-        if rec[3] == "wall":
-            pose.put(rec[0], rec[1], rec[2], rec[4])
-            continue
-        side, u, w, length = rec[4:]
-        span = GLYPH_OVER if side else 1.0
-        s = (u + GLYPH_FLOW * d / length) % span
-        b = 1.15 * _smooth((s - 0.06) / 0.08) * _smooth((span - s) / 0.05)  # Dark at first, while it flies back.
-        if side:
-            ex, ey = GLYPH_ENDS[0 if side < 0 else 1]
-            dx, dy = (tx_ - ex) / length, (ty_ - ey) / length
-            x, y = ex + (tx_ - ex) * s - dy * w, ey + (ty_ - ey) * s + dx * w
-        else:
-            x0, x1, y0 = GLYPH_BAR
-            x, y = x0 + (x1 - x0) * s, y0 + w
-        pose.put(x, y, GLYPH_DEEP / 2, b, gate=True)
-    return pose.out()
-
 
 # C: Console. A solid screen, leaning back, with the prompt on its bottom line. Its output streams steadily up the
 # face, and each line that reaches the top lifts off the screen as loose dust.
@@ -377,10 +248,7 @@ def eval_prompt2_c(name, points, scene, now):
 # globe: searching and fetching the web
 # ---------------------------------------------------------------------------
 
-GLOBE_R = 46.0
-
-
-def _sphere(lon, lat, r=GLOBE_R):
+def _sphere(lon, lat, r):
     return r * cos(lat) * cos(lon), -r * sin(lat), r * cos(lat) * sin(lon)
 
 
@@ -393,274 +261,9 @@ def _fib(n):
     return out
 
 
-# A: Currents. A turning Earth: continents of dense dust on a faint sea, and two jet streams of word-dust that
-# meander round it a little above the land, flowing east faster than the globe turns.
-EARTH_LAND = ((-1.65, 0.75, 0.42), (-1.45, 0.3, 0.3), (-1.05, -0.2, 0.32), (-1.0, -0.6, 0.26), (0.25, 0.85, 0.28),
-              (0.35, 0.12, 0.42), (0.5, -0.42, 0.3), (1.5, 0.85, 0.5), (1.95, 0.4, 0.36), (1.75, 1.15, 0.3),
-              (2.4, -0.45, 0.26))
-EARTH_SPIN, EARTH_WIND = 0.22, 0.12
-EARTH_STREAMS = ((0.62, 0.0), (-0.5, 2.0))  # Each jet stream's latitude and meander phase.
-
-
-def _land(lon, lat):
-    for blon, blat, size in EARTH_LAND:
-        c = sin(lat) * sin(blat) + cos(lat) * cos(blat) * cos(lon - blon)
-        edge = size * (1.0 + 0.22 * sin(5.0 * lon + 3.0 * lat) + 0.12 * sin(11.0 * lat - 2.0 * lon))
-        if math.acos(max(-1.0, min(1.0, c))) < edge:
-            return True
-    return False
-
-
-def build_globe2_a(grains, rng):
-    pts = []
-    land = [p for p in _fib(1400) if _land(*p)]
-    sea = [p for p in _fib(400) if not _land(*p)]
-    for kind, places, n in (("land", land, 290), ("sea", sea, 130)):
-        for k in range(n):  # Evenly through the list, which runs pole to pole.
-            lon, lat = places[k * len(places) // n]
-            pts.append((*_sphere(lon, lat), kind, lon, lat))
-    left = grains - len(pts)
-    for i, (lat0, ph0) in enumerate(EARTH_STREAMS):
-        n = left // 2 + (left % 2 if i == 0 else 0)
-        for m in _words(rng, TAU, n):
-            pts.append((*_sphere(m, lat0), "wind", m, lat0, ph0, rng.gauss(0, 0.012)))
-    return dp._by_angle(pts)
-
-
-def eval_globe2_a(name, points, scene, now):
-    d = _age(scene, now)
-    spin = EARTH_SPIN * d
-    pose = _Pose(name, scene, now, 0.0, -0.38, span=GLOBE_R)
-    for rec in points:
-        kind = rec[3]
-        if kind == "wind":
-            m, lat0, ph0, j = rec[4:]
-            lon = m + EARTH_WIND * d * (1.0 if lat0 > 0 else 1.3)
-            lat = lat0 + 0.16 * sin(3.0 * lon + ph0) + j
-            x, y, z = _sphere(lon, lat, GLOBE_R + 3.5)
-            x, y, z = _turn(x, y, z, spin)
-            pose.put(x, y, z, 1.05, back=0.3)
-            continue
-        x, y, z = _turn(*rec[:3], spin)
-        pose.put(x, y, z, 1.15 if kind == "land" else 0.45, back=0.35)
-    return pose.out()
-
-
-# B: Fetch. A turning globe of meridians and parallels. A patch of its face peels away as a page of text, floats out
-# toward the viewer, holds, and sinks back into the globe: a page fetched from the web.
-FETCH_P, FETCH_SPIN, FETCH_OUT = 5.2, 0.25, 26.0  # The loop; the globe's turn; how far out in front the page floats.
-FETCH_W, FETCH_ROWS = 20.0, (-20.0, -10.0, 0.0, 10.0, 20.0)  # The page's half width, and its lines.
-FETCH_LON, FETCH_LAT = 0.5, 0.45  # The patch's half width in longitude, and half height in latitude, on the globe.
-
-
-def build_globe2_b(grains, rng):
-    pts = []
-    for lat, n in ((0.0, 88), (0.7, 60), (-0.7, 60)):
-        for k in range(n):
-            lon = TAU * (k + rng.uniform(-0.2, 0.2)) / n
-            pts.append((*_sphere(lon, lat), "grid", 1.0))
-    for lon0 in (0.0, math.pi / 3, 2 * math.pi / 3):
-        for k in range(68):
-            a = TAU * (k + rng.uniform(-0.2, 0.2)) / 68
-            pts.append((*_turn(GLOBE_R * cos(a), GLOBE_R * sin(a), 0.0, lon0), "grid", 0.9))
-    left = grains - len(pts)
-    for row, y in enumerate(FETCH_ROWS):
-        end = FETCH_W if row < len(FETCH_ROWS) - 1 else 0.0
-        n = round(left * 2 * FETCH_W / (9 * FETCH_W)) if row < len(FETCH_ROWS) - 1 else grains - len(pts)
-        for x in _words(rng, end + FETCH_W, n):
-            pts.append((-FETCH_W + x, y, GLOBE_R, "page", -FETCH_W + x, y + rng.gauss(0, 0.5), rng.random()))
-    return dp._by_angle(pts)
-
-
-def eval_globe2_b(name, points, scene, now):
-    d = _age(scene, now)
-    ph = (d - 0.6) % FETCH_P
-    spin = FETCH_SPIN * d
-    pose = _Pose(name, scene, now, 0.0, -0.3, span=GLOBE_R)
-    for rec in points:
-        if rec[3] == "grid":
-            pose.put(*_turn(*rec[:3], spin), 0.85 * rec[4], back=0.3)
-            continue
-        px, py, lag = rec[4:]
-        # Out with a small overshoot, a hold, then back; each grain a touch apart, so the page peels and settles.
-        k = _ease_back((ph - 0.5 - 0.3 * lag) / 0.9, 1.1) * (1.0 - _smooth((ph - 3.4 - 0.3 * lag) / 1.0))
-        lon, lat = px / FETCH_W * FETCH_LON, -py / FETCH_ROWS[-1] * FETCH_LAT
-        sx, sy, sz = GLOBE_R * cos(lat) * sin(lon), -GLOBE_R * sin(lat), GLOBE_R * cos(lat) * cos(lon)  # On the face.
-        lift = sin(math.pi * min(1.0, max(0.0, k))) * 6.0  # It bows out a little on the way.
-        pose.put(sx + (px - sx) * k, sy + (py - sy) * k, sz + (GLOBE_R + FETCH_OUT - sz) * k + lift,
-                 0.7 + 0.55 * min(1.0, max(0.0, k)))
-    return pose.out()
-
-
-# C: Weave. The globe's own lines are the motion: dashes of dust run east along the parallels, each against its
-# neighbour, and pole to pole along the meridians, as the globe turns, so the web's grid weaves itself.
-WEAVE_SPIN = 0.2
-WEAVE_LINES = ((0, 0.0, 112, 0.26), (0, 0.66, 84, -0.3), (0, -0.66, 84, -0.3),
-               (1, 0.0, 120, 0.22), (1, math.pi / 3, 120, -0.22), (1, 2 * math.pi / 3, 120, 0.22))
-
-
-def build_globe2_c(grains, rng):
-    pts = []
-    for line, (meridian, where, n, _) in enumerate(WEAVE_LINES):
-        if line == len(WEAVE_LINES) - 1:
-            n = grains - len(pts)
-        for m in _words(rng, TAU, n):
-            if meridian:
-                x, y, z = _turn(GLOBE_R * cos(m), GLOBE_R * sin(m), 0.0, where)
-            else:
-                x, y, z = _sphere(m, where)
-            pts.append((x, y, z, "line", line, m))
-    return dp._by_angle(pts)
-
-
-def eval_globe2_c(name, points, scene, now):
-    d = _age(scene, now)
-    spin = WEAVE_SPIN * d
-    pose = _Pose(name, scene, now, 0.0, -0.36, span=GLOBE_R)
-    for rec in points:
-        line, m = rec[4:]
-        meridian, where, _, speed = WEAVE_LINES[line]
-        a = m + speed * d
-        if meridian:
-            x, y, z = _turn(GLOBE_R * cos(a), GLOBE_R * sin(a), 0.0, where)
-        else:
-            x, y, z = _sphere(a, where)
-        pose.put(*_turn(x, y, z, spin), 1.05, back=0.32)
-    return pose.out()
-
-
 # ---------------------------------------------------------------------------
 # message: reading or sending a coding thread's messages
 # ---------------------------------------------------------------------------
-
-BUBBLE_W, BUBBLE_H, BUBBLE_R, BUBBLE_CY, BUBBLE_T = 96.0, 58.0, 16.0, -8.0, 10.0
-BUBBLE_TAIL = (-8.0, -28.0, (-42.0, 40.0))
-BUBBLE_ROWS, BUBBLE_ENDS = (-22.0, -8.0, 6.0), (36.0, 30.0, 6.0)
-BUBBLE_OUTLINE = _bubble(0.0, BUBBLE_CY, BUBBLE_W, BUBBLE_H, BUBBLE_R, BUBBLE_TAIL)
-
-# A: Writing. A solid bubble. Its text comes in as a stream of dust through the tail, runs along each line, and
-# settles into words. Once read, the lines lift off the face as loose dust, and the next message streams in.
-WRITE_P, WRITE_START, WRITE_SPAN, WRITE_TRAVEL, WRITE_LIFT = 5.4, 0.25, 1.4, 1.6, 3.8
-
-
-def build_message2_a(grains, rng):
-    pts = []
-    _slab(pts, BUBBLE_OUTLINE, BUBBLE_T, 330, rng, "bubble", face=0.3)
-    left, x0 = grains - len(pts), -40.0
-    total = sum(e - x0 for e in BUBBLE_ENDS)
-    for row, (y, end) in enumerate(zip(BUBBLE_ROWS, BUBBLE_ENDS)):
-        n = round(left * (end - x0) / total) if row < 2 else grains - len(pts)
-        for x in _words(rng, end - x0, n):
-            order = (row + x / (end - x0)) / len(BUBBLE_ROWS)
-            pts.append((x0 + x, y, BUBBLE_T / 2 + 0.6, "text", row, x0 + x, order, rng.gauss(0, 2.4),
-                        rng.gauss(0, 4.0), rng.random()))
-    return dp._by_angle(pts)
-
-
-def eval_message2_a(name, points, scene, now):
-    d = _age(scene, now)
-    ph = d % WRITE_P
-    pose = _Pose(name, scene, now, -0.34 + 0.16 * sin(TAU * d / 7.5), -0.1, span=36.0)
-    tip = BUBBLE_TAIL[2]
-    z = BUBBLE_T / 2 + 0.6
-    for rec in points:
-        if rec[3] == "bubble":
-            pose.put(rec[0], rec[1], rec[2], rec[4] * (0.95 if rec[4] < 0.9 else 0.32))
-            continue
-        row, x, order, w, spread, lag = rec[4:]
-        y = BUBBLE_ROWS[row]
-        s = (ph - WRITE_START - WRITE_SPAN * order) / WRITE_TRAVEL
-        if s < 0.0:  # Waits dark at the tail's tip.
-            pose.put(tip[0], tip[1], z, 0.0, gate=True)
-            continue
-        if s < 1.0:  # In through the tail, up into the bubble, and along the line.
-            # Each grain bends at its own place, so the stream stays a broad band of dust and never bunches.
-            path = (tip, (-22.0 + 2.0 * w, 14.0 + w), (-42.0 + w, y), (x, y))
-            (gx, gy), (ux, uy) = _along(path, s)
-            pose.put(gx - uy * w, gy + ux * w, z, 0.55 * _smooth((s - 0.03) / 0.15))
-            continue
-        u = _smooth((ph - WRITE_LIFT - 0.25 * row - 0.2 * lag) / 0.75)  # Read: the line lifts off as loose dust.
-        pose.put(x + 0.4 * spread * u, y - 14.0 * u - abs(spread) * u, z + 8.0 * u,
-                 (1.2 + 0.25 * exp(-(s - 1.0) * WRITE_TRAVEL / 0.3)) * (1.0 - u) ** 2)
-    return pose.out()
-
-
-# B: Pillow. A soft, round bubble with real volume, which breathes as a voice does. Its surface dust churns slowly
-# round its middle. With each breath in, its lines of text gather out of the surface, and with each breath out they
-# sink back into it.
-PILLOW_A, PILLOW_B, PILLOW_C, PILLOW_CY = 48.0, 30.0, 13.0, -6.0
-PILLOW_P, PILLOW_ROWS = 4.6, (-14.0, -1.0, 12.0)
-PILLOW_TAIL = ((-24.0, 20.0), (-46.0, 42.0), (-8.0, 22.0))
-
-
-def _pillow_z(x, y):
-    rho = (abs(x) / PILLOW_A) ** 4 + (abs(y) / PILLOW_B) ** 4
-    return PILLOW_C * math.sqrt(max(0.0, 1.0 - rho)) if rho < 1.0 else 0.0
-
-
-def build_message2_b(grains, rng):
-    pts = []
-    test = lambda x, y: (abs(x) / PILLOW_A) ** 4 + (abs(y) / PILLOW_B) ** 4 < 1.0  # noqa: E731
-    for x, y in _fill(test, (-PILLOW_A, -PILLOW_B, PILLOW_A, PILLOW_B), 160, rng):
-        pts.append((x, y + PILLOW_CY, _pillow_z(x, y), "skin", 1.0, math.atan2(y / PILLOW_B, x / PILLOW_A),
-                    math.hypot(x / PILLOW_A, y / PILLOW_B)))
-    for x, y in _fill(test, (-PILLOW_A, -PILLOW_B, PILLOW_A, PILLOW_B), 60, rng):
-        pts.append((x, y + PILLOW_CY, -_pillow_z(x, y), "skin", 0.6, math.atan2(y / PILLOW_B, x / PILLOW_A),
-                    math.hypot(x / PILLOW_A, y / PILLOW_B)))
-    for k in range(110):  # The rim, where the two faces meet: round its edge in depth too.
-        a = TAU * (k + rng.random()) / 110
-        c, s = cos(a), sin(a)
-        rr = (c ** 4 + s ** 4) ** -0.25
-        pts.append((PILLOW_A * c * rr, PILLOW_CY + PILLOW_B * s * rr, rng.uniform(-0.4, 0.4) * PILLOW_C * 0.5, "rim",
-                    0.95, a, rr))
-    (ax, ay), tip, (bx, by) = PILLOW_TAIL
-    for k in range(50):  # The tail: a solid wedge.
-        u, v = rng.random(), rng.random()
-        if u + v > 1.0:
-            u, v = 1.0 - u, 1.0 - v
-        x, y = ax + (tip[0] - ax) * u + (bx - ax) * v, ay + (tip[1] - ay) * u + (by - ay) * v
-        pts.append((x, y + PILLOW_CY, rng.uniform(-4.0, 4.0) * (1.0 - u), "tail", 0.95, 0.0, 0.0))
-    left = grains - len(pts)
-    for row, y in enumerate(PILLOW_ROWS):
-        end = 30.0 if row < 2 else 6.0
-        n = round(left * 64.0 / 168.0) if row < 2 else grains - len(pts)
-        for x in _words(rng, end + 34.0, n):
-            gx = -34.0 + x
-            pts.append((gx, y + PILLOW_CY, _pillow_z(gx, y) + 0.8, "text", row, x / (end + 34.0), rng.random()))
-    return dp._by_angle(pts)
-
-
-def _breath(ph):
-    """The breath: 0 out, 1 in, eased in fast with a small overshoot, out slowly."""
-    return _ease_back(ph / 0.9, 1.2) * (1.0 - _smooth((ph - 3.0) / 1.3))
-
-
-def eval_message2_b(name, points, scene, now):
-    d = _age(scene, now)
-    ph = d % PILLOW_P
-    breath = _breath(ph)
-    puff, wide = 0.55 + 0.45 * breath, 0.94 + 0.06 * breath
-    churn = 0.16 * d
-    pose = _Pose(name, scene, now, -0.42 + 0.18 * sin(TAU * d / 9.0), -0.16, span=30.0)
-    for rec in points:
-        kind = rec[3]
-        if kind == "skin":
-            a, rho = rec[5] + churn * (1.0 - 0.5 * rec[6]), rec[6]
-            c, s = cos(a), sin(a)
-            x, y = PILLOW_A * rho * c, PILLOW_B * rho * s
-            z = _pillow_z(x, y) * (1.0 if rec[2] >= 0 else -1.0)
-            pose.put(x * wide, PILLOW_CY + y * wide, z * puff, 0.36 * rec[4])
-        elif kind in ("rim", "tail"):
-            pose.put(rec[0] * wide, PILLOW_CY + (rec[1] - PILLOW_CY) * wide, rec[2] * puff, rec[4])
-        else:
-            row, f, lag = rec[4:]
-            show = _smooth((ph - 0.35 - 0.3 * row - 0.6 * f) / 0.35) * (1.0 - _smooth((ph - 2.7 - 0.25 * row) / 0.7))
-            x, y = rec[0], rec[1] - PILLOW_CY
-            z = _pillow_z(x, y) * puff + 0.8 * show + 2.0 * (1.0 - show) * (lag - 0.5)
-            pose.put(x * wide, PILLOW_CY + y * wide, z, 0.45 + 0.85 * show)
-    return pose.out()
-
-
 
 # C: Thread. A conversation: small solid bubbles one above another, from either side in turn. The thread drifts
 # slowly up: the newest gathers out of dust at the foot, and the oldest lifts away as loose dust at the top.
@@ -701,157 +304,6 @@ def eval_message2_c(name, points, scene, now):
         b = (1.15 - 0.4 * A / top) * (1.0 - min(1.0, loose))
         pose.put(cx + x + sx * loose, THREAD_FOOT - THREAD_GAP * A + y + sy * loose - 4.0 * max(0.0, A - 2.0) * loose,
                  z - 6.0 * A, look * b)
-    return pose.out()
-
-
-# ---------------------------------------------------------------------------
-# overlook: looking over the coding threads (a cube above three rows, as the owner chose on 2026-11-22)
-# ---------------------------------------------------------------------------
-
-def _row_text(pts, rng, y, x0, x1, n, kind, row, z=0.0):
-    for m in _words(rng, x1 - x0, n):
-        pts.append((x0 + m, y, z, kind, row, m, x1 - x0, rng.gauss(0, 0.8)))
-
-
-def _square(pts, cx, cy, half, n, rng, kind, row, z=0.0):
-    for x, y in _fill(lambda x, y: True, (-half, -half, half, half), n, rng):
-        pts.append((cx + x, cy + y, z, kind, row, x, y, 0.0))
-
-
-# A: Lookout. A solid cube turns above three rows. Each row is a thread: a square mark and a line of word-dust that
-# streams steadily to the right, each at its own pace, as threads run on.
-LOOK_CUBE_Y, LOOK_HALF, LOOK_ROWS = -28.0, 14.0, (12.0, 28.0, 44.0)
-LOOK_ENDS, LOOK_SPEEDS = (46.0, 32.0, 40.0), (6.0, 4.2, 7.5)
-
-
-def build_overlook2_a(grains, rng):
-    pts = []
-    _cube(pts, LOOK_HALF, 230, rng, "cube")
-    pts = [(x, y + LOOK_CUBE_Y, z, k, b) for x, y, z, k, b in pts]
-    left = grains - len(pts)
-    for row, (y, end) in enumerate(zip(LOOK_ROWS, LOOK_ENDS)):
-        _square(pts, -44.0, y, 3.6, 22, rng, "mark", row)
-        n = (left - 66) // 3 if row < 2 else grains - len(pts)
-        _row_text(pts, rng, y, -34.0, end, n, "text", row)
-    return dp._by_angle(pts)
-
-
-def eval_overlook2_a(name, points, scene, now):
-    d = _age(scene, now)
-    pose = _Pose(name, scene, now, -0.2 + 0.12 * sin(TAU * d / 9.0), -0.12, span=40.0)
-    spin = 0.5 * d
-    for rec in points:
-        kind = rec[3]
-        if kind == "cube":
-            x, y, z = _turn(rec[0], rec[1] - LOOK_CUBE_Y, rec[2], spin, -0.55)
-            pose.put(x, y + LOOK_CUBE_Y + 2.0 * sin(TAU * d / 3.2), z, rec[4])
-        elif kind == "mark":
-            pose.put(rec[0], rec[1], rec[2], 1.05)
-        else:
-            row, m, length, j = rec[4:]
-            s = (m + LOOK_SPEEDS[row] * d) % length
-            pose.put(-34.0 + s, LOOK_ROWS[row] + j, 0.0, 1.1 * _smooth((s - 3.0) / 5.0) * _smooth((length - s) / 5.0),
-                     gate=True)
-    return pose.out()
-
-
-# B: Field. The three rows lie on a floor seen from above, and come on toward the viewer, one after another, the far
-# one gathering out of the distance and the near one fading as it passes. The cube hovers over them and turns.
-FIELD_FLOOR, FIELD_DEEP, FIELD_SPEED, FIELD_CUBE_Y = 30.0, 90.0, 9.0, -36.0
-
-
-def build_overlook2_b(grains, rng):
-    pts = []
-    _cube(pts, 15.0, 250, rng, "cube")
-    pts = [(x, y + FIELD_CUBE_Y, z, k, b) for x, y, z, k, b in pts]
-    left = grains - len(pts)
-    for row in range(3):
-        z0 = -FIELD_DEEP / 2 + FIELD_DEEP * (row + 0.5) / 3
-        _square(pts, -44.0, FIELD_FLOOR, 4.0, 22, rng, "mark", row, z0)
-        n = (left - 66) // 3 if row < 2 else grains - len(pts)
-        for m in _words(rng, 82.0, n):
-            pts.append((-34.0 + m, FIELD_FLOOR, z0, "text", row, m, 0.0, rng.gauss(0, 0.5)))
-    return dp._by_angle(pts)
-
-
-def eval_overlook2_b(name, points, scene, now):
-    d = _age(scene, now)
-    pose = _Pose(name, scene, now, -0.18 + 0.1 * sin(TAU * d / 9.0), -0.62, span=46.0)
-    spin = 0.45 * d
-    for rec in points:
-        kind = rec[3]
-        if kind == "cube":
-            x, y, z = _turn(rec[0], rec[1] - FIELD_CUBE_Y, rec[2], spin)
-            pose.put(x, y + FIELD_CUBE_Y - 2.0 * sin(TAU * d / 3.6), z, rec[4])
-            continue
-        row = rec[4]
-        z0 = -FIELD_DEEP / 2 + FIELD_DEEP * (row + 0.5) / 3
-        z = (z0 + FIELD_SPEED * d + FIELD_DEEP / 2) % FIELD_DEEP - FIELD_DEEP / 2
-        fade = _smooth((z + FIELD_DEEP / 2) / 18.0) * _smooth((FIELD_DEEP / 2 - z) / 18.0)
-        if kind == "mark":
-            pose.put(-44.0 + rec[5], FIELD_FLOOR, z + rec[6], 1.05 * fade, gate=True)
-        else:
-            pose.put(rec[0], FIELD_FLOOR, z + rec[7], 1.15 * fade, gate=True)
-    return pose.out()
-
-
-# C: Shuffle. A solid cube turns above three rows, and the rows sort themselves: every two seconds two of them swap
-# places, one sweeping forward and one back through depth, and settle with a small overshoot.
-SHUFFLE_CUBE_Y, SHUFFLE_HALF, SHUFFLE_ROWS = -28.0, 14.0, (12.0, 28.0, 44.0)
-SHUFFLE_ENDS, SHUFFLE_P, SHUFFLE_MOVE = (46.0, 22.0, 36.0), 2.0, 0.9
-SHUFFLE_SWAPS = (0, 1, 0, 1, 0, 1)  # The upper place of each swap in turn: six swaps bring every row home.
-
-
-def _shuffle_orders():
-    """The rows' places before each swap: orders[k][row] is the row's place."""
-    order, out = [0, 1, 2], []
-    for top in SHUFFLE_SWAPS:
-        out.append(tuple(order))
-        a, b = order.index(top), order.index(top + 1)
-        order[a], order[b] = top + 1, top
-    return out
-
-
-SHUFFLE_ORDERS = _shuffle_orders()
-
-
-def build_overlook2_c(grains, rng):
-    pts = []
-    _cube(pts, SHUFFLE_HALF, 230, rng, "cube")
-    pts = [(x, y + SHUFFLE_CUBE_Y, z, kind, b, 0, 0.0) for x, y, z, kind, b in pts]
-    left = grains - len(pts)
-    for row, (y, end) in enumerate(zip(SHUFFLE_ROWS, SHUFFLE_ENDS)):
-        for x, yy in _fill(lambda x, y: True, (-3.8, -3.8, 3.8, 3.8), 22, rng):
-            pts.append((-44.0 + x, y + yy, 0.0, "row", 1.05, row, rng.random()))
-        n = (left - 66) // 3 if row < 2 else grains - len(pts)
-        for m in _words(rng, end + 34.0, n):
-            pts.append((-34.0 + m, y + rng.gauss(0, 0.8), 0.0, "row", 1.1, row, rng.random()))
-    return dp._by_angle(pts)
-
-
-def eval_overlook2_c(name, points, scene, now):
-    d = _age(scene, now)
-    pose = _Pose(name, scene, now, -0.2 + 0.12 * sin(TAU * d / 9.0), -0.12, span=40.0)
-    spin = 0.5 * d
-    step, ph = divmod(max(0.0, d - 0.8), SHUFFLE_P)
-    before = SHUFFLE_ORDERS[int(step) % len(SHUFFLE_ORDERS)]
-    after = SHUFFLE_ORDERS[(int(step) + 1) % len(SHUFFLE_ORDERS)]
-    for rec in points:
-        if rec[3] == "cube":
-            x, y, z = _turn(rec[0], rec[1] - SHUFFLE_CUBE_Y, rec[2], spin, -0.55)
-            pose.put(x, y + SHUFFLE_CUBE_Y, z, rec[4])
-            continue
-        row, lag = rec[5], rec[6]
-        p0, p1 = before[row], after[row]
-        y0 = SHUFFLE_ROWS[row]
-        if p0 == p1:
-            pose.put(rec[0], rec[1] - y0 + SHUFFLE_ROWS[p0], 0.0, rec[4])
-            continue
-        k = (ph - SHUFFLE_P + SHUFFLE_MOVE + 0.12 * lag) / SHUFFLE_MOVE  # Each grain a touch apart: a flowing swap.
-        e = _ease_back(k, 1.2)
-        arc = sin(math.pi * min(1.0, max(0.0, k))) * (14.0 if p1 > p0 else -14.0)  # One forward, one back.
-        y = SHUFFLE_ROWS[p0] + (SHUFFLE_ROWS[p1] - SHUFFLE_ROWS[p0]) * e
-        pose.put(rec[0], rec[1] - y0 + y, arc, rec[4])
     return pose.out()
 
 
@@ -967,63 +419,13 @@ def eval_book2_b(name, points, scene, now):
     return pose.out()
 
 
-# C: Clasp. The open book closes: its right half swings over onto the left, the pages fanning a beat behind the
-# cover, and it rests shut as a solid book. Then it opens again with a small overshoot.
-CLASP_P, CLASP_PIVOT = 5.6, BOOK_LIFT  # The loop, and the hinge's height: the page surface, so the halves meet.
-
-
-def _shut(ph):
-    """0 open, 1 shut: it closes, rests shut, opens with a small overshoot, and rests open."""
-    if ph < 2.8:
-        return _smooth(ph / 1.3)
-    return 1.0 - _ease_back((ph - 2.8) / 1.3, 1.0)
-
-
-def build_book2_c(grains, rng):
-    pts = []
-    _open_book(pts, rng, RIFFLE_ROWS, 20, 90, 80)
-    # The right cover's outer face: a solid panel under the right page, which faces up once the book is shut.
-    for x, y in _fill(lambda x, y: True, (2.0, -BOOK_H - 3.0, BOOK_W + 4.0, BOOK_H + 3.0), grains - len(pts), rng):
-        pts.append((x, y, -5.0, "panel", 0.9, 1, 0, 0.0))
-    return dp._by_angle(pts)
-
-
-def eval_book2_c(name, points, scene, now):
-    d = _age(scene, now)
-    ph = (d - 0.8) % CLASP_P
-    shut = _shut(ph)
-    drop = 12.0 * sin(math.pi * min(1.0, shut))  # The book sinks a little as its half stands up, to stay in the box.
-    pose = _Pose(name, scene, now, -0.3 + 0.12 * sin(TAU * d / 8.0), 0.85, span=40.0)
-    for rec in points:
-        x, y, z, kind, look = rec[:5]
-        if x <= 0.0:
-            pose.put(x + 0.5 * BOOK_W * shut, y + drop, z, look * (1.0 - 0.6 * shut if kind == "text" else 1.0))
-            continue
-        lag = 0.0 if kind in ("cover", "panel") else 0.1 + 0.12 * min(1.0, x / BOOK_W)  # Pages trail the cover.
-        a = math.pi * _shut(ph - lag) if ph - lag >= 0.0 else math.pi * _shut(ph - lag + CLASP_P)
-        a -= 0.35 * sin(a) * min(1.0, x / BOOK_W) ** 1.5  # The outer edge lags a little: the pages curl.
-        h = z - CLASP_PIVOT
-        gx, gz = x * cos(a) - h * sin(a), CLASP_PIVOT + x * sin(a) + h * cos(a)
-        if kind == "panel":
-            look *= 0.12 + 0.88 * _smooth((a - 1.6) / 1.2)  # It faces up only as the book shuts.
-        elif kind == "text":
-            look *= 1.0 - 0.75 * _smooth((a - 1.6) / 1.2)  # Face down on the other page.
-        pose.put(gx + 0.5 * BOOK_W * shut, y + drop, gz, look)
-    return pose.out()
-
-
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
-ICONS = ("prompt", "globe", "message", "overlook", "book")
-BUILDERS = {f"{icon}2_{v}": globals()[f"build_{icon}2_{v}"] for icon in ICONS for v in "abc"}
-EVAL = {f"{icon}2_{v}": globals()[f"eval_{icon}2_{v}"] for icon in ICONS for v in "abc"}
-NAMES = {"prompt2_a": "Typed", "prompt2_b": "Glyph", "prompt2_c": "Console",
-         "globe2_a": "Currents", "globe2_b": "Fetch", "globe2_c": "Weave",
-         "message2_a": "Writing", "message2_b": "Pillow", "message2_c": "Thread",
-         "overlook2_a": "Lookout", "overlook2_b": "Field", "overlook2_c": "Shuffle",
-         "book2_a": "Riffle", "book2_b": "Lifting", "book2_c": "Clasp"}
+NAMES = {"prompt2_c": "Console", "message2_c": "Thread", "book2_a": "Riffle", "book2_b": "Lifting"}
+BUILDERS = {name: globals()[f"build_{name}"] for name in NAMES}
+EVAL = {name: globals()[f"eval_{name}"] for name in NAMES}
 
 
 def extend(eval_targets):

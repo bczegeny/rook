@@ -939,8 +939,12 @@ def check():
     import signal
     assert not _wow_active()
     for flags, expected in (([], False), (["--wow"], True)):
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *flags])
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; sys.stdout.write('ok\\n'); sys.stdout.flush(); time.sleep(60)", *flags],
+            stdout=subprocess.PIPE,
+        )
         try:
+            assert child.stdout.readline() == b"ok\n"
             restart_needs.record_path().write_text(json.dumps({"commit": None, "at": now, "pid": child.pid}))
             assert _wow_active() is expected, flags
         finally:

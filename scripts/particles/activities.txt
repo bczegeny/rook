@@ -1,0 +1,46 @@
+Bash prompt2_c
+Edit writing2_b
+Glob prism3
+Grep prism3
+NotebookEdit writing2_b
+Read read7_a read7_b
+Skill cog2_a
+WebFetch globe3_a globe3_c
+WebSearch globe3_a globe3_c
+Write writing2_a
+background spinner2_b spinner2_c
+find prism3
+find_item chest2_a
+find_npc figure2_a
+find_object pickaxe3_e
+find_price coins2_a coins2_c
+find_quest exclaim2_a
+find_upgrades sword3_a
+forget book2_a
+git git4_d
+handoff send_genesis
+media film2_b film3_c
+note book2_a
+orchestrator_capabilities overlook3_b overlook3_d
+recall book2_a
+screenshot eye2_c
+service power2_a
+t3_environment_links overlook3_b overlook3_d
+t3_environment_read overlook3_b overlook3_d
+t3_pending_request send_genesis
+t3_project_clone overlook3_b overlook3_d
+t3_project_create overlook3_b overlook3_d
+t3_project_list overlook3_b overlook3_d
+t3_project_read overlook3_b overlook3_d
+t3_queue message2_c message3_a
+t3_thread_interrupt power
+t3_thread_launch send_genesis
+t3_thread_list overlook3_b overlook3_d
+t3_thread_organize overlook3_b overlook3_d
+t3_thread_read message2_c message3_a
+t3_thread_search overlook3_b overlook3_d
+t3_thread_send send_genesis
+threads overlook3_b overlook3_d
+timer hourglass
+waypoint prism
+windows tiles2_a tiles2_c

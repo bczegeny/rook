@@ -1,10 +1,4 @@
-"""Second-round design candidates for the system activities' icons in the Devs theme: three 3D gold-dust forms each for
-the eye (screenshot), the branch (git), the cog (Skill), power (stopping or restarting), tiles (windows), film (media)
-and the spinner (a background job). ACTIVITY_FORMS still names the flat fallbacks; these forms are candidates only.
-
-Each form is one solid object whose own motion is the act: an iris closes down, a branch grows and merges, gears mesh,
-a reel unspools. There is no shared gimmick and no bright travelling point. Brightness comes from the Devs depth shade
-and from which way a surface faces: a surface turned away dims to about 35 percent, so the forms read as solid.
+"""Devs system icons and the Orbit thinking form.
 
 A grain record is (x0, y0, kind, a, b, c): its place at the reference pose (so grains sort by angle, as every Devs form
 does, and keep their side of the swarm through the morph from the resting loop), the part it belongs to, and three
@@ -51,12 +45,6 @@ def _split(n, weights):
     return counts
 
 
-def _bez(p, t):
-    a, b, c, d = p
-    m = 1.0 - t
-    return tuple(m * m * m * a[i] + 3 * m * m * t * b[i] + 3 * m * t * t * c[i] + t * t * t * d[i] for i in range(3))
-
-
 class _Path:
     """A 3D curve fn(u), u in [0, 1], resampled evenly by length. at(s) gives the point and unit tangent at share s."""
 
@@ -82,17 +70,6 @@ class _Path:
         dx, dy, dz = bx - ax, by - ay, bz - az
         ln = sqrt(dx * dx + dy * dy + dz * dz) or 1.0
         return ax + dx * q, ay + dy * q, az + dz * q, dx / ln, dy / ln, dz / ln
-
-
-def _tube(path, s, r, phi):
-    """A point on a tube of radius r round a path at share s, phi round it: (x, y, z, normal)."""
-    x, y, z, tx, ty, tz = path.at(s)
-    m = math.hypot(tx, ty) or 1.0
-    n1x, n1y = -ty / m, tx / m
-    n2x, n2y, n2z = -tz * n1y, tz * n1x, tx * n1y - ty * n1x
-    c, s_ = cos(phi), sin(phi)
-    nx, ny, nz = c * n1x + s_ * n2x, c * n1y + s_ * n2y, s_ * n2z
-    return x + r * nx, y + r * ny, z + r * nz, (nx, ny, nz)
 
 
 def _arc_inverse(fn, samples):
@@ -162,12 +139,10 @@ def _gear_place(part, a, b, c, cx, cy, cz, rot):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Eye: screenshot, looking at the screen. All three share almond lids that bulge toward the viewer, and the lids hide
-# whatever of the iris lies outside them.
+# Eye: the lids hide the part of the iris outside them.
 # ---------------------------------------------------------------------------------------------------------------------
 
 EYE_W, EYE_H, EYE_Z = 52.0, 25.0, 14.0
-IRIS_R = 21.0
 
 
 def _lid_recs(n, rng):
@@ -192,81 +167,6 @@ def _inside(x, y, H):
     if q * q >= 1.0:
         return 0.0
     return _smooth((H * (1.0 - q * q) - abs(y) - 1.0) / 2.5)
-
-
-def _iris_z(r):
-    return 8.0 + 6.0 * max(0.0, 1.0 - (r / IRIS_R) ** 2)
-
-
-def build_eye_a(n, rng):
-    """Focus: the iris is an aperture. Fibres, outer rim, pupil rim."""
-    lids, fibres, rim, pupil = _split(n, (250, 270, 84, 36))
-    recs = _lid_recs(lids, rng)
-    for k in range(fibres):  # Spread by area, so the fibres do not crowd into a bright core at the pupil.
-        recs.append((1, TAU * (k % 24) / 24 + rng.gauss(0, 0.03), sqrt(rng.random()), rng.gauss(0, 0.5)))
-    recs += [(2, a * TAU, rng.gauss(0, 0.6), 0.0) for a in _even(rim, rng)]
-    recs += [(3, a * TAU, rng.gauss(0, 0.45), 0.0) for a in _even(pupil, rng)]
-    return recs
-
-
-def pose_eye_a(T, now):
-    """The eye opens, then focuses again and again: the pupil snaps small as the fibres twist like aperture blades and
-    the lids narrow a little, holds, then relaxes."""
-    opened = _ease_back((T - 0.3) / 0.55, 1.2)
-    ph = (T - 1.0) % 4.4 if T >= 1.0 else -1.0
-    focus = _ease_back((ph - 0.7) / 0.32, 1.4) * (1.0 - _smooth((ph - 2.9) / 1.1)) if ph >= 0.0 else 0.0
-    rp = 13.0 - 5.0 * focus  # The pupil stays an open dark hole even when focused.
-    H = EYE_H * opened - 3.5 * _clamp(focus)
-    twist = 1.15 * focus
-
-    def place(rec):
-        kind, a, b, c = rec[2], rec[3], rec[4], rec[5]
-        if kind == 0:
-            return _lid(a, b, c, H)
-        if kind == 1:
-            r = rp + (IRIS_R - rp) * b
-            ang = a + twist * (1.0 - b) ** 1.5
-            x, y = r * cos(ang) - c * sin(ang), r * sin(ang) + c * cos(ang)
-            return x, y, _iris_z(r), 0.8 * _inside(x, y, H), None
-        r = (IRIS_R + b) if kind == 2 else (rp + 0.9 + b)
-        x, y = r * cos(a), r * sin(a)
-        return x, y, _iris_z(r), (1.05 if kind == 2 else 0.85) * _inside(x, y, H), None
-    return place, 0.28 * sin(TAU * now / 11.0), -0.12
-
-
-def build_eye_b(n, rng):
-    """Intake: the iris is a slow spiral of dust pouring into the pupil."""
-    lids, stream, rim, pupil = _split(n, (240, 300, 70, 30))
-    recs = _lid_recs(lids, rng)
-    recs += [(1, rng.uniform(0, TAU), (k + rng.random()) / stream, rng.gauss(0, 0.5)) for k in range(stream)]
-    recs += [(2, a * TAU, rng.gauss(0, 0.6), 0.0) for a in _even(rim, rng)]
-    recs += [(3, a * TAU, rng.gauss(0, 0.5), 0.0) for a in _even(pupil, rng)]
-    return recs
-
-
-def pose_eye_b(T, now):
-    """Dust drifts in from the iris's rim along gentle spirals, slows and gathers at the pupil's edge, and sinks into
-    the pupil. The rim and the pupil hold still, so only the dust flows."""
-    rp, H = 9.5, EYE_H
-    flow = T / 2.8
-
-    def place(rec):
-        kind, a, b, c = rec[2], rec[3], rec[4], rec[5]
-        if kind == 0:
-            return _lid(a, b, c, H)
-        if kind == 1:
-            u = (b + flow) % 1.0
-            q = (1.0 - u) ** 1.3  # Fast at the rim, slowing as it nears the pupil, so it gathers there.
-            r = rp + 1.0 + (IRIS_R - rp - 1.0) * q
-            ang = a + 1.4 * (1.0 - q)
-            x, y = r * cos(ang) - c * sin(ang), r * sin(ang) + c * cos(ang)
-            sink = _smooth((u - 0.82) / 0.18)
-            glow = _smooth(u / 0.12) * (1.0 - sink) * (0.62 + 0.3 * (1.0 - q))
-            return x, y, _iris_z(r) - 7.0 * sink, glow * _inside(x, y, H), None
-        r = (IRIS_R + b) if kind == 2 else (rp + b)
-        x, y = r * cos(a), r * sin(a)
-        return x, y, _iris_z(r), (1.05 if kind == 2 else 0.8) * _inside(x, y, H), None
-    return place, 0.26 * sin(TAU * now / 12.0), -0.12
 
 
 EYEBALL_R = 30.0
@@ -311,181 +211,6 @@ def pose_eye_c(T, now):
         glow = (0.0, 0.8, 1.05 if rec[5] == 0.0 else 0.85, 0.38)[kind] * _inside(x, y, H)
         return x, y, z, glow, (lx, ly, lz)
     return place, 0.18 * sin(TAU * now / 13.0), -0.1
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# Branch: git. Lines are tubes of dust; commits are rings of dust the line runs into and out of.
-# ---------------------------------------------------------------------------------------------------------------------
-
-TUBE_R = 2.6
-KNOT_R = 7.5
-
-
-def _knot_place(cx, cy, cz, a, j, scale, glow):
-    r = (KNOT_R + j) * scale
-    return cx + r * cos(a), cy + r * sin(a), cz, glow * min(1.0, scale), FACE_Z
-
-
-def _near_knot(x, y, knots):
-    for kx, ky in knots:
-        if (x - kx) ** 2 + (y - ky) ** 2 < (KNOT_R + 1.5) ** 2:
-            return True
-    return False
-
-
-BR_TRUNK = _Path(lambda u: (-20.0, 50.0 - 102.0 * u, 0.0))
-BR_FORK = _Path(lambda u: (  # Fork out of the trunk, the branch's own lane, and the merge back.
-    _bez(((-20.0, 32.0, 0.0), (-20.0, 14.0, 4.0), (20.0, 18.0, 10.0), (20.0, 0.0, 10.0)), 3 * u) if u < 1 / 3 else
-    (20.0, -14.0 * (3 * u - 1), 10.0) if u < 2 / 3 else
-    _bez(((20.0, -14.0, 10.0), (20.0, -32.0, 10.0), (-20.0, -28.0, 4.0), (-20.0, -46.0, 0.0)), 3 * u - 2)))
-BR_KNOTS_TRUNK = ((-20.0, 40.0), (-20.0, -10.0))
-BR_KNOT_BRANCH = (20.0, -7.0)
-
-
-def build_branch_a(n, rng):
-    """Grow: the trunk, the branch's path (fork, lane, merge), two trunk commits and one branch commit."""
-    trunk, branch, knots = _split(n, (230, 230, 180))
-    recs = [(0, (k + rng.random()) / trunk, rng.uniform(0, TAU), rng.gauss(0, 0.35)) for k in range(trunk)]
-    recs += [(1, (k + rng.random()) / branch, rng.uniform(0, TAU), rng.gauss(0, 0.35)) for k in range(branch)]
-    for k in range(knots):
-        recs.append((2 + k % 3, rng.uniform(0, TAU), rng.gauss(0, 0.5), 0.0))
-    return recs
-
-
-def _branch_s(x, y):
-    """The share along BR_FORK nearest a point (found once, for the branch commit)."""
-    return min(range(BR_FORK.n + 1), key=lambda i: (BR_FORK.pts[i][0] - x) ** 2 + (BR_FORK.pts[i][1] - y) ** 2) / BR_FORK.n
-
-
-BR_KNOT_S = _branch_s(*BR_KNOT_BRANCH)
-
-
-def pose_branch_a(T, now):
-    """Dust streams up the trunk. A branch grows out of it, a commit gathers on the branch, the branch runs back and
-    merges, and then the branch drains into the trunk from its root, its dust following the merge. Then it grows
-    again."""
-    flow = 0.085 * T
-    ph = (T - 0.9) % 5.6 if T >= 0.9 else -1.0
-    head = _smooth(ph / 1.7) if ph >= 0.0 else 0.0
-    tail = _smooth((ph - 3.5) / 1.5) if ph >= 0.0 else 0.0
-    edge = 0.05
-    knot_in = _ease_back((head - BR_KNOT_S) / 0.12 * 1.0, 1.6) if head > BR_KNOT_S else 0.0
-    knot_out = 1.0 - _smooth((tail - BR_KNOT_S + 0.02) / 0.1)
-    kx, ky = BR_KNOT_BRANCH
-    trunk_knots = BR_KNOTS_TRUNK
-    branch_knot_on = knot_in * knot_out > 0.3
-    bz = 10.0
-
-    def place(rec):
-        kind, a, b, c = rec[2], rec[3], rec[4], rec[5]
-        if kind == 0:
-            u = (a + flow) % 1.0
-            x, y, z, nrm = _tube(BR_TRUNK, u, TUBE_R + c, b)
-            glow = 0.0 if _near_knot(x, y, trunk_knots) else _smooth(u / 0.05) * _smooth((1.0 - u) / 0.05)
-            return x, y, z, glow, nrm
-        if kind == 1:
-            u = (a + flow * BR_TRUNK.length / BR_FORK.length) % 1.0
-            x, y, z, nrm = _tube(BR_FORK, u, TUBE_R + c, b)
-            glow = _smooth((head - u) / edge) * _smooth((u - tail) / edge)
-            if branch_knot_on and (x - kx) ** 2 + (y - ky) ** 2 < (KNOT_R + 1.5) ** 2:
-                glow = 0.0
-            return x, y, z, glow, nrm
-        if kind < 4:
-            cx, cy = trunk_knots[kind - 2]
-            return _knot_place(cx, cy, 0.0, a, b, 1.0, 1.05)
-        return _knot_place(kx, ky, bz, a, b, knot_in * knot_out, 1.1)
-    return place, 0.34 * sin(TAU * now / 10.0), -0.15
-
-
-def build_branch_b(n, rng):
-    """Unbraid: two strands, each a stream of grains (strand, share, jitter)."""
-    return [(k % 2, (k // 2 + rng.random()) / (n // 2), rng.gauss(0, 0.7), rng.gauss(0, 0.7)) for k in range(n)]
-
-
-def pose_branch_b(T, now):
-    """Two strands twist together as one braided line, and dust runs up them. Then the braid parts: one strand bows
-    out and away as a branch and runs beside the other, and later they braid back together, a merge."""
-    ph = (T - 0.6) % 5.2 if T >= 0.6 else -1.0
-    opened = (_ease_back(ph / 1.0, 1.3) * (1.0 - _smooth((ph - 2.8) / 1.3))) if ph >= 0.0 else 0.0
-    flow, spin = 0.11 * T, 1.7 * T
-    y0, y1 = -32.0, 26.0
-
-    def place(rec):
-        s, a, jx, jz = rec[2], rec[3], rec[4], rec[5]
-        u = (a + flow) % 1.0
-        y = 50.0 - 102.0 * u
-        q = (y - y0) / (y1 - y0)
-        bump = _smooth(q / 0.3) * _smooth((1.0 - q) / 0.3)  # Out, along its own lane, and back: a branch's course.
-        sep = 38.0 * bump * opened
-        rh = 2.8 * max(0.0, 1.0 - 1.7 * bump * _clamp(opened))  # Closed, the two wind tight as one rope.
-        cx = -16.0 if s == 0 else -16.0 + sep  # The main line holds its course; the branch bows out.
-        th = 0.16 * y + spin + PI * s
-        glow = _smooth(u / 0.07) * _smooth((1.0 - u) / 0.07) * (0.9 + 0.2 * bump * _clamp(opened))
-        return cx + rh * cos(th) + jx, y, rh * sin(th) + jz + 6.0 * bump * opened * s, glow, None
-    return place, 0.3 * sin(TAU * now / 9.0), -0.12
-
-
-LOG_LANE, LOG_PERIOD, LOG_TILT = 20.0, 80.0, 0.38
-
-
-def build_branch_c(n, rng):
-    """Log: the main lane, the branch lane, and commits, on a sheet that scrolls (place along the sheet, jitter)."""
-    main, branch, knots = _split(n, (190, 170, 280))
-    recs = [(0, 2.0 * LOG_PERIOD * (k + rng.random()) / main, rng.gauss(0, 1.1), 0.0) for k in range(main)]
-    u_at = _arc_inverse(lambda u: (_log_branch_x(8.0 + 64.0 * u), 8.0 + 64.0 * u), 400)
-    per = -(-branch // 2)
-    for k in range(branch):
-        w = 8.0 + 64.0 * u_at((k // 2 + rng.random()) / per)
-        recs.append((1, w + LOG_PERIOD * (k % 2), rng.gauss(0, 1.1), 0.0))
-    for k in range(knots):  # Four commits: a main and a branch commit in each period.
-        recs.append((2, rng.uniform(0, TAU), rng.gauss(0, 0.5), k % 4))
-    return recs
-
-
-def _log_branch_x(w):
-    if w >= 56.0:
-        return -LOG_LANE + 2 * LOG_LANE * _smooth((72.0 - w) / 16.0)
-    if w >= 24.0:
-        return LOG_LANE
-    return -LOG_LANE + 2 * LOG_LANE * _smooth((w - 8.0) / 16.0)
-
-
-def pose_branch_c(T, now):
-    """The history scrolls slowly down a sheet tipped away from you. New commits rise in at the far top, and each
-    period a branch forks from the main line, takes a commit, and merges back."""
-    scroll = 10.0 * T
-    ct, st = cos(LOG_TILT), sin(LOG_TILT)
-    span = 2.0 * LOG_PERIOD
-
-    def sheet(xs, v, glow, nrm=None):
-        fade = _smooth((54.0 - abs(v)) / 12.0)
-        return xs, v * ct + 4.0, v * st, glow * fade, nrm
-
-    def scrolled(w):
-        return (w + scroll) % span - LOG_PERIOD
-
-    def in_knot(xs, v):
-        for kx in (-LOG_LANE, LOG_LANE):
-            for kv in (scrolled(40.0), scrolled(40.0 + LOG_PERIOD)):
-                if (xs - kx) ** 2 + (v - kv) ** 2 < (KNOT_R + 1.5) ** 2:
-                    return True
-        return False
-
-    def place(rec):
-        kind, a, b, c = rec[2], rec[3], rec[4], rec[5]
-        if kind == 0:
-            v = scrolled(a)
-            xs = -LOG_LANE + b
-            return sheet(xs, v, 0.0 if in_knot(xs, v) else 1.0)
-        if kind == 1:
-            v = scrolled(a)
-            xs = _log_branch_x(a % LOG_PERIOD) + b
-            return sheet(xs, v, 0.0 if in_knot(xs, v) else 1.05)
-        kx = -LOG_LANE if c % 2 == 0 else LOG_LANE
-        v = scrolled(40.0 + LOG_PERIOD * (c // 2))
-        r = KNOT_R + b
-        return sheet(kx + r * cos(a), v + r * sin(a), 1.08, (0.0, -st, ct))
-    return place, 0.3 * sin(TAU * now / 11.0), -0.05
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -652,42 +377,6 @@ def pose_power_a(T, now):
         x, y, z, nrm = _ring_pt(c * (POWER_GAP + 0.35) * reach, b + spin)  # Spread past the ends: no bright cap.
         return bx + (x - bx) * e, by + (y - by) * e, bz + (z - bz) * e, 1.05, nrm if e > 0.5 else bn
     return place, 0.3 * sin(TAU * now / 10.0), -0.14
-
-
-def build_power_b(n, rng):
-    """Lever: the open ring, the bar as a lever, and the pivot's collar."""
-    ring, lever, pivot = _split(n, (400, 200, 40))
-    recs = [(0, POWER_GAP + (TAU - 2 * POWER_GAP) * s, rng.uniform(0, TAU), rng.gauss(0, 0.3))
-            for s in _even(ring, rng)]
-    recs += [(1, s, rng.uniform(0, TAU), 0.0) for s in _even(lever, rng)]
-    recs += [(2, rng.uniform(-1.0, 1.0), a * TAU, 0.0) for a in _even(pivot, rng)]
-    return recs
-
-
-def pose_power_b(T, now):
-    """The bar is a lever pivoting at the ring's centre. It flicks down and out toward you, off, holds, and flicks
-    back up through the gap, on, with a small overshoot: a restart."""
-    ph = (T - 0.9) % 4.0 if T >= 0.9 else -1.0
-    off = _ease_back((ph - 1.2) / 0.42, 1.0) if ph >= 0.0 else 0.0
-    on = _ease_back((ph - 2.5) / 0.5, 1.4) if ph >= 0.0 else 0.0
-    psi = 2.45 * (off - on)
-    dx, dy, dz = 0.0, -cos(psi), sin(psi)
-    e2 = (0.0, sin(psi), cos(psi))
-
-    def place(rec):
-        kind, a, b = rec[2], rec[3], rec[4]
-        if kind == 0:
-            x, y, z, nrm = _ring_pt(a, b, POWER_TUBE + rec[5])
-            return x, y, z, 1.0, nrm
-        if kind == 1:
-            d = 7.0 + 39.0 * a
-            c, s = cos(b), sin(b)
-            nx, ny, nz = c, s * e2[1], s * e2[2]
-            r = POWER_TUBE
-            return dx * d + r * nx, dy * d + r * ny, dz * d + r * nz, 1.08, (nx, ny, nz)
-        c, s = cos(b), sin(b)
-        return 6.0 * a, 6.0 * c, 6.0 * s, 0.9, (0.0, c, s)
-    return place, 0.42 + 0.1 * sin(TAU * now / 10.0), -0.12
 
 
 BUTTON_R, BEZEL = 34.0, (37.0, 43.0)
@@ -909,90 +598,8 @@ def pose_tiles_c(T, now):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Film: media. A reel is a solid disc: its rim and rim wall, round windows, a hub and a light fill.
+# Film: a strip of film slides through the projector.
 # ---------------------------------------------------------------------------------------------------------------------
-
-def _reel_recs(rid, n, rng, R, windows, rw, dw, hub):
-    rim, wall, win, hb, fill = _split(n, (18, 15, 35, 7, 25))
-    recs = [(rid * 10, a * TAU, rng.gauss(0, 0.4), 0.0) for a in _even(rim, rng)]
-    recs += [(rid * 10 + 1, a * TAU, rng.random(), 0.0) for a in _even(wall, rng)]
-    recs += [(rid * 10 + 2, k % windows, a * TAU, rng.gauss(0, 0.35)) for k, a in enumerate(_even(win, rng))]
-    recs += [(rid * 10 + 3, a * TAU, rng.gauss(0, 0.3), 0.0) for a in _even(hb, rng)]
-    while fill:
-        r, th = rng.uniform(hub + 2.5, R - 2.5), rng.uniform(0, TAU)
-        if all(math.hypot(r * cos(th) - dw * cos(TAU * w / windows), r * sin(th) - dw * sin(TAU * w / windows)) > rw + 2
-               for w in range(windows)):
-            recs.append((rid * 10 + 4, th, r, 0.0))
-            fill -= 1
-    return recs
-
-
-def _reel_place(part, a, b, c, cx, cy, rot, R, depth, windows, rw, dw, hub):
-    if part == 2:
-        wa = TAU * a / windows + rot
-        x, y = cx + dw * cos(wa) + (rw + c) * cos(b), cy + dw * sin(wa) + (rw + c) * sin(b)
-        return x, y, depth / 2, 1.05, FACE_Z
-    th = a + rot
-    ct, st = cos(th), sin(th)
-    if part == 1:
-        return cx + R * ct, cy + R * st, depth / 2 - depth * b, 0.85, (ct, st, 0.0)
-    r = (R + b) if part == 0 else (hub + b) if part == 3 else b
-    return cx + r * ct, cy + r * st, depth / 2, (1.1, 0, 0, 1.0, 0.45)[part], FACE_Z
-
-
-def _strip_recs(sid, n, rng, length, width):
-    """A film strip's grains: (sid, place along it in px, across, role): role 0 an edge, 1 a sprocket hole, 2 a frame
-    divider."""
-    edges, holes, dividers = _split(n, (46, 30, 24))
-    recs = [(sid, length * s, (width / 2) * (1 if k % 2 else -1) + rng.gauss(0, 0.3), 0)
-            for k, s in enumerate(_even(edges, rng))]
-    pitch = 6.0
-    for k in range(holes):
-        slot = (k // 2) % int(length / pitch)
-        recs.append((sid, slot * pitch + rng.uniform(0, 2.2), (1 if k % 2 else -1) * (width / 2 - 2.6), 1))
-    frame = 13.0
-    frames = max(1, int(length / frame))
-    for k in range(dividers):
-        recs.append((sid, (k % frames) * frame + rng.gauss(0, 0.25), rng.uniform(-width / 2 + 4, width / 2 - 4), 2))
-    return recs
-
-
-def _strip_place(path, s0, across, role, shift, ends=(0.0, 0.15)):
-    """A strip grain, carried shift px along the path. The strip thins away over the shares ends gives at each end."""
-    s = ((s0 + shift) % path.length) / path.length
-    x, y, z, tx, ty, _ = path.at(s)
-    m = math.hypot(tx, ty) or 1.0
-    nx, ny = -ty / m, tx / m
-    fade = (_smooth(s / ends[0]) if ends[0] else 1.0) * _smooth((1.0 - s) / ends[1])
-    return x + nx * across, y + ny * across, z, (0.95, 1.0, 0.8)[role] * fade, None
-
-
-REEL_A = dict(R=33.0, windows=5, rw=8.0, dw=19.5, hub=5.0)
-REEL_A_C = (-12.0, -13.0)
-STRIP_A = _Path(lambda u: _bez(((-12.0, 20.5, 4.0), (8.0, 20.5, 4.0), (26.0, 21.0, 8.0), (44.0, 36.0, 12.0)), u))
-
-
-def build_film_a(n, rng):
-    """Reel: one reel, and the film leaving it."""
-    reel, strip = _split(n, (400, 240))
-    return _reel_recs(0, reel, rng, **REEL_A) + _strip_recs(99, strip, rng, STRIP_A.length, 14.0)
-
-
-def pose_film_a(T, now):
-    """The reel turns and unspools: the film runs off its foot at the rim's own speed, frames and sprocket holes
-    travelling out along the strip, which curls toward you and thins away at its end."""
-    w = 0.55 * (T - 0.6 * (1.0 - exp(-T / 0.6)))
-    rot = -w
-    shift = w * REEL_A["R"]
-    cx, cy = REEL_A_C
-
-    def place(rec):
-        kind = rec[2]
-        if kind != 99:
-            return _reel_place(kind, rec[3], rec[4], rec[5], cx, cy, rot, depth=8.0, **REEL_A)
-        return _strip_place(STRIP_A, rec[3], rec[4], rec[5], shift)
-    return place, 0.4 + 0.12 * sin(TAU * now / 12.0), -0.2
-
 
 STRIP_W, FRAME, HOLE = 32.0, 24.0, 6.0  # The film's width, a frame's length, and the sprocket holes' pitch.
 STRIP_B = _Path(lambda u: (54.0 * sin(-1.15 + 2.3 * u), 12.0 - 24.0 * u + 6.0 * sin(PI * u),
@@ -1034,70 +641,6 @@ def pose_film_b(T, now):
         glow = (1.05, 0.95, 0.9, 0.32)[role] * _smooth(s / 0.12) * _smooth((1.0 - s) / 0.12)
         return x + ax * across, y + ay * across, z + az * across, glow, nrm
     return place, 0.12 * sin(TAU * now / 12.0), -0.18
-
-
-CLAP_HINGE = (-42.0, -7.0)
-
-
-def build_film_c(n, rng):
-    """Clapper: the board's outline, its lines and fill, the striped band, the hinged stick, and the stick's foot
-    (which kicks up dust as it claps)."""
-    board, text, band, stick, stripes, foot, hinge = _split(n - 110, (150, 50, 90, 130, 60, 40, 10))
-    recs = []
-    recs += [(0, x, y, 1.05) for x, y in _rect_edge(board, rng, 84.0, 46.0, 0.0, 17.0)]
-    for k in range(text):
-        row = k % 2
-        recs.append((0, -32.0 + rng.random() * (44.0 if row == 0 else 30.0), 18.0 + 11.0 * row + rng.gauss(0, 0.4), 0.85))
-    seam = band // 3
-    for s in _even(seam, rng):
-        recs.append((0, -42.0 + 84.0 * s, 4.0 + rng.gauss(0, 0.35), 1.0))
-    for k in range(band - seam):  # Board stripes lean one way...
-        x0, q = -34.0 + 16.0 * (k % 5), rng.random()
-        recs.append((0, x0 + 7.0 * q, 4.0 - 10.0 * q, 1.0))
-    recs += [(1, x, y, 1.08) for x, y in _rect_edge(stick, rng, 84.0, 11.0, 0.0, -12.5)]  # The stick, above the board.
-    for k in range(stripes):  # ...and the stick's stripes lean the other.
-        x0, q = -34.0 + 16.0 * (k % 5), rng.random()
-        recs.append((1, x0 + 7.0 * q, -7.0 - 11.0 * q, 1.0))
-    for k in range(foot):
-        recs.append((2, -40.0 + 82.0 * rng.random(), rng.uniform(-PI, 0.0), rng.uniform(0.5, 1.0)))
-    for a in _even(hinge, rng):
-        recs.append((3, a * TAU, 0.0, 0.0))
-    while len(recs) < n:
-        recs.append((0, rng.uniform(-39.0, 39.0), rng.uniform(7.0, 37.0), 0.42))
-    return recs
-
-
-def pose_film_c(T, now):
-    """A clapperboard. The stick lifts slowly on its hinge, holds, and claps shut with a small bounce. As it claps,
-    dust kicks up off the seam and settles back."""
-    ph = (T - 0.7) % 2.8 if T >= 0.7 else -1.0
-    if ph < 0.0:
-        ang = 0.0
-    elif ph < 1.5:
-        ang = 0.42 * _smooth(ph / 0.8)
-    elif ph < 1.62:
-        ang = 0.42 * (1.0 - ((ph - 1.5) / 0.12) ** 2)  # Falling faster and faster: the clap.
-    else:
-        ang = 0.05 * sin((ph - 1.62) * 18.0) * exp(-(ph - 1.62) / 0.09)  # A small bounce.
-    since = (ph - 1.62) % 2.8 if T >= 0.7 + 1.62 else 9.0
-    ca, sa = cos(ang), sin(ang)
-    hx, hy = CLAP_HINGE
-    kick = (since / 0.07) * exp(1.0 - since / 0.07) if since < 1.0 else 0.0
-
-    def place(rec):
-        kind, a, b, c = rec[2], rec[3], rec[4], rec[5]
-        if kind == 0:
-            return a, b, 0.0, c, FACE_Z
-        if kind == 1:
-            dx, dy = a - hx, b - hy
-            return hx + dx * ca + dy * sa, hy - dx * sa + dy * ca, 0.35 * dx * sa, c, FACE_Z
-        if kind == 2:  # The stick's foot: on its lower edge, kicked out as it lands.
-            dx = a - hx
-            x, y = hx + dx * ca, hy - dx * sa
-            d = 11.0 * c * kick
-            return x + d * cos(b), y + d * sin(b) * 0.9, 3.0 * kick, 1.0 - 0.4 * _clamp(kick), None
-        return hx + 2.6 * cos(a), hy + 2.6 * sin(a), 1.0, 1.0, None
-    return place, 0.34 + 0.1 * sin(TAU * now / 11.0), -0.16
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1210,25 +753,20 @@ def pose_spinner_c(T, now):
 # ---------------------------------------------------------------------------------------------------------------------
 
 FORMS = {
-    "eye2_a": (build_eye_a, pose_eye_a), "eye2_b": (build_eye_b, pose_eye_b), "eye2_c": (build_eye_c, pose_eye_c),
-    "branch2_a": (build_branch_a, pose_branch_a), "branch2_b": (build_branch_b, pose_branch_b),
-    "branch2_c": (build_branch_c, pose_branch_c),
+    "eye2_c": (build_eye_c, pose_eye_c),
     "cog2_a": (build_cog_a, pose_cog_a), "cog2_b": (build_cog_b, pose_cog_b), "cog2_c": (build_cog_c, pose_cog_c),
-    "power2_a": (build_power_a, pose_power_a), "power2_b": (build_power_b, pose_power_b),
-    "power2_c": (build_power_c, pose_power_c),
+    "power2_a": (build_power_a, pose_power_a), "power2_c": (build_power_c, pose_power_c),
     "tiles2_a": (build_tiles_a, pose_tiles_a), "tiles2_b": (build_tiles_b, pose_tiles_b),
     "tiles2_c": (build_tiles_c, pose_tiles_c),
-    "film2_a": (build_film_a, pose_film_a), "film2_b": (build_film_b, pose_film_b),
-    "film2_c": (build_film_c, pose_film_c),
+    "film2_b": (build_film_b, pose_film_b),
     "spinner2_a": (build_spinner_a, pose_spinner_a), "spinner2_b": (build_spinner_b, pose_spinner_b),
     "spinner2_c": (build_spinner_c, pose_spinner_c),
 }
 # Each form's scale, so it stands about as large as the hourglass, the standard: tall forms about 110 px, round ones
 # about 105 px across.
-FIT = {"eye2_a": 1.15, "eye2_b": 1.15, "eye2_c": 1.15, "branch2_a": 1.08, "tiles2_a": 1.05,
-       "film2_a": 1.05, "cog2_a": 1.3, "cog2_b": 1.2, "cog2_c": 1.3, "power2_a": 1.25, "power2_b": 1.2, "power2_c": 1.25,
-       "tiles2_b": 1.2, "tiles2_c": 1.2, "film2_c": 1.1, "spinner2_a": 1.35, "spinner2_b": 1.35,
-       "spinner2_c": 1.3}
+FIT = {"eye2_c": 1.15, "tiles2_a": 1.05, "cog2_a": 1.3, "cog2_b": 1.2, "cog2_c": 1.3,
+       "power2_a": 1.25, "power2_c": 1.25, "tiles2_b": 1.2, "tiles2_c": 1.2,
+       "spinner2_a": 1.35, "spinner2_b": 1.35, "spinner2_c": 1.3}
 
 
 def _project(name, recs, T, now):

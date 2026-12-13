@@ -644,7 +644,7 @@ def has_dispatch_bake(pack: dict | None) -> bool:
 
 # The activities that show the "find" state: file search tools, search commands, and WoW waypoints.
 FIND_ACTIVITIES = ("Grep", "Glob", "find", "waypoint")
-# The activities that show the "write" state (Nova quill fountain pen; Devs quill).
+# The activities that show the "write" state use Nova's fountain pen or the Devs writing icons.
 WRITE_ACTIVITIES = ("Edit", "Write", "NotebookEdit")
 
 

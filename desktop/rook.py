@@ -3091,6 +3091,9 @@ class Companion:
     media_recovered = False  # True once start-up crash recovery has run; no speech may duck before then.
     duck_retry_handle = None  # Scheduled retry handle when a restore failed to list or set volume.
     duck_retries = 0  # Short retry counter for failed restores in the current cycle.
+    media_watch_task = None  # On-demand sink-input watcher while duck.json holds pending_apps.
+    media_watch_proc = None  # Live pactl subscribe subprocess owned by media_watch_task.
+    media_watch_settle_seconds = 0.15  # Let WirePlumber apply saved stream volume before inspecting.
     # A video-recording debug replay: Shift+right-click on the resting loop arms a one-shot replay of the owner's last
     # spoken answer, so a good answer can be filmed again. The tape lives in memory only, as it may hold private words,
     # and the replay never reaches the agent: it runs no tool, and the next real turn knows nothing of it.
@@ -3362,6 +3365,8 @@ class Companion:
         self.media_recovered = False
         self.duck_retry_handle = None
         self.duck_retries = 0
+        self.media_watch_task = None
+        self.media_watch_proc = None
         self.hush_paused = []
         self.back_at = 0.0  # When the last hold for the owner's absence ended, on the wall clock.
         self.last_key = 0.0  # When a key was last pressed on a keyboard Rook reads. 0 means none yet: the owner is away.
@@ -10094,6 +10099,8 @@ class Companion:
                         self.log("media_duck", streams=self.media_ducker.summary())
                     elif self.media_ducker.last_skip:
                         self.log("media_duck_skipped", reason=self.media_ducker.last_skip)
+                    if not self._has_pending_media_apps() and self.media_watch_task is not None:
+                        await self._stop_media_watch()
                 except Exception as exc:
                     self.log("media_error", action="duck", error=repr(exc))
                     self.release_speech()
@@ -10118,6 +10125,10 @@ class Companion:
                     result = await asyncio.to_thread(self.media_ducker.restore)
                     if result["restored"] or result["user_changed"] or result["dropped"]:
                         self.log("media_restore", **result)
+                    if self._has_pending_media_apps():
+                        self._ensure_media_watch()
+                    elif self.media_watch_task is not None:
+                        await self._stop_media_watch()
                     if result.get("pending"):
                         self.log("media_restore_pending", failed=result.get("failed") or [],
                                  pending=result["pending"])
@@ -10146,6 +10157,8 @@ class Companion:
             result = await asyncio.to_thread(self.media_ducker.recover)
             if result and (result["restored"] or result["user_changed"] or result["dropped"]):
                 self.log("media_recover", **result)
+            if self._has_pending_media_apps():
+                self._ensure_media_watch()
             if result and result.get("pending"):
                 self.log("media_restore_pending", failed=result.get("failed") or [],
                          pending=result["pending"])
@@ -10158,10 +10171,109 @@ class Companion:
         finally:
             self.media_recovered = True
 
+    def _has_pending_media_apps(self):
+        return bool(self.media_ducker is not None
+                    and getattr(self.media_ducker, "has_pending_apps", lambda: False)())
+
+    def _ensure_media_watch(self):
+        if (not _desk.has_media() or self.exit.is_set() or not self._has_pending_media_apps()
+                or not hasattr(self, "loop")):
+            return
+        if self.media_watch_task is not None and not self.media_watch_task.done():
+            return
+        cmd = _desk.sink_input_watch_command()
+        if not cmd:
+            return
+        self.media_watch_task = self.loop.create_task(self._watch_pending_media(cmd))
+
+    async def _stop_media_watch(self):
+        proc, self.media_watch_proc = self.media_watch_proc, None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        task, self.media_watch_task = self.media_watch_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, 1.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):
+                pass
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), 0.5)
+            except (ProcessLookupError, TimeoutError, Exception):
+                pass
+
+    async def _watch_pending_media(self, cmd):
+        """Watch PipeWire/PulseAudio sink-input events only while a closed app still owes a volume restore."""
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            self.media_watch_proc = proc
+            # Close the race window where the app opened a stream between restore() and subscribe starting.
+            if not self.duck_wanted and self._has_pending_media_apps():
+                res = await asyncio.to_thread(self.media_ducker.restore_pending_apps)
+                if res["restored"] or res["user_changed"]:
+                    self.log("media_restore", **res)
+            while not self.exit.is_set() and self._has_pending_media_apps():
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").lower()
+                if "sink-input" not in line or ("'new'" not in line and "'change'" not in line):
+                    continue
+                # Let WirePlumber apply its persisted stream volume and coalesce burst events.
+                deadline = self.loop.time() + self.media_watch_settle_seconds
+                while True:
+                    left = deadline - self.loop.time()
+                    if left <= 0:
+                        break
+                    try:
+                        extra = await asyncio.wait_for(proc.stdout.readline(), timeout=left)
+                        if not extra:
+                            break
+                    except TimeoutError:
+                        break
+                if self.exit.is_set() or self.duck_wanted or not self._has_pending_media_apps():
+                    continue
+                res = await asyncio.to_thread(self.media_ducker.restore_pending_apps)
+                if res["restored"] or res["user_changed"]:
+                    self.log("media_restore", **res)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.log("media_error", action="watch", error=repr(exc))
+        finally:
+            if self.media_watch_proc is proc:
+                self.media_watch_proc = None
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), 0.5)
+                except (TimeoutError, Exception):
+                    try:
+                        proc.kill()
+                        await asyncio.wait_for(proc.wait(), 0.5)
+                    except (ProcessLookupError, TimeoutError, Exception):
+                        pass
+
     async def shutdown_media_duck(self):
         """At shutdown, immediately restore any ducked music stream before exiting."""
         if self.media_ducker is None:
             return
+        await self._stop_media_watch()
         self.hush_hold = False
         self.restore_media_duck()
         if self.duck_task and not self.duck_task.done():
@@ -10169,6 +10281,7 @@ class Companion:
                 await asyncio.wait_for(asyncio.shield(self.duck_task), 1.0)
             except (TimeoutError, Exception):
                 pass
+        await self._stop_media_watch()
         if self.media_ducker.active or self.media_ducker.has_note():
             try:
                 await asyncio.to_thread(self.media_ducker.restore, True)

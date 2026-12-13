@@ -1,0 +1,378 @@
+use crate::{card, diagram::Diagram, genesis, sketch, thinking, voice::Voice};
+use rook_particles::{DT, Timeline};
+use std::collections::HashMap;
+
+pub const MAX_GRAINS: usize = 16384;
+type Point = [f32; 4];
+pub fn voiced(n: &str) -> bool {
+    matches!(n, "sphere" | "helix" | "ear")
+}
+
+pub struct Presence {
+    pub name: &'static str,
+    since: u64,
+    old: (&'static str, u64),
+    thinking: Option<u64>,
+    upgrades: Option<u64>,
+    turns: HashMap<&'static str, usize>,
+    start: Option<Vec<Point>>,
+    voice: Voice,
+    pub diagram: Diagram,
+    pub light: bool,
+    pub gates: [f32; 640],
+    pub goals: Vec<Point>,
+    pub held: Vec<Point>,
+    pub strands: Vec<[f32; 6]>,
+    pub style: Point,
+    pub mode: Point,
+    pub motion: Point,
+    pub spring: Point,
+    pub kick: Point,
+    pub bang: Point,
+    pub close: Option<u64>,
+    pub card: [f32; 2],
+    pub count: usize,
+    loose: f32,
+    kick_index: usize,
+    dim: f32,
+    quiet: bool,
+    glare: f32,
+    cohesion: f32,
+    pace: f32,
+    fast: bool,
+}
+
+impl Presence {
+    pub fn new(style: Point) -> Self {
+        // Decode the shared seeds before the first frame deadline.
+        let mut warm = [[0.; 4]; 640];
+        thinking::targets("rook", 0., 0., &mut warm);
+        sketch::targets("read7_a", 0., 0., None, &mut [0.; 640], &mut warm);
+        genesis::targets(0., 0., -1., &mut warm);
+        card::targets(0., 0., -1., 384., 192., 0, 0., &mut warm);
+        Self {
+            name: "loop",
+            since: 0,
+            old: ("loop", 0),
+            thinking: None,
+            upgrades: None,
+            turns: HashMap::new(),
+            start: None,
+            voice: Voice::new(),
+            diagram: Diagram::new(),
+            light: false,
+            gates: [0.; 640],
+            goals: vec![[0.; 4]; MAX_GRAINS],
+            held: vec![[0.; 4]; MAX_GRAINS],
+            strands: Vec::new(),
+            style,
+            mode: [0.; 4],
+            motion: [0.; 4],
+            spring: [0.; 4],
+            kick: [-1.; 4],
+            bang: [-1., -1., -1., 0.],
+            close: None,
+            card: [384., 192.],
+            count: 640,
+            loose: 0.,
+            kick_index: 0,
+            dim: 1.,
+            quiet: false,
+            glare: 0.,
+            cohesion: 1.,
+            pace: 1.,
+            fast: false,
+        }
+    }
+    pub fn age(&self, tick: u64) -> f32 {
+        tick.saturating_sub(self.since) as f32 * DT
+    }
+    pub fn wide(&self) -> bool {
+        matches!(self.name, "frame" | "render")
+            || matches!(self.old.0, "frame" | "render") && self.motion[0] < 1.2
+    }
+    pub fn active(&self) -> bool {
+        self.name != "loop" || self.since > 0 && self.motion[0] < 1.2
+    }
+    fn delay(&self) -> f32 {
+        if self.fast { 0.35 } else { 1. }
+    }
+    fn change(&mut self, name: &'static str, tick: u64) {
+        if self.name == name {
+            return;
+        }
+        if self.since == 0 || self.age(tick) >= 0.31 * self.delay() {
+            self.old = (self.name, self.since);
+        }
+        self.start = (sketch::NAMES.contains(&name)
+            && !voiced(self.old.0)
+            && !matches!(
+                self.old.0,
+                "loop" | "cloud" | "frame" | "render" | "send_genesis" | "breath"
+            ))
+        .then(|| self.goals[..640].to_vec());
+        self.fast = self.name == "frame" || name == "frame";
+        self.pace = if name == "frame" {
+            2.4
+        } else if self.fast {
+            2.
+        } else {
+            1.
+        };
+        self.close = None;
+        self.name = name;
+        self.since = tick;
+    }
+
+    fn activity(&mut self, key: &str, tick: u64) {
+        let Some((_, names)) = include_str!("../activities.txt")
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(a, _)| *a == key)
+        else {
+            self.thinking = Some(tick);
+            return;
+        };
+        if names.split_whitespace().any(|n| n == self.name) {
+            return;
+        }
+        let turn = self.turns.entry(names).or_default();
+        let name = names
+            .split_whitespace()
+            .nth(*turn % names.split_whitespace().count())
+            .unwrap();
+        *turn += 1;
+        self.change(name, tick);
+    }
+
+    pub fn select(&mut self, command: &str, tick: u64) {
+        self.thinking = None;
+        self.upgrades = None;
+        self.quiet = command == "quiet";
+        if let Some(key) = command.strip_prefix("activity ") {
+            self.upgrades = (key == "find_upgrades").then_some(tick);
+            self.activity(key, tick);
+            return;
+        }
+        let name = match command {
+            "listening" | "helix" => "helix",
+            "orb" | "ear" => "ear",
+            "transcribing" | "rows" => "rows",
+            "speaking" | "sphere" => "sphere",
+            "permission" | "question" => "question",
+            "error" | "sink" => "sink",
+            "diagram" | "render" => "render",
+            "frame" => "frame",
+            "rest" | "loop" | "quiet" | "ready" | "result" => "loop",
+            "genesis" | "send_genesis" => "send_genesis",
+            "breath" => "breath",
+            "thinking" => {
+                self.thinking = Some(tick);
+                thinking::THINK[0]
+            }
+            other => {
+                let Some(&n) = sketch::NAMES
+                    .iter()
+                    .chain(thinking::FORMS)
+                    .find(|&&n| n == other)
+                else {
+                    eprintln!("Unknown form {other}");
+                    return;
+                };
+                n
+            }
+        };
+        self.change(name, tick);
+    }
+
+    pub fn update(&mut self, t: &Timeline) {
+        let tick = t.tick;
+        let now = 6. + tick as f32 * DT;
+        if let Some(at) = self.thinking {
+            let turn = tick.saturating_sub(at) / 240;
+            let idx = if turn % 2 == 0 {
+                0
+            } else {
+                1 + (turn / 2) as usize % (thinking::THINK.len() - 1)
+            };
+            self.change(thinking::THINK[idx], tick)
+        }
+        if let Some(at) = self.upgrades {
+            self.activity(
+                if tick.saturating_sub(at) / 132 % 2 == 0 {
+                    "find_upgrades"
+                } else {
+                    "find_price"
+                },
+                tick,
+            )
+        }
+        if self.name == "sink" && self.age(tick) >= 5. {
+            self.change("loop", tick)
+        }
+        let age = self.age(tick);
+        let name = self.name;
+        let home = name == "loop";
+        let error = name == "sink";
+        let glide = |x: &mut f32, goal: f32, tau: f32| *x += (goal - *x) * (1. - (-DT / tau).exp());
+        let level = t.raw_level().unwrap_or(0.);
+        if t.raw_level().is_some() {
+            self.voice.step(now, level, name == "sphere")
+        } else {
+            self.voice.step_without_level(now, name == "sphere")
+        }
+        let level = self.voice.level();
+        let intensity = if home {
+            0.85
+        } else if error {
+            0.45
+        } else if name == "sphere" {
+            0.9 + 0.3 * self.voice.intensity()
+        } else if voiced(name) {
+            0.8 + 0.4 * level
+        } else {
+            0.9
+        };
+        let share = if home || voiced(name) || matches!(name, "rows" | "question" | "sink") {
+            0.035
+        } else if thinking::THINK.contains(&name) {
+            0.06
+        } else {
+            0.09
+        };
+        glide(&mut self.style[0], intensity, 0.25);
+        glide(&mut self.style[1], share, 0.8);
+        glide(&mut self.mode[3], error as u8 as f32, 0.8);
+        glide(&mut self.cohesion, if error { 0.4 } else { 1. }, 0.3);
+        self.dim = (self.dim
+            + if home && (age > 1.2 || self.since == 0) {
+                DT / 2.
+            } else {
+                -DT / 0.6
+            })
+        .clamp(0., 1.);
+        self.glare = if home {
+            (self.glare + if self.quiet { DT } else { -DT / 1.5 }).clamp(0., 1.)
+        } else {
+            0.
+        };
+        if voiced(name) && age > 0.9 {
+            glide(
+                &mut self.pace,
+                if name == "sphere" { 1.5 } else { 2.2 },
+                0.2,
+            )
+        }
+        let fly = if home || voiced(name) {
+            0.
+        } else {
+            0.35 * self.delay()
+        };
+        let loosen = if self.since == 0 {
+            0.
+        } else if self.fast {
+            1.
+        } else {
+            0.08
+        };
+        self.mode[0] = self.light as u8 as f32;
+        self.mode[1] = (!home) as u8 as f32;
+        self.mode[2] = if age >= 0.31 * self.delay() + fly || self.since == 0 {
+            0.
+        } else if self.old.0 == "loop" {
+            1.
+        } else {
+            2.
+        };
+        self.motion = [
+            if self.since == 0 { 10. } else { age },
+            self.delay(),
+            fly,
+            self.pace,
+        ];
+        self.spring = [
+            self.cohesion,
+            (30. + 580. * loosen * (-(age + DT) / 0.26).exp()) * self.pace * self.pace,
+            self.dim,
+            self.glare,
+        ];
+        self.kick = [-1.; 4];
+        if !home && age >= 0.3 * self.delay() + fly + 0.45 {
+            self.loose += 16. * DT;
+            if self.loose >= 1. {
+                self.loose -= 1.;
+                let kicks = include_bytes!("../kicks.bin");
+                let k = self.kick_index * 16;
+                self.kick = bytemuck::pod_read_unaligned(&kicks[k..k + 16]);
+                self.kick_index = (self.kick_index + 1) % (kicks.len() / 16);
+            }
+        }
+        let close = self
+            .close
+            .map_or(-1., |at| tick.saturating_sub(at) as f32 * DT);
+        let evaluate = |n: &str, age: f32, gates: &mut [f32], out: &mut [Point]| {
+            if n == "render" {
+                return self.diagram.targets(age, out);
+            }
+            let out = &mut out[..640];
+            let fire = if age < genesis::SEND_FIRE {
+                -1.
+            } else {
+                age - genesis::SEND_FIRE
+            };
+            match n {
+                "loop" => (),
+                "frame" => {
+                    card::targets(now, age, close, self.card[0], self.card[1], 0, level, out)
+                }
+                "send_genesis" => genesis::targets(now, age, fire, out),
+                "breath" => genesis::breath_targets(now, age, fire, out),
+                n if voiced(n) => {
+                    self.voice.targets(n, now, out);
+                    if self.light && n == "sphere" {
+                        for p in out {
+                            p[2] *= 0.7
+                        }
+                    }
+                }
+                n => {
+                    if !thinking::targets(n, now, age, out) {
+                        let from = if n == name {
+                            self.start.as_deref()
+                        } else {
+                            None
+                        };
+                        assert!(
+                            sketch::targets(n, now, age, from, gates, out),
+                            "Missing evaluator for {n}"
+                        );
+                    }
+                }
+            }
+            640
+        };
+        self.gates.fill(0.);
+        self.count = evaluate(name, age, &mut self.gates, &mut self.goals);
+        if self.mode[2] == 2. && age < 0.31 * self.motion[1] {
+            evaluate(
+                self.old.0,
+                tick.saturating_sub(self.old.1) as f32 * DT,
+                &mut [0.; 640],
+                &mut self.held,
+            );
+        }
+        self.strands.clear();
+        if name == "helix" || self.old.0 == "helix" && age < 1.0 {
+            if name != "helix" && self.mode[2] == 0. {
+                self.voice.targets("helix", now, &mut self.held[..640]);
+            }
+            self.strands = self.voice.strands(now, 1.);
+        }
+        if self.bang[0] >= 0. {
+            self.bang[1] += DT;
+            if self.bang[2] >= 0. {
+                self.bang[2] += DT;
+            }
+        }
+    }
+}

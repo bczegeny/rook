@@ -644,7 +644,8 @@ def check():
                                    get_width=lambda: ov.WIDTH)
     stub = types.SimpleNamespace(scene=sc, companion_stage=None, area=widget, win=None, card=widget, answer="a",
                                  in_game=False, details="", answer_open=False, caption_area=widget,
-                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
+                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False,
+                                 _rail_pinned=lambda: False)
     assert len(ov.Overlay._input_rects(stub)) == 3, "the region grows by each body's box while the view is open"
     point(sc, t[0], tid="oak/t1")
     run_for(0.6)
@@ -828,7 +829,8 @@ def rects(sc, stage=None):
                                    get_width=lambda: ov.WIDTH)
     stub = types.SimpleNamespace(scene=sc, companion_stage=stage, area=widget, win=None, card=widget, answer="a",
                                  in_game=False, details="", answer_open=False, caption_area=widget,
-                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False)
+                                 _canvas_cx=lambda w: w / 2, _viewer_drawing=lambda: False, _devs_card=lambda: False,
+                                 _rail_pinned=lambda: False)
     return ov.Overlay._input_rects(stub)
 
 
@@ -1251,8 +1253,9 @@ def check_orrery_spiral():
     st = fm.ORRERY
     _, spread = fm.count_scale(12)
     rx, ry = st.rx * spread, st.ry * (0.6 + 0.4 * spread ** 2)
-    body = types.SimpleNamespace(last=(rx, st.cy), spread=spread, slot=0, grains=range(32), old=None, young=[])
-    probe = types.SimpleNamespace(stage=st, closing=True, loop_y=0, trace_slot=len(body.grains),
+    body = types.SimpleNamespace(last=(rx, st.cy), theta=fm.TAU / 4, finish_at=None,
+                                 spread=spread, slot=0, grains=range(32), old=None, young=[])
+    probe = types.SimpleNamespace(stage=st, closing=True, return_seats=None, loop_y=0, trace_slot=len(body.grains),
                                   trace_spread=spread, trace_phase=0.0, trace_a=1.0, bodies={0: body})
     trace = [v for j in range(st.trace) for v in (*st.at(fm.TAU * j / st.trace, spread)[:2], 1.0, *([0.0] * 8))]
     radii = [1.0] * len(body.grains)
@@ -1264,8 +1267,15 @@ def check_orrery_spiral():
         radii_now = [math.hypot(x / rx, (y - st.cy) / ry) for x, y in zip(rim[::11], rim[1::11])]
         if step <= 10:
             assert all(abs(r - 1) < 1e-6 for r in radii_now), "the ring spins at full radius"
-        if step == 35:
+        if step == 40:  # It swirls first and draws in after, so a tail is inside by 40%.
             assert min(radii_now) < 0.85 and max(radii_now) > 0.999 and min(rim[2::11]) > 0, "lit tails feed the beams"
+            assert sum(r < 0.9 <= radii_now[i - 1] for i, r in enumerate(radii_now)) == 1, "one planet, one inward arc"
+        if step in (35, 45):
+            angles = sorted(math.atan2(x / rx, (y - st.cy) / ry)
+                            for x, y, v, r in zip(rim[::11], rim[1::11], rim[2::11], radii_now)
+                            if r > 0.99 and v > 0.01)
+            assert len(angles) > 8 and max((a - angles[i - 1]) % fm.TAU for i, a in enumerate(angles)) < fm.TAU / 8, (
+                step, "the lit rim still surrounds the loop as one planet draws its trail")
         if step == 100:
             assert not any(rim[::11] + rim[1::11] + rim[2::11]), "the ring ends at the loop"
         rows = rows[:probe.trace_slot * 11]
@@ -1273,7 +1283,7 @@ def check_orrery_spiral():
         points = [(x / rx, (y - cy) / ry) for x, y in zip(rows[::11], rows[1::11])]
         for j, (x, y) in enumerate(points):
             radius = math.hypot(x, y)
-            assert radii[j] - 0.03 < radius <= radii[j], (step, j, "each grain draws in smoothly")
+            assert radii[j] - 0.03 < radius <= radii[j] + 1e-9, (step, j, "each grain draws in smoothly")
             radii[j] = radius
         if step == 65:
             angles = [math.atan2(-y, x) for x, y in points]
@@ -2036,7 +2046,8 @@ def check_hidden_paths():
         sc.flights_hidden = True
         run(1 / FPS)
         win = types.SimpleNamespace(get_visible=lambda: False, set_visible=lambda _v: None)
-        stub = types.SimpleNamespace(win=win, scene=sc, _place=lambda _why: None, monitor=None, left=0, top=0)
+        stub = types.SimpleNamespace(win=win, scene=sc, _place=lambda _why: None, monitor=None, left=0, top=0,
+                                     _rail_push=lambda _p: None, _rail_cancel_remap=lambda: None)
         for _ in range(2):
             ov.Overlay._replace(stub, "the monitors changed")
             clock.t += 0.3
