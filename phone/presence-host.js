@@ -95,21 +95,45 @@
     postNative({ action: "panel_state", open: shown, keys: panelOpen, hits, minWidth, minHeight });
   }
 
-  // Each frame of the dust: the flights' step and grains, their names, and the boxes the pointer may rest on.
-  function flightsFrame() {
-    const now = performance.now() / 1000;
+  function flightContext(now) {
     const sending = /^send_/.test(presence.form() || "");
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
-    const frame = flights.step(now, {
-      resting: moodAndKind()[0] === "resting", thinking: state.rook === "thinking", drawable: !state.dark && !panelOpen,
-    });
+    return { resting: moodAndKind()[0] === "resting", thinking: state.rook === "thinking",
+             drawable: !state.dark && !panelOpen, measure: measureName };
+  }
+
+  let nameContext;
+  function measureName(name) {
+    nameContext ??= document.createElement("canvas").getContext("2d");
+    const face = getComputedStyle(document.getElementById("flights")).getPropertyValue("--face");
+    nameContext.font = `600 13px ${face}`;
+    return Math.ceil(nameContext.measureText(name).width);
+  }
+
+  function syncMetalFlights() {
+    if (!flights || !presence?.stats?.metalV2) return;
+    const now = performance.now() / 1000;
+    flights.syncMetal(now, flightContext(now));
+    syncFlightHits(0);
+  }
+
+  function metalLayout(layout) {
+    flights.metalLayout(layout, performance.now() / 1000);
+    // Rust already included the drop in every planet and label coordinate.
+    drawFlightLabels(0, layout.offset_y);
+    syncFlightHits(0);
+  }
+
+  function flightsFrame() {
+    const now = performance.now() / 1000;
+    const frame = flights.step(now, flightContext(now));
     drawFlightLabels(frame.offsetY);
     syncFlightHits(frame.offsetY);
     return frame;
   }
 
-  function drawFlightLabels(drop) {
+  function drawFlightLabels(drop, toolDrop = drop) {
     const layer = document.getElementById("flights");
     const list = flights.labels;
     while (layer.children.length < list.length) layer.append(node("div"));
@@ -124,12 +148,13 @@
       const hue = String(l.hue || 0);  // A planet name's agent colour (see presence.css), 0 for the label's own.
       if (el.dataset.hue !== hue) el.dataset.hue = hue;
       if (el.textContent !== l.text) el.textContent = l.text;
+      el.style.maxInlineSize = l.width ? `${l.width}px` : "";
       el.style.opacity = l.a.toFixed(3);
       // Keep the full line inside the panel even when the planet reaches the edge.
       const x = `clamp(8px - 50vw, ${l.x.toFixed(1)}px - 50%, 50vw - 8px - 100%)`;
       el.style.transform = `translate(${x}, ${(ANCHOR_TOP + drop + l.y).toFixed(1)}px)`;
     }
-    const rounded = Math.round(drop);  // The tool label stays under the form as it drops.
+    const rounded = Math.round(toolDrop);  // The tool label stays under the form as it drops.
     if (rounded !== labelDrop) {
       labelDrop = rounded;
       document.getElementById("label").style.translate = `0 ${rounded}px`;
@@ -140,14 +165,12 @@
   function syncFlightHits(drop) {
     const q = (v) => Math.round(v / 4) * 4;
     const cx = innerWidth / 2;
-    const boxes = flights.boxes().map(([id, x, y, w, h]) => [id, q(cx + x - 4), q(ANCHOR_TOP + drop + y - 4), q(w + 8),
-                                                              q(h + 8)]);
+    const targets = flights.boxes();
+    const boxes = targets.map(([id, x, y, w, h]) => [id, q(cx + x - 4), q(ANCHOR_TOP + drop + y - 4), q(w + 8), q(h + 8)]);
     const room = flights.room();
     const key = JSON.stringify([boxes, room.minWidth, Math.ceil(room.below), flights.hoverable()]);
-    if (key === flightHits) return;
-    flightHits = key;
-    planetBoxes = boxes;
-    flightRoom = room;
+    const native = presence.stats.metalV2;
+    if (!native && key === flightHits) return;
     const layer = document.getElementById("planet-hits");
     while (layer.children.length < boxes.length) {
       const hit = layer.appendChild(node("div", "planet-hit"));
@@ -161,16 +184,21 @@
       });
     }
     [...layer.children].forEach((hit, k) => {
-      const b = boxes[k];
+      const b = native ? targets[k] : boxes[k];
       hit.hidden = !b;
       if (!b) return;
       hit.dataset.id = b[0];
-      Object.assign(hit.style, { left: `${b[1]}px`, top: `${b[2]}px`, width: `${b[3]}px`, height: `${b[4]}px` });
+      Object.assign(hit.style, { left: `${b[1] + (native ? cx : 0)}px`, top: `${b[2] + (native ? ANCHOR_TOP : 0)}px`,
+                                 width: `${b[3]}px`, height: `${b[4]}px` });
     });
     if (hoverPlanet && !boxes.some((b) => b[0] === hoverPlanet)) {
       hoverPlanet = null;
       flights.pointer(hoverLoop, null, performance.now() / 1000);
     }
+    if (key === flightHits) return;
+    flightHits = key;
+    planetBoxes = boxes;
+    flightRoom = room;
     reportHits();
   }
 
@@ -424,6 +452,7 @@
     }
     clearTimeout(closing);
     panelOpen = true;
+    syncMetalFlights();
     const panel = document.getElementById("answer-panel");
     panel.hidden = false;
     if (shownText !== answer) showAnswer();
@@ -437,6 +466,7 @@
   function closeAnswer() {
     if (!panelOpen) return;
     panelOpen = false;
+    syncMetalFlights();
     document.getElementById("answer-compose").blur();
     reportHits();  // RookHelper stops taking keys now; the pointer and the frame wait for the fade.
     const panel = document.getElementById("answer-panel");
@@ -809,6 +839,12 @@
     if (!presence) return;
     const [mood, kind, n] = moodAndKind();
     presence.set(mood, kind, n);
+    syncMetalFlights();
+  }
+
+  function level(value) {
+    if (presence?.stats?.metalV2 && moodAndKind()[0] === "speaking") presence.setSpeech(value);
+    else presence?.setLevel(value);
   }
 
   function apply(kind, data) {
@@ -822,7 +858,6 @@
       if (data.state !== undefined) state.rook = data.state;
       if (data.dark !== undefined) state.dark = Boolean(data.dark);
       if (data.state === "ready") state.activity = null;
-      if (typeof data.level === "number" && presence) presence.setLevel(data.level);
     } else if (kind === "activity") {
       state.activity = { kind: data.kind || null, label: data.label, detail: data.detail, n: ++state.step };
     } else if (kind === "card") {
@@ -830,12 +865,11 @@
     } else if (kind === "request") {
       if (data.answer || ["done", "failed", "empty", "cancelled"].includes(data.state)) state.activity = null;
     } else if (kind === "level" && typeof data.level === "number" && presence) {
-      presence.setLevel(data.level);
+      level(data.level);
       return;
     } else if (kind === "mood" && data.mood) {
       state.rook = data.mood === "resting" ? "ready" : data.mood;
       state.activity = data.kind ? { kind: data.kind, n: ++state.step } : null;
-      if (typeof data.level === "number" && presence) presence.setLevel(data.level);
     } else if (kind === "overlay" && data.overlay && typeof data.overlay === "object") {
       // What the Linux overlay gets, from Rook through RookHelper. The page reads the font, whether a turn is
       // quiet, the written answer, and the answer history Rook seeds when the page loads.
@@ -863,6 +897,7 @@
       }
     }
     render();
+    if ((kind === "state" || kind === "mood") && typeof data.level === "number") level(data.level);
   }
 
   async function syncAndStream() {
@@ -993,7 +1028,7 @@
     if (presence) {
       await presence.load(canvas, { animateAtRest: true, anchorTop: ANCHOR_TOP });
       if (presence === RookPresence && flights) {
-        presence.setLayer(flightsFrame);
+        presence.setLayer(flightsFrame, metalLayout);
       }
       state.ready = true;
       render();
@@ -1013,6 +1048,7 @@
         pack: pack || "devs",
         gl: Boolean(presence?.stats?.gl),
         metal: Boolean(presence?.stats?.metal),
+        metalV2: Boolean(presence?.stats?.metalV2),
         form: presence?.form ? presence.form() : null,
         forms: presence?.forms ? presence.forms().length : 0,
         answers: answers.length,

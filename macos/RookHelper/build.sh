@@ -19,15 +19,30 @@ cp "$here/Info.plist" "$out/Contents/Info.plist"
 
 # Link the renderer into the signed helper. A host without Cargo can still build the WebKit helper.
 set --
-manifest="$here/../../scripts/particles/Cargo.toml"
-if [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$PATH:$HOME/.cargo/bin"; fi
-if [ -f "$manifest" ] && command -v cargo >/dev/null 2>&1 &&
-    cargo rustc --manifest-path "$manifest" --lib --locked --release -j 4 --crate-type staticlib; then
-  target=$(cargo metadata --manifest-path "$manifest" --locked --format-version 1 --no-deps |
-    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-  set -- -DROOK_METAL "$target/release/librook_particles.a" -framework Metal -framework QuartzCore
+if [ "${ROOK_PARTICLES_STATIC+x}" ]; then
+  lib=$ROOK_PARTICLES_STATIC
 else
-  echo "The native particles build is unavailable. Rook will use WebKit." >&2
+  lib="${XDG_DATA_HOME:-$HOME/.local/share}/rook/native/librook_particles.a"
+  if [ ! -f "$lib" ] || [ ! -r "$lib" ]; then
+    manifest="$here/../../scripts/particles/Cargo.toml"
+    if [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$PATH:$HOME/.cargo/bin"; fi
+    if [ -f "$manifest" ] && command -v cargo >/dev/null 2>&1 &&
+        cargo rustc --manifest-path "$manifest" --lib --locked --release -j 4 --crate-type staticlib; then
+      target=$(cargo metadata --manifest-path "$manifest" --locked --format-version 1 --no-deps |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+      lib="$target/release/librook_particles.a"
+    else
+      echo "The native particles build is unavailable. Rook will use WebKit." >&2
+      lib=
+    fi
+  fi
+fi
+if [ -n "$lib" ]; then
+  if [ ! -f "$lib" ] || [ ! -r "$lib" ]; then
+    echo "Cannot read the particle library at $lib" >&2
+    exit 1
+  fi
+  set -- -DROOK_METAL "$lib" -framework Metal -framework QuartzCore
 fi
 
 clang -O2 -fobjc-arc -Wall -Wextra -mmacosx-version-min=14.0 \

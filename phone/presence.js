@@ -36,6 +36,8 @@ const RookPresence = (() => {
   let canvas = null;
   let ctx = null;
   let dust = null;  // The WebGL renderer, or null on the 2D canvas.
+  let metal = null, metalForm = "loop", compact = false, lastConfig = null, onLayout = null;
+  let observer;
   let width = 0;
   let height = 0;
   let scale = 1;
@@ -64,7 +66,7 @@ const RookPresence = (() => {
   const WAVE_SECONDS = 1.1;
   const WAVE_WIDTH = 0.7;
   const WAVE_MAX = 6;
-  const stats = { frames: 0, running: false, gl: false };  // gl: the Devs look draws, not the 2D fallback.
+  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false };  // gl: the Devs look draws, not the 2D fallback.
 
   function decode(b64, k) {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -96,9 +98,23 @@ const RookPresence = (() => {
     anchorTop = options.anchorTop ?? null;
     const res = await fetch("/forms.json", { cache: "force-cache" });
     data = await res.json();
-    const bridge = !QUIET && animateAtRest && window.webkit?.messageHandlers?.rookMetal;
-    if (bridge) dust = metalDust(bridge);
-    else useCanvas();
+    view.reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    observer = new ResizeObserver(() => fit());
+    document.addEventListener("visibilitychange", () => (document.hidden ? halt() : wake()));
+    metal = !QUIET && animateAtRest && window.webkit?.messageHandlers?.rookMetalEngine;
+    if (!metal) return startCanvas();
+    stats.metal = stats.metalV2 = true;
+    stats.running = !document.hidden;
+    compact = anchorTop === 110;
+    observer.observe(canvas);
+    lightMode.addEventListener("change", sendTheme);
+    fit(options.manifest);
+    sendTheme();
+    sendState();
+  }
+
+  function startCanvas() {
+    useCanvas();
     N = data.grains;
     const gr = data.grain;
     g = {
@@ -118,7 +134,6 @@ const RookPresence = (() => {
     [x, y, vx, vy, depth, loose, tx, ty, tb, ox, oy, ob, zn, tz, oz] = Array.from({ length: 15 }, () => new Float32Array(N));
     allIdx = Array.from({ length: N }, (_, i) => i);
     restIdx = allIdx.filter((i) => i % data.restEvery === 0);
-    view.reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
     fit();
     targets("loop", 0, tx, ty, tb, tz);
     x.set(tx);
@@ -126,17 +141,26 @@ const RookPresence = (() => {
     depth.set(tb);
     zn.set(tz);
     view.formAt = -10;
-    new ResizeObserver(fit).observe(canvas);
-    document.addEventListener("visibilitychange", () => (document.hidden ? halt() : wake()));
+    observer.observe(canvas);
     wake();
   }
 
-  function fit() {
+  function fit(manifest) {
     const box = canvas.getBoundingClientRect();
     // WebGL draws at most four pixels to a form unit: enough for the soft grains, and a bound on the cost.
-    const dpr = QUIET ? 1 : Math.min(dust ? 4 : 3 * zoom, (window.devicePixelRatio || 1) * zoom);
+    const dpr = QUIET ? 1 : Math.min(dust || metal ? 4 : 3 * zoom, (window.devicePixelRatio || 1) * zoom);
     width = box.width;
     height = box.height;
+    if (metal) {
+      const config = { cmd: "configure", width: compact ? 256 : width, height: compact ? 200 : height,
+                       scale: dpr, top: compact ? 100 : anchorTop ?? height / 2, compact, visible: stats.running };
+      const key = JSON.stringify(config);
+      if (key === lastConfig) return;
+      lastConfig = key;
+      if (manifest) config.manifest = manifest;
+      sendCommand(config);
+      return;
+    }
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
     scale = dpr;
@@ -524,84 +548,54 @@ const RookPresence = (() => {
     return `rgb(${color})`;
   }
 
-  // RookHelper paints these padded GPU rows underneath the transparent page. Both paths use
-  // the same springs, flight clock, camera, hit boxes and interrupted transitions.
-  function metalDust(bridge) {
-    let packet;
-    let pending = 0;
-    let stopped = false;
-    function fallback() {
-      if (stopped) return;
-      stopped = true;
-      stats.metal = false;
-      // Hide the previous drawable even if encoding failed before the bridge saw this frame.
-      try { bridge.postMessage("").catch(() => {}); } catch {}
-      useCanvas();
+  function metalFailed() {
+    if (!metal) return;
+    const bridge = metal;
+    metal = null;
+    stats.metal = stats.metalV2 = false;
+    try { bridge.postMessage({ cmd: "stop" }).catch(() => {}); } catch {}
+    observer.disconnect();
+    lightMode.removeEventListener("change", sendTheme);
+    startCanvas();
+  }
+
+  async function sendCommand(command) {
+    if (!metal) return;
+    try {
+      const result = await metal.postMessage(command);
+      if (result === true || command.cmd === "hit_test" && Number.isInteger(result)) return result;
+    } catch {}
+    metalFailed();
+  }
+
+  function sendTheme() {
+    sendCommand({ cmd: "theme", value: lightMode.matches ? "light" : "dark" });
+  }
+
+  const activities = { reading: "Read", searching: "WebSearch", running: "Bash", editing: "Edit",
+                       waiting: "background", showing: "media", drawing: "screenshot", timing: "timer", tool: "Skill" };
+  function sendState() {
+    let state = view.mood;
+    if (state === "resting") state = "rest";
+    else if (state === "dark" || state === "away") state = "quiet";
+    else if (state === "thinking" && view.kind && view.kind !== "thinking") {
+      if (view.kind === "sending" || view.kind === "launching") state = "send";
+      else if (view.kind === "speaking") state = "speaking";
+      else if (view.kind === "game") return sendCommand({ cmd: "form", form: "sword3_a" });
+      else return sendCommand({ cmd: "activity", activity: activities[view.kind] ?? view.kind });
+    }
+    sendCommand({ cmd: "state", state });
+  }
+
+  function onMetalLayout(layout) {
+    if (!metal) return;
+    metalForm = layout.form;
+    const small = anchorTop === 110 && layout.compact && !layout.active && !layout.offset_y;
+    if (compact !== small) {
+      compact = small;
       fit();
     }
-
-    function submit(s) {
-      if (stopped || !canvas.width || !canvas.height || pending >= 2) return;
-      const count = s.N + s.extraN;
-      const length = 12 + count * 12 + (s.strands.length ? 769 : 0);
-      if (!packet || packet.length < length) packet = new Float32Array(length);
-      // Leave room for bloom. Expand before a grain crosses the compact surface.
-      let compact = !s.extraN && !s.strands.length && s.top === 110;
-      packet.fill(0, 12, 12 + 12 * s.N);
-      for (const i of s.idx) {
-        const k = 12 + i * 12;
-        packet[k] = s.x[i];
-        packet[k + 1] = s.y[i];
-        packet[k + 2] = s.depth[i];
-        packet[k + 3] = s.zn[i];
-        packet[k + 4] = s.vx[i];
-        packet[k + 5] = s.vy[i];
-        packet[k + 7] = s.g.base[i];
-        packet[k + 8] = s.g.size[i];
-        packet[k + 9] = s.g.tone[i];
-        packet[k + 10] = s.g.blue[i];
-        if (Math.abs(s.x[i]) > 92 || Math.abs(s.y[i]) > 66) compact = false;
-      }
-      for (let j = 0, k = 12 + 12 * s.N; j < s.extraN; j++, k += 12) {
-        for (let c = 0; c < 6; c++) packet[k + c] = s.extra[j * 6 + c];
-        const tint = s.extraHues?.[j] || 0;
-        const family = Math.trunc(-tint) - 16;
-        const tone = j % 5 < 2 ? 2 : j % 3;
-        packet[k + 6] = family > 0 ? (-tint % 1) * 64 : 0;
-        packet[k + 7] = 0.55 + 0.4 * ((j * 0.618034) % 1);
-        packet[k + 8] = 1;
-        packet[k + 9] = tint > 0 ? 4 * Math.floor(tint) + tone + tint % 1 : tone;
-        packet[k + 10] = family > 0 ? -family : 2;
-        packet[k + 11] = tint < 0 && family <= 0 ? -tint : 0;
-      }
-      let at = 12 + count * 12;
-      for (const strand of s.strands) for (const point of strand) {
-        packet.set(point, at);
-        at += 6;
-      }
-      if (s.strands.length) packet[at] = 1;
-      packet.set([compact ? Math.round(256 * s.scale) : canvas.width,
-                  compact ? Math.round(200 * s.scale) : canvas.height, s.scale, s.t % 3600,
-                  s.intensity, s.share, s.err, (s.top - (compact ? 10 : 0)) * s.scale,
-                  count, s.light, s.strands.length, compact]);
-      const bytes = new Uint8Array(packet.buffer, 0, length * 4);
-      let encoded;
-      if (bytes.toBase64) encoded = bytes.toBase64();
-      else {
-        let raw = "";
-        for (let k = 0; k < bytes.length; k += 8192) raw += String.fromCharCode(...bytes.subarray(k, k + 8192));
-        encoded = btoa(raw);
-      }
-      pending++;
-      bridge.postMessage(encoded).then((ok) => {
-        pending--;
-        if (!ok) fallback();
-        else if (!stopped) stats.metal = true;
-      }, fallback);
-    }
-    return { draw(s) {
-      try { submit(s); } catch { fallback(); }
-    } };
+    onLayout?.(layout);
   }
 
   // The overlay's grain model for the dark theme: additive squares, bucketed by tone and by one of seven levels.
@@ -734,10 +728,16 @@ const RookPresence = (() => {
     view.timer = null;
     view.last = null;
     stats.running = false;
+    if (metal) fit();
   }
 
   function wake() {
     if (!data || document.hidden) return;
+    if (metal) {
+      stats.running = true;
+      fit();
+      return;
+    }
     view.changedAt = view.clock;
     if (view.reduce) {
       // No flight: the grains take their places at once, drawn once.
@@ -772,25 +772,29 @@ const RookPresence = (() => {
     if (mood === view.mood && kind === view.kind) return;
     view.mood = mood;
     view.kind = kind;
+    if (metal) sendState();
     wake();
   }
 
   function setLevel(value) {
     view.level = Math.max(0, Math.min(1, value));
+    if (metal && view.mood === "listening") sendCommand({ cmd: "mic_rms", value: view.level });
   }
 
   // Rook's own speech level as it plays on this phone, 0 to 1, about every 50 ms.
   function setSpeech(value) {
     view.said = Math.max(0, Math.min(1, value));
     view.saidAt = view.clock;
+    if (metal && view.mood === "speaking") sendCommand({ cmd: "speech_level", value: view.said });
   }
 
   // A layer draws grains of its own with the form's, as the desktop's flights do (phone/flights.js): fn(t, dt) returns
   // { rows, hues, count, offsetY }, rows a Float32Array of count grains (x, y, light, z, vx, vy) about the resting loop's
   // centre (form units: the loop's centre is at (0, REST_Y)), hues each grain's tint (0 gold, k the look's
   // hues[k - 1], negative for a planet tone or a globe) or null, and offsetY how far down the whole presence draws.
-  function setLayer(fn) {
+  function setLayer(fn, layout = null) {
     layer = fn;
+    onLayout = layout;
     if (!fn) extra = { rows: null, hues: null, count: 0, offsetY: 0 };
     wake();
   }
@@ -801,12 +805,15 @@ const RookPresence = (() => {
   }
 
   function form() {
+    if (metal) return metalForm;
     return view.reduce || !data ? view.form : chooseForm(view.clock);
   }
 
   return { load, set, setLevel, setSpeech, setZoom, setLayer, form, stats, wake, halt,
-           waves: () => view.waves.length, forms: () => Object.keys(forms), restY: REST_Y };
+           sendCommand, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
+           waves: () => view.waves.length, forms: () => Object.keys(data?.forms ?? forms), restY: REST_Y };
 })();
+window.RookPresence = RookPresence;
 
 // The Devs look in WebGL 2, after the desktop's _DustGL (desktop/overlay.py): each grain a soft round sprite added into
 // a half-float buffer, brighter and larger near, smaller and dimmer far; about a tenth of the grains hot sparkles that

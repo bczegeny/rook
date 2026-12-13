@@ -591,7 +591,7 @@ static BOOL isLoopbackURL(NSURL *url) {
             layer.callbacks = [NSMutableArray array];
         }
         [config.userContentController addScriptMessageHandlerWithReply:self.dust
-                                                          contentWorld:WKContentWorld.pageWorld name:@"rookMetal"];
+                                                          contentWorld:WKContentWorld.pageWorld name:@"rookMetalEngine"];
     }
 #endif
     WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)
@@ -602,6 +602,7 @@ static BOOL isLoopbackURL(NSURL *url) {
 
 #ifdef ROOK_METAL
     if (self.dust) {
+        self.dust.webView = webView;
         NSView *stack = [[NSView alloc] initWithFrame:webView.frame];
         stack.wantsLayer = YES;
         [stack addSubview:self.dust];
@@ -659,6 +660,9 @@ static BOOL isLoopbackURL(NSURL *url) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+#ifdef ROOK_METAL
+    [self.dust stop];
+#endif
     if (self.activityToken) {
         [[NSProcessInfo processInfo] endActivity:self.activityToken];
         self.activityToken = nil;
@@ -858,11 +862,15 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     decisionHandler(WKNavigationActionPolicyAllow);
 }
 
+#ifdef ROOK_METAL
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    [self.dust stop];
+}
+#endif
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
-#ifdef ROOK_METAL
-    if (self.finishedLoad) self.dust.hidden = YES;
-#endif
     self.finishedLoad = YES;
     emitJSON(@{
         @"type": @"ready",
@@ -890,6 +898,11 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     void (^finish)(NSDictionary *) = ^(NSDictionary *hostInfo) {
 #ifdef ROOK_METAL
         DustLayer *layer = (DustLayer *)self.dust.layer;
+        if ([hostInfo[@"metal"] boolValue]) {
+            NSMutableDictionary *info = hostInfo.mutableCopy;
+            info[@"frames"] = @(self.dust.frames);
+            hostInfo = info;
+        }
         @synchronized(layer.samples) {
             if (layer.callbacks.count) emitJSON(@{@"type": @"metal_callbacks", @"seconds": layer.callbacks.copy});
             if (layer.samples.count) emitJSON(@{@"type": @"metal_presented", @"seconds": layer.samples.copy});
