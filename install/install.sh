@@ -1541,7 +1541,7 @@ stage_prebuilt_particles() {
     [[ "$sha" =~ ^[0-9a-f]{64}$ && ! "$sha" =~ ^0+$ ]] || return 1
     archive="$DL_TMP/$name"
     url="${ROOK_PARTICLES_URL:-https://github.com/topmass/rook/releases/download/particles-v$PARTICLES_VERSION/$name}"
-    curl -q -fsSL --proto '=https' --max-time 20 -A 'OpenAI File Downloader, XaiImageApiFetch/1.0' \
+    curl -q -fsSL --proto '=https' --max-time 20 \
       -o "$archive" -- "$url" || return 1
   fi
   python3 - "$archive" "$sha" "$PARTICLES_VERSION" "$target" "$lib" "$DL_TMP" <<'PY'
@@ -2329,7 +2329,7 @@ if [ "$VOICE" = "medium" ]; then
     }
     if [ "$MEDIUM_SKIP" -eq 0 ]; then
       if [ -n "$FROM_CACHE" ] && [ -d "$FROM_CACHE/uv" ]; then UV_ENV_VARS+=("UV_OFFLINE=1"); fi
-      env "${UV_ENV_VARS[@]}" ROOK_PYTHON="$ROOK_VENV/bin/python" sh "$PREFIX/install/medium-voice.sh" $MEDIUM_FLAG 2>"$MEDIUM_LOG" \
+      env "${UV_ENV_VARS[@]}" ROOK_PYTHON="$ROOK_VENV/bin/python" ROOK_PYTHON_PIN="$PYTHON_PIN" sh "$PREFIX/install/medium-voice.sh" $MEDIUM_FLAG 2>"$MEDIUM_LOG" \
         || MEDIUM_OK=0
       if [ "$MEDIUM_PLIST_OURS" -eq 1 ] && [ -f "$MEDIUM_PLIST" ] && [ ! -L "$MEDIUM_PLIST" ]; then
         python3 -c 'import hashlib,json,sys; print(json.dumps({"sha256": hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()}))' \

@@ -48,7 +48,7 @@ uv=$(command -v uv || echo "$HOME/.local/bin/uv")
 
 echo "  Installing the medium voice in $data (about 3.3 GB)..."
 mkdir -p "$data"
-[ -x "$data/venv/bin/python" ] || "$uv" venv -q --python "${ROOK_PYTHON:-3.12}" "$data/venv"
+[ -x "$data/venv/bin/python" ] || "$uv" venv -q --python "${ROOK_PYTHON_PIN:-3.12}" "$data/venv"
 "$uv" pip install -q --python "$data/venv/bin/python" qwentts-cpp-python==0.5.0 \
 	nvidia-cuda-runtime-cu12==12.8.90 nvidia-cublas-cu12==12.8.4.1
 echo "  Downloading the medium voice's model, about 2.2 GB. It shows no progress, so the log stays quiet until it ends."
