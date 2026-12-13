@@ -1322,8 +1322,7 @@ def prepare_audio_chunks(path, max_bytes=TRANSCRIBE_MAX_BYTES, max_seconds=TRANS
     fmt = AUDIO_FORMATS.get(mime) or AUDIO_FORMATS.get(source.suffix.lower())
     if not fmt:
         raise ValueError("unsupported audio format")
-    AUDIO_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    AUDIO_DIR.chmod(0o700)
+    _desk.ensure_dir(AUDIO_DIR)
     tmpdir = Path(tempfile.mkdtemp(prefix="rook-asr-", dir=AUDIO_DIR))
     os.chmod(tmpdir, 0o700)
     try:
@@ -1335,6 +1334,7 @@ def prepare_audio_chunks(path, max_bytes=TRANSCRIBE_MAX_BYTES, max_seconds=TRANS
                  "-t", str(max_seconds + 1), "-ar", "16000", "-ac", "1", "-f", "wav", str(decoded)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 timeout=max(1.0, float(timeout)), check=False,
+                **_desk.subprocess_kwargs(),
             )
             if done.returncode != 0 or not decoded.is_file():
                 raise ValueError("could not decode audio")
@@ -1940,8 +1940,8 @@ def write_private(path, data):
     """Replace a JSON file atomically, private to the owner."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    with os.fdopen(_desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        _desk.fchmod(out.fileno(), 0o600)
         json.dump(data, out, indent=1)
     temp.replace(path)
 
@@ -2433,7 +2433,7 @@ def late_recap_note(item):
 def held_since(at):
     """When a held item came in: the clock today, with the day and date before it on any other day."""
     same_day = time.strftime("%Y%m%d", time.localtime(at)) == time.strftime("%Y%m%d", time.localtime())
-    return relay.time_of_day(at) if same_day else time.strftime("%A %-d %B, ", time.localtime(at)) + relay.time_of_day(at)
+    return relay.time_of_day(at) if same_day else _desk.local_date("%A {day} %B, ", at) + relay.time_of_day(at)
 
 
 def held_mail(now, touch=False):
@@ -2525,7 +2525,7 @@ def waiting_line(item, now, title=None, unread=None):
     if item["state"] == "snoozed":
         until = item.get("snoozed_until")
         line += (relay.settings.render(f" | later, until {OWNER} says") if until is None else
-                 f" | later, until {time.strftime('%a %-d %b', time.localtime(until))}, {relay.time_of_day(until)}"
+                 f" | later, until {_desk.local_date('%a {day} %b', until)}, {relay.time_of_day(until)}"
                  if until > now else " | its later time has passed, so it waits again")
     asks = item.get("request")
     if item["kind"] == "needs" and t3 and item.get("thread") and isinstance(asks, dict) and "count" in asks:
@@ -3425,6 +3425,7 @@ class Companion:
         self.session = str(uuid4())
         self.run_id = str(uuid4())
         self.exit = asyncio.Event()
+        self.exit_code = 0
         # The main agent, chosen once per start by the agent settings. With none, it is Claude Code as always.
         saved_settings = relay.read_settings()[0]
         self.agent_choice = {key: value for key, value in saved_settings.items() if key in relay.AGENT_SETTINGS}
@@ -3803,9 +3804,9 @@ class Companion:
                        if isinstance(row.get(key), str))
         try:
             STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
-            with os.fdopen(os.open(STATE / "turns.jsonl", flags, 0o600), "a") as log:
-                os.fchmod(log.fileno(), 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            with os.fdopen(_desk.open_file(STATE / "turns.jsonl", flags, 0o600), "a") as log:
+                _desk.fchmod(log.fileno(), 0o600)
                 log.write(json.dumps(row, ensure_ascii=False) + "\n")
                 size = log.tell()
             if size > LOG_LIMIT:
@@ -3820,8 +3821,8 @@ class Companion:
         keep = data[len(data) - LOG_LIMIT // 2:]
         keep = keep[keep.find(b"\n") + 1:]  # Start at a whole line.
         temp = path.with_suffix(".tmp")
-        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as out:
-            os.fchmod(out.fileno(), 0o600)
+        with os.fdopen(_desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
+            _desk.fchmod(out.fileno(), 0o600)
             out.write(keep)
         temp.replace(path)
 
@@ -4149,7 +4150,8 @@ class Companion:
             self.agent_env = env  # A side fork (item 6) runs with the same environment.
             agent = await asyncio.create_subprocess_exec(
                 *argv,
-                cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
+                cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env,
+                **_desk.subprocess_kwargs())
         except Exception as exc:
             if not self.switching:  # A live switch reports its own failure and keeps the old agent.
                 self.note_health(self.agent_name, f"{self.harness.name} could not start: {exc!r}.", tell=False)
@@ -5057,7 +5059,7 @@ class Companion:
                 f"now.\n\n{OWNER_START}'s request:\n") + text)
             self.log("startup_held", ended=held)
         # Claude Code gives Claude only the date, so every turn carries the local time, and the timers that went off.
-        now = time.strftime(f"Local time: %A %-d %B %Y, {relay.time_of_day(seconds=True)} %Z.\n")
+        now = _desk.local_date("Local time: %A {day} %B %Y, " + relay.time_of_day(seconds=True) + " %Z.\n")
         # The gap the owner lives through: from the real end of Rook's last speech, as the speech worker reports it.
         ago = time.time() - self.spoke_at if self.spoke_at else None
         now += ("Your voice is speaking right now." if self.playing else
@@ -6888,8 +6890,7 @@ class Companion:
         if not voice or voice.returncode is not None:
             return None
         try:
-            RENDER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-            RENDER_DIR.chmod(0o700)
+            _desk.ensure_dir(RENDER_DIR)
         except OSError as exc:
             print(f"rook: speech render failed: {type(exc).__name__}", file=sys.stderr)
             return None
@@ -7252,7 +7253,8 @@ class Companion:
             str(voice_python), str(ROOT / "desktop/speech.py"), *engine,
             "--volume", str(values["voice_volume"]), "--pace", str(values["voice_pace"]),
             "--temperature", str(values["voice_temperature"]), *model,
-            "--voice", values["voice"], stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+            "--voice", values["voice"], stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            **_desk.subprocess_kwargs())
         self.loop.create_task(self.read_voice(voice))
         return voice
 
@@ -7430,7 +7432,12 @@ class Companion:
                     "said": bool(say and self.voice)}
 
     async def request(self, command, body):
-        """Answer a relay.py request on Rook's socket. Only the owner's user can reach it: the socket is 0600."""
+        """Answer a relay.py request from the private inbox."""
+        if _desk.tcp_inbox() and command in ("stop", "restart"):
+            if not self.exit.is_set():
+                self.exit_code = 75 if command == "restart" else 0
+                self.exit.set()
+            return {"ok": True}
         verb, _, arg = command.partition(" ")
         if verb in ("get", "apply"):
             return await self.settings_request(verb, " ".join(body.split())[:300])
@@ -7780,7 +7787,7 @@ class Companion:
         try:
             stat = await asyncio.create_subprocess_exec(*watch.on(machine, *_desk.remote_size_command(path)),
                                                         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                                                        stderr=asyncio.subprocess.PIPE)
+                                                        stderr=asyncio.subprocess.PIPE, **_desk.subprocess_kwargs())
             out, err = await asyncio.wait_for(stat.communicate(), 20)
         except (OSError, TimeoutError):
             raise ValueError(f"Could not reach {machine} to read {name}.") from None
@@ -7790,15 +7797,14 @@ class Companion:
             raise ValueError(f"{name} is {int(out) // 2 ** 20} MB, and Rook copies at most {MEDIA_LIMIT // 2 ** 20} MB.")
         if int(out) == 0:
             raise ValueError(f"{name} on {machine} is empty.")
-        MEDIA_DIR.mkdir(mode=0o700, exist_ok=True)
-        MEDIA_DIR.chmod(0o700)
+        _desk.ensure_dir(MEDIA_DIR)
         dest = MEDIA_DIR / f"{uuid4().hex}.part"
         copy = await asyncio.create_subprocess_exec(*watch.on(machine, "head", "-c", str(MEDIA_LIMIT + 1), "--", path),
                                                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                                                    stderr=asyncio.subprocess.DEVNULL)
+                                                    stderr=asyncio.subprocess.DEVNULL, **_desk.subprocess_kwargs())
         size = 0
         try:
-            with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as out:
+            with os.fdopen(_desk.open_file(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
                 try:
                     chunk = await asyncio.wait_for(copy.stdout.readexactly(16), 60)
                 except asyncio.IncompleteReadError:
@@ -8269,7 +8275,7 @@ class Companion:
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "ROOK_GAME_EVENTS": "1" if self.game else "0"}
         proc = await asyncio.create_subprocess_exec(
             _desk.python_exe(), str(ROOT / "desktop/relay.py"), name, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, env=env)
+            stdout=asyncio.subprocess.PIPE, env=env, **_desk.subprocess_kwargs())
         try:
             while line := await proc.stdout.readline():
                 try:
@@ -8659,7 +8665,8 @@ class Companion:
             return False if any("WORKSPACE" not in reasons for reasons in blockers) else None
         try:
             check = await asyncio.create_subprocess_exec(
-                LOCK_CHECK, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                LOCK_CHECK, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                **_desk.subprocess_kwargs())
             try:
                 return {0: True, 1: False}.get(await asyncio.wait_for(check.wait(), TURN_PROBE_SECONDS))
             except TimeoutError:
@@ -9104,7 +9111,7 @@ class Companion:
                     continue
                 name = os.path.basename(path)
                 try:  # Non-blocking, so a pipe left in the folder never holds Rook up.
-                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+                    fd = os.open(name, os.O_RDONLY | _desk.O_NOFOLLOW | _desk.O_NONBLOCK, dir_fd=folder)
                     with os.fdopen(fd, "rb") as f:
                         info = os.fstat(f.fileno())
                         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
@@ -9858,7 +9865,7 @@ class Companion:
             try:
                 proc = await asyncio.create_subprocess_exec(
                     _desk.python_exe(), str(ROOT / "desktop/relay.py"), name, stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, **_desk.subprocess_kwargs())
             except OSError:
                 continue
             try:
@@ -9913,7 +9920,7 @@ class Companion:
     async def microphone_streams(self, timeout=None):
         """Return active call streams as caller dicts ({name, pid, binary, stream}), empty when none is in a call.
         With a timeout, a read that fails or runs longer returns None, which hush paths treat as busy."""
-        if _desk.IS_MAC:
+        if _desk.IS_MAC or _desk.IS_WINDOWS:
             try:
                 if timeout is None:
                     result = await asyncio.to_thread(_desk.microphone_busy)
@@ -12405,7 +12412,7 @@ class Companion:
     async def run(self):
         # Restore any music left ducked by an earlier crash first, before voice, socket, or agent launch.
         await self.recover_media_duck()
-        use_keys = self.use_keys and ecodes is not None
+        use_keys = not _desk.IS_WINDOWS and self.use_keys and ecodes is not None
         key = chord = None
         supers = modifiers = set()
         talk_keys, chord_keys = self.talk_keys, self.chord_keys  # Filled in place, so a setting change applies at once.
@@ -12667,8 +12674,12 @@ class Companion:
                       "run sudo usermod -aG input \"$USER\", then log out and in again."), file=sys.stderr)
             watcher = self.loop.create_task(watch_devices())
             key_poll = self.loop.create_task(poll_keys())
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            self.loop.add_signal_handler(signum, self.exit.set)
+        if _desk.IS_WINDOWS:
+            for signum in (signal.SIGINT, signal.SIGBREAK):
+                signal.signal(signum, lambda *_: self.loop.call_soon_threadsafe(self.exit.set))
+        else:
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                self.loop.add_signal_handler(signum, self.exit.set)
         # Rook reports that it is back before it delivers any message that arrives during the start. Like every
         # unprompted turn, the report waits while the owner is away. Timers do not wait.
         # The note is read once, here, and travels with the report, however long the report is held.
@@ -12677,8 +12688,7 @@ class Companion:
         self.recap = self.loop.create_task(self.mail(mailbox_recap))  # The report waits for it, a while at most.
         # asyncio replaces a stale socket file left by an earlier run.
         _desk.ensure_dir(INBOX.parent)
-        inbox = await asyncio.start_unix_server(self.receive, INBOX)
-        INBOX.chmod(0o600)
+        inbox = await _desk.serve_inbox(INBOX, self.receive)
         await self.launch_if_closed()  # A talk key pressed during the start may have launched it already.
         if self.journal:  # The phone's server, on loopback, a task of its own: it never holds the start up.
             self.phone_task = self.loop.create_task(self.phone.start())
@@ -12720,8 +12730,11 @@ class Companion:
             self.keep("desktop start", lambda: self.watch_desktop_start(start_state), optional=True)
         self.log("service_started", agent=self.agent_name, model=self.harness.model, effort=self.harness.effort)
         self.ready = True
+        if _desk.IS_WINDOWS and self.deploy_attempt:
+            import deploy
+            deploy.windows_ready(self.deploy_attempt, self.started_commit)
         print(f"Rook is ready. {hint}", flush=True)
-        if _desk.IS_MAC:
+        if _desk.IS_MAC or _desk.IS_WINDOWS:
             start_limit.cleared()  # A good start: the failed ones before it no longer count.
         try:
             await self.exit.wait()
@@ -12738,7 +12751,7 @@ class Companion:
             if listening:
                 listening[1].set()
             inbox.close()
-            INBOX.unlink(missing_ok=True)
+            _desk.inbox_file(INBOX).unlink(missing_ok=True)
             if self.phone_task:  # A start still running must not open the server after this stop.
                 self.phone_task.cancel()
                 await asyncio.gather(self.phone_task, return_exceptions=True)
@@ -12807,7 +12820,10 @@ class Companion:
             await asyncio.wait_for(process.wait(), 5)
         except TimeoutError:
             try:
-                process.terminate()
+                if _desk.IS_WINDOWS:
+                    await asyncio.to_thread(_desk.kill_tree, process, force=True)
+                else:
+                    process.terminate()
             except ProcessLookupError:
                 pass
             await process.wait()
@@ -12877,7 +12893,8 @@ def probe():
         try:
             done = subprocess.run([str(python), "-c", "import sys; sys.path.insert(0, sys.argv[1]); import "
                                    + Path(entry).stem, str(ROOT / "desktop")], capture_output=True, text=True,
-                                  timeout=60, env=quiet, stdin=subprocess.DEVNULL, cwd=ROOT)
+                                  timeout=60, env=quiet, stdin=subprocess.DEVNULL, cwd=ROOT,
+                                  **_desk.subprocess_kwargs())
         except (OSError, subprocess.TimeoutExpired) as error:
             problems.append(f"{label} could not be imported: {error}")
             continue
@@ -12952,12 +12969,12 @@ def main():
         sys.exit("World of Warcraft mode (--wow) is not installed in this copy of Rook.")
     # One Rook at a time: a second would take the socket, and delete it when it stops. The kernel drops the lock when
     # this process ends, a crash included, and children never inherit it. Exit 0, so systemd and launchd let it be.
-    import fcntl
     _desk.ensure_dir(INBOX.parent)
-    single = open(INBOX.with_name("rook.lock"), "a")  # Held open until this process ends.
+    single = _desk.open_file(INBOX.with_name("rook.lock"), os.O_WRONLY | os.O_CREAT)  # Held until exit.
     try:
-        fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _desk.lock_file(single, wait=False)
     except BlockingIOError:
+        os.close(single)
         print("Rook is already running.", flush=True)
         return
     import restart_needs  # The commit this start runs, beside the lock, so relay.py needs knows FROM.
@@ -12982,15 +12999,15 @@ def main():
                                    (companion.overlay, companion.voice, companion.agent) if process),
                                  return_exceptions=True)
             raise
-        return companion.failure
+        return companion.failure, companion.exit_code
 
     # A clean stop exits 0. A child that keeps dying, or a crash, exits non-zero, so systemd restarts Rook.
-    failure = asyncio.run(run())
+    failure, exit_code = asyncio.run(run())
     if failure:
         print(f"Rook stopped: {failure}", file=sys.stderr)
-        if _desk.IS_MAC:
+        if _desk.IS_MAC or _desk.IS_WINDOWS:
             start_limit.failed()  # The fifth failure in 300 s notifies once and exits 0, so launchd stops.
-    _desk.exit_process(1 if failure else 0)
+    _desk.exit_process(1 if failure else exit_code)
 
 
 if __name__ == "__main__":

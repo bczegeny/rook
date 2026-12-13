@@ -27,6 +27,7 @@ MUSIC_APPS = frozenset({
     "audacious", "elisa", "lollypop", "cmus", "mpd", "mopidy", "amberol", "gapless", "tidal-hifi",
     "youtube-music", "pear-desktop", "feishin", "sonixd", "supersonic", "plexamp", "quodlibet",
     "deadbeef", "cantata", "musikcube", "shortwave", "goodvibes", "nuclear",
+    "spotify.exe", "musicbee", "musicbee.exe", "itunes", "itunes.exe", "wmplayer", "wmplayer.exe",
 })
 
 # Known music web sites (matched against xesam:url or a browser window title). Checked before video sites
@@ -70,7 +71,7 @@ VIDEO_SITES = (
 # Web browsers that expose a shared MPRIS player across all their tabs.
 BROWSERS = frozenset({
     "chromium", "chrome", "google-chrome", "brave", "vivaldi", "edge", "microsoft-edge", "opera",
-    "firefox", "zen", "librewolf", "floorp", "waterfox", "helium",
+    "firefox", "zen", "librewolf", "floorp", "waterfox", "helium", "msedge",
 })
 
 AUDIO_EXTENSIONS = (
@@ -105,7 +106,7 @@ def _player_tokens(player):
     if bus_k:
         tokens.add(bus_k)
     for field in ("identity", "desktop_entry", "process", "name"):
-        raw = str(player.get(field) or "").strip().lower()
+        raw = str(player.get(field) or "").strip().lower().removesuffix(".exe")
         if raw:
             tokens.add(raw)
             first = raw.split()[0]
@@ -658,8 +659,8 @@ def _write_private_json(path, data):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    with os.fdopen(_desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        _desk.fchmod(out.fileno(), 0o600)
         json.dump(data, out)
     temp.replace(path)
 

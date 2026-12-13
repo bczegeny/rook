@@ -23,10 +23,10 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import sys
 import time
 
+import desk
 import journal
 import settings
 
@@ -85,10 +85,9 @@ def save(job):
 @contextmanager
 def locked():
     """Hold the jobs folder's lock: relay.py and Rook both change records, one at a time."""
-    import fcntl
     root().mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(root() / ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with os.fdopen(desk.open_file(root() / ".lock", os.O_WRONLY | os.O_CREAT), "w") as lock:
+        desk.lock_file(lock)
         yield
 
 
@@ -119,7 +118,7 @@ def write_script(name, text):
     path = root() / name / "run"
     temp = path.with_name(".run.tmp")
     temp.unlink(missing_ok=True)
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "w") as file:
+    with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "w") as file:
         file.write(text)
     os.replace(temp, path)
     return hashlib.sha256(text.encode()).hexdigest()
@@ -149,9 +148,9 @@ def reap(name):
         ours = f"ROOK_JOB_RUN={run}".encode() in Path(f"/proc/{pgid}/environ").read_bytes().split(b"\0")
     except OSError:
         ours = False
-    if ours:
+    if ours and not desk.IS_WINDOWS:
         with suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, signal.SIGKILL)
+            desk.kill_tree(pgid, force=True)
     process_file(name).unlink(missing_ok=True)
     return ours
 
@@ -233,11 +232,14 @@ def failed_text(job, tail):
 async def stop_group(proc):
     """End a job's whole process group: SIGTERM, then SIGKILL after STOP_GRACE seconds."""
     with suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGTERM)
+        desk.kill_tree(proc)
     with suppress(TimeoutError):
         await asyncio.wait_for(asyncio.shield(proc.wait()), STOP_GRACE)
     with suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
+        if desk.IS_WINDOWS:
+            await asyncio.to_thread(desk.kill_tree, proc, force=True)
+        else:
+            desk.kill_tree(proc, force=True)
     await proc.wait()
 
 
@@ -313,7 +315,7 @@ class Supervisor:
         try:
             proc = await asyncio.create_subprocess_exec(
                 str(folder / "run"), cwd=folder, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+                stderr=asyncio.subprocess.STDOUT, **desk.subprocess_kwargs(new_group=True),
                 env={**self.env, "ROOK_JOB": name, "ROOK_JOB_RUN": run_id})
         except OSError as error:
             tail.append(f"The script could not start: {error}")
@@ -448,7 +450,6 @@ def command(argv, ask):
 
 def check():
     """The receipt, the brake, failures, process groups and the commands, with stub scripts in scratch state."""
-    import desk
     import subprocess
     import tempfile
     global KEEP_BACKOFF
@@ -541,9 +542,7 @@ def check():
             assert [fields["code"] for event, fields in logged if event == "job_ended"].count(2) == 3
             async def ended(pgid):  # A killed member may stay a zombie a moment, until its new parent reaps it.
                 for _ in range(60):
-                    try:
-                        os.killpg(pgid, 0)
-                    except ProcessLookupError:
+                    if not desk.group_alive(pgid):
                         return True
                     await asyncio.sleep(0.05)
                 return False

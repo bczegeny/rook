@@ -827,7 +827,8 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                     "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-flush_packets", "1", "pipe:1",
                 ]
                 try:
-                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            **desk.subprocess_kwargs())
                 except OSError as error:
                     if not ffmpeg_warned:
                         ffmpeg_warned = True
@@ -866,16 +867,20 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                 feeder = threading.Thread(target=feed, daemon=True)
                 feeder.start()
                 stdout_fd = proc.stdout.fileno()
+                read_pipe = desk.pipe_reader(proc.stdout, 8192) if desk.IS_WINDOWS else None
                 odd = b""
                 stall_deadline = deadline
                 while not stop.is_set():
                     left = stall_deadline - time.monotonic()
                     if left <= 0:
                         raise TimeoutError
-                    ready, _, _ = select.select([stdout_fd], [], [], min(left, 0.05))
-                    if not ready:
+                    if read_pipe:
+                        audio = read_pipe(min(left, 0.05))
+                    else:
+                        ready, _, _ = select.select([stdout_fd], [], [], min(left, 0.05))
+                        audio = os.read(stdout_fd, 8192) if ready else None
+                    if audio is None:
                         continue
-                    audio = os.read(stdout_fd, 8192)
                     if not audio:
                         break
                     audio, odd = odd + audio, b""
@@ -1571,6 +1576,7 @@ def encode_render(pcm, sample_rate, dest_path, stop):
                 [ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
                  "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                **desk.subprocess_kwargs(),
             )
             try:
                 out, _ = proc.communicate(pcm, timeout=30)
@@ -1582,12 +1588,12 @@ def encode_render(pcm, sample_rate, dest_path, stop):
                 return None, "cancelled"
             if proc.returncode != 0 or not out:
                 return None, "ffmpeg could not encode audio."
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = desk.open_file(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(out)
             os.replace(tmp, dest)
             return "audio/ogg", None
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = desk.open_file(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
             with wave.open(handle, "wb") as wav:
                 wav.setnchannels(1)

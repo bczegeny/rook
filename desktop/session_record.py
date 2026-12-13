@@ -21,6 +21,8 @@ import re
 import shutil
 import sys
 
+import desk
+
 FILE = "rook-session.json"  # In the runtime folder, beside rook-baseline.json.
 # The folders under the runtime folder that hold a kept session, and the agents' private temporary folder. A cold start
 # removes them all, whichever agent wrote them.
@@ -75,7 +77,7 @@ def write(record, path):
     path = Path(path)
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
+        with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
             json.dump(asdict(record), out)
         os.replace(temp, path)
     except OSError:
@@ -139,8 +141,7 @@ def tmpdir(runtime):
     """The agents' private temporary folder, made 0700. None when it cannot be made."""
     folder = Path(runtime) / TMP
     try:
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        folder.chmod(0o700)
+        desk.ensure_dir(folder)
     except OSError:
         return None
     return folder
@@ -177,6 +178,5 @@ def check():
 
 
 if __name__ == "__main__":
-    import desk
     desk.refuse_real_state()
     check()

@@ -584,7 +584,8 @@ def t3_launch(folder, title, chosen, brief):
     """Begin a t3 thread start in folder on a pick, and hand it its brief at once, so several starts run side by side."""
     proc = subprocess.Popen(["t3", "thread", "start", folder, "-", "--json", "--title", title, "--provider",
                              chosen["provider"], "--model", chosen["id"], "--option", f"{chosen['option']}={chosen['effort']}"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            **desk.subprocess_kwargs())
     with contextlib.suppress(BrokenPipeError):  # A start that stopped early says why in its answer.
         proc.stdin.write(brief)
         proc.stdin.close()
@@ -610,9 +611,9 @@ def t3_starters(sids, folder, deadline, have, general=None):
     """Add folder to T3 Code, then begin a start for each starter whose title its threads lack. Return the lines for
     the ones that exist, and (id, title, process) for each start begun. Raise StepFailed when T3 Code cannot list them."""
     subprocess.run(["t3", "project", "add", folder], capture_output=True, text=True,
-                   timeout=left(deadline))  # Already there is fine.
+                   timeout=left(deadline), **desk.subprocess_kwargs())  # Already there is fine.
     listed = subprocess.run(["t3", "thread", "list", "--project", folder, "--json"], capture_output=True, text=True,
-                            timeout=left(deadline))
+                            timeout=left(deadline), **desk.subprocess_kwargs())
     if listed.returncode != 0:  # Without the list, a start could make a second thread.
         raise StepFailed("T3 Code could not list its threads, so I could not check for one started earlier")
     titles = {t.get("title"): t.get("threadId") for t in json.loads(listed.stdout)}
@@ -662,7 +663,8 @@ def herdr_starters(sids, folder, deadline, have):
                  "--name", name, "-"])
         try:
             ran = subprocess.run([sys.executable, str(SCRIPT), *argv], input=starter_brief(sid, folder, have),
-                                 capture_output=True, text=True, timeout=left(deadline, T3_WAIT))
+                                 capture_output=True, text=True, timeout=left(deadline, T3_WAIT),
+                                 **desk.subprocess_kwargs())
         except subprocess.TimeoutExpired:
             missed.append(f"I could not start the {sid} starter, because Herdr did not answer in time.")
             continue
@@ -675,7 +677,7 @@ def herdr_starters(sids, folder, deadline, have):
 def research_project(deadline):
     """Make the research project with relay.py project new research. One that exists already counts as made."""
     ran = subprocess.run([sys.executable, str(SCRIPT), "project", "new", "research"], capture_output=True, text=True,
-                         timeout=left(deadline, T3_WAIT))
+                         timeout=left(deadline, T3_WAIT), **desk.subprocess_kwargs())
     words = ran.stdout.split()
     if ran.returncode or words[:1] not in (["created"], ["exists"]):
         raise StepFailed((ran.stderr or ran.stdout).strip().rstrip(".") or "relay.py project new gave no answer")
@@ -941,7 +943,8 @@ def onboard_scan(as_tool=None):
     if shutil.which("t3"):
         try:
             pid = json.loads((Path.home() / ".t3/userdata/server-runtime.json").read_text()).get("pid")
-            os.kill(int(pid), 0)
+            if not desk.pid_alive(int(pid)):
+                raise ProcessLookupError
             t3 = ("installed and running. In the coding tool step, read its projects with t3_project_list, then run "
                   "relay.py onboard --projects with each project's folder, and follow what it prints")
         except (OSError, ValueError, TypeError):
@@ -1228,7 +1231,7 @@ def onboard_command(argv):
     def builder_threads():
         """Rook's build threads in T3 Code, newest first, by their title. Raise StepFailed when T3 Code cannot say."""
         listed = subprocess.run(["t3", "thread", "list", "--project", str(ROOK_ROOT), "--json"], capture_output=True,
-                                text=True, timeout=left(deadline))
+                                text=True, timeout=left(deadline), **desk.subprocess_kwargs())
         if listed.returncode != 0:  # Without the list, a start could make a second thread.
             raise StepFailed("T3 Code could not list its threads, so I could not check for one started earlier")
         return [t["threadId"] for t in json.loads(listed.stdout) if t.get("title") == BUILDER_TITLE]
@@ -1252,7 +1255,7 @@ def onboard_command(argv):
             if time.time() - BUILDER_STARTING.stat().st_mtime < STARTING_STALE:
                 raise StepFailed("an earlier start may still be under way in T3 Code. Ask me again in a few minutes")
         subprocess.run(["t3", "project", "add", str(ROOK_ROOT), "--title", "Rook"], capture_output=True, text=True,
-                       timeout=left(deadline))  # Already there is fine.
+                       timeout=left(deadline), **desk.subprocess_kwargs())  # Already there is fine.
         brief = BUILD_BRIEF.format(owner=name or OWNER, root=ROOK_ROOT, python=sys.executable,
                                    subagents=f" Use {choices['subagents']} at high effort for your sub-agents, unless told otherwise."
                                    if choices["subagents"] else "")
@@ -1293,7 +1296,8 @@ def onboard_command(argv):
     def make_first_project():
         made = not os.path.isdir(first)
         os.makedirs(first, exist_ok=True)
-        ran = subprocess.run(["t3", "project", "add", first], capture_output=True, text=True, timeout=left(deadline))
+        ran = subprocess.run(["t3", "project", "add", first], capture_output=True, text=True, timeout=left(deadline),
+                             **desk.subprocess_kwargs())
         if ran.returncode and "already exists" not in ran.stdout + ran.stderr:
             raise StepFailed("T3 Code refused it: " + ((ran.stderr or ran.stdout).strip()[:160] or "no reason given"))
         return f"{'Made' if made else 'Added'} your first project, {first}, in T3 Code."
@@ -1361,14 +1365,14 @@ INPUT_DIR = Path("/dev/input")  # Where the keyboards appear on Linux.
 
 def rook_python(ctx):
     """Rook's own interpreter: the running Rook's, else the installer's environment, else this one."""
-    installed = settings.DATA / "rook/venv/bin/python"
+    installed = desk.venv_python(settings.DATA / "rook/venv")
     return Path(ctx.get("python") or (installed if installed.exists() else sys.executable))
 
 
 def voice_python(ctx):
     """The small voice's interpreter, wherever Rook finds it."""
     found = ctx.get("voice") or settings.voice_python()
-    return Path(found) if found else settings.DATA / "rook/voice-phonon/bin/python"
+    return Path(found) if found else desk.venv_python(settings.DATA / "rook/voice-phonon")
 
 
 def mac_app():
@@ -1432,7 +1436,7 @@ def bounded(argv, timeout, env=None):
     """(exit code, output) of argv with no input, or (None, why) when it could not run in time."""
     try:
         done = subprocess.run([str(a) for a in argv], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=timeout, env=env)
+                              timeout=timeout, env=env, **desk.subprocess_kwargs())
     except subprocess.TimeoutExpired:
         return None, f"did not finish in {timeout} s"
     except OSError as error:
@@ -1903,9 +1907,9 @@ def check_verify():
         def script(path, body):
             path.write_text("#!/bin/sh\n" + body + "\n")
             path.chmod(0o755)
-        script(data / "venv/bin/python", 'case "$2" in *model_exists*) echo yes ;; '
+        script(desk.venv_python(data / "venv"), 'case "$2" in *model_exists*) echo yes ;; '
                '*transcribe_file*) echo "Rook is ready to talk." ;; esac')
-        script(data / "voice-phonon/bin/python", ': > "$3"')
+        script(desk.venv_python(data / "voice-phonon"), ': > "$3"')
         for repo in ("models--gradium--phonon-31m-en", "models--gradium--phonon-voices"):
             (base / "cache/huggingface/hub" / repo / "snapshots/abc").mkdir(parents=True)
             (base / "cache/huggingface/hub" / repo / "snapshots/abc/model.bin").write_text("x")
@@ -2248,7 +2252,8 @@ def _bench_small_voice(voice="Miles"):
     )
     try:
         done = subprocess.run([str(vpy), "-c", code, voice, VOICE_BENCH_SAMPLE],
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45,
+                              **desk.subprocess_kwargs())
         if done.returncode != 0 or not done.stdout.strip():
             return None
         row = json.loads(done.stdout.strip().splitlines()[-1])

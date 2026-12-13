@@ -83,7 +83,8 @@ def notes_dir():
     try:  # Exit 3 means memory is off in that folder: the search covers the journal only.
         # The time-out is memory._resolve_shared_dir's own, for the same command.
         done = subprocess.run([str(home / ".agents/bin/memory-dir"), "--start", str(home / "Work")],
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15,
+                              **desk.subprocess_kwargs())
     except (OSError, subprocess.TimeoutExpired):
         return False
     if done.returncode == 3:
@@ -124,9 +125,9 @@ def _open_index():
     """search.db, private and in WAL mode, with its tables, inside an open write transaction."""
     path = index_path()
     desk.ensure_dir(path.parent)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = desk.open_file(path, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
-        os.fchmod(fd, 0o600)  # SQLite gives -wal and -shm this mode.
+        desk.fchmod(fd, 0o600)  # SQLite gives -wal and -shm this mode.
     finally:
         os.close(fd)
     conn = sqlite3.connect(str(path), timeout=BUSY_SECONDS, isolation_level=None)
@@ -244,7 +245,7 @@ def _catch_up(conn, record, folder, now):
         conn.execute("DELETE FROM notes WHERE path = ?", (path,))
         conn.execute("DELETE FROM files WHERE path = ?", (path,))
         try:
-            with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), encoding="utf-8", errors="replace") as handle:
+            with open(desk.open_file(path, os.O_RDONLY), encoding="utf-8", errors="replace") as handle:
                 text = handle.read()
         except OSError:  # Gone, or replaced by a link, since the scan: the next search sees it.
             continue
@@ -406,10 +407,10 @@ def search(query):
 
 def _log(row):
     """One line in search.jsonl for the nightly reflection. The query is the owner's words: it stays in this file."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     try:
-        with os.fdopen(os.open(log_path(), flags, 0o600), "a", encoding="utf-8") as out:
-            os.fchmod(out.fileno(), 0o600)
+        with os.fdopen(desk.open_file(log_path(), flags, 0o600), "a", encoding="utf-8") as out:
+            desk.fchmod(out.fileno(), 0o600)
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError as error:
         print(f"Could not write the search log: {error.strerror}.", file=sys.stderr)
