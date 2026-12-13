@@ -3130,13 +3130,14 @@ def _rail_css():
     .rail button:hover { background-color: #222328; color: #ffe9b4; }
     .rail button:active { background-color: #343136; }
     .rail button:focus-visible { outline: 1px solid #ffe9b4; }
-    .rail-hero { background-image: linear-gradient(to bottom, #0b0c0f, #0f1012); }
+    .rail button:disabled { color: #63636c; }
+    .rail-hero { background-image: radial-gradient(ellipse at center, #171618, #0f1012 76%); }
     .rail-status { margin-left: 20px; color: #ffe9b4; font-size: 13px; font-weight: 600; }
     .rail button.rail-switch { margin: 8px 10px; padding: 7px 10px; font-size: 13px; font-weight: 500; }
-    .rail-feed { padding: 0 10px 14px; }
-    .rail-head { color: #f6f4f1; font-size: 16px; font-weight: 700; letter-spacing: -0.2px; }
-    .rail-heading { margin: 17px 10px 7px; }
-    .rail-line { background: #2b2c31; min-height: 1px; margin: 12px 10px 0; }
+    .rail-feed { padding: 0 10px 14px; border-top: 1px solid #292a30; }
+    .rail-head { color: #f6f4f1; font-size: 15px; font-weight: 650; letter-spacing: -0.15px; }
+    .rail-heading { margin: 14px 10px 5px; min-height: 24px; }
+    .rail-line { background: #292a30; min-height: 1px; margin: 12px 10px 0; }
     .rail-needs { margin: 4px 6px; padding: 0 5px 6px; border: 1px solid #504230;
                   border-radius: 14px; background-color: #231f19; }
     .rail-action { color: #ffe9b4; font-size: 14px; font-weight: 600; }
@@ -3145,7 +3146,7 @@ def _rail_css():
     .rail-dot { color: #d9a54f; margin-top: 3px; }
     .rail-dot.ask { color: #ffe9b4; }
     .rail-name { color: #f6f4f1; font-size: 14.5px; font-weight: 600; }
-    .rail-answer { color: #dedde1; font-size: 14.5px; }
+    .rail-answer { color: #dedde1; font-size: 14px; font-weight: 400; min-height: 38px; }
     .rail-meta, .rail-sub, .rail-quiet { color: #adaeb6; font-size: 12.5px; font-feature-settings: "tnum"; }
     .rail-quiet { margin: 5px 10px 8px; }
     .rail button.rail-small { padding: 4px 6px; font-size: 13px; }
@@ -3153,14 +3154,18 @@ def _rail_css():
     .rail-assets { margin: 5px 6px 0; }
     .rail button.rail-asset { padding: 4px; }
     .rail-asset .rail-name { font-size: 13px; }
+    .rail-asset .rail-meta { font-size: 12px; }
     .rail-thumb { border-radius: 9px; background-color: #20252e; color: #ffe9b4; }
-    .rail-foot { padding: 10px 14px 14px; border-top: 1px solid #2b2c31; background: #121317; }
-    .rail button.rail-excerpt { padding: 5px 6px; }
-    .rail-answer { min-height: 40px; }
+    .rail-foot { padding: 10px 14px 14px; border-top: 1px solid #34353b; background: #131418; }
+    .rail-foot button.rail-small { padding: 6px; }
+    .rail-foot button.rail-action { font-size: 14px; font-weight: 600; }
+    .rail button.rail-excerpt { padding: 6px; }
+    .rail-reader { margin: 6px 0 3px; padding: 9px 0; border-top: 1px solid #2c2d33; border-bottom: 1px solid #2c2d33; }
     .rail-foot textview, .rail-foot textview text { background: transparent; color: #f6f4f1; font-size: 15px; }
+    .rail-reader textview, .rail-reader textview text { color: #dedde1; font-size: 14px; font-weight: 400; }
     .rail-foot textview text selection { background-color: #5b4935; color: white; }
-    .rail-compose { background: #1d1e23; margin-top: 9px; padding: 8px 8px 8px 0;
-                    border-radius: 15px; border: 1px solid #414249; }
+    .rail-compose { background: #1e1f24; margin-top: 9px; padding: 7px 7px 7px 0;
+                    border-radius: 16px; border: 1px solid #42434a; }
     .rail-compose:focus-within { border-color: #c9a56d; }
     .rail-compose textview { padding: 8px 0; }
     .rail-compose .rail-meta { font-size: 15px; }
@@ -3178,6 +3183,23 @@ def _rail_css():
 class _TermView(Gtk.TextView):
     """The panel's text view. It paints the code blocks' background edge to edge, as the render does: a text tag's
     paragraph background would start at the text's own margin, with no room before the code."""
+
+    def do_snapshot(self, snapshot):
+        if not self.has_css_class("rail-text"):
+            return Gtk.TextView.do_snapshot(self, snapshot)
+        # Let GTK scroll normally. At either edge show only complete lines, including wrapped paragraphs.
+        rect = self.get_visible_rect()
+        top, bottom = rect.y, rect.y + rect.height
+        for y in (rect.y, bottom - 1):
+            _, it = self.get_iter_at_location(self.get_left_margin(), y)
+            line = self.get_iter_location(it)
+            if line.y < top < line.y + line.height:
+                top = line.y + line.height
+            if line.y < bottom < line.y + line.height:
+                bottom = line.y
+        snapshot.push_clip(Graphene.Rect().init(0, top - rect.y, self.get_width(), max(0, bottom - top)))
+        Gtk.TextView.do_snapshot(self, snapshot)
+        snapshot.pop()
 
     def do_snapshot_layer(self, layer, snapshot):
         if layer != Gtk.TextViewLayer.BELOW_TEXT:
@@ -3214,7 +3236,7 @@ def _open_link(url):
         print(f"link: could not open {url}: {exc.message}", file=sys.stderr, flush=True)
 
 
-def _fill_buffer(buffer, paragraphs):
+def _fill_buffer(buffer, paragraphs, docked=False):
     """Put terminal paragraphs into a text buffer: a tag per style (made first, so the colours inside the markup win
     over them), and tags for the space above and below, the margins with their hanging indent, no wrapping, and the
     code blocks' background. Returns the anchors where the code blocks' copy controls go, with their raw code."""
@@ -3244,9 +3266,13 @@ def _fill_buffer(buffer, paragraphs):
             buffer.insert(buffer.get_end_iter(), "  ")
         buffer.insert_markup(buffer.get_end_iter(), _safe_utf8(markup), -1)
         first, last = buffer.get_iter_at_offset(start), buffer.get_end_iter()
-        names = [style, tag(f"gap{gap}", pixels_above_lines=int(gap)).get_property("name"),
+        if docked:
+            left += 6 - TERM_PAD_X
+        names = [tag(f"gap{gap}", pixels_above_lines=int(gap)).get_property("name"),
                  tag(f"below{below}", pixels_below_lines=int(below)).get_property("name"),
                  tag(f"left{int(left)}-{int(hang)}", left_margin=int(left), indent=-int(hang)).get_property("name")]
+        if not docked or style != "body":  # The Panel sets its own body typography.
+            names.append(style)
         if nowrap:
             names.append("nowrap")
         if code:
@@ -8546,11 +8572,11 @@ class Scene:
             return None
         return (w, id(PALETTE), self.caption_hint_mix, tuple(parts))
 
-    def draw_caption(self, cr, w, now, dim=0.0, align=None):
+    def draw_caption(self, cr, w, now, dim=0.0, align=None, docked=False):
         """The spoken words. With the pointer over them they brighten a little and READ MORE shows beneath. align
         (True for the left of the column, False for its centre) overrides CAPTION_LEFT."""
         scale = cr.get_target().get_device_scale()[0]
-        left, top = (w - _caption_w()) / 2, CAPTION_TOP
+        left, top = (w - _caption_w()) / 2, 5 if docked else CAPTION_TOP
         want = CAPTION_LEFT if align is None else align
         shown = []
         for c in self.captions:
@@ -8608,6 +8634,8 @@ class Scene:
             # Under the lines; on the companion stage's foot line (centred there), beside the line's end.
             beside = CAPTION_LEFT and not want
             mx, my = (bx + bw + READ_MORE_GAP, by + bh / 2) if beside else (bx + bw / 2, by + bh + READ_MORE_GAP)
+            if docked:
+                my = RAIL_SPEECH - 10
             if PALETTE["label_plate"]:
                 ix, iy, iw, ih = self._label_ink(cr, "READ MORE")
                 self._plated_label(cr, "READ MORE", mx - ix - (0 if beside else iw / 2), my - iy - ih / 2,
@@ -12323,9 +12351,10 @@ class _MainArea(Gtk.DrawingArea):
 # the presence, its dust and its captions draw in the rail's top.
 RAIL_WIDTH = 360  # The rail's width in logical px, unless relay.py panel open --width N asks for another.
 RAIL_MIN, RAIL_MAX, RAIL_SHARE = 280, 480, 0.30  # Its narrowest and widest, and never wider than this share of the monitor.
-RAIL_HERO = 250  # The pinned orbit above the scrolling feed.
 RAIL_TOP = 18  # Docked, Rook's window sits this far below the rail's top.
 RAIL_LIFT = 30  # Docked, the working forms start this far below the window's top, and the loop rests at their centre.
+RAIL_HERO = RAIL_TOP + RAIL_LIFT + ORB_H
+RAIL_SPEECH = 54  # A single caption line with space for its hover hint, even between spoken phrases.
 RAIL_IN, RAIL_OUT = 0.8, 0.7  # Seconds of the glide into the rail, and back home.
 # The glide runs on a shallow arc: it dips RAIL_ARC of the distance across below the straight line, at most RAIL_ARC_MAX
 # px. The grains feel the window's motion as a spring in the world would (its acceleration, and RAIL_DRAG of its
@@ -12442,15 +12471,22 @@ def _rail_planet(area, cr, w, h, flight):
 
 
 @lru_cache(maxsize=24)
-def _rail_thumbnail(path, video, mtime):
+def _rail_thumbnail(path, video, mtime, width, height):
     """Decode only the thumbnail, away from GTK. A missing decoder leaves the file's icon."""
     try:
         if not video:
-            return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 280, 160, True)
+            info = GdkPixbuf.Pixbuf.get_file_info(path)
+            if not info or min(info[1:]) <= 0:
+                return None
+            _, w, h = info
+            # Decode enough pixels to cover the tile, with a bound for very long screenshots.
+            scale = min(1, max(width / w, height / h), 8 * width / max(w, h))
+            return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, math.ceil(w * scale), math.ceil(h * scale), True)
+        # Discard the outer edges of extreme frames before scaling. GTK makes the final centre crop.
+        filters = f"crop='min(iw,4*ih)':'min(ih,2*iw)',scale={width}:{height}:force_original_aspect_ratio=increase"
         poster = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
-                                 "-threads", "1", "-i", path, "-frames:v", "1", "-an", "-vf",
-                                 "scale=280:160:force_original_aspect_ratio=decrease", "-f", "image2pipe",
-                                 "-vcodec", "png", "-"], capture_output=True, timeout=3, check=True)
+                                 "-threads", "1", "-i", path, "-frames:v", "1", "-an", "-vf", filters,
+                                 "-f", "image2pipe", "-vcodec", "png", "-"], capture_output=True, timeout=3, check=True)
         stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(poster.stdout))
         return GdkPixbuf.Pixbuf.new_from_stream(stream, None)
     except (GLib.Error, OSError, subprocess.SubprocessError):
@@ -13297,6 +13333,7 @@ class Overlay(Gtk.Application):
         bar = Gtk.Box(spacing=4)
         self.rail_title = Gtk.Button(label="Latest answer", hexpand=True, css_classes=["rail-action", "rail-small"])
         self.rail_title.get_child().set_xalign(0)
+        self.rail_title.get_child().set_ellipsize(Pango.EllipsizeMode.END)
         self.rail_title.connect("clicked", lambda *_: self._rail_reader(not self.rail_answer_expanded))
         bar.append(self.rail_title)
         self.rail_count = Gtk.Label(css_classes=["rail-meta"])
@@ -13319,7 +13356,7 @@ class Overlay(Gtk.Application):
         self.rail_excerpt.connect("clicked", lambda *_: self._rail_reader(True))
         foot.append(bar)
         foot.append(self.rail_excerpt)
-        self.rail_reader = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
+        self.rail_reader = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False, css_classes=["rail-reader"])
         foot.append(self.rail_reader)
         compose = Gtk.Box(css_classes=["rail-compose"], spacing=6)
         self.rail_editor = Gtk.Overlay(hexpand=True)
@@ -13364,7 +13401,14 @@ class Overlay(Gtk.Application):
             self.rail_editor.set_child(None)
             self.answer_frame.append(self.answer_scroll)
             self.answer_frame.append(self.compose_area)
-        for scroller, height, limit in ((self.answer_scroll, 64, 224), (self.compose_box, 36, 104)):
+        view = self.answer_view
+        (view.add_css_class if docked else view.remove_css_class)("rail-text")
+        view.set_left_margin(6 if docked else TERM_PAD_X)
+        view.set_right_margin(6 if docked else TERM_PAD_X)
+        view.set_top_margin(0 if docked else TERM_PAD_TOP)
+        view.set_bottom_margin(0 if docked else TERM_PAD_BOTTOM)
+        view.set_pixels_inside_wrap(4 if docked else 0)
+        for scroller, height, limit in ((self.answer_scroll, 112, 208), (self.compose_box, 36, 104)):
             scroller.set_min_content_height(-1)
             scroller.set_max_content_height(limit if docked else -1)
             scroller.set_min_content_height(height if docked else -1)
@@ -13376,11 +13420,18 @@ class Overlay(Gtk.Application):
     def _rail_reader(self, expanded, step=0):
         if not self.answers:
             expanded = False
+        if expanded and not self.rail_answer_expanded:
+            # Keep the reader still when a shorter answer follows a longer one.
+            height = max(112, min(208, self.rail_win.get_height() // 5))
+            self.answer_scroll.set_min_content_height(-1)
+            self.answer_scroll.set_max_content_height(height)
+            self.answer_scroll.set_min_content_height(height)
         self.rail_answer_expanded = expanded
         self.rail_excerpt.set_visible(not expanded)
         self.rail_reader.set_visible(expanded)
         self.rail_more.set_icon_name("pan-down-symbolic" if expanded else "pan-up-symbolic")
         self.rail_more.set_tooltip_text("Collapse answer" if expanded else "Expand answer")
+        self.rail_more.update_state([Gtk.AccessibleState.EXPANDED], [expanded])
         if self.answers:
             self.answer_at = self.answer_at + step if expanded else len(self.answers) - 1
             self.answer = self.answers[self.answer_at]
@@ -13480,8 +13531,9 @@ class Overlay(Gtk.Application):
             tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             icon = {"Image": "image-x-generic-symbolic", "Video": "media-playback-start-symbolic",
                     "Preview": "insert-link-symbolic"}[asset["kind"]]
-            thumb = Gtk.Box(height_request=66, css_classes=["rail-thumb"], overflow=Gtk.Overflow.HIDDEN)
-            thumb.append(Gtk.Image(icon_name=icon, pixel_size=23, hexpand=True))
+            thumb = Gtk.Overlay(height_request=64, valign=Gtk.Align.START, css_classes=["rail-thumb"],
+                                overflow=Gtk.Overflow.HIDDEN)
+            thumb.set_child(Gtk.Image(icon_name=icon, pixel_size=23, hexpand=True))
             tile.append(thumb)
             tile.append(Gtk.Label(label=asset["title"], xalign=0, ellipsize=Pango.EllipsizeMode.END,
                                   css_classes=["rail-name"]))
@@ -13491,7 +13543,7 @@ class Overlay(Gtk.Application):
                                 css_classes=["rail-asset"])
             if path:
                 button.connect("clicked", lambda _, spec=asset: self._show_media(spec, preview=True))
-                self._rail_load_thumb(thumb, path, asset["kind"] == "Video")
+                self._rail_load_thumb(thumb, path, asset["kind"] == "Video", math.ceil(self.rail_width / per))
             elif _rail_link(url):
                 button.connect("clicked", lambda _, link=url: _open_link(link))
             strip.append(button)
@@ -13499,19 +13551,21 @@ class Overlay(Gtk.Application):
             strip.append(Gtk.Box())
         box.append(strip)
 
-    def _rail_load_thumb(self, thumb, path, video):
+    def _rail_load_thumb(self, thumb, path, video, width):
+        scale = self.rail_win.get_scale_factor()
+        height = thumb.get_size_request()[1]
+
         def paint(pixbuf):
             if pixbuf is not None and thumb.get_root() is self.rail_win:
-                thumb.remove(thumb.get_first_child())
+                thumb.get_child().set_opacity(0)
                 picture = Gtk.Picture.new_for_pixbuf(pixbuf)
                 picture.set_content_fit(Gtk.ContentFit.COVER)
-                picture.set_hexpand(True)
-                thumb.append(picture)
+                thumb.add_overlay(picture)  # Only the placeholder sets the tile's size.
             return False
 
         def load():
             try:
-                result = _rail_thumbnail(path, video, os.stat(path).st_mtime_ns)
+                result = _rail_thumbnail(path, video, os.stat(path).st_mtime_ns, width * scale, height * scale)
             except OSError:
                 return
             GLib.idle_add(paint, result)
@@ -13603,6 +13657,17 @@ class Overlay(Gtk.Application):
         controls.append(overlay)
         hero.append(controls)
         body.append(hero)
+        # The desktop captions normally float below the dust. Here their own row ends before the feed starts.
+        self.rail_speech = Gtk.DrawingArea(content_height=RAIL_SPEECH, overflow=Gtk.Overflow.HIDDEN)
+        self.rail_speech.set_draw_func(self._rail_speak)
+        click = Gtk.GestureClick()
+        click.connect("released", self._caption_clicked)
+        self.rail_speech.add_controller(click)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_: setattr(self.scene, "caption_hint", bool(self.details.strip() and self.answer)))
+        motion.connect("leave", lambda *_: setattr(self.scene, "caption_hint", False))
+        self.rail_speech.add_controller(motion)
+        body.append(self.rail_speech)
         self._rail_pages_at = {}
         self._rail_expanded = set()
         self._rail_data = {"needs": [], "later": [], "mail_error": False, "assets": [], "recent": []}
@@ -14649,8 +14714,18 @@ class Overlay(Gtk.Application):
     def _caption_dim(self):
         return max(self.card_mix, _ease_out(self.answer_mix) if self.panel_pos is None else 0.0)
 
+    def _rail_speak(self, area, cr, w, h):
+        scene = self.scene
+        if not self._rail_pinned() or scene.swarm_vis <= 0.002:
+            return
+        dim = self._caption_dim()
+        scene.draw_caption(cr, w, time.monotonic(), dim, docked=True)
+        scene.draw_guide(cr, w / 2, RAIL_SPEECH, False, max(dim, scene.caption_hint_mix))
+
     def _draw_captions(self, cr, w):
         """The caption area: the spoken words, and the guide in a turn. The guide steps aside for READ MORE."""
+        if self._rail_pinned():
+            return
         scene, dim = self.scene, self._caption_dim()
         scene.draw_caption(cr, w, time.monotonic(), dim)
         scene.draw_guide(cr, w / 2, scene.guide_y, False, max(dim, scene.caption_hint_mix))
@@ -15820,11 +15895,17 @@ class Overlay(Gtk.Application):
         view = self.answer_view
         adj = self.answer_scroll.get_vadjustment()
         keep = adj.get_value() if keep_scroll else 0.0
-        font = _font(_terminal_family(), TERM_PX)
+        blocks = _md_blocks(self.answer)
+        if self.rail_open:
+            font, width = _font("Adwaita Sans", 14), self.rail_width - 42
+            if blocks and blocks[0][0] == "lead":
+                blocks[0] = ("para", blocks[0][1])
+        else:
+            font = _font(_terminal_family(), TERM_PX)
+            width = _panel_rect(self.bounds or (0, 0, 1920, 1080), 0, 0)[2] - 2 * TERM_PAD_X
         ch = view.get_pango_context().get_metrics(font, None).get_approximate_char_width() / Pango.SCALE
-        width = self.rail_width - 32 if self.rail_open else _panel_rect(self.bounds or (0, 0, 1920, 1080), 0, 0)[2]
-        paragraphs = _terminal_paragraphs(_md_blocks(self.answer), ch, int((width - 2 * TERM_PAD_X) / ch) - 1)
-        for anchor, raw in _fill_buffer(view.get_buffer(), paragraphs):
+        paragraphs = _terminal_paragraphs(blocks, ch, int(width / ch) - 1)
+        for anchor, raw in _fill_buffer(view.get_buffer(), paragraphs, self.rail_open):
             view.add_child_at_anchor(self._term_button(
                 "copy", lambda b, raw=raw: self._copy(_code_copy_text(raw), b, "copy")), anchor)
         self._answer_shown = self.answer
@@ -15834,8 +15915,11 @@ class Overlay(Gtk.Application):
             # Refilling the buffer clamps the scroll to the empty view, and the text view measures its lines over the
             # next frames; set the scroll again until it holds.
             tries = [12]
+            shown = self._answer_shown
 
             def hold():
+                if self._answer_shown != shown:  # A new history selection starts at the top.
+                    return False
                 adj.set_value(keep)
                 tries[0] -= 1
                 return abs(adj.get_value() - keep) > 0.5 and tries[0] > 0
@@ -16491,9 +16575,17 @@ class Overlay(Gtk.Application):
             caption_key = (caption_key, self.scene.guide_key(self._caption_dim()))
         if caption_key is not None:
             caption_key = (caption_key, self._monitor_scale())
-        if caption_key != self._caption_key:
-            self._caption_key = caption_key
-            self.caption_area.queue_draw()
+        docked = self._rail_pinned()
+        extra = (90 if guide[1] else 32) if docked and guide and not guide[2] else 0
+        key = (docked, extra, caption_key)
+        if key != self._caption_key:
+            moved = self._caption_key is None or self._caption_key[0] != docked
+            self._caption_key = key
+            if docked or (moved and self.rail_open):
+                self.rail_speech.set_content_height(RAIL_SPEECH + extra)
+                self.rail_speech.queue_draw()
+            if not docked or moved:
+                self.caption_area.queue_draw()
         self._caption_drawn = bool(self.scene.captions)
         if self._devs_card() and self.card.get_visible():
             # The Devs card redraws every tick while it arrives, then only its frame, CARD_REST_FPS times a second.
@@ -16718,8 +16810,9 @@ class Overlay(Gtk.Application):
         if self.card.get_visible() and (card := origin(self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
-        if (stage is None and scene.captions and scene.caption_box and self.details.strip() and self.answer
-                and not self.answer_open and not self._viewer_drawing() and (captions := origin(self.caption_area))):
+        if (stage is None and not self._rail_pinned() and scene.captions and scene.caption_box
+                and self.details.strip() and self.answer and not self.answer_open and not self._viewer_drawing()
+                and (captions := origin(self.caption_area))):
             bx, by, bw, bh = scene.caption_box
             rects.append((captions[0] + bx - 12, captions[1] + by - 8, bw + 24, bh + 40))
         return [tuple(int(round(v)) for v in rect) for rect in rects]
@@ -19332,6 +19425,7 @@ def _check_rail_window():
     gtk = types.SimpleNamespace(**{n: type(n, (Fake,), {}) for n in (
         "Window", "Box", "Label", "Button", "Separator", "ScrolledWindow", "DrawingArea", "Image", "Overlay",
         "ShortcutController")}, Shortcut=Gtk.Shortcut, ShortcutTrigger=Gtk.ShortcutTrigger, CallbackAction=Gtk.CallbackAction,
+        GestureClick=Gtk.GestureClick, EventControllerMotion=Gtk.EventControllerMotion, Overflow=Gtk.Overflow,
         AccessibleState=Gtk.AccessibleState, Orientation=Gtk.Orientation,
         Align=Gtk.Align, PolicyType=Gtk.PolicyType, CssProvider=Gtk.CssProvider,
         StyleContext=types.SimpleNamespace(add_provider_for_display=lambda *_: None),
@@ -19581,7 +19675,7 @@ def _check_answer_while_busy():
             history_back=types.SimpleNamespace(set_sensitive=lambda on: marks.update(back=on)),
             history_next=types.SimpleNamespace(set_sensitive=lambda on: marks.update(next=on)))
         for name in ("_on_loop", "_canvas_cx", "_set_answer", "_open_answer", "_close_answer", "_toggle_answer",
-                     "_show_history", "_stage_panel_message", "_stage_hide", "_input_rects", "_caption_clicked"):
+                     "_show_history", "_stage_panel_message", "_stage_hide", "_input_rects", "_caption_clicked", "_rail_pinned"):
             setattr(ov, name, getattr(Overlay, name).__get__(ov))
         ov.__dict__.update(_on_stage_captions=lambda x, y: False, _should_show=lambda _now: True,
                            _apply_state=lambda: None, _off_screen=lambda: False, _stage_context=lambda: None,
@@ -19689,6 +19783,11 @@ def _check_answer_while_busy():
     ov.scene.captions, ov.scene.caption_box = True, (0, 0, 100, 20)
     ov._caption_clicked()
     assert not ov._stage_panel and len(ov._input_rects()) == 1, ov._input_rects()
+    # The Panel owns its caption. No invisible desktop caption can intercept a click on the feed.
+    ov.answer = "Previous answer."
+    assert len(ov._input_rects()) == 2
+    ov.rail_open, ov._rail_connector = True, "DP-1"
+    assert len(ov._input_rects()) == 1
     # The box at the panel's foot: Enter sends and clears it, Shift+Enter is the text view's own new line, and
     # whitespace sends nothing. The panel opens with no answer too; it takes the keyboard on demand, never in the game,
     # and closing gives it back.
