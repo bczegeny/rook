@@ -3124,6 +3124,7 @@ def _rail_css():
     return """
     window.rook-rail, .rail { background: #0f1012; color: #f2efe8; }
     .rail { border-left: 1px solid #35312b; }
+    .rail.left { border-left: none; border-right: 1px solid #35312b; }
     .rail label, .rail button, .rail textview { font-family: "Adwaita Sans", sans-serif; }
     .rail button { background: none; border: none; box-shadow: none; min-width: 0; min-height: 0;
                    padding: 0; border-radius: 9px; color: #aca9a2;
@@ -12629,10 +12630,48 @@ def _rail_width(want, mon_w):
     return min(width, int(mon_w * RAIL_SHARE)) if mon_w else width
 
 
-def _rail_left(mon_w, rail_w, win_w=WIDTH):
-    """Rook's left margin while docked: the presence at the centre of a rail rail_w wide on the right of mon_w.
-    ponytail: assumes no other exclusive bar on the right edge; read hyprctl layers if one ever sits there."""
-    return round(mon_w - rail_w / 2 - win_w / 2)
+def _rail_left(mon_w, rail_w, win_w=WIDTH, side="right"):
+    """The overlay's margin starts inside the space left free by the Panel."""
+    return round((mon_w if side == "right" else 0) - (rail_w + win_w) / 2)
+
+
+def _rail_edge(win, side):
+    LayerShell.set_anchor(win, LayerShell.Edge.RIGHT, side == "right")
+    LayerShell.set_anchor(win, LayerShell.Edge.LEFT, side == "left")
+
+
+def _snap_edge(point, geo, armed):
+    """Use the pointer before the loop clamps to the monitor. A wider exit band prevents flicker."""
+    x, y = point["x"] - geo.x, point["y"] - geo.y
+    if 0 <= y < geo.height and 0 <= x < geo.width:
+        if x < (48 if armed == "left" else 32):
+            return "left"
+        if geo.width - x <= (48 if armed == "right" else 32):
+            return "right"
+    return None
+
+
+def _snap_paint(_area, cr, w, h, side):
+    """Trace the footprint without taking any space from the desktop until release."""
+    if side == "right":
+        cr.translate(w, 0)
+        cr.scale(-1, 1)
+    _rounded_rect(cr, 6.5, 6.5, w - 13, h - 13, 17)
+    fill = cairo.LinearGradient(0, 0, w, 0)
+    fill.add_color_stop_rgba(0, 0.10, 0.09, 0.07, 0.46)
+    fill.add_color_stop_rgba(1, 0.88, 0.69, 0.35, 0.16)
+    cr.set_source(fill)
+    cr.fill_preserve()
+    cr.set_source_rgba(1, 0.89, 0.64, 0.75)
+    cr.set_line_width(1)
+    cr.stroke()
+    for width, alpha in ((19, 0.06), (9, 0.16), (3, 1.0)):
+        cr.set_source_rgba(1, 0.91, 0.71, alpha)
+        cr.set_line_width(width)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.move_to(w - 7, h / 2 - 32)
+        cr.line_to(w - 7, h / 2 + 32)
+        cr.stroke()
 
 
 def _rail_path(start, end, p):
@@ -12950,6 +12989,7 @@ class Overlay(Gtk.Application):
         loop_drag.connect("drag-begin", self._carry_begin)
         loop_drag.connect("drag-update", self._carry_update)
         loop_drag.connect("drag-end", self._carry_end)
+        loop_drag.connect("cancel", self._carry_cancel)
         self.area.add_controller(loop_drag)
         # Shift+right-click on the resting loop arms or disarms the video-recording debug replay (rook.py).
         replay_click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
@@ -13137,6 +13177,9 @@ class Overlay(Gtk.Application):
             GLib.idle_add(self._surface_up, why)  # After a failure, each placement tries the surface again.
 
     # ---- the rail ----
+    rail_side = "right"
+    _snap_side = _snap_win = None
+
     def _rail_pinned(self):
         """The rail monitor's connector name while Rook is docked there (not in a game or on a companion screen)."""
         if (getattr(self, "rail_open", False) and not getattr(self, "in_game", False)
@@ -13172,7 +13215,8 @@ class Overlay(Gtk.Application):
                         scene.refont()
         if (card := getattr(self, "card", None)) is not None:
             shift = max(0, round(CARD_W / 2 - self.rail_width / 2 + 12)) if docked else 0
-            card.set_margin_end(12 + 2 * shift)
+            card.set_margin_start(12 + 2 * shift if self.rail_side == "left" else 12)
+            card.set_margin_end(12 + 2 * shift if self.rail_side == "right" else 12)
         half = self.rail_width / 2.0 if docked else None
         for scene in (getattr(self, "scene", None), getattr(self, "_rail_live", None)):
             if scene is not None:
@@ -13189,15 +13233,19 @@ class Overlay(Gtk.Application):
         monitor = self._rail_live_monitor()
         if monitor is None:
             return None
-        return (monitor, _rail_left(monitor.get_geometry().width, self.rail_width), RAIL_TOP, RAIL_LIFT,
+        return (monitor, _rail_left(monitor.get_geometry().width, self.rail_width, side=self.rail_side), RAIL_TOP, RAIL_LIFT,
                 RAIL_LIFT + ORB // 2)
 
-    def _open_rail(self, width=None):
+    def _open_rail(self, width=None, side=None):
         """Open the rail on Rook's monitor, width px wide (see _rail_width), and glide Rook into its top. False when
         Hyprland lists no monitor for it."""
         monitor = self.monitor or _placement(self.win.get_display())[0]
         if monitor is None:
             return False
+        self._snap_preview(None)
+        was_left = self.rail_width if self.rail_open and self.rail_side == "left" else 0
+        if side in ("left", "right"):
+            self.rail_side = side
         self.rail_width, self._rail_monitor = _rail_width(width, monitor.get_geometry().width), monitor
         self._rail_connector = monitor.get_connector()
         self._rail_cancel_remap()
@@ -13208,6 +13256,8 @@ class Overlay(Gtk.Application):
             self.rail_win.set_visible(False)
             LayerShell.set_monitor(self.rail_win, monitor)
             self._rail_on = monitor
+        _rail_edge(self.rail_win, self.rail_side)
+        (self.rail_body.add_css_class if self.rail_side == "left" else self.rail_body.remove_css_class)("left")
         self._rail_size()
         if not self.rail_win.get_visible():
             self.rail_win.set_opacity(0.0)  # It unfolds as Rook's stream arrives (see _rail_fade).
@@ -13227,6 +13277,9 @@ class Overlay(Gtk.Application):
         self._rail_status_line()
         if not self._rail_timer:
             self._rail_timer = GLib.timeout_add_seconds(1, self._rail_tick)
+        # A left reservation shifts the margin origin. Keep the first glide frame on the drag pixel.
+        if self.left is not None and self._rail_pinned():
+            self.left += was_left - (self.rail_width if self.rail_side == "left" else 0)
         self._rail_move(self._rail_spot(monitor, self.companion_stage is not None or self.in_game), RAIL_IN)
         return True
 
@@ -13237,6 +13290,8 @@ class Overlay(Gtk.Application):
         self._rail_preview("live")
         self._rail_cancel_remap()
         self._rail_chat(False)
+        if self.rail_side == "left" and self.left is not None and self._rail_pinned():
+            self.left += self.rail_width
         self.rail_open, self._rail_monitor, self._rail_connector = False, None, None
         if getattr(self, "_rail_prs", None) is not None:
             self._rail_prs.stop()  # No polling while the Panel is closed.
@@ -13967,7 +14022,7 @@ class Overlay(Gtk.Application):
         LayerShell.set_namespace(win, "rook-rail")
         LayerShell.set_layer(win, LayerShell.Layer.TOP)
         LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
-        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.RIGHT):
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM):
             LayerShell.set_anchor(win, edge, True)
         css = Gtk.CssProvider()
         css.load_from_string(_rail_css())
@@ -14030,7 +14085,7 @@ class Overlay(Gtk.Application):
             action = "close" if self.rail_open else "open"
         no_monitor = {"ok": False, "error": "Hyprland lists no monitor to put the panel on."}
         if action == "open":
-            if not self._open_rail(msg.get("width")):
+            if not self._open_rail(msg.get("width"), msg.get("side")):
                 return no_monitor
         elif action == "close":
             self._close_rail()
@@ -16448,6 +16503,43 @@ class Overlay(Gtk.Application):
         base_left = round(self.left + cx - WIDTH / 2.0) if self.left is not None else self.left
         return (base_left, self.top) != self.home_xy
 
+    def _snap_target(self, point):
+        if (not point or self.rail_open or self.in_game or self.companion_stage is not None or self._rail_glide
+                or self.monitor is None or not self.monitor.is_valid()):
+            return None
+        return _snap_edge(point, self.monitor.get_geometry(), self._snap_side)
+
+    def _snap_preview(self, side):
+        if side == self._snap_side:
+            return
+        if self._snap_win is not None:
+            self._snap_win.destroy()
+            self._snap_win = None
+        self._snap_side = side
+        if not side:
+            return
+        win = self._snap_win = Gtk.Window(application=self, css_classes=["rook"])
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "rook-snap")
+        LayerShell.set_monitor(win, self.monitor)
+        LayerShell.set_layer(win, LayerShell.Layer.TOP)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+        LayerShell.set_anchor(win, LayerShell.Edge.TOP, True)
+        LayerShell.set_anchor(win, LayerShell.Edge.BOTTOM, True)
+        _rail_edge(win, side)
+        win.set_default_size(_rail_width(self.rail_width, self.monitor.get_geometry().width), 0)
+        win.connect("map", lambda window: window.get_surface().set_input_region(cairo.Region()))
+        area = Gtk.DrawingArea()
+        area.set_draw_func(_snap_paint, side)
+        win.set_child(area)
+        win.set_visible(True)
+
+    def _carry_cancel(self, *_):
+        self._snap_preview(None)
+        if self.carry is not None and self.carry[3]:
+            self.return_at = time.monotonic()
+        self.carry = None
+
     def _carry_begin(self, _gesture, x, y):
         fl = self.scene.flights
         at = self._flights_at(x, y) if fl is not None and fl.boxes else None
@@ -16478,6 +16570,8 @@ class Overlay(Gtk.Application):
         if self.left is None or getattr(self, "companion_stage", None) is not None:
             return  # The companion stage stays where its monitor has it.
         now = _hypr_socket("j/cursorpos") if start else None
+        if start:
+            self._snap_preview(self._snap_target(now))
         if now:
             x, y = x0 + now["x"] - start["x"], y0 + now["y"] - start["y"]
         else:
@@ -16501,6 +16595,12 @@ class Overlay(Gtk.Application):
             return
         _, _, (x, y), moving = self.carry
         self.carry = None
+        if moving and getattr(self, "_snap_side", None):
+            side = self._snap_side
+            release = self._snap_target(_hypr_socket("j/cursorpos"))
+            self._snap_preview(None)
+            if release == side and self._open_rail(self.rail_width, side):
+                return
         if not moving:
             if self.replay_on and self._on_loop(x, y):
                 # Rook reads Shift from the keyboard, as in _replay_clicked, and answers a plain click with the toggle.
@@ -17012,7 +17112,9 @@ class Overlay(Gtk.Application):
             pres_x = cur_left + old_cx
             bx, bw = (self.bounds[0], self.bounds[2]) if self.bounds is not None else (0, int(self.scene.monitor_width or 2000))
             if getattr(self, "rail_open", False) and (rmon := self._rail_live_monitor()) is not None:
-                bw = rmon.get_geometry().width - bx  # Docked: the fan may reach over the rail, not past the edge.
+                bw = rmon.get_geometry().width - bx  # The fan may reach over the Panel on either side.
+                if self.rail_side == "left":
+                    bx -= self.rail_width
             if win_w == WIDTH:
                 new_left = int(round(pres_x - WIDTH / 2.0))
                 new_cx = None
@@ -19202,6 +19304,13 @@ def _check_rail():
     assert _rail_left(5120, 360) + WIDTH / 2 == 5120 - 360 / 2  # The presence sits at the rail's centre.
     # The glide: from the desktop's centre into the rail and back on a shallow arc, arriving exactly. The stream's push
     # starts and ends at nothing, trails the window on the way and whips ahead as it lands, and never passes RAIL_PUSH.
+    geo = types.SimpleNamespace(x=-1920, y=140, width=1920, height=1080)
+    for side, x, sign in (("left", -1920, 1), ("right", -1, -1)):
+        assert _snap_edge(dict(x=x, y=200), geo, None) == side
+        assert _snap_edge(dict(x=x + sign * 38, y=200), geo, side) == side
+        assert _snap_edge(dict(x=x + sign * 49, y=200), geo, side) is None
+        assert _snap_edge(dict(x=x - sign, y=200), geo, side) is None
+        assert _snap_edge(dict(x=x, y=139), geo, side) is None
     home, docked = (5120 // 2 - WIDTH // 2, 0), (_rail_left(5120, 360), RAIL_TOP)
     xs = [_rail_glide_at(home, docked, 0.0, k * RAIL_IN / 40, RAIL_IN) for k in range(41)]
     assert xs[0][:2] == (home, False) and xs[-1] == (docked, True, (0.0, 0.0)) and not any(g[1] for g in xs[:-1])
@@ -19345,7 +19454,8 @@ def _check_rail():
             panel_prs.PullRequestPoller = _RailPoller  # A stand-in: no gh, no network, no thread.
             _RailPoller.made.clear()
             card_end = [12]
-            ov.card = types.SimpleNamespace(set_margin_end=lambda v: card_end.__setitem__(0, v))
+            ov.card = types.SimpleNamespace(set_margin_start=lambda v: None,
+                                            set_margin_end=lambda v: card_end.__setitem__(0, v))
             ov.companion_stage, ov._home_was, ov._buffer = None, None, b""
             ov.wow = ov.game_focused = False
             ov.companion_screen = None
@@ -19499,7 +19609,8 @@ def _check_rail():
                 assert not ov.rail_win.shown[0] and opacity[0] == 0.0
                 assert ask({"action": "status"})["open"] is False
                 assert CAPTION_COLUMN is None and card_end[0] == 12 and real.flights.rail_half is None
-                assert ask({"action": "open"})["open"] is True and poller.calls[-1] == "start"
+                assert ask({"action": "open", "side": "left"})["open"] is True and poller.calls[-1] == "start"
+                assert ov._rail_spot(ov.monitor)[1] + WIDTH / 2 + ov.rail_width == ov.rail_width / 2
                 ov._rail_unserve()
                 assert not os.path.exists(path) and poller.calls[-1] == "stop"  # Quitting stops it too.
                 ov._close_rail()  # The desktop's layout back for the checks after this one.
