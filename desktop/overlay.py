@@ -10958,7 +10958,8 @@ class _DustGL:
         self.gl.Uniform1fv(self._u(prog, "heard"), 32, (ctypes.c_float * 32)(*settings["heard"][:32]))
 
     # ---- the main window's grains ----
-    def _upload_springs(self, scene, now):
+    @staticmethod
+    def _spring_seed(scene, now, padded=False):
         """The grains the main window draws (scene.idx) onto the chip, where their springs left them in Python: their
         state, and their rows for drawing. Times count from an epoch near now, for the chip's single precision."""
         tau, state, rows, sparks = 2 * math.pi, [], [], False
@@ -10972,8 +10973,14 @@ class _DustGL:
             zi = scene.z[i] if i < n_z else 0.0
             rows += (scene.x[i], scene.y[i], scene.depth[i] * (1.0 if i % rest_every == 0 else scene.extra), zi,
                      scene.vx[i], scene.vy[i], 0.0, scene.base[i], scene.size[i], scene.tone[i], scene.blue_rank[i])
+            if padded:
+                rows.append(0.0)
             if scene.base[i] > 0.85:
                 sparks = True
+        return state, rows, sparks
+
+    def _upload_springs(self, scene, now):
+        state, rows, sparks = self._spring_seed(scene, now)
         self._upload(self.spring_buf, state)
         self._upload(self.main_rows, rows)
         self.springs_owned, self.spring_idx, self.spring_epoch, self.spring_fence = True, scene.idx, now, None
@@ -11971,6 +11978,190 @@ class _DustGL:
         builder.set_sync(sync)
         # GSK lets go of the texture when no frame needs it; the next strips reuse it.
         return builder.build(lambda *_: self.free.append((tex, sync, (w, h))), 1)
+
+
+class _NativeDust(_DustGL):
+    """The live GTK layer owns the scene. Rust runs its springs and paints its particle texture.
+    GL stays available for the viewer edge atlas, custom packs and a failed native frame.
+    Build scripts/particles with cargo build --locked --release --lib. Install librook_particles.so
+    at the versioned path below to opt in. Put use-gl beside it to revert on overlay reload."""
+
+    @classmethod
+    def create(cls, display):
+        path = desk.data_dir() / "rook/native/librook_particles_v1.so"
+        if (PARTICLE_VARIANT != "C" or os.environ.get("ROOK_PARTICLES") == "gl"
+                or not path.is_file() or path.with_name("use-gl").exists()):
+            return _DustGL(display)
+        try:
+            return cls(display, path)
+        except Exception as error:
+            print(f"Rust particle setup failed, using GL: {error}", file=sys.stderr, flush=True)
+            return _DustGL(display)
+
+    def __init__(self, display, path, context=None):
+        super().__init__(display, context)
+        self.frame = ctypes.CDLL(os.fspath(path)).rook_frame_v1
+        self.frame.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        self.frame.restype = ctypes.c_bool
+        self.native_rows = self.art_key = None
+        self.sample_mode = None
+
+    def sample(self, clock, mode):
+        """Sample only snapshots we painted. Allow the Panel glide and pipeline warmup to finish."""
+        if self.sample_mode != mode:
+            self.sample_mode = mode
+            self.sample_times, self.sample_ids, self.presented = [], [], []
+        if clock is None or len(self.sample_times) >= 230:
+            return
+        counter = clock.get_frame_counter()
+        if self.sample_ids and counter == self.sample_ids[-1]:
+            return
+        self.sample_times.append(time.monotonic())
+        self.sample_ids.append(counter)
+        if len(self.sample_times) <= 50:
+            return
+        timing = clock.get_timings(self.sample_ids[-7])
+        if timing and timing.get_complete() and timing.get_presentation_time() > 0:
+            self.presented.append(timing.get_presentation_time() / 1e6)
+        if len(self.sample_times) == 230:
+            def rate(times):
+                if len(times) < 2 or times[-1] <= times[0]:
+                    return "unavailable"
+                gaps = sorted(b - a for a, b in zip(times, times[1:]))
+                return f"{len(gaps) / sum(gaps):.2f} fps, p95 {1000 * gaps[int(.95 * len(gaps))]:.2f} ms"
+
+            print(f"Rook native {mode}: submitted {rate(self.sample_times[-180:])}, "
+                  f"presented {rate(self.presented)} ({len(self.presented)}/180 timestamps)",
+                  file=sys.stderr, flush=True)
+
+    def _publish(self, scene, release=False):
+        # The first two position and velocity components live in separate vec4s in WGSL.
+        rows, idx = self.native_rows, self.spring_idx
+        n = min(len(scene.x), len(idx))
+        for dest, column in ((scene.x, 0), (scene.y, 1), (scene.vx, 4), (scene.vy, 5)):
+            dest[:n] = rows[column:n * 12:12].tolist()
+        if release:
+            scene.depth[:n] = rows[2:n * 12:12].tolist()
+            self.springs_owned = False
+            self.native_rows = self.spring_scene = None
+
+    def _native_frame(self, scene, width=0, height=0, centre=(0, 0), scale=1.0):
+        # 40 floats (see live.rs and motion.wgsl), followed by optional seeds, steps and live layers.
+        reset = not self.springs_owned or self.spring_scene is not scene or self.native_rows is None
+        idx = scene.idx if reset else self.spring_idx
+        n = len(idx)
+        if not n or idx[0] != 0 or idx[-1] != n - 1:
+            raise ValueError("a sparse swarm needs the GL path")
+        packet = []
+
+        def floats(values):
+            packet.append(struct.pack(f"{len(values)}f", *values))
+
+        if reset:
+            self.spring_epoch = scene.spring_steps[0][0] if scene.spring_steps else scene.last
+            state, rows, _ = self._spring_seed(scene, self.spring_epoch, padded=True)
+            floats(state)
+            floats(rows)
+        epoch = self.spring_epoch
+        for (now, dt, steps, pace, cohesion, jitter, extra, kicks, targets, old, start, dscale, unloose,
+             push, glow_tau, fly) in scene.spring_steps:
+            floats((now - epoch, dt, steps, pace, cohesion, jitter, extra, len(kicks), start - epoch,
+                    dscale, bool(old), unloose, *push, glow_tau, fly, n, _rest_every(), SWITCH_SCATTER / 0.49, 0))
+            floats(targets)
+            if old:
+                floats(old)
+            if kicks:
+                floats([v for i, x, y, until in kicks for v in (i, x, y, until - epoch)])
+        light = PALETTE["operator"] != cairo.OPERATOR_ADD
+        cx, cy = centre
+        layers = scene.dispatch_gl_rows(scene.last) if width else ()
+        strands = devs_pack.eval_helix_strands(scene, scene.last) if width else ()
+        if layers:
+            floats(layers)
+        if strands:
+            floats([v for strand in strands for point in strand for v in point] + [1.0])
+        diagram = scene.filament_frame(scene.last) if width and scene.render is not None else None
+        lines = ()
+        tw = th = 0
+        if diagram:
+            con, t, dy = diagram
+            art = None
+            if self.art_key is None or self.art_key[0] is not con.elements or self.art_key[1] != scale:
+                art, tw, th = filament.art(con.elements, con.plan["size"], scale)
+                self.art_key = con.elements, scale, tw, th
+            _, _, tw, th = self.art_key
+            hot = filament.LIGHT[filament.HOT] if light else filament.HOT
+            lines = (width, height, 0, 0, round(cx * scale) - tw // 2, round((cy + dy) * scale) - th // 2,
+                     tw, th, *hot, 1, *con.lines(t, scene.last, light))
+            floats(lines)
+            if art:
+                packet.append(art)
+        else:
+            self.art_key = None
+        header = struct.pack("40f", width, height, scale, scene.last % _TIME_WRAP,
+                             scene.intensity, scene.share, PALETTE["size"], scene.size_k,
+                             n + len(layers) // 11, 0, 0, 0, cx * scale, cy * scale, 0, n,
+                             0, 0, 0, 0, light, 0, 0, scene.err, reset, len(scene.spring_steps),
+                             bool(strands), len(lines), tw, th, *([0] * 10))
+        data = b"".join([header, *packet])
+        stride = (width * 4 + 255) & ~255
+        pixels = stride * height
+        size = pixels + n * 48
+        if getattr(self, "_output_size", None) != size:
+            self._output = ctypes.create_string_buffer(size)
+            self._output_size = size
+        if not self.frame(data, len(data), self._output, size):
+            raise RuntimeError("the GPU rejected a native frame")
+        self.native_rows = array("f", self._output[pixels:])
+        self.springs_owned, self.spring_scene, self.spring_idx = True, scene, idx
+        scene.spring_steps.clear()
+        if scene.grains_read:
+            self._publish(scene)
+        if width:
+            return Gdk.MemoryTexture.new(width, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+                                         GLib.Bytes.new(self._output[:pixels]), stride)
+
+    def _fallback(self, scene, error):
+        print(f"Rust particle frame failed, using GL: {error}", file=sys.stderr, flush=True)
+        self.frame = None
+        if self.native_rows is not None and self.spring_scene is scene:
+            self._publish(scene, release=True)
+
+    def read_springs(self, scene):
+        if self.native_rows is not None and self.spring_scene is scene:
+            if scene.spring_steps:
+                try:
+                    self._native_frame(scene)
+                except Exception as error:
+                    self._fallback(scene, error)
+                    if scene.spring_steps:
+                        super().catch_up(scene)
+                        super().read_springs(scene)
+                    return
+            self._publish(scene, release=True)
+        else:
+            super().read_springs(scene)
+
+    def catch_up(self, scene):
+        if self.native_rows is not None and self.springs_owned and self.spring_scene is scene:
+            try:
+                self._native_frame(scene)
+                return
+            except Exception as error:
+                self._fallback(scene, error)
+        super().catch_up(scene)
+
+    def draw_main(self, scene, w, h, centre, scale, under, window=False):
+        if self.frame and scene.pack_name == pack_player.DEFAULT_PACK and under is None and not window:
+            if self.springs_owned and self.native_rows is None:
+                super().read_springs(scene)
+            try:
+                return self._native_frame(scene, math.ceil(w * scale), math.ceil(h * scale), centre, scale)
+            except Exception as error:
+                self._fallback(scene, error)
+        elif self.native_rows is not None and self.spring_scene is scene:
+            self.read_springs(scene)
+        return super().draw_main(scene, w, h, centre, scale, under, window)
 
 
 class _WlMessage(ctypes.Structure):
@@ -14698,7 +14889,7 @@ class Overlay(Gtk.Application):
             return None
         if self._dust_gl is None:
             try:
-                self._dust_gl = _DustGL(self.viewer.get_display())
+                self._dust_gl = _NativeDust.create(self.viewer.get_display())
             except Exception as error:  # No GL, or a driver error: Cairo draws from here on.
                 print(f"the viewer's GL frame failed, so Cairo draws it: {error}", file=sys.stderr, flush=True)
                 self._dust_gl = False
@@ -14742,6 +14933,8 @@ class Overlay(Gtk.Application):
             scene.springs_on_gpu = scene.spring_gl = False
             scene.spring_steps.clear()
             return False
+        if isinstance(self._dust_gl, _NativeDust) and self._dust_gl.native_rows is not None:
+            self._dust_gl.sample(self.area.get_frame_clock(), "Panel" if self._rail_pinned() else "Overlay")
         snap.append_texture(texture, Graphene.Rect().init(0, 0, texture.get_width() / scale,
                                                            texture.get_height() / scale))
         try:
@@ -14883,7 +15076,7 @@ class Overlay(Gtk.Application):
         scene = self._vs()
         try:
             if self._dust_gl is None:
-                self._dust_gl = _DustGL(self.viewer.get_display())
+                self._dust_gl = _NativeDust.create(self.viewer.get_display())
             parts = self._dust_gl.draw(scene, rects, scene.moved_at, centre, self._view_scale(), clips=clips)
         except Exception as error:  # No GL, or a driver error: Cairo draws the frame from here on.
             print(f"the viewer's GL frame failed, so Cairo draws it: {error}", file=sys.stderr, flush=True)

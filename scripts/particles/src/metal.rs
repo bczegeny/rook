@@ -1,8 +1,13 @@
-//! Validate both shader modules and translate all entry points on non-Apple build hosts.
+//! Validate the shader modules and translate all entry points on non-Apple build hosts.
 use naga::{back::msl, front::wgsl, valid};
 
 pub fn translate() {
-    for source in [crate::gpu::SHADER, include_str!("diagram.wgsl")] {
+    for source in [
+        crate::gpu::SHADER,
+        include_str!("diagram.wgsl"),
+        include_str!("live_spring.wgsl"),
+        include_str!("live_filament.wgsl"),
+    ] {
         let module =
             wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         let info =

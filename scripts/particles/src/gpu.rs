@@ -2,19 +2,11 @@ use bytemuck::cast_slice;
 use rook_particles::Timeline;
 use wgpu::{util::DeviceExt, *};
 
+pub use crate::raster::*;
 use crate::{
     diagram,
     presence::{MAX_GRAINS, Presence, voiced},
 };
-pub const SHADER: &str = concat!(
-    include_str!("motion.wgsl"),
-    include_str!("bang.wgsl"),
-    include_str!("strand.wgsl"),
-    include_str!("dust.wgsl"),
-    include_str!("glow.wgsl")
-);
-const HDR: TextureFormat = TextureFormat::Rgba16Float;
-pub const OUTPUT: TextureFormat = TextureFormat::Bgra8Unorm;
 const LOOP: u32 = 640;
 // A send lasts 45 ticks. A new click can arrive on every tick.
 const SENDS: usize = 45;
@@ -35,77 +27,11 @@ pub struct Engine {
     goals: Buffer,
     braid: Buffer,
     arrival: (ComputePipeline, BindGroup),
-    ribbons: [Pass; 2],
-    paper: Pass,
+    raster: Raster,
     layer: diagram::Layer,
     compute: ComputePipeline,
     input: BindGroup,
-    dust: Pass,
     labels: Pass,
-    glow: [RenderPipeline; 4],
-    sampler: Sampler,
-    crop: Option<Crop>,
-}
-
-struct Pass(RenderPipeline, BindGroup);
-struct Crop {
-    width: u32,
-    height: u32,
-    views: [TextureView; 4],
-    bindings: [BindGroup; 4],
-}
-
-fn bindings(
-    device: &Device,
-    layout: BindGroupLayout,
-    resources: &[(u32, BindingResource)],
-) -> BindGroup {
-    let entries = resources
-        .iter()
-        .map(|(binding, r)| BindGroupEntry {
-            binding: *binding,
-            resource: r.clone(),
-        })
-        .collect::<Vec<_>>();
-    device.create_bind_group(&BindGroupDescriptor {
-        label: None,
-        layout: &layout,
-        entries: &entries,
-    })
-}
-
-pub fn texture(
-    device: &Device,
-    w: u32,
-    h: u32,
-    format: TextureFormat,
-    usage: TextureUsages,
-) -> Texture {
-    device.create_texture(&TextureDescriptor {
-        label: None,
-        size: Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        texture_binding_view_dimension: None,
-        format,
-        usage,
-        view_formats: &[],
-    })
-}
-
-pub fn instance() -> Instance {
-    let mut desc = InstanceDescriptor::new_without_display_handle();
-    desc.backends = if cfg!(target_os = "macos") {
-        Backends::METAL
-    } else {
-        Backends::VULKAN
-    };
-    Instance::new(desc)
 }
 
 impl Engine {
@@ -251,90 +177,8 @@ impl Engine {
                 (11, braid.as_entire_binding()),
             ],
         );
-        let pipeline = |vert, frag, format, blend| {
-            device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some(frag),
-                layout: None,
-                vertex: VertexState {
-                    module: &module,
-                    entry_point: Some(vert),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                primitive: PrimitiveState {
-                    topology: PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(FragmentState {
-                    module: &module,
-                    entry_point: Some(frag),
-                    compilation_options: Default::default(),
-                    targets: &[Some(ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let add = BlendComponent {
-            src_factor: BlendFactor::One,
-            dst_factor: BlendFactor::One,
-            operation: BlendOperation::Add,
-        };
-        let dust = pipeline(
-            "dust",
-            "grain",
-            HDR,
-            Some(BlendState {
-                color: add,
-                alpha: add,
-            }),
-        );
-        let dust_group = bindings(
-            &device,
-            dust.get_bind_group_layout(0),
-            &[
-                (0, uniforms.as_entire_binding()),
-                (4, rows.as_entire_binding()),
-            ],
-        );
-        let over = Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-        let ink_pipeline = pipeline("paper", "ink", OUTPUT, over);
-        let ink_group = bindings(
-            &device,
-            ink_pipeline.get_bind_group_layout(0),
-            &[
-                (0, uniforms.as_entire_binding()),
-                (4, rows.as_entire_binding()),
-            ],
-        );
-        let ribbons = [
-            (
-                HDR,
-                Some(BlendState {
-                    color: add,
-                    alpha: add,
-                }),
-            ),
-            (OUTPUT, over),
-        ]
-        .map(|(format, blend)| {
-            let line = pipeline("strand", "ribbon", format, blend);
-            let group = bindings(
-                &device,
-                line.get_bind_group_layout(0),
-                &[
-                    (0, uniforms.as_entire_binding()),
-                    (10, braid.as_entire_binding()),
-                ],
-            );
-            Pass(line, group)
-        });
+        let pipeline = |v, f, fmt, blend| pipeline(&device, &module, v, f, fmt, blend);
+        let raster = Raster::new(&device, &module, &uniforms, &rows, &braid);
         let labels = pipeline(
             "lettering",
             "label",
@@ -355,13 +199,6 @@ impl Engine {
                 (8, ink.as_entire_binding()),
             ],
         );
-        let down = pipeline("screen", "down", HDR, None);
-        let glow = [
-            down.clone(),
-            down,
-            pipeline("screen", "up", HDR, None),
-            pipeline("screen", "resolve", OUTPUT, over),
-        ];
         Self {
             device,
             queue,
@@ -376,63 +213,13 @@ impl Engine {
             layer,
             goals,
             braid,
-            ribbons,
+            raster,
             arrival: (arrive, arrival_group),
-            paper: Pass(ink_pipeline, ink_group),
             filming: false,
             compute,
             input,
-            dust: Pass(dust, dust_group),
             labels: Pass(labels, label_group),
-            glow,
-            sampler,
-            crop: None,
         }
-    }
-
-    fn resize(&mut self, width: u32, height: u32) {
-        if self
-            .crop
-            .as_ref()
-            .is_some_and(|c| (c.width, c.height) == (width, height))
-        {
-            return;
-        }
-        let views = [1, 2, 4, 2].map(|d| {
-            texture(
-                &self.device,
-                width / d,
-                height / d,
-                HDR,
-                TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-            )
-            .create_view(&Default::default())
-        });
-        let bindings = std::array::from_fn(|i| {
-            let mut resources = vec![
-                (5, BindingResource::TextureView(&views[[0, 1, 2, 0][i]])),
-                (6, BindingResource::Sampler(&self.sampler)),
-            ];
-            if i < 2 {
-                resources.push((0, self.uniforms.as_entire_binding()));
-            } else {
-                resources.push((
-                    7,
-                    BindingResource::TextureView(&views[if i == 2 { 1 } else { 3 }]),
-                ));
-            }
-            bindings(
-                &self.device,
-                self.glow[i].get_bind_group_layout(0),
-                &resources,
-            )
-        });
-        self.crop = Some(Crop {
-            width,
-            height,
-            views,
-            bindings,
-        });
     }
 
     pub fn event(&mut self, command: &str) {
@@ -564,8 +351,8 @@ impl Engine {
         } else {
             (align(192.), align(112.), 56.)
         };
-        self.resize(width, height);
-        let c = self.crop.as_ref().unwrap();
+        self.raster.resize(width, height);
+        let c = self.raster.crop.as_ref().unwrap();
         let elapsed = self.time.tick as f64 / 60.;
         self.throws
             .retain(|&(_, tick)| self.time.tick - tick < 255 && busy);
@@ -732,17 +519,21 @@ impl Engine {
             }
             if i == 0 || p.light {
                 if p.light {
-                    pass.set_pipeline(&self.paper.0);
-                    pass.set_bind_group(0, &self.paper.1, &[]);
+                    pass.set_pipeline(&self.raster.paper.0);
+                    pass.set_bind_group(0, &self.raster.paper.1, &[]);
                     pass.draw(0..4, 0..count);
                 }
                 if !p.strands.is_empty() {
-                    let Pass(pipe, group) = &self.ribbons[p.light as usize];
+                    let Pass(pipe, group) = &self.raster.ribbons[p.light as usize];
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, group, &[]);
                     pass.draw(0..128, 0..2);
                 }
-                let Pass(pipe, group) = if p.light { &self.paper } else { &self.dust };
+                let Pass(pipe, group) = if p.light {
+                    &self.raster.paper
+                } else {
+                    &self.raster.dust
+                };
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(
@@ -754,7 +545,7 @@ impl Engine {
                     },
                 );
             } else {
-                pass.set_pipeline(&self.glow[i - 1]);
+                pass.set_pipeline(&self.raster.glow[i - 1]);
                 pass.set_bind_group(0, &c.bindings[i - 1], &[]);
                 pass.draw(0..4, 0..1);
             }

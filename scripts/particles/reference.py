@@ -19,7 +19,7 @@ import gi
 import gi.repository
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "desktop"))
+sys.path.insert(0, str(HERE.parent.parent / "desktop"))
 # The offscreen camera never creates a layer surface.
 require = gi.require_version
 try:

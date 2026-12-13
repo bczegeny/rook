@@ -9,6 +9,7 @@ mod gpu;
 #[cfg(feature = "naga")]
 mod metal;
 mod presence;
+mod raster;
 mod sketch;
 mod thinking;
 mod voice;

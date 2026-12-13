@@ -178,7 +178,7 @@ fn dust_globe(uv: vec2f, world: vec4f, power_in: f32, light: bool) -> vec4f {
 fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> DustOut {
     let count = u32(frame.scene.x);
     let slot = instance % count;
-    let gid = select(slot, slot - 640u, slot >= u32(frame.origin.w));
+    let gid = select(slot, slot - u32(frame.origin.w), slot >= u32(frame.origin.w));
     let spark = instance >= count;
     let g = particles[slot];
     let a0 = g.a0;  // x, y, depth_bright, z_norm
@@ -288,7 +288,7 @@ fn grain(v: DustOut) -> @location(0) vec4f {
 fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> PaperOut {
     let count = u32(frame.scene.x);
     let slot = instance % count;
-    let gid = select(slot, slot - 640u, slot >= u32(frame.origin.w));
+    let gid = select(slot, slot - u32(frame.origin.w), slot >= u32(frame.origin.w));
     let shadow = instance < count;
     let g = particles[slot];
     let a0 = g.a0;  // x, y, depth_bright, z_norm
