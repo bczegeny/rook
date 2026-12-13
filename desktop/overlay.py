@@ -3122,61 +3122,102 @@ def _rail_css():
     """GTK styles for the right-edge Panel. Keep the same dark stage behind the transparent swarm."""
     tones = "\n".join(f".rail-dot.{name} {{ color: {colour}; }}" for name, colour in RAIL_TONES.items())
     return """
-    window.rook-rail, .rail { background: #0f1012; color: #f6f4f1; }
-    .rail { border-left: 1px solid #292a30; }
+    window.rook-rail, .rail { background: #0f1012; color: #f2efe8; }
+    .rail { border-left: 1px solid #35312b; }
     .rail label, .rail button, .rail textview { font-family: "Adwaita Sans", sans-serif; }
     .rail button { background: none; border: none; box-shadow: none; min-width: 0; min-height: 0;
-                   padding: 0; border-radius: 9px; color: #adaeb6; }
-    .rail button:hover { background-color: #222328; color: #ffe9b4; }
-    .rail button:active { background-color: #343136; }
-    .rail button:focus-visible { outline: 1px solid #ffe9b4; }
-    .rail button:disabled { color: #63636c; }
-    .rail-hero { background-image: radial-gradient(ellipse at center, #171618, #0f1012 76%); }
-    .rail-status { margin-left: 20px; color: #ffe9b4; font-size: 13px; font-weight: 600; }
-    .rail button.rail-switch { margin: 8px 10px; padding: 7px 10px; font-size: 13px; font-weight: 500; }
-    .rail-feed { padding: 0 10px 14px; border-top: 1px solid #292a30; }
-    .rail-head { color: #f6f4f1; font-size: 15px; font-weight: 650; letter-spacing: -0.15px; }
-    .rail-heading { margin: 14px 10px 5px; min-height: 24px; }
-    .rail-line { background: #292a30; min-height: 1px; margin: 12px 10px 0; }
-    .rail-needs { margin: 4px 6px; padding: 0 5px 6px; border: 1px solid #504230;
-                  border-radius: 14px; background-color: #231f19; }
-    .rail-action { color: #ffe9b4; font-size: 14px; font-weight: 600; }
-    .rail-needs .rail-sub { color: #c4baaa; }
-    .rail .rail-row { padding: 11px 10px; }
+                   padding: 0; border-radius: 9px; color: #aca9a2;
+                   transition: background-color 120ms ease-out, color 120ms ease-out, box-shadow 120ms ease-out; }
+    .rail button:hover { background-color: #222225; color: #ffe9b4; }
+    .rail button:active { background-color: #37302a; }
+    .rail button:focus-visible { outline: 2px solid #ffe9b4; outline-offset: -2px; }
+    .rail button:disabled { color: #676560; }
+    .rail-hero { background-image: radial-gradient(ellipse at 50% 55%, #211c16, #141314 47%, #0f1012 78%); }
+    .rail-status { margin-left: 18px; color: #ffe9b4; font-size: 13px; font-weight: 600; }
+    .rail button.rail-switch { margin: 10px 12px; padding: 6px 8px; font-size: 12.5px; font-weight: 500; }
+    .rail-horizon { background-color: transparent; min-height: 1px; opacity: 0.45; transition: opacity 160ms ease-out;
+                    background-image: linear-gradient(to right, transparent, #866333 26%, #ffdc94, #866333 74%, transparent); }
+    .rail-horizon.needs { opacity: 1; }
+    .rail-feed { padding: 2px 8px 14px; }
+    .rail-head { color: #dec293; font-size: 13px; font-weight: 650; }
+    .rail-heading { margin: 15px 10px 5px; min-height: 24px; }
+    .rail-line { background: #2e2c29; min-height: 1px; margin: 0 2px; }
+    .rail-divide { background: #292826; min-height: 1px; margin: 14px 10px 3px; }
+    .rail-needs { margin: 4px 8px; padding: 8px 4px; border: 1px solid #54432b; border-radius: 13px;
+                  background-image: linear-gradient(115deg, #282116, #191817); box-shadow: 0 3px 8px rgba(0,0,0,0.16); }
+    .rail .rail-needs .rail-row { padding: 5px 9px 6px; }
+    .rail-needs .rail-sub { color: #c9bca5; }
+    .rail button.rail-reply { background-color: rgba(255,217,146,0.16); border: 1px solid rgba(255,217,146,0.45);
+                              color: #ffe9b4; border-radius: 15px; font-weight: 600; }
+    .rail button.rail-reply:hover { background-color: #ffe9b4; color: #312718; }
+    .rail button.rail-reply:active { background-color: #d6ae6b; }
+    .rail .rail-row { padding: 10px; }
     .rail-dot { color: #d9a54f; margin-top: 3px; }
-    .rail-dot.ask { color: #ffe9b4; }
-    .rail-name { color: #f6f4f1; font-size: 14.5px; font-weight: 600; }
-    .rail-answer { color: #dedde1; font-size: 14px; font-weight: 400; min-height: 38px; }
-    .rail-meta, .rail-sub, .rail-quiet { color: #adaeb6; font-size: 12.5px; font-feature-settings: "tnum"; }
+    .rail-name { color: #f2efe8; font-size: 14.5px; font-weight: 600; }
+    .rail-answer { color: #d9d6cf; font-size: 14px; font-weight: 400; min-height: 38px; }
+    .rail-meta, .rail-sub, .rail-quiet { color: #adaaa4; font-size: 12.5px; font-feature-settings: "tnum"; }
     .rail-quiet { margin: 5px 10px 8px; }
-    .rail button.rail-small { padding: 4px 6px; font-size: 13px; }
-    .rail button.rail-action { color: #ffe9b4; }
-    .rail-assets { margin: 5px 6px 0; }
+    .rail-count, .rail-machine, .rail-tag, .rail-ci { padding: 2px 6px; border-radius: 6px; background: #222326;
+                  color: #c2bfb8; font-size: 11.5px; font-weight: 600; font-feature-settings: "tnum"; }
+    .rail-count { border-radius: 10px; }
+    .rail-count.needs { background: #ffe1a1; color: #2b2011; }
+    .rail-needs .rail-count { background: transparent; border: 1px solid #60503a; color: #dbc49e; }
+    .rail button.rail-pending { color: #ffe1a1; font-size: 12.5px; font-weight: 600; padding: 6px 8px; }
+    .rail .rail-ci { padding: 2px 5px; }
+    .rail-ci.fail { background: #34211f; color: #ffa38e; }
+    .rail-ci.run { background: #312819; color: #f2c27d; }
+    .rail-ci.pass { background: #152a24; color: #8bd9b2; }
+    .rail .rail-flight { padding: 9px 6px; }
+    .rail-waiting { background: #211c15; border-radius: 12px; }
+    .rail-waiting .rail-sub, .rail-action { color: #ffe9b4; }
+    .rail-flight:hover .rail-name { color: #ffe9b4; }
+    .rail-indicator { min-width: 6px; min-height: 6px; border-radius: 50%; background-color: #dfb975;
+                      box-shadow: 0 0 0 3px rgba(255,210,123,0.08); }
+    .rail-waiting .rail-indicator { background-color: #ffde98; }
+    @keyframes rail-signal { 0% { box-shadow: 0 0 0 0 rgba(255,210,123,0.55); }
+                             100% { box-shadow: 0 0 0 6px rgba(255,210,123,0); } }
+    .rail-flight:hover .rail-indicator { animation: rail-signal 850ms ease-out; }
+    .rail button.rail-small { min-width: 18px; min-height: 18px; padding: 5px; font-size: 13px; }
+    .rail button.rail-jump { font-size: 18px; font-weight: 500; }
+    .rail button.rail-small.rail-reply { padding: 5px 12px; }
+    .rail button.rail-action { color: #e6c995; font-weight: 600; }
+    .rail-assets { margin: 4px 6px 0; }
     .rail button.rail-asset { padding: 4px; }
-    .rail-asset .rail-name { font-size: 13px; }
-    .rail-asset .rail-meta { font-size: 12px; }
-    .rail-thumb { border-radius: 9px; background-color: #20252e; color: #ffe9b4; }
-    .rail-foot { padding: 10px 14px 14px; border-top: 1px solid #34353b; background: #131418; }
-    .rail-foot button.rail-small { padding: 6px; }
-    .rail-foot button.rail-action { font-size: 14px; font-weight: 600; }
+    .rail-asset .rail-name { font-size: 12.5px; }
+    .rail-thumb { border-radius: 9px; background-color: #202124; color: #ffe9b4; }
+    .rail-frame { border: 1px solid rgba(255,234,193,0.15); border-radius: 9px; transition: border-color 120ms ease-out; }
+    .rail-asset:hover .rail-frame { border-color: #d4b676; }
+    .rail-tag { margin: 4px; color: #ffe9b4; background: rgba(20,17,14,0.9); }
+    .rail-foot { padding: 10px 12px 14px; border-top: 1px solid #39352e; background: #15161a;
+                 box-shadow: 0 -10px 22px -10px rgba(0,0,0,0.55); }
+    .rail-foot button.rail-action { font-size: 13px; padding-left: 6px; }
     .rail button.rail-excerpt { padding: 6px; }
-    .rail-reader { margin: 6px 0 3px; padding: 9px 0; border-top: 1px solid #2c2d33; border-bottom: 1px solid #2c2d33; }
+    .rail-reader { margin: 6px 0 3px; padding: 9px 0; background: #101114; border-radius: 10px; }
     .rail-foot textview, .rail-foot textview text { background: transparent; color: #f6f4f1; font-size: 15px; }
-    .rail-reader textview, .rail-reader textview text { color: #dedde1; font-size: 14px; font-weight: 400; }
+    .rail-reader textview, .rail-reader textview text { color: #d9d6cf; font-size: 14px; font-weight: 400; }
     .rail-foot textview text selection { background-color: #5b4935; color: white; }
-    .rail-compose { background: #1e1f24; margin-top: 9px; padding: 7px 7px 7px 0;
-                    border-radius: 16px; border: 1px solid #42434a; }
-    .rail-compose:focus-within { border-color: #c9a56d; }
+    .rail-compose { background: #1c1d21; margin-top: 9px; padding: 7px 7px 7px 0;
+                    border-radius: 16px; border: 1px solid #404045;
+                    transition: border-color 140ms ease-out, box-shadow 140ms ease-out; }
+    .rail-compose:focus-within { border-color: #d4b676; box-shadow: 0 0 0 3px rgba(244,198,119,0.10); }
     .rail-compose textview { padding: 8px 0; }
     .rail-compose .rail-meta { font-size: 15px; }
     .rail-compose flowboxchild { padding: 0; }
     .rail-foot .term { color: #ffe9b4; padding: 4px; }
-    .rail button.rail-send { min-height: 36px; min-width: 36px; background: #ffe9b4; color: #312718; border-radius: 11px; }
-    .rail button.rail-send:hover { background: #fff3d7; }
-    .rail button.rail-send:active { background: #d9b375; }
+    .rail button.rail-send { min-height: 36px; min-width: 36px; background: #303136; color: #a8a59d; border-radius: 11px; }
+    .rail button.rail-send:not(:disabled) { background: #ffe9b4; color: #312718; }
+    .rail button.rail-send:not(:disabled):hover { background: #fff3d7; }
+    .rail button.rail-send:not(:disabled):active { background: #d9b375; }
     .rail scrollbar { background: transparent; border: none; }
     .rail scrollbar slider { background-color: #67646a; min-width: 3px; border-radius: 2px; }
     .rail undershoot, .rail overshoot { background: none; }
+    .rail-feed-scroll > undershoot.top { background: linear-gradient(to bottom, #0f1012, transparent 14px); }
+    .rail-feed-scroll > undershoot.bottom { background: linear-gradient(to top, #0f1012, transparent 14px); }
+    .rail-reader undershoot.top { background: linear-gradient(to bottom, #101114, transparent 12px); }
+    .rail-reader undershoot.bottom { background: linear-gradient(to top, #101114, transparent 12px); }
+    .rail.narrow .rail-feed { padding: 0 4px 10px; }
+    .rail.narrow .rail-foot { padding: 8px 8px 10px; }
+    .rail.narrow .rail-ci { padding: 2px 3px; }
     """ + tones
 
 
@@ -12430,6 +12471,17 @@ def _rail_link(value):
     return bool(panel_feed._link(value))
 
 
+def _rail_thread_url(flight, environments):
+    """T3's hosted thread link. Never infer a machine from the title or open a shortened id."""
+    fid = flight["id"]
+    machine, _, thread = fid.partition("/")
+    env = environments.get(machine)
+    if (not env or machine != flight["machine"] or len(fid) >= DISPATCH_RAW_CAP
+            or not thread or thread in (".", "..") or "/" in thread):
+        return None
+    return f"https://app.t3.codes/threads/{env}/{urllib.parse.quote(thread, safe='')}"
+
+
 def _rail_branch(area, cr, w, h, tone):
     """The pull-request fork. Colour echoes the check state, including a pending or failed run."""
     colour = Gdk.RGBA()
@@ -12452,6 +12504,16 @@ def _rail_branch(area, cr, w, h, tone):
     cr.stroke()
 
 
+def _rail_sky(area, cr, w, h):
+    """A still scattering behind the live dust. No frame callback on the Panel window."""
+    rng = random.Random(431)
+    for _ in range(110):
+        x, y, light = rng.random() * w, rng.random() * h, rng.random()
+        cr.set_source_rgba(1, 0.84, 0.54, (0.08 + 0.42 * light ** 4) * math.sin(math.pi * y / h))
+        cr.arc(x, y, 0.35 + 0.5 * light, 0, math.tau)
+        cr.fill()
+
+
 def _rail_planet(area, cr, w, h, flight):
     """A stationary miniature of the thread's own shell and rings, painted only with the row."""
     tid = flight["id"]
@@ -12462,6 +12524,11 @@ def _rail_planet(area, cr, w, h, flight):
     pts = familiars._planet_shape(grains, familiars.Body.mats(body), 0, 0, 10 if sp.ring_r else 13, 1, 1, 1)
     hue = _name_tint(family) or (1.0, 0.83, 0.52)
     cr.translate(w / 2, h / 2)
+    for i in range(min(5, len(flight["children"]))):
+        angle = -1.16 + i * 2.4
+        cr.set_source_rgba(*hue[:3], 0.9)
+        cr.arc(18 * math.cos(angle), 18 * math.sin(angle), 1.7, 0, math.tau)
+        cr.fill()
     for i in range(0, len(pts), 11):
         x, y, light = pts[i:i + 3]
         if light > 0:
@@ -13048,6 +13115,7 @@ class Overlay(Gtk.Application):
 
     def _rail_size(self):
         """The panel's width, its reserved room. Height 0 takes the monitor's full height from the anchors."""
+        (self.rail_body.add_css_class if self.rail_width < 330 else self.rail_body.remove_css_class)("narrow")
         self.rail_body.set_size_request(self.rail_width, -1)
         self.rail_win.set_default_size(self.rail_width, 0)
         LayerShell.set_exclusive_zone(self.rail_win, self.rail_width)  # Hyprland moves the tiled windows aside.
@@ -13173,7 +13241,7 @@ class Overlay(Gtk.Application):
             self.rail_status.set_label(f"demo · {self.rail_demo}")
             return
         says = RAIL_SAYS.get(scene.state, scene.state)
-        self.rail_status.set_label("" if says == "resting" else says.capitalize())
+        self.rail_status.set_label("Ready" if says == "resting" else says.capitalize())
 
     def _rail_prs_updated(self):
         """The pull request poller has new rows (an idle call on the main thread): lay the lists out again."""
@@ -13198,6 +13266,8 @@ class Overlay(Gtk.Application):
         def read():
             try:
                 data = panel_feed.read(os.fspath(RAIL_STATE))
+                # Resolve thread destinations off the frame clock alongside the feed.
+                data["environments"] = panel_feed.environments(desk.config_dir() / "rook/machines.json")
             except Exception as error:
                 print(f"Panel kept its lists: {error}", file=sys.stderr, flush=True)
                 data = None
@@ -13208,6 +13278,7 @@ class Overlay(Gtk.Application):
         """The pinned stage and editor stay mounted while only changed feed content is replaced."""
         fl = (self._rail_live or self.scene).flights
         flights = [f for f in fl.known.values() if f.get("state") != "landed"] if fl is not None else []
+        flights.sort(key=lambda f: f["state"] != "asking")
         feed = self._rail_data
         snap = self._rail_prs.snapshot()
         prs = [pr for pr in snap["prs"] if pr.get("state") in ("open", "draft") or pr.get("just_merged")]
@@ -13220,42 +13291,50 @@ class Overlay(Gtk.Application):
             box.remove(child)
 
         def head(into, title, count=0, note=""):
-            row = Gtk.Box(spacing=9, css_classes=["rail-heading"])
+            row = Gtk.Box(spacing=8, css_classes=["rail-heading"])
             row.append(Gtk.Label(label=title, xalign=0, css_classes=["rail-head"]))
             if count:
-                row.append(Gtk.Label(label=str(count), css_classes=["rail-meta"]))
-            row.append(Gtk.Box(hexpand=True))
+                classes = ["rail-count", "needs"] if title == "Mailbox" else ["rail-count"]
+                row.append(Gtk.Label(label=str(count), css_classes=classes, valign=Gtk.Align.CENTER))
+            row.append(Gtk.Separator(css_classes=["rail-line"], hexpand=True, valign=Gtk.Align.CENTER))
             if note:
                 row.append(Gtk.Label(label=note, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-meta"]))
             into.append(row)
             return row
 
-        def rule():
-            box.append(Gtk.Separator(css_classes=["rail-line"]))
-
         def quiet(into, text):
             into.append(Gtk.Label(label=text, xalign=0, wrap=True, css_classes=["rail-quiet"]))
 
-        def drawer(title, count, note=""):
-            row = Gtk.Box(spacing=8)
-            row.append(Gtk.Label(label=title, css_classes=["rail-name"]))
-            row.append(Gtk.Label(label=str(count), css_classes=["rail-meta"]))
-            row.append(Gtk.Label(label=note, xalign=1, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
-                                 css_classes=["rail-meta"]))
+        def drawer(title, count, health=()):
+            row = Gtk.Box(spacing=5)
+            short = title == "Pull requests" and len(health) > 2 and self.rail_width < 330
+            row.append(Gtk.Label(label="PRs" if short else title, css_classes=["rail-name"]))
+            row.append(Gtk.Label(label=str(count), css_classes=["rail-count"], valign=Gtk.Align.CENTER))
+            row.append(Gtk.Box(hexpand=True))
+            for icon, tone, n, hint in health:
+                pill = Gtk.Box(spacing=3, valign=Gtk.Align.CENTER, tooltip_text=hint, css_classes=["rail-ci", tone])
+                pill.append(Gtk.Image(icon_name=icon, pixel_size=12))
+                pill.append(Gtk.Label(label=str(n)))
+                row.append(pill)
             arrow = Gtk.Image()
             row.append(arrow)
             button = Gtk.Button(child=row, css_classes=["rail-row"])
+            if health:
+                hints = "\n".join(hint for _, _, _, hint in health)
+                button.set_tooltip_text(hints)
+                button.update_property([Gtk.AccessibleProperty.LABEL], [f"{title} {count}. {hints}"])
             rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-            self._rail_expand(button, rows, title, arrow)
             box.append(button)
-            box.append(rows)
+            box.append(self._rail_expand(button, rows, title, arrow))
             return rows
 
         mail = feed["needs"]
         later = feed["later"]
-        head(box, "Mailbox", len(mail), "Partial" if mail and feed["mail_error"] else "")
-        if not mail:
-            quiet(box, "Mailbox unavailable" if feed["mail_error"] else "Nothing needs your attention.")
+        self.rail_pending.set_visible(bool(mail))
+        self.rail_pending.set_label(f"{len(mail)} waiting")
+        (self.rail_horizon.add_css_class if mail else self.rail_horizon.remove_css_class)("needs")
+        status = ("Partial" if mail else "Unavailable") if feed["mail_error"] else ("" if mail else "Clear")
+        head(box, "Mailbox", len(mail), status)
         for item in mail:
             question = self._rail_question(item)
             question.add_css_class("rail-needs")
@@ -13264,23 +13343,28 @@ class Overlay(Gtk.Application):
             deferred = drawer("Later", len(later))
             for item in later:
                 deferred.append(self._rail_question(item))
-        rule()
         kids = sum(len(f["children"]) for f in flights)
-        head(box, "In flight", len(flights), f"{kids} subagent{'s' if kids != 1 else ''}" if kids else "")
+        note = f"{kids} subagent{'s' if kids != 1 else ''}" if kids else ""
+        head(box, "In flight", len(flights), note if flights else "None")
         for flight, age in zip(flights, ages):
             box.append(self._rail_flight(flight, age))
-        if not flights:
-            quiet(box, "No active threads")
         assets = feed["assets"]
         if assets:
-            rule()
             pending = sum(a["source"] in ("Queued", "Held") for a in assets)
             bar = head(box, "For review" if pending else "Assets", len(assets))
             self._rail_assets(box, bar, assets)
-        rule()
-        failed = sum(p.get("checks") == "failing" and not p.get("stale") for p in prs)
-        note = "Unverified" if snap["status"] not in ("idle", "ok") else f"{failed} failing" if failed else ""
-        rows = drawer("Pull requests", sum(p["state"] in ("open", "draft") for p in prs), note)
+        box.append(Gtk.Separator(css_classes=["rail-divide"]))
+        active = [p for p in prs if p["state"] in ("open", "draft")]
+        health = []
+        for check, icon, tone in (("failing", "window-close-symbolic", "fail"),
+                                  ("running", "alarm-symbolic", "run"),
+                                  ("passing", "object-select-symbolic", "pass")):
+            n = sum(p.get("checks") == check and not p.get("stale") for p in active)
+            if n:
+                health.append((icon, tone, n, f"CI {check} on {n} pull request{'s' if n > 1 else ''}"))
+        if snap["status"] not in ("idle", "ok") or any(p.get("stale") for p in active):
+            health.append(("dialog-warning-symbolic", "run", "", "Some results are unverified"))
+        rows = drawer("Pull requests", len(active), health)
         if snap["status"] != "ok":
             quiet(rows, RAIL_PR_QUIET.get(snap["status"], "GitHub status unavailable"))
         elif not prs:
@@ -13300,11 +13384,10 @@ class Overlay(Gtk.Application):
         title = Gtk.Label(label=item["title"], xalign=0, wrap=True, lines=2, ellipsize=Pango.EllipsizeMode.END,
                           wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["rail-name"])
         show = Gtk.Button(child=title, css_classes=["rail-row"], tooltip_text="Show question details")
-        detail = Gtk.Label(label=item["detail"], visible=False, selectable=True, xalign=0, wrap=True,
+        detail = Gtk.Label(label=item["detail"], selectable=True, xalign=0, wrap=True,
                            wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["rail-quiet"])
-        self._rail_expand(show, detail, ("question", item.get("id") or item["title"]))
         column.append(show)
-        column.append(detail)
+        column.append(self._rail_expand(show, detail, ("question", item.get("id") or item["title"])))
         actions = Gtk.Box(spacing=5, margin_start=10, margin_end=5)
         source = item["source"]
         if item.get("until"):
@@ -13312,15 +13395,18 @@ class Overlay(Gtk.Application):
                 source += time.strftime(" · %b %-d, %-I:%M %p", time.localtime(item["until"]))
             except (OSError, ValueError, OverflowError):
                 pass
-        elif item.get("kind") and item["kind"] != source:
-            source = f"{item['kind'].capitalize()} · {source}"
+        elif item.get("kind"):
+            actions.append(Gtk.Label(label=item["kind"].capitalize(), valign=Gtk.Align.CENTER,
+                                     css_classes=["rail-count", "needs"]))
+            if source == item["kind"]:
+                source = ""
         actions.append(Gtk.Label(label=source, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
                                  css_classes=["rail-sub"]))
         if _rail_link(item["link"]):
             link = Gtk.Button(icon_name="insert-link-symbolic", tooltip_text=item["link"], css_classes=["rail-small"])
             link.connect("clicked", lambda *_: _open_link(item["link"]))
             actions.append(link)
-        reply = Gtk.Button(label="Reply", css_classes=["rail-small", "rail-action"])
+        reply = Gtk.Button(label="Reply", css_classes=["rail-small", "rail-reply"])
         reply.connect("clicked", lambda *_: self._rail_reply(item))
         actions.append(reply)
         column.append(actions)
@@ -13364,8 +13450,10 @@ class Overlay(Gtk.Application):
                                    css_classes=["rail-meta"])
         self.rail_editor.add_overlay(self.rail_hint)
         compose.append(self.rail_editor)
-        send = Gtk.Button(icon_name="go-up-symbolic", tooltip_text="Send to Rook", focus_on_click=False,
+        send = Gtk.Button(icon_name="mail-send-symbolic", focus_on_click=False,
                           valign=Gtk.Align.END, css_classes=["rail-send"])
+        self.rail_send = send
+        send.set_tooltip_text("Enter sends. Shift+Enter adds a line.")
         send.connect("clicked", lambda *_: self._compose_key(None, Gdk.KEY_Return, 0, 0))
         compose.append(send)
         foot.append(compose)
@@ -13384,7 +13472,11 @@ class Overlay(Gtk.Application):
         return True
 
     def _rail_draft(self, *_):
-        self.rail_hint.set_visible(not self.compose.get_buffer().get_char_count() and not self.paste_row.get_visible())
+        buffer = self.compose.get_buffer()
+        images = self.paste_row.get_visible()
+        self.rail_hint.set_visible(not buffer.get_char_count() and not images)
+        text = buffer.props.text.strip()
+        self.rail_send.set_sensitive(images or bool(text and text != self._rail_prefix.strip()))
 
     def _rail_chat(self, docked):
         """Move the real controls so both modes share one draft, attachments, history and failed sends."""
@@ -13460,50 +13552,85 @@ class Overlay(Gtk.Application):
         buffer.place_cursor(buffer.get_end_iter())
 
     def _rail_flight(self, flight, age):
-        row = Gtk.Box(spacing=9)
+        kids, tid = flight["children"], flight["id"]
+        asking = flight["state"] == "asking"
+        doing = flight["doing"]
+        if not doing or doing == flight["name"]:
+            doing = flight["model"] or flight["agent"] or "Working"
+        row = Gtk.Box(spacing=10)
         planet = Gtk.DrawingArea(content_width=40, content_height=40)
         planet.set_draw_func(_rail_planet, flight)
         row.append(planet)
-        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, spacing=3)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, spacing=4)
         row.append(column)
-        kids = flight["children"]
-        doing = flight.get("doing")
-        if not doing or doing == flight["name"]:
-            doing = flight["model"] or flight["agent"] or flight["state"]
-        if flight["state"] == "asking":
-            doing = "Waiting for you"
-        note = "  ·  ".join(filter(None, (flight["machine"], doing)))
-        for text, right, style in ((flight["name"], age, "rail-name"),
-                                   (note, f"{len(kids)} moon{'s' if len(kids) > 1 else ''}" if kids else "", "rail-sub")):
-            line = Gtk.Box(spacing=6)
-            line.append(Gtk.Label(label=text, xalign=0, ellipsize=Pango.EllipsizeMode.END, hexpand=True, css_classes=[style]))
-            if right:
-                line.append(Gtk.Label(label=right, css_classes=["rail-meta" if style == "rail-name" else "rail-action"]))
-            column.append(line)
-        summary = "\n".join(filter(None, (flight["name"], note, flight["model"],
-                                   *(c["name"] or c["doing"] or c["id"] for c in kids))))
+        name = Gtk.Box(spacing=7)
+        name.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["rail-indicator"],
+                            tooltip_text="Waiting for you" if asking else "Working"))
+        name.append(Gtk.Label(label=flight["name"], xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                              hexpand=True, css_classes=["rail-name"]))
+        name.append(Gtk.Label(label=age, css_classes=["rail-meta"]))
+        column.append(name)
+        meta = Gtk.Box(spacing=6)
+        if flight["machine"]:
+            meta.append(Gtk.Label(label=flight["machine"], ellipsize=Pango.EllipsizeMode.END,
+                                  max_width_chars=13, css_classes=["rail-machine"]))
+        meta.append(Gtk.Label(label="Waiting for you" if asking else doing, xalign=0, hexpand=True,
+                              ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-sub"]))
+        if kids and self.rail_width >= 400:
+            meta.append(Gtk.Label(label=f"{len(kids)} subagent{'s' if len(kids) > 1 else ''}", css_classes=["rail-meta"]))
+        column.append(meta)
+        lines = [flight["name"], " · ".join(dict.fromkeys(filter(None, (
+            "Waiting for you" if asking else "Working", flight["machine"], flight["model"], doing))))]
+        for child in kids:
+            lines.append("  " + " · ".join(dict.fromkeys(filter(None, (child["name"] or child["id"], child["doing"])))))
+        summary = "\n".join(lines)
         detail = Gtk.Label(label=summary, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                           visible=False, css_classes=["rail-quiet"])
+                           selectable=True, css_classes=["rail-quiet"])
         group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        button = Gtk.Button(child=row, tooltip_text=summary, css_classes=["rail-row"])
-        self._rail_expand(button, detail, ("flight", flight["id"]))
-        group.append(button)
-        group.append(detail)
+        actions = Gtk.Box(margin_start=4, margin_end=4)
+        if asking:
+            actions.add_css_class("rail-waiting")
+        button = Gtk.Button(child=row, hexpand=True, tooltip_text=summary, css_classes=["rail-flight"])
+        actions.append(button)
+        if url := _rail_thread_url(flight, self._rail_data.get("environments", {})):
+            jump = Gtk.Button(label="↗", valign=Gtk.Align.CENTER, tooltip_text="Open thread in T3 Code",
+                              css_classes=["rail-small", "rail-jump"])
+            jump.update_property([Gtk.AccessibleProperty.LABEL], [f"Open {flight['name']} in T3 Code"])
+            jump.connect("clicked", lambda *_: _open_link(url))
+            actions.append(jump)
+        group.append(actions)
+        group.append(self._rail_expand(button, detail, ("flight", tid)))
+
+        def highlight(on):
+            fl = self.scene.flights
+            if fl and fl.flock and (on or fl.flock.hovered == tid):
+                if not on or (self._rail_pinned() and not self.rail_demo and tid in fl.flock.bodies):
+                    fl.flock.hover(tid if on else None)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_: highlight(True))
+        motion.connect("leave", lambda *_: highlight(False))
+        actions.add_controller(motion)
+        actions.connect("unmap", lambda *_: highlight(False))
         return group
 
     def _rail_expand(self, button, detail, key, arrow=None):
+        reveal = Gtk.Revealer(child=detail, transition_duration=160,
+                              transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+
         def sync():
             expanded = key in self._rail_expanded
-            detail.set_visible(expanded)
+            reveal.set_reveal_child(expanded)
             if arrow is not None:
                 arrow.set_from_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
-                button.update_state([Gtk.AccessibleState.EXPANDED], [int(expanded)])
+            button.update_state([Gtk.AccessibleState.EXPANDED], [int(expanded)])
 
         def toggle(*_):
             self._rail_expanded.symmetric_difference_update({key})
             sync()
         sync()
         button.connect("clicked", toggle)
+        return reveal
 
     def _rail_pages(self, bar, items, per, kind):
         start = min(self._rail_pages_at.get(kind, 0), (len(items) - 1) // per) * per
@@ -13537,8 +13664,14 @@ class Overlay(Gtk.Application):
             tile.append(thumb)
             tile.append(Gtk.Label(label=asset["title"], xalign=0, ellipsize=Pango.EllipsizeMode.END,
                                   css_classes=["rail-name"]))
-            caption = asset["kind"] + (" · Shown" if asset["source"] == "Shown" else "")
-            tile.append(Gtk.Label(label=caption, xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-meta"]))
+            frame = Gtk.Box(css_classes=["rail-frame"], can_target=False)
+            thumb.add_overlay(frame)
+            if asset["source"] in ("Queued", "Held"):
+                thumb.add_overlay(Gtk.Label(label=asset["source"], css_classes=["rail-tag"],
+                                            halign=Gtk.Align.START, valign=Gtk.Align.START, can_target=False))
+            if asset["kind"] == "Video":
+                thumb.add_overlay(Gtk.Image(icon_name=icon, pixel_size=13, css_classes=["rail-tag"],
+                                            valign=Gtk.Align.END, halign=Gtk.Align.END, can_target=False))
             button = Gtk.Button(child=tile, tooltip_text=f"{asset['title']}\n{asset['source']} · {url or path}",
                                 css_classes=["rail-asset"])
             if path:
@@ -13561,6 +13694,7 @@ class Overlay(Gtk.Application):
                 picture = Gtk.Picture.new_for_pixbuf(pixbuf)
                 picture.set_content_fit(Gtk.ContentFit.COVER)
                 thumb.add_overlay(picture)  # Only the placeholder sets the tile's size.
+                picture.insert_after(thumb, thumb.get_child())  # Below the frame, play mark and review status.
             return False
 
         def load():
@@ -13590,7 +13724,9 @@ class Overlay(Gtk.Application):
                      "running": f"{note} running" if "/" in note else "running"}[checks]
             parts.append(_rail_span("CI " + badge, {"passing": "pass", "running": "run", "failing": "fail"}[checks]))
         if tag:
-            parts.append(_rail_span(tag, {"approved": "pass", "changes": "fail", "review": "draft"}.get(tag, tone)))
+            label = {"changes": "changes requested", "review": "needs review"}.get(tag, tag)
+            parts.append(_rail_span(label if self.rail_width >= 330 else tag,
+                                    {"approved": "pass", "changes": "fail", "review": "draft"}.get(tag, tone)))
         url = pr.get("url")
         link = url if _rail_link(url) else None
         return self._rail_row(str(pr.get("title") or ""), "  ·  ".join(parts), link, tone=tone, below=True,
@@ -13621,7 +13757,7 @@ class Overlay(Gtk.Application):
         if link is None:
             row.add_css_class("rail-row")
             return row
-        button = Gtk.Button(child=row, focusable=False, focus_on_click=False, css_classes=["rail-row", "rail-link"],
+        button = Gtk.Button(child=row, focus_on_click=False, css_classes=["rail-row", "rail-link"],
                             tooltip_text=link)
         button.connect("clicked", lambda *_: _open_link(link))
         return button
@@ -13647,15 +13783,21 @@ class Overlay(Gtk.Application):
         Gtk.StyleContext.add_provider_for_display(win.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         win.add_css_class("rook-rail")
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail"])
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-hero"])
-        hero.set_size_request(-1, RAIL_HERO)
-        controls = Gtk.Box()
+        hero = Gtk.Overlay(css_classes=["rail-hero"])
+        sky = Gtk.DrawingArea(content_height=RAIL_HERO)
+        sky.set_draw_func(_rail_sky)
+        hero.set_child(sky)
+        controls = Gtk.Box(valign=Gtk.Align.START)
         self.rail_status = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-status"])
         controls.append(self.rail_status)
+        self.rail_pending = Gtk.Button(visible=False, valign=Gtk.Align.CENTER, css_classes=["rail-pending"],
+                                       tooltip_text="Go to Mailbox")
+        self.rail_pending.connect("clicked", lambda *_: self.rail_scroll.get_vadjustment().set_value(0))
+        controls.append(self.rail_pending)
         overlay = Gtk.Button(label="Overlay", css_classes=["rail-switch"], tooltip_text="Switch to the floating overlay")
         overlay.connect("clicked", lambda *_: self._close_rail())
         controls.append(overlay)
-        hero.append(controls)
+        hero.add_overlay(controls)
         body.append(hero)
         # The desktop captions normally float below the dust. Here their own row ends before the feed starts.
         self.rail_speech = Gtk.DrawingArea(content_height=RAIL_SPEECH, overflow=Gtk.Overflow.HIDDEN)
@@ -13668,13 +13810,16 @@ class Overlay(Gtk.Application):
         motion.connect("leave", lambda *_: setattr(self.scene, "caption_hint", False))
         self.rail_speech.add_controller(motion)
         body.append(self.rail_speech)
+        self.rail_horizon = Gtk.Separator(css_classes=["rail-horizon"])
+        body.append(self.rail_horizon)
         self._rail_pages_at = {}
         self._rail_expanded = set()
         self._rail_data = {"needs": [], "later": [], "mail_error": False, "assets": [], "recent": []}
         self.rail_feed = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-feed"])
-        body.append(Gtk.ScrolledWindow(child=self.rail_feed, vexpand=True, hexpand=False,
-                                       hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=False,
-                                       propagate_natural_height=False))
+        self.rail_scroll = Gtk.ScrolledWindow(child=self.rail_feed, vexpand=True, hexpand=False,
+                                             hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=False,
+                                             propagate_natural_height=False, css_classes=["rail-feed-scroll"])
+        body.append(self.rail_scroll)
         foot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail-foot"])
         self.rail_win = win
         self._rail_build_chat(foot)
@@ -19033,7 +19178,8 @@ def _check_rail():
                                                     set_default_size=lambda *wh: sizes.append(wh), shown=shown,
                                                     get_opacity=lambda: opacity[0],
                                                     set_opacity=lambda v: opacity.__setitem__(0, v))
-                ov.rail_body = types.SimpleNamespace(set_size_request=lambda *_: None)
+                ov.rail_body = types.SimpleNamespace(set_size_request=lambda *_: None, add_css_class=lambda *_: None,
+                                                    remove_css_class=lambda *_: None)
                 built.append(1)
 
             ov._build_rail = build
@@ -19215,13 +19361,15 @@ def _check_rail_lists(ov, gtk, Fake):
     pr = panel_prs._pr
     with tempfile.TemporaryDirectory(prefix="rkl-") as empty:
         ov._rail_data = panel_feed.read(empty)
+        ov._rail_data["environments"] = {"oak": "env-oak"}
         ov._rail_data["needs"] = [dict(title="Ship the rail?", detail="Check first.", source="zz-test",
                                        link="https://github.com/acme/demo/pull/7")]
         globals()["_open_link"] = opened.append
         try:
             sc = Scene(0.0)
             sc.handle({"state": "thinking", "flights": [
-                {"id": "oak/t0", "name": "Tech", "agent": "codex", "model": "gpt-5", "state": "working", "since": 0,
+                {"id": "oak/t0", "machine": "oak", "name": "Tech", "agent": "codex", "model": "gpt-5",
+                 "state": "working", "since": 0,
                  "children": [{"id": "a"}, {"id": "b"}]},
                 {"id": "oak/t1", "name": "Docs", "agent": "claude", "model": None, "state": "asking", "since": 0,
                  "children": []}]}, 0.0)
@@ -19251,10 +19399,10 @@ def _check_rail_lists(ov, gtk, Fake):
             heads = [w.kw["label"] for w in labels if w.kw.get("css_classes") == ["rail-head"]]
             assert heads == ["Mailbox", "In flight"] and "Pull requests" in text, heads
             assert ("add_css_class", "rail-needs") in top[1].calls, top[1].calls
-            assert ("set_visible", False) in top[-1].calls
+            assert ("set_reveal_child", False) in top[-1].calls
             next(c[2] for c in top[-2].calls if c[:2] == ("connect", "clicked"))()
-            assert ("set_visible", True) in top[-1].calls
-            assert "2 subagents" in text and "2 moons" in text and "Waiting for you" in text and "gpt-5" in text, text
+            assert ("set_reveal_child", True) in top[-1].calls
+            assert text.count("2 subagents") == 2 and "Waiting for you" in text and "gpt-5" in text, text
             subs = [c[1] for w in labels for c in w.calls if c[0] == "set_markup"]
             want = (("demo #7", "1/4 failed", "changes"), ("demo #8", "2/4 running"), ("demo #9", "3/3", "draft"),
                     ("site #3", "just merged"))
@@ -19270,6 +19418,9 @@ def _check_rail_lists(ov, gtk, Fake):
             clicks = {w.kw["tooltip_text"]: next(c[2] for c in w.calls if c[:2] == ("connect", "clicked")) for w in prs}
             clicks["https://github.com/acme/site/pull/3"]()
             assert opened == ["https://github.com/acme/site/pull/3"] and len(prs) == 5, (opened, len(prs))
+            jump = next(w for w in Fake.made if w.kw.get("tooltip_text") == "Open thread in T3 Code")
+            next(c[2] for c in jump.calls if c[:2] == ("connect", "clicked"))()
+            assert opened[-1] == "https://app.t3.codes/threads/env-oak/t0", opened
             ov.answer_at, ov.answer = 0, ov.answers[0]
             ov._rail_summary()
             assert ("set_label", "Done. All good") in ov.rail_summary.calls
@@ -19294,8 +19445,8 @@ def _check_rail_lists(ov, gtk, Fake):
             ov._rail_data["needs"], ov._rail_shown = [], None
             poller.snap = {"status": "unauthenticated", "updated": 2.0, "prs": []}
             top, text, labels = read()
-            assert ("set_visible", True) in top[-1].calls
-            assert "Nothing needs your attention." in text and not any(
+            assert ("set_reveal_child", True) in top[-1].calls
+            assert "Clear" in text and "None" not in text and not any(
                 ("add_css_class", "rail-needs") in w.calls for w in Fake.made), text
             assert "GitHub CLI not signed in" in text and "Pull requests" in text, text
         finally:
@@ -19424,7 +19575,9 @@ def _check_rail_window():
 
     gtk = types.SimpleNamespace(**{n: type(n, (Fake,), {}) for n in (
         "Window", "Box", "Label", "Button", "Separator", "ScrolledWindow", "DrawingArea", "Image", "Overlay",
-        "ShortcutController")}, Shortcut=Gtk.Shortcut, ShortcutTrigger=Gtk.ShortcutTrigger, CallbackAction=Gtk.CallbackAction,
+        "ShortcutController", "Revealer")}, RevealerTransitionType=Gtk.RevealerTransitionType,
+        AccessibleProperty=Gtk.AccessibleProperty, Shortcut=Gtk.Shortcut, ShortcutTrigger=Gtk.ShortcutTrigger,
+        CallbackAction=Gtk.CallbackAction,
         GestureClick=Gtk.GestureClick, EventControllerMotion=Gtk.EventControllerMotion, Overflow=Gtk.Overflow,
         AccessibleState=Gtk.AccessibleState, Orientation=Gtk.Orientation,
         Align=Gtk.Align, PolicyType=Gtk.PolicyType, CssProvider=Gtk.CssProvider,
@@ -19440,7 +19593,7 @@ def _check_rail_window():
         globals()["Gtk"] = gtk
         ov = Overlay.__new__(Overlay)
         ov._rail_preview = ov._close_rail = lambda *_: None
-        ov.compose, ov.paste_row = types.SimpleNamespace(get_buffer=Fake), Fake()
+        ov.compose, ov.paste_row, ov.rail_width = types.SimpleNamespace(get_buffer=Fake), Fake(), 480
         gtk.Button.get_child = lambda _b: Fake()
         Overlay._build_rail(ov)
         win = ov.rail_win
@@ -19453,7 +19606,8 @@ def _check_rail_window():
         assert feed["vexpand"] and not feed["hexpand"] and feed["hscrollbar_policy"] == Gtk.PolicyType.NEVER
         assert feed["propagate_natural_width"] is False and feed["propagate_natural_height"] is False
         buttons = [w.kw.get("label") for w in Fake.made if isinstance(w, gtk.Button)]
-        assert buttons == ["Overlay", "Latest answer", None, None, None, None, None] and not hasattr(ov, "rail_pills"), buttons
+        assert not ov.rail_pending.kw["visible"]
+        assert buttons == [None, "Overlay", "Latest answer", None, None, None, None, None] and not hasattr(ov, "rail_pills"), buttons
         _check_rail_lists(ov, gtk, Fake)
     finally:
         globals()["Gtk"] = saved_gtk
@@ -19470,7 +19624,8 @@ def _check_rail_window():
     ov.rail_win = types.SimpleNamespace(set_visible=lambda v: (shown.__setitem__(0, v), logged.append(v)),
                                         get_visible=lambda: shown[0], get_mapped=lambda: shown[0],
                                         set_default_size=lambda *wh: sizes.append(wh))
-    ov.rail_body = types.SimpleNamespace(set_size_request=lambda *_: None)
+    ov.rail_body = types.SimpleNamespace(set_size_request=lambda *_: None, add_css_class=lambda *_: None,
+                                        remove_css_class=lambda *_: None)
     ov.rail_open, ov.rail_width, ov._rail_monitor, ov._rail_on, ov._rail_mapped_at = True, 360, mon, mon, 0.0
     ov._rail_remap_id, ov._rail_remaps = 0, []
     ov._rail_beat, ov._rail_refresh, ov._rail_status_line = RAIL_FEED_SECONDS - 1, lambda: None, lambda: None

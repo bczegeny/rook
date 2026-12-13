@@ -18,6 +18,18 @@ def _json(raw):
         return None
 
 
+def environments(path):
+    """Only configured T3 environment identifiers belong in thread links."""
+    try:
+        machines = _json(path.read_bytes())
+    except OSError:
+        return {}
+    if not isinstance(machines, dict):
+        return {}
+    return {name: env for name, entry in machines.items()
+            if isinstance(entry, dict) and re.fullmatch(r"[a-zA-Z0-9_-]+", env := _text(entry.get("environmentId")))}
+
+
 def _entries(path, key=None):
     try:
         data = _json(path.read_bytes())
