@@ -400,6 +400,8 @@ def _serve_real(scratch, local_token=None):
 
     def hook(body):
         do = body.get("do")
+        if do == "register_media":
+            return srv.register_media(body["path"])
         if do == "set":
             for key in ("answer_delay", "refuse_streams", "drop_next_reply"):
                 if key in body:
@@ -611,7 +613,7 @@ def check(scratch, use_server=False):
 def check_presence(phone, scratch):
     """The desktop page reads through the loopback token. Only its native bridge takes decisions."""
     token = "test-local-presence"
-    base, _, shutdown = _serve_real(Path(scratch) / "presence", token)
+    base, hook, shutdown = _serve_real(Path(scratch) / "presence", token)
     try:
         phone.page.call("Emulation.setDeviceMetricsOverride", width=740, height=680, deviceScaleFactor=1, mobile=False)
         phone.page.call("Network.enable")
@@ -712,7 +714,7 @@ def check_presence(phone, scratch):
         for kind in ("mousePressed", "mouseReleased"):
             phone.page.call("Input.dispatchMouseEvent", type=kind, x=480, y=110, button="left", clickCount=1)
         assert phone.js("events.filter(e => !['panel_state','permission'].includes(e.action))") == [
-            {"action": "debug_replay"}, {"action": "loop_click", "shift": True},
+            {"action": "debug_replay", "shift": True}, {"action": "loop_click", "shift": True},
             {"action": "loop_click", "shift": False}, {"action": "answer_closed", "answer": "First", "newest": False},
             {"action": "answer_closed", "answer": "Last", "newest": True}, {"action": "interrupt"}]
 
@@ -746,6 +748,30 @@ def check_presence(phone, scratch):
         assert phone.js("panel().minHeight >= el('guide').getBoundingClientRect().bottom")
         phone.js("overlay({state:'permission', card:'webview2'}); el('permission').querySelector('footer button').click()")
         assert phone.js("events.at(-1)") == {"action": "permission", "allow": False, "card": "webview2", "answers": {}}
+        phone.page.call("Network.setExtraHTTPHeaders", headers={})
+        image = Path(scratch).resolve() / "preview.gif"
+        image.write_bytes(base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="))
+        key, kind = hook({"do": "register_media", "path": image})
+        phone.js(f"overlay({{state:'ready', show:{{media_id:'{key}', kind:'{kind}', title:'<b>Test</b>'}}}})")
+        phone.wait("events.some(e => e.action === 'shown' && e.width === 1 && e.kind === 'animation')")
+        assert phone.js("hit('viewer') && panel().keys && el('viewer-title').textContent === '<b>Test</b>'")
+        phone.js("el('viewer-open').click(); el('viewer-content').firstChild.click()")
+        assert phone.js("events.filter(e => ['open_media','closed'].includes(e.action))") == [
+            {"action": "open_media", "media_id": key}, {"action": "closed", "media_id": key, "why": "click"}]
+        phone.js("overlay({show:{path:'x',url:'https://example.org/x'}})")
+        assert phone.js("events.at(-1).action === 'show_error' && el('viewer').hidden")
+        phone.js("overlay({render:{id:'d',stage:true,diagram:{graph:'browser > server*'}}})")
+        phone.wait("events.some(e => e.action === 'rendered' && e.id === 'd' && e.ok)")
+        assert not phone.js("commands.some(c => c.cmd === 'diagram')")
+        phone.js("overlay({render:{step:2}}); overlay({render:{reveal:'d'}})")
+        phone.wait("commands.some(c => c.cmd === 'step' && c.index === 2)")
+        phone.js("""RookPresence._onMetalLayout({form:'render', open:0, offset_y:0, planets:[],
+          labels:commands.find(c => c.cmd === 'diagram').plan.labels.map((l,i) => ({...l,lit:i===1}))})""")
+        assert phone.js("el('diagram-labels').querySelector('.lit').textContent") == "server"
+        phone.js("overlay({render:{clear:true}, companion_screen:'DISPLAY2'})")
+        phone.wait("!el('diagram-labels').childElementCount && panel().stage?.[0] < -150 && hit('swarm-hit')")
+        phone.js("overlay({companion_screen:null})")
+        assert phone.js("!panel().stage && hit('swarm-hit')")
         assert not phone.js("errors"), phone.js("errors")
     finally:
         shutdown()

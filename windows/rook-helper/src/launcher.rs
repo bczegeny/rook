@@ -30,7 +30,8 @@ fn generation(exe: &Path, args: &[String], state: &Path) -> Result<Option<i32>> 
     unsafe {
         let job = windows_core::Owned::new(CreateJobObjectW(None, None)?);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         SetInformationJobObject(
             *job,
             JobObjectExtendedLimitInformation,
@@ -65,30 +66,47 @@ pub fn launch(args: &[String]) -> Result {
     let state = PathBuf::from(env::var_os("USERPROFILE").ok_or("Missing user profile.")?)
         .join(".local/state/rook");
     fs::create_dir_all(&state)?;
+    let old = exe.with_extension("exe.old");
+    let mut restoring = false;
     loop {
-        match generation(&exe, args, &state)? {
-            Some(0) => return Ok(()),
-            Some(75) => {
+        if restoring {
+            match fs::rename(&old, &exe) {
+                Ok(()) => restoring = false,
+                Err(e) => eprintln!("Cannot restore the previous helper. Using it in place. {e}"),
+            }
+        }
+        match generation(if restoring { &old } else { &exe }, args, &state) {
+            Err(e) => {
+                eprintln!("Cannot start Rook. Retrying in five seconds. {e}");
+                thread::sleep(Duration::from_secs(5));
+            }
+            Ok(Some(0)) => return Ok(()),
+            Ok(Some(75)) => {
                 let staged = exe.with_extension("exe.new");
-                if staged.try_exists()? {
-                    let old = exe.with_extension("exe.old");
-                    fs::rename(&exe, &old)?;
-                    if let Err(e) = fs::rename(&staged, &exe) {
-                        fs::rename(old, &exe)?;
-                        return Err(e.into());
-                    }
-                    if let Err(e) = Command::new(&exe)
+                if restoring || !staged.is_file() {
+                    continue;
+                }
+                if let Err(e) = fs::rename(&exe, &old) {
+                    eprintln!("Cannot stage the current helper. {e}");
+                    continue;
+                }
+                if let Err(e) = fs::rename(&staged, &exe) {
+                    eprintln!("Cannot install the staged helper. {e}");
+                } else {
+                    match Command::new(&exe)
                         .arg("--launch")
                         .args(args)
                         .creation_flags(CREATE_NO_WINDOW.0)
                         .spawn()
                     {
-                        fs::rename(&exe, &staged)?;
-                        fs::rename(old, &exe)?;
-                        return Err(e.into());
+                        Ok(_) => return Ok(()),
+                        Err(e) => eprintln!("Cannot launch the new helper. {e}"),
                     }
-                    return Ok(());
+                    if let Err(e) = fs::rename(&exe, &staged) {
+                        eprintln!("Cannot set the new helper aside. {e}");
+                    }
                 }
+                restoring = true;
             }
             _ => thread::sleep(Duration::from_secs(5)),
         }

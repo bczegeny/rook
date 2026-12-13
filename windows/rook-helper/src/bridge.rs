@@ -40,7 +40,7 @@ fn decode(expected: &str, source: &str, mut msg: Value) -> Option<Message> {
     if origin(source)? != expected {
         return None;
     }
-    let mut body = msg.get_mut("body")?.take();
+    let body = msg.get_mut("body")?.take();
     if !body.is_object() {
         return None;
     }
@@ -49,8 +49,8 @@ fn decode(expected: &str, source: &str, mut msg: Value) -> Option<Message> {
         "rookPanel" => (),
         _ => return None,
     }
-    let action = body.as_object_mut()?.remove("action")?;
-    Some(match action.as_str()? {
+    let action = body["action"].as_str()?;
+    Some(match action {
         "panel_state" => Message::Panel(body),
         "open_url" => {
             let url = body["url"].as_str()?;
@@ -71,12 +71,72 @@ fn decode(expected: &str, source: &str, mut msg: Value) -> Option<Message> {
             }
             Message::Emit(json!({"type":"typed","text":text,"images":images}))
         }
-        "permission" | "interrupt" | "debug_replay" | "loop_click" | "answer_closed" => {
-            body["type"] = action;
-            Message::Emit(body)
+        _ => return panel_event(action, &body).map(Message::Emit),
+    })
+}
+
+fn panel_event(action: &str, body: &Value) -> Option<Value> {
+    let mut event = json!({"event":action});
+    let media = match (body.get("media_id"), body.get("path")) {
+        (Some(id), None) => id.as_str().is_some_and(|id| {
+            id.len() == 24
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }),
+        (None, Some(path)) => path.as_str().is_some_and(|path| !path.is_empty()),
+        _ => false,
+    };
+    let fields: &[&str] = match action {
+        "permission"
+            if !body["card"].as_str()?.is_empty()
+                && body["allow"].is_boolean()
+                && body["answers"].as_object()?.values().all(Value::is_string) =>
+        {
+            &["card", "allow", "answers"]
+        }
+        "interrupt" => &[],
+        "debug_replay" if body.get("shift").is_none_or(|v| v == true) => {
+            event["shift"] = json!(true);
+            &["shift"]
+        }
+        "loop_click" if body["shift"].is_boolean() => &["shift"],
+        "answer_closed" if body["answer"].is_string() && body["newest"].is_boolean() => {
+            &["answer", "newest"]
+        }
+        "shown"
+            if media
+                && matches!(body["kind"].as_str()?, "image" | "animation" | "video")
+                && (1..=u32::MAX as u64).contains(&body["width"].as_u64()?)
+                && (1..=u32::MAX as u64).contains(&body["height"].as_u64()?) =>
+        {
+            &["media_id", "path", "kind", "width", "height"]
+        }
+        "closed" if media && body["why"].is_string() => &["media_id", "path", "why"],
+        "show_error" if media && body["error"].is_string() => &["media_id", "path", "error"],
+        "open_media" if media => &["media_id", "path"],
+        "rendered"
+            if !body["id"].as_str()?.is_empty()
+                && body["ok"].is_boolean()
+                && body.get("said").is_none_or(Value::is_string)
+                && body.get("error").is_none_or(Value::is_string)
+                && body.get("errors").is_none_or(|v| {
+                    v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+                }) =>
+        {
+            &["id", "ok", "said", "error", "errors"]
         }
         _ => return None,
-    })
+    };
+    for (key, value) in body.as_object()? {
+        if key != "action" {
+            if !fields.contains(&key.as_str()) {
+                return None;
+            }
+            event[key] = value.clone();
+        }
+    }
+    Some(event)
 }
 
 fn shim(expected: &str) -> String {
@@ -292,17 +352,57 @@ mod tests {
             ))
         );
         assert!(panel(json!({"action":"typed"})).is_none());
-        for action in [
-            "permission",
-            "interrupt",
-            "debug_replay",
-            "loop_click",
-            "answer_closed",
+        for (action, fields) in [
+            (
+                "permission",
+                json!({"card":"A","allow":true,"answers":{"a":"b"}}),
+            ),
+            ("interrupt", json!({})),
+            ("debug_replay", json!({"shift":true})),
+            ("loop_click", json!({"shift":false})),
+            ("answer_closed", json!({"answer":"a","newest":true})),
+            (
+                "shown",
+                json!({"path":"a","kind":"image","width":1,"height":2}),
+            ),
+            ("closed", json!({"path":"a","why":"click"})),
+            ("show_error", json!({"path":"a","error":"Failed."})),
+            ("open_media", json!({"media_id":"012345678901234567890123"})),
+            (
+                "rendered",
+                json!({"id":"1","ok":false,"errors":["Failed."]}),
+            ),
         ] {
-            assert_eq!(
-                panel(json!({"action":action,"type":"talk_key","id":17})),
-                Some(Message::Emit(json!({"type":action,"id":17})))
-            );
+            let mut body = fields.clone();
+            body["action"] = json!(action);
+            let mut expected = fields;
+            expected["event"] = json!(action);
+            assert_eq!(panel(body.clone()), Some(Message::Emit(expected)));
+            for extra in ["type", "event", "injected"] {
+                let mut bad = body.clone();
+                bad[extra] = json!("talk_key");
+                assert!(panel(bad).is_none());
+            }
+            for field in body.as_object().unwrap().keys() {
+                let mut bad = body.clone();
+                bad[field] = Value::Null;
+                assert!(panel(bad).is_none());
+            }
+        }
+        assert_eq!(
+            panel(json!({"action":"debug_replay"})),
+            Some(Message::Emit(json!({"event":"debug_replay","shift":true})))
+        );
+        for bad in [
+            json!({"action":"permission","card":"","allow":true,"answers":{}}),
+            json!({"action":"permission","card":"a","allow":1,"answers":{}}),
+            json!({"action":"permission","card":"a","allow":false,"answers":{"k":1}}),
+            json!({"action":"debug_replay","shift":false}),
+            json!({"action":"loop_click","shift":"false"}),
+            json!({"action":"answer_closed","answer":"a"}),
+            json!({"action":"rendered","id":"1","ok":true,"errors":[1]}),
+        ] {
+            assert!(panel(bad).is_none());
         }
         assert!(panel(json!({"action":"talk_key"})).is_none());
         for url in ["file:///tmp/a", "javascript:alert(1)", "https://"] {

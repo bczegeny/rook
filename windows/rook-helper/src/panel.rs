@@ -303,7 +303,7 @@ struct Dust {
     height: u32,
     scale: f32,
     top: f32,
-    compact: bool,
+    stage: Option<(f32, f32, f32)>,
     last_tick: Option<Instant>,
     last_push: Option<Instant>,
     sent: Vec<u8>,
@@ -315,13 +315,16 @@ impl Dust {
         unsafe {
             let visual = &host.particles;
             if self.last_tick.is_some() {
-                let ratio = dpi / self.scale;
+                let (dx, dy, zoom) = self.stage.unwrap_or((0., 0., 1.));
+                let ratio = dpi * zoom / self.scale;
                 let transform = host.device.CreateScaleTransform()?;
                 transform.SetScaleX2(ratio)?;
                 transform.SetScaleY2(ratio)?;
                 visual.SetTransform(&transform)?;
-                visual.SetOffsetX2(((width as f32 - self.width as f32 * ratio) * 0.5).round())?;
-                visual.SetOffsetY2(if self.compact { 10. * dpi } else { 0. })?;
+                visual.SetOffsetX2(
+                    ((width as f32 - self.width as f32 * ratio) * 0.5 + dx * dpi).round(),
+                )?;
+                visual.SetOffsetY2(((110. + dy) * dpi - self.top * ratio).round())?;
             } else {
                 visual.SetOffsetY2(-65536.)?;
             }
@@ -373,7 +376,6 @@ impl Dust {
         self.height = py;
         self.scale = scale;
         self.top = top * scale;
-        self.compact = config["compact"] == true;
         self.last_tick = (config["visible"] == true).then(Instant::now);
         self.position(host, width, dpi)?;
         Ok(true)
@@ -439,8 +441,12 @@ impl Dust {
                 .last_push
                 .is_none_or(|t| (now - t).as_secs_f32() >= 1. / 30.)
         {
-            let value: Value = serde_json::from_slice(&layout)?;
-            host.post(json!({"layout":value}))?;
+            // VisualEngine writes the complete JSON object. Keep it intact across the WebView boundary.
+            let raw = std::str::from_utf8(&layout)?;
+            unsafe {
+                host.web
+                    .PostWebMessageAsJson(&HSTRING::from(format!(r#"{{"layout":{raw}}}"#)))?;
+            }
             self.sent = layout;
             self.last_push = Some(now);
         }
@@ -448,11 +454,47 @@ impl Dust {
     }
 }
 
+fn monitor_named(name: &str) -> Option<HMONITOR> {
+    unsafe extern "system" fn visit(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> windows_core::BOOL {
+        unsafe {
+            let (name, found) = &mut *(data.0 as *mut (&str, Option<HMONITOR>));
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+                let device = String::from_utf16_lossy(&info.szDevice);
+                let device = device.trim_end_matches(char::from(0));
+                let short = device.trim_start_matches(r"\\.\");
+                if name.eq_ignore_ascii_case(device)
+                    || name.eq_ignore_ascii_case(short)
+                    || short.strip_prefix("DISPLAY") == Some(*name)
+                    || name.eq_ignore_ascii_case("primary")
+                        && info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0
+                {
+                    *found = Some(monitor);
+                    return false.into();
+                }
+            }
+            true.into()
+        }
+    }
+    let mut data: (&str, Option<HMONITOR>) = (name.trim(), None);
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(visit), LPARAM((&raw mut data) as isize));
+    }
+    data.1
+}
+
 struct Panel {
     dust: Dust,
     host: Host,
     base_size: (f32, f32),
     screen: HMONITOR,
+    companion: Option<String>,
     pending: Option<(HMONITOR, Instant)>,
     at_rest: bool,
     width: i32,
@@ -467,6 +509,9 @@ struct Panel {
 impl Panel {
     fn place(&mut self) -> Result {
         unsafe {
+            if let Some(screen) = self.companion.as_deref().and_then(monitor_named) {
+                self.screen = screen;
+            }
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -479,7 +524,14 @@ impl Panel {
             let max_w = (area.right - area.left) as f32 / dpi;
             let max_h = (area.bottom - area.top) as f32 / dpi;
             let (mut w, mut h) = self.base_size;
-            if self.state["open"] == true {
+            let staged = self.companion.is_some();
+            let margin = if staged { 0. } else { 24. };
+            if staged {
+                (w, h) = (max_w, max_h);
+            } else if self.state["viewer"] == true {
+                w = 1280.;
+                h = 860.;
+            } else if self.state["open"] == true {
                 w = w.max(932.);
                 h = h.max(244. + (0.7 * max_h).min(max_h - 32.));
             }
@@ -488,10 +540,10 @@ impl Panel {
                 .min(max_w);
             h = h
                 .max(self.state["minHeight"].as_f64().unwrap_or_default() as f32)
-                .min(max_h - 24.);
+                .min(max_h - margin);
             let (width, height) = ((w * dpi).round() as i32, (h * dpi).round() as i32);
-            let x = (info.rcMonitor.left + info.rcMonitor.right - width) / 2;
-            let y = area.top + (24. * dpi).round() as i32;
+            let x = (area.left + area.right - width) / 2;
+            let y = area.top + (margin * dpi).round() as i32;
             let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
             SetWindowPos(
                 self.host.base,
@@ -611,6 +663,9 @@ impl Panel {
     }
 
     fn follow(&mut self) -> Result {
+        if self.companion.is_some() {
+            return Ok(());
+        }
         unsafe {
             let front = GetForegroundWindow();
             if front.is_invalid() || front == self.host.input || front == self.host.base {
@@ -699,6 +754,7 @@ pub fn run(args: &[String]) -> Result {
             dust: Dust::default(),
             host,
             base_size: (width, height),
+            companion: None,
             screen: MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY),
             pending: None,
             at_rest: true,
@@ -774,13 +830,26 @@ pub fn run(args: &[String]) -> Result {
                         }
                     }
                     Message::Panel(state) => {
-                        let resize = ["open", "minWidth", "minHeight"]
+                        let resize = ["open", "viewer", "minWidth", "minHeight"]
                             .iter()
                             .any(|&k| state[k] != panel.state[k]);
                         panel.focus(state["keys"].as_bool().unwrap_or(state["open"] == true))?;
+                        let reposition = state["stage"] != panel.state["stage"];
+                        panel.dust.stage = state["stage"].as_array().and_then(|values| {
+                            let [x, y, scale] = values.as_slice() else {
+                                return None;
+                            };
+                            Some((
+                                x.as_f64()?.clamp(-10000., 10000.) as f32,
+                                y.as_f64()?.clamp(-10000., 10000.) as f32,
+                                scale.as_f64()?.clamp(0.1, 4.) as f32,
+                            ))
+                        });
                         panel.state = state;
                         if resize {
                             panel.place()?;
+                        } else if reposition {
+                            panel.dust.position(&panel.host, panel.width, panel.dpi)?;
                         }
                     }
                     Message::Url(url) => native::open(&url),
@@ -809,6 +878,16 @@ pub fn run(args: &[String]) -> Result {
                         let _ = tx.send(hook::Event::Arm(body["keys"].clone()));
                     }
                     continue;
+                }
+                let overlay = body.get("overlay").unwrap_or(&body);
+                if let Some(screen) = overlay.get("companion_screen") {
+                    panel.companion = screen
+                        .as_str()
+                        .filter(|s| !s.is_empty() && *s != "off")
+                        .map(str::to_owned);
+                    panel.pending = None;
+                    panel.follow()?;
+                    panel.place()?;
                 }
                 if kind == "overlay"
                     && let Some(state) = body["overlay"]["state"].as_str()

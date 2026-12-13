@@ -1,6 +1,10 @@
 use crate::{Result, emit};
 use serde_json::json;
-use std::{collections::HashMap, path::Path, sync::mpsc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::mpsc,
+};
 use windows::Win32::{
     Foundation::CloseHandle,
     Media::Audio::*,
@@ -52,9 +56,9 @@ fn identity(session: &IAudioSessionControl2) -> ComResult<(String, u64)> {
 fn sessions(manager: &IAudioSessionManager2) -> ComResult<Vec<IAudioSessionControl2>> {
     unsafe {
         let list = manager.GetSessionEnumerator()?;
-        (0..list.GetCount()?)
-            .map(|i| list.GetSession(i)?.cast())
-            .collect()
+        Ok((0..list.GetCount()?)
+            .filter_map(|i| list.GetSession(i).and_then(|s| s.cast()).ok())
+            .collect())
     }
 }
 
@@ -62,11 +66,29 @@ pub fn run(args: &[String]) -> Result {
     let capture = args == ["capture-sessions"];
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let endpoint = devices
-            .GetDefaultAudioEndpoint(if capture { eCapture } else { eRender }, eMultimedia)?;
-        let manager: IAudioSessionManager2 = endpoint.Activate(CLSCTX_ALL, None)?;
-        if args == ["watch"] {
-            return watch(manager);
+        let mut available = Vec::new();
+        if capture {
+            let mut queried = false;
+            for role in [eMultimedia, eCommunications] {
+                if let Ok(endpoint) = devices.GetDefaultAudioEndpoint(eCapture, role)
+                    && let Ok(manager) =
+                        endpoint.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+                    && let Ok(list) = sessions(&manager)
+                {
+                    queried = true;
+                    available.extend(list);
+                }
+            }
+            if !queried {
+                return Err("No capture audio endpoint available.".into());
+            }
+        } else {
+            let endpoint = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+            let manager: IAudioSessionManager2 = endpoint.Activate(CLSCTX_ALL, None)?;
+            if args == ["watch"] {
+                return watch(manager);
+            }
+            available = sessions(&manager)?;
         }
         let change = match args {
             [action, index, level] if action == "set-volume" => {
@@ -80,12 +102,20 @@ pub fn run(args: &[String]) -> Result {
             _ => return Err("Unknown audio command.".into()),
         };
         let mut rows = Vec::new();
-        for session in sessions(&manager)? {
-            let state = session.GetState()?;
+        let mut seen = HashSet::new();
+        for session in available {
+            let Ok(state) = session.GetState() else {
+                continue;
+            };
             if state == AudioSessionStateExpired || capture && state != AudioSessionStateActive {
                 continue;
             }
-            let (session_id, index) = identity(&session)?;
+            let Ok((session_id, index)) = identity(&session) else {
+                continue;
+            };
+            if capture && !seen.insert(session_id.clone()) {
+                continue;
+            }
             if let Some((wanted, level)) = change {
                 if wanted == index {
                     session
@@ -95,7 +125,9 @@ pub fn run(args: &[String]) -> Result {
                 }
                 continue;
             }
-            let pid = session.GetProcessId()?;
+            let Ok(pid) = session.GetProcessId() else {
+                continue;
+            };
             let binary = executable(pid);
             let app = Path::new(&binary)
                 .file_stem()
@@ -186,16 +218,21 @@ fn watch(manager: IAudioSessionManager2) -> Result {
         let mut pending = sessions(&manager)?;
         loop {
             for session in pending.drain(..) {
-                let (id, _) = identity(&session)?;
-                if session.GetState()? != AudioSessionStateExpired
+                if session
+                    .GetState()
+                    .is_ok_and(|s| s != AudioSessionStateExpired)
+                    && let Ok((id, _)) = identity(&session)
                     && let std::collections::hash_map::Entry::Vacant(entry) = subscribed.entry(id)
+                    && session.RegisterAudioSessionNotification(&changes).is_ok()
                 {
-                    session.RegisterAudioSessionNotification(&changes)?;
                     entry.insert(session);
                 }
             }
             let kind = if let Some(session) = rx.recv()? {
-                pending.push(session.resolve()?.cast()?);
+                let Ok(session) = session.resolve().and_then(|s| s.cast()) else {
+                    continue;
+                };
+                pending.push(session);
                 "new"
             } else {
                 subscribed.retain(|_, session| {

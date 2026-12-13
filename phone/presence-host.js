@@ -38,6 +38,17 @@
   const banner = document.getElementById("guide");
   const permission = document.getElementById("permission");
   const stop = document.getElementById("stop");
+  const form = document.getElementById("presence-form");
+  const viewer = document.getElementById("viewer");
+  const content = document.getElementById("viewer-content");
+  const play = document.getElementById("viewer-play");
+  const seek = document.getElementById("viewer-seek");
+  const labels = document.getElementById("diagram-labels");
+  let media = null;
+  let companion = false;
+  let diagram = null;
+  let staged = null;
+  let renders = Promise.resolve();
   let hoverLoop = false;
   let hoverCaption = false;
   let closing = 0;
@@ -90,7 +101,11 @@
     // the threads in flight.
     hits.push(box(document.getElementById("swarm-hit")));
     if (!stop.hidden) hits.push(box(stop));
-    for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
+    if (companion) {
+      for (const hit of document.querySelectorAll(".planet-hit:not([hidden])")) hits.push(box(hit));
+    } else {
+      for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
+    }
     // The panel keeps the pointer while it fades out; it gives up the keyboard (keys) at once on close.
     const shown = !document.getElementById("answer-panel").hidden;
     if (shown) hits.push(box(document.getElementById("answer-panel")));
@@ -111,10 +126,26 @@
       banner.classList.toggle("dropped", Boolean(flightRoom.below));
       minHeight = Math.max(minHeight, banner.offsetTop + banner.offsetHeight + 16);
     }
-    const key = JSON.stringify([shown, keys, hits, minWidth, minHeight]);
+    if (diagram) {
+      minWidth = Math.max(minWidth, 740);
+      minHeight = Math.max(minHeight, 260);
+    }
+    let stage = null;
+    if (companion) {
+      const transform = new DOMMatrix(getComputedStyle(form).transform);
+      stage = [transform.e, transform.f, transform.a];
+      minWidth = minHeight = 10000;
+    }
+    if (media) {
+      hits.splice(0, hits.length, box(viewer));
+      minWidth = Math.max(minWidth, 1280);
+      minHeight = Math.max(minHeight, 860);
+      keys = true;
+    }
+    const key = JSON.stringify([shown, keys, hits, minWidth, minHeight, stage, !!media]);
     if (key === lastHits) return;
     lastHits = key;
-    postNative({ action: "panel_state", open: shown, keys, hits, minWidth, minHeight });
+    postNative({ action: "panel_state", open: shown, keys, hits, minWidth, minHeight, stage, viewer: !!media });
   }
 
   function flightContext(now) {
@@ -122,7 +153,7 @@
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
     return { resting: moodAndKind()[0] === "resting", thinking: state.rook === "thinking",
-             drawable: !state.dark && !panelOpen, measure: measureName };
+             drawable: !state.dark && !panelOpen && !diagram && !media, measure: measureName };
   }
 
   let nameContext;
@@ -141,6 +172,17 @@
   }
 
   function metalLayout(layout) {
+    const names = diagram ? [...(layout.labels || [])] : [];
+    if (diagram?.plan.title && names.length) {
+      names.push({ text: diagram.plan.title, x: 0, y: 96 + layout.offset_y, title: true });
+    }
+    while (labels.children.length > names.length) labels.lastChild.remove();
+    names.forEach(({ text, x, y, lit, title }, i) => {
+      const el = labels.children[i] || labels.appendChild(node("span"));
+      if (el.textContent !== text) el.textContent = text;
+      el.className = title ? "diagram-title" : lit ? "lit" : "";
+      el.style.transform = `translate(${x}px, ${y}px)`;
+    });
     flights.metalLayout(layout, performance.now() / 1000);
     // Rust already included the drop in every planet and label coordinate.
     drawFlightLabels(0, layout.offset_y);
@@ -221,6 +263,7 @@
     flightHits = key;
     planetBoxes = boxes;
     flightRoom = room;
+    if (companion) sizeStage();
     reportHits();
   }
 
@@ -945,6 +988,164 @@
     });
   }
 
+  function closeMedia(why, error) {
+    if (!media) return;
+    const { ref, element, shown } = media;
+    media = null;
+    element.pause?.();
+    element.removeAttribute("src");
+    element.load?.();
+    content.replaceChildren();
+    viewer.hidden = true;
+    viewer.classList.remove("playing");
+    if (error || !shown) postNative({ action: "show_error", ...ref, error: error || "Closed before the file loaded." });
+    else postNative({ action: "closed", ...ref, why });
+    reportHits();
+    syncMetalFlights();
+  }
+
+  function toggleVideo() {
+    const video = media?.element;
+    if (video instanceof HTMLVideoElement) {
+      if (video.paused) video.play().catch(() => {});
+      else video.pause();
+    }
+  }
+
+  function showMedia(show) {
+    if (show === "close") return closeMedia("rook");
+    if (!show || typeof show !== "object") return;
+    const url = typeof show.url === "string" ? show.url : "";
+    const local = url.startsWith(location.origin + "/") ? url.slice(location.origin.length) : url;
+    const id = show.media_id ?? /^\/presence-media\/([A-Za-z0-9_-]{24})$/.exec(local)?.[1];
+    const ref = show.media_id || !show.path ? { media_id: id } : { path: show.path };
+    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{24}$/.test(id)) {
+      postNative({ action: "show_error", ...ref, error: "The file has no local media address." });
+      return;
+    }
+    closeMedia("replaced");
+    const kind = show.kind === "video" ? "video" : ["animation", "gif"].includes(show.kind) ? "animation" : "image";
+    const video = kind === "video";
+    const element = node(video ? "video" : "img");
+    media = { ref, element, shown: false };
+    viewer.hidden = false;
+    viewer.querySelector("footer").hidden = !video;
+    const title = show.title || show.path?.split(/[\\/]/).pop() || (video ? "Video" : "Image");
+    document.getElementById("viewer-title").textContent = title;
+    content.replaceChildren(element);
+    if (video) {
+      element.playsInline = true;
+      const clock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+      const update = () => {
+        if (media?.element !== element) return;
+        const duration = Number.isFinite(element.duration) ? element.duration : 0;
+        seek.max = duration;
+        seek.value = element.currentTime;
+        document.getElementById("viewer-time").textContent = `${clock(element.currentTime)} / ${clock(duration)}`;
+        viewer.classList.toggle("playing", !element.paused);
+        play.textContent = element.paused ? "Play" : "Pause";
+      };
+      for (const event of ["timeupdate", "durationchange", "play", "pause"]) element.addEventListener(event, update);
+      element.onclick = toggleVideo;
+      update();
+    } else {
+      element.alt = title;
+      element.onclick = () => closeMedia("click");
+    }
+    element.addEventListener(video ? "loadedmetadata" : "load", () => {
+      if (media?.element !== element) return;
+      const width = video ? element.videoWidth : element.naturalWidth;
+      const height = video ? element.videoHeight : element.naturalHeight;
+      if (!width || !height) return closeMedia("error", "Rook could not read the picture size.");
+      media.shown = true;
+      postNative({ action: "shown", ...ref, kind, width, height });
+      if (video) element.play().catch(() => {});
+      queueRender({ clear: true });
+    }, { once: true });
+    element.onerror = () => {
+      if (media?.element === element) closeMedia("error", "Rook could not load this file.");
+    };
+    element.src = "/presence-media/" + id;
+    reportHits();
+  }
+
+  function sizeStage() {
+    const width = diagram || flightRoom.below ? 740 : 300;
+    form.style.setProperty("--stage-scale", String(Math.min(1.65, innerWidth * 0.47 / width, innerHeight / 480)));
+  }
+
+  function stageMotion() {
+    reportHits();
+    if (form.getAnimations().some(a => a.playState === "running")) requestAnimationFrame(stageMotion);
+  }
+
+  async function renderCommand(spec) {
+    const engine = window.webkit?.messageHandlers?.rookMetalEngine;
+    const send = async command => {
+      if (!engine || await engine.postMessage(command) !== true) throw Error("The particle engine could not draw this diagram.");
+    };
+    if (spec.clear) {
+      staged = null;
+      if (!diagram) return "Cleared.";
+      await send({ cmd: "clear" });
+      diagram = null;
+      labels.replaceChildren();
+      document.body.classList.remove("diagram");
+      sizeStage();
+      render();
+      return "Cleared.";
+    }
+    if (!engine || !presence?.stats?.metalV2) throw Error("The native particle engine is unavailable.");
+    let next;
+    if ("reveal" in spec || spec.drop) {
+      if (!staged || (spec.reveal ?? spec.drop) !== staged.id) return;
+      next = staged;
+      staged = null;
+      if (spec.drop) return "Dropped.";
+    } else if (spec.diagram) {
+      staged = null;
+      const res = await fetch("/presence-diagram", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(spec.diagram),
+      });
+      const plan = await res.json();
+      if (!res.ok) throw Error(plan.error || "The graph is invalid.");
+      next = { id: spec.id, plan, steps: [] };
+      if (spec.stage) {
+        staged = next;
+        return "The diagram is ready.";
+      }
+    } else if ("step" in spec) {
+      const target = staged || diagram;
+      const steps = Array.isArray(spec.step) ? spec.step : [spec.step];
+      if (!target || !steps.length || steps.some(i => !Number.isInteger(i) || i < 0 || i > target.plan.labels.length)) {
+        throw Error("Choose a step in the current diagram.");
+      }
+      for (const index of steps) {
+        if (staged) staged.steps.push(index);
+        else await send({ cmd: "step", index });
+      }
+      return "Updated the diagram.";
+    } else throw Error("Supply a diagram, a step or clear.");
+    await send({ cmd: "diagram", plan: next.plan });
+    diagram = next;
+    document.body.classList.add("diagram");
+    sizeStage();
+    render();
+    for (const index of next.steps) await send({ cmd: "step", index });
+    return "Showing the diagram.";
+  }
+
+  function queueRender(spec) {
+    renders = renders.then(async () => {
+      try {
+        const said = await renderCommand(spec);
+        if (spec.id != null) postNative({ action: "rendered", id: String(spec.id), ok: true, said });
+      } catch (error) {
+        if (spec.id != null) postNative({ action: "rendered", id: String(spec.id), ok: false, error: error.message });
+      }
+    });
+  }
+
   function updateState(data) {
     if (typeof data.dark === "boolean") state.dark = data.dark;
     if (typeof data.state !== "string" || data.state === state.rook) return;
@@ -968,7 +1169,7 @@
     reportHits();
     if (!presence) return;
     const [mood, kind, n] = moodAndKind();
-    presence.set(mood, kind, n, state.lightDust);
+    if (!diagram) presence.set(mood, kind, n, state.lightDust);
     syncMetalFlights();
   }
 
@@ -979,6 +1180,20 @@
 
   function apply(kind, data) {
     if (!data || typeof data !== "object") return;
+    const command = data.overlay ?? data;
+    if (typeof command === "object" && command) {
+      if ("companion_screen" in command) {
+        companion = Boolean(command.companion_screen && command.companion_screen !== "off");
+        sizeStage();
+        document.body.classList.toggle("companion", companion);
+      }
+      if ("show" in command) showMedia(command.show);
+      if (command.render) queueRender(command.render);
+      if (command.state === "listening" || command.state === "hidden" || command.dark) {
+        queueRender({ clear: true });
+        if (command.dark || command.state === "hidden") closeMedia("rook");
+      }
+    }
     if (kind === "caption") {
       applyCaption(data);
       return;
@@ -1084,13 +1299,21 @@
     const caption = document.getElementById("caption");
     const body = document.getElementById("answer-body");
     const copyAll = document.getElementById("answer-copy");
+    document.getElementById("viewer-close").onclick = () => closeMedia("close mark");
+    document.getElementById("viewer-open").onclick = () => {
+      if (media?.shown) postNative({ action: "open_media", ...media.ref });
+    };
+    play.onclick = toggleVideo;
+    seek.oninput = () => { if (media) media.element.currentTime = Number(seek.value); };
+    form.addEventListener("transitionrun", e => { if (e.target === form) stageMotion(); });
+    form.addEventListener("transitionend", e => { if (e.target === form) reportHits(); });
     hit.addEventListener("click", (e) => {
       if (debugReplay && atRest()) postNative({ action: "loop_click", shift: e.shiftKey });
       else toggleAnswer();
     });
     hit.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      if (e.shiftKey && atRest()) postNative({ action: "debug_replay" });
+      if (e.shiftKey && atRest()) postNative({ action: "debug_replay", shift: true });
     });
     stop.addEventListener("click", () => {
       if (stop.hidden) return;
@@ -1115,6 +1338,7 @@
     document.getElementById("answer-close").addEventListener("click", closeAnswer);
     // RookHelper resizes the window as the panel opens and closes, which moves the boxes: measure them again.
     window.addEventListener("resize", () => {
+      if (companion) sizeStage();
       lastHits = "";
       reportHits();
     });
@@ -1151,6 +1375,13 @@
     // Cmd+C and Cmd+A work on the box here; RookHelper sends Cmd+X, Cmd+V and undo to it (an accessory app has no
     // Edit menu). The arrows, word moves and the rest are the text field's own.
     window.addEventListener("keydown", (e) => {
+      if (media) {
+        if (e.key === "Escape") closeMedia("escape");
+        else if (e.key === " " && !e.repeat) toggleVideo();
+        else return;
+        e.preventDefault();
+        return;
+      }
       if (!panelOpen) return;
       const key = e.key.toLowerCase();
       if (e.target === compose) {
@@ -1187,6 +1418,8 @@
     }
     if (presence) {
       await presence.load(canvas, { animateAtRest: true, anchorTop: ANCHOR_TOP });
+      // The native surface follows the reported stage transform. Measure its canvas before that transform.
+      if (presence.stats?.metalV2) document.body.prepend(canvas);
       if (presence === RookPresence && flights) {
         presence.setLayer(flightsFrame, metalLayout);
       }

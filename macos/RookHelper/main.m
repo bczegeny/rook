@@ -66,6 +66,48 @@ static BOOL isJSONBool(id value) {
     return [value isKindOfClass:[NSNumber class]] && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
 }
 
+static BOOL validDimension(id value) {
+    if (![value isKindOfClass:NSNumber.class] || isJSONBool(value)) return NO;
+    double n = [value doubleValue];
+    return n >= 1 && n <= UINT32_MAX && n == floor(n);
+}
+
+static void emitViewerEvent(NSString *action, NSDictionary *body) {
+    NSMutableDictionary *event = [@{@"event": action} mutableCopy];
+    if ([action isEqualToString:@"rendered"]) {
+        if (![body[@"id"] isKindOfClass:NSString.class] || ![body[@"id"] length] || !isJSONBool(body[@"ok"])) return;
+        event[@"id"] = body[@"id"];
+        event[@"ok"] = body[@"ok"];
+        for (NSString *key in @[@"said", @"error"]) {
+            if (!body[key]) continue;
+            if (![body[key] isKindOfClass:NSString.class]) return;
+            event[key] = body[key];
+        }
+        if (body[@"errors"]) {
+            if (![body[@"errors"] isKindOfClass:NSArray.class]) return;
+            for (id error in body[@"errors"]) if (![error isKindOfClass:NSString.class]) return;
+            event[@"errors"] = body[@"errors"];
+        }
+    } else {
+        NSString *key = body[@"media_id"] ? @"media_id" : @"path";
+        NSString *value = body[key];
+        if (![value isKindOfClass:NSString.class] || !value.length) return;
+        if (body[@"media_id"] && (value.length != 24 ||
+            [value rangeOfString:@"[^A-Za-z0-9_-]" options:NSRegularExpressionSearch].location != NSNotFound)) return;
+        event[key] = value;
+        if ([action isEqualToString:@"shown"]) {
+            if (![@[@"image", @"animation", @"video"] containsObject:body[@"kind"]]
+                || !validDimension(body[@"width"]) || !validDimension(body[@"height"])) return;
+            for (NSString *field in @[@"kind", @"width", @"height"]) event[field] = body[field];
+        } else if (![action isEqualToString:@"open_media"]) {
+            NSString *field = [action isEqualToString:@"closed"] ? @"why" : @"error";
+            if (![body[field] isKindOfClass:NSString.class]) return;
+            event[field] = body[field];
+        }
+    }
+    if (event.count == body.count) emitJSON(event);
+}
+
 // Pure state machine for one macOS talk key with the chord rule. European layouts type @ and accents with Option,
 // and every modifier key starts shortcuts, so a modifier press stays pending: it sends "down" only after
 // kTalkKeySettle seconds alone (tick:) or on a clean release. Any other key or modifier while pending drops the
@@ -755,6 +797,18 @@ static BOOL isLoopbackURL(NSURL *url) {
             NSRect next = [self panelFrameOn:scr];
             if (!NSEqualRects(next, self.panel.frame)) [self.panel setFrame:next display:YES];
         }
+#ifdef ROOK_METAL
+        NSArray *stage = body[@"stage"];
+        if (self.dust && [stage isKindOfClass:NSArray.class] && stage.count == 3) {
+            for (id n in stage) if (![n isKindOfClass:NSNumber.class] || !isfinite([n doubleValue])) return;
+            CGFloat zoom = MIN(4, MAX(0.1, [stage[2] doubleValue]));
+            CGFloat anchor = NSHeight(self.dust.superview.bounds) - 110 - NSMidY(self.dust.frame);
+            [self.dust.layer setAffineTransform:CGAffineTransformMake(zoom, 0, 0, zoom, [stage[0] doubleValue],
+                                                                    -[stage[1] doubleValue] + anchor * (1 - zoom))];
+        } else if (self.dust) {
+            [self.dust.layer setAffineTransform:CGAffineTransformIdentity];
+        }
+#endif
         [self updateMouseHitTest];
     } else if ([action isEqualToString:@"open_url"]) {
         NSString *raw = [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : nil;
@@ -776,8 +830,13 @@ static BOOL isLoopbackURL(NSURL *url) {
             if (![key isKindOfClass:[NSString class]] || ![answers[key] isKindOfClass:[NSString class]]) return;
         }
         emitJSON(@{@"event": action, @"allow": body[@"allow"], @"card": card, @"answers": answers});
-    } else if ([action isEqualToString:@"interrupt"] || [action isEqualToString:@"debug_replay"]) {
+    } else if ([action isEqualToString:@"interrupt"]) {
         emitJSON(@{@"event": action});
+    } else if ([action isEqualToString:@"debug_replay"]) {
+        if (body[@"shift"] && (!isJSONBool(body[@"shift"]) || ![body[@"shift"] boolValue])) return;
+        emitJSON(@{@"event": action, @"shift": @YES});
+    } else if ([@[@"shown", @"closed", @"show_error", @"rendered", @"open_media"] containsObject:action]) {
+        emitViewerEvent(action, body);
     } else if ([action isEqualToString:@"loop_click"] && isJSONBool(body[@"shift"])) {
         emitJSON(@{@"event": action, @"shift": body[@"shift"]});
     } else if ([action isEqualToString:@"answer_closed"] && [body[@"answer"] isKindOfClass:[NSString class]]

@@ -28,6 +28,7 @@ struct TalkKeyMachine {
     vk: u32,
     state: State,
     start: f64,
+    missing_since: Option<f64>,
 }
 
 impl TalkKeyMachine {
@@ -37,6 +38,7 @@ impl TalkKeyMachine {
             vk: code(key)?,
             state: State::Idle,
             start: 0.,
+            missing_since: None,
         })
     }
 
@@ -105,6 +107,9 @@ impl Keys {
     }
 
     fn arm(&mut self, keys: &Value, ts: f64) -> Vec<Value> {
+        for m in &mut self.0 {
+            m.missing_since = None;
+        }
         let mut next = Vec::new();
         let valid = keys.as_array().is_some_and(|items| {
             !items.is_empty()
@@ -136,18 +141,30 @@ impl Keys {
     fn input(&mut self, vk: u32, down: bool, other_mod: bool, ts: f64) -> Vec<Value> {
         let mut out = Vec::new();
         for m in &mut self.0 {
+            m.missing_since = None;
             m.input(vk, down, other_mod, ts, &mut out);
         }
         out
     }
 
-    fn tick(&mut self, ts: f64, held: impl Fn(u32) -> bool) -> Vec<Value> {
+    fn resync(&mut self, ts: f64, held: impl Fn(u32) -> bool) -> Vec<Value> {
         let mut out = Vec::new();
         for m in &mut self.0 {
-            if m.state != State::Idle && !held(m.vk) {
+            if m.state == State::Idle || held(m.vk) {
+                m.missing_since = None;
+            } else if ts >= *m.missing_since.get_or_insert(ts) + 0.250 {
                 m.cancel(ts, &mut out);
                 m.state = State::Idle;
-            } else if m.state == State::Pending && ts >= m.start + 0.150 {
+                m.missing_since = None;
+            }
+        }
+        out
+    }
+
+    fn tick_settle(&mut self, ts: f64) -> Vec<Value> {
+        let mut out = Vec::new();
+        for m in &mut self.0 {
+            if m.state == State::Pending && ts >= m.start + 0.150 {
                 m.state = State::Talking;
                 out.push(m.down());
             }
@@ -179,10 +196,10 @@ pub fn test_keys(csv: Option<&str>) -> Result {
                 if event == "talk_keys" {
                     keys.arm(&v["keys"], ts)
                 } else {
-                    keys.tick(ts, held)
+                    keys.resync(ts, held)
                 }
             }
-            "tick" => keys.tick(ts, |_| true),
+            "tick" => keys.tick_settle(ts),
             "keyDown" | "keyUp" | "flags" if v["autorepeat"] != true => {
                 let down = event == "keyDown" || event == "flags" && !modifiers.contains(&vk);
                 modifiers.retain(|&k| k != vk);
@@ -271,14 +288,27 @@ pub mod hook {
             }
         });
         thread::spawn(move || {
+            let mut next_poll = now() + 0.250;
             loop {
-                let out = match rx.recv_timeout(Duration::from_millis(10)) {
-                    Ok(Event::Key(vk, down, other, ts)) => keys.input(vk, down, other, ts),
-                    Ok(Event::Arm(list)) => keys.arm(&list, now()),
-                    Err(mpsc::RecvTimeoutError::Timeout) => keys.tick(now(), held),
+                let first = match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(event) => Some(event),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(_) => break,
                 };
-                out.into_iter().for_each(emit);
+                for event in first.into_iter().chain(rx.try_iter()) {
+                    let out = match event {
+                        Event::Key(vk, down, other, ts) => keys.input(vk, down, other, ts),
+                        Event::Arm(list) => keys.arm(&list, now()),
+                    };
+                    out.into_iter().for_each(emit);
+                    keys.tick_settle(now()).into_iter().for_each(emit);
+                }
+                let ts = now();
+                keys.tick_settle(ts).into_iter().for_each(emit);
+                if ts >= next_poll {
+                    next_poll = ts + 0.250;
+                    keys.resync(ts, held).into_iter().for_each(emit);
+                }
             }
         });
         tx
@@ -292,8 +322,8 @@ mod tests {
     fn hold_and_tap() {
         let mut k = Keys::new(None);
         assert!(k.input(0xa3, true, false, 1.).is_empty());
-        assert!(k.tick(1.149, |_| true).is_empty());
-        assert_eq!(k.tick(1.15, |_| true)[0]["ts"], 1.);
+        assert!(k.tick_settle(1.149).is_empty());
+        assert_eq!(k.tick_settle(1.15)[0]["ts"], 1.);
         assert_eq!(k.input(0xa3, false, false, 2.)[0]["held"], 1.);
         k.input(0xa3, true, false, 3.);
         let tap = k.input(0xa3, false, false, 3.05);
@@ -307,17 +337,57 @@ mod tests {
         assert!(k.input(65, true, true, 0.1).is_empty());
         assert!(k.input(0xa3, false, false, 0.2).is_empty());
         k.input(0xa3, true, false, 1.);
-        k.tick(1.2, |_| true);
+        k.tick_settle(1.2);
         assert_eq!(k.input(0xa2, true, true, 1.3)[0]["action"], "chord_cancel");
         assert!(k.input(0xa3, false, false, 1.4).is_empty());
         assert!(k.input(0xa3, true, true, 2.).is_empty());
         assert!(k.input(0xa3, false, false, 2.1).is_empty());
     }
     #[test]
+    fn settle_during_continuous_input() {
+        let mut k = Keys::new(None);
+        k.input(0xa3, true, false, 0.);
+        for i in 1..=32 {
+            let ts = i as f64 / 200.;
+            assert!(k.input(65, false, false, ts).is_empty());
+            let out = k.tick_settle(ts);
+            if i == 30 {
+                assert_eq!(out[0]["action"], "down");
+            } else {
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn clean_release_beats_a_transient_poll() {
+        let mut k = Keys::new(None);
+        k.input(0xa3, true, false, 0.);
+        k.tick_settle(0.15);
+        assert!(k.resync(0.25, |_| false).is_empty());
+        assert_eq!(k.input(0xa3, false, false, 0.26)[0]["action"], "up");
+        assert!(k.resync(0.5, |_| false).is_empty());
+    }
+
+    #[test]
+    fn stuck_key_needs_an_uninterrupted_grace_period() {
+        let mut k = Keys::new(None);
+        k.input(0xa3, true, false, 0.);
+        k.tick_settle(0.15);
+        assert!(k.resync(0.25, |_| false).is_empty());
+        k.input(65, false, false, 0.3);
+        assert!(k.resync(0.5, |_| false).is_empty());
+        assert!(k.resync(0.74, |_| false).is_empty());
+        assert_eq!(k.resync(0.75, |_| false)[0]["action"], "chord_cancel");
+        assert!(k.resync(1., |_| false).is_empty());
+        assert!(k.input(0xa3, false, false, 1.1).is_empty());
+    }
+
+    #[test]
     fn resync_and_rearm() {
         let mut k = Keys::new(None);
         k.input(0xa3, true, false, 0.);
-        assert!(k.tick(0.2, |_| false).is_empty());
+        assert!(k.resync(0.2, |_| false).is_empty());
         k.arm(&json!(["F13", "F13", "F24"]), 1.);
         assert_eq!(k.input(0x7c, true, false, 1.)[0]["action"], "down");
         assert!(k.input(0x7c, true, false, 1.1).is_empty());
@@ -330,8 +400,9 @@ mod tests {
             assert_eq!(k.arm(&invalid, 1.1)[0]["type"], "talk_keys_refused");
         }
         assert_eq!(k.names(), ["F13", "F24"]);
-        assert_eq!(k.tick(1.2, |_| false)[0]["action"], "chord_cancel");
-        assert!(k.input(0x7c, false, false, 1.3).is_empty());
+        assert!(k.resync(1.2, |_| false).is_empty());
+        assert_eq!(k.resync(1.45, |_| false)[0]["action"], "chord_cancel");
+        assert!(k.input(0x7c, false, false, 1.5).is_empty());
         k.input(0x87, true, false, 2.);
         assert_eq!(
             k.arm(&json!(["RightAlt", "RightShift", "RightMeta"]), 2.1)[0]["action"],
