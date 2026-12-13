@@ -13431,7 +13431,7 @@ class Overlay(Gtk.Application):
         self.rail_reader.set_visible(expanded)
         self.rail_more.set_icon_name("pan-down-symbolic" if expanded else "pan-up-symbolic")
         self.rail_more.set_tooltip_text("Collapse answer" if expanded else "Expand answer")
-        self.rail_more.update_state([Gtk.AccessibleState.EXPANDED], [expanded])
+        self.rail_more.update_state([Gtk.AccessibleState.EXPANDED], [int(expanded)])
         if self.answers:
             self.answer_at = self.answer_at + step if expanded else len(self.answers) - 1
             self.answer = self.answers[self.answer_at]
@@ -13497,7 +13497,7 @@ class Overlay(Gtk.Application):
             detail.set_visible(expanded)
             if arrow is not None:
                 arrow.set_from_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
-                button.update_state([Gtk.AccessibleState.EXPANDED], [expanded])
+                button.update_state([Gtk.AccessibleState.EXPANDED], [int(expanded)])
 
         def toggle(*_):
             self._rail_expanded.symmetric_difference_update({key})
