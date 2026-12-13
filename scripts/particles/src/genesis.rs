@@ -12,6 +12,7 @@ const MORPH: f64 = 0.6;
 const CHARGE: f64 = 0.5;
 const BACK: f64 = 0.45;
 const FALL: f64 = 0.8;
+const PULSE: f64 = 0.12;
 pub const SEND_FIRE: f32 = 2.43;
 
 struct Grain {
@@ -77,7 +78,8 @@ pub fn targets(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]]) {
     evaluate(now, age, fire_age, out, true);
 }
 
-/// Write the Genesis targets for a send to a thread already in flight.
+/// Write the Genesis targets for a send to a thread that already exists:
+/// the loop closes into the centre ball, flashes at the fire, and unwinds back into the loop.
 pub fn breath_targets(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]]) {
     evaluate(now, age, fire_age, out, false);
 }
@@ -107,13 +109,12 @@ fn evaluate(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]], burst: bool
     let radius = 13.0 * (1.0 - 0.32 * charge);
     let bearings =
         (burst && (0.0..BACK + FALL).contains(&fire_age)).then(|| bearings(grains, fire));
-    let draw = 1.0
-        - 0.16
-            * if fire_age < 0.0 {
-                smoother((age - 1.0) / (fire - 1.0))
-            } else {
-                1.0 - smoother(fire_age / 0.8)
-            };
+    let pulse = !burst && fire_age >= 0.0;
+    let done = if burst {
+        BACK + FALL
+    } else {
+        PULSE + 0.35 + FALL
+    };
 
     let out = &mut out[..GRAINS];
     for (rank, &slot) in phase_order.iter().enumerate() {
@@ -126,22 +127,29 @@ fn evaluate(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]], burst: bool
         let (sin, cos) = (along + flow).sin_cos();
         let (lx, ly, light) = (60.0 * sin, 52.0 * sin * cos, 0.775 + 0.225 * cos);
         let (mut x, mut y, mut brightness, mut z) = (lx, ly, light, 0.0);
-        if !burst {
-            x *= draw;
-            y *= draw;
-            brightness *= 1.0 + 1.9 * (1.0 - draw);
-        } else if fire_age < BACK + FALL {
+        if fire_age < done {
             let bx = spin_cos * sx + spin_sin * sz;
             let bz = -spin_sin * sx + spin_cos * sz;
             let by = tilt_cos * sy - tilt_sin * bz;
             let depth = tilt_sin * sy + tilt_cos * bz;
-            let ball_light = (0.24 + 0.3 * (0.5 + 0.5 * depth)) * (1.0 + 0.55 * charge);
-            let close = smoother((age - MORPH - 0.35 * lag) / close_len);
-            let (turn_sin, turn_cos) = (1.5 * close).sin_cos();
-            x = (turn_cos * lx - turn_sin * ly) * (1.0 - close) + bx * radius * close;
-            y = (turn_sin * lx + turn_cos * ly) * (1.0 - close) + by * radius * close;
-            brightness += (ball_light - brightness) * close;
-            z = depth * close;
+            let mut ball_light = (0.24 + 0.3 * (0.5 + 0.5 * depth)) * (1.0 + 0.55 * charge);
+            let mut close = smoother((age - MORPH - 0.35 * lag) / close_len);
+            if pulse {
+                close = close.min(1.0 - smoother((fire_age - PULSE - 0.35 * lag) / FALL));
+                ball_light += 0.6 * (-fire_age / 0.16).exp();
+            }
+            if close < 1.0 {
+                let (turn_sin, turn_cos) = (1.5 * close).sin_cos();
+                x = (turn_cos * lx - turn_sin * ly) * (1.0 - close) + bx * radius * close;
+                y = (turn_sin * lx + turn_cos * ly) * (1.0 - close) + by * radius * close;
+                brightness += (ball_light - brightness) * close;
+                z = depth * close;
+            } else {
+                x = bx * radius;
+                y = by * radius;
+                brightness = ball_light;
+                z = depth;
+            }
 
             if let Some(bearings) = &bearings {
                 let (sin, cos) = bearings[i].sin_cos();

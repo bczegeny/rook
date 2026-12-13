@@ -11623,7 +11623,8 @@ class _ParticleEngine:
         if scene.dispatch is not None:
             if scene.form not in devs_pack.SEND_FORMS:
                 SEND_CYCLE.append(SEND_CYCLE.pop(0))
-            self.change("form", form=SEND_CYCLE[0])
+            form = "breath" if SEND_CYCLE[0] == "send_genesis" and scene.send_burst < 1.0 else SEND_CYCLE[0]
+            self.change("form", form=form)
         elif scene.home:
             self.change("state", state="quiet" if scene.quiet else "rest")
         elif state == "thinking" and scene.activity and ACTIVITY_FORMS.get(scene.activity) not in devs_pack.SEND_FORMS:
@@ -11757,9 +11758,10 @@ class _ParticleEngine:
             self.layout = json.loads(data)
             self.layout_bytes = data
         self.update_input = bool(was_open or self.layout["open"])
-        if scene.form != self.layout["form"]:
+        form = "send_genesis" if self.layout["form"] == "breath" else self.layout["form"]
+        if scene.form != form:
             scene.prev, scene.prev_at = scene.form, scene.form_at
-            scene.form, scene.form_at = self.layout["form"], scene.last
+            scene.form, scene.form_at = form, scene.last
         if scene.flights:
             scene.flights.native_layout(scene, self.layout)
         # GSK can retain this frame after the next tick reuses the buffer. PyGObject copies bytes in bulk.
@@ -20494,6 +20496,19 @@ def _check_rust_engine():
             assert engine.layout["planets"][0]["x"] != p["x"]
             frames(82)
             assert not fl.visible() and not fl.spots and not engine.update_input
+            # Existing-thread wake send: selects Rust's ball-and-pulse ("breath"), never bangs, and throws a beam.
+            before = len(sent.call_args_list)
+            scene.handle({"state": "thinking", "activity": "t3_thread_send"}, scene.last)
+            scene.handle({"send": [{"id": "w1", "name": "Wake", "flight": "t9", "outcome": "pending"}]}, scene.last)
+            frames(40)
+            assert scene.send_burst == 0.0 and scene.form == "send_genesis" and engine.layout["form"] == "breath"
+            scene.handle({"send": [{"id": "w1", "outcome": "landed"}], "flights": [
+                {"id": "t9", "state": "working", "name": "Wake", "agent": "codex"}]}, scene.last)
+            frames(120)
+            cmds = [c.args[0] for c in sent.call_args_list[before:]]
+            assert "bang" not in cmds and "throw" in cmds, cmds
+            scene.handle({"state": "ready", "flights": []}, scene.last)
+            frames(20)
             pack = desk.config_dir() / "rook/themes/blue"
             pack.mkdir(parents=True)
             (pack / "manifest.json").write_text(json.dumps({"kind": "points", "icons": {}, "states": {},

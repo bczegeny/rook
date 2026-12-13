@@ -580,7 +580,8 @@ const RookPresence = (() => {
     if (state === "resting") state = "rest";
     else if (state === "dark" || state === "away") state = "quiet";
     else if (state === "thinking" && view.kind && view.kind !== "thinking") {
-      if (view.kind === "sending" || view.kind === "launching") state = "send";
+      if (view.kind === "sending") return sendCommand({ cmd: "form", form: "breath" });
+      else if (view.kind === "launching") state = "send";
       else if (view.kind === "speaking") state = "speaking";
       else if (view.kind === "game") return sendCommand({ cmd: "form", form: "sword3_a" });
       else return sendCommand({ cmd: "activity", activity: activities[view.kind] ?? view.kind });

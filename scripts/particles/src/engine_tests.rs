@@ -494,10 +494,14 @@ fn offscreen_abi() {
         assert!(command(r#"{"cmd":"hover","index":1}"#));
         assert_eq!(frame(DT, 768).0["hover"].uint(), Some(1));
         assert!(command(r#"{"cmd":"throw","index":1}"#));
+        frame(DT, 768);
+        let launch_comet = read(&(*h).gpu, &(*h).gpu.rows);
+        let bodies = (*h).gpu.time.orbit.bodies();
+        let end = bodies[SYSTEMS + 9][1] as usize;
+        let head = bytemuck::cast_slice::<_, [f32; 12]>(&launch_comet)[end];
+        assert!(head[0].abs() < 25., "comet should leave ball edge (~9px), got {}", head[0]);
         frame(0.35, 768);
         let g = &(*h).gpu;
-        let bodies = g.time.orbit.bodies();
-        let end = bodies[SYSTEMS + 9][1] as usize;
         let comet = read(g, &g.rows);
         assert!(
             bytemuck::cast_slice::<_, [f32; 12]>(&comet)[end..end + 72]
@@ -533,4 +537,47 @@ fn offscreen_abi() {
         assert!(size > 1);
         rook_engine_free(h);
     }
+}
+
+#[test]
+fn genesis_pulse_skips_bang() {
+    use crate::genesis;
+    let mut pre = [[0.; 4]; 640];
+    let mut flash = [[0.; 4]; 640];
+    let mut mid_pulse = [[0.; 4]; 640];
+    let mut mid_bang = [[0.; 4]; 640];
+    let mut done = [[0.; 4]; 640];
+    let fire = genesis::SEND_FIRE;
+
+    // Right before fire: both close into the tight centre ball (radius <= 13px).
+    genesis::breath_targets(10.0, fire - 0.01, -1.0, &mut pre);
+    let max_pre = pre.iter().map(|p| p[0].hypot(p[1])).fold(0.0_f32, f32::max);
+    assert!(max_pre < 10.0, "expected tight charged ball, max_r={max_pre}");
+
+    // Right at fire: pulse flashes bright while staying in the ball.
+    genesis::breath_targets(10.02, fire + 0.01, 0.01, &mut flash);
+    let pre_b: f32 = pre.iter().map(|p| p[2]).sum::<f32>() / 640.;
+    let flash_b: f32 = flash.iter().map(|p| p[2]).sum::<f32>() / 640.;
+    assert!(flash_b > pre_b + 0.4, "expected flash lift: {pre_b} -> {flash_b}");
+
+    // At fire + 0.25s: Big Bang detonates outward, while pulse stays compact and begins unwinding.
+    genesis::breath_targets(10.25, fire + 0.25, 0.25, &mut mid_pulse);
+    genesis::targets(10.25, fire + 0.25, 0.25, &mut mid_bang);
+    let mean_pulse = mid_pulse.iter().map(|p| p[0].hypot(p[1])).sum::<f32>() / 640.;
+    let mean_bang = mid_bang.iter().map(|p| p[0].hypot(p[1])).sum::<f32>() / 640.;
+    assert!(mean_pulse < 15.0 && mean_bang > 28.0, "pulse={mean_pulse} bang={mean_bang}");
+
+    // After PULSE + 0.35 + FALL (1.27s): fully unwound back onto the resting loop (width ~120px, z == 0).
+    genesis::breath_targets(11.35, fire + 1.35, 1.35, &mut done);
+    let max_x = done.iter().map(|p| p[0].abs()).fold(0.0_f32, f32::max);
+    let max_z = done.iter().map(|p| p[3].abs()).fold(0.0_f32, f32::max);
+    assert!(max_x > 58.0 && max_z < 1e-6, "expected loop: max_x={max_x} max_z={max_z}");
+
+    // Upgrading breath -> send_genesis mid-gather preserves the gather clock instead of restarting.
+    let mut p = Presence::new([0.85, 0.035, 1., 1.]);
+    p.select("breath", 10);
+    assert_eq!(p.name, "breath");
+    p.select("send_genesis", 50);
+    assert_eq!(p.name, "send_genesis");
+    assert!((p.age(50) - 40. * DT).abs() < 1e-5);
 }

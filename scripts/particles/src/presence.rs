@@ -114,6 +114,13 @@ impl Presence {
             }
             return;
         }
+        if self.name == "breath"
+            && name == "send_genesis"
+            && self.age(tick) < genesis::SEND_FIRE
+        {
+            self.name = name;
+            return;
+        }
         if self.since == 0 || self.age(tick) >= 0.31 * self.delay() {
             self.old = (self.name, self.since);
             self.held_y = self.form_y;
