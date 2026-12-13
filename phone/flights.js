@@ -28,10 +28,11 @@ const RookFlights = (() => {
   const SHOCK_LIFT = 5.0, SHOCK_BODY = 0.45, SHOCK_LINK = 14.0;
   const BANG_SEED = 0.45, BANG_OUT = 0.45, BANG_SPREAD = 0.4, BANG_IN = 0.85;
   const BANG = BANG_SEED + 0.4 * BANG_OUT + BANG_SPREAD + BANG_IN;
+  const METAL_BANG_DELAY = 2.43 + 0.4;  // Rust starts the birth after the Genesis charge and wave travel.
   const BANG_REACH = [0.5, 2.4], BANG_LIGHT = 0.95, NEWBORN_NAME = 1.2;
   const IGNITE_LIFT = 3.0, IGNITE_SIGMA = 26.0, RECEIVE_LIFT = 1.2, RECEIVE_TIME = 0.7;
   const THROW_TIME = 0.75, THROW_HELD = THROW_TIME + 5 * RECEIVE_TIME, THROW_HEAD = 2.4, THROW_ORB = 24;
-  const THROW_TRAIL = 48, THROW_TAIL = 0.2, THROW_PORT = 58, THROW_SWING = 70;
+  const THROW_TRAIL = 48, THROW_TAIL = 0.2, THROW_PORT = 9, THROW_SWING = 70;
   const BEAM_TIME = 0.55, BEAM_GAP = 0.4, BEAM_HEAD = 1.6, BEAM_GRAINS = 22, BEAM_LAG = 0.011, BEAM_KNOT = 5;
   const BEAM_BOW = 0.12, BEAM_STREAK = 50;
   const QUIET = 0.8, ASK_BREATH = 2.0, ASK_LOW = 0.55, ASK_HIGH = 1.35;
@@ -144,11 +145,136 @@ const RookFlights = (() => {
       closing: false, spin: 0, spinV: 0,  // The view closes; the orrery's pace and its rate (see stepBodies).
       phase: 0, traceA: 0, spread: 1, quiet: 0, returnSeats: null,
       ripples: [], shocks: [], throws: [], beams: [], fan: null, drawable: false, visible: false,
-      heldIds: [],  // The sends held as launches (see send): ids are per call, so the last 64 cover a turn.
+      heldIds: [],  // The sends held for their planet (see send): ids are per call, so the last 64 cover a turn.
+      heldLaunches: [],  // Subset of heldIds that launched a new thread (only launches get the Big Bang).
       turnFire: null,  // When this thinking turn's one genesis wave fires (see send), or null.
     };
 
     const visible = () => fl.give * fl.out > 0.001;
+    const native = () => typeof RookPresence !== "undefined" && RookPresence.stats.metalV2;
+    const metalBoxes = [];
+    let roster = [], metalOpen = false, metalHover = null, metalColors = null;
+    let metalContext = null, snapshot = null, layoutFresh = false, rosterDirty = true;
+    const returning = new Set();
+
+    // Keep a returning planet in Rust's roster until its last grains reach the loop.
+    function metalRoster(now) {
+      rosterDirty = false;
+      const planets = [];
+      for (const b of bodies.values()) {
+        if (planets.length === 16) break;
+        const moons = b.moons.filter((m) => m.gone === null).slice(0, 6).map(() => 0.21);
+        planets.push({ id: b.id, seed: hashId(b.id), seat: b.seat, size: b.look.size, rhythm: b.look.rhythm,
+                       family: b.hue, moons, name_half: metalContext.measure(b.name) / 2 });
+      }
+      const fresh = planets.filter((p) => !roster.some((old) => old.id === p.id) || returning.has(p.id));
+      for (const planet of roster) {
+        if (bodies.has(planet.id)) continue;
+        if (returning.has(planet.id) && planets.length < 16) planets.push(planet);
+      }
+      // Rust preserves events by ID. Remove an old return before the same thread wakes.
+      if (fresh.some((p) => returning.has(p.id))) {
+        roster = roster.filter((p) => !returning.has(p.id) || !bodies.has(p.id));
+        RookPresence.sendCommand({ cmd: "roster", planets: roster });
+      }
+      for (const id of returning) if (bodies.has(id) || !planets.some((p) => p.id === id)) returning.delete(id);
+      if (JSON.stringify(roster) !== JSON.stringify(planets)) {
+        roster = planets;
+        RookPresence.sendCommand({ cmd: "roster", planets });
+      }
+      if (!fanAtLoop(now)) return;
+      for (const p of fresh) {
+        const row = fl.fan.rows.find((r) => r.flight === p.id);
+        if (row ? !row.launch : !fl.fan.born) continue;
+        if (row) row.familiar = true;
+        bodies.get(p.id).bangAt = now + METAL_BANG_DELAY;
+        RookPresence.sendCommand({ cmd: "bang", index: roster.indexOf(p) });
+      }
+    }
+
+    function syncMetal(now, ctx = metalContext) {
+      if (!native() || !ctx) return;
+      metalContext = ctx;
+      fl.drawable = ctx.drawable && fl.view !== "off";
+      if (fl.fan && !ctx.thinking && fl.fan.leftAt === null) fl.fan.leftAt = now;
+      if (!ctx.thinking) fl.turnFire = null;
+      if (rosterDirty) metalRoster(now);
+      const fan = fanAtLoop(now);
+      const hover = fl.hoverOn || now < fl.hoverUntil;
+      const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
+        (fan || ctx.resting && (hover || fl.view === "always")));
+      if (metalOpen !== open) {
+        metalOpen = open;
+        layoutFresh = false;  // Wait for a fresh post-transition layout before firing throws.
+        RookPresence.sendCommand({ cmd: "orrery", open });
+      }
+      const drop = open ? (fan ? DROP : 0) : (snapshot?.open ? fl.drop : 0);
+      if (fl.drop !== drop) {
+        fl.drop = drop;
+        RookPresence.sendCommand({ cmd: "offset_y", value: drop });
+        // A bang or pulse selects Genesis/breath even if the host already reported the end of the turn.
+        if (!drop && ctx.resting && (snapshot?.form === "send_genesis" || snapshot?.form === "breath")) {
+          RookPresence.sendCommand({ cmd: "state", state: "rest" });
+        }
+      }
+      if (fan && open && !fl.fan.born && !fl.fan.pulsed) {
+        fl.fan.pulsed = true;
+        const active = snapshot?.form || ctx.form;
+        if (active !== "breath" && active !== "send_genesis") {
+          RookPresence.sendCommand({ cmd: "form", form: "breath" });
+        }
+      }
+      if (metalColors !== fl.planetColors) {
+        metalColors = fl.planetColors;
+        RookPresence.sendCommand({ cmd: "colors", value: metalColors ? "family" : "gold" });
+      }
+      const index = open && !fan ? roster.findIndex((p) => p.id === fl.hovered) : -1;
+      const hit = index < 0 ? null : index;
+      if (metalHover !== hit) {
+        metalHover = hit;
+        RookPresence.sendCommand({ cmd: "hover", index: hit });
+      }
+      if (fan && open && layoutFresh && snapshot?.open === 1 && !snapshot.closing) {
+        for (const row of fl.fan.rows) {
+          if (row.thrown || row.launch || !row.flight || now < fl.fan.t0 + row.begin || !bodies.has(row.flight)) continue;
+          const index = roster.findIndex((p) => p.id === row.flight);
+          if (index < 0) continue;
+          RookPresence.sendCommand({ cmd: "throw", index });
+          row.familiar = row.thrown = true;
+          break;  // Rust accepts one throw per tick.
+        }
+      }
+    }
+
+    function metalLayout(layout, now) {
+      snapshot = layout;
+      layoutFresh = true;
+      if (returning.size) {
+        for (const id of returning) if (!layout.planets.some((p) => p.id === id)) {
+          returning.delete(id);
+          rosterDirty = true;
+        }
+      }
+      syncMetal(now);
+      labels.length = metalBoxes.length = 0;
+      for (const p of layout.planets) {
+        const b = bodies.get(p.id);
+        if (!b) continue;
+        const x = (p.label_left + p.label_right) / 2, y = p.label_top, a = p.label_alpha;
+        if (a > 0 && p.label_right > p.label_left) {
+          labels.push({ id: b.id, kind: "name", text: b.name, x, y, a, width: p.label_right - p.label_left,
+                        hue: fl.planetColors ? b.hue : 0 });
+        }
+        if (layout.hover === p.index) {
+          const text = [b.model, flightAge(now - b.since), b.doing].filter(Boolean).join(" · ");
+          labels.push({ id: b.id, kind: "detail", text, x, y: y + 18, a });
+        }
+        if (layout.open === 1 && !layout.closing && !fl.fan) {
+          const r = BARE * p.radius;
+          metalBoxes.push([b.id, p.x - r, p.y - r, 2 * r, 2 * r]);
+        }
+      }
+    }
 
     // A send's fan (DispatchState): its rows and when it ends. Its rows draw nothing on the Mac; they time the
     // send's throws and births and hold the orrery open.
@@ -163,7 +289,7 @@ const RookFlights = (() => {
       if (now < end + DISPATCH_OUT) return true;
       // A planet's big bang still plays on the shown orrery: the fan keeps it open until the planet has formed.
       const banging = (b) => b.bangAt !== null && b.finishAt === null && now < b.bangAt + BANG;
-      if (visible() && [...bodies.values()].some(banging)) return true;
+      if ((native() ? metalOpen : visible()) && [...bodies.values()].some(banging)) return true;
       fl.fan = null;
       return false;
     }
@@ -204,25 +330,27 @@ const RookFlights = (() => {
       const list = items.filter((e) => e && typeof e === "object" && typeof e.id === "string").slice(0, 32);
       lead = max(DISPATCH_FORM, Number.isFinite(lead) ? lead : 0);
       fl.fan = {
-        t0: now, lead, settledAt: now, leftAt: null, born: false,
-        rows: list.map((e, k) => ({
-          id: e.id, name: String(e.name || "A thread"), outcome: normOutcome(e.outcome),
-          flight: typeof e.flight === "string" && e.flight ? e.flight : null, begin: lead + k * DISPATCH_STAGGER,
-          familiar: false, held: false, thrown: false,
-        })),
+        t0: now, lead, settledAt: now, leftAt: null, born: false, pulsed: false,
+        rows: list.map((e, k) => {
+          const flight = typeof e.flight === "string" && e.flight ? e.flight : null;
+          return {
+            id: e.id, name: String(e.name || "A thread"), outcome: normOutcome(e.outcome),
+            flight, launch: !flight || fl.heldLaunches.includes(e.id),
+            begin: lead + k * DISPATCH_STAGGER, familiar: false, held: false, thrown: false,
+          };
+        }),
       };
-      // Whether a row starts a thread: no planet in flight behind it (a launch, or a send that wakes a thread).
+      // Whether a row starts a planet on screen (a launch, or a send that wakes an idle thread).
       const starts = (r) => !r.flight || !bodies.has(r.flight) || bodies.get(r.flight).finishAt !== null;
-      // One wave a turn: a send after this turn's wave fired brings its planets in at their seats, with no new wave.
-      fl.fan.born = !(fl.turnFire !== null && now >= fl.turnFire) && fl.fan.rows.some(starts);
+      // One wave a turn: only launches get the Big Bang; sends to existing threads get the ball's pulse and beam.
+      fl.fan.born = !(fl.turnFire !== null && now >= fl.turnFire) && fl.fan.rows.some((r) => r.launch);
       if (fl.fan.born) fl.turnFire = fl.fan.t0 + fl.fan.lead;
-      if (fl.drawable) {  // A row that starts a thread shows as its planet's birth alone.
-        // Rook sends the turn's whole list again as each call streams in: a send held before stays held once its
-        // planet is in, so it is never thrown into its own new planet as a send.
+      if (fl.drawable) {  // A launch or wake shows on its planet alone: held so a repeated list never draws a strand.
         for (const r of fl.fan.rows) {
           if ((starts(r) || fl.heldIds.includes(r.id)) && r.outcome !== "not-landed" && r.outcome !== "unknown") {
             r.familiar = r.held = true;
             if (!fl.heldIds.includes(r.id)) fl.heldIds = [...fl.heldIds, r.id].slice(-64);
+            if (r.launch && !fl.heldLaunches.includes(r.id)) fl.heldLaunches = [...fl.heldLaunches, r.id].slice(-64);
           }
         }
       }
@@ -240,11 +368,11 @@ const RookFlights = (() => {
     function throwSends(now) {
       const f = fanAtLoop(now) && visible() ? fl.fan : null;
       for (const r of f ? f.rows : []) {
-        if (r.familiar || !r.flight || now > f.t0 + r.begin) continue;
+        if (r.thrown || r.launch || !r.flight || (now > f.t0 + r.begin && !r.held)) continue;
         const b = bodies.get(r.flight);
         if (!b || !b.last || b.finishAt !== null || (b.bangAt !== null && now < b.bangAt + BANG)) continue;
         r.familiar = r.thrown = true;
-        const t = f.t0 + r.begin;
+        const t = max(now, f.t0 + r.begin);
         if (!fl.throws.some((th) => th[0] === b.id && th[1] === t)) fl.throws.push([b.id, t]);
       }
       const due = f ? f.rows.filter((r) => r.thrown).map((r) => `${r.flight} ${f.t0 + r.begin}`) : [];
@@ -317,7 +445,7 @@ const RookFlights = (() => {
       b.origin = true;  // Born on screen: it condenses at its own seat.
       if (row) {
         row.familiar = true;
-        bang(b, when);
+        if (row.launch) bang(b, when);
       } else if (fl.shocks.some((s) => now - s < SHOCK_LINK)) {  // A send just burst for it.
         bang(b, when);
       }
@@ -326,6 +454,13 @@ const RookFlights = (() => {
 
     function finish(b, now) {
       if (fl.hovered === b.id) fl.hovered = null;
+      if (native() && metalOpen) {
+        const index = roster.findIndex((p) => p.id === b.id);
+        if (index >= 0) {
+          RookPresence.sendCommand({ cmd: "return", index });
+          returning.add(b.id);
+        }
+      }
       if (!visible()) {
         bodies.delete(b.id);
         return;
@@ -363,7 +498,7 @@ const RookFlights = (() => {
     // A new list from Rook: its differences from the last one become events.
     function apply(items, now) {
       const flights = cleanFlights(items, now);
-      if (!visible() && fanAtLoop(now) && fl.stage !== ORRERY) rebuild(ORRERY, now);  // A birth bangs on the stage it opens on.
+      if (!native() && !visible() && fanAtLoop(now) && fl.stage !== ORRERY) rebuild(ORRERY, now);
       const shown = visible();
       for (const f of flights) {
         const b = bodies.get(f.id);
@@ -373,7 +508,8 @@ const RookFlights = (() => {
         }
         if (b && b.finishAt !== null) continue;  // Still thinning: born again once it has gone.
         if (!b) {
-          born(f, now);
+          if (native()) add(f, now);
+          else born(f, now);
           continue;
         }
         b.name = f.name;
@@ -395,10 +531,12 @@ const RookFlights = (() => {
           }
         }
         for (const m of b.moons) if (m.gone === null && !kids.has(m.id)) m.gone = shown ? now : -Infinity;
+        if (native()) b.moons = b.moons.filter((m) => m.gone === null);
       }
       const ids = new Set(flights.map((f) => f.id));
       for (const b of [...bodies.values()]) if (!ids.has(b.id) && b.finishAt === null) finish(b, now);
       fl.known = new Map(flights.map((f) => [f.id, f]));
+      rosterDirty = true;
     }
 
     // The stage changed while hidden: the same flights, seated afresh, with no births.
@@ -440,6 +578,7 @@ const RookFlights = (() => {
       if (fl.hoverOn && !on) fl.hoverUntil = now + VIEW_HOVER_GRACE;
       fl.hoverOn = on;
       fl.hovered = hit && bodies.has(hit) ? hit : null;
+      syncMetal(now);
     }
 
     // ---- rows ----
@@ -1058,6 +1197,7 @@ const RookFlights = (() => {
 
     // Each planet's box the pointer may rest on, about the loop's centre, while its names show: [id, x, y, w, h].
     function boxes() {
+      if (native()) return metalBoxes;
       if (!fl.visible || fl.out < 0.5 || fl.fanK > 0.5) return [];
       const out = [];
       for (const b of bodies.values()) {
@@ -1070,7 +1210,8 @@ const RookFlights = (() => {
 
     // The room the page needs below its top and across, past the resting window: the orrery under a dropped presence.
     function room() {
-      const orrery = fl.fan !== null && fl.drawable || (fl.stage === ORRERY && fl.visible) || fl.drop > 1;
+      const orrery = fl.fan !== null && fl.drawable || (fl.stage === ORRERY && fl.visible) || fl.drop > 1 ||
+        native() && (metalOpen || snapshot?.open);
       return {
         minWidth: fl.view === "off" ? 0 : 2 * (CRESCENT.rx + 30 + 68),
         below: orrery ? DROP + ORRERY.cy + ORRERY.ry + ORRERY.size * SYSTEM_TALL + NAME_GAP + 34 : 0,
@@ -1078,10 +1219,10 @@ const RookFlights = (() => {
     }
 
     return {
-      apply, send, pulse, pointer, step, boxes, room, labels,
+      apply, send, pulse, pointer, step, boxes, room, labels, syncMetal, metalLayout,
       setView(v) {
         if (["hover", "always", "off"].includes(v)) fl.view = v;
-        if (v === "off") { bodies.clear(); fl.fan = null; }
+        if (v === "off") { bodies.clear(); fl.fan = null; rosterDirty = true; }
       },
       // The planet_colors setting, true or false: every frame's rows and names read it.
       setColors(on) {
@@ -1090,11 +1231,13 @@ const RookFlights = (() => {
       // Whether a hover on the resting loop may open the crescent: flights in flight, and room to draw them.
       hoverable: () => fl.view !== "off" && fl.drawable && [...bodies.values()].some((b) => b.finishAt === null),
       info: () => ({
-        stage: fl.stage.name, bodies: bodies.size, out: fl.out, give: fl.give, drop: fl.drop, fan: fl.fan !== null,
+        stage: native() ? "orrery" : fl.stage.name, bodies: bodies.size, out: native() ? snapshot?.open ?? 0 : fl.out,
+        give: fl.give, drop: fl.drop, fan: fl.fan !== null,
         shocks: fl.shocks.length, throws: fl.throws.length, grains: n, view: fl.view,
         light: rows.subarray(0, n * 6).reduce((sum, v, k) => (k % 6 === 2 ? sum + v : sum), 0),
         held: fl.fan ? fl.fan.rows.filter((r) => r.held).length : 0,
-        planets: [...bodies.values()].map((b) => ({ id: b.id, bangAt: b.bangAt, last: b.last, nameA: b.nameA })),
+        planets: native() ? snapshot?.planets ?? [] :
+          [...bodies.values()].map((b) => ({ id: b.id, bangAt: b.bangAt, last: b.last, nameA: b.nameA })),
       }),
     };
   }

@@ -43,7 +43,8 @@ def bake():
         for point in points:
             row = seed(name, point)
             data.extend(struct.pack("<8f", *row, *([0.0] * (8 - len(row)))))
-    Path(__file__).with_name("thinking.z").write_bytes(zlib.compress(data, 9))
+    planes = b"".join(data[i::32] for i in range(32))
+    Path(__file__).with_name("thinking.z").write_bytes(zlib.compress(planes, 9))
 
 
 if __name__ == "__main__":

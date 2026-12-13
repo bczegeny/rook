@@ -271,7 +271,8 @@ DATA7="$SB7/.local/share/rook"
 CFG7="$SB7/.config/rook"
 STATE7="$SB7/.local/state/rook"
 SYS7="$SB7/.config/systemd/user"
-mkdir -p "$DATA7/venv" "$DATA7/voice-phonon" "$CFG7" "$STATE7" "$SYS7"
+mkdir -p "$DATA7/venv" "$DATA7/voice-phonon" "$DATA7/native" "$CFG7" "$STATE7" "$SYS7"
+echo "library" >"$DATA7/native/librook_particles_v2.so"
 git clone -q "$REPO_ROOT" "$DATA7/live"
 mkdir -p "$DATA7/live/desktop/__pycache__"
 printf 'bytecode' >"$DATA7/live/desktop/__pycache__/rook.cpython-312.pyc"
@@ -285,11 +286,15 @@ import hashlib, json, sys
 from pathlib import Path
 mpath, data, sysd, sha, br = sys.argv[1:6]
 unit_sha = hashlib.sha256((Path(sysd) / "rook.service").read_bytes()).hexdigest()
+library = Path(data) / "native/librook_particles_v2.so"
 payload = {
     "version": 2,
     "created_config_dir": True,
     "created_state_dir": True,
+    "created_native_dir": True,
     "entries": [
+        {"path": str(library), "kind": "file", "role": "particles", "created": True,
+         "sha256": hashlib.sha256(library.read_bytes()).hexdigest()},
         {"path": f"{data}/live", "kind": "dir", "role": "prefix", "created": True, "commit": sha, "branch": br},
         {"path": f"{data}/venv", "kind": "dir", "role": "rook_venv", "created": True, "installed_files": []},
         {"path": f"{data}/voice-phonon", "kind": "dir", "role": "voice_venv", "created": True, "installed_files": []},
@@ -302,6 +307,7 @@ PY
 DRY7="$(run_in_sb "$SB7" bash "$UNINSTALL_SH" --dry-run 2>&1)"
 [ -d "$DATA7/live" ] && [ -f "$SYS7/rook.service" ] || fail "Dry-run removed files"
 REAL7="$(run_in_sb "$SB7" bash "$UNINSTALL_SH" --yes 2>&1)"
+[ ! -e "$DATA7/native" ] || fail "Clean uninstall left the native library directory"
 [ ! -e "$DATA7/live" ] && [ ! -e "$DATA7/venv" ] && [ ! -e "$DATA7/voice-phonon" ] && [ ! -e "$SYS7/rook.service" ] || fail "Clean uninstall missed an entry"
 [ ! -e "$DATA7/install-manifest.json" ] || fail "Clean uninstall should remove manifest when nothing remains"
 [ -f "$CFG7/settings.json" ] && [ -f "$STATE7/turns.jsonl" ] || fail "Default uninstall deleted config or state"

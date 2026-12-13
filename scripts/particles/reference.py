@@ -112,6 +112,7 @@ def bake():
     for row in rows:
         assert len(row) == 16
         put(*row)
+    (HERE / "grains.z").write_bytes(zlib.compress(data, 9))
     # Cache the same Pango lettering on both platforms, including family label colours.
     for theme in ("dark", "light"):
         ov._use_theme(theme)

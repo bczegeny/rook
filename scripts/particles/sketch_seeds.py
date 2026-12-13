@@ -82,8 +82,8 @@ def bake():
         put(width, len(delays), len(tail), dp.FORMS_META.get(name, {}).get("persp", 320),
             *fit, *ov.FORM_FIT.get(name, (1, 0, 0)))
         put(*delays, *order)
-        for row in rows:
-            put(*row, *([0] * (width - len(row))))
+        for column in range(width):
+            put(*(row[column] if column < len(row) else 0 for row in rows))
         put(*tail)
         print(name, len(rows), width)
 

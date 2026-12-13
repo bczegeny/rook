@@ -912,12 +912,13 @@ def check_strand_birth():
 
 
 def check_wake_send():
-    """A send that wakes a thread with no planet in flight shows as its planet's birth alone, like a launch: with other
-    planets in flight or none yet, and with a Bash call beside it. No strand, head or name draws, the genesis form holds
-    (never an old send form), and the planet bangs. A send to a planet in flight is thrown as a comet, with no strand.
+    """A send that wakes a thread with no planet in flight shows as its planet alone: with other planets in flight or
+    none yet, and with a Bash call beside it. No strand, head or name draws, the genesis form holds (never an old send
+    form), and nothing bangs: the thread exists, so its planet condenses and takes the ball's beam. A send to a planet
+    in flight is thrown as a comet, with no strand.
     A wake that failed has no planet, and its row draws nothing either."""
     wake = {"id": "k5", "name": NAMES[5], "flight": "oak/t5", "outcome": "pending"}
-    for ids in ((0, 1), ()):
+    for ids, wakes in (((0, 1), 1.2), ((), 1.2), ((), 2.4), ((0, 1), 2.8)):  # Its planet before, near or after the fire.
         sc, clock, run = live(ids=ids)
         assert (sc.flights is None) == (not ids)
         feed(sc, {"state": "thinking", "activity": "t3_thread_send"}, clock.t)
@@ -925,20 +926,21 @@ def check_wake_send():
         feed(sc, {"activity": "Bash"}, clock.t)  # A command beside it, and the list again as the calls stream in.
         feed(sc, {"send": [dict(wake)]}, clock.t)
         row = sc.dispatch.rows[0]
-        assert row.get("held") and sc.send_burst == 1.0, (ids, "the wake is held for its planet")
+        assert row.get("held") and sc.send_burst == 0.0, (ids, "the wake is held for its planet, with no big bang")
         for k in range(round(3.5 * FPS)):
-            if k == round(1.2 * FPS):
+            if k == round(wakes * FPS):
                 assert sc.dispatch_active(clock.t), ids
                 feed(sc, {"send": [{"id": "k5", "outcome": "landed"}]}, clock.t)
                 feed(sc, {"flights": roster([*ids, 5])}, clock.t)
-                assert sc.flights.flock.bodies["oak/t5"].bang_at is not None, (ids, "it bangs")
+                flock = sc.flights.flock
+                assert flock.bodies["oak/t5"].bang_at is None and not flock.shocks, (ids, "no big bang")
             run(1 / FPS)
             assert sc.form not in ("send_turbine", "send_array"), (ids, sc.form)
             ds = sc.dispatch
             if ds is not None:
                 assert ds.eval_gl_rows(clock.t) == [] and ds.reveal_rows(clock.t) == [], (ids, clock.t, "a strand")
                 assert sc.form == "send_genesis" or not sc.dispatch_active(clock.t), (ids, sc.form)
-        assert sc.flights.flock.throws == [], (ids, "thrown into its own new planet")
+        assert [th[0] for th in sc.flights.flock.throws] == ["oak/t5"], (ids, "the ball's beam lands in it")
     sc, clock, run = live(ids=(0, 1))  # A send to a planet in flight: a comet.
     feed(sc, {"state": "thinking", "activity": "t3_thread_send"}, clock.t)
     feed(sc, {"send": [{"id": "k0", "name": NAMES[0], "flight": "oak/t0", "outcome": "pending"}]}, clock.t)

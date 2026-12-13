@@ -204,7 +204,7 @@ except (ImportError, ValueError):
 # (primary + 1) when gst-plugin-va is there; _Clip falls back to software decoding when they fail.
 VIEW_PAINTABLE = True
 
-STATES = {"ready", "listening", "transcribing", "thinking", "permission", "speaking", "result", "error", "hidden"}
+STATES = {"ready", "listening", "transcribing", "thinking", "permission", "speaking", "result", "error", "hidden", "frame"}
 LABELS = {"listening": "LISTENING", "transcribing": "TRANSCRIBING", "thinking": "THINKING"}
 
 WIDTH = 740
@@ -466,7 +466,7 @@ def _use_light_look(name):
 GRAINS = 640
 SAND, TRICKLE = 200, 40  # The hourglass's sand in its two heaps, and its trickle; the rest draw the glass.
 FORM_FOR_STATE = {"listening": "ear", "transcribing": "rows", "thinking": "lattice", "speaking": "sphere",
-                  "permission": "question", "error": "sink"}
+                  "permission": "question", "error": "sink", "frame": "frame"}
 # Every other tool shows the lattice and THINKING. The find_* tools are WoWFriend's game lookups, which only arrive in
 # WoW mode.
 ACTIVITY_FORMS = {"find_npc": "figure2_a", "find_quest": "exclaim2_a", "find_item": "chest2_a",
@@ -5041,6 +5041,8 @@ class FlightsState:
         # the width a name wider than its room is drawn to (familiars.Familiars.names), or None.
         self.spots = []
         self.boxes = []  # (id, x, y, w, h) of each body the pointer may rest on, loop-relative, while names show.
+        self.native_open = self.native_away = False
+        self.native_hit = None
         self.edge = None  # Half the room names have about the loop: the stage's half width less its margin.
         self.foot = []  # The stage's foot line: (x0, y0, x1, y1, strength) about the loop (see CompanionStage.step).
         self.band = None  # Where names fade with the foot line, and how strongly, in the same form (see COMPANION_BAND).
@@ -5132,6 +5134,8 @@ class FlightsState:
             if self._flock(want).stage is not want:
                 self._rebuild(now, want)
         flock, shown = self._flock(), self.visible()
+        if scene.engine:
+            flock.native, flock.due = True, None
         self.settled = False
         for f in flights:
             fid, b = f["id"], flock.bodies.get(f["id"])
@@ -5185,10 +5189,10 @@ class FlightsState:
         self.known = {f["id"]: f for f in flights}
 
     def _born(self, f, now, scene):
-        """A new flight. Shown, it takes its own seat: when the fan shows its send, or a send's genesis burst just
+        """A new flight. Shown, it takes its own seat: when the fan shows its launch, or a send's genesis burst just
         left, it is born there in a big bang as the burst's wave reaches it, and that row's strand draws back and its
-        head and name give way to it; else it condenses there. Hidden, it simply takes its seat, unless a send's fan is
-        opening the view: then it is born so too."""
+        head and name give way to it; else it condenses there, and a send to it takes the ball's beam. Hidden, it
+        simply takes its seat, unless a send's fan is opening the view: then it is born so too."""
         if not self.visible() and not self._fan_at_loop(scene, now):
             return self._add(f, now)
         self._wave(scene, now)  # Its send's wave is due before the planet's bang is timed to it.
@@ -5199,9 +5203,11 @@ class FlightsState:
             b = self._add(f, now)
             b.origin = (0.0, 0.0)
             row["familiar"] = True  # Only once the body is in: a fault in _add leaves the fan row its own name.
-            # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang). This
-            # send's strand draws back into its port as it lights.
-            self.flock.bang(f["id"], at)
+            if row.get("launch"):
+                # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang).
+                # This send's strand draws back into its port as it lights.
+                self.flock.bang(f["id"], at)
+            # Else a thread that exists wakes: its planet condenses at its seat, and _throw gives it the ball's beam.
             if row.get("poured") is None:  # A launch's strand never left (see Scene.handle): it stays in its port.
                 row["poured"] = now - ds.t0
             return b
@@ -5230,14 +5236,16 @@ class FlightsState:
         throws a comet into that planet, and the planet glows as it lands (Familiars.throw)."""
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
         for row in ds.rows if ds is not None and self.visible() else ():
-            if row["familiar"] or row["more"] or not row.get("flight") or now > ds.t0 + row["begin"]:
-                continue  # Thrown already, a new planet's, folded, or its strand has left for its name.
+            if (row.get("thrown") or row.get("launch") or row["more"] or not row.get("flight")
+                    or now > ds.t0 + row["begin"] and not row.get("held")):
+                continue  # Thrown already, a new planet's, folded, or its strand has left for its name. A held wake
+                # has no strand: its beam waits for its planet, however late it comes.
             b = self.flock.bodies.get(row["flight"])
             if b is None or b.last is None or b.finish_at is not None or (
                     b.bang_at is not None and now < b.bang_at + familiars.BANG):
                 continue  # Not a planet in flight: the strand keeps its name.
             row["familiar"] = row["thrown"] = True
-            self.flock.throw(b.tid, ds.t0 + row["begin"])
+            self.flock.throw(b.tid, max(now, ds.t0 + row["begin"]))
         # No other throw is left to come: a send torn down, or one a later send replaced.
         due = {(r["flight"], ds.t0 + r["begin"]) for r in ds.rows if r.get("thrown")} if ds is not None else set()
         if any(th[1] > now and th not in due for th in self.flock.throws):
@@ -5277,15 +5285,18 @@ class FlightsState:
             self.flock.attend(fid, now)
         self.flock.beam(fid, way, now)
 
+    def hit(self, at):
+        if self.native_hit is not None:
+            return self.native_hit(at[0], at[1] + self.y_anchor) if self.boxes else None
+        # Boxes may overlap where an orbit crowds. The nearest body under the pointer wins.
+        return min(((tid, (x + w / 2 - at[0]) ** 2 + (y + h / 2 - at[1]) ** 2) for tid, x, y, w, h in self.boxes
+                    if x <= at[0] <= x + w and y <= at[1] <= y + h), key=lambda c: c[1], default=(None,))[0]
+
     def pointer(self, on_loop, now, at=None):
         """The pointer moved: on the resting loop or not, and where, loop-relative (None once it has left). Resting on
         a body's box while names show keeps the view open and shows that body's detail line. Off every box, the view
         closes VIEW_HOVER_GRACE s later. A click does nothing."""
-        hit = None
-        if at is not None:
-            # Boxes may overlap where an orbit crowds (a crescent's ends): the nearest body under the pointer wins.
-            hit = min(((tid, (x + w / 2 - at[0]) ** 2 + (y + h / 2 - at[1]) ** 2) for tid, x, y, w, h in self.boxes
-                       if x <= at[0] <= x + w and y <= at[1] <= y + h), key=lambda c: c[1], default=(None,))[0]
+        hit = self.hit(at) if at is not None else None
         on = on_loop or hit is not None
         if self.hover_on and not on:
             self.hover_until = now + VIEW_HOVER_GRACE
@@ -5339,10 +5350,10 @@ class FlightsState:
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
         docked = self.rail_half is not None and scene.game_origin is None  # The Panel shows its orrery always.
         out = (staged or hovered or fan or docked or (self.view == "always" and scene.game_origin is None)
-               ) and want is self.flock.stage
+               ) and (scene.engine is not None or want is self.flock.stage)
         # Only the GL dust frame draws flights: while Cairo draws the swarm (no GL, a flipbook pack, the reading surface,
         # a flight home after a drag) they ease out and then cost nothing.
-        resting = scene.home and scene.form == "loop" and not scene.dispatch_active(now)
+        resting = scene.home and (scene.engine is not None or scene.form == "loop") and not scene.dispatch_active(now)
         # On the companion stage and in the Panel the orbit stays through Rook's turn as it is: only the centre changes,
         # so the planets never blink with a state, but gives way to a diagram or a card's frame. Elsewhere flights give
         # way to every form but the resting loop and a send fan.
@@ -5354,6 +5365,29 @@ class FlightsState:
         if not give or fan or scene.flights_hidden:  # A send's orbit takes no pointer: its names have given way.
             self.hover_on, self.hover_until = False, -math.inf  # Giving way, or hidden: no leave may follow.
             self.flock.hover(None)  # Nor may its body stay hovered once the give-way ends.
+
+        if scene.engine is not None:
+            self.flock.native, self.flock.due = True, None
+            self.flock.stage, self.flock.last_t = want, now
+            self.measured = True
+            self._ride(scene, now, dt, fan)
+            self.native_open = out and give
+            if self.native_open:
+                self.native_away = away
+                self.give = 1.0
+                self.out = max(0.002, self.out)  # Reserve the wide canvas before the first Rust frame.
+            self._wave(scene, now)
+            self._throw(scene, now)
+            self.flock.expire_events(now)
+            self.flock.step_roster(now, dt)
+            for fid, f in self.known.items():
+                if f["state"] != "landed" and fid not in self.flock.bodies:
+                    self._born(f, now, scene)
+            return
+        if self.flock.native:
+            self.native_hit = None
+            self.native_open = self.native_away = False
+            self._rebuild(now, want)
 
         def ease(p, on, up, down):
             return min(1.0, p + dt / up) if on else max(0.0, p - dt / down)
@@ -5406,6 +5440,39 @@ class FlightsState:
         self.name_spots(now)
         # Closing (a cleared hover, the grace's end, a give-way) or hiding: no box, at once, while the view eases out.
         self.boxes = self.body_boxes() if out and give and not fan and not scene.flights_hidden else []
+
+    def native_layout(self, scene, layout):
+        """Convert the engine's working-centre coordinates to the loop-relative points GTK expects."""
+        flock, grow = self.flock, self.flock.stage.name_scale
+        self.out = self.out_p = flock.open_k = layout["open"]
+        self.give = self.give_p = float(self.out > 0)
+        self.y_anchor = layout["offset_y"]
+        flock.closing = layout["closing"]
+        self.spots, self.boxes = [], []
+        self.native_hit = scene.engine.hit
+        for b in flock.bodies.values():
+            b.last = None
+        for p in layout["planets"]:
+            b = flock.bodies[p["id"] if isinstance(p["id"], str) else scene.engine.ids[p["index"]]]
+            x, y = p["x"], p["y"] - self.y_anchor
+            b.last = x, y, p["depth"], p["radius"], 1.0
+            b.behind, b.name_a = float(p["behind"]), p["label_alpha"]
+            left, right = b.span = p["label_left"], p["label_right"]
+            top = p["label_top"] - self.y_anchor
+            b.low, b.half = top - y - familiars.NAME_GAP, (right - left) / 2
+            b.shown, b.cut = b.name, right - left if b.half + 0.01 < b.name_half else None
+            b.swap = float(b.cut is not None and b.told and b.tid == flock.hovered)
+            if b.name_a > 0.004 and b.half > 0 and flock.stage.names and not b.swap:
+                self.spots.append((_cased(b.name, "name"), left + b.name_half, top, b.name_a, -1.0, "c",
+                                   grow * familiars.NAME_SIZE, "name", b.cut, _name_tint(b.family)))
+        if self.native_open and self.out == 1 and not scene.flights_hidden and not scene.dispatch:
+            self.boxes = self.body_boxes()
+            for text, x, top, alpha, _, anchor in flock.details(scene.last):
+                self.spots.append((_cased(text, "label"), x, top, alpha, -1.0, anchor, grow, "label", None, None))
+        if self.staged:
+            for text, x, top, alpha, _, anchor, cut in flock.landed_parts(scene.last):
+                self.spots.append((_cased(text, "label"), x, top, alpha, -1.0, anchor,
+                                   grow * familiars.LANDED_SCALE, "label", cut, None))
 
     def gl_rows(self, now, y_off):
         """Every flights grain this frame as the dust engine's rows, about the working centre; [] while hidden."""
@@ -5666,6 +5733,7 @@ class Scene:
         # The main window's grains can run their springs on the chip (see _DustGL.draw_main): spring_gl says the chip
         # may run them, springs_on_gpu that it does now, with the targets Python works out each step in spring_steps.
         self.spring_gl = self.springs_on_gpu = False
+        self.engine = None
         self.grains_read = True  # Whether Python reads the chip's grains each frame (see _move and poll_springs).
         self.spring_steps, self.spring_kicks, self.spring_back = [], [], None
         self.spring_idx, self.spring_k = None, 1.0  # The grains the chip held at the last step, and their size.
@@ -5684,8 +5752,8 @@ class Scene:
         self.dispatch_hold = DISPATCH_HOLD
         self.monitor_width = 2000.0
         self.fanned_at = None  # The activity_at of the activity whose send fan has shown; after it, no send form.
-        self.send_burst = 1.0  # Genesis: 1 bursts for a send that starts a thread, 0 breathes out to one in flight.
-        self.held_sends = {}  # Ids of the sends held as launches (see handle), so a list sent again keeps them held.
+        self.send_burst = 1.0  # Genesis: 1 bursts for a send that starts a thread, 0 pulses to a thread that exists.
+        self.held_sends = {}  # Ids of the sends held (see handle), so a list sent again keeps them held: True a launch.
         self.genesis_fire = None  # When this thinking turn's one big bang fires (see handle), or None.
         # The companion stage (see CompanionStage): an acceleration every grain feels while the stage carries the presence, so it
         # travels as a body that trails a little; and the room a diagram lays out in there, or None for WIDTH_MAX.
@@ -5723,11 +5791,12 @@ class Scene:
             for b in fl.flock.bodies.values())
 
     def _infold(self):
-        """The orrery spirals into the send's gathered form after its fan (familiars.fold): the form holds where it is
-        until the orrery has gone. Only then does the turn's next form start, or the presence rise to its rest."""
+        """Keep the gathered send form while the Orrery folds into it."""
+        if self.engine and self.home:
+            return False  # Rust folds into the rising loop as soon as the fan finishes.
         fl = self.flights
         return (self.dispatch is not None and fl is not None and not fl.staged and fl.flock is not None
-                and fl.flock.stage is familiars.ORRERY and fl.visible())
+                and (fl.native_away if self.engine else fl.flock.stage is familiars.ORRERY) and fl.visible())
 
     def send_clock(self, now):
         """For the send forms: when the first strand leaves its port, and how far the form has gathered into its
@@ -5741,12 +5810,10 @@ class Scene:
         return ds.t0 + ds.rows[0]["begin"], gather
 
     def _send_new(self):
-        """Whether this send starts a thread: a row with no planet in flight behind it (a launch, whose thread has no
-        id yet, or a thread that is not in flight)."""
-        fl = self.flights
-        live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
+        """Whether this send starts a thread: a launch among its rows. Only a launch gets the big bang: a send to a
+        thread that exists, in flight or not, gets the ball's pulse."""
         rows = self.dispatch._tracked_rows() if self.dispatch is not None else []  # Folded rows count too.
-        return not rows or any(r.get("flight") not in live or live[r["flight"]].finish_at is not None for r in rows)
+        return not rows or any(r["launch"] for r in rows)
 
     def dispatch_leaving(self, now=None):
         if self.dispatch is None:
@@ -5857,7 +5924,8 @@ class Scene:
         if name == self.pack_name and themes_dir is None and (self.pack_kind != "flipbook" or self.flipbook is not None):
             if self.pack.get("_user") and self.pack_kind == "points":  # A newly forged form joins without a restart.
                 try:
-                    self.use_pack_forms(*pack_player.pack_forms(pack_player.load_pack(name, reload=True)))
+                    self.pack = pack_player.load_pack(name, reload=True)
+                    self.use_pack_forms(*pack_player.pack_forms(self.pack))
                 except Exception as exc:
                     print(f"theme pack {name}: its forms could not be read again ({exc})", file=sys.stderr, flush=True)
             return True
@@ -6174,6 +6242,9 @@ class Scene:
         if self.render is not None:
             self.render_reach_px = int(self.render["bottom"] + constellation.PAD)  # Its own bounds and a margin.
             self.render_width_px = min(WIDTH, self.render_form["size"][0])
+        elif self.state == "frame":
+            self.render_width_px = WIDTH
+            return math.ceil(self.read_rect[3] / 2) + 16
         elif now - self.render_gone > RENDER_HOLD:
             return None
         return self.render_reach_px
@@ -6281,6 +6352,12 @@ class Scene:
                     self.guide = {"text": text, "code": code, "until": guide.get("until"), "heard": False,
                                   "ends": now + seconds if timed else math.inf}
         state = msg.get("state")
+        if state == "frame":
+            w, h = msg.get("width"), msg.get("height")
+            if isinstance(w, (int, float)) and isinstance(h, (int, float)) and 48 <= w <= 736 and 48 <= h <= 240:
+                self.read_rect = (-w / 2, -h / 2, w, h)
+            else:
+                state = None
         if state in STATES:
             if state in FAN_TEARDOWN_STATES and self.dispatch_active(now):
                 # The turn moves on: the fan's teardown plays first, and the next state's form follows from it.
@@ -6355,6 +6432,8 @@ class Scene:
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
                     if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
+                        for r in ds._tracked_rows():  # A launch names no thread yet; sent again with its id, it still is.
+                            r["launch"] = not r["flight"] or bool(self.held_sends.get(r["id"]))
                         new = 1.0 if self._send_new() and not spent else 0.0
                         self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
                         if spent:
@@ -6365,10 +6444,10 @@ class Scene:
                                 self.genesis_fire = ds.burst_fire
                         if self.flights_view != "off" and not self.flights_faulted and self._flights_can_draw():
                             ds.orrery = True  # The orrery alone shows the send: births and comets, never a fan row.
-                            # A launch (no thread yet), or a send that wakes a thread with no planet in flight (see
-                            # _send_new), shows as its planet's birth alone: no strand, head, name or mark of its own.
+                            # A launch (no thread yet), or a send that wakes a thread with no planet in flight, shows
+                            # as its planet's birth alone (FlightsState._born): no strand, head, name or mark of its own.
                             # Rook sends the turn's whole list again as each call streams in, so a send held before
-                            # stays held once its planet is in: never a send's strand or comet.
+                            # stays held once its planet is in: never a send's strand.
                             fl = self.flights
                             live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
 
@@ -6381,8 +6460,8 @@ class Scene:
                             for row in ds.rows:  # "and N more" holds too when every folded row is a held launch.
                                 if all(r["held"] for r in ds.folded_rows) if row["more"] else launch(row):
                                     row["familiar"], row["poured"], row["held"] = True, -1.0, True
-                            self.held_sends.update(dict.fromkeys(
-                                r["id"] for r in ds._tracked_rows() if r.get("held") and r["id"] is not None))
+                            self.held_sends.update({
+                                r["id"]: r["launch"] for r in ds._tracked_rows() if r.get("held") and r["id"] is not None})
                             for k in list(self.held_sends)[:-64]:  # Ids are per call: the last 64 cover a turn.
                                 del self.held_sends[k]
         if isinstance(msg.get("planet_colors"), bool):  # Read by every frame's rows and names: a change shows at once.
@@ -6546,12 +6625,30 @@ class Scene:
         except Exception as error:
             self.flights_fault("step", error)
 
-    def step(self, now, held=False):
+    def native_points(self):
+        return (self.spring_gl and self.pack_kind == "points" and self.render is None and self.view is None
+                and self.reading is None and not devs_pack.LOOK.get("scrim_enabled"))
+
+    def step(self, now, held=False, engine=None):
         dt = min(0.1, max(0.0, now - self.last))
         self.last = now
         self.home = self.is_home(now, held)
+        self.engine = engine if engine and self.native_points() else None
         if self.flights is not None:
             self._step_flights(now)
+        if self.engine is not None:
+            self.springs_on_gpu = True
+            self.spring_steps.clear()
+            self.pending = 0.0
+            self.moved_at = now
+            self.swarm_vis = min(1.0, self.swarm_vis + dt / VIEW_SWARM_FADE)
+            if self.dispatch_active(now):
+                self.fanned_at = self.activity_at
+        else:
+            self._step_particles(now, dt)
+        self._step_labels(now, dt)
+
+    def _step_particles(self, now, dt):
         # Speaking levels are 0..1; only listening feeds the mic auto-range.
         if self.pending > 0 and self.state == "speaking":
             target = min(1.0, self.pending) ** 0.55
@@ -6757,6 +6854,7 @@ class Scene:
                 self._move(now, min(0.1, max(0.0, now - self.moved_at)))
                 self.moved_at = now
 
+    def _step_labels(self, now, dt):
         target = self.label_text(now)
         if self.pack_kind == "flipbook" and self.flipbook is not None:
             self.flipbook.set_state(pack_player.map_overlay_state(self), now)
@@ -11464,29 +11562,244 @@ class _DustGL:
         return builder.build(lambda *_: self.free.append((tex, sync, (w, h))), 1)
 
 
+class _ParticleEngine:
+    """One GTK thread owns the v2 handle and its two reusable output buffers."""
+
+    def __init__(self, lib):
+        self.lib = lib
+        ptr, size, f, u = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_float, ctypes.c_uint32
+        layout = [ptr, size, ctypes.POINTER(size)]
+        lib.rook_engine_new.argtypes = [ctypes.c_char_p, size]
+        lib.rook_engine_new.restype = ptr
+        lib.rook_engine_free.argtypes = [ptr]
+        lib.rook_engine_free.restype = None
+        lib.rook_engine_command.argtypes = [ptr, ctypes.c_char_p, size]
+        lib.rook_engine_command.restype = ctypes.c_bool
+        lib.rook_engine_step_render_rgba.argtypes = [ptr, f, u, u, f, f, f, ptr, size, *layout]
+        lib.rook_engine_step_render_rgba.restype = ctypes.c_bool
+        lib.rook_engine_layout.argtypes = [ptr, *layout]
+        lib.rook_engine_layout.restype = ctypes.c_bool
+        lib.rook_engine_hit_test.argtypes = [ptr, f, f]
+        lib.rook_engine_hit_test.restype = ctypes.c_int32
+        self.pixels = self.last = self.pack = self.roster_key = None
+        self.layout_buf, self.length = ctypes.create_string_buffer(4096), size()
+        self.layout, self.sent, self.events, self.ids = {}, {}, set(), []
+        self.level_at = -math.inf
+        self.layout_bytes = None
+        self.origin, self.update_input = (0, 0), False
+        self.anchor = self.glide = self.wide = 0.0
+        self.handle = None  # A viewer or flipbook alone never starts Vulkan.
+
+    def close(self):
+        if self.handle:
+            self.lib.rook_engine_free(self.handle)
+            self.handle = None
+
+    def hit(self, x, y):
+        i = self.lib.rook_engine_hit_test(self.handle, x, y)
+        return self.ids[i] if 0 <= i < len(self.ids) else None
+
+    def command(self, cmd, **args):
+        data = json.dumps({"cmd": cmd, **args}, ensure_ascii=False, separators=(",", ":")).encode()
+        if not self.lib.rook_engine_command(self.handle, data, len(data)):
+            raise RuntimeError(f"Rust rejected {cmd}")
+
+    def change(self, cmd, **args):
+        # State, activity, frame and form all replace the same selection.
+        key = "selection" if cmd in ("state", "activity", "frame", "form") else cmd
+        if self.sent.get(key) != (cmd, args):
+            self.command(cmd, **args)
+            self.sent[key] = cmd, args
+
+    def select(self, scene):
+        if self.pack is not scene.pack and self.pack != scene.pack:
+            if self.pack is not None or scene.pack_name != pack_player.DEFAULT_PACK:
+                manifest = {k: v for k, v in scene.pack.items() if not k.startswith("_")}
+                manifest.setdefault("kind", "points")
+                self.change("manifest", manifest=manifest if scene.pack_name != pack_player.DEFAULT_PACK else None)
+                self.sent.pop("selection", None)
+            self.pack = scene.pack
+        state = scene.state
+        if scene.dispatch is not None:
+            if scene.form not in devs_pack.SEND_FORMS:
+                SEND_CYCLE.append(SEND_CYCLE.pop(0))
+            form = "breath" if SEND_CYCLE[0] == "send_genesis" and scene.send_burst < 1.0 else SEND_CYCLE[0]
+            self.change("form", form=form)
+        elif scene.home:
+            self.change("state", state="quiet" if scene.quiet else "rest")
+        elif state == "thinking" and scene.activity and ACTIVITY_FORMS.get(scene.activity) not in devs_pack.SEND_FORMS:
+            self.change("activity", activity=scene.activity)
+        elif state == "thinking" and scene.think_plan:
+            each, first = scene.think_plan
+            turn = int((scene.last - scene.state_at) / each)
+            others = devs_pack.THINK_OTHERS
+            form = devs_pack.THINK_ANCHOR if turn % 2 == 0 else others[(turn // 2 + first) % len(others)]
+            self.change("form", form=form)
+        elif state == "listening" and FORM_FOR_STATE[state] == "ear" and scene.pack_name == pack_player.DEFAULT_PACK:
+            self.change("form", form="ear")
+        elif state == "result":
+            self.change("form", form="cloud")
+        elif state == "frame":
+            self.change("frame", width=scene.read_rect[2], height=scene.read_rect[3])
+        else:
+            self.change("state", state="waiting" if state == "permission" else state)
+        if self.level_at != scene.level_at:
+            self.level_at = scene.level_at
+            if state in ("listening", "speaking"):
+                self.command("mic_rms" if state == "listening" else "speech_level", value=scene.said)
+
+    def flights(self, scene):
+        fl = scene.flights
+        flock = fl.flock if fl else None
+        ids = flock.order[:16] if flock else []
+        key = (flock, fl.known if fl else None, ids, flock.stage if flock else None, _flight_font())
+        if key != self.roster_key:
+            planets = []
+            for i, tid in enumerate(ids):
+                b = flock.bodies[tid]
+                b.name_half = fl.width(_cased(b.name, "name"), flock.stage.name_scale * familiars.NAME_SIZE) / 2
+                planets.append(dict(id=tid if len(tid.encode()) <= 256 else i, size=b.spec.size, rhythm=b.rhythm,
+                                    lap=b.spec.lap, family=familiars.HUES.get(b.family, 0), seed=b.seed,
+                                    moons=[y.spec.size for y in b.young if y.gone is None][:6], name_half=b.name_half))
+            self.change("roster", planets=planets)
+            self.roster_key, self.ids = key, ids
+        opened = bool(fl and fl.native_open)
+        crescent = bool(fl and fl.flock and fl.flock.stage.base is familiars.CRESCENT)
+        self.change("orrery", open=opened, crescent=crescent)
+        self.change("colors", value="family" if familiars.PLANET_HUES else "gold")
+        hover = flock.hovered if opened and self.layout.get("open") == 1 else None
+        self.change("hover", index=ids.index(hover) if hover in ids else None)
+        due = set()
+        if flock:
+            for tid in ids:
+                b = flock.bodies[tid]
+                if b.finish_at is not None and scene.last >= b.finish_at:
+                    due.add(("return", tid, b.finish_at))
+                elif b.bang_at is not None:
+                    due.add(("bang", tid, b.bang_at))
+            due.update(("throw", tid, at) for tid, at in flock.throws if tid in ids and at <= scene.last)
+        for cmd, tid, at in due - self.events:
+            if cmd == "throw" and self.layout.get("open") != 1:
+                due.remove((cmd, tid, at))  # Rust only accepts a throw once the orbit has fully opened.
+                continue
+            if cmd == "bang" and not opened:
+                continue
+            self.command(cmd, index=ids.index(tid))
+            if cmd == "bang":
+                self.sent.pop("selection", None)  # A birth selects genesis in Rust.
+        self.events = due
+
+    def _crop(self, scene, width, height, centre, scale, at_rest):
+        """Keep the crop on whole device pixels. The springs stay in working-centre coordinates."""
+        cx, cy = centre
+        orbit = scene.flights and scene.flights.visible()
+        if self.wide:
+            return 0, 0, width, height
+        if orbit:
+            w, h, y = 768, 360, cy + scene.flights_y_offset()
+        elif self.glide or not at_rest or self.layout.get("active"):
+            w, h, y = 256, 208, (cy + scene.rest_y_offset() if at_rest else cy)
+        else:
+            w, h, y = 192, 128, cy + scene.rest_y_offset()
+        w = min(width, math.ceil(w * scale / 64) * 64)
+        # The bloom pass samples at quarter resolution. Keep its grid fixed across crops.
+        h = min(height, math.ceil(h * scale / 4) * 4)
+        x = min((width - w) // 4, max(0, round((cx * scale - w / 2) / 4))) * 4
+        if (self.glide or (not orbit and at_rest and self.layout.get("active"))
+                or orbit and (not scene.home or abs(scene.flights_y_offset() - scene.rest_y_offset()) > 1)):
+            return x, 0, w, height
+        y = min((height - h) // 4, max(0, round((y * scale - h / 2) / 4))) * 4
+        return x, y, w, h
+
+    def draw(self, scene, width, height, centre, scale):
+        if not self.handle:
+            self.handle = self.lib.rook_engine_new(None, 0)
+            if not self.handle:
+                raise RuntimeError("could not start the Rust particle engine")
+        prev_selection = self.sent.get("selection")
+        self.select(scene)
+        selection_changed = self.sent.get("selection") != prev_selection
+        self.change("theme", value="light" if PALETTE is THEMES["light"] else "dark")
+        rest_y = scene.rest_y_offset()
+        self.change("rest_y", value=rest_y)
+        self.change("loop_scale", value=familiars.panel_loop_scale(scene.rail_half)
+                    if scene.rail_half and scene.game_origin is None else 1.0)
+        form_y = scene.dispatch_y_offset() if scene.dispatch else 0.0
+        self.change("form_y", value=form_y)
+        self.change("orbit_y", value=scene.flights_y_offset())
+        viewport = "wide" if width >= WIDTH * scale else "compact"
+        self.change("viewport", value="auto" if scene.flights_staged else viewport)
+        self.flights(scene)
+        dt = 1 / 60 if self.last is None else min(0.1, max(0.0, scene.last - self.last))
+        self.last = scene.last
+        at_rest = (scene.home and not scene.dispatch) or (not selection_changed and self.layout.get("form") == "loop")
+        anchor = 0.0 if at_rest else form_y - rest_y
+        self.glide = 1.2 if anchor != self.anchor else max(0.0, self.glide - dt)
+        self.anchor = anchor
+        self.wide = 1.2 if scene.dispatch or scene.state == "frame" else max(0.0, self.wide - dt)
+        x, y, visible, height = self._crop(scene, width, height, centre, scale, at_rest)
+        self.origin = x, y
+        # Pad only the readback when the window itself is narrower than an aligned crop.
+        width = (visible + 63) // 64 * 64
+        size = width * height * 4
+        if self.pixels is None or len(self.pixels) != size:
+            self.pixels = ctypes.create_string_buffer(size)
+        self.length.value = 0
+        ok = self.lib.rook_engine_step_render_rgba(
+            self.handle, dt, width, height, scale, centre[0] * scale - x, centre[1] * scale - y, self.pixels, size,
+            self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
+        if not ok and self.length.value > len(self.layout_buf):
+            self.layout_buf = ctypes.create_string_buffer(self.length.value)
+            ok = self.lib.rook_engine_layout(self.handle, self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
+        if not ok:
+            raise RuntimeError("Rust could not render the particle frame")
+        was_open = self.layout.get("open", 0)
+        data = self.layout_buf[:self.length.value]
+        if data != self.layout_bytes:
+            self.layout = json.loads(data)
+            self.layout_bytes = data
+        self.update_input = bool(was_open or self.layout["open"])
+        form = "send_genesis" if self.layout["form"] == "breath" else self.layout["form"]
+        if scene.form != form:
+            scene.prev, scene.prev_at = scene.form, scene.form_at
+            scene.form, scene.form_at = form, scene.last
+        if scene.flights:
+            scene.flights.native_layout(scene, self.layout)
+        # GSK can retain this frame after the next tick reuses the buffer. PyGObject copies bytes in bulk.
+        return Gdk.MemoryTexture.new(visible, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+                                     GLib.Bytes.new(self.pixels.raw), width * 4)
+
+
 class _NativeDust(_DustGL):
-    """The live GTK layer owns the scene. Rust runs its springs and paints its particle texture.
-    GL stays available for the viewer edge atlas, custom packs and a failed native frame.
-    Build scripts/particles with cargo build --locked --release --lib. Install librook_particles.so
-    at the versioned path below to opt in. Put use-gl beside it to revert on overlay reload."""
+    """Rust owns the main points scene. GL draws viewer edges, flipbooks and live diagrams."""
 
     @classmethod
-    def create(cls, display):
-        path = desk.data_dir() / "rook/native/librook_particles_v1.so"
+    def create(cls, display, context=None):
+        folder = desk.data_dir() / "rook/native"
+        override = os.environ.get("ROOK_PARTICLES_LIB")
+        path = folder / "librook_particles_v2.so"
+        if override and os.path.isabs(override):
+            path = folder / override
+        elif not path.is_file():
+            path = folder / "librook_particles_v1.so"
         if (PARTICLE_VARIANT != "C" or os.environ.get("ROOK_PARTICLES") == "gl"
-                or not path.is_file() or path.with_name("use-gl").exists()):
-            return _DustGL(display)
+                or not path.is_file() or (folder / "use-gl").exists() or path.with_name("use-gl").exists()):
+            return _DustGL(display, context)
         try:
-            return cls(display, path)
+            return cls(display, path, context)
         except Exception as error:
             print(f"Rust particle setup failed, using GL: {error}", file=sys.stderr, flush=True)
-            return _DustGL(display)
+            return _DustGL(display, context)
 
     def __init__(self, display, path, context=None):
         super().__init__(display, context)
-        self.frame = ctypes.CDLL(os.fspath(path)).rook_frame_v1
-        self.frame.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
-        self.frame.restype = ctypes.c_bool
+        lib = ctypes.CDLL(os.fspath(path))
+        self.engine = _ParticleEngine(lib) if hasattr(lib, "rook_engine_new") else None
+        self.frame = None
+        if self.engine is None:
+            self.frame = lib.rook_frame_v1
+            self.frame.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+            self.frame.restype = ctypes.c_bool
         self.native_rows = self.art_key = None
         self.sample_mode = None
 
@@ -11607,6 +11920,9 @@ class _NativeDust(_DustGL):
 
     def _fallback(self, scene, error):
         print(f"Rust particle frame failed, using GL: {error}", file=sys.stderr, flush=True)
+        if self.engine:
+            self.engine.close()
+            self.engine = scene.engine = None
         self.frame = None
         if self.native_rows is not None and self.spring_scene is scene:
             self._publish(scene, release=True)
@@ -11636,6 +11952,18 @@ class _NativeDust(_DustGL):
         super().catch_up(scene)
 
     def draw_main(self, scene, w, h, centre, scale, under, window=False):
+        if self.engine and scene.engine is self.engine:
+            if scene.native_points() and under is None and not window:
+                try:
+                    if self.springs_owned:
+                        self.read_springs(scene)
+                    return self.engine.draw(scene, math.ceil(w * scale), math.ceil(h * scale), centre, scale)
+                except Exception as error:
+                    self._fallback(scene, error)
+            scene.engine = None
+            if scene.flights:
+                scene._step_flights(scene.last)
+            scene._step_particles(scene.last, 1 / 60)
         if self.frame and scene.pack_name == pack_player.DEFAULT_PACK and under is None and not window:
             if self.springs_owned and self.native_rows is None:
                 super().read_springs(scene)
@@ -12335,7 +12663,7 @@ class Overlay(Gtk.Application):
         self.reader = self.reader_box = None
         self.reader_ready = False
         self._buffer = b""
-        self._region_key = None
+        self._region_key = self._idle_geometry = None
         self._caption_drawn = False
         self._caption_key = None  # What the caption area last queued to draw.
         self._caption_h = CAPTION_H  # The caption area's height: taller while a code guide shows in a turn.
@@ -14355,7 +14683,7 @@ class Overlay(Gtk.Application):
                 self._dust_gl.read_springs(self.scene)
             except Exception as error:  # A driver error: Cairo draws from here on, from Python's copy a frame behind.
                 print(f"the GL grains failed, so Cairo draws them: {error}", file=sys.stderr, flush=True)
-                self._dust_gl = False
+                self._disable_gl()
         self.scene.spring_steps.clear()
 
     def _springs_to(self, gl):
@@ -14446,6 +14774,16 @@ class Overlay(Gtk.Application):
         """The GL frame that draws the main window's grains: the dust surface's while it is up, else GTK's."""
         return self._surface.gl if self._surface is not None else self._gl()
 
+    def _disable_gl(self):
+        if isinstance(self._dust_gl, _NativeDust) and self._dust_gl.engine:
+            self._dust_gl.engine.close()
+            self.scene.engine = None
+        self._dust_gl = False
+
+    def do_shutdown(self):
+        self._disable_gl()
+        Gtk.Application.do_shutdown(self)
+
     def _gl(self):
         """The GL frame, made on first use; None when GL is not chosen or has failed (logged once)."""
         if not self._dust_on_gpu():
@@ -14455,7 +14793,7 @@ class Overlay(Gtk.Application):
                 self._dust_gl = _NativeDust.create(self.viewer.get_display())
             except Exception as error:  # No GL, or a driver error: Cairo draws from here on.
                 print(f"the viewer's GL frame failed, so Cairo draws it: {error}", file=sys.stderr, flush=True)
-                self._dust_gl = False
+                self._disable_gl()
                 return None
         return self._dust_gl
 
@@ -14482,7 +14820,7 @@ class Overlay(Gtk.Application):
             self._springs_to(self._dust_gl)
         except Exception as error:
             print(f"the GL grains failed, so Cairo draws them: {error}", file=sys.stderr, flush=True)
-            self._dust_gl = False
+            self._disable_gl()
             return False
         under = scene.main_scrim(scale, cx, cy)
         try:
@@ -14492,13 +14830,16 @@ class Overlay(Gtk.Application):
                 self._drop_bad_scene("gl_draw", error, time.monotonic())
                 return False
             print(f"the GL grains failed, so Cairo draws them: {error}", file=sys.stderr, flush=True)
-            self._dust_gl = False
+            self._disable_gl()
             scene.springs_on_gpu = scene.spring_gl = False
             scene.spring_steps.clear()
             return False
-        if isinstance(self._dust_gl, _NativeDust) and self._dust_gl.native_rows is not None:
+        if scene.engine and scene.engine.update_input:
+            self._update_input_region()
+        if isinstance(self._dust_gl, _NativeDust) and (scene.engine or self._dust_gl.native_rows is not None):
             self._dust_gl.sample(self.area.get_frame_clock(), "Panel" if self._rail_pinned() else "Overlay")
-        snap.append_texture(texture, Graphene.Rect().init(0, 0, texture.get_width() / scale,
+        x, y = scene.engine.origin if scene.engine else (0, 0)
+        snap.append_texture(texture, Graphene.Rect().init(x / scale, y / scale, texture.get_width() / scale,
                                                            texture.get_height() / scale))
         try:
             self._append_labels(snap, w, h, scale)
@@ -14643,7 +14984,7 @@ class Overlay(Gtk.Application):
             parts = self._dust_gl.draw(scene, rects, scene.moved_at, centre, self._view_scale(), clips=clips)
         except Exception as error:  # No GL, or a driver error: Cairo draws the frame from here on.
             print(f"the viewer's GL frame failed, so Cairo draws it: {error}", file=sys.stderr, flush=True)
-            self._dust_gl = False
+            self._disable_gl()
             scene.dust_gl = False
             scene._step_dust(scene.moved_at)
             return False
@@ -14975,7 +15316,13 @@ class Overlay(Gtk.Application):
         k = stage.zoom
         self._springs_to(gl)
         texture = gl.draw_main(scene, bw / k, bh / k, centre, scale * k, scene.main_scrim(scale * k, *centre))
-        snap.append_texture(texture, Graphene.Rect().init(bx, by, bw, bh))
+        if scene.engine and scene.engine.update_input:
+            self._update_input_region()
+        rect = bx, by, bw, bh
+        if scene.engine:
+            x, y = scene.engine.origin
+            rect = bx + x / scale, by + y / scale, texture.get_width() / scale, texture.get_height() / scale
+        snap.append_texture(texture, Graphene.Rect().init(*rect))
         if fan:  # The fan's names, at the presence's size and set at that size, in the panel.
             snap.save()
             snap.translate(Graphene.Point().init(bx, by))
@@ -16059,7 +16406,7 @@ class Overlay(Gtk.Application):
         fl = self.scene.flights
         at = self._flights_at(x, y) if fl is not None and fl.boxes else None
         if (fl is not None and at is not None and not self._on_loop(x, y)
-                and any(bx <= at[0] <= bx + bw and by <= at[1] <= by + bh for _, bx, by, bw, bh in fl.boxes)):
+                and fl.hit(at) is not None):
             self.carry = None  # A press on a flight's body moves nothing: only the loop carries Rook.
             return
         self.carry = [_hypr_socket("j/cursorpos"), (self.left, self.top), (x, y), False]
@@ -16437,11 +16784,11 @@ class Overlay(Gtk.Application):
         # and not while the reading surface draws the grains or while a flipbook pack (Nova) is active.
         flipbook_active = (self.scene.pack_kind == "flipbook" and self.scene.flipbook is not None
                            and self.scene.form != "render" and not self.scene.dispatch_nova_standin(now))
-        self.scene.spring_gl = ((not flipbook_active) and self._main_gl() is not None
-                                and self.reader_box is None and self.flight is None)
+        gl = None if flipbook_active else self._main_gl()
+        self.scene.spring_gl = gl is not None and self.reader_box is None and self.flight is None
         if not flipbook_active and self.scene.springs_on_gpu and self.scene.spring_gl:
             try:
-                self._main_gl().follow(self.scene)
+                gl.follow(self.scene)
             except Exception as error:
                 if self._surface is None:
                     raise
@@ -16463,7 +16810,7 @@ class Overlay(Gtk.Application):
         self.scene.flights_panel = ((self.answer_open or self.answer_mix > 0) and not holds or self._stage_panel
                                     or self.card.get_visible() or (stage is not None and stage.panel_scene is not None))
         try:
-            self.scene.step(now, self._held())
+            self.scene.step(now, self._held(), gl.engine if isinstance(gl, _NativeDust) else None)
         except Exception as error:
             if self.scene.render is None:
                 raise
@@ -16484,7 +16831,7 @@ class Overlay(Gtk.Application):
                 self._dust_gl.catch_up(self.scene)
             except Exception as error:
                 print(f"the GL grains failed, so Cairo draws them: {error}", file=sys.stderr, flush=True)
-                self._dust_gl = False
+                self._disable_gl()
         self.opacity += ((1.0 if show else 0.0) - self.opacity) * _glide(dt, 0.11 if show else 0.12)
         if show and self.opacity > 0.995:
             self.opacity = 1.0
@@ -16509,7 +16856,14 @@ class Overlay(Gtk.Application):
             self._caption_h = caption_h
             self.caption_area.set_content_height(caption_h)
         self._step_home(now)
-        self._update_input_region()
+        # A settled native loop keeps its input region until its allocation or contents change.
+        idle = (self.scene.engine and home and stage is None and not self.scene.captions
+                and not self.card.get_visible() and not (self.scene.flights and self.scene.flights.visible()))
+        geometry = (self.area.get_width(), self.area.get_height(), self.column.get_width(),
+                    self.scene.rest_pad, self._dispatch_cx) if idle else None
+        if not idle or self._region_key is None or geometry != self._idle_geometry:
+            self._update_input_region()
+        self._idle_geometry = geometry
         self._sync_reader()
         self._step_viewer(now)
         if self._surface is not None:
@@ -20015,6 +20369,185 @@ def _check_answer_while_busy():
     print("the answer card while busy, and its typing box: ok")
 
 
+def _check_rust_engine():
+    """Run the GTK points path against the real v2 library without a desktop window."""
+    from unittest.mock import patch
+
+    ctx, why = _surfaceless_gl()
+    assert ctx, why
+    gl = _NativeDust.create(None, ctx)
+    assert isinstance(gl, _NativeDust) and gl.engine, "Set ROOK_PARTICLES_LIB to the absolute v2 library path"
+    engine, scene = gl.engine, Scene(0.0)
+    scene.spring_gl = True
+    scene.lift = 360
+    assert scene.rest_y_offset() < -300
+    centre = (WIDTH / 2, scene.lift + ORB / 2)
+    times = []
+
+    def centroid(texture):
+        alpha = engine.pixels.raw[3::4]
+        stride = len(alpha) // texture.get_height()
+        rows = [sum(alpha[i:i + texture.get_width()]) for i in range(0, len(alpha), stride)]
+        return engine.origin[1] + sum(y * a for y, a in enumerate(rows)) / sum(rows)
+
+    def frames(count, track=None):
+        for _ in range(count):
+            start = time.perf_counter()
+            scene.step(scene.last + 1 / 60, engine=gl.engine)
+            texture = gl.draw_main(scene, WIDTH, 640, centre, 1, None)
+            times.append((time.perf_counter() - start) * 1000)
+            assert gl.engine is engine and not scene.spring_steps
+            if scene.state == "frame" or scene.flights and scene.flights.visible():
+                assert texture.get_width() == WIDTH
+            assert len(engine.pixels) == ((texture.get_width() + 63) // 64 * 256) * texture.get_height()
+            if track is not None:
+                track.append(centroid(texture))
+        pixels = engine.pixels.raw
+        assert any(pixels[3::4])
+        assert all(max(b, g, r) <= a for b, g, r, a in struct.iter_unpack("4B", pixels) if b or g or r)
+        return tuple(sum(pixels[k::4]) for k in range(3))
+
+    def forbidden(*args):
+        raise AssertionError("Python simulated a native frame")
+
+    try:
+        scene.handle({"state": "ready"}, 0)
+        with (patch.multiple(scene, _form_targets=forbidden, _move=forbidden, _step_dust=forbidden,
+                             dispatch_gl_rows=forbidden),
+              patch.multiple(familiars.Familiars, step=forbidden, rows=forbidden, _grains=forbidden),
+              patch.object(devs_pack, "eval_helix_strands", forbidden),
+              patch.dict(FORM_FOR_STATE, listening="helix"),
+              patch.object(engine, "command", wraps=engine.command) as sent):
+            rest = []
+            dark = frames(8, rest)
+            assert all(abs(y - scene.rest_pad) < 10 for y in rest)
+            assert len(engine.pixels) == 192 * 128 * 4 and not engine.update_input
+            # Render the identical tick with the full glide height.
+            engine.glide = 1.2
+            tall = gl.draw_main(scene, WIDTH, 640, centre, 1, None)
+            assert (tall.get_width(), tall.get_height()) == (256, 640)
+            delta = abs(centroid(tall) - rest[-1])
+            assert round(centroid(tall)) == round(rest[-1]) and delta < 0.05, delta
+            engine.glide = 0.0
+            assert scene.form == "loop"
+            sent.reset_mock()
+            with patch.object(engine, "command", forbidden):
+                frames(2)
+            _use_theme("light")
+            light = frames(4)
+            assert light[0] / light[2] < dark[0] / dark[2]
+            _use_theme("dark")
+            down = []
+            frames(1, down)
+            scene.handle({"state": "listening", "level": 0.06}, scene.last)
+            frames(45, down)
+            assert scene.form == "helix"
+            active = [down[-1]]
+            scene.handle({"state": "thinking", "think": {"turn": 0.3, "other": 2}}, scene.last)
+            frames(22, active)
+            assert scene.form == "spinner2_a"
+            scene.handle({"state": "speaking", "level": 0.7}, scene.last)
+            frames(42, active)
+            assert scene.form == "sphere" and all(abs(y - centre[1]) < 25 for y in active)
+            assert len(engine.pixels) == 256 * 208 * 4
+            up = [active[-1]]
+            scene.handle({"state": "ready"}, scene.last)
+            frames(50, up)
+            assert scene.form == "loop" and abs(up[-1] - scene.rest_pad) < 10
+            # Keep the resting loop in view if glide expires while Rust still reports active.
+            engine.glide = 0.0
+            engine.layout = {**engine.layout, "active": True}
+            lagged = gl.draw_main(scene, WIDTH, 640, centre, 1, None)
+            assert lagged.get_height() == 640 and abs(centroid(lagged) - scene.rest_pad) < 10
+            frames(25, up)
+            assert len(engine.pixels) == 192 * 128 * 4
+            print(f"Same-tick crop change {delta:.4f} px")
+            for name, path, limit in (("down", down, 35), ("active", active, 25), ("up", up, 35)):
+                peak = max(abs(a - b) for a, b in zip(path, path[1:]))
+                assert peak <= limit, (path[0], peak, path[-1])
+                print(f"{name} {path[0]:.3f} to {path[-1]:.3f}, peak {peak:.3f} px/frame")
+            scene.handle({"state": "thinking"}, scene.last)
+            scene.handle({"activity": "Read"}, scene.last)
+            frames(2)
+            assert scene.form in ACTIVITY_FORMS["Read"]
+            scene.handle({"state": "frame", "width": 384, "height": 192}, scene.last)
+            frames(2)
+            assert scene.form == "frame"
+            scene.handle({"state": "ready", "planet_colors": True, "flights": [
+                {"id": str(i), "state": "working", "name": f"Thread {i}", "agent": "codex",
+                 "children": [{"id": "moon"}]} for i in range(4)]}, scene.last)
+            frames(2)
+            fl = scene.flights
+            fl.pointer(True, scene.last)
+            engine.layout_buf = ctypes.create_string_buffer(32)
+            frames(36)
+            p = engine.layout["planets"][0]
+            assert p["moons"] == 1 and fl.spots and len(fl.boxes) == 4
+            assert all(pl["depth"] > 0 and pl["y"] > engine.layout["offset_y"] for pl in engine.layout["planets"])
+            left, top, right, _ = fl.box(fl.spots[0])
+            assert abs(left - p["label_left"]) < 0.01 and abs(right - p["label_right"]) < 0.01
+            assert abs(top + fl.y_anchor - p["label_top"]) < 0.01
+            assert engine.lib.rook_engine_hit_test(engine.handle, p["x"], p["y"]) == p["index"]
+            assert engine.lib.rook_engine_hit_test(engine.handle, 999, 999) == -1
+            fl.pointer(False, scene.last, (p["x"], p["y"] - fl.y_anchor))
+            frames(10)
+            assert fl.flock.hovered == p["id"] and engine.layout["hover"] == p["index"]
+            fl.clear_hover()
+            frames(8)
+            assert not engine.layout["closing"] and 0 < fl.out < 1 and not fl.boxes
+            frames(12)
+            assert not fl.visible() and not fl.spots and not engine.update_input
+            # Existing-thread wake send during an active turn: opens full Orrery, selects Rust's ball-and-pulse
+            # ("breath"), never bangs, throws a beam, and swirls closed once the send finishes.
+            before = len(sent.call_args_list)
+            scene.handle({"state": "thinking", "activity": "t3_thread_send"}, scene.last)
+            frames(2)
+            scene.handle({"send": [{"id": "w1", "name": "Wake", "flight": "t9", "outcome": "pending"}]}, scene.last)
+            frames(40)
+            assert scene.send_burst == 0.0 and scene.form == "send_genesis" and engine.layout["form"] == "breath"
+            assert fl.flock.stage.base is familiars.ORRERY
+            scene.handle({"send": [{"id": "w1", "outcome": "landed"}], "flights": [
+                {"id": "t9", "state": "working", "name": "Wake", "agent": "codex"}]}, scene.last)
+            frames(120)
+            cmds = [c.args[0] for c in sent.call_args_list[before:]]
+            assert "bang" not in cmds and "throw" in cmds, cmds
+            scene.handle({"state": "ready", "flights": [
+                {"id": "t9", "state": "working", "name": "Wake", "agent": "codex"}]}, scene.last)
+            for _ in range(180):
+                frames(1)
+                if engine.layout["closing"]:
+                    break
+            assert engine.layout["closing"] and 0 < fl.out < 1
+            frames(125)
+            assert not fl.visible()
+            scene.handle({"state": "ready", "flights": []}, scene.last)
+            frames(5)
+            pack = desk.config_dir() / "rook/themes/blue"
+            pack.mkdir(parents=True)
+            (pack / "manifest.json").write_text(json.dumps({"kind": "points", "icons": {}, "states": {},
+                "look": {"dark": {"tones_lin": [[0, 0, 1]] * 3, "spark_lin": [0, 0, 1]}}}))
+            assert scene.set_pack("blue")
+            blue = frames(6)
+            assert blue[0] > blue[2] and dark[0] < dark[2], (dark, blue)
+            for cmd in ("mic_rms", "speech_level", "activity", "frame", "manifest"):
+                assert sum(c.args[0] == cmd for c in sent.call_args_list) == 1, cmd
+        assert scene.set_pack("nova")
+        scene.step(scene.last + 1 / 60, engine=engine)
+        assert scene.flipbook and scene.engine is None and not scene.springs_on_gpu
+        with patch.dict(os.environ, ROOK_PARTICLES="gl"):
+            assert type(_NativeDust.create(None, ctx)) is _DustGL
+        marker = desk.data_dir() / "rook/native/use-gl"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        assert type(_NativeDust.create(None, ctx)) is _DustGL
+        steady = sorted(times[1:])
+        print(f"GTK + Rust on a {WIDTH}x640 canvas, {len(steady)} warm frames: {sum(steady) / len(steady):.3f} ms mean, "
+              f"{steady[int(len(steady) * 0.95)]:.3f} ms p95")
+    finally:
+        engine.close()
+        ctx.clear_current()
+
+
 def _check_render():
     """The render tool's diagrams in the engine, on a virtual clock: an old scene gets a refusal, a diagram grows the
     swarm and the swarm shrinks back, steps answer, activity forms do not wipe a diagram, and its life follows the turn."""
@@ -21879,6 +22412,9 @@ def main():
         return 0
     if "--check-render" in args:
         _check_render()
+        return 0
+    if "--check-rust-engine" in args:
+        _check_rust_engine()
         return 0
     if "--check-viewer" in args:
         _check_viewer()

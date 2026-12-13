@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <sys/wait.h>
 
+#ifdef ROOK_METAL
+#import "MetalDust.h"
+#endif
+
 extern char **environ;
 
 // A press of a modifier talk key becomes a talk only after it stays alone this long, or on a clean release.
@@ -514,6 +518,9 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, copy) NSString *token;
 @property (nonatomic, strong) PresencePanel *panel;
 @property (nonatomic, strong) WKWebView *webView;
+#ifdef ROOK_METAL
+@property (nonatomic, strong) MetalDust *dust;
+#endif
 @property (nonatomic, strong) EventTapHost *eventTap;
 @property (nonatomic, assign) BOOL finishedLoad;
 @property (nonatomic, copy) NSString *allowedScheme;
@@ -572,13 +579,40 @@ static BOOL isLoopbackURL(NSURL *url) {
     PanelScriptProxy *scriptProxy = [[PanelScriptProxy alloc] init];
     scriptProxy.target = self;
     [config.userContentController addScriptMessageHandler:scriptProxy name:@"rookPanel"];
+#ifdef ROOK_METAL
+    if (useMetal()) {
+        self.dust = [[MetalDust alloc] initWithFrame:NSZeroRect];
+        self.dust.wantsLayer = YES;
+        self.dust.hidden = YES;
+        self.dust.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin;
+        if (self.smokeSeconds) {
+            DustLayer *layer = (DustLayer *)self.dust.layer;
+            layer.samples = [NSMutableArray array];
+            layer.callbacks = [NSMutableArray array];
+        }
+        [config.userContentController addScriptMessageHandlerWithReply:self.dust
+                                                          contentWorld:WKContentWorld.pageWorld name:@"rookMetalEngine"];
+    }
+#endif
     WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)
                                             configuration:config];
     webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     webView.navigationDelegate = self;
     [webView setValue:@NO forKey:@"drawsBackground"];
 
-    panel.contentView = webView;
+#ifdef ROOK_METAL
+    if (self.dust) {
+        self.dust.webView = webView;
+        NSView *stack = [[NSView alloc] initWithFrame:webView.frame];
+        stack.wantsLayer = YES;
+        [stack addSubview:self.dust];
+        [stack addSubview:webView];
+        panel.contentView = stack;
+    } else
+#endif
+    {
+        panel.contentView = webView;
+    }
     [panel orderFrontRegardless];
     self.panel = panel;
     self.webView = webView;
@@ -626,6 +660,9 @@ static BOOL isLoopbackURL(NSURL *url) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+#ifdef ROOK_METAL
+    [self.dust stop];
+#endif
     if (self.activityToken) {
         [[NSProcessInfo processInfo] endActivity:self.activityToken];
         self.activityToken = nil;
@@ -825,6 +862,13 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     decisionHandler(WKNavigationActionPolicyAllow);
 }
 
+#ifdef ROOK_METAL
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    [self.dust stop];
+}
+#endif
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
     self.finishedLoad = YES;
@@ -852,6 +896,18 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     BOOL ignores = self.panel.ignoresMouseEvents;
     BOOL opaque = self.panel.isOpaque;
     void (^finish)(NSDictionary *) = ^(NSDictionary *hostInfo) {
+#ifdef ROOK_METAL
+        DustLayer *layer = (DustLayer *)self.dust.layer;
+        if ([hostInfo[@"metal"] boolValue]) {
+            NSMutableDictionary *info = hostInfo.mutableCopy;
+            info[@"frames"] = @(self.dust.frames);
+            hostInfo = info;
+        }
+        @synchronized(layer.samples) {
+            if (layer.callbacks.count) emitJSON(@{@"type": @"metal_callbacks", @"seconds": layer.callbacks.copy});
+            if (layer.samples.count) emitJSON(@{@"type": @"metal_presented", @"seconds": layer.samples.copy});
+        }
+#endif
         emitJSON(@{
             @"type": @"smoke",
             @"loaded": @(self.finishedLoad),

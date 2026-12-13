@@ -1,0 +1,65 @@
+name: Release particle libraries
+
+on:
+  push:
+    tags: ['particles-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing particles-v* tag to publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          # GitHub retired macos-14. Keep the deployment target at 14.
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Build the release archive
+        run: |
+          [[ "$TAG" == particles-v* ]]
+          scripts/package-particles.sh --out dist --version "${TAG#particles-v}"
+          test -s "dist/rook-particles-${TAG#particles-v}-${{ matrix.target }}.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+          compression-level: 0
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: builds
+      - name: Publish one checksum list and manifest for both targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for build in builds/*; do (cd "$build" && sha256sum -c SHA256SUMS.txt); done
+          cat builds/*/SHA256SUMS.txt > SHA256SUMS.txt
+          jq -s . builds/*/particles-manifest.json > particles-manifest.json
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+            --title "Rook particles ${TAG#particles-v}" builds/*/*.tar.* SHA256SUMS.txt particles-manifest.json

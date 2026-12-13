@@ -31,7 +31,7 @@ struct Quad {
     let corner = vec2f(f32(vertex & 1u), f32(vertex >> 1u));
     let sprite = frame.sprites[id];
     let scale = frame.viewport.z;
-    let origin = round(vec2f(384., 128.) * scale);
+    let origin = vec2f(frame.viewport.w,frame.sprites[0].info.w);
     let offset = corner * sprite.rect.zw;
     let pixel = round(origin + sprite.rect.xy * scale) + offset * scale;
     let clip = pixel / frame.viewport.xy * vec2f(2., -2.) + vec2f(-1., 1.);

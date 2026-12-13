@@ -21,7 +21,7 @@ parser.add_argument("--2x", dest="retina", action="store_true", help="Benchmark 
 parser.add_argument("--capture", type=Path, help="Write frames and motion samples for reference.py.")
 args = parser.parse_args()
 command = [os.environ["ROOK_PARTICLES"]] if "ROOK_PARTICLES" in os.environ else [
-    shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo"), "run", "--locked", "--manifest-path", str(Path(__file__).with_name("Cargo.toml")), "--"]
+    shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo"), "run", "--locked", "--features", "player", "--manifest-path", str(Path(__file__).with_name("Cargo.toml")), "--"]
 if args.orrery or args.demo:
     command.append("--orrery")
 if args.family:

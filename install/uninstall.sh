@@ -662,6 +662,25 @@ for raw_entry in manifest.get("entries") or []:
         if norm not in seen_targets:
             seen_targets.add(norm)
             to_remove.append((norm, "dir", role))
+    elif kind == "file" and role == "particles":
+        if (not is_file or parent_real != os.path.join(DATA_REAL, "native")
+                or os.path.dirname(norm) != os.path.join(DATA_NORM, "native")
+                or os.path.basename(norm) not in ("librook_particles_v2.so", "librook_particles.a")
+                or not is_hex_sha64(raw_entry.get("sha256"))):
+            skipped_bad.append((raw_path, "invalid native particle path or checksum"))
+            remaining_entries.append(raw_entry)
+            continue
+        try:
+            matches = hashlib.sha256(Path(norm).read_bytes()).hexdigest() == raw_entry["sha256"]
+        except OSError:
+            matches = False
+        if not matches:
+            kept_items.append((norm, "the particle library changed or could not be read"))
+            remaining_entries.append(raw_entry)
+            continue
+        if norm not in seen_targets:
+            seen_targets.add(norm)
+            to_remove.append((norm, "file", "native particle library"))
     elif kind == "file" and role == "recover_tool":
         if is_link or not is_file or parent_real != DATA_REAL or os.path.basename(norm) != "recover.py":
             skipped_bad.append((raw_path, "recovery tool entry is not recover.py in the data folder"))
@@ -863,6 +882,12 @@ if keep_manifest and os.path.isfile(manifest_norm) and not os.path.islink(manife
     updated_manifest["entries"] = remaining_entries
     updated_manifest["kept"] = remaining_kept
     write_manifest_atomic(MANIFEST_PATH, updated_manifest)
+
+if manifest.get("created_native_dir") is True:
+    try:
+        os.rmdir(os.path.join(DATA_NORM, "native"))  # Only an empty directory. Preserve use-gl and user files.
+    except OSError:
+        pass
 
 # Remove DATA_DIR only if it is a real empty directory (never a symlink, never / or HOME).
 if DATA_NORM not in ("/", HOME_NORM, HOME_REAL) and not os.path.islink(DATA_NORM) and os.path.isdir(DATA_NORM):

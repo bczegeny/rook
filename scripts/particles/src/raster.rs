@@ -107,6 +107,7 @@ pub fn pipeline(
     })
 }
 pub struct Raster {
+    pub look: Buffer,
     pub ribbons: [Pass; 2],
     pub paper: Pass,
     pub dust: Pass,
@@ -124,6 +125,16 @@ impl Raster {
         rows: &Buffer,
         braid: &Buffer,
     ) -> Self {
+        use wgpu::util::DeviceExt;
+        let look = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Points pack"),
+            contents: bytemuck::cast_slice(
+                &crate::pack::Pack::new(crate::json::Json::Null)
+                    .unwrap()
+                    .look,
+            ),
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        });
         let sampler = device.create_sampler(&SamplerDescriptor {
             min_filter: FilterMode::Linear,
             mag_filter: FilterMode::Linear,
@@ -149,6 +160,7 @@ impl Raster {
             dust.get_bind_group_layout(0),
             &[
                 (0, uniforms.as_entire_binding()),
+                (12, look.as_entire_binding()),
                 (4, rows.as_entire_binding()),
             ],
         );
@@ -159,6 +171,7 @@ impl Raster {
             ink_pipeline.get_bind_group_layout(0),
             &[
                 (0, uniforms.as_entire_binding()),
+                (12, look.as_entire_binding()),
                 (4, rows.as_entire_binding()),
             ],
         );
@@ -179,6 +192,7 @@ impl Raster {
                 line.get_bind_group_layout(0),
                 &[
                     (0, uniforms.as_entire_binding()),
+                    (12, look.as_entire_binding()),
                     (10, braid.as_entire_binding()),
                 ],
             );
@@ -193,6 +207,7 @@ impl Raster {
         ];
 
         Self {
+            look,
             ribbons,
             paper: Pass(ink_pipeline, ink_group),
             dust: Pass(dust, dust_group),
@@ -226,9 +241,11 @@ impl Raster {
                 (5, BindingResource::TextureView(&views[[0, 1, 2, 0][i]])),
                 (6, BindingResource::Sampler(&self.sampler)),
             ];
-            if i < 2 {
+            if i != 2 {
                 resources.push((0, self.uniforms.as_entire_binding()));
-            } else {
+                resources.push((12, self.look.as_entire_binding()));
+            }
+            if i >= 2 {
                 resources.push((
                     7,
                     BindingResource::TextureView(&views[if i == 2 { 1 } else { 3 }]),

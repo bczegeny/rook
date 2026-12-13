@@ -1516,6 +1516,7 @@ class Familiars:
         self.gid0 = gid0
         self.pool = Pool()
         self.bodies = {}
+        self.native = False  # Rust assigns the seats and builds the grains for this roster.
         self.order = []
         self.due = None  # (at, ids): bodies added since the last pass, budgeted and seated together (see _flush).
         self.room = None  # Its name room on a ring stage with rooms: kept until a seat must fall under the window.
@@ -1564,7 +1565,7 @@ class Familiars:
             self._flush()  # The bodies due before it come first, as they arrived.
         self.bodies[tid] = b
         self.order.append(tid)
-        if not later:
+        if not later and not self.native:
             self.due = (at, (self.due[1] if self.due else ()) + (tid,))
         return b
 
@@ -1641,7 +1642,7 @@ class Familiars:
         light leaves its limb for the loop's nearest point, and where it lands the loop shimmers (see shimmer). A
         send (way "out") draws nothing new. Pulses from one planet leave at least BEAM_GAP apart; extras queue."""
         b = self.bodies.get(tid)
-        if way != "in" or b is None:
+        if self.native or way != "in" or b is None:
             return
         self._flush()  # A due body has no place yet.
         # Spent pulses and hits go here too, before the queue's clamp: step prunes them only while the view shows.
@@ -1686,6 +1687,9 @@ class Familiars:
                 continue
             a = TAU * hu
             lx, ly = self.loop_at(a)
+            reach = 0.5 * longer / (math.hypot(lx, ly) or 1.0)
+            if reach < 1.0:  # A form smaller than the loop, such as genesis's ball: the bump starts at its edge.
+                lx, ly = lx * reach, ly * reach
             d = math.hypot(x - lx, y - ly)
             f = longer * ease_out(min(1.0, age / SHIMMER_FORM_RUN))
             total += strength * (1.0 - age / SHIMMER_TIME) * exp(-0.5 * ((d - f) / sigma) ** 2)
@@ -1713,6 +1717,9 @@ class Familiars:
         self._flush()
         b = self.bodies.get(tid)
         if b is None or b.finish_at is not None:
+            return
+        if self.native:
+            b.bang_at = at
             return
         b.seat_from, b.theta, b.xy_from = b.seat, b.seat, b.xy
         x, y = b.place(at)[:2]
@@ -1758,8 +1765,9 @@ class Familiars:
         for k, y in enumerate(live):
             y.gone = at + 0.1 * k
         b.finish_at = at + (0.5 if live else 0.0)
-        x, y = b.last[:2] if b.last else b.place(at)[:2]  # Seated above, so a body not yet drawn has its place.
-        b.entry = self._hit(x, y)
+        if not self.native:
+            x, y = b.last[:2] if b.last else b.place(at)[:2]  # Seated above, so a body not yet drawn has its place.
+            b.entry = self._hit(x, y)
         if b.asking_at is not None and b.answered_at is None:
             b.answered_at = at
         self.land(tid, b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has thinned.
@@ -1845,6 +1853,8 @@ class Familiars:
     def _rebudget(self, now, coming=0):
         """Set the grain counts for what is on screen now (and coming more bodies), and give a new body its slots.
         _settle then brings the others to the new count, one at a time."""
+        if self.native:
+            return
         self._flush()
         self._free_old(now)
         live = [b for b in self.bodies.values() if b.finish_at is None]
@@ -1916,11 +1926,7 @@ class Familiars:
                 b.old = None
 
     # The frame. -----------------------------------------------------------------------------------------------------
-    def step(self, now):
-        """Advance each body's own clock: its motion slows to near still while it asks."""
-        self._flush()
-        dt = 0.0 if self.last_t is None else max(0.0, min(0.1, now - self.last_t))
-        self.last_t = now
+    def expire_events(self, now):
         for b in self.bodies.values():  # Each event has its own window: past it, the event is dropped.
             b.attend = [at for at in b.attend if now - at < 2.6]
         self.beams = [bm for bm in self.beams if now < bm[1] + 1.5 * bm[3] + 0.1]  # Its tail is absorbed after.
@@ -1929,6 +1935,13 @@ class Familiars:
         self.hits = [h for h in self.hits if now < h[1] + SHIMMER_TIME]
         self.ripples = [r for r in self.ripples if now < r[1] + RIPPLE_TIME]
         self.shocks = [at for at in self.shocks if now < at + SHOCK_LINK]
+
+    def step(self, now):
+        """Advance each body's own clock: its motion slows to near still while it asks."""
+        self._flush()
+        dt = 0.0 if self.last_t is None else max(0.0, min(0.1, now - self.last_t))
+        self.last_t = now
+        self.expire_events(now)
         lifts = self.stage.base in MAIN_ORBITS
         self.hover_k += ((1.0 if lifts and self.hovered in self.bodies else 0.0) - self.hover_k) * (
             1.0 - math.exp(-dt / 0.3))
@@ -2025,6 +2038,10 @@ class Familiars:
             want = 1.0 if self._behind(b, now, at) else 0.0  # Dimmed while it passes behind the loop.
             b.behind += max(-dt / 0.5, min(dt / 0.5, want - b.behind))
         self._settle(now)
+        self.step_roster(now, dt)
+
+    def step_roster(self, now, dt):
+        """Advance the tooltip fade and retire finished flights and moons, including when Rust owns the orbit."""
         want = 1.0 if self.hovered in self.bodies else 0.0
         self.hover_a += max(-dt / 0.25, min(dt / 0.25, want - self.hover_a))
         # A body that has unwound frees its slots.
@@ -2189,7 +2206,8 @@ class Familiars:
         self._flush()
         if self.hovered == b.tid:
             self.hovered = None
-        self._respace(self.last_t or 0.0, without=b)
+        if not self.native:
+            self._respace(self.last_t or 0.0, without=b)
         self.pool.free(b.slot)
         for y in b.young:
             self.pool.free(y.slot)
@@ -3231,7 +3249,7 @@ THROW_HEAD = 2.4  # The thrown orb's light, against the loop's rest grain.
 THROW_ORB = 24  # Grains in the orb of energy at its head, ...
 THROW_TRAIL = 48  # ... and in its unbroken tail.
 THROW_TAIL = 0.2  # Seconds of its own way the tail holds behind the orb.
-THROW_PORT = 58.0  # Where it leaves: the loop's lobe tip on the planet's side, px from the loop's centre.
+THROW_PORT = 9.0  # Where it leaves: the genesis ball's edge on the planet's side, px from the loop's centre.
 THROW_SWING = 70.0  # The least it swings out from the lobe before it curves in, px, so a near planet still gets an arc.
 LOOP_REST = 1.0  # The loop's rest grain's brightness in dust rows: a limb's lit arc matches it.
 QUIET = 0.8  # The other planets' light while one asks.
@@ -3614,7 +3632,7 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
             continue
         x, y, _, size, _ = b.last
         side = 1.0 if x >= 0.0 else -1.0
-        sx, sy = side * THROW_PORT * flock.stage.loop_scale, flock.loop_y  # It leaves the loop's lobe on the planet's side, heading outward,
+        sx, sy = side * THROW_PORT * flock.stage.loop_scale, flock.loop_y  # It leaves the ball's edge on the planet's side, heading outward,
         dx, dy = x - sx, y - sy
         d = math.hypot(dx, dy) or 1.0
         mx, my = sx + side * max(THROW_SWING, 0.5 * d) + 0.25 * dx, sy + 0.25 * dy  # and swings round into the planet.

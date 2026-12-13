@@ -1,5 +1,5 @@
+use crate::{DT, Timeline};
 use crate::{card, diagram::Diagram, genesis, sketch, thinking, voice::Voice};
-use rook_particles::{DT, Timeline};
 use std::collections::HashMap;
 
 pub const MAX_GRAINS: usize = 16384;
@@ -9,6 +9,10 @@ pub fn voiced(n: &str) -> bool {
 }
 
 pub struct Presence {
+    pub(crate) pack: crate::pack::Pack,
+    pub(crate) extra: f32,
+    pub(crate) form_y: f32,
+    pub(crate) held_y: f32,
     pub name: &'static str,
     since: u64,
     old: (&'static str, u64),
@@ -28,7 +32,6 @@ pub struct Presence {
     pub motion: Point,
     pub spring: Point,
     pub kick: Point,
-    pub bang: Point,
     pub close: Option<u64>,
     pub card: [f32; 2],
     pub count: usize,
@@ -46,11 +49,15 @@ impl Presence {
     pub fn new(style: Point) -> Self {
         // Decode the shared seeds before the first frame deadline.
         let mut warm = [[0.; 4]; 640];
-        thinking::targets("rook", 0., 0., &mut warm);
-        sketch::targets("read7_a", 0., 0., None, &mut [0.; 640], &mut warm);
+        thinking::targets(Default::default(), "rook", 0., 0., &mut warm);
+        sketch::targets(None, "read7_a", 0., 0., None, &mut [0.; 640], &mut warm);
         genesis::targets(0., 0., -1., &mut warm);
         card::targets(0., 0., -1., 384., 192., 0, 0., &mut warm);
         Self {
+            pack: crate::pack::Pack::new(crate::json::Json::Null).unwrap(),
+            extra: 0.,
+            form_y: 0.,
+            held_y: 0.,
             name: "loop",
             since: 0,
             old: ("loop", 0),
@@ -70,7 +77,6 @@ impl Presence {
             motion: [0.; 4],
             spring: [0.; 4],
             kick: [-1.; 4],
-            bang: [-1., -1., -1., 0.],
             close: None,
             card: [384., 192.],
             count: 640,
@@ -99,10 +105,25 @@ impl Presence {
     }
     fn change(&mut self, name: &'static str, tick: u64) {
         if self.name == name {
+            if matches!(
+                name,
+                "send_genesis" | "send_turbine" | "send_array" | "breath" | "render"
+            ) {
+                self.since = tick;
+                self.close = None;
+            }
+            return;
+        }
+        if self.name == "breath"
+            && name == "send_genesis"
+            && self.age(tick) < genesis::SEND_FIRE
+        {
+            self.name = name;
             return;
         }
         if self.since == 0 || self.age(tick) >= 0.31 * self.delay() {
             self.old = (self.name, self.since);
+            self.held_y = self.form_y;
         }
         self.start = (sketch::NAMES.contains(&name)
             && !voiced(self.old.0)
@@ -154,48 +175,21 @@ impl Presence {
             self.activity(key, tick);
             return;
         }
-        let name = match command {
-            "listening" | "helix" => "helix",
-            "orb" | "ear" => "ear",
-            "transcribing" | "rows" => "rows",
-            "speaking" | "sphere" => "sphere",
-            "permission" | "question" => "question",
-            "error" | "sink" => "sink",
-            "diagram" | "render" => "render",
-            "frame" => "frame",
-            "rest" | "loop" | "quiet" | "ready" | "result" => "loop",
-            "genesis" | "send_genesis" => "send_genesis",
-            "breath" => "breath",
-            "thinking" => {
+        if let Some(name) = form_name(command) {
+            if command == "thinking" {
                 self.thinking = Some(tick);
-                thinking::THINK[0]
             }
-            other => {
-                let Some(&n) = sketch::NAMES
-                    .iter()
-                    .chain(thinking::FORMS)
-                    .find(|&&n| n == other)
-                else {
-                    eprintln!("Unknown form {other}");
-                    return;
-                };
-                n
-            }
-        };
-        self.change(name, tick);
+            self.change(name, tick);
+        }
     }
 
     pub fn update(&mut self, t: &Timeline) {
         let tick = t.tick;
         let now = 6. + tick as f32 * DT;
         if let Some(at) = self.thinking {
-            let turn = tick.saturating_sub(at) / 240;
-            let idx = if turn % 2 == 0 {
-                0
-            } else {
-                1 + (turn / 2) as usize % (thinking::THINK.len() - 1)
-            };
-            self.change(thinking::THINK[idx], tick)
+            if let Some(name) = form_name(self.pack.thinking(tick.saturating_sub(at))) {
+                self.change(name, tick)
+            }
         }
         if let Some(at) = self.upgrades {
             self.activity(
@@ -240,6 +234,11 @@ impl Presence {
         } else {
             0.09
         };
+        glide(
+            &mut self.extra,
+            if home { 0. } else { 1. },
+            if home { 0.35 } else { 0.15 },
+        );
         glide(&mut self.style[0], intensity, 0.25);
         glide(&mut self.style[1], share, 0.8);
         glide(&mut self.mode[3], error as u8 as f32, 0.8);
@@ -320,15 +319,23 @@ impl Presence {
             } else {
                 age - genesis::SEND_FIRE
             };
+            let form = self.pack.form(n);
             match n {
                 "loop" => (),
                 "frame" => {
                     card::targets(now, age, close, self.card[0], self.card[1], 0, level, out)
                 }
                 "send_genesis" => genesis::targets(now, age, fire, out),
+                "send_turbine" | "send_array" => genesis::device(
+                    n == "send_turbine",
+                    now,
+                    age,
+                    form.persp.unwrap_or(320.),
+                    out,
+                ),
                 "breath" => genesis::breath_targets(now, age, fire, out),
                 n if voiced(n) => {
-                    self.voice.targets(n, now, out);
+                    self.voice.targets(form, n, now, out);
                     if self.light && n == "sphere" {
                         for p in out {
                             p[2] *= 0.7
@@ -336,14 +343,14 @@ impl Presence {
                     }
                 }
                 n => {
-                    if !thinking::targets(n, now, age, out) {
+                    if !thinking::targets(form, n, now, age, out) {
                         let from = if n == name {
                             self.start.as_deref()
                         } else {
                             None
                         };
                         assert!(
-                            sketch::targets(n, now, age, from, gates, out),
+                            sketch::targets(form.persp, n, now, age, from, gates, out),
                             "Missing evaluator for {n}"
                         );
                     }
@@ -364,15 +371,39 @@ impl Presence {
         self.strands.clear();
         if name == "helix" || self.old.0 == "helix" && age < 1.0 {
             if name != "helix" && self.mode[2] == 0. {
-                self.voice.targets("helix", now, &mut self.held[..640]);
+                self.voice.targets(
+                    self.pack.form("helix"),
+                    "helix",
+                    now,
+                    &mut self.held[..640],
+                );
             }
-            self.strands = self.voice.strands(now, 1.);
-        }
-        if self.bang[0] >= 0. {
-            self.bang[1] += DT;
-            if self.bang[2] >= 0. {
-                self.bang[2] += DT;
-            }
+            self.strands = self.voice.strands(self.pack.form("helix"), now, 1.);
         }
     }
+}
+
+pub(crate) fn form_name(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "listening" | "helix" => "helix",
+        "orb" | "ear" => "ear",
+        "transcribing" | "rows" => "rows",
+        "speaking" | "sphere" => "sphere",
+        "permission" | "question" => "question",
+        "error" | "sink" => "sink",
+        "diagram" | "render" => "render",
+        "frame" => "frame",
+        "rest" | "loop" | "quiet" | "ready" | "result" => "loop",
+        "genesis" | "send_genesis" => "send_genesis",
+        "breath" => "breath",
+        "thinking" => thinking::THINK[0],
+        "send_turbine" => "send_turbine",
+        "send_array" => "send_array",
+        "waiting" => "question",
+        "card" => "frame",
+        other => *sketch::NAMES
+            .iter()
+            .chain(thinking::FORMS)
+            .find(|&&n| n == other)?,
+    })
 }

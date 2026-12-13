@@ -345,8 +345,8 @@ def build_send_array_3d(grains: int, rng: random.Random):
 # Genesis, the send form since 2026-12-07 (the owner's design). Thinking flows into the loop. For a send that starts
 # a thread, the loop closes in on itself into a ball of energy, draws one breath in and bursts at the fire: every grain
 # flies out and falls back onto its own place on the loop, so the infinity re-forms out of its own explosion while the
-# burst's wave runs on to the planets' orbit (familiars.Familiars.shock). For a send to a thread already in flight the
-# loop only draws in a little and lets go at the fire. After the fire the form is the resting loop itself, so the fan's
+# burst's wave runs on to the planets' orbit (familiars.Familiars.shock). For a send to a thread that exists, the loop
+# closes into the same ball, which flashes at the fire as its beam leaves and opens back into the loop. After the fire the form is the resting loop itself, so the fan's
 # teardown has nothing left to undo.
 # ---------------------------------------------------------------------------
 GENESIS_BALL = 13.0             # The ball's radius, px, before its last breath in.
@@ -356,7 +356,7 @@ GENESIS_OUT = 0.45              # Seconds the burst takes to reach its reach.
 GENESIS_BACK = (0.2, 0.45)      # A grain turns for home between these seconds after the fire, ...
 GENESIS_FALL = 0.8              # ... and takes this long to fall onto its place on the loop: one implosion.
 GENESIS_CHARGE = 0.5            # The ball's last breath in before the fire, s.
-GENESIS_DRAW = 0.84             # A send to a live thread: how far the loop draws in before it lets go.
+GENESIS_PULSE = 0.12            # A thread that exists: how long the ball holds its flash before it opens.
 GENESIS_PORT = 54.0             # Where the strands leave once the loop is back: its lobes' outer ends.
 
 
@@ -403,8 +403,9 @@ def _genesis_bearings(recs, flow):
 
 
 def _eval_genesis(points, now, form_at, fire_at, gather, burst, y_off):
-    """(tx, ty, tb, tz) for the genesis form; burst 1 for a new thread's collapse and burst, 0 for a live thread's
-    breath. Every motion is one smootherstep or ease-out per grain, each starting where the last left the grain."""
+    """(tx, ty, tb, tz) for the genesis form; burst 1 for a new thread's collapse and burst, 0 for the ball's pulse
+    to a thread that exists. Every motion is one smootherstep or ease-out per grain, each starting where the last left
+    the grain."""
     sin, cos = math.sin, math.cos
     T = now - form_at
     t_fire = max(SEND_MORPH + 0.8, fire_at - form_at)
@@ -417,10 +418,7 @@ def _eval_genesis(points, now, form_at, fire_at, gather, burst, y_off):
     cs, ss = cos(spin), sin(spin)
     tilt_c, tilt_s = cos(0.45), sin(0.45)
     radius = GENESIS_BALL * (1.0 - 0.32 * charge)
-    draw = 1.0
-    if burst < 1.0:
-        draw = 1.0 - (1.0 - GENESIS_DRAW) * (_smoother((T - 1.0) / (t_fire - 1.0)) if age < 0.0 else
-                                              1.0 - _smoother(age / 0.8))
+    pulse = burst < 1.0 and age >= 0.0
     tx, ty, tb, tz = [], [], [], []
     recs = _phased(points, form_at)
     bearings = _genesis_bearings(recs, (t_fire + GENESIS_BACK[1] + 0.5 * GENESIS_FALL) * SEND_LOOP_FLOW) \
@@ -430,25 +428,25 @@ def _eval_genesis(points, now, form_at, fire_at, gather, burst, y_off):
         sa, ca = sin(a), cos(a)
         lx, ly, lb = 60.0 * sa, 52.0 * sa * ca, 0.55 + 0.225 * (ca + 1.0)
         d = rec[2]
-        if burst < 1.0:  # A live thread: the loop draws in and brightens, then lets go at the fire.
-            lift = 1.0 + 1.9 * (1.0 - draw)
-            gx, gy, b, zn = lx * draw, ly * draw, lb * lift, 0.0
+        # The ball: a turning sphere, tilted toward the viewer.
+        ux, uy, uz = rec[4], rec[5], rec[6]
+        x1, z1 = cs * ux + ss * uz, -ss * ux + cs * uz
+        y1, z2 = tilt_c * uy - tilt_s * z1, tilt_s * uy + tilt_c * z1
+        bx, by = x1 * radius, y1 * radius
+        bb = (0.24 + 0.3 * (0.5 + 0.5 * z2)) * (1.0 + 0.55 * charge)  # Gold, never a white knot.
+        c = _smoother((T - SEND_MORPH - 0.35 * d) / close_len)  # The loop closes in on itself, spiralling.
+        if pulse:  # A thread that exists: the ball flashes as its beam leaves, then its close plays backwards.
+            c = min(c, 1.0 - _smoother((age - GENESIS_PULSE - 0.35 * d) / GENESIS_FALL))
+            bb += 0.6 * math.exp(-age / 0.16)
+        if c < 1.0:
+            sw, k = 1.5 * c, 1.0 - c
+            cw, sw = cos(sw), sin(sw)
+            gx = (cw * lx - sw * ly) * k + bx * c
+            gy = (sw * lx + cw * ly) * k + by * c
+            b, zn = lb + (bb - lb) * c, z2 * c
         else:
-            # The ball: a turning sphere, tilted toward the viewer.
-            ux, uy, uz = rec[4], rec[5], rec[6]
-            x1, z1 = cs * ux + ss * uz, -ss * ux + cs * uz
-            y1, z2 = tilt_c * uy - tilt_s * z1, tilt_s * uy + tilt_c * z1
-            bx, by = x1 * radius, y1 * radius
-            bb = (0.24 + 0.3 * (0.5 + 0.5 * z2)) * (1.0 + 0.55 * charge)  # Gold, never a white knot.
-            c = _smoother((T - SEND_MORPH - 0.35 * d) / close_len)  # The loop closes in on itself, spiralling.
-            if c < 1.0:
-                sw, k = 1.5 * c, 1.0 - c
-                cw, sw = cos(sw), sin(sw)
-                gx = (cw * lx - sw * ly) * k + bx * c
-                gy = (sw * lx + cw * ly) * k + by * c
-                b, zn = lb + (bb - lb) * c, z2 * c
-            else:
-                gx, gy, b, zn = bx, by, bb, z2
+            gx, gy, b, zn = bx, by, bb, z2
+        if burst >= 1.0:
             if age >= 0.0:  # The burst: out along the grain's own bearing from the centre, then home onto the loop.
                 e = 1.0 - (1.0 - min(1.0, age / GENESIS_OUT)) ** 2.5  # Sudden, yet no target jumps a frame.
                 th = bearings[i]
@@ -558,9 +556,9 @@ _SEND_PORTS = {"send_turbine": {1: (0.0, 14, 0.0, 1, TURBINE_R, 14.0, 0.0, 0.0),
 def send_ports(name, T, gather: float = 0.0, persp: float = 320.0, burst: float = 1.0):
     """Where the strands leave a send form at time T, in form units before the fan's y offset: {1: right, -1: left}.
     As the form gathers into its centre (gather 0 to 1), the ports ease in to the centre. Genesis fires its strands
-    out of the bursting ball, and they ride out to the loop's lobes as it re-forms; its breath fires from the lobes."""
+    out of the bursting ball, and they ride out to the loop's lobes as it re-forms; its pulse likewise, as its ball opens."""
     if name == "send_genesis":
-        x = GENESIS_PORT * (1.0 - _ease_out(gather)) * (_smoother((T - SEND_FIRE) / 0.9) if burst >= 1.0 else 1.0)
+        x = GENESIS_PORT * (1.0 - _ease_out(gather)) * _smoother((T - SEND_FIRE) / 0.9)
         return {1: (x, 0.0), -1: (-x, 0.0)}
     place, _, m = _send_device(name, T, 0.0, math.inf)
     keep = 1.0 - _ease_out(gather)

@@ -89,15 +89,12 @@ fn seeds() -> Vec<Seeds> {
                     rank[i] = k;
                 }
             }
-            let rows = (0..GRAINS)
-                .map(|_| {
-                    let mut row = [0.; 14];
-                    for v in &mut row[..width] {
-                        *v = read();
-                    }
-                    row
-                })
-                .collect();
+            let mut rows = vec![[0.; 14]; GRAINS];
+            for column in 0..width {
+                for row in &mut rows {
+                    row[column] = read();
+                }
+            }
             let extra = (0..extra_len).map(|_| read()).collect();
             Seeds {
                 rows,
@@ -117,6 +114,7 @@ fn seeds() -> Vec<Seeds> {
 /// For shared sketches, start supplies the previous form's fitted x, y and brightness.
 /// z starts at zero during the flight, as in the reference.
 pub fn targets(
+    persp: Option<f32>,
     name: &str,
     now: f32,
     age: f32,
@@ -133,15 +131,23 @@ pub fn targets(
     let seed = &SEEDS.get_or_init(seeds)[index];
     if !seed.delays.is_empty() {
         let start = start.and_then(|rows| rows.get(..GRAINS));
-        sketch(name, seed, now, age, start, out);
+        sketch(
+            persp.unwrap_or(seed.persp),
+            name,
+            seed,
+            now,
+            age,
+            start,
+            out,
+        );
     } else {
         let age = age.max(0.);
         match name {
             "cog2_a" | "eye2_c" | "film2_b" | "film3_c" | "power2_a" | "spinner2_a"
             | "spinner2_b" | "spinner2_c" | "tiles2_a" | "tiles2_c" => {
-                system(name, seed, now, age, out)
+                system(persp.unwrap_or(seed.persp), name, seed, now, age, out)
             }
-            _ => tools(name, seed, age, out, gates),
+            _ => tools(persp.unwrap_or(320.), name, seed, age, out, gates),
         }
     }
     let [scale, dx, dy] = seed.form_fit;
@@ -310,6 +316,7 @@ impl Pose {
 }
 
 fn sketch(
+    persp: f32,
     name: &str,
     seed: &Seeds,
     now: f32,
@@ -338,7 +345,7 @@ fn sketch(
             *target = fly(row, t, seed.delays[part], home, || {
                 let (p, normal, glow) = place(row);
                 let p = mv(view, p);
-                let (x, y, depth, z) = project(p, seed.persp, 46.);
+                let (x, y, depth, z) = project(p, persp, 46.);
                 let shade = if prism { depth } else { 0.62 + 0.5 * depth };
                 let mut b = glow * row[9] * shade;
                 if normal != ZERO {
@@ -1071,7 +1078,7 @@ impl Camera {
     }
 }
 
-fn tools(name: &str, seed: &Seeds, t: f32, out: &mut [Target], gates: &mut [f32]) {
+fn tools(persp: f32, name: &str, seed: &Seeds, t: f32, out: &mut [Target], gates: &mut [f32]) {
     let wave = |period: f32| (TAU * t / period).sin();
     let (yaw, pitch, k, span) = match name {
         "book2_a" => (-0.3 + 0.12 * wave(8.), 0.85, 1., 40.),
@@ -1087,7 +1094,7 @@ fn tools(name: &str, seed: &Seeds, t: f32, out: &mut [Target], gates: &mut [f32]
     let camera = Camera {
         view: view(yaw, pitch),
         scale: k,
-        persp: 320.,
+        persp,
         span: span * k,
     };
     let mut render = |place: &dyn Fn(&Row) -> (V3, f32, f32)| {
@@ -1410,13 +1417,13 @@ fn tools(name: &str, seed: &Seeds, t: f32, out: &mut [Target], gates: &mut [f32]
 
 type SystemPlacement<'a> = &'a dyn Fn(&Row) -> (V3, f32, V3, bool);
 
-fn system(name: &str, seed: &Seeds, now: f32, t: f32, out: &mut [Target]) {
+fn system(persp: f32, name: &str, seed: &Seeds, now: f32, t: f32, out: &mut [Target]) {
     let wave = |period: f32| (TAU * now / period).sin();
     let mut render = |yaw, pitch, size, place: SystemPlacement<'_>| {
         let camera = Camera {
             view: view(yaw, pitch),
             scale: size,
-            persp: seed.persp,
+            persp,
             span: 46.,
         };
         for (target, row) in out.iter_mut().zip(&seed.rows) {
