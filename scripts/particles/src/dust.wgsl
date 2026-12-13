@@ -8,48 +8,17 @@
 // Instances count to 2 * count - 1 draw the cores. The light output is display colour, premultiplied, for over.
 
 const DUST_TIME_WRAP = 125.66370614359172;  // 40 pi: twinkle at 1.55 and glint at 0.90 both loop here.
-const DUST_SPARK_CUT = 12u;  // sparkle_fraction 0.12 as a percentage.
-const DUST_GAUSSIAN_K = 3.95;
-const DUST_SPARK_K = 3.4;
-const DUST_ENERGY_GAIN = 1.22;
-
-// Rook's gold tones 0 to 2, then the blue accent as tone 3.
-const DUST_GOLD = array<vec3f, 4>(
-    vec3f(1.0, 0.50, 0.05), vec3f(1.0, 0.66, 0.13), vec3f(1.0, 0.80, 0.28), vec3f(0.80, 0.96, 1.0));
-const DUST_SPARK = vec3f(1.0, 0.92, 0.62);
-const DUST_EMBER = vec3f(0.84, 0.20, 0.05);
-
-// The light theme's amber, far to near, its sparkle core and accent, and its chestnut drop shadow.
-const DUST_AMBER_FAR = vec3f(0.46, 0.27, 0.04);
-const DUST_AMBER_MID = vec3f(0.68, 0.43, 0.07);
-const DUST_AMBER_NEAR = vec3f(0.84, 0.60, 0.14);
-const DUST_SPARKLE_CORE = vec3f(0.96, 0.78, 0.26);
-const DUST_LIGHT_ACCENT = vec3f(0.20, 0.54, 0.76);
-const DUST_LIGHT_EMBER = vec3f(0.70, 0.18, 0.10);
-const DUST_SHADOW = vec3f(0.34, 0.20, 0.06);
-const DUST_SHADOW_OFFSET = vec2f(0.70, 0.90);
-const DUST_SHADOW_ALPHA = 0.16;
-const DUST_SHADOW_GROW = 1.4256;  // size_gain 1.32 times shadow_scale 1.08.
-const DUST_CORE_GROW = 1.3464;  // size_gain 1.32 times 1.02.
-
-// The agent families in manifest order: codex, antigravity, claude. Each has three tones.
-const DUST_HUE_TONES = array<vec3f, 9>(
-    vec3f(0.014, 0.38, 0.105), vec3f(0.16, 0.95, 0.17), vec3f(1.02, 1.06, 1.10),
-    vec3f(0.016, 0.105, 0.90), vec3f(0.02, 0.50, 1.36), vec3f(0.34, 1.12, 1.46),
-    vec3f(0.94, 0.075, 0.012), vec3f(1.35, 0.245, 0.038), vec3f(1.44, 0.66, 0.18));
-const DUST_HUE_SPARK = array<vec3f, 3>(
-    vec3f(1.10, 1.16, 1.23), vec3f(0.60, 1.08, 1.42), vec3f(1.45, 0.76, 0.34));
-const DUST_HUE_BRIDGE = array<vec3f, 3>(
-    vec3f(0.00, 0.36, 0.05), vec3f(0.05, 0.10, 0.46), vec3f(0.15, 0.10, 0.00));
-// The same families in the light theme, as display colours.
-const DUST_HUE_LIGHT = array<vec3f, 9>(
-    vec3f(0.02, 0.28, 0.14), vec3f(0.13, 0.55, 0.21), vec3f(0.91, 0.96, 1.00),
-    vec3f(0.04, 0.16, 0.54), vec3f(0.04, 0.43, 0.85), vec3f(0.38, 0.86, 1.00),
-    vec3f(0.55, 0.12, 0.03), vec3f(0.87, 0.29, 0.08), vec3f(1.00, 0.61, 0.18));
-const DUST_HUE_LIGHT_SPARK = array<vec3f, 3>(
-    vec3f(0.82, 0.91, 0.99), vec3f(0.45, 0.83, 1.00), vec3f(0.99, 0.73, 0.30));
-const DUST_HUE_LIGHT_BRIDGE = array<vec3f, 3>(
-    vec3f(0.00, 0.16, 0.03), vec3f(0.02, 0.06, 0.36), vec3f(0.12, 0.08, 0.00));
+struct Look {
+    gold: array<vec4f,4>, ember: vec4f, spark: vec4f,
+    far: vec4f, mid: vec4f, near: vec4f, core: vec4f, accent: vec4f, shadow: vec4f,
+    hues: array<vec4f,9>, paper_hues: array<vec4f,9>,
+    sparks: array<vec4f,3>, paper_sparks: array<vec4f,3>,
+    bridge: array<vec4f,3>, paper_bridge: array<vec4f,3>,
+    // The spare channels hold the two shadow offsets.
+    tint: vec4f, highlight: vec4f, sprite: vec4f, falloff: vec4f,
+    energy: vec4f, bloom: vec4f, tone: vec4f, effects: vec4f, paper: vec4f,
+}
+@group(0) @binding(12) var<uniform> look: Look;
 
 struct DustOut {
     @builtin(position) position: vec4f,
@@ -156,13 +125,13 @@ fn dust_globe(uv: vec2f, world: vec4f, power_in: f32, light: bool) -> vec4f {
         day = 0.36 + 0.64 * day;
     }
     let i = 3 * family;
-    var lo = select(DUST_HUE_TONES[i], DUST_HUE_LIGHT[i], light);
-    var mid = select(DUST_HUE_TONES[i + 1], DUST_HUE_LIGHT[i + 1], light);
-    var hi = select(DUST_HUE_TONES[i + 2], DUST_HUE_LIGHT[i + 2], light);
+    var lo = select(look.hues[i].rgb, look.paper_hues[i].rgb, light);
+    var mid = select(look.hues[i + 1].rgb, look.paper_hues[i + 1].rgb, light);
+    var hi = select(look.hues[i + 2].rgb, look.paper_hues[i + 2].rgb, light);
     if (world.x > 3.5) {
-        lo = select(vec3f(0.64, 0.25, 0.025), DUST_AMBER_FAR, light);
-        mid = select(vec3f(1.0, 0.66, 0.13), DUST_AMBER_MID, light);
-        hi = select(vec3f(1.0, 0.92, 0.62), DUST_SPARKLE_CORE, light);
+        lo = select(look.gold[0].rgb * vec3f(0.64,0.5,0.5), look.far.rgb, light);
+        mid = select(look.gold[1].rgb, look.mid.rgb, light);
+        hi = select(look.spark.rgb, look.core.rgb, light);
     }
     if (light && frame.mode.y < 0.0) {
         // The page mixes its light palette in linear HDR before the final tone pass.
@@ -175,7 +144,7 @@ fn dust_globe(uv: vec2f, world: vec4f, power_in: f32, light: bool) -> vec4f {
     let power = power_in * smoothstep(0.12, 0.48, z);
     if (light) {
         let alpha = min(0.96, power * density * 1.4);
-        return vec4f(color * (0.64 + 0.46 * day) * alpha, alpha);
+        return vec4f(saturate(color * (0.64 + 0.46 * day)) * alpha, alpha);
     }
     return vec4f(color * density * (0.15 + 0.85 * day) * power, 0.0);
 }
@@ -205,7 +174,7 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let hue = min(i32(a2.y) >> 2u, 3);  // 0 for Rook's own gold, else an agent family's tint,
     let hk = select(0.0, fract(a2.y), hue > 0);  // blended in by this weight.
     let hi = max(hue, 1) - 1;
-    let is_spark = ((gid * 2654435761u) % 100u) < DUST_SPARK_CUT;
+    let is_spark = ((gid * 2654435761u) % 100u) < u32(round(100.0*look.falloff.z));
     // The Mac page supplies exact palette slots for its coloured planet grains.
     let pigment = select(-1, i32(g.a2.w) - 1, frame.mode.y < 0.0);
     let planet = pigment >= 0 && pigment < 9;
@@ -217,11 +186,11 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
         return out;
     }
     let zi = clamp(a0.w, -1.0, 1.0);
-    let tw = select(1.0, 0.68 + 0.56 * (0.5 + 0.5 * sin(now * 1.55 + f32(gid) * 1.6180339887)), is_spark);
+    let tw = select(1.0, 0.68 + 0.56 * (0.5 + 0.5 * sin(now * look.energy.x + f32(gid) * 1.6180339887)), is_spark);
     var rad: f32;
     var col: vec3f;
-    var falloff = DUST_GAUSSIAN_K;
-    let sp_col = mix(dust_tint(DUST_SPARK, DUST_HUE_SPARK[hi], hk, DUST_HUE_BRIDGE[hi]), DUST_EMBER, err);
+    var falloff = look.falloff.x;
+    let sp_col = mix(dust_tint(look.spark.rgb, look.sparks[hi].rgb, hk, look.bridge[hi].rgb), look.ember.rgb, err);
     var stretch = 0.0;
     var vdir = vec2f(1.0, 0.0);
     if (a2.z < 0.0) {
@@ -230,47 +199,47 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
         col = vec3f(d_val * intensity);
     } else if (planet) {
         rad = (1.30 + 0.45 * b) * scale;
-        let color = select(DUST_HUE_TONES[pigment], pow(DUST_HUE_LIGHT[pigment], vec3f(2.2)), frame.mode.y < -1.0);
-        col = mix(color, DUST_EMBER, err) * d_val * intensity * 1.15;
+        let color = select(look.hues[pigment].rgb, pow(look.paper_hues[pigment].rgb, vec3f(2.2)), frame.mode.y < -1.0);
+        col = mix(color, look.ember.rgb, err) * d_val * intensity * 1.15;
     } else if (spark) {
-        rad = 3.5 * scale * min(1.0, size_k);
+        rad = look.energy.w * scale * min(1.0, size_k);
         col = sp_col * (0.28 * tw * d_val * intensity);
-        falloff = DUST_SPARK_K;
+        falloff = look.falloff.y;
     } else {
-        let d_nom = (2.70 + 1.55 * b) * grow * size_k * select(1.0, 1.08, is_spark);
-        let d_floor = select(2.75, 2.15, zi < -0.15) * min(1.0, size_k);
-        rad = select(0.5 * max(d_floor, d_nom * (1.0 + 0.28 * zi)) * scale, a1.z * scale, a1.z > 0.0);
+        let d_nom = (look.sprite.x + look.sprite.y * b) * grow * size_k * select(1.0, 1.08, is_spark);
+        let d_floor = select(look.sprite.z, look.sprite.w, zi < -0.15) * min(1.0, size_k);
+        rad = select(0.5 * max(d_floor, d_nom * (1.0 + look.energy.z * zi)) * scale, a1.z * scale, a1.z > 0.0);
         let norm_b = clamp((b - 0.18) / 0.82, 0.0, 1.0);
-        let blue_cut = min(share, 0.02);
+        let blue_cut = min(share, look.tone.z);
         let t = select(i32(a2.y) & 3, 3, a2.z < blue_cut);
         if (is_spark) {
-            col = sp_col * ((0.72 + 0.28 * norm_b) * 2.25 * tw * d_val * intensity * DUST_ENERGY_GAIN);
+            col = sp_col * ((0.72 + 0.28 * norm_b) * look.falloff.w * tw * d_val * intensity * look.energy.y);
         } else {
-            col = mix(DUST_GOLD[t], DUST_EMBER, err);
+            col = mix(look.gold[t].rgb, look.ember.rgb, err);
             if (t < 3 && zi != 0.0) {  // The gold's warmth by depth. A tint keeps its own.
                 col.g = clamp(col.g * (1.0 + 0.12 * zi), 0.34, 0.95);
                 col.b = clamp(col.b * (1.0 + 0.28 * zi), 0.03, 0.60);
             }
             if (t < 3 && hk > 0.0) {
-                col = dust_tint(col, mix(DUST_HUE_TONES[3 * hi + t], DUST_EMBER, err), hk, DUST_HUE_BRIDGE[hi]);
+                col = dust_tint(col, mix(look.hues[3 * hi + t].rgb, look.ember.rgb, err), hk, look.bridge[hi].rgb);
             }
-            col *= (0.38 + 0.50 * norm_b) * d_val * intensity * DUST_ENERGY_GAIN;
+            col *= (0.38 + 0.50 * norm_b) * d_val * intensity * look.energy.y;
         }
-        if (is_spark || t < 3) {  // The glint, at the manifest's glint_strength of 1.0.
+        if (is_spark || t < 3) {
             let h1 = f32((gid * 1597334677u) & 65535u) / 32768.0 - 1.0;
             let h2 = f32((gid * 3812015801u) & 65535u) / 32768.0 - 1.0;
             let nrm = normalize(vec3f(a0.x / 52.0 + 0.55 * h1, a0.y / 52.0 + 0.55 * h2,
                                       max(0.05, 0.65 + 0.55 * zi) + 0.25 * sin(now * 0.9 + f32(gid) * 0.73)));
             let ndh = dot(nrm, vec3f(-0.30, -0.42, 0.856));
             if (ndh > 0.55) {
-                let glint_col = mix(dust_tint(vec3f(1.0, 0.84, 0.44), DUST_HUE_SPARK[hi], hk, DUST_HUE_BRIDGE[hi]),
-                                    DUST_EMBER, err);
-                col += glint_col * (pow(ndh, 20.0) * 1.45 * d_val * intensity * DUST_ENERGY_GAIN);
+                let glint_col = mix(dust_tint(vec3f(1.0, 0.84, 0.44), look.sparks[hi].rgb, hk, look.bridge[hi].rgb),
+                                    look.ember.rgb, err);
+                col += glint_col * (pow(ndh, 20.0) * 1.45 * look.effects.x * d_val * intensity * look.energy.y);
             }
         }
         let spd = length(a1.xy);
-        if (spd > 18.0 && a1.z <= 8.0) {  // The streak, at the manifest's streak_strength of 1.0.
-            stretch = min(1.35, (spd - 18.0) / 145.0);
+        if (spd > 18.0 && a1.z <= 8.0) {
+            stretch = look.effects.y * min(1.35, (spd - 18.0) / 145.0);
             vdir = a1.xy / spd;
         }
     }
@@ -331,7 +300,7 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let hue = min(i32(a2.y) >> 2u, 3);
     let hk = select(0.0, fract(a2.y), hue > 0);
     let hi = max(hue, 1) - 1;
-    let is_spark = ((gid * 2654435761u) % 100u) < DUST_SPARK_CUT;
+    let is_spark = ((gid * 2654435761u) % 100u) < u32(round(100.0*look.falloff.z));
     if (d_val <= 0.002 || (a2.z < 0.0 && shadow)) {
         out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
         out.uv = vec2f(0.0);
@@ -351,35 +320,35 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
         rad = a1.z * scale;
         col = vec3f(d_val * intensity);
     } else {
-        let d_nom = (2.70 + 1.55 * b) * grow * size_k * select(1.0, 1.08, is_spark);
-        let d_floor = select(2.75, 2.15, zi < -0.15) * min(1.0, size_k);
-        rad = select(0.5 * max(d_floor, d_nom * (1.0 + 0.28 * zi)) * scale, a1.z * scale, a1.z > 0.0);
+        let d_nom = (look.sprite.x + look.sprite.y * b) * grow * size_k * select(1.0, 1.08, is_spark);
+        let d_floor = select(look.sprite.z, look.sprite.w, zi < -0.15) * min(1.0, size_k);
+        rad = select(0.5 * max(d_floor, d_nom * (1.0 + look.energy.z * zi)) * scale, a1.z * scale, a1.z > 0.0);
         let norm_b = clamp((b - 0.18) / 0.82, 0.0, 1.0);
         let t = i32(a2.y) & 3;  // The light theme draws no blue share.
         let d_cl = clamp(d_val, 0.25, 1.35) * intensity;
         if (shadow) {  // The warm chestnut drop shadow.
-            rad *= DUST_SHADOW_GROW;
-            alpha = min(0.28, DUST_SHADOW_ALPHA * (0.55 + 0.45 * norm_b) * min(1.15, d_cl));
-            col = mix(DUST_SHADOW, 0.75 * DUST_HUE_LIGHT[3 * hi], hk);
-            l_off = DUST_SHADOW_OFFSET * scale;
+            rad *= look.paper.x * look.paper.y;
+            alpha = min(0.28, look.paper.z * (0.55 + 0.45 * norm_b) * min(1.15, d_cl));
+            col = mix(look.shadow.rgb, 0.75 * look.paper_hues[3 * hi].rgb, hk);
+            l_off = vec2f(look.tint.w,look.highlight.w) * scale;
         } else {
-            rad *= DUST_CORE_GROW;
+            rad *= look.paper.x * 1.02;
             alpha = clamp((0.58 + 0.38 * norm_b + select(0.0, 0.18, is_spark)) * min(1.25, 0.55 + 0.55 * d_cl),
                           0.0, 0.98);
             if (t == 3) {
-                col = DUST_LIGHT_ACCENT;
+                col = look.accent.rgb;
             } else if (is_spark) {
-                col = dust_tint_light(DUST_SPARKLE_CORE, DUST_HUE_LIGHT_SPARK[hi], hk, DUST_HUE_LIGHT_BRIDGE[hi]);
+                col = dust_tint_light(look.core.rgb, look.paper_sparks[hi].rgb, hk, look.paper_bridge[hi].rgb);
             } else {
                 var u_z = clamp(0.5 + 0.45 * zi + 0.12 * (f32(t) - 1.0), 0.0, 1.0);
-                var c_far = DUST_AMBER_FAR;
-                var c_mid = DUST_AMBER_MID;
-                var c_near = DUST_AMBER_NEAR;
+                var c_far = look.far.rgb;
+                var c_mid = look.mid.rgb;
+                var c_near = look.near.rgb;
                 if (hk > 0.0) {
                     u_z = mix(u_z, f32(t) * 0.5, hk);
-                    c_far = dust_tint_light(c_far, DUST_HUE_LIGHT[3 * hi], hk, DUST_HUE_LIGHT_BRIDGE[hi]);
-                    c_mid = dust_tint_light(c_mid, DUST_HUE_LIGHT[3 * hi + 1], hk, DUST_HUE_LIGHT_BRIDGE[hi]);
-                    c_near = dust_tint_light(c_near, DUST_HUE_LIGHT[3 * hi + 2], hk, DUST_HUE_LIGHT_BRIDGE[hi]);
+                    c_far = dust_tint_light(c_far, look.paper_hues[3 * hi].rgb, hk, look.paper_bridge[hi].rgb);
+                    c_mid = dust_tint_light(c_mid, look.paper_hues[3 * hi + 1].rgb, hk, look.paper_bridge[hi].rgb);
+                    c_near = dust_tint_light(c_near, look.paper_hues[3 * hi + 2].rgb, hk, look.paper_bridge[hi].rgb);
                 }
                 col = select(mix(c_mid, c_near, (u_z - 0.5) * 2.0), mix(c_far, c_mid, u_z * 2.0), u_z < 0.5);
             }
@@ -387,11 +356,11 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
             if (hue == 1 && t == 2 && hk > 0.99) {
                 col = mix(vec3f(0.19, 0.32, 0.39), col, smoothstep(0.42, 0.83, b));
             }
-            col = mix(col, DUST_LIGHT_EMBER, err);
+            col = mix(col, vec3f(0.70,0.18,0.10), err);
         }
         let spd = length(a1.xy);
         if (spd > 18.0 && a1.z <= 8.0) {
-            stretch = min(1.35, (spd - 18.0) / 145.0);
+            stretch = look.effects.y * min(1.35, (spd - 18.0) / 145.0);
             vdir = a1.xy / spd;
         }
     }
@@ -412,7 +381,7 @@ fn ink(v: PaperOut) -> @location(0) vec4f {
     if (v.world.x > 0.0) {
         return dust_globe(v.uv, v.world, v.color.x, true);
     }
-    let w = select(exp(-DUST_GAUSSIAN_K * u2) * (1.0 - u2), (1.0 - u2) * (1.0 - u2), v.shadow > 0.5);
+    let w = select(exp(-look.falloff.x * u2) * (1.0 - u2), (1.0 - u2) * (1.0 - u2), v.shadow > 0.5);
     let a = clamp(v.alpha * w, 0.0, 1.0);
-    return vec4f(v.color * a, a);
+    return vec4f(saturate(v.color) * a, a);
 }

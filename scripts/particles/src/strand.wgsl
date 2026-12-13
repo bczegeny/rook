@@ -22,9 +22,9 @@ fn strand_point(i: u32) -> vec2f {
     let width = select(2.15+0.65*z+0.55*level,1.9+0.5*z+0.4*level,light);
     let across = f32(v%2u)*2.0-1.0;
     let xy = frame.origin.xy+(strand_point(i)+normal*across*width*min(1.0,frame.style.w))*frame.view.z;
-    let gold = mix(vec3f(1,0.66+0.14*z,0.14+0.12*max(0.0,z)),vec3f(0.84,0.2,0.05),frame.mode.w);
-    let amber = mix(vec3f(0.68,0.43,0.07),vec3f(0.70,0.18,0.10),frame.mode.w);
-    let color = select(gold*0.56*brightness*(0.85+0.35*level)*fade*1.22,amber*min(1.0,fade),light);
+    let gold = mix(look.gold[1].rgb+vec3f(0,0.14*z,0.01+0.12*max(0.0,z)),look.ember.rgb,frame.mode.w);
+    let amber = mix(look.mid.rgb,vec3f(0.70,0.18,0.10),frame.mode.w);
+    let color = select(gold*0.56*brightness*(0.85+0.35*level)*fade*look.energy.y,amber*min(1.0,fade),light);
     return StrandVertex(vec4f(xy/frame.view.xy*vec2f(2,-2)+vec2f(-1,1),0,1),color,across);
 }
 

@@ -13,10 +13,11 @@ struct Body { place: vec4f, motion: vec4f, label: vec4f }
 @group(0) @binding(4) var<storage, read> particles: array<Particle>;
 
 const TAU = 6.28318530718;
-const SPREAD = 1.0 + 0.16 * 7.0 / 9.0;
-const RX = 250.0 * SPREAD;
-const RY = 66.0 * (0.6 + 0.4 * SPREAD * SPREAD);
-
+// Body slots match orbit.rs. Each planet owns six consecutive moon slots.
+const ORBIT = 112u;
+const SEATS = 113u;
+const SYSTEMS = 114u;
+const THROWS = 130u;
 fn rotate(p: vec2f, a: f32) -> vec2f {
     return mat2x2f(cos(a), sin(a), -sin(a), cos(a)) * p;
 }
@@ -66,6 +67,7 @@ fn spring(i: u32, s: Seed) -> Particle {
         gain = mix(gain,1.0+1.4*exp(-d*d),smoothstep(0.0,1.0,frame.spring.w));
     }
     let delta = select(1.0/6.0,100.0,frame.origin.z>0.0 && frame.origin.z!=3.0 && age>0.6);
+    if i % max(1u,u32(look.tone.w)) != 0u { gain *= bodies[ORBIT].motion.x; }
     glow = clamp(goal.z*gain,glow-delta,glow+delta);
     z += (goal.w-z)*(1.0-exp(-1.0/8.4));
     if age==0.0 { loose=0.0; }
@@ -84,22 +86,30 @@ fn spring(i: u32, s: Seed) -> Particle {
     return Particle(vec4f(xy,glow,z),vec4f(velocity,0,s.geometry.z),vec4f(s.geometry.w,s.color.xy,loose));
 }
 fn peel(progress: f32, lag: f32) -> f32 {
-    return progress * smoothstep(0.0, 0.44, progress - 0.10 - 0.34 * lag);
+    let start = 0.10 + 0.34 * lag;
+    return smoothstep(0.0, 1.0, (progress-start)/(1.0-start));
+}
+
+fn swirl(progress: f32, lag: f32) -> vec2f {
+    let q = progress - 0.2 * lag * 4.0 * progress * (1.0-progress);
+    return vec2f(q, 7.0*q*(0.4+0.6*q));
 }
 
 fn orbit(a: f32) -> vec3f {
     let th = a - 0.22 * sin(2.0 * a);
-    return vec3f(RX * sin(th), 24.0 + RY * cos(th), cos(th));
+    let radii = bodies[ORBIT].place.yz;
+    return vec3f(radii.x * sin(th), 24.0 + radii.y * cos(th), cos(th));
 }
 
 fn trace(s: Seed) -> Particle {
-    let angle = s.geometry.x + frame.scene.z;
+    let a = TAU*s.id.z/150.0;
+    let angle = a + frame.scene.z;
     let pt = orbit(angle);
     let progress = 1.0 - frame.clock.y;
     var xy = pt.xy;
     if frame.clock.z == 0.0 { xy *= 1.0 - 0.75 * progress * progress * progress; }
     var v = 0.30 * (0.55 + 0.45 * (0.5 + 0.5 * pt.z));
-    for (var i = 0; i < 10; i++) {
+    for (var i = 0; i < i32(bodies[ORBIT].place.x); i++) {
         let b = bodies[i];
         let r = b.place.z * 1.95 * 1.25;
         v *= smoothstep(r, 1.6*r, distance(xy,b.place.xy));
@@ -110,12 +120,31 @@ fn trace(s: Seed) -> Particle {
     v = pow(v, 2.2);
     if frame.clock.z > 0.0 {
         let gather = smoothstep(0.06,0.56,progress);
-        let lag = f32((150u - (5u * u32(s.id.z)) % 150u) % 150u) / 150.0;
-        let u = peel(progress,lag);
-        let t = u - 1.65*u*u*(1.0-u)*lag;
-        let turn = max(0.0,t-0.14);
-        xy = orbit(angle + TAU*lag*gather/5.0 + 5.8*turn*turn).xy * (1.0-t);
-        v = (v + 0.42*gather) * smoothstep(0.0,0.59,1.0-t);
+        let n = u32(bodies[ORBIT].place.w);
+        if n == 0u {
+            v *= frame.clock.y;
+        } else {
+            var seats = array<f32,5>(bodies[SEATS].place.x,bodies[SEATS].place.y,
+                bodies[SEATS].place.z,bodies[SEATS].place.w,bodies[SEATS].motion.x);
+            var arc = 0u;
+            while arc<n && seats[arc]<a { arc++; }
+            var end = seats[0]+TAU;
+            var start = seats[n-1u]-TAU;
+            if arc<n { end=seats[arc]; }
+            if arc>0u { start=seats[arc-1u]; }
+            let span = end-start;
+            let sweep = min(TAU/5.0,0.65*span);
+            let lag = min(1.0,(end-a)/sweep);
+            let u = peel(progress,lag);
+            let t = u - 1.65*u*u*(1.0-u)*lag;
+            var th = angle + min(end-a,(a-start)*sweep/(span-sweep))*gather;
+            th += -0.22*sin(2.0*th) + swirl(progress,lag).y;
+            xy = (vec2f(0,24)+bodies[ORBIT].place.yz*vec2f(sin(th),cos(th)))*(1.0-t);
+            let rim = 1.0-smoothstep(0.15,0.55,progress);
+            let glow = 0.55*gather;
+            let trail = glow*smoothstep(0.0,0.35,1.0-lag);
+            v = ((v+0.12*glow)*rim+trail)*smoothstep(0.0,0.59,1.0-t);
+        }
     }
     return Particle(vec4f(xy,v,0.45*pt.z),vec4f(0,0,1.064,0.5),vec4f(1,1,1,0));
 }
@@ -179,7 +208,7 @@ fn world(s: Seed, b: Body) -> Particle {
 // Each in-flight send has its own record. Its 24-grain head and 48-grain tail follow the moving limb.
 fn comet(i: u32, slot: u32) -> Particle {
     let j = slot % 72u;
-    let send = bodies[30u + slot/72u].place;
+    let send = bodies[THROWS + slot/72u].place;
     let b = bodies[u32(send.x)].place;
     let side = select(-1.0,1.0,b.x >= 0.0);
     let start = vec2f(side*58.0,0.0);
@@ -236,12 +265,12 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
         if frame.scene.y>0.0 { rows[i] = spring(i,seeds[i%640u]); }
         return;
     }
-    if i >= arrayLength(&seeds) {
-        let slot = i-arrayLength(&seeds);
-        if frame.bang.x>=0.0 && frame.bang.y>=-0.30 && frame.bang.y<0.57 && slot<480u {
-            rows[i]=genesis_wave(i,slot,frame.bang.y+0.30);
-        } else if frame.clock.z == 0.0 && frame.clock.y < 0.6 { rows[i] = wave(i,slot); }
-        else { rows[i] = comet(i,slot-u32(frame.scene.y>1.0)*480u); }
+    if i >= u32(bodies[ORBIT].motion.y) {
+        let slot = i-u32(bodies[ORBIT].motion.y);
+        if frame.bang.x>=-0.30 && frame.bang.x<0.57 && slot<480u {
+            rows[i]=genesis_wave(i,slot,frame.bang.x+0.30);
+        } else if frame.clock.z == 0.0 && frame.clock.y < 0.6 && slot<480u { rows[i] = wave(i,slot); }
+        else { rows[i] = comet(i,slot-u32(bodies[ORBIT].motion.z)*480u); }
         return;
     }
     let s = seeds[i];
@@ -250,6 +279,5 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
     if s.id.x == 1.0 { rows[i] = trace(s); return; }
     let b = bodies[u32(s.id.y)];
     var p = world(s,b);
-    if frame.clock.y < 1.0 || frame.bang.x >= 0.0 { p = transition(s,b,p); }
-    rows[i] = p;
+    rows[i] = transition(s,b,p);
 }

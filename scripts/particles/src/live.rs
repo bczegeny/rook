@@ -348,11 +348,19 @@ unsafe extern "C" fn rook_frame_v1(
     size: usize,
 ) -> bool {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if input.is_null()
+            || output.is_null()
+            || len > isize::MAX as usize
+            || size > isize::MAX as usize
+        {
+            return false;
+        }
         let data = unsafe { slice::from_raw_parts(input, len) };
         let out = unsafe { slice::from_raw_parts_mut(output, size) };
         ENGINE.with_borrow_mut(|slot| slot.get_or_insert_with(Live::new).frame(data, out));
+        true
     }))
-    .is_ok()
+    .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]

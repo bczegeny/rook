@@ -1,3 +1,4 @@
+use crate::pack::Form;
 use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::OnceLock;
@@ -228,26 +229,33 @@ impl Voice {
 
     /// Writes 640 centered [x, y, brightness, depth] targets. Depth is normalized.
     /// The GPU gates halo brightness by distance. The light theme scales sphere brightness by 0.7.
-    pub fn targets(&self, name: &str, now: f32, gates: &mut [f32], out: &mut [[f32; 4]]) {
+    pub fn targets(
+        &self,
+        form: Form,
+        name: &str,
+        now: f32,
+        gates: &mut [f32],
+        out: &mut [[f32; 4]],
+    ) {
         // All six forms use the identity FORM_FIT and the scene clock.
         let now = f64::from(now);
         match name {
-            "helix" => self.helix(now, out),
-            "ear" | "orb" => self.ear(now, out),
-            "halo" => self.halo(now, gates, out),
+            "helix" => self.helix(form, now, out),
+            "ear" | "orb" => self.ear(form, now, out),
+            "halo" => self.halo(form, now, gates, out),
             "ridges" => self.ridges(now, out),
             "burst" => self.burst(now, out),
-            "sphere" => self.sphere(now, out),
+            "sphere" => self.sphere(form, now, out),
             _ => (),
         }
     }
 
     /// Returns two consecutive 64-point polylines with [x, y, depth, brightness, level, fade] per point.
-    pub fn strands(&self, now: f32, fade: f32) -> Vec<[f32; 6]> {
+    pub fn strands(&self, form: Form, now: f32, fade: f32) -> Vec<[f32; 6]> {
         if fade <= 0.01 {
             return Vec::new();
         }
-        let helix = Helix::new(f64::from(now), self.held());
+        let helix = Helix::new(form, f64::from(now), self.held());
         let mut strands = Vec::with_capacity(2 * STRAND_SAMPLES);
         for turn in [0.0, PI] {
             for k in 0..STRAND_SAMPLES {
@@ -268,8 +276,8 @@ impl Voice {
         self.heard.iter().sum::<f64>() / self.heard.len() as f64
     }
 
-    fn helix(&self, now: f64, out: &mut [[f32; 4]]) {
-        let helix = Helix::new(now, self.held());
+    fn helix(&self, form: Form, now: f64, out: &mut [[f32; 4]]) {
+        let helix = Helix::new(form, now, self.held());
         for (&[x, u, turn, rung, oy, oz, lag], target) in self.seeds.helix.iter().zip(out) {
             let level = self.heard[lag as usize];
             let (reach, boost) = if rung == 2.0 {
@@ -282,9 +290,12 @@ impl Voice {
         }
     }
 
-    fn ear(&self, now: f64, out: &mut [[f32; 4]]) {
-        let (sin, cos) = (now * 0.36).sin_cos();
-        let rotation = Rotation::new(0.45 * sin + 0.22, 0.24 + 0.10 * cos);
+    fn ear(&self, form: Form, now: f64, out: &mut [[f32; 4]]) {
+        let (sin, cos) = (now * form.spin.unwrap_or(0.36) as f64).sin_cos();
+        let rotation = Rotation::new(
+            0.45 * sin + 0.22,
+            form.tilt.unwrap_or(0.24) as f64 + 0.10 * cos,
+        );
         for (&[x, y, z, lag], target) in self.seeds.ear.iter().zip(out) {
             let level = self.heard[lag as usize * 3];
             let (swell, lift, boost) = if lag == 0.0 {
@@ -293,13 +304,13 @@ impl Voice {
                 (1.0 + 0.18 * level, 4.5 * level, 0.96 + 0.32 * level)
             };
             let [x, y, z] = rotation.apply(x * swell, y * swell, z + lift);
-            let perspective = 1.0 / (1.0 - z / 310.0);
+            let perspective = 1.0 / (1.0 - z / form.persp.unwrap_or(310.) as f64);
             let (brightness, depth) = depth_shade(z, 46.0);
             *target = target_row(x * perspective, y * perspective, brightness * boost, depth);
         }
     }
 
-    fn halo(&self, now: f64, gates: &mut [f32], out: &mut [[f32; 4]]) {
+    fn halo(&self, form: Form, now: f64, gates: &mut [f32], out: &mut [[f32; 4]]) {
         let mut halo = self.halo.get();
         halo.advance(now, self.heard[0]);
         self.halo.set(halo);
@@ -317,7 +328,7 @@ impl Voice {
                 * live
                 * smooth(age / 0.18)
                 * smooth((radius - 5.0) / 12.0);
-            let (sin, cos) = (ripple.turn * 0.8 * age).sin_cos();
+            let (sin, cos) = (ripple.turn * form.spin.unwrap_or(0.8) as f64 * age).sin_cos();
             let speed = 62.0 * s / ripple.life + 0.8 * radius;
             Some((radius, sin, cos, glow, 3.0 + 0.16 * speed))
         });
@@ -428,8 +439,11 @@ impl Voice {
         }
     }
 
-    fn sphere(&self, now: f64, out: &mut [[f32; 4]]) {
-        let rotation = Rotation::new(now * 0.25, 0.38);
+    fn sphere(&self, form: Form, now: f64, out: &mut [[f32; 4]]) {
+        let rotation = Rotation::new(
+            now * form.spin.unwrap_or(0.25) as f64,
+            form.tilt.unwrap_or(0.38) as f64,
+        );
         let fresh = now - self.level_at < 0.3;
         let mut rings = [(0.0, 0.0); WAVE_MAX];
         let active = if fresh { self.waves.len() } else { 0 };
@@ -468,7 +482,10 @@ impl Voice {
                 z = z * swell + 30.0 * wave;
             }
             let (brightness, depth) = depth_shade(z, 46.0);
-            *target = target_row(x, y, brightness * boost, depth);
+            *target = {
+                let q = 1. / (1. - z / form.persp.unwrap_or(f32::INFINITY) as f64);
+                target_row(x * q, y * q, brightness * boost, depth)
+            };
         }
     }
 }
@@ -499,13 +516,15 @@ struct Helix {
     rotation: Rotation,
     spin: f64,
     twist: f64,
+    persp: f64,
 }
 
 impl Helix {
-    fn new(now: f64, held: f64) -> Self {
+    fn new(form: Form, now: f64, held: f64) -> Self {
         Self {
-            rotation: Rotation::new(0.10 * (now * 0.28).sin(), 0.14),
-            spin: now * 0.85,
+            rotation: Rotation::new(0.10 * (now * 0.28).sin(), form.tilt.unwrap_or(0.14) as f64),
+            spin: now * form.spin.unwrap_or(0.85) as f64,
+            persp: form.persp.unwrap_or(320.) as f64,
             twist: 0.048 * (1.0 + 0.12 * held),
         }
     }
@@ -525,7 +544,7 @@ impl Helix {
         let [x, y, z] =
             self.rotation
                 .apply(x, reach * radius * sin + oy, reach * radius * cos + oz);
-        let perspective = 1.0 / (1.0 - z / 320.0);
+        let perspective = 1.0 / (1.0 - z / self.persp);
         let (brightness, depth) = depth_shade(z, 28.0);
         [x * perspective, y * perspective, brightness, depth]
     }

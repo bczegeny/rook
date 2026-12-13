@@ -1,7 +1,18 @@
+mod card;
+mod diagram;
+mod engine;
+mod genesis;
+pub mod gpu;
+mod json;
 mod live;
 mod live_filament;
 mod orbit;
+mod pack;
+pub mod presence;
 mod raster;
+mod sketch;
+mod thinking;
+mod voice;
 pub use orbit::Orbit;
 
 pub const HZ: u64 = 60;
@@ -78,6 +89,9 @@ impl Timeline {
         } else {
             (self.progress - DT / 2.).max(0.)
         };
+        if self.progress < 0.00001 && !self.opened {
+            self.progress = 0.;
+        }
         // A reversal follows the same spiral back until the orbit is fully open.
         self.closing = self.progress > 0. && self.progress < 1. && (!self.opened || self.closing);
         if self.progress > 0. {

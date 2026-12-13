@@ -1,3 +1,4 @@
+use crate::pack::Form;
 use std::{f32::consts::TAU, sync::OnceLock};
 
 /// Alternate the rook with each of the forms that follow it.
@@ -49,10 +50,12 @@ fn seeds() -> &'static [Seed] {
         let data = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!("../thinking.z"))
             .expect("thinking grain seeds");
         assert_eq!(data.len(), FORMS.len() * (GRAINS + 1) * 32);
-        data.chunks_exact(32)
+        // The bake stores equal byte positions together for better compression.
+        let count = data.len() / 32;
+        (0..count)
             .map(|row| {
                 std::array::from_fn(|i| {
-                    f32::from_le_bytes(row[4 * i..4 * i + 4].try_into().unwrap())
+                    f32::from_le_bytes(std::array::from_fn(|j| data[(4 * i + j) * count + row]))
                 })
             })
             .collect()
@@ -61,7 +64,7 @@ fn seeds() -> &'static [Seed] {
 
 /// Write 640 [x, y, brightness, z] targets in centered logical pixels.
 /// Age starts at form entry, or at the start of transcription for rows.
-pub fn targets(name: &str, now: f32, age: f32, out: &mut [[f32; 4]]) -> bool {
+pub fn targets(form: Form, name: &str, now: f32, age: f32, out: &mut [[f32; 4]]) -> bool {
     let Some(index) = FORMS.iter().position(|&form| form == name) else {
         return false;
     };
@@ -74,33 +77,36 @@ pub fn targets(name: &str, now: f32, age: f32, out: &mut [[f32; 4]]) -> bool {
     let points = &seeds[start + 1..start + 1 + GRAINS];
     let age = age.max(0.);
     match name {
-        "rook" => rook(points, out, now),
-        "lattice" => lattice(points, out, now, age),
-        "astrolabe" => astrolabe(points, out, now),
+        "rook" => rook(form, points, out, now),
+        "lattice" => lattice(form, points, out, now, age),
+        "astrolabe" => astrolabe(form, points, out, now),
         "prism" | "tesseract" => {
             let (spin, tilt) = if name == "prism" {
                 (0.46, 0.30)
             } else {
                 (0.38, 0.34)
             };
-            let view = View::new(now * spin, tilt);
+            let view = View::new(now * form.spin.unwrap_or(spin), form.tilt.unwrap_or(tilt));
             evaluate(points, out, |[x, y, z, ..]| {
-                view.target([x, y, z], 310., 46., 1.02)
+                view.target([x, y, z], form.persp.unwrap_or(310.), 46., 1.02)
             });
         }
         "globe" => {
-            let view = View::new(now * 0.35, 0.38);
+            let view = View::new(now * form.spin.unwrap_or(0.35), form.tilt.unwrap_or(0.38));
             evaluate(points, out, |[x, y, z, ..]| {
                 let [x, y, z] = view.turn([x, y, z]);
                 let (light, depth) = shade(z, 46.);
-                [x, y, light, depth]
+                {
+                    let q = 1. / (1. - z / form.persp.unwrap_or(f32::INFINITY));
+                    [x * q, y * q, light, depth]
+                }
             });
         }
-        "rows" => rows(points, out, now, age),
-        "hourglass" => hourglass(points, out, age),
-        "aperture" => aperture(points, out, now),
-        "quill" => quill(points, out, now, age),
-        "scan" => scan(points, out, now, age),
+        "rows" => rows(form, points, out, now, age),
+        "hourglass" => hourglass(form, points, out, age),
+        "aperture" => aperture(form, points, out, now),
+        "quill" => quill(form, points, out, now, age),
+        "scan" => scan(form, points, out, now, age),
         "spinner" => {
             let head = age * 1.25;
             evaluate(points, out, |[phase, side, ..]| {
@@ -179,19 +185,22 @@ fn smooth(x: f32) -> f32 {
     x * x * (3. - 2. * x)
 }
 
-fn rook(points: &[Seed], out: &mut [[f32; 4]], now: f32) {
-    let view = View::new(now * 0.45, 0.38);
+fn rook(form: Form, points: &[Seed], out: &mut [[f32; 4]], now: f32) {
+    let view = View::new(now * form.spin.unwrap_or(0.45), form.tilt.unwrap_or(0.38));
     evaluate(points, out, |[x, y, z, ..]| {
         // The crown uses the depth before pitch so its far battlements stay visible.
         let depth = ((z * view.cy - x * view.sy) / 40.).clamp(-1., 1.);
         let light = 0.58 + 0.70 * (0.5 + 0.5 * depth).powf(1.15);
-        let [x, y, _] = view.turn([x, y, z]);
-        [x, y, light, depth]
+        let [x, y, z] = view.turn([x, y, z]);
+        {
+            let q = 1. / (1. - z / form.persp.unwrap_or(f32::INFINITY));
+            [x * q, y * q, light, depth]
+        }
     });
 }
 
-fn lattice(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
-    let view = View::new(now * 0.40, -0.52);
+fn lattice(form: Form, points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
+    let view = View::new(now * form.spin.unwrap_or(0.40), form.tilt.unwrap_or(-0.52));
     let breath = 0.5 - 0.5 * (TAU * age / 5.).cos();
     let part = 2. * breath * breath;
     let light: [f32; 18] = std::array::from_fn(|facet| {
@@ -216,20 +225,20 @@ fn lattice(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
     });
     evaluate(points, out, |[x, y, z, weight, sx, sy, sz, facet]| {
         let [x, y, z] = view.turn([x + sx * part, y + sy * part, z + sz * part]);
-        let p = 1. / (1. - z / 320.);
+        let p = 1. / (1. - z / form.persp.unwrap_or(320.));
         let depth = (z / 46.).clamp(-1., 1.);
         let glow = 0.855 + 0.378 * (0.5 + 0.5 * depth).powf(1.25);
         [x * p, y * p, weight * glow * light[facet as usize], depth]
     });
 }
 
-fn astrolabe(points: &[Seed], out: &mut [[f32; 4]], now: f32) {
-    let spin = now * 0.50;
+fn astrolabe(form: Form, points: &[Seed], out: &mut [[f32; 4]], now: f32) {
+    let spin = now * form.spin.unwrap_or(0.50);
     let views = [
-        View::new(spin * 0.7, 0.34),
+        View::new(spin * 0.7, form.tilt.unwrap_or(0.34)),
         View::new(-spin * 1.05, 0.75 + 0.25 * spin.sin()),
         View::new(spin * 1.45, 0.45),
-        View::new(-spin, 0.34),
+        View::new(-spin, form.tilt.unwrap_or(0.34)),
     ];
     let pulse = 1. + 0.10 * (now * 2.4).sin();
     evaluate(points, out, |[x, y, z, ring, ..]| {
@@ -237,19 +246,19 @@ fn astrolabe(points: &[Seed], out: &mut [[f32; 4]], now: f32) {
         let scale = if ring == 3 { pulse } else { 1. };
         views[ring].target(
             [x * scale, y * scale, z * scale],
-            310.,
+            form.persp.unwrap_or(310.),
             48.,
             [1., 0.96, 0.98, 1.30][ring],
         )
     });
 }
 
-fn rows(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
+fn rows(form: Form, points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
     const ROWS: [f32; 4] = [-24., -8., 8., 24.];
     let progress = age / 0.65;
     let row = (progress as usize).min(3);
     let pen = -50. + 100. * (progress - row as f32).clamp(0., 1.);
-    let view = View::new(-0.18 + 0.08 * (now * 0.40).sin(), 0.20);
+    let view = View::new(-0.18 + 0.08 * (now * 0.40).sin(), form.tilt.unwrap_or(0.20));
     evaluate(points, out, |[x, y, z, written, line, ..]| {
         let (p, boost) = if written < 0. {
             ([x, y, z], if z >= 0. { 1.02 } else { 0.56 })
@@ -261,18 +270,21 @@ fn rows(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
             let y = ROWS[row] + (y - ROWS[line as usize]) * (0.5 + 1.1 * u);
             ([x, y, 4.], 1.20 - 0.55 * u)
         };
-        let [x, y, light, depth] = view.target(p, 320., 42., boost);
+        let [x, y, light, depth] = view.target(p, form.persp.unwrap_or(320.), 42., boost);
         [x - 2., y + 1.5, light, depth]
     });
 }
 
-fn hourglass(points: &[Seed], out: &mut [[f32; 4]], age: f32) {
-    let view = View::new(age * 0.36 + 0.45, 0.32);
-    let front = View::new(0., 0.32);
+fn hourglass(form: Form, points: &[Seed], out: &mut [[f32; 4]], age: f32) {
+    let view = View::new(
+        age * form.spin.unwrap_or(0.36) + 0.45,
+        form.tilt.unwrap_or(0.32),
+    );
+    let front = View::new(0., form.tilt.unwrap_or(0.32));
     let arrive = (1. - age).max(0.);
     evaluate(points, out, |[x, y, z, phase, side, ..]| {
         if phase < 0. {
-            let [x, y, light, depth] = view.target([x, y, z], 320., 44., 1.);
+            let [x, y, light, depth] = view.target([x, y, z], form.persp.unwrap_or(320.), 44., 1.);
             return [x, y - 3., light, depth];
         }
         let cycle = (phase + age / 1.3).fract();
@@ -285,7 +297,7 @@ fn hourglass(points: &[Seed], out: &mut [[f32; 4]], age: f32) {
         let y = -3. + 30. * u * u;
         let z = 0.7 * (phase * 19. + u * 4.).sin();
         let [x, y, z] = front.turn([x, y, z]);
-        let p = 1. / (1. - z / 320.);
+        let p = 1. / (1. - z / form.persp.unwrap_or(320.));
         let look = smooth(u / 0.15) * (1. - smooth((u - 0.80) / 0.20));
         [
             x * p,
@@ -296,11 +308,11 @@ fn hourglass(points: &[Seed], out: &mut [[f32; 4]], age: f32) {
     });
 }
 
-fn aperture(points: &[Seed], out: &mut [[f32; 4]], now: f32) {
-    let time = now.rem_euclid(3.) / 3.;
+fn aperture(form: Form, points: &[Seed], out: &mut [[f32; 4]], now: f32) {
+    let time = (now * form.spin.unwrap_or(1.35) / 1.35).rem_euclid(3.) / 3.;
     let spin = time * TAU;
     let (s, c) = spin.sin_cos();
-    let view = View::new(0.22 * c, 0.38 + 0.06 * s);
+    let view = View::new(0.22 * c, form.tilt.unwrap_or(0.38) + 0.06 * s);
     let breath = 1. + 0.09 * s;
     evaluate(points, out, |[angle, a, b, kind, ..]| {
         let (p, boost) = match kind as u8 {
@@ -328,11 +340,11 @@ fn aperture(points: &[Seed], out: &mut [[f32; 4]], now: f32) {
                 ([r * c, r * s, b], 0.58)
             }
         };
-        view.target(p, 300., 44., boost)
+        view.target(p, form.persp.unwrap_or(300.), 44., boost)
     });
 }
 
-fn quill(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
+fn quill(form: Form, points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
     const LIFE: f32 = 3.2;
     const SHOWN: f32 = LIFE * 0.86;
     const TIP: [f32; 2] = [-6., 47.];
@@ -346,8 +358,11 @@ fn quill(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
     };
     let [ox, oy] = stroke(age);
     let arrive = (1. - age).max(0.);
-    let view = View::new(0.22 * (now * 0.5).sin(), 0.10);
-    let (roll_s, roll_c) = (0.25 * (now * 0.5 * 0.8 + 1.).sin()).sin_cos();
+    let view = View::new(
+        0.22 * (now * form.spin.unwrap_or(0.5)).sin(),
+        form.tilt.unwrap_or(0.10),
+    );
+    let (roll_s, roll_c) = (0.25 * (now * form.spin.unwrap_or(0.5) * 0.8 + 1.).sin()).sin_cos();
     let (lean_s, lean_c) = 34_f32.to_radians().sin_cos();
     evaluate(points, out, |[a, b, c, kind, ..]| {
         let (p, boost) = if kind == 3. {
@@ -375,18 +390,21 @@ fn quill(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
                 [1.1, 1.5, 0.95][kind as usize],
             )
         };
-        view.target(p, 320., 30., boost)
+        view.target(p, form.persp.unwrap_or(320.), 30., boost)
     });
 }
 
-fn scan(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
+fn scan(form: Form, points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
     const PERIOD: f32 = 3.;
     const SWEEP: f32 = 2.4;
     const TOP: f32 = -44.;
     const SPAN: f32 = 88.;
     const RADIUS: f32 = 40.;
     let phase = age % PERIOD;
-    let view = View::new(-0.35 + 0.30 * (TAU * now / (2. * PERIOD)).sin(), -0.30);
+    let view = View::new(
+        -0.35 + 0.30 * (TAU * now / (2. * PERIOD)).sin(),
+        form.tilt.unwrap_or(-0.30),
+    );
     let (s, c) = 0.12_f32.sin_cos();
     let bead = if phase <= SWEEP + 0.25 {
         TOP + SPAN * (phase / SWEEP).min(1.)
@@ -414,6 +432,6 @@ fn scan(points: &[Seed], out: &mut [[f32; 4]], now: f32, age: f32) {
                 (2.7 - 0.2 * (a * a + b * b)) * ring,
             ),
         };
-        view.target(p, 320., 44., boost)
+        view.target(p, form.persp.unwrap_or(320.), 44., boost)
     });
 }

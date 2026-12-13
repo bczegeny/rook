@@ -1,5 +1,5 @@
 // The planet birth and dust return follow desktop/familiars.py.
-// frame.bang holds the planet index, birth age, return age and return entry angle.
+// Each system stores its event flag, birth age, return age and return entry angle.
 const BANG_SEED: f32 = 0.45;
 const BANG_OUT: f32 = 0.45;
 const BANG_SPREAD: f32 = 0.4;
@@ -66,34 +66,22 @@ fn planet_return(s: Seed, particle: Particle, age: f32, entry: f32) -> Particle 
 
 fn transition(s: Seed, b: Body, particle: Particle) -> Particle {
     var p = particle;
-    let parent_index = select((u32(s.id.y)-10u)/2u, u32(s.id.y), s.id.y < 10.0);
+    let parent_index = select((u32(s.id.y)-16u)/6u, u32(s.id.y), s.id.y < 16.0);
     let parent = bodies[parent_index].place.xy;
-    if f32(parent_index) == frame.bang.x && (frame.bang.y < BANG_DURATION || frame.bang.z >= 0.0) {
-        if s.id.y == frame.bang.x {
-            p = planet_birth(s, b, p, frame.bang.y);
-            if frame.bang.z >= 0.0 { p = planet_return(s, p, frame.bang.z, frame.bang.w); }
+    let event = bodies[SYSTEMS+parent_index].motion;
+    if event.x >= 0.0 && (event.y < BANG_DURATION || event.z >= 0.0) {
+        if u32(s.id.y) == parent_index {
+            p = planet_birth(s, b, p, event.y);
+            if event.z >= 0.0 { p = planet_return(s, p, event.z, event.w); }
         } else {
-            p.a0.z *= bang_formed(frame.bang.y) * (1.0 - smoothstep(0.0, 0.5, frame.bang.z));
+            p.a0.z *= bang_formed(event.y) * (1.0 - smoothstep(0.0, 0.5, event.z));
         }
         if frame.clock.z == 0.0 {
             p.a0.z *= frame.clock.y;
             return p;
         }
     }
-    if frame.clock.z > 0.0 {
-        let k = peel(1.0-frame.clock.y,0.0);
-        let release = smoothstep(0.0,0.6,k);
-        let width = (1.0-k)*(1.0-0.78*release);
-        let tail = fract(s.id.z*0.618033989);
-        let t = k - 1.65*k*k*(1.0-k)*tail*tail;
-        let turn = max(0.0,t-0.14);
-        let dims = vec2f(RX,RY);
-        let center = vec2f(0,24);
-        let xy = center*(1.0-k) + dims*(1.0-t)*rotate((parent-center)/dims,-5.8*turn*turn);
-        p.a0 = vec4f(xy+width*(p.a0.xy-parent),p.a0.zw);
-        p.a0.z *= smoothstep(0.0,0.59,1.0-k)*(1.0-0.55*release*tail*tail);
-        if p.a2.z < 0.0 { p.a1.z *= width; p.a0.z *= 1.0-smoothstep(0.0,0.32,k); }
-    } else if frame.clock.y < 1.0 {
+    if frame.clock.z == 0.0 && frame.clock.y < 1.0 {
         let t = smoothstep(0.0,0.2,frame.clock.y-0.6-0.2*parent.x/250.0);
         if p.a2.z < 0.0 { p.a0.z *= smoothstep(0.48,1.0,t); return p; }
         let k = clamp((t-0.4*s.id.w)/0.6,0.0,1.0);
@@ -122,4 +110,44 @@ fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
     return Particle(vec4f(p.xy*spread*(1.0-0.02*band),light,0.45*p.z),
                     vec4f(velocity,1.064,0.6),vec4f(1,2,1,0));
+}
+
+// One workgroup measures the tangent extent of a planet and all its moons.
+// The bit order of finite nonnegative floats matches their unsigned integer order.
+var<workgroup> reach_bits: atomic<u32>;
+@compute @workgroup_size(64)
+fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let seat = bodies[group.x].place.xy;
+    let range = vec2u(bodies[SYSTEMS+group.x].place.xy);
+    let aspect = bodies[ORBIT].place.y / bodies[ORBIT].place.z;
+    let dy = seat.y-24.0;
+    let t = vec2f(dy*aspect,-seat.x/aspect);
+    let tangent = t/max(length(t),1e-20);
+    var extent = 0.0;
+    for (var i=range.x+lane; i<range.y; i+=64u) {
+        extent=max(extent,abs(dot(rows[i].a0.xy-seat,tangent)));
+    }
+    atomicMax(&reach_bits,bitcast<u32>(extent));
+    workgroupBarrier();
+    let reach = bitcast<f32>(atomicLoad(&reach_bits));
+    let progress = 1.0-frame.clock.y;
+    let release = smoothstep(0.15,0.65,progress);
+    let k = peel(progress,0.0);
+    let width = (1.0-k)*(1.0-0.60*release);
+    let light = smoothstep(0.0,0.59,1.0-k);
+    for (var i=range.x+lane; i<range.y; i+=64u) {
+        var p = rows[i];
+        let offset = p.a0.xy-seat;
+        let along = dot(offset,tangent);
+        // Fixed-point multiplication preserves the fractional part for late moon grains.
+        let order = f32((i-range.x)*2654435771u) / 4294967296.0;
+        var tail = order;
+        if reach>1e-6 { tail = 0.75*(0.5-0.5*along/reach)+0.25*order; }
+        let turn = swirl(progress,tail);
+        let r = 1.0-peel(turn.x,0.0);
+        let center = vec2f(0,24) + vec2f(seat.x,dy)*cos(turn.y) + t*sin(turn.y);
+        p.a0 = vec4f(r*center+width*offset,p.a0.z*light*(1.0-0.35*release*tail),p.a0.w);
+        if p.a2.z<0.0 {p.a1.z*=width; p.a0.z*=1.0-smoothstep(0.0,0.32,k);}
+        rows[i]=p;
+    }
 }

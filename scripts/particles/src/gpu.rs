@@ -1,5 +1,9 @@
+use crate::{
+    Timeline,
+    orbit::{self, Seed},
+    pack::Pack,
+};
 use bytemuck::cast_slice;
-use rook_particles::Timeline;
 use wgpu::{util::DeviceExt, *};
 
 pub use crate::raster::*;
@@ -7,7 +11,6 @@ use crate::{
     diagram,
     presence::{MAX_GRAINS, Presence, voiced},
 };
-const LOOP: u32 = 640;
 // A send lasts 45 ticks. A new click can arrive on every tick.
 const SENDS: usize = 45;
 const WAVE: u32 = 480;
@@ -31,15 +34,30 @@ pub struct Engine {
     layer: diagram::Layer,
     compute: ComputePipeline,
     input: BindGroup,
-    labels: Pass,
+    fold: (ComputePipeline, BindGroup),
+    seeds: Buffer,
+    templates: Vec<Seed>,
+    planets: Vec<[f32; 12]>,
+    #[cfg(feature = "player")]
+    labels: Option<Pass>,
 }
 
 impl Engine {
+    #[cfg(feature = "player")]
     pub fn new(
         instance: &Instance,
         surface: Option<(&Surface, u32, u32)>,
         opened: bool,
         family: bool,
+    ) -> Self {
+        Self::create(instance, surface, opened, family, true)
+    }
+    pub(crate) fn create(
+        instance: &Instance,
+        surface: Option<(&Surface, u32, u32)>,
+        opened: bool,
+        family: bool,
+        demo: bool,
     ) -> Self {
         let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
             compatible_surface: surface.map(|v| v.0),
@@ -71,11 +89,17 @@ impl Engine {
         });
 
         let data =
-            miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!("../world.z")).unwrap();
+            miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!("../grains.z")).unwrap();
         let style = cast_slice::<_, f32>(&data[..16]).try_into().unwrap();
-        let time = Timeline::new(cast_slice(&data[16..496]).to_vec(), opened, family);
-        let count = LOOP + f32::from_le_bytes(data[496..500].try_into().unwrap()) as u32;
-        let end = 512 + count as usize * 64;
+        let planets = cast_slice::<_, [f32; 12]>(&data[16..496]).to_vec();
+        let templates = cast_slice::<_, Seed>(&data[512..]).to_vec();
+        let mut time = Timeline::new(
+            if demo { planets.clone() } else { Vec::new() },
+            opened,
+            family,
+        );
+        let grains = time.orbit.grains(&templates);
+        let count = grains.len() as u32;
         let storage = |bytes: &[u8], usage| {
             device.create_buffer_init(&util::BufferInitDescriptor {
                 label: None,
@@ -83,14 +107,14 @@ impl Engine {
                 usage,
             })
         };
-        let seeds = storage(&data[512..end], BufferUsages::STORAGE);
+        let seeds = storage(
+            &vec![0; MAX_GRAINS * 64],
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        );
+        queue.write_buffer(&seeds, 0, cast_slice(&grains));
         let mut initial =
             vec![[0f32; 12]; MAX_GRAINS.max(count as usize + 72 * SENDS + WAVE as usize)];
-        for (row, s) in initial
-            .iter_mut()
-            .zip(cast_slice::<_, [f32; 16]>(&data[512..end]))
-            .take(640)
-        {
+        for (row, s) in initial.iter_mut().zip(&templates).take(640) {
             *row = [
                 s[12], s[13], s[5], 0., s[14], s[15], 0., s[6], s[7], s[8], s[9], 0.,
             ];
@@ -101,7 +125,7 @@ impl Engine {
         );
         let uniforms = storage(&[0; 160], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let bodies = storage(
-            &[0; (30 + SENDS) * 48],
+            &[0; (orbit::THROWS + SENDS) * 48],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
         let presence = Presence::new(style);
@@ -114,32 +138,28 @@ impl Engine {
             &[0; 128 * 6 * 4 + 4],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
-        let ink = storage(&data[end..end + 320], BufferUsages::STORAGE);
-        let atlas = texture(
-            &device,
-            512,
-            4800,
-            OUTPUT,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        );
-        queue.write_texture(
-            atlas.as_image_copy(),
-            &data[end + 320..],
-            TexelCopyBufferLayout {
-                bytes_per_row: Some(2048),
-                ..Default::default()
-            },
-            atlas.size(),
-        );
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            min_filter: FilterMode::Linear,
-            mag_filter: FilterMode::Linear,
-            ..Default::default()
-        });
         let module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Rook"),
             source: ShaderSource::Wgsl(SHADER.into()),
         });
+        let raster = Raster::new(&device, &module, &uniforms, &rows, &braid);
+        let fold = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("Orrery return"),
+            layout: None,
+            module: &module,
+            entry_point: Some("fold"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let fold_group = bindings(
+            &device,
+            fold.get_bind_group_layout(0),
+            &[
+                (0, uniforms.as_entire_binding()),
+                (2, bodies.as_entire_binding()),
+                (3, rows.as_entire_binding()),
+            ],
+        );
         let compute = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: None,
             layout: None,
@@ -157,6 +177,7 @@ impl Engine {
                 (2, bodies.as_entire_binding()),
                 (3, rows.as_entire_binding()),
                 (9, goals.as_entire_binding()),
+                (12, raster.look.as_entire_binding()),
             ],
         );
         let arrive = device.create_compute_pipeline(&ComputePipelineDescriptor {
@@ -177,28 +198,56 @@ impl Engine {
                 (11, braid.as_entire_binding()),
             ],
         );
-        let pipeline = |v, f, fmt, blend| pipeline(&device, &module, v, f, fmt, blend);
-        let raster = Raster::new(&device, &module, &uniforms, &rows, &braid);
-        let labels = pipeline(
-            "lettering",
-            "label",
-            OUTPUT,
-            Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        );
-        let label_group = bindings(
-            &device,
-            labels.get_bind_group_layout(0),
-            &[
-                (0, uniforms.as_entire_binding()),
-                (2, bodies.as_entire_binding()),
-                (
-                    5,
-                    BindingResource::TextureView(&atlas.create_view(&Default::default())),
-                ),
-                (6, BindingResource::Sampler(&sampler)),
-                (8, ink.as_entire_binding()),
-            ],
-        );
+        #[cfg(feature = "player")]
+        let labels = demo.then(|| {
+            let end = data.len();
+            let data =
+                miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!("../world.z")).unwrap();
+            let ink = storage(&data[end..end + 320], BufferUsages::STORAGE);
+            let atlas = texture(
+                &device,
+                512,
+                4800,
+                OUTPUT,
+                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            );
+            queue.write_texture(
+                atlas.as_image_copy(),
+                &data[end + 320..],
+                TexelCopyBufferLayout {
+                    bytes_per_row: Some(2048),
+                    ..Default::default()
+                },
+                atlas.size(),
+            );
+            let sampler = device.create_sampler(&SamplerDescriptor {
+                min_filter: FilterMode::Linear,
+                mag_filter: FilterMode::Linear,
+                ..Default::default()
+            });
+            let pipeline = |v, f, fmt, blend| pipeline(&device, &module, v, f, fmt, blend);
+            let labels = pipeline(
+                "lettering",
+                "label",
+                OUTPUT,
+                Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            );
+            let label_group = bindings(
+                &device,
+                labels.get_bind_group_layout(0),
+                &[
+                    (0, uniforms.as_entire_binding()),
+                    (2, bodies.as_entire_binding()),
+                    (
+                        5,
+                        BindingResource::TextureView(&atlas.create_view(&Default::default())),
+                    ),
+                    (6, BindingResource::Sampler(&sampler)),
+                    (8, ink.as_entire_binding()),
+                ],
+            );
+            Pass(labels, label_group)
+        });
         Self {
             device,
             queue,
@@ -218,15 +267,50 @@ impl Engine {
             filming: false,
             compute,
             input,
-            labels: Pass(labels, label_group),
+            fold: (fold, fold_group),
+            seeds,
+            templates,
+            planets,
+            #[cfg(feature = "player")]
+            labels,
         }
     }
 
+    pub(crate) fn roster(&mut self, values: &[crate::json::Json]) -> Option<()> {
+        let old = &self.time.orbit;
+        let mut next = old.roster(values, &self.planets)?;
+        let remap = |i: usize| next.index(old.id(i));
+        self.throws.retain_mut(|(i, _)| {
+            if let Some(n) = remap(*i) {
+                *i = n;
+                true
+            } else {
+                false
+            }
+        });
+        self.time.hover = self.time.hover.and_then(remap);
+        let grains = next.grains(&self.templates);
+        self.count = grains.len() as u32;
+        self.queue.write_buffer(&self.seeds, 0, cast_slice(&grains));
+        self.time.orbit = next;
+        Some(())
+    }
+
+    pub(crate) fn pack(&mut self, pack: Pack) {
+        self.queue
+            .write_buffer(&self.raster.look, 0, cast_slice(&pack.look));
+        self.presence.pack = pack;
+    }
+
+    #[cfg(feature = "player")]
     pub fn event(&mut self, command: &str) {
         let tick = self.time.tick + 1;
         let (key, value) = command.split_once(' ').unwrap_or((command, ""));
         let index = value.parse::<usize>().ok();
-        let planet = index.filter(|&i| i < 10).or(self.time.hover).unwrap_or(2);
+        let planet = index
+            .filter(|&i| i < self.time.orbit.len())
+            .or(self.time.hover)
+            .unwrap_or(2);
         let p = &mut self.presence;
         match key {
             "light" | "dark" => p.light = key == "light",
@@ -236,7 +320,7 @@ impl Engine {
                 self.time.opened = false;
                 p.select("rest", tick);
             }
-            "hover" => self.time.hover = index.filter(|&i| i < 10),
+            "hover" => self.time.hover = index.filter(|&i| i < self.time.orbit.len()),
             "mic" => {
                 if let Ok(v) = value.parse::<f32>() {
                     if v.is_finite() && v >= 0. {
@@ -252,27 +336,7 @@ impl Engine {
                 }
             }
             "send" => self.send(planet),
-            "bang" => {
-                self.time.opened = true;
-                p.select("genesis", tick);
-                p.bang = [
-                    planet as f32,
-                    -crate::genesis::SEND_FIRE - 0.4 - rook_particles::DT,
-                    -1.,
-                    0.,
-                ];
-            }
-            "return" => {
-                let b = self.time.orbit.bodies()[planet];
-                let angle = |j| std::f32::consts::TAU * j as f32 / 96.;
-                let nearest = (0..96)
-                    .min_by_key(|&j| {
-                        let (s, c) = angle(j).sin_cos();
-                        ((60. * s - b[0]).powi(2) + (52. * s * c - b[1]).powi(2)).to_bits()
-                    })
-                    .unwrap();
-                p.bang = [planet as f32, 2., 0., angle(nearest)];
-            }
+            "bang" | "return" => self.planet_event(key, planet),
             "diagram" => {
                 let diagram = if value.is_empty() {
                     diagram::Diagram::new()
@@ -283,9 +347,7 @@ impl Engine {
                     };
                     diagram::Diagram::load(&bytes)
                 };
-                self.layer = diagram::Layer::new(&self.device, &diagram);
-                p.diagram = diagram;
-                p.select("diagram", tick);
+                self.diagram(diagram);
             }
             "step" => {
                 if let Some(i) = index {
@@ -310,8 +372,45 @@ impl Engine {
         }
     }
 
+    pub(crate) fn planet_event(&mut self, key: &str, planet: usize) {
+        if planet >= self.time.orbit.len() {
+            return;
+        }
+        let tick = self.time.tick + 1;
+        let p = &mut self.presence;
+        match key {
+            "bang" => {
+                self.time.opened = true;
+                p.select("genesis", tick);
+                self.time.orbit.event(
+                    planet,
+                    -crate::genesis::SEND_FIRE - 0.4 - crate::DT,
+                    -1.,
+                    0.,
+                );
+            }
+            "return" => {
+                let b = self.time.orbit.bodies()[planet];
+                let angle = |j| std::f32::consts::TAU * j as f32 / 96.;
+                let nearest = (0..96)
+                    .min_by_key(|&j| {
+                        let (s, c) = angle(j).sin_cos();
+                        ((60. * s - b[0]).powi(2) + (52. * s * c - b[1]).powi(2)).to_bits()
+                    })
+                    .unwrap();
+                self.time.orbit.event(planet, 2., 0., angle(nearest));
+            }
+            _ => self.send(planet),
+        }
+    }
+    pub(crate) fn diagram(&mut self, diagram: diagram::Diagram) {
+        self.layer = diagram::Layer::new(&self.device, &diagram);
+        self.presence.diagram = diagram;
+        self.presence.select("diagram", self.time.tick + 1);
+    }
+
     pub fn send(&mut self, target: usize) {
-        if self.time.open() == 1. && target < 10 {
+        if self.time.open() == 1. && target < self.time.orbit.len() {
             if self
                 .throws
                 .last()
@@ -322,12 +421,23 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "player")]
     pub fn draw(
         &mut self,
         out: &TextureView,
         scale: f32,
         steps: u32,
         timing: Option<(&QuerySet, u32)>,
+    ) {
+        self.render(Some(out), scale, steps, timing, None)
+    }
+    pub(crate) fn render(
+        &mut self,
+        out: Option<&TextureView>,
+        scale: f32,
+        steps: u32,
+        timing: Option<(&QuerySet, u32)>,
+        origin: Option<[f32; 2]>,
     ) {
         if steps > 0 {
             if self
@@ -339,6 +449,7 @@ impl Engine {
             }
             self.presence.update(&self.time);
         }
+        self.time.orbit.streams(self.time.closing);
         let show_diagram = self.presence.name == "render";
         let busy = self.time.open() > 0. && !show_diagram;
         let wide = busy || self.presence.wide();
@@ -351,8 +462,11 @@ impl Engine {
         } else {
             (align(192.), align(112.), 56.)
         };
-        self.raster.resize(width, height);
-        let c = self.raster.crop.as_ref().unwrap();
+        let (width, height) = match (origin, out) {
+            (Some(_), Some(view)) => (view.texture().width(), view.texture().height()),
+            _ => (width, height),
+        };
+        let center = origin.unwrap_or([(width / 2) as f32, (cy * scale).round()]);
         let elapsed = self.time.tick as f64 / 60.;
         self.throws
             .retain(|&(_, tick)| self.time.tick - tick < 255 && busy);
@@ -375,10 +489,16 @@ impl Engine {
             self.queue
                 .write_buffer(&self.braid, 0, cast_slice(&p.strands));
         }
-        let wave = p.bang[0] >= 0. && (-0.30..0.57).contains(&p.bang[1]);
+        let wave_age = self.time.orbit.wave();
+        let wave = wave_age.is_some();
         if busy {
             let mut bodies = self.time.orbit.bodies();
             count = self.count;
+            bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
+                p.extra,
+                self.count as f32,
+                (wave || !self.time.closing && self.time.open() < 0.6) as u8 as f32,
+            ]);
             for &(target, tick) in &self.throws {
                 let age = (self.time.tick - tick) as f32 / 60.;
                 if age < 0.75 {
@@ -392,7 +512,8 @@ impl Engine {
                 let t = age - 0.75;
                 let x = (t / 0.12).min(1.);
                 let lift = (1. + 1.2 * x * x * (3. - 2. * x) * (-t / 0.7).exp()).powf(2.2);
-                for i in [target, 10 + 2 * target, 11 + 2 * target] {
+                let first = orbit::PLANETS + orbit::MOONS * target;
+                for i in std::iter::once(target).chain(first..first + orbit::MOONS) {
                     bodies[i][3] *= lift;
                 }
             }
@@ -401,6 +522,12 @@ impl Engine {
             if wave || !self.time.closing && self.time.open() < 0.6 {
                 count += WAVE;
             }
+        } else {
+            self.queue.write_buffer(
+                &self.bodies,
+                ((orbit::SYSTEMS - 2) * 48 + 16) as u64,
+                cast_slice(&[p.extra]),
+            );
         }
         let frame = [
             [
@@ -412,13 +539,13 @@ impl Engine {
             p.style,
             [
                 count as f32,
-                if wave { 2. } else { steps.min(1) as f32 },
+                steps.min(1) as f32,
                 self.time.orbit.trace_phase(),
                 self.time.family as u8 as f32,
             ],
             [
-                (width / 2) as f32,
-                (cy * scale).round(),
+                center[0],
+                center[1],
                 if p.strands.is_empty() {
                     voiced(p.name) as u8 as f32
                 } else if p.name == "helix" {
@@ -438,7 +565,7 @@ impl Engine {
             p.motion,
             p.spring,
             p.kick,
-            p.bang,
+            [wave_age.unwrap_or(-1.), 0., 0., 0.],
         ];
         self.queue
             .write_buffer(&self.uniforms, 0, cast_slice(&frame));
@@ -460,12 +587,20 @@ impl Engine {
             pass.set_pipeline(&self.compute);
             pass.set_bind_group(0, &self.input, &[]);
             pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+            if busy && self.time.closing && self.time.orbit.len() > 0 {
+                pass.set_pipeline(&self.fold.0);
+                pass.set_bind_group(0, &self.fold.1, &[]);
+                pass.dispatch_workgroups(self.time.orbit.len() as u32, 1, 1);
+            }
         }
-        if steps > 1 {
+        if steps > 1 || out.is_none() {
             // Missed ticks still advance the springs. Only the newest tick needs pixels.
             self.queue.submit([encoder.finish()]);
             return;
         }
+        let out = out.unwrap();
+        self.raster.resize(width, height);
+        let c = self.raster.crop.as_ref().unwrap();
         for i in (if p.light { 4 } else { 0 })..5 {
             let clear = if self.filming && i == 4 {
                 let [r, g, b] = if p.light {
@@ -503,7 +638,7 @@ impl Engine {
                 }),
                 ..Default::default()
             });
-            if i == 4 {
+            if i == 4 && origin.is_none() {
                 let sz = out.texture().size();
                 let x = sz.width.saturating_sub(width) / 2;
                 // Anchor the form at one physical pixel when its crop changes.
@@ -549,9 +684,13 @@ impl Engine {
                 pass.set_bind_group(0, &c.bindings[i - 1], &[]);
                 pass.draw(0..4, 0..1);
             }
-            if i == 4 && busy {
-                pass.set_pipeline(&self.labels.0);
-                pass.set_bind_group(0, &self.labels.1, &[]);
+            #[cfg(feature = "player")]
+            if i == 4
+                && busy
+                && let Some(labels) = &self.labels
+            {
+                pass.set_pipeline(&labels.0);
+                pass.set_bind_group(0, &labels.1, &[]);
                 pass.draw(0..4, 0..10);
             }
             if i == 4 && show_diagram {
@@ -560,7 +699,8 @@ impl Engine {
                     &self.queue,
                     &p.diagram,
                     p.age(self.time.tick),
-                    scale,
+                    [width as f32, height as f32, scale, 0.],
+                    center,
                     p.light,
                 );
             }

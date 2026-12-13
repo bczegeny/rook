@@ -125,7 +125,7 @@ impl Diagram {
         Self::decode(bytes).unwrap_or_else(Self::new)
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let data =
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, MAX_SEED_BYTES).ok()?;
         let mut seed = Seed(data.strip_prefix(b"DGM1")?);
@@ -278,7 +278,7 @@ impl Diagram {
         count
     }
 
-    fn frame(&self, age: f32, scale: f32, light: bool) -> [Vec4; FRAME_ROWS] {
+    fn frame(&self, age: f32, viewport: Vec4, origin: [f32; 2], light: bool) -> [Vec4; FRAME_ROWS] {
         let mut frame = [[0.; 4]; FRAME_ROWS];
         let (gold, champ, hot) = if light {
             (
@@ -293,7 +293,7 @@ impl Diagram {
                 [1., 0.975, 0.90, 0.],
             )
         };
-        frame[0] = [768. * scale, 320. * scale, scale, 0.];
+        frame[0] = [viewport[0], viewport[1], viewport[2], origin[0]];
         frame[1] = hot;
         let (lines, sprites) = frame[2..].split_at_mut(MAX_ELEMENTS * 2);
         let dt = self.ending.map_or(0., |end| (age - end).max(0.));
@@ -333,7 +333,7 @@ impl Diagram {
             lines[2 * k + 1] = [shown, run, if reverse { 1. } else { 0. }, 0.1 * out];
         }
         sprites[..2].copy_from_slice(&self.art.rects[0]);
-        sprites[2] = [out, self.nodes.len() as f32, 0., 0.];
+        sprites[2] = [out, self.nodes.len() as f32, 0., origin[1]];
         sprites[3..5].copy_from_slice(&self.art.rects[1]);
         let offset = if light { self.labels } else { 0 };
         for (k, sprite) in sprites[6..]
@@ -451,14 +451,14 @@ impl Layer {
         }
     }
 
-    /// Draw over the resolve pass in its existing 768 by 320 logical pixel viewport.
     pub fn draw(
         &self,
         pass: &mut RenderPass<'_>,
         queue: &Queue,
         diagram: &Diagram,
         age: f32,
-        scale: f32,
+        viewport: Vec4,
+        origin: [f32; 2],
         light: bool,
     ) {
         if !Arc::ptr_eq(&self.art, &diagram.art) {
@@ -478,7 +478,7 @@ impl Layer {
         queue.write_buffer(
             &self.frame,
             0,
-            bytemuck::cast_slice(&diagram.frame(age, scale, light)),
+            bytemuck::cast_slice(&diagram.frame(age, viewport, origin, light)),
         );
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);

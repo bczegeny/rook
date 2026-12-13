@@ -1,21 +1,12 @@
 mod bench;
-mod card;
-mod diagram;
 #[cfg(target_os = "linux")]
 mod feedback;
 mod film;
-mod genesis;
-mod gpu;
 #[cfg(feature = "naga")]
 mod metal;
-mod presence;
-mod raster;
-mod sketch;
-mod thinking;
-mod voice;
 
 use gpu::Engine;
-use rook_particles::HZ;
+use rook_particles::{HZ, gpu, presence};
 use std::{
     io::BufRead,
     sync::Arc,
