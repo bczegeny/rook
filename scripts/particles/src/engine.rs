@@ -206,7 +206,7 @@ impl EngineHandle {
             .hit(x, y - self.offset)
             .map_or(-1, |i| i as i32)
     }
-    fn layout(&self) -> String {
+    pub(crate) fn layout(&self) -> String {
         let g = &self.gpu;
         let t = &g.time;
         let p = &g.presence;

@@ -63,6 +63,8 @@ pub fn instance() -> Instance {
     let mut desc = InstanceDescriptor::new_without_display_handle();
     desc.backends = if cfg!(target_os = "macos") {
         Backends::METAL
+    } else if cfg!(windows) {
+        Backends::DX12
     } else {
         Backends::VULKAN
     };
