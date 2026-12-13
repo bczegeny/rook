@@ -3408,22 +3408,22 @@ def fold(flock, rows, now, k):
             if b.old is not None:
                 slots.append((b.old[0], len(b.old[1])))
             slots.extend((yg.slot, yg.grains) for yg in b.young if yg.slot is not None)
-            for slot, count in slots:
-                at = _rows_at(rows, slot, count)
-                along = [(rows[i] - x) * tx + (rows[i + 1] - y) * ty for i in at]
-                reach = max(map(abs, along), default=0.0)
-                for j, i in enumerate(at):
-                    mix = (j * 0.618033989) % 1.0  # A planet with no extent trails in grain order.
-                    tail = 0.75 * (0.5 - 0.5 * along[j] / reach) + 0.25 * mix if reach > 1e-6 else mix
-                    q, angle = _swirl(progress, tail)
-                    r = 1.0 - _peel(q)
-                    c, s = cos(angle), sin(angle)
-                    rows[i] = r * (x * c + dy * aspect * s) + width * (rows[i] - x)
-                    rows[i + 1] = ly + (st.cy - ly) * r + r * (dy * c - x / aspect * s) + width * (rows[i + 1] - y)
-                    rows[i + 2] *= light * (1.0 - 0.35 * release * tail)
-                    if rows[i + 10] < 0.0:
-                        rows[i + 6] *= width
-                        rows[i + 2] *= 1.0 - smooth(p / 0.32)
+            # One trail scale for the whole system, its moons too, as phone/flights.js has it.
+            at = [i for slot, count in slots for i in _rows_at(rows, slot, count)]
+            along = [(rows[i] - x) * tx + (rows[i + 1] - y) * ty for i in at]
+            reach = max(map(abs, along), default=0.0)
+            for j, i in enumerate(at):
+                mix = (j * 0.618033989) % 1.0  # A planet with no extent trails in grain order.
+                tail = 0.75 * (0.5 - 0.5 * along[j] / reach) + 0.25 * mix if reach > 1e-6 else mix
+                q, angle = _swirl(progress, tail)
+                r = 1.0 - _peel(q)
+                c, s = cos(angle), sin(angle)
+                rows[i] = r * (x * c + dy * aspect * s) + width * (rows[i] - x)
+                rows[i + 1] = ly + (st.cy - ly) * r + r * (dy * c - x / aspect * s) + width * (rows[i + 1] - y)
+                rows[i + 2] *= light * (1.0 - 0.35 * release * tail)
+                if rows[i + 10] < 0.0:
+                    rows[i + 6] *= width
+                    rows[i + 2] *= 1.0 - smooth(p / 0.32)
         return rows
     for b in flock.bodies.values():
         if b.last is None:
