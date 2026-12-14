@@ -443,7 +443,7 @@ def _fetch_work(work_path, now):
             "id": entry["id"],
             "machine": entry.get("machine") or watch.local_machine(),
             "project": entry.get("project") or "No project",
-            "wish": entry.get("wish") or "",
+            "wish": work.display_title(entry) or ("" if work.is_boilerplate(entry.get("wish")) else (entry.get("wish") or "")),
             "state": state,
             "waits_on": entry.get("waits_on") or ("drafted and not sent" if state == "drafted" else settings.render(OWNER)),
             "thread": entry.get("thread"),

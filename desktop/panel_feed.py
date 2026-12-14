@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import sqlite3
 from urllib.parse import urlsplit
+import work
 
 
 def _text(value):
@@ -185,11 +186,10 @@ def read(state: Path) -> dict:
                          source=source, link=link, kind=_text(item.get("kind")),
                          until=until if isinstance(until, (int, float)) else None))
 
-    work = [e for e in _entries(state / "work.json", "entries") if e.get("state") != "dropped"]
-    work.sort(key=lambda e: e.get("changed") if isinstance(e.get("changed"), (int, float)) else 0, reverse=True)
-    for entry in work[:8]:
-        title = (_text(entry.get("title")) or _text(entry.get("name")) or _text(entry.get("wish"))
-                 or f"Work {entry.get('id')}")
+    work_entries = [e for e in _entries(state / "work.json", "entries") if e.get("state") != "dropped"]
+    work_entries.sort(key=lambda e: e.get("changed") if isinstance(e.get("changed"), (int, float)) else 0, reverse=True)
+    for entry in work_entries[:8]:
+        title = (_text(work.display_title(entry)) or _text(entry.get("title")) or f"Work {entry.get('id')}")
         source = _text(entry.get("state"))
         links = entry.get("links")
         links = list(filter(None, map(_link, links))) if isinstance(links, list) else []
