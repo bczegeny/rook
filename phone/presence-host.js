@@ -2055,7 +2055,20 @@
     if (!d?.terminal || token !== d.dragToken) return;
     spatial = drag = null;
     if (spatialFrames) settling = d;
-    if (!d.commit) return settle(d, d.home, false);
+    if (!d.commit) {
+      if (d.origin?.mode === "companion" && d.phase === "free") {
+        settling = null;
+        companion = true;
+        document.body.classList.add("companion");
+        peek = d.base;
+        resetStage();
+        park();
+        render();
+        postNative({ action: "spatial_settled", dragToken: d.dragToken });
+        return;
+      }
+      return settle(d, d.home, false);
+    }
     const { mode, monitor, side, rx, ry, event } = d.commit;
     const { area, width, home } = d.screen;
     pendingMode = event === "mode_commit" ? d : null;

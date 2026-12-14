@@ -1195,6 +1195,9 @@ class Host:
         self.follow = timer(2.5 if self.at_rest else 0.6, settled, False)
 
     def restore(self, monitor):
+        if self.companion:
+            self.frame(self.companion.visibleFrame())
+            return
         screen = screen_named(monitor) or A.NSScreen.mainScreen()
         if self.docked and screen:
             self.frame(self.dock_frame(screen))

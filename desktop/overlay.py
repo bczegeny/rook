@@ -16464,6 +16464,8 @@ class Overlay(Gtk.Application):
         if "companion_screen" in snap:
             self.companion_screen = snap["companion_screen"] or None
             self._companion_connected = bool(snap.get("companion_connected"))
+            if not self._companion_connected:
+                self._use_stage(None)
         if snap["panel"]:
             self._open_rail(snap["width"], snap["side"], self._monitor_named(snap["monitor"]), immediate=True)
             self._rail_preview(snap["demo"])
