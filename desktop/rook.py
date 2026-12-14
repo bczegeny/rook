@@ -9242,9 +9242,12 @@ class Companion:
                                      self.game_screenshots(window) if in_game else self.screenshot(window))
 
     def release_panel_media(self, media_id):
+        server = self.phone.server if self.phone else None
+        if server and getattr(server, "is_panel_media", lambda _id: False)(media_id):
+            return
         self.panel_media.pop(media_id, None)
-        if self.phone and self.phone.server:
-            self.phone.server.revoke_media(media_id)
+        if server:
+            server.revoke_media(media_id)
 
     def panel_event(self, message, helper=False):
         """Apply a desk action. Only the local overlay can name a file by path."""

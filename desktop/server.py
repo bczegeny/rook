@@ -1259,6 +1259,9 @@ class Server:
         suffix = source.suffix.lower()
         return key, "animation" if suffix == ".gif" else MEDIA_TYPES[suffix].split("/")[0]
 
+    def is_panel_media(self, key: str) -> bool:
+        return any(entry[0] == key for entry in self._panel_media.values())
+
     def revoke_media(self, key: str) -> None:
         self._panel_files.pop(key, None)
         self._media.pop(key, None)
@@ -3068,6 +3071,7 @@ async def _run_check() -> str:
                 "mailbox", "later", "flights", "assets", "prs", "recent", "environments", "updated", "pending"}
             assert b'"path"' not in body and str(source).encode() not in body and not panel["recent"][0]["link"]
             media_id = panel["assets"][0]["media_id"]
+            assert server.is_panel_media(media_id) and not server.is_panel_media(key)
             assert (await media_get(media_id))[2] == source.read_bytes()
             assert json.loads((await panel_get())[2])["assets"][0]["media_id"] == media_id
 

@@ -40,19 +40,20 @@ thread_local! {
     static RESIZE: Cell<bool> = const { Cell::new(false) };
     static FOLLOW: Cell<bool> = const { Cell::new(false) };
     static CURSOR: Cell<HCURSOR> = Cell::default();
-    static ANSWER: Cell<Option<[f64; 4]>> = const { Cell::new(None) };
+    static ANSWER: std::cell::RefCell<Vec<[f64; 4]>> = const { std::cell::RefCell::new(Vec::new()) };
     static DISMISS: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(windows)]
 unsafe extern "system" fn outside_click(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        if code == HC_ACTION as i32
-            && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN)
-            && let Some(rect) = ANSWER.get()
-        {
+        if code == HC_ACTION as i32 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
             let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-            if !contains(rect, pt.x, pt.y) {
+            if ANSWER.with(|cell| {
+                cell.try_borrow().is_ok_and(|rects| {
+                    !rects.is_empty() && !rects.iter().any(|&rect| contains(rect, pt.x, pt.y))
+                })
+            }) {
                 DISMISS.set(true);
             }
         }
@@ -77,17 +78,24 @@ fn dock_geometry(
     (width, [right - pixels, top, pixels, bottom - top])
 }
 
-// The page reports the answer last, after the loop, the stop button and the planets.
-fn answer_rect(state: &Value, x: i32, y: i32, dpi: f64) -> Option<[f64; 4]> {
+// Exclude every interactive hit rect (loop, stop button, planets and answer card) from outside dismissal.
+fn hit_rects(state: &Value, x: i32, y: i32, dpi: f64) -> Vec<[f64; 4]> {
     if state["open"] != true || state["docked"] == true || state["viewer"] == true {
-        return None;
+        return Vec::new();
     }
-    let [left, top, w, h] = state["hits"].as_array()?.last()?.as_array()?.as_slice() else {
-        return None;
+    let Some(hits) = state["hits"].as_array() else {
+        return Vec::new();
     };
-    let left = f64::from(x) + left.as_f64()? * dpi;
-    let top = f64::from(y) + top.as_f64()? * dpi;
-    Some([left, top, left + w.as_f64()? * dpi, top + h.as_f64()? * dpi])
+    hits.iter()
+        .filter_map(|entry| {
+            let [left, top, w, h] = entry.as_array()?.as_slice() else {
+                return None;
+            };
+            let left = f64::from(x) + left.as_f64()? * dpi;
+            let top = f64::from(y) + top.as_f64()? * dpi;
+            Some([left, top, left + w.as_f64()? * dpi, top + h.as_f64()? * dpi])
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -581,14 +589,15 @@ impl Panel {
     fn watch_answer(&mut self) -> Result {
         unsafe {
             let mut origin = POINT::default();
-            let rect = if self.dock.is_none() && self.state["open"] == true {
+            let rects = if self.dock.is_none() && self.state["open"] == true {
                 ClientToScreen(self.host.input, &mut origin).ok()?;
-                answer_rect(&self.state, origin.x, origin.y, self.dpi.into())
+                hit_rects(&self.state, origin.x, origin.y, self.dpi.into())
             } else {
-                None
+                Vec::new()
             };
-            ANSWER.set(rect);
-            if rect.is_none() {
+            let watching = !rects.is_empty();
+            ANSWER.replace(rects);
+            if !watching {
                 // Owned<HHOOK> calls UnhookWindowsHookEx here and on every shutdown path.
                 self.answer_hook = None;
                 DISMISS.set(false);
@@ -1141,17 +1150,24 @@ mod tests {
     }
 
     #[test]
-    fn outside_click_uses_the_scaled_answer_only() {
-        let mut state = json!({"open":true,"hits":[[90,76,148,68],[16,228,900,400]]});
-        let rect = answer_rect(&state, -1800, -500, 1.5).unwrap();
-        assert!(contains(rect, -1776, -158));
-        assert!(!contains(rect, -1777, -158));
-        assert!(!contains(rect, -426, -158));
-        assert!(!contains(rect, -1600, -370));
+    fn outside_click_excludes_all_scaled_hits() {
+        let mut state =
+            json!({"open":true,"hits":[[90,76,148,68],[250,90,64,28],[16,228,900,400]]});
+        let rects = hit_rects(&state, -1800, -500, 1.5);
+        let inside = |x, y| rects.iter().any(|&rect| contains(rect, x, y));
+        // Inside the floating answer card.
+        assert!(inside(-1776, -158));
+        // Inside #swarm-hit and #stop: must not trigger outside dismissal mid-click.
+        assert!(inside(-1600, -370));
+        assert!(inside(-1400, -350));
+        // Truly outside all interactive hit regions.
+        assert!(!inside(-1777, -158));
+        assert!(!inside(-426, -158));
+        assert!(!inside(-1790, -490));
         state["docked"] = json!(true);
-        assert!(answer_rect(&state, 0, 0, 1.).is_none());
+        assert!(hit_rects(&state, 0, 0, 1.).is_empty());
         state["docked"] = json!(false);
         state["open"] = json!(false);
-        assert!(answer_rect(&state, 0, 0, 1.).is_none());
+        assert!(hit_rects(&state, 0, 0, 1.).is_empty());
     }
 }

@@ -2341,7 +2341,9 @@ class _Windows(_HelperDesktop):
 
     def _clipboard_commands(self):
         ps = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
-        return (ps + ["[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd()) -ErrorAction Stop"],
+        return (ps + ["[Console]::InputEncoding = [Text.Encoding]::UTF8; $v = [Console]::In.ReadToEnd(); "
+                      "if ($v.Length) { Set-Clipboard -Value $v -ErrorAction Stop } "
+                      "else { Set-Clipboard -Value $null -ErrorAction Stop }"],
                 ps + ["[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write((Get-Clipboard -Raw -ErrorAction Stop))"])
 
     def service_state(self, unit):
@@ -3200,6 +3202,12 @@ def _check_portability():
             first, last = run.call_args_list[0], run.call_args_list[-1]
             assert first.args[0][0] == writer and first.kwargs["input"] == sample.encode()
             assert last.args[0][0] == reader and all(sample.strip() not in " ".join(call.args[0]) for call in run.call_args_list)
+            run.return_value = Mock(returncode=0, stdout=b"")
+            assert copy_clipboard("") is None
+            clear_call = next(call for call in reversed(run.call_args_list) if call.args[0][0] == writer)
+            assert clear_call.kwargs["input"] == b""
+            if platform is windows:
+                assert "Set-Clipboard -Value $null" in " ".join(clear_call.args[0])
             run.return_value = Mock(returncode=1, stderr=sample.encode())
             assert sample not in copy_clipboard(sample) and read_clipboard() is None
 

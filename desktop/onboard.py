@@ -1898,8 +1898,8 @@ def verify(rows, say=print, settle=VERIFY_SETTLE, talk_seconds=TALK_SECONDS):
         ctx.update(python=found.get("python"), voice=found.get("voice"), hf_home=found.get("hf_home"),
                    cache=found.get("cache"))
     # Nothing in verify downloads: the speech row runs only after the models row found every model on disk.
-    needs = {"models": ("python",), "speech": ("python", "models"), "desktop": ("service",), "keys": ("service",),
-             "talk": ("service",)}
+    needs = {"models": ("python",), "speech": ("python", "models"), "desktop": ("service",), "mic": ("service",),
+             "keys": ("service",), "talk": ("service",)}
     results, failed = [], set()
     for name in rows:
         blocked = next((need for need in needs.get(name, ()) if need in failed), None)
@@ -2034,9 +2034,8 @@ def check_verify():
             service.write_text("LoadState=loaded\nActiveState=inactive\nNRestarts=0\n")
             got = by_id(verify(list(VERIFY_ROWS), say=said.append, settle=0))
             assert [got[name]["ok"] for name in ("python", "models", "speech", "input", "output")] == [True] * 5, got
-            assert got["mic"]["ok"] is False and "restart rook.service" in got["mic"]["fix"], got
             assert got["service"]["ok"] is False and "systemctl --user start rook.service" in (got["service"]["fix"] or ""), got
-            assert got["desktop"]["ok"] is None and got["keys"]["ok"] is None, got  # Skipped: no service.
+            assert got["desktop"]["ok"] is None and got["mic"]["ok"] is None and got["keys"]["ok"] is None, got  # Skipped: no service.
             assert got["agent"]["ok"] is False and f"{bin_dir}/claude auth login" in got["agent"]["detail"], got
             assert "in a terminal on this computer" in got["agent"]["detail"], got
             assert got["agent"]["fix"] == "When that is done, run relay.py verify --only agent again.", got

@@ -7488,8 +7488,19 @@ def check_speech():
                 c.mac_helper.stdin.drain = lambda: asyncio.sleep(0)
                 c.loop, c.panel_lock = asyncio.get_running_loop(), asyncio.Lock()
                 cleared = []
+                revoked = []
                 c.panel_media["m1"] = "/tmp/example.png"
-                c.phone = SimpleNamespace(server=SimpleNamespace(clear_media=lambda: cleared.append(True)))
+                c.panel_media["m2"] = "/tmp/docked.png"
+                c.phone = SimpleNamespace(server=SimpleNamespace(
+                    clear_media=lambda: cleared.append(True),
+                    is_panel_media=lambda mid: mid == "m2",
+                    revoke_media=revoked.append,
+                ))
+                Companion.release_panel_media(c, "m2")
+                assert "m2" in c.panel_media and revoked == [], (c.panel_media, revoked)
+                Companion.release_panel_media(c, "m1")
+                assert "m1" not in c.panel_media and revoked == ["m1"], (c.panel_media, revoked)
+                c.panel_media["m1"] = "/tmp/example.png"
                 await helper_says(b'{"type": "keys_ready", "keys": ["RightAlt"]}\n', b'{"type": "ready"}\n')
                 assert not c.panel_media and cleared == [True], (c.panel_media, cleared)
                 c.phone = None

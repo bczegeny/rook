@@ -1672,9 +1672,12 @@ def t3_pair_command(argv):
                 while time.monotonic() < end and not agy_harness.signed_in(url):
                     time.sleep(1)
             elif agent == "pi":
-                pi_t3_login(url, verify=True)
+                pi_t3_login(url, verify=True, secret=code)
             else:
-                watch.run([agent, "mcp", "login", "t3"], 300)
+                ran = watch.run([agent, "mcp", "login", "t3"], 300)
+                hint = ((ran.stdout or "") + "\n" + (ran.stderr or "")).strip()
+                if hint and (ran.returncode or t3_registration(agent, url) != "paired"):
+                    print(hint.replace(code, "[redacted]"), flush=True)
         finally:
             if desk.read_clipboard() == code and desk.copy_clipboard(""):
                 print("Rook could not clear the clipboard. Copy something else to replace the code.", file=sys.stderr)
@@ -1685,7 +1688,7 @@ def t3_pair_command(argv):
     print("Restart Rook to load the tools.")
 
 
-def pi_t3_login(url, verify=False):
+def pi_t3_login(url, verify=False, secret=None):
     # A temporary server carries Pi's OAuth login. A permanent entry would override Rook's own tools.
     path = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent") / "mcp.json"
     try:
@@ -1701,8 +1704,11 @@ def pi_t3_login(url, verify=False):
         sys.exit("pi mcp add failed, so Pi is not signed in.")
     try:
         if verify:
-            watch.run(["pi", "mcp", "login", "t3"], 300)
+            ran = watch.run(["pi", "mcp", "login", "t3"], 300)
             if t3_registration("pi", url) != "paired":
+                hint = ((ran.stdout or "") + "\n" + (ran.stderr or "")).strip()
+                if hint:
+                    print(hint.replace(secret, "[redacted]") if secret else hint, flush=True)
                 sys.exit("Pi has not connected to T3 Code. Run relay.py t3-pair again.")
         else:
             code = subprocess.run(["pi", "mcp", "login", "t3"], **desk.subprocess_kwargs()).returncode

@@ -844,7 +844,15 @@ static BOOL isLoopbackURL(NSURL *url) {
 
 - (void)screensChanged:(NSNotification *)notification {
     (void)notification;
-    if (!self.dockOpen) return;
+    if (!self.dockOpen) {
+        BOOL onLiveScreen = self.panel.screen && [NSScreen.screens containsObject:self.panel.screen];
+        if (!onLiveScreen || self.dragging || self.returnTimer || self.motionTimer) {
+            [self cancelMotion];
+            NSScreen *target = onLiveScreen ? self.panel.screen : NSScreen.mainScreen;
+            if (target) [self.panel setFrame:[self panelFrameOn:target] display:YES];
+        }
+        return;
+    }
     for (NSScreen *screen in NSScreen.screens) {
         if ([screen.deviceDescription[@"NSScreenNumber"] isEqual:self.dockDisplay]) {
             [self applyDock:self.dockCommand screen:screen seconds:0];
