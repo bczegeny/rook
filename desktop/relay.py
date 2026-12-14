@@ -3987,6 +3987,10 @@ def update_command(argv):
     # with --service no has neither Rook.app nor its launchd agent in the manifest, and the update keeps that choice.
     service = any(isinstance(e, dict) and e.get("role") in ("mac_app", "launchd_plist") for e in entries)
     helper = desk.IS_MAC and service and git("diff", "--name-only", old, new, "--", "macos/RookHelper").stdout.split()
+    particles = (not desk.IS_WINDOWS) and git(
+        "diff", "--name-only", old, new, "--", "scripts/particles", "scripts/package-particles.sh"
+    ).stdout.split()
+    rebuild_app = bool(desk.IS_MAC and service and (helper or particles))
     note = settings.render(f"{OWNER_START} asked you to install the update, so Rook moved from {old[:7]} to {new[:7]}. "
                            f"Tell {OWNER} in one short sentence that the update is in, and name {new[:7]}.")
 
@@ -4040,7 +4044,7 @@ def update_command(argv):
             sys.exit("The Windows upgrade failed. Check the installer output before retrying.")
         return
     # A plain move goes through relay.py deploy: it probes first, and moves back if the new Rook never gets ready.
-    if desk.IS_WINDOWS or not (changed or helper):
+    if desk.IS_WINDOWS or not (changed or helper or particles):
         import deploy
         if install:
             if problem := deploy.preflight(new, ROOT, deploy_steps("1h", note)):
@@ -4048,20 +4052,22 @@ def update_command(argv):
 
             return detached(lambda: _finish_update(new, note))
         sys.exit(deploy.run(new, ROOT, deploy_steps(), always_restart=True))
-    # A new requirement must be installed between the move and the restart, which the probe cannot do. A rollback
-    # cannot undo it either, so this path moves, installs and restarts as before.
+    # A new requirement or native particle binary must be installed between the move and the restart, which the probe
+    # cannot do. A rollback cannot undo it either, so this path moves, installs and restarts as before.
     moved = git("checkout", "-q", "--detach", new)
     if moved.returncode:
         sys.exit(f"Rook could not move its checkout to {new[:7]}. ({moved.stderr.strip()})")
     print(f"Moved Rook from {old[:7]} to {new[:7]}.", flush=True)
-    if changed or helper:
-        what = "The requirements and the Mac helper" if changed and helper else \
-            "The requirements" if changed else "The Mac helper"
-        print(f"{what} changed, so the installer runs again." + (" It rebuilds Rook.app." if helper else ""),
+    if changed or helper or particles:
+        labels = [name for flag, name in ((changed, "requirements"), (helper, "Mac helper"),
+                                          (particles, "native particles")) if flag]
+        what = "The " + (", ".join(labels[:-1]) + " and " + labels[-1] if len(labels) > 1 else labels[0])
+        print(f"{what} changed, so the installer runs again." + (" It rebuilds Rook.app." if rebuild_app else ""),
               flush=True)
         # No model downloads, and no unit changes beyond Rook.app: an update only brings Rook's own parts up to date.
         done = subprocess.run(["bash", str(ROOT / "install/install.sh"), "--prefix", str(ROOT), "--voice-model", "no",
-                               "--recogniser", "no", "--service", "yes" if helper else "no"], stdin=subprocess.DEVNULL)
+                               "--recogniser", "no", "--service", "yes" if rebuild_app else "no"],
+                              stdin=subprocess.DEVNULL)
         if done.returncode:
             git("checkout", "-q", "--detach", old)
             sys.exit(f"The installer failed, so Rook moved back to {old[:7]}. Fix the problem above and run this again.")

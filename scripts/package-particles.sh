@@ -5,29 +5,48 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 crate=$root/scripts/particles
 out=$root/dist
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$crate/Cargo.toml")
+target=
+commit=
 mode=package
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --out) out=${2:?missing output directory}; shift 2 ;;
     --version) version=${2:?missing version}; shift 2 ;;
+    --target) target=${2:?missing target triple}; shift 2 ;;
+    --commit) commit=${2:?missing commit sha}; shift 2 ;;
     --check) mode=check; shift ;;
     --lib-only) mode=library; shift ;;
-    *) echo "Usage: $0 [--out DIR] [--version VER] [--check | --lib-only]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--out DIR] [--version VER] [--target TRIPLE] [--commit SHA] [--check | --lib-only]" >&2; exit 2 ;;
   esac
 done
 case "$version" in
-  ''|[!0-9]*|*[!A-Za-z0-9.+-]*) echo "Invalid version" >&2; exit 2 ;;
+  ''|[!A-Za-z0-9]*|*[!A-Za-z0-9.+-]*) echo "Invalid version" >&2; exit 2 ;;
 esac
-case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64|Linux-aarch64)
-    target=$(uname -m)-unknown-linux-gnu
+if [ -z "$commit" ] && command -v git >/dev/null 2>&1; then
+  commit=$(git -C "$root" rev-parse HEAD 2>/dev/null || true)
+fi
+if [ -n "$commit" ]; then
+  case "$commit" in
+    *[!0-9a-fA-F]*) echo "Invalid commit sha" >&2; exit 2 ;;
+  esac
+fi
+if [ -z "$target" ]; then
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+    Linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+    Darwin-arm64) target=aarch64-apple-darwin ;;
+    Darwin-x86_64) target=x86_64-apple-darwin ;;
+    *) echo "Unsupported particle target" >&2; exit 1 ;;
+  esac
+fi
+case "$target" in
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu)
     lib=librook_particles.so
     set -- build ;;
-  Darwin-arm64)
-    target=aarch64-apple-darwin
+  aarch64-apple-darwin|x86_64-apple-darwin)
     lib=librook_particles.a
     set -- rustc --crate-type staticlib ;;
-  *) echo "Unsupported particle target" >&2; exit 1 ;;
+  *) echo "Unsupported particle target: $target" >&2; exit 1 ;;
 esac
 [ -s "$crate/Cargo.lock" ] && [ -s "$crate/src/lib.rs" ] || exit 1
 echo "rook-particles-$version-$target.tar.gz ($lib, ABI 2)"
@@ -57,16 +76,18 @@ if [ "$mode" = library ]; then
   exit 0
 fi
 
-python3 - "$stage" "$version" "$target" "$lib" <<'PY'
+python3 - "$stage" "$version" "$target" "$lib" "$commit" <<'PY'
 import gzip, hashlib, io, json, shutil, subprocess, sys, tarfile
 from pathlib import Path
 
-stage, version, target, name = sys.argv[1:]
+stage, version, target, name, commit = sys.argv[1:]
 out = Path(stage)
 library = (out / name).read_bytes()
 digest = hashlib.sha256(library).hexdigest()
 manifest = dict(version=version, abi_version=2, target=target, filename=name, sha256=digest,
                 raw_bytes=len(library), compressed_bytes=len(gzip.compress(library, 9, mtime=0)))
+if commit:
+    manifest["commit"] = commit.lower()
 tar = io.BytesIO()
 with tarfile.open(fileobj=tar, mode="w") as archive:
     for filename, data in [(name, library), ("SHA256SUMS.txt", f"{digest}  {name}\n".encode()),
