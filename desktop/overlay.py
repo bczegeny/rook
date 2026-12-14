@@ -4064,6 +4064,7 @@ class DispatchState:
                 "settled": None,
                 "more": False,
                 "flight": _clean_dispatch_text(entry.get("flight")) or None,  # Its flight's id, when Rook knows it.
+                "launch": entry.get("launch") is True,  # Rook marks a t3_thread_launch; every other send is not one.
             })
         self.folded_rows = []
         shown = list(parsed)
@@ -4105,6 +4106,7 @@ class DispatchState:
                 "settled": None,
                 "grains": grains,
                 "flight": item.get("flight"),
+                "launch": item.get("launch", False),
                 "familiar": False,  # A flight's body was born at its strand's end: the body is its mark.
             })
         self._apply_side_mode("both")
@@ -5276,7 +5278,7 @@ class FlightsState:
             return b
         b = self._add(f, now)
         b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
-        if self.flock.shocked(now):  # A send just burst the loop for it: it is born in a big bang.
+        if self.flock.shocked(now) and f["id"] not in scene.woken:  # A launch just burst the loop for it: a big bang.
             self.flock.bang(f["id"], at)
         return b
 
@@ -5817,6 +5819,7 @@ class Scene:
         self.fanned_at = None  # The activity_at of the activity whose send fan has shown; after it, no send form.
         self.send_burst = 1.0  # Genesis: 1 bursts for a send that starts a thread, 0 pulses to a thread that exists.
         self.held_sends = {}  # Ids of the sends held (see handle), so a list sent again keeps them held: True a launch.
+        self.woken = {}  # Flights the last sends went to: threads that exist, so their planets never bang.
         self.genesis_fire = None  # When this thinking turn's one big bang fires (see handle), or None.
         # The companion stage (see CompanionStage): an acceleration every grain feels while the stage carries the presence, so it
         # travels as a body that trails a little; and the room a diagram lays out in there, or None for WIDTH_MAX.
@@ -6495,8 +6498,12 @@ class Scene:
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
                     if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
-                        for r in ds._tracked_rows():  # A launch names no thread yet; sent again with its id, it still is.
-                            r["launch"] = not r["flight"] or bool(self.held_sends.get(r["id"]))
+                        for r in ds._tracked_rows():  # A launch sent again with its thread's id still is one.
+                            r["launch"] = r["launch"] or bool(self.held_sends.get(r["id"]))
+                        self.woken.update(dict.fromkeys(r["flight"] for r in ds._tracked_rows()
+                                                        if r["flight"] and not r["launch"]))
+                        for k in list(self.woken)[:-64]:
+                            del self.woken[k]
                         new = 1.0 if self._send_new() and not spent else 0.0
                         self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
                         if spent:
@@ -20645,6 +20652,32 @@ def _check_rust_engine():
             assert engine.layout["closing"] and 0 < fl.out < 1
             frames(125)
             assert not fl.visible()
+            # Only t3_thread_launch bangs. A send whose thread Rook cannot place (no flight id) is still a send.
+            scene.handle({"state": "transcribing"}, scene.last)
+            scene.handle({"state": "thinking", "activity": "t3_thread_send"}, scene.last)
+            before = len(sent.call_args_list)
+            scene.handle({"send": [{"id": "w2", "name": "Architect", "outcome": "pending", "launch": False}]},
+                         scene.last)
+            frames(40)
+            assert scene.send_burst == 0.0 and engine.layout["form"] == "breath"
+            # A launch and a wake in one turn: the new thread bangs, the woken one never does, even when its planet
+            # comes in after the fan, inside the launch's wave.
+            scene.handle({"send": [{"id": "l3", "name": "New", "outcome": "pending", "launch": True},
+                                   {"id": "w3", "name": "Old", "outcome": "pending", "flight": "t11",
+                                    "launch": False}]}, scene.last)
+            frames(20)
+            scene.handle({"send": [{"id": "l3", "outcome": "landed", "flight": "t12"}, {"id": "w3", "outcome": "landed"}],
+                          "flights": [{"id": "t9", "state": "working", "name": "Wake", "agent": "codex"},
+                                      {"id": "t12", "state": "working", "name": "New", "agent": "codex"}]}, scene.last)
+            frames(300)
+            scene.handle({"flights": [{"id": f, "state": "working", "name": f, "agent": "codex"}
+                                      for f in ("t9", "t12", "t11")]}, scene.last)
+            frames(60)
+            bodies = fl.flock.bodies
+            assert bodies["t11"].bang_at is None and bodies["t12"].bang_at is not None
+            assert [c.args[0] for c in sent.call_args_list[before:]].count("bang") == 1
+            scene.handle({"state": "ready"}, scene.last)
+            frames(240)
             scene.handle({"state": "ready", "flights": []}, scene.last)
             frames(5)
             pack = desk.config_dir() / "rook/themes/blue"
