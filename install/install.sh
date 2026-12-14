@@ -1668,7 +1668,7 @@ install_particles() {
   fi
   if [ -L "$native" ] || [ -L "$destination" ] || { [ -e "$destination" ] && ! unit_is_owned "$destination"; }; then
     say "  Kept the existing native particle path untouched at $destination."
-    if [ "$IS_MAC" -eq 1 ] && [ -f "$destination" ] && [ ! -L "$destination" ]; then PARTICLES_STATIC="$destination"; fi
+    if [ "$IS_MAC" -eq 1 ] && [ ! -L "$native" ] && [ -f "$destination" ] && [ ! -L "$destination" ]; then PARTICLES_STATIC="$destination"; fi
     return
   fi
   local staged_source="prebuilt ($PARTICLES_RELEASE)"
