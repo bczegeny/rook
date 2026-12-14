@@ -76,7 +76,7 @@ On Linux and macOS, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook
      pipewire-audio libpulse wl-clipboard ffmpeg libnotify git portaudio libsndfile uv python-dbus noto-fonts
    sudo usermod -aG input "$USER"
    ```
-   Tell them first that the `input` group lets any program they run read every key press. Rook uses it only for the talk key. On a Mac, ask them to run `xcode-select --install` if `xcode-select -p` fails. Ask them to install ffmpeg with `brew install ffmpeg`.
+   Tell them first that the `input` group lets any program they run read every key press. Rook uses it only for the talk key. On a Mac, the default signed helper needs the Xcode Command Line Tools. If `xcode-select -p` fails, run `xcode-select --install` or choose the [Python host](#python-host-on-macos). Install ffmpeg with `brew install ffmpeg`.
 
 3. **Install.** Tell the person what it downloads: Rook and its speech models, about 1 GB. When this computer can run the medium voice, it gets that too: 3.3 GB more, or 2.5 GB on a Mac. To skip it, add `--voice small` after the agent. The install can outlast your shell's time limit, so run it in the background with a log. Use the agent the person uses with Rook (`claude`, `codex`, `antigravity` or `pi`):
    ```sh
@@ -90,9 +90,9 @@ On Linux and macOS, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook
 
 6. **Connect T3 Code.** Ask whether the person wants T3 Code for background work. If so, have them install it from https://t3.codes and open it. Run `relay.py t3-pair --check`. If the agent needs pairing, tell them to paste the clipboard into the browser when it asks. Run `relay.py t3-pair` with a timeout longer than five minutes. Never ask them to share the code. For Antigravity, have them run `agy`, type `/mcp`, choose `t3` and select Authenticate. Check again with `relay.py t3-pair --check`. If the command requests a restart, run `relay.py restart` before using the tools.
 
-7. **Mac permissions.** Run `relay.py mac-access` to confirm the Rook.app path. Tell the person to allow the microphone and enable Rook in Input Monitoring, Screen & System Audio Recording and Accessibility. Ask them to choose Later if macOS offers to quit Rook. Run `relay.py mac-access setup`. The wizard skips existing grants and restarts Rook once after changes. Repeat the command to resume. For one prompt, use `relay.py mac-access ask microphone`, `input`, `screen` or `accessibility`.
+7. **Mac permissions.** Run `relay.py mac-access check` to see which name to select in System Settings. Allow the microphone and enable that entry in Input Monitoring, Screen & System Audio Recording and Accessibility. Ask the person to choose Later if macOS offers to quit Rook. Run `relay.py mac-access setup`. The wizard skips existing grants and restarts Rook once after changes. Repeat the command to resume. For one prompt, use `relay.py mac-access ask microphone`, `input`, `screen` or `accessibility`.
 
-   Check with `relay.py verify --only mic,keys`. If Input Monitoring shows an older Rook, run `relay.py mac-access open input` and `open -R <Rook.app>`. Ask them to remove the old entry and drag the current app into the list. Restart Rook and check again.
+   Check with `relay.py verify --only mic,keys`. If Input Monitoring shows an older Rook, run `relay.py mac-access open input`. For an app install, use `open -R <Rook.app>` to locate the current app. Ask them to replace the old entry. Restart Rook and check again.
 
 8. **Microphone and speakers.** Run `relay.py verify --only input,output`. If the command reports a virtual device, ask them to choose a real microphone and speakers.
 
@@ -113,9 +113,27 @@ On Linux and macOS, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook
 - Remove: `bash "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/install/uninstall.sh" --dry-run`, then without `--dry-run`. Add `--purge` to remove settings and logs too. It prints each cache it leaves, with its size and how to remove it.
 - `install/install.sh --help` lists every install option, such as `--voice small`, `--service no` or `--dry-run`.
 
+## Python host on macOS
+
+**The helper-free Python host is the default on macOS.** From a Rook checkout, run this command. The installer needs Git, Python 3, uv and ffmpeg — no Xcode Command Line Tools or helper signing required.
+
+```sh
+bash install/install.sh --service yes
+```
+
+**Tier 1 (default)** uses Rook's private Python 3.12.14. Select `python3.12` in System Settings. Add `--mac-tier 2` to give the same interpreter a zero-compile `Rook.app` folder and the name `Rook`. Neither tier compiles or signs a helper. Updates keep the selected host, tier and Python version. (To use the legacy signed Objective-C helper instead, pass `--mac-host helper`.)
+
+**On corporate Macs**, use this command if policy requires a local particle build. Cargo needs the Mac linker.
+
+```sh
+bash install/install.sh --build-particles --service yes
+```
+
+**Start the login service** with the command the installer prints. Then follow [the Mac permission steps](macos/README.md).
+
 ## Native particles
 
-**Standard install (prebuilt by default):** Rook downloads and SHA-256-verifies the prebuilt native Rust particle library from the `native-main` GitHub Release — no Rust or Cargo needed. Linux loads `$XDG_DATA_HOME/rook/native/librook_particles_v2.so`; macOS links `librook_particles.a` (and `native-main` also publishes a transitional `rook-particles-dylib-*.tar.gz` containing `librook_particles.dylib` for the pure-Python Mac host). Use `--no-particles` to skip installation and preserve existing files and your saved mode.
+**The standard install** verifies the SHA-256 hash of the particle library from the `native-main` GitHub release. Linux loads `librook_particles_v2.so`. macOS loads `librook_particles_v2.dylib` from Rook's native directory (the legacy signed Mac helper links `librook_particles.a`). Use `--no-particles` to preserve existing files and your saved mode.
 
 **Corporate Macs and local builds (`--build-particles`):** If your company security policy blocks downloaded unsigned binaries, or you prefer building the Rust particle engine yourself with local Cargo, install with:
 

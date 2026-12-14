@@ -1,8 +1,7 @@
 #!/bin/sh
 # Install or print Rook's macOS user LaunchAgent (~/Library/LaunchAgents/com.rook.companion.plist).
-# launchd runs the signed Rook.app, which runs Python as its child, so macOS gives every
-# permission to Rook.app and not to Python. Build the app first with macos/RookHelper/build.sh.
-# Usage: launchd/install.sh [--print] [--daily] [--app PATH] [--python PATH] [--workspace PATH]
+# The default Python host runs directly or through the Tier 2 app. The legacy signed helper is available via --host helper.
+# Usage: launchd/install.sh [--print] [--daily] [--host python|helper] [--tier 1|2] [--reload] [--app PATH] [--python PATH] [--workspace PATH]
 # With --print, prints the plist to stdout and changes nothing on disk.
 # With --daily, the plist is <label>.daily instead: relay.py daily-restart at 04:30, as the Linux rook-daily.timer.
 set -eu
@@ -10,6 +9,9 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 print_only=0
 daily=0
+reload=0
+host="${ROOK_MAC_HOST:-python}"
+tier="${ROOK_MAC_TIER:-1}"
 app="${ROOK_APP:-$HOME/Applications/Rook.app}"
 python_bin="${ROOK_PYTHON:-$here/.venv/bin/python}"
 workspace="${ROOK_WORKSPACE:-$HOME/Work}"
@@ -19,12 +21,30 @@ while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--print) print_only=1; shift ;;
 		--daily) daily=1; shift ;;
+		--host) host="$2"; shift 2 ;;
+		--tier) tier="$2"; shift 2 ;;
+		--reload) reload=1; shift ;;
 		--app) app="$2"; shift 2 ;;
 		--python) python_bin="$2"; shift 2 ;;
 		--workspace) workspace="$2"; shift 2 ;;
-		*) echo "Usage: $0 [--print] [--daily] [--app PATH] [--python PATH] [--workspace PATH]" >&2; exit 2 ;;
+		*) echo "Usage: $0 [--print] [--daily] [--host helper|python] [--tier 1|2] [--reload] [--app PATH] [--python PATH] [--workspace PATH]" >&2; exit 2 ;;
 	esac
 done
+
+case "$host" in helper|python) ;; *) echo "Use --host helper or --host python." >&2; exit 2 ;; esac
+case "$tier" in 1|2) ;; *) echo "Use --tier 1 or --tier 2." >&2; exit 2 ;; esac
+launch="		<string>${app}/Contents/MacOS/RookHelper</string>
+		<string>--launch</string>
+		<string>${python_bin}</string>"
+environment="		<string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>"
+if [ "$host" = python ]; then
+	program="$python_bin"
+	if [ "$tier" = 2 ]; then program="$app/Contents/MacOS/Rook"; fi
+	launch="		<string>$program</string>"
+	environment="		<string>${HOME}/.local/bin:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+		<key>ROOK_MAC_HOST</key><string>python</string>
+		<key>ROOK_MAC_TIER</key><string>$tier</string>"
+fi
 
 if [ "$daily" -eq 1 ]; then
 	# launchd runs a missed time after the Mac wakes; daily-restart still waits until Rook is idle.
@@ -46,7 +66,7 @@ if [ "$daily" -eq 1 ]; then
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+${environment}
 		<key>ROOK_LAUNCHD_LABEL</key>
 		<string>${label}</string>
 	</dict>
@@ -78,9 +98,7 @@ else
 	<string>${label}</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>${app}/Contents/MacOS/RookHelper</string>
-		<string>--launch</string>
-		<string>${python_bin}</string>
+${launch}
 		<string>${here}/desktop/rook.py</string>
 		<string>--workspace</string>
 		<string>${workspace}</string>
@@ -91,7 +109,7 @@ else
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+${environment}
 		<key>PYTHONUNBUFFERED</key>
 		<string>1</string>
 		<key>ROOK_LAUNCHD_LABEL</key>
@@ -127,5 +145,13 @@ dest="$HOME/Library/LaunchAgents/${label}.plist"
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 printf '%s\n' "$plist" > "$dest"
 echo "Wrote $dest."
+if [ "$reload" -eq 1 ]; then
+	domain="gui/$(id -u)"
+	if launchctl print "$domain/$label" >/dev/null 2>&1; then
+		launchctl bootout "$domain/$label"
+	fi
+	launchctl bootstrap "$domain" "$dest"
+	exit 0
+fi
 echo "Start it with: launchctl bootstrap gui/$(id -u) $dest"
 echo "Stop it with:  launchctl bootout gui/$(id -u)/${label}"

@@ -3298,6 +3298,7 @@ class Companion:
         self.loop = asyncio.get_running_loop()
         self.level = 0.0
         self._mac_capture_lock = asyncio.Lock()
+        self.mac_pending = {}
         self.turn_detector = None
         self._turn_download_task = None
         self._turn_download_failed = False
@@ -4923,8 +4924,14 @@ class Companion:
         if relay.read_settings()[0].get("screenshots") == "off":  # The person turned screenshots off.
             return "Images: none. Screenshots are off in Rook's settings.", []
         if capture_focused := getattr(_desk.PLATFORM, "capture_focused", None):
-            # The native helper captures only the focused window.
-            found = await capture_focused(2000, SHOT_SECONDS)
+            if self.python_host_running():
+                try:
+                    image = await self.mac_host_rpc("capture_focused", {"max_width": 2000}, SHOT_SECONDS)
+                    found = _desk.PLATFORM.focused_image(image)
+                except OSError:
+                    found = None
+            else:
+                found = await capture_focused(2000, SHOT_SECONDS)
             if not found:
                 return "Images: none. The focused window could not be captured.", []
             named, shot = found
@@ -7958,6 +7965,17 @@ class Companion:
             return await self.agent_use_request(arg.split()[1:], body.strip())
         if verb == "usage":  # relay.py status: the last turn's numbers. It reads only.
             return {"ok": True, "usage": self.last_usage.as_dict() if self.last_usage else None}
+        if verb == "mac-media" and _desk.IS_MAC and arg in ("play", "pause", "toggle"):
+            ok, output = await asyncio.to_thread(media.control, arg, body or None)
+            return {"ok": ok, "output" if ok else "error": output}
+        if verb == "mac-access":
+            if not self.python_host_running():
+                return {"ok": False, "error": "Rook's Python host is unavailable. Restart Rook and try again."}
+            if arg and arg not in relay.MAC_ACCESS_GRANTS:
+                return {"ok": False, "error": "Unknown Mac permission."}
+            state = (await self.mac_host_rpc("request_access", {"grant": arg}, 150) if arg else
+                     await self.mac_host_rpc("check_access", {}, 10))
+            return {"ok": True, "access": state}
         if verb == "probe":  # relay.py verify: checks that must run in Rook's own process. They read only.
             if arg == "agent":
                 state, sentence = await asyncio.to_thread(self.harness.signin_status)
@@ -7968,8 +7986,13 @@ class Companion:
                 return {"ok": True, "python": sys.executable, "voice": str(voice) if voice else None,
                         "hf_home": os.environ.get("HF_HOME"), "cache": str(_desk.cache_dir())}
             if arg in ("keys", "mic"):
-                found = {"ok": True, "access": await asyncio.to_thread(
-                    _desk.PLATFORM.talk_key_access if arg == "keys" else _desk.PLATFORM.mic_access)}
+                if self.python_host_running():
+                    state = await self.mac_host_rpc("check_access", {}, 10)
+                    access = relay.mac_allowed(state, "input" if arg == "keys" else "microphone")
+                else:
+                    access = await asyncio.to_thread(
+                        _desk.PLATFORM.talk_key_access if arg == "keys" else _desk.PLATFORM.mic_access)
+                found = {"ok": True, "access": access}
                 if arg == "keys" and _desk.uses_helper():  # Whether the helper's key tap is live, from its own line.
                     found["ready"] = None if self.mac_keys is None else self.mac_keys.get("type") == "keys_ready"
                     found["reason"] = (self.mac_keys or {}).get("reason")
@@ -13149,11 +13172,13 @@ class Companion:
         except (OSError, RuntimeError, ValueError) as exc:
             return {"ok": False, "error": f"Rook could not change the Quick-Type shortcut. {exc}"}
 
+    def panel_control(self):
+        return self.panel_pending or {"event": "panel", "revision": self.mode_revision,
+                                      "open": self.panel_open, "width": self.panel_width, "demo": self.panel_demo,
+                                      "side": self.panel_side, "monitor": self.panel_monitor}
+
     async def write_panel(self):
-        control = self.panel_pending or {"event": "panel", "revision": self.mode_revision,
-                                         "open": self.panel_open, "width": self.panel_width, "demo": self.panel_demo,
-                                         "side": self.panel_side, "monitor": self.panel_monitor}
-        await self.write_control(self.mode_surface(), control)
+        await self.write_control(self.mode_surface(), self.panel_control())
 
     async def renderer_panel_request(self, message, surface):
         if surface is not self.mode_surface():
@@ -13239,6 +13264,64 @@ class Companion:
         if self.panel_waiter:
             self.panel_waiter.set()
 
+    def python_host_running(self):
+        host = getattr(self, "mac_helper", None)
+        return bool(host and host.returncode is None and _desk.IS_MAC and _desk.mac_host_mode() == "python"
+                    and not getattr(self.args, "mac_helper", None))
+
+    async def mac_host_rpc(self, method, params, timeout):
+        request_id = str(uuid4())
+        future = self.mac_pending[request_id] = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(timeout):
+                await self.write_control(self.mac_helper, {"event": "rpc", "id": request_id,
+                                                          "method": method, "params": params})
+                return await future
+        finally:
+            self.mac_pending.pop(request_id, None)
+
+    def mac_media_key(self, timeout):
+        # Media control runs in a worker thread. A timeout can mean the key was already pressed.
+        call = self.mac_host_rpc("media_key", {"action": "play"}, timeout)
+        pending = asyncio.run_coroutine_threadsafe(call, self.loop)
+        try:
+            return pending.result(timeout)
+        except TimeoutError:
+            pending.cancel()
+            raise TimeoutError("The Mac host did not confirm the play/pause key.") from None
+
+    async def supervise_mac_helper(self, command):
+        delay = 0.5
+        while not self.exit.is_set():
+            started = time.monotonic()
+            args = [*command, "--url", f"http://127.0.0.1:{self.phone.server.port}/presence",
+                    "--width", "560", "--height", "340"]
+            if self.use_keys:
+                args += ["--enable-keys", "--talk-keys", ",".join(self.talk_key_names)]
+            try:
+                self.mac_helper = await asyncio.create_subprocess_exec(
+                    *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    env={**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token},
+                    **_desk.subprocess_kwargs())
+                if self.python_host_running():
+                    _desk.PLATFORM.media_key_rpc = self.mac_media_key
+                try:
+                    await self.read_mac_helper(self.mac_helper)
+                finally:
+                    if _desk.IS_MAC:
+                        _desk.PLATFORM.media_key_rpc = None
+                    host, self.mac_helper = self.mac_helper, None
+                    await self.stop_child(host)
+            except Exception as exc:
+                self.log("mac_host_failed", error=repr(exc))
+            if self.exit.is_set() or not _desk.IS_MAC:
+                return
+            if time.monotonic() - started > 30:
+                delay = 0.5
+            self.log("mac_host_restart", seconds=delay)
+            await asyncio.sleep(delay)
+            delay = min(5, 2 * delay)
+
     async def read_mac_helper(self, helper_proc):
         """Route native key events and presence page actions from the helper's JSON stream."""
         router = self.make_mac_talk_router()
@@ -13249,7 +13332,15 @@ class Companion:
                 if not isinstance(event, dict):
                     continue
                 kind = event.get("type") or event.get("event")
-                if kind in ("keys_ready", "keys_unavailable"):
+                if kind == "rpc_result":
+                    request_id = event.get("id")
+                    future = self.mac_pending.get(request_id) if isinstance(request_id, str) else None
+                    if future and not future.done():
+                        if event.get("ok"):
+                            future.set_result(event.get("result"))
+                        else:
+                            future.set_exception(OSError(event.get("error") or "The Mac host request failed."))
+                elif kind in ("keys_ready", "keys_unavailable"):
                     self.mac_keys = {**event, "type": kind}  # relay.py verify's keys row reads it through probe keys.
                 elif kind == "talk_keys_armed" and self.mac_keys \
                         and self.mac_keys.get("type") == "keys_ready":
@@ -13260,11 +13351,18 @@ class Companion:
                     self.panel_event({**event, "event": kind}, helper=True)
                     self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
                     self.send_answers()
-                    try:
-                        await self.write_panel()
-                    except (OSError, RuntimeError) as exc:
-                        self.log("panel_replay_failed", error=repr(exc))
-                    await self.replay_presence(self.mac_helper)
+                    if _desk.IS_MAC and helper_proc is self.mac_helper:
+                        if self.use_keys:
+                            self.to_mac_panel({"event": "talk_keys", "keys": self.talk_key_names})
+                        if self.overlay_last:
+                            self.to_mac_panel({"event": "overlay", "overlay": self.overlay_last})
+                    # Queue the controls in order without blocking the reader on a pipe drain or an acknowledgement.
+                    self.peek_visible = None
+                    self.to_mac_panel(self.panel_control(), self.peek_control())
+                    quick = (self.quick_key_pending if self.quick_key_waiter else
+                             self.quick_key_control(settings.quick_key_in_force(relay.read_settings()[0])[0]))
+                    if quick:
+                        self.to_mac_panel(quick)
                 elif kind == "typed":  # The owner typed on the panel's card.
                     images = []
                     for data in event.get("images") if isinstance(event.get("images"), list) else ():
@@ -13283,7 +13381,14 @@ class Companion:
                               "shown", "closed", "show_error", "open_media", "rendered"):
                     self.panel_event({**event, "event": kind}, helper=True)
         finally:
-            self.quick_key_armed = None
+            if pending := getattr(self, "mac_pending", None):
+                for future in pending.values():
+                    if not future.done():
+                        future.set_exception(ConnectionError("The Mac host disconnected."))
+                pending.clear()
+            if router and router.on_cancel:
+                router.on_cancel()
+            self.mac_keys = self.quick_key_armed = None
             self.panel_disconnected()
             self.panel_media.clear()
             if self.phone and self.phone.server and hasattr(self.phone.server, "clear_media"):
@@ -13574,21 +13679,15 @@ class Companion:
         await self.launch_if_closed()  # A talk key pressed during the start may have launched it already.
         if self.journal:  # The phone's server, on loopback, a task of its own: it never holds the start up.
             self.phone_task = self.loop.create_task(self.phone.start(pair_on_loopback=self.pair_on_loopback == "on"))
-        mac_helper_path = getattr(self.args, "mac_helper", None) or _desk.helper_exe() if _desk.uses_helper() else None
-        if mac_helper_path and Path(mac_helper_path).is_file():
-            if self.phone_task is not None:
-                await self.phone_task
-            if self.phone and self.phone.server is not None:
-                helper_env = {**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token}
-                helper_args = [str(mac_helper_path), "--url", f"http://127.0.0.1:{self.phone.server.port}/presence",
-                               "--width", "560", "--height", "340"]  # Room for the captions under the form.
-                if self.use_keys:
-                    helper_args += ["--enable-keys", "--talk-keys", ",".join(self.talk_key_names)]
-                self.mac_helper = await asyncio.create_subprocess_exec(
-                    *helper_args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=helper_env,
-                    **_desk.subprocess_kwargs(),
-                )
-                self.loop.create_task(self.read_mac_helper(self.mac_helper))
+        host_task = None
+        if _desk.uses_helper():
+            override = getattr(self.args, "mac_helper", None)
+            command = [override] if override else _desk.PLATFORM.helper_command()
+            if Path(command[-1]).is_file():
+                if self.phone_task is not None:
+                    await self.phone_task
+                if self.phone and self.phone.server is not None:
+                    host_task = self.loop.create_task(self.supervise_mac_helper(command))
         # Delivery starts after the launch, so a turn cannot start a second Claude process.
         self.keep("delivery", self.deliver)
         if self.game and not self.gone_dark():  # --wow: game events. Dark takes no captures.
@@ -13638,6 +13737,9 @@ class Companion:
             if self.phone_task:  # A start still running must not open the server after this stop.
                 self.phone_task.cancel()
                 await asyncio.gather(self.phone_task, return_exceptions=True)
+            if host_task:
+                host_task.cancel()
+                await asyncio.gather(host_task, return_exceptions=True)
             self.panel_disconnected()
             await self.phone.stop()
             for task in self.tasks.values():
@@ -13665,7 +13767,7 @@ class Companion:
                 self.switch_task.cancel()
                 await asyncio.gather(self.switch_task, return_exceptions=True)
             await asyncio.gather(*(self.stop_child(process) for process in
-                                   (self.overlay, getattr(self, "mac_helper", None), self.voice, self.agent) if process))
+                                   (self.overlay, self.voice, self.agent) if process))
             shutil.rmtree(SHOTS_DIR, ignore_errors=True)
             await self.leave_session_record(grant)
 

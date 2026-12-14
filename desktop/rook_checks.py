@@ -7625,6 +7625,58 @@ def check_speech():
                 c.__dict__.pop("make_mac_talk_router", None)
         finally:
             _desk.IS_MAC = was_mac
+        # A host that dies with a key down must cancel the recording and fail in-flight calls before restarting.
+        host = Companion.__new__(Companion)
+        holds, starts, restarts = [], [], []
+        host.loop, host.exit, host.mac_pending = asyncio.get_running_loop(), asyncio.Event(), {}
+        host.args, host.use_keys, host.talk_key_names = SimpleNamespace(), True, ["RightAlt"]
+        host.phone = SimpleNamespace(server=SimpleNamespace(port=1), local_presence_token="test")
+        host.panel_media, host.panel_open, host.quick_key_armed = {}, True, "Alt+Space"
+        host.talking, host.end_listen_after = lambda: False, lambda **kw: False
+        host.start_talk = lambda event: holds.append(event) or True
+        host.save_presence = lambda: None
+        host.log = lambda event, **kw: restarts.append((event, kw))
+        sent = asyncio.Queue()
+        stream = asyncio.StreamReader()
+        pipe = SimpleNamespace(write=lambda line: sent.put_nowait(json.loads(line)), is_closing=lambda: False,
+                               drain=lambda: asyncio.sleep(0))
+
+        async def spawn_host(*args, **kwargs):
+            starts.append(args)
+            if len(starts) == 2:
+                host.exit.set()
+            return SimpleNamespace(stdout=stream, stdin=pipe, returncode=None, wait=lambda: asyncio.sleep(0))
+
+        pipe.close = lambda: None
+        with patch.object(_desk, "IS_MAC", True), patch.object(_desk, "PLATFORM", _desk._Mac()), \
+                patch.dict(os.environ, ROOK_MAC_HOST="python"), patch.object(asyncio, "create_subprocess_exec", spawn_host):
+            supervisor = asyncio.create_task(host.supervise_mac_helper(["python", "mac_host.py"]))
+            stream.feed_data(b'{"type":"keys_ready"}\n{"type":"talk_key","action":"down"}\n')
+            first = asyncio.create_task(host.request("mac-access", ""))
+            second = asyncio.create_task(host.request("mac-access input", ""))
+            check, ask = await asyncio.wait_for(sent.get(), 1), await asyncio.wait_for(sent.get(), 1)
+            assert check["method"] == "check_access" and ask["method"] == "request_access"
+            for request, allowed in ((ask, True), (check, False)):
+                stream.feed_data((json.dumps({"type": "rpc_result", "id": request["id"], "ok": True,
+                                              "result": {"input": allowed}}) + "\n").encode())
+            assert (await second)["access"]["input"] and not (await first)["access"]["input"]
+            # A media key is a toggle. A timeout must never send another key through the one-shot command.
+            mac = _desk.PLATFORM
+            with patch.dict(os.environ, ROOK_DISABLE_MEDIA="0"), \
+                    patch.object(mac, "_mac_other_output", return_value=[(90, 601, "com.google.Chrome")]), \
+                    patch.object(subprocess, "run") as cold:
+                ok, _ = await asyncio.to_thread(mac._media_key, "Chrome", "Pause", 0.1)
+                assert not ok and not cold.called and sent.get_nowait()["method"] == "media_key" and sent.empty()
+            pending = asyncio.create_task(host.mac_host_rpc("capture_focused", {}, 10))
+            await sent.get()
+            stream.feed_eof()
+            assert isinstance((await asyncio.gather(pending, return_exceptions=True))[0], ConnectionError)
+            assert holds[0].is_set() and holds[0].cancelled and not host.mac_pending
+            assert host.mac_keys is host.quick_key_armed is None and not host.panel_open
+            host.talk_key_names = ["RightMeta"]
+            await asyncio.wait_for(supervisor, 2)
+            assert restarts == [("mac_host_restart", {"seconds": 0.5})]
+            assert [args[-1] for args in starts] == ["RightAlt", "RightMeta"]
         speech.check_words()
 
         # 18. Opt-in spoken thoughts and between-tool beats: sanitization, prompt rule, freshness backpressure, and isolation.
