@@ -192,6 +192,7 @@ fn shim(expected: &str) -> String {
             } else if (data.layout) window.RookPresence?._onMetalLayout(data.layout);
             else if (data.failed) window.RookPresence?._metalFailed();
             else if (data.closeAnswer) window.rookPresenceHost?.closeAnswer();
+            else if (data.clearHover) window.rookPresenceHost?.clearHover();
             else if (data.event === "panel_applied") window.rookPresenceHost?.setPanelDock(data);
             else if (data.event) window.rookPresenceHost?.apply(data.event, data.body);
         });
@@ -510,5 +511,6 @@ mod tests {
         msg["id"] = json!(12);
         assert_eq!(decode(EXPECTED, URL, msg), Some(Message::Engine(12, body)));
         assert!(shim(EXPECTED).contains("pending.get(data.id)"));
+        assert!(shim(EXPECTED).contains("data.clearHover"));
     }
 }

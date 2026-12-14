@@ -541,6 +541,7 @@
     requestAnimationFrame(() => { if (panelOpen) panel.classList.add("shown"); });
     document.getElementById("answer-compose").focus({ preventScroll: true });
     setCaptionHover(false);
+    drawLabel();
     reportHits();
   }
 
@@ -685,6 +686,15 @@
     document.body.classList.toggle("caption-hover", hoverCaption);
   }
 
+  function clearHover() {
+    if (!hoverLoop && !hoverCaption && hoverPlanet === null) return;
+    hoverLoop = false;
+    hoverPlanet = null;
+    setCaptionHover(false);
+    flights?.pointer(false, null, performance.now() / 1000);
+    render();
+  }
+
   function copyText(text, button, label) {
     if (!text) return;
     if (!postNative({ action: "copy_text", text })) navigator.clipboard?.writeText(text).catch(() => {});
@@ -725,7 +735,7 @@
     let [text, detail] = ["", ""];
     if (demo !== "live") {
       text = STATE_LABELS[DEMOS[demo]] || "";
-    } else if (hoverLoop && atRest() && answer) {
+    } else if (hoverLoop && atRest() && answer && !panelOpen) {
       text = "LAST ANSWER";
     } else if (state.quiet || state.card) {
       // Nothing to show.
@@ -1568,12 +1578,13 @@
     });
     const loopHover = (on) => {
       hoverLoop = on;
-      render();
       flights?.pointer(on, hoverPlanet, performance.now() / 1000);
+      render();
     };
     const swarm = document.getElementById("swarm");
     swarm.addEventListener("pointerenter", () => loopHover(true));
     swarm.addEventListener("pointerleave", () => loopHover(false));
+    document.documentElement.addEventListener("mouseleave", clearHover);
     // The captions sit under the pointer-less body; RookHelper passes the pointer to the page only over their box.
     caption.style.pointerEvents = "auto";
     caption.addEventListener("click", () => { if (captionOpens()) toggleAnswer(); });
@@ -1678,6 +1689,7 @@
 
   window.rookPresenceHost = {
     apply,
+    clearHover,
     toggleAnswer,
     closeAnswer,
     setPanelDock,
