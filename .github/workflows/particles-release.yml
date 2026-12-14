@@ -34,10 +34,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          BEFORE: ${{ github.event.before }}
         run: |
           if [ "$RELEASE_TAG" = "native-main" ]; then
             version="main"
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF" != "refs/heads/main" ]; then
+              echo "native-main may only be published from main (ref was $REF)." >&2
+              exit 1
+            fi
           elif [[ "$RELEASE_TAG" =~ ^particles-v([0-9][A-Za-z0-9.+-]*)$ ]]; then
             version="${BASH_REMATCH[1]}"
           else
@@ -51,18 +54,34 @@ jobs:
             exit 0
           fi
 
-          # Bootstrap native-main if it does not exist yet.
-          if ! gh release view native-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # Compare against the commit actually published in native-main (not github.event.before),
+          # so concurrency cancellations or prior failed runs can never drop particle changes.
+          manifest="/tmp/published-manifest.json"
+          if ! gh release download native-main --repo "$GITHUB_REPOSITORY" \
+              --pattern particles-manifest.json --output "$manifest" --clobber >/dev/null 2>&1; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if [ -z "$BEFORE" ] || [[ "$BEFORE" =~ ^0+$ ]]; then
+          if ! jq -e '
+            ([.[].target] | sort) == [
+              "aarch64-apple-darwin",
+              "aarch64-unknown-linux-gnu",
+              "x86_64-apple-darwin",
+              "x86_64-unknown-linux-gnu"
+            ] and ([.[].commit | select(type == "string" and test("^[0-9a-f]{40}$"))] | unique | length) == 1
+          ' "$manifest" >/dev/null 2>&1; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if ! changed="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BEFORE}...${GITHUB_SHA}" --jq '.files[].filename' 2>/dev/null)"; then
+          published_sha="$(jq -r '.[0].commit' "$manifest")"
+          if [ "$published_sha" = "$GITHUB_SHA" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! changed="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${published_sha}...${GITHUB_SHA}" --jq '.files[].filename' 2>/dev/null)"; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           elif printf '%s\n' "$changed" | grep -Eq '^(scripts/particles/|scripts/package-particles\.sh$|\.github/workflows/particles-release\.yml$)'; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -117,9 +136,56 @@ jobs:
           path: dist/
           compression-level: 0
 
+  build-windows:
+    needs: detect
+    if: needs.detect.outputs.should_build == 'true' && startsWith(env.RELEASE_TAG, 'particles-v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ startsWith(inputs.tag, 'particles-v') && format('refs/tags/{0}', inputs.tag) || '' }}
+          persist-credentials: false
+      - name: Build and verify the Windows helper
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          $version = $env:VERSION
+          $target = 'x86_64-pc-windows-msvc'
+          $commit = (git rev-parse HEAD).Trim()
+          cargo build --release --locked --target $target --manifest-path windows/rook-helper/Cargo.toml
+          if ($LASTEXITCODE) { throw 'The helper build failed.' }
+          $exe = "windows/rook-helper/target/$target/release/rook-helper.exe"
+          $events = '{"event":"keyDown","keyCode":163,"ts":1}', '{"event":"tick","ts":1.2}'
+          $result = $events | & $exe --test-keys | ConvertFrom-Json
+          if ($LASTEXITCODE -or $result.action -ne 'down') { throw 'The Right Control smoke check failed.' }
+          New-Item -ItemType Directory dist | Out-Null
+          $name = "rook-helper-$version-$target.zip"
+          Compress-Archive -LiteralPath $exe -DestinationPath "dist/$name"
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$pwd/dist/SHA256SUMS.txt", "$hash  $name`n")
+          @{
+            version = $version
+            target = $target
+            filename = 'rook-helper.exe'
+            commit = $commit
+            sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            raw_bytes = (Get-Item $exe).Length
+            archives = @{ $name = (Get-Item "dist/$name").Length }
+          } | ConvertTo-Json | Set-Content dist/particles-manifest.json -Encoding utf8NoBOM
+      - uses: actions/upload-artifact@v7
+        with:
+          name: x86_64-pc-windows-msvc
+          path: dist/
+          compression-level: 0
+
   release:
-    needs: [detect, build]
-    if: needs.detect.outputs.should_build == 'true'
+    needs: [detect, build, build-windows]
+    if: >-
+      !cancelled() &&
+      needs.detect.outputs.should_build == 'true' &&
+      needs.build.result == 'success' &&
+      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -132,16 +198,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.detect.outputs.version }}
         run: |
+          shopt -s nullglob
           for build in builds/*; do (cd "$build" && sha256sum -c SHA256SUMS.txt); done
           cat builds/*/SHA256SUMS.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
           jq -s 'sort_by(.target)' builds/*/particles-manifest.json > particles-manifest.json
           commit="$(jq -r '.[0].commit // ""' particles-manifest.json)"
           target_sha="${commit:-$GITHUB_SHA}"
+          archives=(builds/*/*.tar.* builds/*/*.zip)
           if [ "$RELEASE_TAG" = "native-main" ]; then
+            jq -e 'length == 4' particles-manifest.json >/dev/null
             notes="Prebuilt native Rust particle libraries for Linux (x86_64, aarch64) and macOS (arm64, x86_64) built from commit ${target_sha}."
             if gh release view native-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               # Upload archives before SHA256SUMS.txt so readers never see checksums ahead of archives.
-              gh release upload native-main --repo "$GITHUB_REPOSITORY" --clobber builds/*/*.tar.*
+              gh release upload native-main --repo "$GITHUB_REPOSITORY" --clobber "${archives[@]}"
               gh release upload native-main --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS.txt particles-manifest.json
               gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/native-main" -f sha="$target_sha" -F force=true >/dev/null || true
               gh release edit native-main --repo "$GITHUB_REPOSITORY" \
@@ -149,11 +218,12 @@ jobs:
             else
               gh release create native-main --repo "$GITHUB_REPOSITORY" --target "$target_sha" --latest=false \
                 --title "Rook native particles (main)" --notes "$notes" \
-                builds/*/*.tar.* SHA256SUMS.txt particles-manifest.json
+                "${archives[@]}" SHA256SUMS.txt particles-manifest.json
             fi
           elif [[ "$RELEASE_TAG" =~ ^particles-v([0-9][A-Za-z0-9.+-]*)$ ]]; then
+            jq -e 'length == 5' particles-manifest.json >/dev/null
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
-              --title "Rook particles ${VERSION}" builds/*/*.tar.* SHA256SUMS.txt particles-manifest.json
+              --title "Rook particles ${VERSION}" "${archives[@]}" SHA256SUMS.txt particles-manifest.json
           else
             echo "Invalid release tag: $RELEASE_TAG" >&2
             exit 1

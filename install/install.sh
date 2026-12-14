@@ -46,14 +46,7 @@ FROM_CACHE=""
 PARTICLES=auto
 [ "${ROOK_BUILD_PARTICLES:-}" != 1 ] || PARTICLES=build
 PARTICLES_RELEASE="${ROOK_PARTICLES_RELEASE:-native-main}"
-case "$PARTICLES_RELEASE" in
-  native-main) PARTICLES_VERSION="main" ;;
-  particles-v[0-9]*)
-    [[ "$PARTICLES_RELEASE" =~ ^particles-v[0-9][A-Za-z0-9.+-]*$ ]] \
-      || die "Invalid ROOK_PARTICLES_RELEASE: $PARTICLES_RELEASE" "Use native-main or a particles-v* tag."
-    PARTICLES_VERSION="${PARTICLES_RELEASE#particles-v}" ;;
-  *) die "Invalid ROOK_PARTICLES_RELEASE: $PARTICLES_RELEASE" "Use native-main or a particles-v* tag." ;;
-esac
+PARTICLES_VERSION="main"
 PARTICLES_STATIC=""
 ASSUME_YES=0
 USE_EXISTING_ENV=0
@@ -404,6 +397,15 @@ case "$VOICE" in
   small|medium) ;;
   *)
     die "Unknown voice tier '$VOICE'." "Re-run with --voice small or --voice medium." ;;
+esac
+
+case "$PARTICLES_RELEASE" in
+  native-main) PARTICLES_VERSION="main" ;;
+  particles-v[0-9]*)
+    [[ "$PARTICLES_RELEASE" =~ ^particles-v[0-9][A-Za-z0-9.+-]*$ ]] \
+      || die "Invalid ROOK_PARTICLES_RELEASE: $PARTICLES_RELEASE" "Use native-main or a particles-v* tag."
+    PARTICLES_VERSION="${PARTICLES_RELEASE#particles-v}" ;;
+  *) die "Invalid ROOK_PARTICLES_RELEASE: $PARTICLES_RELEASE" "Use native-main or a particles-v* tag." ;;
 esac
 
 # The two speech recogniser models a public install offers, by AirType model name. A rerun without the flag keeps the
@@ -1568,10 +1570,19 @@ PY
       )" || return 1
     fi
   else
+    local lookup_name="$name"
     if [ -n "${ROOK_PARTICLES_RELEASE_URL:-}" ]; then
       base_url="${ROOK_PARTICLES_RELEASE_URL%/}"
     elif [ -n "${ROOK_PARTICLES_URL:-}" ]; then
       base_url="${ROOK_PARTICLES_URL%/*}"
+      local url_base
+      url_base="$(basename "${ROOK_PARTICLES_URL%%\?*}")"
+      if [ -n "$url_base" ]; then
+        lookup_name="$url_base"
+        if [[ "$url_base" =~ ^rook-particles-([A-Za-z0-9.+-]+)-${target}\.tar\.(gz|zst)$ ]]; then
+          expected_version="${BASH_REMATCH[1]}"
+        fi
+      fi
     else
       base_url="https://github.com/topmass/rook/releases/download/$PARTICLES_RELEASE"
     fi
@@ -1579,7 +1590,7 @@ PY
       sums="$DL_TMP/SHA256SUMS.txt"
       curl -q -fsSL --proto '=https' --max-time 15 \
         -o "$sums" -- "$base_url/SHA256SUMS.txt" || return 1
-      sha="$(python3 - "$sums" "$name" <<'PY'
+      sha="$(python3 - "$sums" "$lookup_name" <<'PY'
 import re, sys
 from pathlib import Path
 sums, name = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"), sys.argv[2]
@@ -1678,7 +1689,11 @@ install_particles() {
         say "  Kept the installed native Rust particle library at $destination."
         if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
       else
-        say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE (and Cargo is not installed for a local build)."
+        if [ "$has_cargo" -eq 1 ]; then
+          say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE, and the local Cargo build failed."
+        else
+          say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE (and Cargo is not installed for a local fallback)."
+        fi
         say "  WARNING: Rook will fall back to OpenGL/WebKit until native particles are installed. Re-run the installer once online or run relay.py verify --only particles."
       fi
       return

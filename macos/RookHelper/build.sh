@@ -26,13 +26,17 @@ else
   if [ ! -f "$lib" ] || [ ! -r "$lib" ]; then
     manifest="$here/../../scripts/particles/Cargo.toml"
     if [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$PATH:$HOME/.cargo/bin"; fi
-    if [ -f "$manifest" ] && command -v cargo >/dev/null 2>&1 &&
-        cargo rustc --manifest-path "$manifest" --lib --locked --release -j 4 --crate-type staticlib; then
-      target=$(cargo metadata --manifest-path "$manifest" --locked --format-version 1 --no-deps |
-        python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-      lib="$target/release/librook_particles.a"
+    if [ -f "$manifest" ] && command -v cargo >/dev/null 2>&1; then
+      if cargo rustc --manifest-path "$manifest" --lib --locked --release -j 4 --crate-type staticlib; then
+        target=$(cargo metadata --manifest-path "$manifest" --locked --format-version 1 --no-deps |
+          python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+        lib="$target/release/librook_particles.a"
+      else
+        echo "WARNING: Native Rust particle library is unavailable (no prebuilt library at $lib and local Cargo build failed). Rook will use the WebKit fallback." >&2
+        lib=
+      fi
     else
-      echo "WARNING: Native Rust particle library is unavailable (no prebuilt library at $lib and Cargo not installed). Rook will use the WebKit fallback." >&2
+      echo "WARNING: Native Rust particle library is unavailable (no prebuilt library at $lib and Cargo is not installed). Rook will use the WebKit fallback." >&2
       lib=
     fi
   fi

@@ -127,9 +127,12 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-d
   [[ "$out" == *"rook-particles-main-$target.tar.gz"* && "$out" == *"ABI 2"* ]]
 done
 
-# Verify dry-run shows native-main prebuilt fetch.
+# Verify dry-run shows native-main prebuilt fetch, and invalid ROOK_PARTICLES_RELEASE dies cleanly.
 out="$(dry_run --use-existing-env)"
 [[ "$out" == *"aarch64-apple-darwin"* && "$out" == *"native-main"* ]]
+rc=0
+out="$(ROOK_PARTICLES_RELEASE=bad dry_run --use-existing-env 2>&1)" || rc=$?
+[[ "$rc" -ne 0 && "$out" == *"Invalid ROOK_PARTICLES_RELEASE"* && "$out" != *"command not found"* ]]
 
 # Verify prebuilt native-main download, SHA-256 check, and tamper rejection without Cargo or rustup.
 rm -f "$model"
