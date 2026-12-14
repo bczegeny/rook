@@ -244,6 +244,7 @@ run turn-end "$PY" desktop/turn_end.py --check
 run start-limit "$SYS_PY" desktop/start_limit.py --check
 run recall "$SYS_PY" desktop/recall.py --check
 run overlay-viewer "$SYS_PY" desktop/overlay.py --check-viewer
+run phone-forms "$SYS_PY" phone/forms.py --check
 run_pure journal "$SYS_PY" desktop/journal.py
 run codex-harness "$SYS_PY" desktop/codex_harness.py --check
 run work "$SYS_PY" desktop/work.py
