@@ -155,6 +155,13 @@ impl EngineHandle {
             "loop_scale" => g.loop_scale = value.number().or(cmd[key].number())?.clamp(0.1, 2.),
             "form_y" => g.form_y = value.number().or(cmd[key].number())?,
             "orbit_y" => g.time.orbit.y = value.number().or(cmd[key].number())?,
+            "carry" => {
+                let (x, y) = (cmd["x"].number()?, cmd["y"].number()?);
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                g.carry(x, y)
+            }
             "offset_y" => self.offset = value.number().or(cmd[key].number())?,
             "viewport" => {
                 self.wide = match name()? {

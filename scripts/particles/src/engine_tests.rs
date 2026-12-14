@@ -687,3 +687,71 @@ fn diagram_label_layout() {
     assert_eq!(labels[0]["lit"].flag(), Some(false));
     assert_eq!(labels[1]["lit"].flag(), Some(true));
 }
+
+#[test]
+fn carried_grains_trail_and_regather() {
+    // Two resting loops on the same clock. One window glides 400 px right and 120 px up in 0.8 s, as a drag-back does.
+    let mut still = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut moved = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut pixels = vec![0; 448 * 320 * 4];
+    let mut frame =
+        |h: &mut EngineHandle| assert!(h.pixels(DT, 448, 320, 1., 224., 160., &mut pixels));
+    let grains = |h: &EngineHandle| {
+        let data = read(&h.gpu, &h.gpu.rows);
+        bytemuck::cast_slice::<_, [f32; 12]>(&data)[..640]
+            .iter()
+            .map(|p| [p[0], p[1]])
+            .collect::<Vec<_>>()
+    };
+    // How far each carried grain stands from its twin in the still window, in the window's own frame.
+    let apart = |a: &EngineHandle, b: &EngineHandle| {
+        grains(a)
+            .iter()
+            .zip(grains(b))
+            .map(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]))
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..30 {
+        frame(&mut still);
+        frame(&mut moved);
+    }
+    let (mut at, mut widest) = ((0_f32, 0_f32), 0_f32);
+    for tick in 1..=48 {
+        let p = tick as f32 / 48.;
+        let e = p * p * (3. - 2. * p);
+        let to = ((400. * e).round(), (-120. * e).round());
+        let cmd = format!(
+            r#"{{"cmd":"carry","x":{},"y":{}}}"#,
+            to.0 - at.0,
+            to.1 - at.1
+        );
+        moved.command(cmd.as_bytes()).unwrap();
+        at = to;
+        frame(&mut still);
+        frame(&mut moved);
+        if tick == 16 {
+            // Loose and uneven as the window speeds up: no rigid sticker.
+            let d = apart(&moved, &still);
+            let mean = d.iter().sum::<f32>() / 640.;
+            let spread = (d.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 640.).sqrt();
+            println!("carried 16 ticks: {mean:.1} px behind, spread {spread:.1} px");
+            assert!(mean > 12. && spread > 4., "{mean} {spread}");
+        }
+        widest = widest.max(apart(&moved, &still).into_iter().fold(0., f32::max));
+    }
+    assert!(widest <= 80., "{widest}");
+    for _ in 0..24 {
+        frame(&mut still);
+        frame(&mut moved);
+    }
+    // Whole again 0.4 s after the window stops. The stiffer gather spring tracks the turning loop a little closer.
+    let settled = apart(&moved, &still).into_iter().fold(0., f32::max);
+    for _ in 0..36 {
+        frame(&mut still);
+        frame(&mut moved);
+    }
+    // Then the gather fades and the loop is the resting loop again.
+    let rest = apart(&moved, &still).into_iter().fold(0., f32::max);
+    println!("carried: widest {widest:.1} px, {settled:.2} px off at 0.4 s, {rest:.2} px at 1 s");
+    assert!(settled < 2. && rest < 0.5, "{settled} {rest}");
+}

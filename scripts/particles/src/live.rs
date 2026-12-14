@@ -64,7 +64,7 @@ impl Live {
             compilation_options: Default::default(),
             cache: None,
         });
-        let uniforms = buffer(&device, 176, BufferUsages::UNIFORM);
+        let uniforms = buffer(&device, 192, BufferUsages::UNIFORM);
         let params = buffer(&device, 80, BufferUsages::UNIFORM);
         let storage = BufferUsages::STORAGE;
         let springs = buffer(&device, 16384 * 48, storage);

@@ -5839,6 +5839,8 @@ class Scene:
         # The companion stage (see CompanionStage): an acceleration every grain feels while the stage carries the presence, so it
         # travels as a body that trails a little; and the room a diagram lays out in there, or None for WIDTH_MAX.
         self.push = (0.0, 0.0)
+        # How far Rook's window has moved since the Rust engine last drew, so its grains keep their place on screen.
+        self.window_moved = (0.0, 0.0)
         self.diagram_room = None
         self.companion_home = None  # The panel scene's presence: its centre from the scene's own centre, and its size.
         self.activity_detail = ""  # What the running tool works on, a file name or a command, from rook.py.
@@ -11684,7 +11686,7 @@ class _ParticleEngine:
         self.level_at = -math.inf
         self.layout_bytes = None
         self.origin, self.update_input = (0, 0), False
-        self.anchor = self.glide = self.wide = 0.0
+        self.anchor = self.glide = self.wide = self.carry = 0.0
         self.handle = None  # A viewer or flipbook alone never starts Vulkan.
 
     def close(self):
@@ -11794,6 +11796,8 @@ class _ParticleEngine:
             return 0, 0, width, height
         if orbit:
             w, h, y = 768, 360, cy + scene.flights_y_offset()
+        elif self.carry:  # Grains trail up to 70 px from the form as the window glides (see carried in motion.wgsl).
+            w, h, y = 448, 256, (cy + scene.rest_y_offset() if at_rest else cy)
         elif self.glide or not at_rest or self.layout.get("active"):
             w, h, y = 256, 208, (cy + scene.rest_y_offset() if at_rest else cy)
         else:
@@ -11834,6 +11838,12 @@ class _ParticleEngine:
         self.glide = 1.2 if anchor != self.anchor else max(0.0, self.glide - dt)
         self.anchor = anchor
         self.wide = 1.2 if scene.dispatch or scene.state == "frame" else max(0.0, self.wide - dt)
+        if scene.window_moved != (0.0, 0.0):
+            self.command("carry", x=scene.window_moved[0], y=scene.window_moved[1])
+            scene.window_moved = (0.0, 0.0)
+            self.carry = 1.2
+        else:
+            self.carry = max(0.0, self.carry - dt)
         x, y, visible, height = self._crop(scene, width, height, centre, scale, at_rest)
         self.origin = x, y
         # Pad only the readback when the window itself is narrower than an aligned crop.
@@ -16666,6 +16676,9 @@ class Overlay(Gtk.Application):
         start, end, t0, seconds = self.flight
         (x, y), done = _return_glide_at(start, end, t0, now, seconds)
         if (x, y) != (self.left, self.top):
+            if self.scene.engine:  # The Rust grains trail and swirl behind, then gather into the form.
+                mx, my = self.scene.window_moved
+                self.scene.window_moved = (mx + x - self.left, my + y - self.top)
             self._move_window(x, y)
         if done:
             self.flight = None
@@ -20583,7 +20596,13 @@ def _check_rust_engine():
         rows = [sum(alpha[i:i + texture.get_width()]) for i in range(0, len(alpha), stride)]
         return engine.origin[1] + sum(y * a for y, a in enumerate(rows)) / sum(rows)
 
-    def frames(count, track=None):
+    def across(texture):
+        stride = (texture.get_width() + 63) // 64 * 64
+        alpha = engine.pixels.raw[3::4]
+        cols = [sum(alpha[x::stride]) for x in range(stride)]
+        return engine.origin[0] + sum(x * a for x, a in enumerate(cols)) / sum(cols)
+
+    def frames(count, track=None, measure=centroid):
         for _ in range(count):
             start = time.perf_counter()
             scene.step(scene.last + 1 / 60, engine=gl.engine)
@@ -20594,7 +20613,7 @@ def _check_rust_engine():
                 assert texture.get_width() == WIDTH
             assert len(engine.pixels) == ((texture.get_width() + 63) // 64 * 256) * texture.get_height()
             if track is not None:
-                track.append(centroid(texture))
+                track.append(measure(texture))
         pixels = engine.pixels.raw
         assert any(pixels[3::4])
         assert all(max(b, g, r) <= a for b, g, r, a in struct.iter_unpack("4B", pixels) if b or g or r)
@@ -20623,6 +20642,16 @@ def _check_rust_engine():
             assert round(centroid(tall)) == round(rest[-1]) and delta < 0.05, delta
             engine.glide = 0.0
             assert scene.form == "loop"
+            # A drag-back moves the window 120 px right. The grains keep their place on screen in a wider crop, so
+            # they trail left, then gather back into the loop.
+            xs = []
+            frames(1, xs, across)
+            scene.window_moved = (120.0, 0.0)
+            frames(1, xs, across)
+            assert len(engine.pixels) == 448 * 256 * 4 and xs[1] < xs[0] - 20, xs
+            frames(80, xs, across)
+            assert len(engine.pixels) == 192 * 128 * 4 and abs(xs[-1] - xs[0]) < 2, xs
+            print(f"Carried loop {xs[0]:.1f} to {xs[1]:.1f}, gathered at {xs[-1]:.1f} px")
             sent.reset_mock()
             with patch.object(engine, "command", forbidden):
                 frames(2)

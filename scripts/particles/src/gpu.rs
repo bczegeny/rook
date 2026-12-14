@@ -24,6 +24,12 @@ pub struct Engine {
     pub(crate) loop_scale: f32,
     pub(crate) form_y: f32,
     last_rest_y: f32,
+    // The host window's motion that the grains have not felt yet, in logical px (see the carry command).
+    pub(crate) carry: [f32; 2],
+    // Smoothed and peak carry speed, and ticks since the window last moved.
+    drift: f32,
+    peak: f32,
+    still: u32,
     throws: Vec<(usize, u64)>,
     uniforms: Buffer,
     bodies: Buffer,
@@ -132,7 +138,7 @@ impl Engine {
             cast_slice(&initial),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let uniforms = storage(&[0; 176], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let uniforms = storage(&[0; 192], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let bodies = storage(
             &[0; (orbit::THROWS + SENDS) * 48],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -266,6 +272,10 @@ impl Engine {
             loop_scale: 1.,
             form_y: 0.,
             last_rest_y: 0.,
+            carry: [0.; 2],
+            drift: 0.,
+            peak: 0.,
+            still: u32::MAX,
             throws: Vec::new(),
             uniforms,
             bodies,
@@ -349,6 +359,13 @@ impl Engine {
                 }
             }
             "send" => self.send(planet),
+            "carry" => {
+                if let Some((x, y)) = value.split_once(' ') {
+                    if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>()) {
+                        self.carry(x, y)
+                    }
+                }
+            }
             "bang" | "return" => self.planet_event(key, planet),
             "diagram" => {
                 let diagram = if value.is_empty() {
@@ -447,6 +464,42 @@ impl Engine {
     ) {
         self.render(Some(out), scale, steps, timing, None, None)
     }
+    /// The host window moved by (x, y) logical px. The grains keep their place on screen and catch up.
+    pub(crate) fn carry(&mut self, x: f32, y: f32) {
+        self.carry[0] += x;
+        self.carry[1] += y;
+        self.still = 0;
+    }
+
+    /// The carry uniform for this tick: the shift the grains feel as the window moves, then their swirl and their
+    /// gather. Gather rises as the window slows, holds 0.4 s once it stops so the form settles, then fades out.
+    fn carry_step(&mut self, steps: u32, drawn: bool) -> [f32; 4] {
+        if steps == 0 || self.still == u32::MAX {
+            return [0.; 4];
+        }
+        // The shift needs this frame's drawn area, so a missed tick leaves it for the drawn one.
+        let shift = if drawn {
+            std::mem::take(&mut self.carry)
+        } else {
+            [0.; 2]
+        };
+        let speed = shift[0].hypot(shift[1]) / crate::DT;
+        self.drift += (speed - self.drift) * 0.3;
+        self.peak = self.peak.max(self.drift);
+        self.still = if speed > 0. { 0 } else { self.still + 1 };
+        let gather = if self.still < 24 {
+            1. - self.drift / self.peak.max(1.)
+        } else {
+            1. - (self.still - 24) as f32 / 18.
+        };
+        if self.still >= 24 && gather <= 0. {
+            (self.drift, self.peak, self.still) = (0., 0., u32::MAX);
+            return [0.; 4];
+        }
+        let swirl = (self.drift / 900.).min(1.) * (1. - gather);
+        [-shift[0], -shift[1], swirl, gather.max(0.)]
+    }
+
     pub(crate) fn render(
         &mut self,
         out: Option<&TextureView>,
@@ -467,10 +520,11 @@ impl Engine {
             self.presence.update(&self.time);
             self.presence.form_y = self.form_y;
         }
+        let carry = self.carry_step(steps, out.is_some());
         self.time.orbit.streams(self.time.closing);
         let show_diagram = self.presence.name == "render";
         let busy = self.time.open() > 0. && !show_diagram;
-        let wide = busy || self.presence.wide();
+        let wide = busy || self.presence.wide() || self.still != u32::MAX;
         let active = self.presence.active();
         let align = |n: f32| ((n * scale).ceil() as u32).next_multiple_of(4);
         let (width, height, cy) = if wide {
@@ -597,6 +651,7 @@ impl Engine {
                 },
             ],
             [self.rest_y, self.loop_scale, p.form_y, self.time.orbit.y],
+            carry,
         ];
         self.last_rest_y = self.rest_y;
         self.queue
