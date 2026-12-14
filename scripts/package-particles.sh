@@ -122,6 +122,11 @@ case "$lib" in
             echo "The library lacks ${sym#_}." >&2; exit 1; }
         done
         if command -v codesign >/dev/null 2>&1; then
+          # Apple ld auto-enables ad-hoc signing for arm64 only; x86_64 dylibs need explicit ad-hoc signing.
+          if [ "$target" = x86_64-apple-darwin ]; then
+            codesign --force --sign - "$stage/$lib" || {
+              echo "Could not ad-hoc sign x86_64 dylib." >&2; exit 1; }
+          fi
           codesign --verify --strict "$stage/$lib" || {
             echo "The dylib failed codesign verification." >&2; exit 1; }
         fi ;;

@@ -1819,8 +1819,8 @@ if mode == "prebuilt":
 print(json.dumps(meta))
 PY
   manifest_record_entry "$destination" file particles "$DL_TMP/particle-meta.json"
-  manifest_set_particles_mode "$effective_mode"
   copy_file_atomic "$DL_TMP/$lib" "$destination"
+  manifest_set_particles_mode "$effective_mode"
   if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
   say "  OK: Native Rust particle library at $destination ($staged_source)."
 }

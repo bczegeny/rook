@@ -359,6 +359,7 @@ import shutil
 import signal
 import socket
 import stat
+import tempfile
 import subprocess
 import sys
 import time
@@ -3954,6 +3955,8 @@ def update_command(argv):
         argv = rest
     if len(argv) > 1 or argv[:1] and argv[0].startswith("-"):
         sys.exit("Usage: relay.py update [--check | [--build-particles | --prebuilt-particles] [TAG | COMMIT]]")
+    if desk.IS_WINDOWS and particle_flag:
+        sys.exit(f"{particle_flag} is only supported on Linux and macOS.")
     if os.environ.get("ROOK_AGENT") and not install:
         sys.exit("Rook updates itself only with relay.py update --install, when its owner asks.")
     try:
@@ -4081,16 +4084,35 @@ def update_command(argv):
         what = "The " + (", ".join(labels[:-1]) + " and " + labels[-1] if len(labels) > 1 else labels[0])
         print(f"{what} changed, so the installer runs again." + (" It rebuilds Rook.app." if rebuild_app else ""),
               flush=True)
-        # Back up installed native particle artifacts + manifest so a failed build/fetch rolls back cleanly.
+        # Back up installed native particle artifacts + particle manifest state so a failed build/fetch rolls back cleanly
+        # without leaving unowned orphans or clobbering unrelated manifest entries written before failure.
         native_dir = desk.data_dir() / "rook/native"
         manifest_file = desk.data_dir() / "rook/install-manifest.json"
-        backups = {}
-        for path in [manifest_file, *(native_dir.glob("librook_particles*") if native_dir.is_dir() else [])]:
-            if path.is_file() and not path.is_symlink():
-                try:
-                    backups[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
-                except OSError:
-                    pass
+        prior_libs = {}
+        if native_dir.is_dir():
+            for path in native_dir.glob("librook_particles*"):
+                if path.is_file() and not path.is_symlink():
+                    try:
+                        prior_libs[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+                    except OSError:
+                        pass
+        prior_manifest_raw = None
+        prior_manifest_mode = 0o600
+        prior_particles_mode = None
+        prior_particle_entries = []
+        if manifest_file.is_file() and not manifest_file.is_symlink():
+            try:
+                prior_manifest_raw = manifest_file.read_bytes()
+                prior_manifest_mode = stat.S_IMODE(manifest_file.stat().st_mode)
+                parsed_prior = json.loads(prior_manifest_raw.decode("utf-8-sig"))
+                if isinstance(parsed_prior, dict):
+                    prior_particles_mode = parsed_prior.get("particles_mode")
+                    prior_particle_entries = [
+                        item for item in (parsed_prior.get("entries") or [])
+                        if isinstance(item, dict) and item.get("role") == "particles"
+                    ]
+            except (OSError, ValueError):
+                pass
         # No model downloads, and no unit changes beyond Rook.app: an update only brings Rook's own parts up to date.
         # Ensure ~/.cargo/bin is on PATH so persisted local-build updates work even under launchd's stripped PATH.
         installer_env = dict(os.environ)
@@ -4104,20 +4126,49 @@ def update_command(argv):
             cmd.append(particle_flag)
         done = subprocess.run(cmd, env=installer_env, stdin=subprocess.DEVNULL)
         if done.returncode:
-            if new != old:
-                git("checkout", "-q", "--detach", old)
-            for path, (data, mode) in backups.items():
-                tmp = path.with_name(f".{path.name}.rollback.{os.getpid()}")
+            def atomic_restore(dest_path, payload, mode):
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.rollback-", dir=dest_path.parent)
+                tmp = Path(tmp_name)
                 try:
-                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-                    try:
-                        os.fchmod(fd, mode)
-                        os.write(fd, data)
-                    finally:
-                        os.close(fd)
-                    os.replace(tmp, path)
+                    with os.fdopen(fd, "wb") as out:
+                        os.fchmod(out.fileno(), mode)
+                        out.write(payload)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.replace(tmp, dest_path)
                 except OSError:
                     tmp.unlink(missing_ok=True)
+
+            if new != old:
+                git("checkout", "-q", "--detach", old)
+            # Remove any newly staged librook_particles* files not present before the run so no unowned orphan remains.
+            if native_dir.is_dir():
+                for path in native_dir.glob("librook_particles*"):
+                    if path not in prior_libs and path.is_file() and not path.is_symlink():
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+            for path, (data, mode) in prior_libs.items():
+                atomic_restore(path, data, mode)
+            if prior_manifest_raw is not None:
+                restored_payload = prior_manifest_raw
+                try:
+                    current_manifest = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+                    if isinstance(current_manifest, dict) and isinstance(current_manifest.get("entries"), list):
+                        kept_entries = [
+                            item for item in current_manifest["entries"]
+                            if not (isinstance(item, dict) and item.get("role") == "particles")
+                        ]
+                        current_manifest["entries"] = kept_entries + prior_particle_entries
+                        if prior_particles_mode in ("prebuilt", "local"):
+                            current_manifest["particles_mode"] = prior_particles_mode
+                        else:
+                            current_manifest.pop("particles_mode", None)
+                        restored_payload = (json.dumps(current_manifest, indent=2) + "\n").encode("utf-8")
+                except (OSError, ValueError):
+                    pass
+                atomic_restore(manifest_file, restored_payload, prior_manifest_mode)
             back_msg = f", so Rook moved back to {old[:7]}" if new != old else ", so Rook kept the previous native particles"
             sys.exit(f"The installer failed{back_msg}. Fix the problem above and run this again.")
     if not install:

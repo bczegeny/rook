@@ -3807,7 +3807,42 @@ exit 1
             logged = inst_log.read_text().splitlines()
             assert "--build-particles" in logged[0] and str(Path.home() / ".cargo/bin") in logged[1].split(os.pathsep), logged
             assert orig_lib.read_bytes() == b"original-native-lib"
-            assert manifest_path.read_bytes() == orig_manifest
+            assert json.loads(manifest_path.read_text()) == json.loads(orig_manifest.decode())
+            assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+            # No prior particle library on disk: installer writes a new library + another entry then fails.
+            # Rollback must unlink the orphan library and revert particle fields while keeping non-particle entries.
+            orig_lib.unlink()
+            new_lib = native_dir / "librook_particles.a"
+            inst.write_text(f"""#!/bin/sh
+printf 'new-orphan-lib' > "{new_lib}"
+python3 -c 'import json, pathlib
+p = pathlib.Path("{manifest_path}")
+d = json.loads(p.read_text())
+d["particles_mode"] = "local"
+d["entries"].append({{"path": "{new_lib}", "role": "particles", "created": True}})
+d["entries"].append({{"path": "{rook_data / "venv"}", "role": "rook_venv", "created": True}})
+p.write_text(json.dumps(d))'
+exit 1
+""")
+            try:
+                globals()["ROOT"] = repo
+                os.environ["XDG_DATA_HOME"] = str(data_root)
+                try:
+                    update_command(["--build-particles"])
+                    raise AssertionError("failed installer must exit")
+                except SystemExit as exc:
+                    assert "kept the previous native particles" in str(exc), exc
+            finally:
+                globals()["ROOT"] = old_root
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+            assert not new_lib.exists(), "orphan native library was not removed on rollback"
+            rolled = json.loads(manifest_path.read_text())
+            assert rolled["particles_mode"] == "prebuilt"
+            assert not any(e.get("role") == "particles" for e in rolled["entries"])
+            assert any(e.get("role") == "rook_venv" for e in rolled["entries"])
             assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
     print("Relay deploy: all checks passed.")
 
