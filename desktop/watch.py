@@ -278,7 +278,9 @@ def delegation(name, tool_input, result, failed):
         machine = machine_for(tool_input.get("environmentId"))
         if not isinstance(data, dict) or not data.get("threadId") or not machine:
             return None
-        return data["threadId"], machine, tool_input.get("title"), ordinal(data.get("runId")), data.get("delivery")
+        raw_title = None if (name == "mcp__t3__t3_thread_launch" and tool_input.get("generateTitle")) else tool_input.get("title")
+        title = None if t3_state.is_placeholder_title(raw_title) else raw_title
+        return data["threadId"], machine, title, ordinal(data.get("runId")), data.get("delivery")
     if name == "Bash":
         words = t3_thread_command(tool_input.get("command") or "")
         if words and words[0] == "send" and len(words) > 1 and re.fullmatch(THREAD_ID, words[1]):
@@ -1130,7 +1132,13 @@ class Watcher:
             return
         entry["failed_since"] = None
         thread = detail.get("thread") or {}
-        entry["title"] = thread.get("title") or entry.get("title")
+        live_title = t3_state.clean(thread.get("title"))
+        if live_title and not t3_state.is_placeholder_title(live_title):
+            if live_title != entry.get("title"):
+                entry["title"] = live_title
+                self.keep_work(work.thread_title, entry["machine"], entry["thread"], live_title)
+        elif not entry.get("title") and live_title:
+            entry["title"] = live_title
         # A delegated child's news goes to its parent's work entry, and its report names the parent.
         parent = parent_of(thread, entry["machine"])
         state, run = classify(thread), thread.get("latestRunId")
@@ -1772,9 +1780,10 @@ def note_tool(roster, name, tool_input, result, failed):
     if tool == "t3_thread_launch":
         scope = data.get("projectId") or tool_input.get("projectId") or ""
         name = roster.project_name(machine, scope)
+        raw_title = data.get("title") or ("" if tool_input.get("generateTitle") else tool_input.get("title")) or ""
         roster.put({"machine": machine, "id": thread, "project": table_project(machine, scope) if name == scope else name,
                     "scope": scope,
-                    "title": data.get("title") or tool_input.get("title") or "", "settled": False, "snoozed": False,
+                    "title": "" if t3_state.is_placeholder_title(raw_title) else raw_title, "settled": False, "snoozed": False,
                     "status": "running" if tool_input.get("message") else "idle"})
     elif tool == "t3_thread_send":
         roster.change("t3", machine, thread, status="running")

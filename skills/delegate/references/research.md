@@ -12,7 +12,7 @@ Research goes through T3, like all other agent work. Each run is a new thread in
 ## Starting a run
 
 1. **Tidy up first.** Call `t3_thread_list` with the research project's `environmentId` and `projectId`, `settled: false`, `includeSubagents: false`, and `limit: 10`. Settle each finished one with `t3_thread_organize`, `action: "settle"`, its `threadId`, and the `environmentId`. Leave a thread that is running or waits for ⟦owner⟧.
-2. **Launch a new thread** with `t3_thread_launch` in the research project: its `projectId` and `environmentId`, and the machine's `runtimeMode` when the workspace skill gives one. Give it a title of three to six words that names the question, a new `clientRequestId`, and the `modelSelection` that `relay.py work add --role research` prints, as models.md says. Any provider can run research. A request with several parts still goes whole to one thread. That thread decides by itself whether to use subagents.
+2. **Launch a new thread** with `t3_thread_launch` in the research project: its `projectId` and `environmentId`, and the machine's `runtimeMode` when the workspace skill gives one. Pass `title: "New thread"`, `generateTitle: true` (so T3 names the thread and planet automatically), a new `clientRequestId`, and the `modelSelection` from the injected Live T3 model table (or `relay.py work add --role research` as fallback). Any provider can run research. A request with several parts still goes whole to one thread. That thread decides by itself whether to use subagents.
 3. **Tell ⟦owner⟧** in one short sentence that research is under way, such as "I've got a research thread on the server looking into that." Do not say aloud that it steered or started a turn.
 
 ## The research brief

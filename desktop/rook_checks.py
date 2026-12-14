@@ -3910,6 +3910,27 @@ def check_agent():
                     assert far()["state"] == "landed" and not c.launched, (far(), c.launched)
                     c.roster.flights.clear()
                     c.roster.flights_begun.clear()
+                    # Launch with generateTitle=True spawns an unnamed planet (preserving model/agent/machine), stays
+                    # unnamed while T3 holds "New thread", then adopts T3's generated title live and syncs roster.
+                    c.fan = {"turn": 1, "new": False, "rows": [{"id": "k-gen", "name": "rook", "outcome": "pending",
+                                                                "machine": local_m, "model": "claude-opus-5-5",
+                                                                "agent": "claudeAgent", "launch": True, "unnamed": True}]}
+                    c.roster.put({"machine": local_m, "id": "t-gen", "project": "rook", "scope": "p-rook",
+                                  "title": "", "status": "running", "settled": False, "snoozed": False})
+                    c.fan_flight("k-gen", f"{local_m}/t-gen")
+                    await asyncio.sleep(0.06)
+                    gen_f = next(f for f in [m["flights"] for m in heard if "flights" in m][-1] if f["id"] == f"{local_m}/t-gen")
+                    assert (gen_f["name"], gen_f["model"], gen_f["agent"]) == ("", "claude-opus-5-5", "claudeAgent"), gen_f
+                    feed["now"] = [live, {**live, "thread": "t-gen", "title": "New thread"}]
+                    await asyncio.sleep(0.06)
+                    gen_f2 = next(f for f in [m["flights"] for m in heard if "flights" in m][-1] if f["id"] == f"{local_m}/t-gen")
+                    assert gen_f2["name"] == "", gen_f2
+                    feed["now"] = [live, {**live, "thread": "t-gen", "title": "Auto-name Orrery Planets"}]
+                    await asyncio.sleep(0.06)
+                    gen_f3 = next(f for f in [m["flights"] for m in heard if "flights" in m][-1] if f["id"] == f"{local_m}/t-gen")
+                    assert gen_f3["name"] == "Auto-name Orrery Planets", gen_f3
+                    assert c.roster.title(local_m, "t-gen") == "Auto-name Orrery Planets"
+                    feed["now"] = [live]
                     del c.show
                     # The setting, on send_font's path: the overlay hears it, and off stops the reads.
                     settings_file = relay.settings.CONFIG

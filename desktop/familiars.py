@@ -1742,7 +1742,7 @@ class Familiars:
             b.entry = self._hit(x, y)
         if b.asking_at is not None and b.answered_at is None:
             b.answered_at = at
-        self.land(tid, b.name, b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has thinned.
+        self.land(tid, b.name or b.model or "New thread", b.finish_at + UNWIND + FLIGHT)  # Its line arrives once it has thinned.
 
     # Layout. --------------------------------------------------------------------------------------------------------
     def _nearest_seat(self, origin):
@@ -2520,7 +2520,7 @@ class Familiars:
         if not self.stage.names:
             return out
         for b in self.bodies.values():
-            if b.last is None:
+            if b.last is None or not b.name:
                 continue
             x, y, z, size, _ = b.last
             # A body born from a send strand takes over its name: the name rides under the body from the first frame,

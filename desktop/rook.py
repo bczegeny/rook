@@ -969,11 +969,14 @@ def flight_list(before, t3, herdr_rows, herdr_known, names, here, now):
     flights = {}
     for machine, found in t3.items():
         for row in found or ():
-            fid, name = flight_id(machine, row["thread"]), row["title"] or "A thread"
+            raw_title = t3_state.clean(row.get("title"))
+            name = "" if t3_state.is_placeholder_title(raw_title) else raw_title
+            fid = flight_id(machine, row["thread"])
+            work_doing = t3_state.clean(names.get((machine, row["thread"])))
             flights[fid] = {"id": fid, "name": name, "agent": row["provider"], "model": row["model"],
                             "machine": machine, "state": "asking" if row["questions"] or row["approvals"] else "working",
                             "since": seconds(row["started"]), "finished": None,
-                            "doing": t3_state.clean(names.get((machine, row["thread"]))) or name,
+                            "doing": work_doing or name,
                             "children": [{"id": child["id"], "name": child["title"] or "A subagent",
                                           "agent": child["provider"], "model": child["model"], "state": "working",
                                           "since": seconds(child["started"]),
@@ -11815,9 +11818,15 @@ class Companion:
         build = bool(thread) and thread in relay.active_build_threads().values()
         message = str(args.get("message") or "")
 
+        launch_title = None
+        if tool == "t3_thread_launch" and not args.get("generateTitle"):
+            raw_t = args.get("title")
+            if raw_t and not t3_state.is_placeholder_title(raw_t):
+                launch_title = raw_t
+
         def step(data, now):
-            found.append(work.for_send(data, tool, machine, thread, args.get("title") if tool == "t3_thread_launch"
-                                       else None, message, key, "rook", now, "rook" if build else project))
+            found.append(work.for_send(data, tool, machine, thread, launch_title,
+                                       message, key, "rook", now, "rook" if build else project))
             resumed = (tool == "t3_thread_send" and thread
                        and work.with_commit(data, machine, thread, found[-1] and found[-1]["id"]))
             found.append(dict(resumed) if resumed else None)
@@ -11939,15 +11948,24 @@ class Companion:
         thread = args.get("threadId")
         watched = getattr(getattr(self, "watcher", None), "entries", {})
         roster = getattr(self, "roster", None)
-        name = (args.get("title") if tool == "t3_thread_launch" else None) or session._build_names().get(thread) or (
-            roster and roster.title(watch.machine_for(args.get("environmentId")), thread)) or next(
+        machine = watch.machine_for(args.get("environmentId"))
+        proj_id = args.get("projectId") if isinstance(args.get("projectId"), str) else ""
+        proj_name = (roster.project_name(machine, proj_id) if roster and proj_id and machine else proj_id) or ""
+        auto_title = tool == "t3_thread_launch" and (
+            bool(args.get("generateTitle")) or t3_state.is_placeholder_title(args.get("title")))
+        explicit_title = args.get("title") if tool == "t3_thread_launch" and not auto_title else None
+        model_id = (args.get("modelSelection") or {}).get("model") if isinstance(args.get("modelSelection"), dict) else None
+        name = explicit_title or session._build_names().get(thread) or (
+            roster and roster.title(machine, thread)) or next(
             (entry.get("title") for entry in watched.values() if entry.get("thread") == thread and entry.get("title")),
-            None) or "A thread"
+            None) or (proj_name or model_id or "New thread" if auto_title else "A thread")
         # Only a launch starts a thread, so only a launch gets the big bang, whether or not its thread is known.
         row = {"id": key, "name": " ".join(str(name).split())[:200], "outcome": "pending",
-               "machine": watch.machine_for(args.get("environmentId")), "launch": tool == "t3_thread_launch"}
-        if isinstance(args.get("projectId"), str):
-            row["project"] = args["projectId"][:60]
+               "machine": machine, "launch": tool == "t3_thread_launch"}
+        if auto_title:
+            row["unnamed"] = True
+        if proj_name:
+            row["project"] = proj_name[:60]
         if tool == "t3_thread_launch" and isinstance(args.get("modelSelection"), dict):  # Its planet's kind (fan_flight).
             row["agent"], row["model"] = args["modelSelection"].get("instanceId"), args["modelSelection"].get("model")
         if isinstance(thread, str) and thread and row["machine"]:
@@ -12027,13 +12045,27 @@ class Companion:
 
     async def keep_remote_flights(self):
         """Poll remote T3 state separately so SSH never delays this machine's planets."""
+        self.remote_flights_wake = asyncio.Event()
         while True:
             if self.flights_view == "off" or self.flights_surface() is None:
                 await asyncio.sleep(FLIGHT_SECONDS)
                 continue
             due = time.monotonic() + watch.REMOTE_FLIGHT_SECONDS
             await watch.refresh_remote_flights(self.roster, self.log)
-            await asyncio.sleep(max(1.0, due - time.monotonic()))
+            if wake := getattr(self, "flights_wake", None):
+                wake.set()
+            here = watch.local_machine()
+            unnamed_remote = any(
+                not (f.get("name") or "").strip() and f.get("machine") != here and f.get("state") in ("working", "asking")
+                for f in (self.flights_sent or ())
+            ) or any(
+                not (f.get("name") or "").strip() and f.get("machine") != here
+                for _, f in (self.launched or {}).values()
+            )
+            wait_s = 3.0 if unnamed_remote else max(1.0, due - time.monotonic())
+            self.remote_flights_wake.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.remote_flights_wake.wait(), wait_s)
 
     async def keep_flights(self):
         """Keep the overlay's flights list: each FLIGHT_SECONDS one read on a worker thread, never on the event loop,
@@ -12055,6 +12087,14 @@ class Companion:
                 t3 = {machine: data if begun - at < 3 * watch.REMOTE_FLIGHT_SECONDS else None
                       for machine, (at, data) in self.roster.flights.items()}
                 t3[here] = found
+                # Sync T3's auto-generated titles into the roster directory as soon as T3 writes them.
+                for mname, rows_t3 in t3.items():
+                    for r_t3 in rows_t3 or ():
+                        live_title = t3_state.clean(r_t3.get("title"))
+                        if live_title and not t3_state.is_placeholder_title(live_title):
+                            rrow = self.roster.rows.get(("t3", mname, r_t3["thread"]))
+                            if rrow and rrow.get("title") != live_title:
+                                self.roster.change("t3", mname, r_t3["thread"], title=live_title)
                 # Herdr rows only from a machine whose Herdr answered lately, or that Rook's own send just touched:
                 # rows saved before this start, or kept while Herdr does not answer, may be long out of date.
                 known = {machine for machine, at in self.roster.herdr_seen.items() if time.monotonic() - at < fresh}
@@ -12084,12 +12124,16 @@ class Companion:
         row = next((row for row in (self.fan or {}).get("rows", ()) if row["id"] == key), None)
         if row and not row.get("flight"):
             row["flight"] = flight
+            planet_name = "" if row.get("unnamed") else row["name"]
+            machine = flight.split("/", 1)[0]
             self.launched = {**(self.launched or {}), flight: (time.monotonic(), {
-                "id": flight, "name": row["name"], "agent": row.get("agent"), "model": row.get("model"),
-                "machine": flight.split("/", 1)[0], "state": "working", "since": int(time.time()), "finished": None,
-                "doing": row["name"], "children": []})}
+                "id": flight, "name": planet_name, "agent": row.get("agent"), "model": row.get("model"),
+                "machine": machine, "state": "working", "since": int(time.time()), "finished": None,
+                "doing": planet_name, "children": []})}
             if wake := getattr(self, "flights_wake", None):  # Its planet now, while the burst can still give it birth.
                 wake.set()
+            if machine != watch.local_machine() and (rwake := getattr(self, "remote_flights_wake", None)):
+                rwake.set()
             if self.flights_surface() is not None:
                 self.show(None, send=[{"id": key, "outcome": row["outcome"], "flight": flight}])
 

@@ -19,6 +19,8 @@ LIVE_RUNS = ("preparing", "starting", "running", "waiting")
 LIVE_CHILDREN = ("pending", "running", "waiting")
 # The send fan's DISPATCH_RAW_CAP in overlay.py: the longest text the overlay lays out. The check holds them equal.
 TEXT_CAP = 200
+# Generic titles T3 uses before its title generator names a thread; planets stay unnamed until a real title arrives.
+PLACEHOLDER_TITLES = frozenset({"", "new thread", "untitled", "untitled thread", "a thread"})
 # The tables and columns read() reads. It checks them before each read.
 NEEDS = {
     "orchestration_v2_projection_runs": {"run_id", "thread_id", "ordinal", "provider", "status", "requested_at",
@@ -38,6 +40,11 @@ def clean(text):
         return ""
     text = text.encode("utf-8", "replace").decode("utf-8")
     return " ".join("".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in text).split())[:TEXT_CAP]
+
+
+def is_placeholder_title(title):
+    """Whether title is empty or a generic placeholder waiting for T3's generated thread title."""
+    return clean(title).lower() in PLACEHOLDER_TITLES
 
 
 def _db():
@@ -281,6 +288,8 @@ def check():
         before = db.stat().st_mtime_ns
         read(db)
         assert db.stat().st_mtime_ns == before  # The read never wrote.
+        assert all(is_placeholder_title(t) for t in ("", "  ", "New thread", "new thread", "Untitled", "A thread"))
+        assert not is_placeholder_title("Auto-name Orrery Planets") and not is_placeholder_title("Tech: rook")
     print(f"t3_state check passed (one read of the scratch file took {took * 1000:.1f} ms)")
 
 

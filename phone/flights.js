@@ -173,7 +173,7 @@ const RookFlights = (() => {
         if (metalContext.mode === "panel" || planets.length === 16) break;
         const moons = b.moons.filter((m) => m.gone === null).slice(0, 6).map(() => 0.21);
         planets.push({ id: b.id, seed: hashId(b.id), size: b.look.size, rhythm: b.look.rhythm,
-                       family: b.hue, moons, name_half: metalContext.measure(b.name, font) / 2,
+                       family: b.hue, moons, name_half: b.name ? metalContext.measure(b.name, font) / 2 : 0,
                        ...(v3() ? { status: fl.known.get(b.id)?.state ?? "working" } : { seat: b.seat }) });
       }
       const fresh = planets.filter((p) => !roster.some((old) => old.id === p.id) || returning.has(p.id));
@@ -193,7 +193,7 @@ const RookFlights = (() => {
         roster = planets;
         RookPresence.sendCommand({ cmd: "roster", planets });
       }
-      RookPresence.setLabels(planets.filter(p => bodies.has(p.id)).map(({ id }) => {
+      RookPresence.setLabels(planets.filter(p => bodies.has(p.id) && bodies.get(p.id).name).map(({ id }) => {
         const b = bodies.get(id);
         return { thread_id: id, text: b.name, font, hue: fl.planetColors ? b.hue : 0 };
       }));
@@ -301,7 +301,7 @@ const RookFlights = (() => {
         if (!b) continue;
         if (p.label_left !== undefined && p.label_right !== undefined && p.label_top !== undefined) {
           const x = (p.label_left + p.label_right) / 2, y = p.label_top, a = p.label_alpha ?? 0;
-          if (!gpuLabels && a > 0 && p.label_right > p.label_left) {
+          if (!gpuLabels && b.name && a > 0 && p.label_right > p.label_left) {
             labels.push({ id: b.id, kind: "name", text: b.name, x, y, a, width: p.label_right - p.label_left,
                           hue: fl.planetColors ? b.hue : 0 });
           }
@@ -543,7 +543,9 @@ const RookFlights = (() => {
             kids.push({ id: cid, agent: text(c.agent, 60), model: text(c.model, 60) });
           }
         }
-        out.push({ id, name: text(f.name) || "A thread", agent: text(f.agent, 60), model: text(f.model, 60),
+        const rawName = text(f.name);
+        const name = /^(new thread|untitled( thread)?|a thread)$/i.test(rawName) ? "" : rawName;
+        out.push({ id, name, agent: text(f.agent, 60), model: text(f.model, 60),
                    since: Number.isFinite(f.since) && f.since > 0 ? now - max(0, wall - f.since) : null,
                    state: f.state, doing: text(f.doing), children: kids });
       }
@@ -1153,7 +1155,7 @@ const RookFlights = (() => {
         if (fl.stage === ORRERY && fl.hovered !== b.id) a *= max(smooth((z + 0.25) / 0.4), fresh * (1 - b.behind));
         if (b.finishAt !== null) a *= 1 - smooth((now - b.finishAt) / 0.6);
         const top = (y + b.low + NAME_GAP) * s;
-        if (a * seen > 0.004) {  // hue tints the name (see presence.css) while planet_colors is on.
+        if (b.name && a * seen > 0.004) {  // hue tints the name (see presence.css) while planet_colors is on.
           labels.push({ id: b.id, kind: "name", text: b.name, x, y: top + loopY, a: a * seen,
                         hue: fl.planetColors ? b.hue : 0 });
         }

@@ -4933,7 +4933,9 @@ def _parse_flights(items):
                              "agent": _clean_dispatch_text(c.get("agent"), 60),
                              "model": _clean_dispatch_text(c.get("model"), 60), "since": _flight_seconds(c.get("since")),
                              "doing": _clean_dispatch_text(c.get("doing"))})
-        out.append({"id": fid, "name": _clean_dispatch_text(f.get("name")) or "A thread",
+        raw_name = _clean_dispatch_text(f.get("name"))
+        name = "" if raw_name.lower() in ("new thread", "untitled", "untitled thread", "a thread") else raw_name
+        out.append({"id": fid, "name": name,
                     "agent": _clean_dispatch_text(f.get("agent"), 60), "model": _clean_dispatch_text(f.get("model"), 60),
                     "machine": _clean_dispatch_text(f.get("machine"), 60), "state": f["state"],
                     "since": _flight_seconds(f.get("since")), "finished": _flight_seconds(f.get("finished")),
@@ -5079,11 +5081,12 @@ class FlightsState:
                 if b is not None and b.finish_at is None:
                     self._finish(fid, now, scene)
                 elif fid not in flock.landed:  # Landed unseen, or again while its body still pours in: its line.
-                    flock.land(fid, f["name"], b.finish_at + familiars.UNWIND + familiars.FLIGHT if b is not None else
+                    landed_name = f["name"] or f["model"] or "New thread"
+                    flock.land(fid, landed_name, b.finish_at + familiars.UNWIND + familiars.FLIGHT if b is not None else
                                now - max(0.0, time.time() - f["finished"]) if f["finished"] else now)
-                elif fid in flock.landed and (flock.landed[fid].name != f["name"] or flock.landed[fid].gone is not None):
+                elif fid in flock.landed and (flock.landed[fid].name != (f["name"] or f["model"] or "New thread") or flock.landed[fid].gone is not None):
                     # Renamed, or back while its line fades: its one line follows, shown.
-                    flock.land(fid, f["name"], flock.landed[fid].at)
+                    flock.land(fid, f["name"] or f["model"] or "New thread", flock.landed[fid].at)
                 continue
             if b is not None and b.finish_at is not None:
                 continue  # Still pouring into the loop: it is born again once it has gone (see step).
@@ -5431,7 +5434,7 @@ class FlightsState:
             b.low, b.half = top - y - familiars.NAME_GAP, (right - left) / 2
             b.shown, b.cut = b.name, right - left if b.half + 0.01 < b.name_half else None
             b.swap = float(b.cut is not None and b.told and b.tid == flock.hovered)
-            if b.name_a > 0.004 and b.half > 0 and flock.stage.names and not b.swap:
+            if b.name and b.name_a > 0.004 and b.half > 0 and flock.stage.names and not b.swap:
                 self.spots.append((_cased(b.name, "name"), left + b.name_half, top, b.name_a, -1.0, "c",
                                    grow * familiars.NAME_SIZE, "name", b.cut, _name_tint(b.family)))
         if self.native_open and self.out == 1 and not scene.flights_hidden and not scene.dispatch:
@@ -11873,7 +11876,8 @@ class _ParticleEngine:
             self.aliases.clear()
             for i, tid in enumerate(ids):
                 b = flock.bodies[tid]
-                b.name_half = fl.width(_cased(b.name, "name"), flock.stage.name_scale * familiars.NAME_SIZE) / 2
+                b.name_half = (fl.width(_cased(b.name, "name"), flock.stage.name_scale * familiars.NAME_SIZE) / 2
+                               if b.name else 0.0)
                 wire_id = tid
                 if v3 and not 0 < len(tid.encode()) <= 800:
                     wire_id = hashlib.sha256(tid.encode()).hexdigest()
@@ -11940,6 +11944,8 @@ class _ParticleEngine:
             grow = stage.name_scale * familiars.NAME_SIZE
             for planet, tid in zip(self.snapshot["threads"], self.ids):
                 body = flock.bodies[tid]
+                if not body.name:
+                    continue
                 wire = str(planet["id"]).encode()
                 theme = id(PALETTE), _name_tint(body.family)
                 wanted[wire] = (wire, _cased(body.name, "name"), theme, round(scale, 2), font, grow)
@@ -14266,8 +14272,9 @@ class Overlay(Gtk.Application):
     def _rail_flight(self, flight, age):
         kids, tid = flight["children"], flight["id"]
         asking = flight["state"] == "asking"
+        title_text = flight["name"] or flight["model"] or flight["agent"] or "New thread"
         doing = flight["doing"]
-        if not doing or doing == flight["name"]:
+        if not doing or doing == title_text or doing == flight["name"]:
             doing = flight["model"] or flight["agent"] or "Working"
         row = Gtk.Box(spacing=10)
         planet = Gtk.DrawingArea(content_width=40, content_height=40)
@@ -14278,7 +14285,7 @@ class Overlay(Gtk.Application):
         name = Gtk.Box(spacing=7)
         name.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["rail-indicator"],
                             tooltip_text="Waiting for you" if asking else "Working"))
-        name.append(Gtk.Label(label=flight["name"], xalign=0, ellipsize=Pango.EllipsizeMode.END,
+        name.append(Gtk.Label(label=title_text, xalign=0, ellipsize=Pango.EllipsizeMode.END,
                               hexpand=True, css_classes=["rail-name"]))
         name.append(Gtk.Label(label=age, css_classes=["rail-meta"]))
         column.append(name)
@@ -14291,7 +14298,7 @@ class Overlay(Gtk.Application):
         if kids and self.rail_width >= 400:
             meta.append(Gtk.Label(label=f"{len(kids)} subagent{'s' if len(kids) > 1 else ''}", css_classes=["rail-meta"]))
         column.append(meta)
-        lines = [flight["name"], " · ".join(dict.fromkeys(filter(None, (
+        lines = [title_text, " · ".join(dict.fromkeys(filter(None, (
             "Waiting for you" if asking else "Working", flight["machine"], flight["model"], doing))))]
         for child in kids:
             lines.append("  " + " · ".join(dict.fromkeys(filter(None, (child["name"] or child["id"], child["doing"])))))
@@ -14307,7 +14314,7 @@ class Overlay(Gtk.Application):
         if url := _rail_thread_url(flight, self._rail_data.get("environments", {})):
             jump = Gtk.Button(label="↗", valign=Gtk.Align.CENTER, tooltip_text="Open thread in T3 Code",
                               css_classes=["rail-small", "rail-jump"])
-            jump.update_property([Gtk.AccessibleProperty.LABEL], [f"Open {flight['name']} in T3 Code"])
+            jump.update_property([Gtk.AccessibleProperty.LABEL], [f"Open {title_text} in T3 Code"])
             jump.connect("clicked", lambda *_: _open_link(url))
             actions.append(jump)
         group.append(actions)

@@ -421,6 +421,17 @@ def thread_sent(data, machine, thread, title, delivery, now, number=None):
                    "watcher", now)
 
 
+def thread_title(data, machine, thread, title, now):
+    """Update the stored T3 title on open entries for (machine, thread) once T3 generates or renames the thread."""
+    if not thread or not isinstance(title, str) or not (clean_title := " ".join(title.split())):
+        return
+    machine = _machine_name(machine)
+    for entry in data["entries"]:
+        if is_open(entry) and entry["machine"] == machine and entry["thread"] == thread and entry.get("title") != clean_title:
+            entry["title"] = clean_title
+            entry["updated"] = now
+
+
 def owner_wait(entry):
     """Whether an open entry waits on the owner in a way a send to its thread answers: the thread's own wait text, a
     decision, a stop, or a question that may have lapsed. A question still open in T3 Code waits for T3 to take its
@@ -1016,6 +1027,11 @@ def check():
         assert e_wait_merged["state"] == "waiting" and not e_wait_merged.get("closed"), e_wait_merged
         assert e_unheard_merged["state"] == "done" and not e_unheard_merged.get("closed"), e_unheard_merged
         assert e_heal["id"] in touched and e_stale["id"] in touched
+        # thread_title updates open entries once T3 generates the thread title without touching closed entries.
+        e_auto = add(rec, {"wish": "auto title task", "project": "rook", "thread": "t-auto", "machine": "oak",
+                           "state": "running"}, "rook", now - 30)
+        thread_title(rec, "oak", "t-auto", "Auto-name Orrery Planets", now)
+        assert e_auto["title"] == "Auto-name Orrery Planets", e_auto
         # thread_gone drops open running/sent entries without stamping closed so promise_item still delivers open promises.
         gone_ids = thread_gone(rec, "oak", "t-active", "404 not found", now)
         assert gone_ids == [e_watched["id"]] and e_watched["state"] == "dropped" and not e_watched.get("closed")
