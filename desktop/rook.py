@@ -9462,7 +9462,7 @@ class Companion:
                         self.log(kind, owner=message.get("owner"), reason=message.get("reason"))
                     if self.quick_key_waiter and not self.quick_key_waiter.done():
                         self.quick_key_waiter.set_result(message)
-                elif kind == "quick_key_refused" and message.get("key") == self.quick_key_armed:
+                elif kind == "quick_key_refused" and self.quick_key_armed and message.get("key") == self.quick_key_armed:
                     self.quick_key_armed = None
                     self.log(kind, owner=message.get("owner"), reason=message.get("reason"))
             case "quick_key":

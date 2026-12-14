@@ -999,6 +999,7 @@ static NSPoint parkPoint(NSPoint point, NSRect area) {
 - (void)stopPeekDrag {
     [self.peekDragTimer invalidate];
     self.peekDragTimer = nil;
+    self.peekDragLastScreen = nil;
     if (self.localMouseUp) [NSEvent removeMonitor:self.localMouseUp];
     if (self.globalMouseUp) [NSEvent removeMonitor:self.globalMouseUp];
     self.localMouseUp = self.globalMouseUp = nil;

@@ -13522,6 +13522,7 @@ class Overlay(Gtk.Application):
         """Give the rail's room back to the tiled windows, hide it, end any preview, and glide Rook home."""
         if not self.rail_open:
             return
+        Overlay._clear_quick_focus(self)
         self._rail_preview("live")
         self._rail_cancel_remap()
         self._rail_chat(False)
@@ -16455,6 +16456,13 @@ class Overlay(Gtk.Application):
                 win.disconnect(handler)
             except (TypeError, ValueError, RuntimeError):
                 pass
+            if win is getattr(self, "rail_win", None):
+                LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.ON_DEMAND)
+            elif win is getattr(self, "answer_win", None) and not getattr(self, "_quick", False):
+                mode = (LayerShell.KeyboardMode.ON_DEMAND
+                        if getattr(self, "answer_open", False) and not (getattr(self, "wow", False) and getattr(self, "in_game", False))
+                        else LayerShell.KeyboardMode.NONE)
+                LayerShell.set_keyboard_mode(win, mode)
 
     def _quick_type(self, action):
         if action == "close" or action == "toggle" and self._quick:
@@ -16473,10 +16481,6 @@ class Overlay(Gtk.Application):
                     if not window.is_active():
                         return
                     Overlay._clear_quick_focus(self)
-                    if (not self._quick and not (self.wow and self.in_game)
-                            and ((window is getattr(self, "rail_win", None) and self.rail_open)
-                                 or (window is self.answer_win and self.answer_open))):
-                        LayerShell.set_keyboard_mode(window, LayerShell.KeyboardMode.ON_DEMAND)
                 handler = win.connect("notify::is-active", entered)
                 self._quick_focus_handler = (win, handler)
                 LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
@@ -16938,7 +16942,6 @@ class Overlay(Gtk.Application):
 
     def _close_answer(self, at_once=False):
         """Close the floating answer or the stage panel and return the keyboard."""
-        Overlay._clear_quick_focus(self)
         quick = getattr(self, "_quick", False)
         if (self.answer_open and not quick) or self._stage_panel:  # Rook pins the answer it closed on for Shift+left-click.
             self._emit({"event": "answer_closed", "answer": self.answer,
@@ -16949,6 +16952,7 @@ class Overlay(Gtk.Application):
             _answer_clicks(self, False)
             LayerShell.set_keyboard_mode(self.answer_win, LayerShell.KeyboardMode.NONE)
         self.answer_open = False
+        Overlay._clear_quick_focus(self)
         if quick:
             self._quick = False
             self.answer_win.set_visible(False)
@@ -21053,9 +21057,10 @@ def _check_answer_while_busy():
             os.environ.pop("XDG_RUNTIME_DIR", None)
             if saved_runtime is not None:
                 os.environ["XDG_RUNTIME_DIR"] = saved_runtime
-    saved = LayerShell.set_keyboard_mode, LayerShell.get_keyboard_mode
+    saved = LayerShell.set_keyboard_mode, LayerShell.get_keyboard_mode, LayerShell.set_exclusive_zone
     LayerShell.set_keyboard_mode = lambda _win, mode: modes.append(mode)
     LayerShell.get_keyboard_mode = lambda _win: modes[-1] if modes else LayerShell.KeyboardMode.NONE
+    LayerShell.set_exclusive_zone = lambda _win, _z: None
     try:
         ov.__dict__.update(_staging=lambda: False, _answer_shown=None, _place_answer=lambda: None,
                            answer_win=types.SimpleNamespace(set_opacity=lambda _o: None, set_visible=lambda _v: None,
@@ -21106,7 +21111,35 @@ def _check_answer_while_busy():
         Overlay._quick_type(ov, "toggle")
         assert 1 in callbacks and modes[-1] == LayerShell.KeyboardMode.EXCLUSIVE
         ov._close_answer()
-        assert not callbacks and getattr(ov, "_quick_focus_handler", None) is None
+        assert not callbacks and getattr(ov, "_quick_focus_handler", None) is None and modes[-1] == LayerShell.KeyboardMode.NONE
+        # Closing the Panel (rail_win) before Quick-Type focus activates drops rail_win back to ON_DEMAND.
+        rail_callbacks = {}
+        ov.rail_win = types.SimpleNamespace(
+            is_active=lambda: False,
+            connect=lambda sig, fn: rail_callbacks.setdefault(2, fn) and 2,
+            disconnect=lambda hid: rail_callbacks.pop(hid, None),
+            set_focus=lambda *_: None,
+        )
+        ov.__dict__.update(
+            _rail_preview=lambda *_: None, _rail_cancel_remap=lambda: None, _rail_chat=lambda *_: None,
+            _rail_sync_layout=lambda: None, _rail_fade=lambda *_: None, _rail_move=lambda *_: None,
+            _rail_timer=0, _rail_reserved_left=0, left=None, game_focused=False, companion_screen=None,
+            win=types.SimpleNamespace(get_display=lambda: Gdk.Display.get_default()),
+        )
+        ov.rail_open = True
+        Overlay._quick_type(ov, "toggle")
+        assert 2 in rail_callbacks and modes[-1] == LayerShell.KeyboardMode.EXCLUSIVE
+        Overlay._close_rail(ov)
+        assert not ov.rail_open and not rail_callbacks and modes[-1] == LayerShell.KeyboardMode.ON_DEMAND
+        # Even if activation lands while wow/in_game is active, rail_win still drops back to ON_DEMAND.
+        ov.rail_open = True
+        Overlay._quick_type(ov, "toggle")
+        assert 2 in rail_callbacks and modes[-1] == LayerShell.KeyboardMode.EXCLUSIVE
+        ov.rail_win.is_active = lambda: True
+        ov.wow = ov.in_game = True
+        rail_callbacks[2](ov.rail_win, None)
+        assert not rail_callbacks and modes[-1] == LayerShell.KeyboardMode.ON_DEMAND
+        ov.wow = ov.in_game = ov.rail_open = False
         ov.answer_win.is_active = lambda: True
         Overlay._quick_type(ov, "toggle")
         assert ov._quick and modes[-1] == LayerShell.KeyboardMode.EXCLUSIVE
@@ -21125,7 +21158,7 @@ def _check_answer_while_busy():
         ov._open_answer()
         assert ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, "the box took the keyboard in the game"
     finally:
-        LayerShell.set_keyboard_mode, LayerShell.get_keyboard_mode = saved
+        LayerShell.set_keyboard_mode, LayerShell.get_keyboard_mode, LayerShell.set_exclusive_zone = saved
     # The card grows with its answer and its draft up to its cap, and only then scrolls. The box keeps what it needs
     # up to half the room, or all the room a short answer leaves.
     assert _answer_split(300, 51, 800) == (300, 51) and _answer_split(2000, 51, 800) == (749, 51)
