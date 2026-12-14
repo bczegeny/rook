@@ -1,7 +1,7 @@
 // Soft grains, ported from _build_soft_shaders and WORLD_GLSL in desktop/overlay.py at 306e50bc.
 // The colours and sizes come from the look section of themes/devs/manifest.json.
-// The host supplies `particles` and `frame`. Both themes draw a 4-vertex triangle strip.
-// frame.mode.w is the error amount, 0 to 1. It turns the grains toward ember in both themes.
+// Both themes draw a 4-vertex triangle strip.
+// icon.mode.w is the error amount, 0 to 1. It turns the grains toward ember in both themes.
 // Dark, dust and grain: count + 640 instances. Instances from count upward draw the spark pass.
 // The dark output is linear HDR for additive blending.
 // Light, paper and ink: 2 * count instances, in order. Instances 0 to count - 1 draw the shadows.
@@ -61,7 +61,7 @@ fn dust_corner(vertex: u32, centre: vec2f, rad: f32, stretch: f32, vdir: vec2f) 
     let r_min = rad / sqrt(1.0 + 0.50 * stretch);
     let vperp = vec2f(-vdir.y, vdir.x);
     let offs = vdir * (corner.x * (r_maj + 0.5)) + vperp * (corner.y * (r_min + 0.5));
-    let clip = (centre + offs) / frame.view.xy * 2.0 - 1.0;
+    let clip = (centre + offs) / viewport.rect.zw * 2.0 - 1.0;
     return DustCorner(vec4f(clip.x, -clip.y, 0.0, 1.0),  // Pixels run y down. Clip space runs y up.
                       vec2f(corner.x * ((r_maj + 0.5) / r_maj), corner.y * ((r_min + 0.5) / r_min)));
 }
@@ -133,12 +133,6 @@ fn dust_globe(uv: vec2f, world: vec4f, power_in: f32, light: bool) -> vec4f {
         mid = select(look.gold[1].rgb, look.mid.rgb, light);
         hi = select(look.spark.rgb, look.core.rgb, light);
     }
-    if (light && frame.mode.y < 0.0) {
-        // The page mixes its light palette in linear HDR before the final tone pass.
-        lo = pow(lo, vec3f(2.2));
-        mid = pow(mid, vec3f(2.2));
-        hi = pow(hi, vec3f(2.2));
-    }
     let color = mix(mix(lo, mid, clamp(tone, 0.0, 1.0)), hi, crest);
     let density = (0.055 + 0.945 * cover) * (0.22 + 0.92 * mote) + 0.29 * crest;
     let power = power_in * smoothstep(0.12, 0.48, z);
@@ -151,21 +145,21 @@ fn dust_globe(uv: vec2f, world: vec4f, power_in: f32, light: bool) -> vec4f {
 
 @vertex
 fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> DustOut {
-    let count = u32(frame.scene.x);
+    let count = viewport.count;
     let slot = instance % count;
-    let gid = select(slot, slot - u32(frame.origin.w), slot >= u32(frame.origin.w));
+    let gid = select(slot, slot - icon.active_count, slot >= icon.active_count);
     let spark = instance >= count;
     let g = particles[slot];
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
-    let scale = frame.view.z;
-    let now = frame.view.w % DUST_TIME_WRAP;
-    let intensity = frame.style.x;
-    let share = frame.style.y;
-    let grow = frame.style.z;
-    let size_k = frame.style.w;
-    let err = frame.mode.w;
+    let scale = viewport.scale;
+    let now = viewport.dust_time % DUST_TIME_WRAP;
+    let intensity = icon.style.x;
+    let share = icon.style.y;
+    let grow = icon.style.z;
+    let size_k = icon.style.w;
+    let err = icon.mode.w;
 
     var out: DustOut;
     out.world = vec4f(0.0);
@@ -175,10 +169,7 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let hk = select(0.0, fract(a2.y), hue > 0);  // blended in by this weight.
     let hi = max(hue, 1) - 1;
     let is_spark = ((gid * 2654435761u) % 100u) < u32(round(100.0*look.falloff.z));
-    // The Mac page supplies exact palette slots for its coloured planet grains.
-    let pigment = select(-1, i32(g.a2.w) - 1, frame.mode.y < 0.0);
-    let planet = pigment >= 0 && pigment < 9;
-    if (d_val <= 0.002 || (spark && (!is_spark || a2.z < 0.0 || planet))) {
+    if (d_val <= 0.002 || (spark && (!is_spark || a2.z < 0.0))) {
         out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
         out.uv = vec2f(0.0);
         out.color = vec3f(0.0);
@@ -197,10 +188,6 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
         out.world = vec4f(-a2.z, a1.y, a1.x, a0.w);
         rad = a1.z * scale;
         col = vec3f(d_val * intensity);
-    } else if (planet) {
-        rad = (1.30 + 0.45 * b) * scale;
-        let color = select(look.hues[pigment].rgb, pow(look.paper_hues[pigment].rgb, vec3f(2.2)), frame.mode.y < -1.0);
-        col = mix(color, look.ember.rgb, err) * d_val * intensity * 1.15;
     } else if (spark) {
         rad = look.energy.w * scale * min(1.0, size_k);
         col = sp_col * (0.28 * tw * d_val * intensity);
@@ -239,19 +226,15 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
         }
         let spd = length(a1.xy);
         // A carried grain moves mostly by the window's motion, not its own on screen, so it stays a crisp dot.
-        if (spd > 18.0 && a1.z <= 8.0 && all(frame.carry == vec4f(0.0))) {
+        if (spd > 18.0 && a1.z <= 8.0 && all(icon.carry == vec4f(0.0))) {
             stretch = look.effects.y * min(1.35, (spd - 18.0) / 145.0);
             vdir = a1.xy / spd;
         }
     }
-    if (frame.mode.y < -1.0 && a2.z > 1.0 && !spark) {
-        rad *= 1.25;
-        out.world.w = min(0.72, select(0.6, 0.9, pigment == 2) * d_val * intensity);
-    }
-    let q = dust_corner(vertex, frame.origin.xy + a0.xy * scale, rad, stretch, vdir);
+    let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
-    out.color = col;
+    out.color = icon_color(slot, a0.xy, col);
     out.falloff = falloff;
     return out;
 }
@@ -263,35 +246,29 @@ fn grain(v: DustOut) -> @location(0) vec4f {
         discard;
     }
     if (v.world.x > 0.0) {
-        return dust_globe(v.uv, v.world, v.color.x, frame.mode.y < -1.0);
-    }
-    var shadow = 0.0;
-    if (v.world.w > 0.0) {
-        let offset = v.uv - vec2f(0.16, 0.20);
-        shadow = v.world.w * (1.0 - smoothstep(0.04, 0.80, dot(offset, offset)));
-        u2 = min(1.0, u2 * 1.5625);
+        return dust_globe(v.uv, v.world, v.color.x, false);
     }
     let w = exp(-v.falloff * u2) * (1.0 - u2);
-    return vec4f(v.color * w, shadow);
+    return vec4f(v.color * w, 0.0);
 }
 
 // The light theme: light_mode 2, the shadows, then light_mode 1, the cores, of _draw_soft_light.
 // It has no spark pass and no glint. Planets and moons draw in the core pass only.
 @vertex
 fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> PaperOut {
-    let count = u32(frame.scene.x);
+    let count = viewport.count;
     let slot = instance % count;
-    let gid = select(slot, slot - u32(frame.origin.w), slot >= u32(frame.origin.w));
+    let gid = select(slot, slot - icon.active_count, slot >= icon.active_count);
     let shadow = instance < count;
     let g = particles[slot];
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
-    let scale = frame.view.z;
-    let intensity = frame.style.x;
-    let grow = frame.style.z;
-    let size_k = frame.style.w;
-    let err = frame.mode.w;
+    let scale = viewport.scale;
+    let intensity = icon.style.x;
+    let grow = icon.style.z;
+    let size_k = icon.style.w;
+    let err = icon.mode.w;
 
     var out: PaperOut;
     out.world = vec4f(0.0);
@@ -361,15 +338,16 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
         }
         let spd = length(a1.xy);
         // A carried grain moves mostly by the window's motion, not its own on screen, so it stays a crisp dot.
-        if (spd > 18.0 && a1.z <= 8.0 && all(frame.carry == vec4f(0.0))) {
+        if (spd > 18.0 && a1.z <= 8.0 && all(icon.carry == vec4f(0.0))) {
             stretch = look.effects.y * min(1.35, (spd - 18.0) / 145.0);
             vdir = a1.xy / spd;
         }
     }
-    let q = dust_corner(vertex, frame.origin.xy + a0.xy * scale + l_off, rad, stretch, vdir);
+    let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale + l_off, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
     out.color = col;
+    if !shadow { out.color = icon_color(slot, a0.xy, col); }
     out.alpha = alpha;
     return out;
 }

@@ -115,15 +115,37 @@ On Linux and macOS, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook
 
 ## Native particles
 
-**Rook tries a verified library** before it uses OpenGL on Linux or WebKit on Mac. The installer skips downloads until a release has a pinned SHA-256 hash. Use `--no-particles` to skip installation and preserve existing files.
+**Standard install (prebuilt by default):** Rook downloads and SHA-256-verifies the prebuilt native Rust particle library from the `native-main` GitHub Release — no Rust or Cargo needed. Linux loads `$XDG_DATA_HOME/rook/native/librook_particles_v2.so`; macOS links `librook_particles.a` (and `native-main` also publishes a transitional `rook-particles-dylib-*.tar.gz` containing `librook_particles.dylib` for the pure-Python Mac host). Use `--no-particles` to skip installation and preserve existing files and your saved mode.
 
-**For an offline install**, put the matching `.tar.gz` and trusted release `SHA256SUMS.txt` in `DIR/particles/`. Pass `--from-cache DIR`. Alternatively, set `ROOK_PARTICLES_TARBALL` to the archive path. A custom HTTPS `ROOK_PARTICLES_URL` needs the archive hash in `ROOK_PARTICLES_SHA256` or a matching installer pin. For a `.tar.zst` archive, install zstd and supply its own SHA-256 hash.
+**Corporate Macs and local builds (`--build-particles`):** If your company security policy blocks downloaded unsigned binaries, or you prefer building the Rust particle engine yourself with local Cargo, install with:
 
-**For a local build**, pass `--build-particles` or set `ROOK_BUILD_PARTICLES=1`. The installer tries Cargo only if the prebuilt library is unavailable. With `--from-cache`, Cargo uses its existing offline cache. Linux loads `$XDG_DATA_HOME/rook/native/librook_particles_v2.so`. The Mac helper links `librook_particles.a` from that directory.
+```sh
+bash "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/install/install.sh" --build-particles
+```
 
-**To package a release**, run `scripts/package-particles.sh --version 0.1.0 --out dist`. Use `--check` to inspect the target without Cargo. The script creates `rook-particles-<version>-<target>.tar.gz` and, when zstd is available, a `.tar.zst` archive. Each archive contains the stripped library, its `SHA256SUMS.txt`, and `particles-manifest.json`. The manifest records ABI 2, the target, version, filename, SHA-256 and raw and gzipped library sizes. The external manifest also lists each archive's size in bytes.
+Or switch/repair an existing install at any time (even when already on the latest commit):
 
-**Push a `particles-v<version>` tag** or select that tag in the release workflow. The workflow publishes both library archives and the Windows helper ZIP with one manifest and one checksum list. Copy the gzip archive hashes into `install/install.sh` alongside the matching `PARTICLES_VERSION`. The installer verifies the archive before it reads the manifest and verifies the library before installation.
+```sh
+~/.local/share/rook/venv/bin/python ~/.local/share/rook/live/desktop/relay.py update --build-particles
+```
+
+- `--build-particles` (or `ROOK_BUILD_PARTICLES=1`) skips GitHub Releases downloads completely, compiles locally with `cargo --locked --release`, and records `"particles_mode": "local"` in `install-manifest.json`.
+- Future `relay.py update` runs remember `local` mode, resolve `~/.cargo/bin` even under `launchd`, and recompile only when `scripts/particles/`, `scripts/package-particles.sh`, or `themes/devs/manifest.json` changed.
+- Rook never runs an unasked implicit Cargo build if a prebuilt download fails. To switch back to verified prebuilt binaries later, run `relay.py update --prebuilt-particles` (or `install/install.sh --prebuilt-particles`).
+
+**Contributors and maintainers (developer checkouts):** `relay.py update` intentionally leaves developer-owned or modified git checkouts alone. To compile the particle engine incrementally from your own checkout (requires Rust/Cargo and, on macOS, the Apple command-line linker):
+
+```sh
+# Build the native library for this machine (Linux .so or macOS .a):
+sh scripts/package-particles.sh --lib-only --out dist
+
+# On macOS, build the dynamic library (librook_particles.dylib) directly:
+sh scripts/package-particles.sh --lib-only --format dylib --out dist
+```
+
+**For an offline install**, put the matching `.tar.gz` and trusted release `SHA256SUMS.txt` in `DIR/particles/`. Pass `--from-cache DIR`. Alternatively, set `ROOK_PARTICLES_TARBALL` to the archive path. A custom HTTPS `ROOK_PARTICLES_URL` needs the archive hash in `ROOK_PARTICLES_SHA256` or a matching installer pin. For a `.tar.zst` archive, install zstd and supply its own SHA-256 hash. With `--build-particles --from-cache`, Cargo uses its existing offline cache.
+
+**To package a release**, run `scripts/package-particles.sh --version 0.1.0 --out dist` (or `--format dylib` on macOS). Use `--check` to inspect the target without Cargo, or `--fingerprint` to print the engine source fingerprint. Each archive contains the library, its `SHA256SUMS.txt`, and `particles-manifest.json` (ABI 2, target, version, filename, `artifact_format`, SHA-256, and sizes). Pushing to `main` updates `native-main` whenever particle sources change; pushing a `particles-v<version>` tag publishes all Linux, macOS (static + transitional dylib), and Windows archives together.
 
 ## Python package storage
 

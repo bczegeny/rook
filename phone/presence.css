@@ -82,9 +82,10 @@ body.pack-mode #dust {
 /* The threads' names under their planets and the pointed one's detail line, in the label's colours. The page sets
    each line's place and light every frame. */
 #flights {
+  --flight-x: 50vw;
   position: absolute;
-  inset-block-start: 0;
-  inset-inline-start: 50%;
+  inset-block-start: 110px;
+  inset-inline-start: var(--flight-x);
 }
 
 #flights > div {
@@ -301,13 +302,13 @@ body.pack-mode #dust {
   outline: none;
 }
 
-#caption:empty ~ #guide {
+body:not(.peek) #caption:empty ~ #guide {
   position: absolute;
   inset-inline: 0;
   inset-block-start: 234px;
 }
 
-#caption:empty ~ #guide.home { inset-block-start: 156px; }
+body:not(.peek) #caption:empty ~ #guide.home { inset-block-start: 156px; }
 #guide.dropped { margin-block-start: 106px; }
 
 body.caption-hover #read-more {
@@ -332,6 +333,10 @@ body.caption-hover #caption {
   background: transparent;
   cursor: pointer;
   pointer-events: auto;
+}
+
+body.spatial:not(.peek, .docked, .companion) #swarm-hit {
+  inset-block-start: calc(20px + var(--flight-drop, 0px));
 }
 
 #swarm-hit[hidden] {
@@ -377,10 +382,14 @@ body.caption-hover #caption {
   }
 }
 
-/* Stop touches the swarm's pointer box so the pointer can reach it without leaving Rook. */
+/* Stop sits centred right over the bottom edge of whatever animation is playing. */
 #stop {
-  inset-block-start: 92px;
-  inset-inline-start: calc(50% + 89px);
+  inset-block-start: 174px;
+  inset-inline-start: 50%;
+  translate: -50% 0;
+}
+body.spatial:not(.peek, .docked, .companion) #stop {
+  inset-block-start: calc(174px + var(--flight-drop, 0px));
 }
 
 #permission:not([hidden]) {
@@ -397,7 +406,7 @@ body.caption-hover #caption {
   overflow-wrap: anywhere;
 }
 
-body:not(.docked):has(#answer-panel:not([hidden])) #permission {
+body:not(.docked):has(#answer-panel:not([hidden], .quick-mode)) #permission {
   display: none;
 }
 
@@ -614,6 +623,42 @@ body:not(.docked):has(#answer-panel:not([hidden])) #permission {
   border-block-start: 1px solid rgb(var(--amber) / 0.18);
   background: rgb(255 255 255 / 0.04);
 }
+
+#answer-panel.quick-mode {
+  inline-size: min(520px, 100vw - 32px);
+  max-block-size: min(264px, 100vh - 244px);
+  background: oklch(16% 0.008 270);
+  border-color: rgb(var(--amber) / 0.6);
+  font: 400 15px / 22px var(--face);
+}
+
+body.at-rest:not(.peek, .companion) #answer-panel.quick-mode {
+  inset-block-start: 158px;
+  max-block-size: min(264px, 100vh - 174px);
+}
+
+#answer-panel.quick-mode :is(#answer-head, #answer-body) { display: none; }
+
+#answer-panel.quick-mode .compose {
+  flex: 0 1 auto;
+  block-size: var(--quick-height, 22px);
+  overflow: auto;
+  padding-block: 12px;
+  border: 0;
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #answer-panel.quick-mode .compose { transition: block-size 160ms ease-out; }
+}
+
+#answer-panel.quick-mode #answer-compose {
+  max-block-size: 8lh;
+  color: var(--pale-gold);
+}
+
+#answer-panel.quick-mode #answer-compose:focus-visible { outline-color: transparent; }
+#answer-panel.quick-mode:focus-within { border-color: rgb(var(--amber) / 0.85); }
 
 /* A pasted image waits as a chip over the text: a preview and a mark that removes it, in the buttons' look. */
 #answer-pasted {
@@ -835,9 +880,117 @@ body:not(.docked):has(#answer-panel:not([hidden])) #permission {
 #diagram-labels > .diagram-title { letter-spacing: var(--track); }
 body.diagram #label { visibility: hidden; }
 
+#snap-dock, #snap-edge {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  border: 1px solid rgb(100% 89% 64% / 0.55);
+}
+#snap-dock {
+  border-radius: 28px;
+  background: rgb(10% 9% 7% / 0.34);
+}
+#snap-dock.armed {
+  border: 1.5px solid rgb(100% 89% 64% / 0.90);
+  background: rgb(10% 9% 7% / 0.46);
+}
+#snap-edge {
+  inset-block: 0;
+  inset-inline-start: 0;
+  border: 0;
+}
+#snap-edge[data-side="right"] { inset-inline: auto 0; scale: -1 1; }
+#snap-edge::before {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  border-radius: 17px;
+  border: 1px solid rgb(100% 89% 64% / 0.75);
+  background: linear-gradient(to right, rgb(10% 9% 7% / 0.46), rgb(88% 69% 35% / 0.16));
+}
+#snap-dock::after, #snap-edge::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 6px;
+  inset-block-start: calc(50% - 32px);
+  inline-size: 3px;
+  block-size: 64px;
+  background: rgb(100% 91% 71%);
+  border-radius: 2px;
+  box-shadow: 0 0 4px 3px rgb(100% 91% 71% / 0.16), 0 0 8px 8px rgb(100% 91% 71% / 0.06);
+}
+#snap-dock::after {
+  inset-inline: 25%;
+  inset-block: auto -1px;
+  inline-size: auto;
+  block-size: 3px;
+  opacity: 0;
+}
+#snap-dock.armed::after { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  #snap-dock { transition: background-color 90ms, border-color 90ms; }
+  #snap-dock::after { transition: opacity 90ms; }
+}
+
+/* Peek uses logical work-area pixels. The form moves inward while the loop stays parked. */
+body.peek #swarm-hit {
+  inset-inline-start: var(--rook-x);
+  inset-block-start: calc(var(--rook-y) + var(--form-dy) - 90px);
+}
+body.peek.at-rest #swarm-hit {
+  inset-block-start: calc(var(--rook-y) - 32px);
+  block-size: 64px;
+}
+body.peek #stop {
+  inset-inline-start: var(--rook-x);
+  inset-block-start: calc(var(--rook-y) + var(--form-dy) + 64px);
+  translate: -50% 0;
+}
+body.peek #flights { --flight-x: var(--rook-x); }
+body.peek :is(#flights, #diagram-labels) {
+  inset-inline-start: var(--rook-x);
+  inset-block-start: var(--rook-y);
+}
+body.peek #label {
+  inline-size: min(528px, 100vw - 24px);
+  inset-inline: clamp(12px, var(--rook-x) - 264px, 100vw - 540px) auto;
+  inset-block-start: calc(var(--rook-y) - 110px);
+}
+
+body.peek :is(#dust, #caption, #guide, #read-more, #permission, #answer-panel) {
+  position: absolute;
+  margin: 0;
+  inset-inline: var(--box-x) auto;
+  inset-block-start: var(--box-y);
+  translate: 0 var(--box-shift);
+  inline-size: var(--box-width);
+  max-block-size: var(--box-height);
+}
+body.peek #dust { block-size: var(--box-height); }
+body.peek #caption { block-size: var(--box-height); }
+body.peek #read-more { inset-block-start: calc(var(--box-y) + 94px); }
+body.peek[data-stack="above"] #read-more { inset-block-start: var(--box-y); }
+body.peek #guide { max-inline-size: none; }
+body.peek #caption:not(:empty) ~ #guide {
+  inset-block-start: min(var(--box-y) + 112px, 100vh - var(--box-height) - 12px);
+}
+body.peek[data-stack="above"] #caption:not(:empty) ~ #guide {
+  inset-block-start: max(var(--box-y) - 112px, var(--box-height) + 12px);
+}
+body.peek #answer-panel.quick-mode {
+  inset-block-start: var(--box-y);
+  inline-size: var(--box-width);
+  max-block-size: min(264px, var(--box-room));
+}
+
 @media (prefers-color-scheme: light) {
   #diagram-labels { color: oklch(30% 0.03 260); -webkit-text-stroke-color: oklch(98% 0.01 260); }
   #diagram-labels > .lit { color: oklch(43% 0.11 60); }
+}
+
+body.companion #dust {
+  inset-block-start: -120px;
+  block-size: 600px;
 }
 
 body.companion #presence-form {
@@ -929,6 +1082,22 @@ body.companion #permission:not([hidden]), body.companion #answer-panel {
 
 /* The helper draws the dust through the space between the controls and the feed. */
 body.docked #presence-form { transform: scale(var(--dock-scale, 1)); }
+body.spatial.docked #presence-form {
+  transform: translate(calc(var(--dock-x) - 50%), calc(var(--dock-y) - 110px)) scale(var(--dock-scale));
+}
+body.spatial.docked #label { visibility: hidden; }
+body.spatial.docked #panel-dock { grid-template-rows: 216px 0 minmax(0, 1fr) auto; }
+body.spatial #panel-dock > header {
+  background: transparent;
+  pointer-events: none;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  padding: 8px 12px 0 14px;
+}
+body.spatial #panel-dock > header button { pointer-events: auto; }
+body.spatial #panel-status { margin-inline: 0 auto; padding: 0; }
+body.spatial.diagram #panel-dock > header { align-content: start; padding-inline-start: 14px; }
 body.docked :is(#caption, #read-more) { visibility: hidden; }
 body.docked #permission, body.docked #guide { z-index: 1; }
 body.docked #viewer { z-index: 2; }
@@ -959,6 +1128,12 @@ body.docked #viewer { z-index: 2; }
   background: var(--surface);
   pointer-events: auto;
   border-inline-start: 1px solid var(--rule);
+}
+
+#panel-dock[data-side="left"] { inset-inline: 0 auto; }
+#panel-dock[data-side="left"] > :is(header, footer, #panel-feed) {
+  border-inline-start: 0;
+  border-inline-end: 1px solid var(--rule);
 }
 
 #panel-dock > :is(header, footer) {

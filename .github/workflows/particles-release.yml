@@ -66,11 +66,13 @@ jobs:
           fi
 
           if ! jq -e '
-            ([.[].target] | sort) == [
-              "aarch64-apple-darwin",
-              "aarch64-unknown-linux-gnu",
-              "x86_64-apple-darwin",
-              "x86_64-unknown-linux-gnu"
+            ([.[] | "\(.target):\(.filename)"] | sort) == [
+              "aarch64-apple-darwin:librook_particles.a",
+              "aarch64-apple-darwin:librook_particles.dylib",
+              "aarch64-unknown-linux-gnu:librook_particles.so",
+              "x86_64-apple-darwin:librook_particles.a",
+              "x86_64-apple-darwin:librook_particles.dylib",
+              "x86_64-unknown-linux-gnu:librook_particles.so"
             ] and all(.[]; (.commit | type == "string" and test("^[0-9a-f]{40}$")))
               and ([.[].commit] | unique | length) == 1
           ' "$manifest" >/dev/null 2>&1; then
@@ -88,7 +90,7 @@ jobs:
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           elif [ "$(printf '%s\n' "$changed" | wc -l)" -ge 300 ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-          elif printf '%s\n' "$changed" | grep -Eq '^(scripts/particles/|scripts/package-particles\.sh$|\.github/workflows/particles-release\.yml$)'; then
+          elif printf '%s\n' "$changed" | grep -Eq '^(scripts/particles/|scripts/package-particles\.sh$|themes/devs/manifest\.json$|\.github/workflows/particles-release\.yml$)'; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_build=false" >> "$GITHUB_OUTPUT"
@@ -131,10 +133,25 @@ jobs:
           VERSION: ${{ needs.detect.outputs.version }}
         run: |
           commit="$(git rev-parse HEAD)"
-          scripts/package-particles.sh --out dist --version "$VERSION" --target "$TARGET" --commit "$commit"
-          test -s "dist/rook-particles-${VERSION}-${TARGET}.tar.gz"
-          test -s "dist/SHA256SUMS.txt"
-          test -s "dist/particles-manifest.json"
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            scripts/package-particles.sh --out dist-static --version "$VERSION" --target "$TARGET" --commit "$commit" --format static
+            scripts/package-particles.sh --out dist-dylib --version "$VERSION" --target "$TARGET" --commit "$commit" --format dylib
+            mkdir -p dist
+            mv dist-static/rook-particles-*.tar.* dist-dylib/rook-particles-dylib-*.tar.* dist/
+            cat dist-static/SHA256SUMS.txt dist-dylib/SHA256SUMS.txt | LC_ALL=C sort -k2 > dist/SHA256SUMS.txt
+            mv dist-static/particles-manifest.json dist/particles-manifest-static.json
+            mv dist-dylib/particles-manifest.json dist/particles-manifest-dylib.json
+            test -s "dist/rook-particles-${VERSION}-${TARGET}.tar.gz"
+            test -s "dist/rook-particles-dylib-${VERSION}-${TARGET}.tar.gz"
+            test -s "dist/SHA256SUMS.txt"
+            test -s "dist/particles-manifest-static.json"
+            test -s "dist/particles-manifest-dylib.json"
+          else
+            scripts/package-particles.sh --out dist --version "$VERSION" --target "$TARGET" --commit "$commit"
+            test -s "dist/rook-particles-${VERSION}-${TARGET}.tar.gz"
+            test -s "dist/SHA256SUMS.txt"
+            test -s "dist/particles-manifest.json"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
@@ -206,13 +223,13 @@ jobs:
           shopt -s nullglob
           for build in builds/*; do (cd "$build" && sha256sum -c SHA256SUMS.txt); done
           cat builds/*/SHA256SUMS.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
-          jq -s 'sort_by(.target)' builds/*/particles-manifest.json > particles-manifest.json
+          jq -s 'sort_by([.target, .filename])' builds/*/particles-manifest*.json > particles-manifest.json
           commit="$(jq -r '.[0].commit // ""' particles-manifest.json)"
           target_sha="${commit:-$GITHUB_SHA}"
           archives=(builds/*/*.tar.* builds/*/*.zip)
           if [ "$RELEASE_TAG" = "native-main" ]; then
-            jq -e 'length == 4' particles-manifest.json >/dev/null
-            notes="Prebuilt native Rust particle libraries for Linux (x86_64, aarch64) and macOS (arm64, x86_64) built from commit ${target_sha}."
+            jq -e 'length == 6' particles-manifest.json >/dev/null
+            notes="Prebuilt native Rust particle libraries for Linux (x86_64, aarch64) and macOS (arm64, x86_64; static + transitional dylib) built from commit ${target_sha}."
             if gh release view native-main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               # Upload archives before SHA256SUMS.txt so readers never see checksums ahead of archives.
               gh release upload native-main --repo "$GITHUB_REPOSITORY" --clobber "${archives[@]}"
@@ -226,7 +243,7 @@ jobs:
                 "${archives[@]}" SHA256SUMS.txt particles-manifest.json
             fi
           elif [[ "$RELEASE_TAG" =~ ^particles-v([0-9][A-Za-z0-9.+-]*)$ ]]; then
-            jq -e 'length == 5' particles-manifest.json >/dev/null
+            jq -e 'length == 7' particles-manifest.json >/dev/null
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
               --title "Rook particles ${VERSION}" "${archives[@]}" SHA256SUMS.txt particles-manifest.json
           else

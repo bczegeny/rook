@@ -57,7 +57,7 @@ fn planet_return(s: Seed, particle: Particle, age: f32, entry: f32) -> Particle 
     let a = entry + (h - 0.5) * 0.9;
     let loop_xy = loop_point(a);
     let direction = loop_xy - p.a0.xy;
-    let bow = 0.22 * (0.8 + 0.4*f);
+    let bow = 0.22 * (0.8 + 0.4*f) * lane.sign;
     let xy = mix(p.a0.xy, loop_xy, travel) + 2.0*(1.0-travel)*travel*bow*vec2f(-direction.y, direction.x);
     let glow = p.a0.z * (1.0 + 0.35*sin(0.5*TAU*travel)) * (1.0-smoothstep(0.7, 1.0, travel));
     p.a0 = vec4f(xy, glow, p.a0.w*(1.0-travel));
@@ -76,21 +76,21 @@ fn transition(s: Seed, b: Body, particle: Particle) -> Particle {
         } else {
             p.a0.z *= bang_formed(event.y) * (1.0 - smoothstep(0.0, 0.5, event.z));
         }
-        if frame.clock.z == 0.0 {
-            p.a0.z *= frame.clock.y;
+        if lane.closing == 0.0 {
+            p.a0.z *= lane.open;
             return p;
         }
     }
-    if frame.clock.z == 0.0 && frame.clock.y < 1.0 {
-        if frame.crescent >= 1.5 {
-            p.a0.z *= frame.clock.y;
+    if lane.closing == 0.0 && lane.open < 1.0 {
+        if lane.crescent >= 1.5 {
+            p.a0.z *= lane.open;
             return p;
         }
         let u = bodies[SYSTEMS+parent_index].place.z;
         let t = select(
-            smoothstep(0.0,0.2,frame.clock.y-0.6-0.2*parent.x/250.0),
-            smoothstep(0.0,0.45,frame.clock.y-1.1*abs(u-0.5)),
-            frame.crescent > 0.0
+            smoothstep(0.0,0.2,lane.open-0.6-0.2*(parent.x-lane.fit_origin.x)/(250.0*lane.scale)),
+            smoothstep(0.0,0.45,lane.open-1.1*abs(u-0.5)),
+            lane.crescent > 0.0
         );
         if p.a2.z < 0.0 { p.a0.z *= smoothstep(0.48,1.0,t); return p; }
         let k = clamp((t-0.4*s.id.w)/0.6,0.0,1.0);
@@ -106,18 +106,21 @@ fn transition(s: Seed, b: Body, particle: Particle) -> Particle {
     return p;
 }
 
-// Emit one of the 480 grains in the wave from the loop to the orbit.
+// Emit one of the 480 grains in the expanding Big Bang shockwave from Rook out to the planet spawn radius.
+// The shockwave fades out completely right as it reaches the orbit (age == 0.40, birth == 0.0) so no ring remains.
 fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
-    let a = TAU*f32(j)/480.0;
+    let a = f32(j)/480.0;
     let p = orbit(a);
-    let u = clamp(age/0.75, 0.0, 1.0);
+    let u = clamp(age/0.40, 0.0, 1.0);
     let spread = 1.0 - 0.94 * pow(1.0-u, 1.6);
     let band = f32(j%2u);
-    let velocity = (5.0+10.0*spread)*normalize(orbit(a+0.02).xy-p.xy);
-    var light = 1.4*(1.0-0.4*u)*smoothstep(0.0, 0.06, age)*(1.0-smoothstep(0.71, 0.87, age));
-    light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band);
+    let origin = vec2f(0.0, icon.form_y);
+    let radial = p.xy - origin;
+    let velocity = (6.0+10.0*(1.0-u))*(radial/max(length(radial), 1e-4));
+    var light = 1.4*(1.0-0.35*u)*smoothstep(0.0, 0.05, age)*(1.0-smoothstep(0.28, 0.42, age));
+    light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band)*window_fade(a);
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
-    let xy = mix(vec2f(0,frame.form_y),p.xy,spread*(1.0-0.02*band));
+    let xy = mix(origin,p.xy,spread*(1.0-0.02*band));
     return Particle(vec4f(xy,light,0.45*p.z),
                     vec4f(velocity,1.064,0.6),vec4f(1,2,1,0));
 }
@@ -126,27 +129,25 @@ fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
 // The bit order of finite nonnegative floats matches their unsigned integer order.
 var<workgroup> reach_bits: atomic<u32>;
 @compute @workgroup_size(64)
-fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
     let seat = bodies[group.x].place.xy;
     let range = vec2u(bodies[SYSTEMS+group.x].place.xy);
-    let aspect = bodies[ORBIT].place.y / bodies[ORBIT].place.z;
-    let orbit_cy = frame.orbit_y+24.0;
-    let dy = seat.y-orbit_cy;
-    let t = vec2f(dy*aspect,-seat.x/aspect);
+    let delta = seat - orbit_center();
+    let t = orbit_tangent(delta);
     let tangent = t/max(length(t),1e-20);
     var extent = 0.0;
-    for (var i=range.x+lane; i<range.y; i+=64u) {
+    for (var i=range.x+local; i<range.y; i+=64u) {
         extent=max(extent,abs(dot(rows[i].a0.xy-seat,tangent)));
     }
     atomicMax(&reach_bits,bitcast<u32>(extent));
     workgroupBarrier();
     let reach = bitcast<f32>(atomicLoad(&reach_bits));
-    let progress = 1.0-frame.clock.y;
+    let progress = 1.0-lane.open;
     let release = smoothstep(0.15,0.65,progress);
     let k = peel(progress,0.0);
     let width = (1.0-k)*(1.0-0.60*release);
     let light = smoothstep(0.0,0.59,1.0-k);
-    for (var i=range.x+lane; i<range.y; i+=64u) {
+    for (var i=range.x+local; i<range.y; i+=64u) {
         var p = rows[i];
         let offset = p.a0.xy-seat;
         let along = dot(offset,tangent);
@@ -156,8 +157,8 @@ fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
         if reach>1e-6 { tail = 0.75*(0.5-0.5*along/reach)+0.25*order; }
         let turn = swirl(progress,tail);
         let r = 1.0-peel(turn.x,0.0);
-        let fold_y = select(frame.rest_y,frame.form_y,frame.mode.y > 0.0);
-        let center = vec2f(0,orbit_cy-fold_y) + vec2f(seat.x,dy)*cos(turn.y) + t*sin(turn.y);
+        let fold_y = select(icon.rest_y,icon.form_y,icon.mode.y > 0.0);
+        let center = orbit_center() - vec2f(0,fold_y) + delta*cos(turn.y * rotation()) + t*sin(turn.y * rotation());
         p.a0 = vec4f(vec2f(0,fold_y)+r*center+width*offset,p.a0.z*light*(1.0-0.35*release*tail),p.a0.w);
         if p.a2.z<0.0 {p.a1.z*=width; p.a0.z*=1.0-smoothstep(0.0,0.32,k);}
         rows[i]=p;

@@ -240,6 +240,26 @@ def check_settings():
             return run_relay(args, env)
 
         settings_path.write_text("{}")
+        modes = run_cli("get", "presence_mode", "quick_key").stdout
+        assert "presence_mode: overlay (default)" in modes
+        assert f"quick_key: {settings.chord_words(settings.DEFAULT_QUICK_KEY)} (default)" in modes
+        assert "Saved presence_mode = peek." in run_cli("set", "presence_mode", "Peek").stdout
+        assert "presence_mode: peek (settings file)" in run_cli("get", "presence_mode").stdout
+        assert "Saved presence_mode = overlay." in run_cli("set", "presence_mode", "previous").stdout
+        assert "Saved quick_key" in run_cli("set", "quick_key", "Control+Option+Space").stdout
+        assert f"quick_key: {settings.chord_words('Ctrl+Alt+Space')} (settings file)" in run_cli("get", "quick_key").stdout
+        assert run_cli("set", "quick_key", "previous").returncode == 0
+        assert json.loads(settings_path.read_text())["quick_key"] == settings.DEFAULT_QUICK_KEY
+        assert run_cli("set", "quick_key", "off").returncode == 0
+        before = settings_path.read_bytes()
+        assert run_cli("set", "quick_key", "Space").returncode and run_cli("set", "presence_mode", "panel").returncode
+        assert settings_path.read_bytes() == before
+        assert "Saved presence_mode = peek." in run_cli("peek", "open").stdout
+        assert "saved mode is peek" in run_cli("peek", "status").stdout
+        assert run_cli("peek", "reset").returncode == 0
+        assert json.loads((base / "state/rook/peek.json").read_text())["spots"][""] == [0.5, 0.14]
+        assert "Saved presence_mode = overlay." in run_cli("peek", "close").stdout
+        assert "Start Rook" in run_cli("quick-type").stderr
         defaults = run_cli("get", "speed", "voice_muted", "call_hold", "pair_on_loopback").stdout
         assert "speed: 70 of 100 (higher is faster, default) [-0.2]" in defaults, defaults
         switches = (("call_hold", "on", "off"), ("voice_muted", "off", "on"), ("pair_on_loopback", "off", "on"))
@@ -694,6 +714,12 @@ def check_settings():
                                 for k, d in (("voice_engine", "small"), ("voice_medium", "jarvis-poe"))}
                                if "engine" in refuse or "engine_ok" in refuse else {}),
                         }}
+                    elif cmd == "quick_key":
+                        resp = {"ok": False, "error": "Spotlight owns Command+Space."}
+                    elif cmd == "quick_type":
+                        resp = {"ok": True}
+                    elif cmd == "peek":
+                        resp = {"ok": True, "mode": "peek", "on": True, "monitor": "DP-1", "spot": [0.5, 0.14]}
                     elif cmd == "audition" and "phone" in refuse:
                         resp = {"ok": False, "refused": "phone", "error": "This turn came from a phone."}
                     elif cmd == "audition":  # refuse may make the second line fail or stop.
@@ -725,6 +751,12 @@ def check_settings():
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         try:
+            before = settings_path.read_bytes()
+            assert "Spotlight" in run_cli("set", "quick_key", "Command+Space").stderr
+            assert asked[-1] == ("quick_key", json.dumps({"key": "Meta+Space"})) and settings_path.read_bytes() == before
+            assert run_cli("quick-type").returncode == 0 and asked[-1] == ("quick_type", json.dumps({"action": "toggle"}))
+            assert "DP-1" in run_cli("set", "presence_mode", "peek").stdout
+            assert asked[-1] == ("peek", json.dumps({"action": "open"}))
             for key, old, new in switches:
                 assert f"{key} is now {new}." in run_cli("set", key, new).stdout
                 assert f"{key}: {new} (live)" in run_cli("get", key).stdout
@@ -1537,6 +1569,25 @@ esac
             rail_command(["demo", "listen", "--width", "360"])
         ask.assert_called_once_with("panel", json.dumps({"action": "demo", "mode": "listen", "width": 360}), wait=5)
         assert out.getvalue() == "The panel is open, 360 px wide on main, previewing listen.\n"
+        for helper, side, monitor in ((True, "left", "42"), (False, "right", "DP-1")):
+            with patch.object(desk, "uses_helper", return_value=helper):
+                ask.return_value = {"ok": True, "open": True, "width": 320, "side": side,
+                                    "monitor": monitor, "monitor_name": "Desk", "demo": "live"}
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rail_command(["open", "--side", side, "--width", "320"])
+                    ask.assert_called_with("panel", json.dumps({"action": "open", "width": 320, "side": side}), wait=5)
+                    rail_command(["status"])
+                    ask.assert_called_with("panel", json.dumps({"action": "status"}), wait=5)
+                assert out.getvalue() == f"The panel is open, 320 px wide on {monitor} (Desk), {side} side.\n" * 2
+        ask.reset_mock()
+        for args in (["open", "--side"], ["open", "--side", "top"], ["close", "--side", "left"]):
+            try:
+                rail_command(args)
+            except SystemExit as error:
+                assert "--side" in str(error)
+            else:
+                raise AssertionError(args)
+        ask.assert_not_called()
         ask.return_value = {"ok": False, "error": "helper unavailable"}
         try:
             rail_command(["toggle"])
@@ -3756,6 +3807,94 @@ def check_deploy():
         c5 = commit({"prompts/house-style.md": "v2\n"})
         git_out("checkout", "-q", "--detach", c3)
         assert run(c5) == 0 and calls.count("restart cold") == 1 and "restart" not in calls, (said, calls)
+        # 9. update_command: rejects conflicting particle flags, supports same-commit --build-particles repair with
+        # ~/.cargo/bin on PATH, and restores backed-up native library + 0600 manifest on installer failure.
+        for bad_flags in (["--build-particles", "--prebuilt-particles"],):
+            try:
+                update_command(bad_flags)
+                raise AssertionError("conflicting particle flags must exit")
+            except SystemExit as exc:
+                assert "only one" in str(exc), exc
+        if not desk.IS_WINDOWS:
+            data_root = repo.parent / "upd-data"
+            rook_data = data_root / "rook"
+            native_dir = rook_data / "native"
+            native_dir.mkdir(parents=True)
+            manifest_path = rook_data / "install-manifest.json"
+            orig_manifest = json.dumps({"version": 2, "particles_mode": "prebuilt",
+                                        "entries": [{"path": str(repo), "created": True}]}).encode()
+            manifest_path.write_bytes(orig_manifest)
+            os.chmod(manifest_path, 0o600)
+            orig_lib = native_dir / "librook_particles_v2.so"
+            orig_lib.write_bytes(b"original-native-lib")
+            os.chmod(orig_lib, 0o755)
+            # Point origin to itself so git fetch main succeeds at same commit, and stub install/install.sh.
+            git_out("branch", "-f", "main", "HEAD")
+            git_out("remote", "add", "origin", str(repo))
+            inst = repo / "install/install.sh"
+            inst.parent.mkdir(parents=True, exist_ok=True)
+            inst_log = repo.parent / "inst.log"
+            inst.write_text(f"""#!/bin/sh
+printf '%s\\n%s\\n' "$*" "$PATH" > "{inst_log}"
+printf 'corrupted' > "{orig_lib}"
+printf '{{"broken":true}}' > "{manifest_path}"
+exit 1
+""")
+            old_root, old_xdg = globals()["ROOT"], os.environ.get("XDG_DATA_HOME")
+            try:
+                globals()["ROOT"] = repo
+                os.environ["XDG_DATA_HOME"] = str(data_root)
+                try:
+                    update_command(["--build-particles"])
+                    raise AssertionError("failed installer must exit")
+                except SystemExit as exc:
+                    assert "kept the previous native particles" in str(exc), exc
+            finally:
+                globals()["ROOT"] = old_root
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+            logged = inst_log.read_text().splitlines()
+            assert "--build-particles" in logged[0] and str(Path.home() / ".cargo/bin") in logged[1].split(os.pathsep), logged
+            assert orig_lib.read_bytes() == b"original-native-lib"
+            assert json.loads(manifest_path.read_text()) == json.loads(orig_manifest.decode())
+            assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+            # No prior particle library on disk: installer writes a new library + another entry then fails.
+            # Rollback must unlink the orphan library and revert particle fields while keeping non-particle entries.
+            orig_lib.unlink()
+            new_lib = native_dir / "librook_particles.a"
+            inst.write_text(f"""#!/bin/sh
+printf 'new-orphan-lib' > "{new_lib}"
+python3 -c 'import json, pathlib
+p = pathlib.Path("{manifest_path}")
+d = json.loads(p.read_text())
+d["particles_mode"] = "local"
+d["entries"].append({{"path": "{new_lib}", "role": "particles", "created": True}})
+d["entries"].append({{"path": "{rook_data / "venv"}", "role": "rook_venv", "created": True}})
+p.write_text(json.dumps(d))'
+exit 1
+""")
+            try:
+                globals()["ROOT"] = repo
+                os.environ["XDG_DATA_HOME"] = str(data_root)
+                try:
+                    update_command(["--build-particles"])
+                    raise AssertionError("failed installer must exit")
+                except SystemExit as exc:
+                    assert "kept the previous native particles" in str(exc), exc
+            finally:
+                globals()["ROOT"] = old_root
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+            assert not new_lib.exists(), "orphan native library was not removed on rollback"
+            rolled = json.loads(manifest_path.read_text())
+            assert rolled["particles_mode"] == "prebuilt"
+            assert not any(e.get("role") == "particles" for e in rolled["entries"])
+            assert any(e.get("role") == "rook_venv" for e in rolled["entries"])
+            assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
     print("Relay deploy: all checks passed.")
 
 

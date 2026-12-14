@@ -3,7 +3,7 @@ use crate::{
     orbit::{self, Seed},
     pack::Pack,
 };
-use bytemuck::cast_slice;
+use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use wgpu::{util::DeviceExt, *};
 
 pub use crate::raster::*;
@@ -14,6 +14,98 @@ use crate::{
 // A send lasts 45 ticks. A new click can arrive on every tick.
 const SENDS: usize = 45;
 const WAVE: u32 = 480;
+
+// Version 3. Each row starts on a WGSL 16-byte boundary.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct ViewportUniform {
+    backing: [f32; 2],
+    scale: f32,
+    elapsed: f32,
+    rect: [f32; 4],
+    uv_bounds: [f32; 4],
+    origin: [f32; 2],
+    theme: f32,
+    reduced_motion: u32,
+    dust_time: f32,
+    count: u32,
+    step: u32,
+    version: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct PresenceUniform {
+    style: [f32; 4],
+    mode: [f32; 4],
+    motion: [f32; 4],
+    spring: [f32; 4],
+    kick: [f32; 4],
+    carry: [f32; 4],
+    anchor: [f32; 2],
+    tether: [f32; 2],
+    rest_y: f32,
+    form_y: f32,
+    loop_scale: f32,
+    envelope: f32,
+    shift_y: f32,
+    held_y: f32,
+    voice_mode: f32,
+    active_count: u32,
+    carry_velocity: [f32; 2],
+    scene_mode: u32,
+    version: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct OrbitUniform {
+    center: [f32; 2],
+    radii: [f32; 2],
+    arc_start: f32,
+    arc_span: f32,
+    open: f32,
+    closing: f32,
+    fit_origin: [f32; 2],
+    sign: f32,
+    scale: f32,
+    peek: f32,
+    crescent: f32,
+    trace_phase: f32,
+    wave_age: f32,
+    hover_slot: i32,
+    family: f32,
+    planet_count: u32,
+    version: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct EffectSlot {
+    pub kind: u32,
+    pub progress: f32,
+    origin_xy: [f32; 2],
+    params: [f32; 4],
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct EffectsUniform {
+    pub slots: [EffectSlot; 4],
+}
+
+const _: () = {
+    assert!(size_of::<ViewportUniform>() == 80 && align_of::<ViewportUniform>() == 16);
+    assert!(size_of::<PresenceUniform>() == 160 && align_of::<PresenceUniform>() == 16);
+    assert!(size_of::<OrbitUniform>() == 80 && align_of::<OrbitUniform>() == 16);
+    assert!(size_of::<EffectSlot>() == 32 && align_of::<EffectSlot>() == 16);
+    assert!(size_of::<EffectsUniform>() == 128 && align_of::<EffectsUniform>() == 16);
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Effect {
+    ContainmentBreak = 1,
+}
 
 pub struct Engine {
     pub device: Device,
@@ -30,8 +122,16 @@ pub struct Engine {
     drift: f32,
     peak: f32,
     still: u32,
-    throws: Vec<(usize, u64)>,
-    uniforms: Buffer,
+    pub(crate) throws: Vec<(orbit::PlanetId, u64)>,
+    viewport: Buffer,
+    icon: Buffer,
+    orbit_uniform: Buffer,
+    effects: Buffer,
+    active_effects: [Option<(Effect, u64)>; 4],
+    next_effect: usize,
+    pub(crate) reduced_motion: bool,
+    pub(crate) scene_mode: u32,
+    pub(crate) tether: [f32; 2],
     bodies: Buffer,
     pub rows: Buffer,
     count: u32,
@@ -40,7 +140,8 @@ pub struct Engine {
     goals: Buffer,
     braid: Buffer,
     arrival: (ComputePipeline, BindGroup),
-    raster: Raster,
+    pub(crate) raster: Raster,
+    pub(crate) atlas: crate::labels::Atlas,
     layer: diagram::Layer,
     compute: ComputePipeline,
     input: BindGroup,
@@ -82,11 +183,19 @@ impl Engine {
         } else {
             Features::empty()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+        let desc = DeviceDescriptor {
             required_features: features,
             ..Default::default()
-        }))
-        .unwrap();
+        };
+        let default_device = || pollster::block_on(adapter.request_device(&desc)).unwrap();
+        #[cfg(target_os = "linux")]
+        let (device, queue) = if !demo && surface.is_none() {
+            crate::dmabuf::open(&adapter, &desc).unwrap_or_else(default_device)
+        } else {
+            default_device()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (device, queue) = default_device();
         let config = surface.map(|(s, w, h)| {
             let mut cfg = s.get_default_config(&adapter, w, h).unwrap();
             let caps = s.get_capabilities(&adapter);
@@ -138,7 +247,11 @@ impl Engine {
             cast_slice(&initial),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let uniforms = storage(&[0; 192], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let uniform = |bytes: &[u8]| storage(bytes, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let viewport = uniform(bytes_of(&ViewportUniform::zeroed()));
+        let icon = uniform(bytes_of(&PresenceUniform::zeroed()));
+        let orbit_uniform = uniform(bytes_of(&OrbitUniform::zeroed()));
+        let effects = uniform(bytes_of(&EffectsUniform::zeroed()));
         let bodies = storage(
             &[0; (orbit::THROWS + SENDS) * 48],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -157,7 +270,8 @@ impl Engine {
             label: Some("Rook"),
             source: ShaderSource::Wgsl(SHADER.into()),
         });
-        let raster = Raster::new(&device, &module, &uniforms, &rows, &braid);
+        let raster = Raster::new(&device, &module, &viewport, &icon, &effects, &rows, &braid);
+        let atlas = crate::labels::Atlas::new(&device, &module, &viewport);
         let fold = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("Orrery return"),
             layout: None,
@@ -170,7 +284,8 @@ impl Engine {
             &device,
             fold.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (13, icon.as_entire_binding()),
+                (14, orbit_uniform.as_entire_binding()),
                 (2, bodies.as_entire_binding()),
                 (3, rows.as_entire_binding()),
             ],
@@ -187,7 +302,9 @@ impl Engine {
             &device,
             compute.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (0, viewport.as_entire_binding()),
+                (13, icon.as_entire_binding()),
+                (14, orbit_uniform.as_entire_binding()),
                 (1, seeds.as_entire_binding()),
                 (2, bodies.as_entire_binding()),
                 (3, rows.as_entire_binding()),
@@ -207,7 +324,7 @@ impl Engine {
             &device,
             arrive.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (13, icon.as_entire_binding()),
                 (4, rows.as_entire_binding()),
                 (9, goals.as_entire_binding()),
                 (11, braid.as_entire_binding()),
@@ -251,7 +368,9 @@ impl Engine {
                 &device,
                 labels.get_bind_group_layout(0),
                 &[
-                    (0, uniforms.as_entire_binding()),
+                    (0, viewport.as_entire_binding()),
+                    (13, icon.as_entire_binding()),
+                    (14, orbit_uniform.as_entire_binding()),
                     (2, bodies.as_entire_binding()),
                     (
                         5,
@@ -277,7 +396,15 @@ impl Engine {
             peak: 0.,
             still: u32::MAX,
             throws: Vec::new(),
-            uniforms,
+            viewport,
+            icon,
+            orbit_uniform,
+            effects,
+            active_effects: [None; 4],
+            next_effect: 0,
+            reduced_motion: false,
+            scene_mode: 0,
+            tether: [0.; 2],
             bodies,
             rows,
             count,
@@ -286,6 +413,7 @@ impl Engine {
             goals,
             braid,
             raster,
+            atlas,
             arrival: (arrive, arrival_group),
             filming: false,
             compute,
@@ -299,24 +427,22 @@ impl Engine {
         }
     }
 
-    pub(crate) fn roster(&mut self, values: &[crate::json::Json]) -> Option<()> {
+    pub(crate) fn prepare_roster(&self, values: &[orbit::ThreadSpec]) -> orbit::Orbit {
+        self.time
+            .orbit
+            .roster(values, &self.planets, self.time.open() > 0.)
+    }
+
+    pub(crate) fn roster(&mut self, mut next: orbit::Orbit) {
         let old = &self.time.orbit;
-        let mut next = old.roster(values, &self.planets)?;
         let remap = |i: usize| next.index(old.id(i));
-        self.throws.retain_mut(|(i, _)| {
-            if let Some(n) = remap(*i) {
-                *i = n;
-                true
-            } else {
-                false
-            }
-        });
+        self.throws.retain(|(id, _)| next.index(id).is_some());
         self.time.hover = self.time.hover.and_then(remap);
         let grains = next.grains(&self.templates);
         self.count = grains.len() as u32;
         self.queue.write_buffer(&self.seeds, 0, cast_slice(&grains));
+        self.atlas.retain(&next);
         self.time.orbit = next;
-        Some(())
     }
 
     pub(crate) fn pack(&mut self, pack: Pack) {
@@ -451,7 +577,8 @@ impl Engine {
                 .last()
                 .is_none_or(|&(_, tick)| tick != self.time.tick)
             {
-                self.throws.push((target, self.time.tick));
+                self.throws
+                    .push((self.time.orbit.id(target).clone(), self.time.tick));
             }
         }
     }
@@ -505,6 +632,34 @@ impl Engine {
         [-shift[0], -shift[1], swirl, gather.max(0.)]
     }
 
+    pub(crate) fn start_effect(&mut self, kind: Effect) {
+        self.active_effects[self.next_effect] = Some((kind, self.time.tick));
+        self.next_effect = (self.next_effect + 1) % self.active_effects.len();
+    }
+
+    pub(crate) fn effects_uniform(&self) -> EffectsUniform {
+        if self.presence.name == "render" {
+            return EffectsUniform::zeroed();
+        }
+        let slots = self.active_effects.map(|active| match active {
+            Some((kind, start)) if self.time.tick - start < 24 => EffectSlot {
+                kind: kind as u32,
+                progress: (self.time.tick - start) as f32 / 24.,
+                origin_xy: [
+                    0.,
+                    if self.presence.name == "loop" {
+                        self.rest_y
+                    } else {
+                        self.form_y
+                    },
+                ],
+                params: [112., 15., 1.15, 0.40],
+            },
+            _ => EffectSlot::zeroed(),
+        });
+        EffectsUniform { slots }
+    }
+
     pub(crate) fn render(
         &mut self,
         out: Option<&TextureView>,
@@ -512,7 +667,7 @@ impl Engine {
         steps: u32,
         timing: Option<(&QuerySet, u32)>,
         origin: Option<[f32; 2]>,
-        readback: Option<&Buffer>,
+        offscreen: Option<([u32; 2], Option<&Buffer>)>,
     ) {
         if steps > 0 {
             if self
@@ -526,21 +681,21 @@ impl Engine {
             self.presence.form_y = self.form_y;
         }
         let carry = self.carry_step(steps, out.is_some());
-        self.time.orbit.streams(self.time.closing);
         let show_diagram = self.presence.name == "render";
         let busy = self.time.open() > 0. && !show_diagram;
         let wide = busy || self.presence.wide() || self.still != u32::MAX;
         let active = self.presence.active();
         let align = |n: f32| ((n * scale).ceil() as u32).next_multiple_of(4);
         let (width, height, cy) = if wide {
-            (align(768.), align(320.), 128.)
+            (align(768.), align(448.), 128.)
         } else if active {
             (align(256.), align(192.), 96.)
         } else {
             (align(192.), align(112.), 56.)
         };
-        let (width, height) = match (origin, out) {
-            (Some(_), Some(view)) => (view.texture().width(), view.texture().height()),
+        let (width, height) = match (offscreen, origin, out) {
+            (Some(([w, h], _)), _, _) => (w, h),
+            (_, Some(_), Some(view)) => (view.texture().width(), view.texture().height()),
             _ => (width, height),
         };
         let center = origin.unwrap_or([(width / 2) as f32, (cy * scale).round()]);
@@ -567,17 +722,28 @@ impl Engine {
                 .write_buffer(&self.braid, 0, cast_slice(&p.strands));
         }
         let wave_age = self.time.orbit.wave();
-        let wave = wave_age.is_some();
+        let mut label_count = 0;
         if busy {
             let mut bodies = self.time.orbit.bodies();
-            count = self.count;
+            if out.is_some() && self.scene_mode != crate::engine::SceneMode::Panel as u32 {
+                let fold_y = if p.name == "loop" {
+                    self.rest_y
+                } else {
+                    p.form_y
+                };
+                label_count = self.atlas.prepare(&self.queue, &self.time, &bodies, fold_y);
+            }
+            let wave_grains = if wave_age.is_some() { WAVE } else { 0 };
+            count = self.count + wave_grains;
             bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
                 p.extra,
                 self.count as f32,
-                (wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 1.)
-                    as u8 as f32,
+                wave_grains as f32,
             ]);
-            for &(target, tick) in &self.throws {
+            for (id, tick) in &self.throws {
+                let Some(target) = self.time.orbit.index(id) else {
+                    continue;
+                };
                 let age = (self.time.tick - tick) as f32 / 60.;
                 if age < 0.75 {
                     let mut send = [0.; 12];
@@ -597,9 +763,6 @@ impl Engine {
             }
             self.queue
                 .write_buffer(&self.bodies, 0, cast_slice(&bodies));
-            if wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 1. {
-                count += WAVE;
-            }
         } else {
             self.queue.write_buffer(
                 &self.bodies,
@@ -607,60 +770,101 @@ impl Engine {
                 cast_slice(&[p.extra]),
             );
         }
-        let frame = [
-            [
-                width as f32,
-                height as f32,
-                scale,
-                ((elapsed + 6.) % (40. * std::f64::consts::PI)) as f32,
+        let fit = self.time.orbit.fit();
+        let crop = (out.is_some() && steps <= 1).then(|| self.raster.resize(width, height));
+        let backing = crop.map_or([width as f32, height as f32], |c| {
+            [c.width as f32, c.height as f32]
+        });
+        let viewport = ViewportUniform {
+            backing,
+            scale,
+            elapsed: elapsed as f32,
+            rect: [0., 0., width as f32, height as f32],
+            uv_bounds: [
+                width as f32 / backing[0],
+                height as f32 / backing[1],
+                0.,
+                0.,
             ],
-            p.style,
-            [
-                count as f32,
-                steps.min(1) as f32,
-                self.time.orbit.trace_phase(),
-                self.time.family as u8 as f32,
-            ],
-            [
-                center[0],
-                center[1],
-                if p.strands.is_empty() {
-                    voiced(p.name) as u8 as f32
-                } else if p.name == "helix" {
-                    2.
-                } else {
-                    3. + voiced(p.name) as u8 as f32
-                },
-                p.count as f32,
-            ],
-            [
-                elapsed as f32,
-                self.time.open(),
-                self.time.closing as u8 as f32,
-                self.time.envelope,
-            ],
-            p.mode,
-            p.motion,
-            p.spring,
-            p.kick,
-            [
-                wave_age.unwrap_or(-1.),
-                self.rest_y - self.last_rest_y,
-                p.held_y,
-                if !self.time.orbit.crescent {
-                    0.
-                } else if self.time.opened && self.time.orbit.crescent == self.time.want_crescent {
-                    1.
-                } else {
-                    2.
-                },
-            ],
-            [self.rest_y, self.loop_scale, p.form_y, self.time.orbit.y],
+            origin: center.map(|v| v / scale),
+            theme: p.light as u8 as f32,
+            reduced_motion: self.reduced_motion as u32,
+            dust_time: ((elapsed + 6.) % (40. * std::f64::consts::PI)) as f32,
+            count,
+            step: steps.min(1),
+            version: 3,
+        };
+        let icon = PresenceUniform {
+            style: p.style,
+            mode: p.mode,
+            motion: p.motion,
+            spring: p.spring,
+            kick: p.kick,
             carry,
-        ];
+            anchor: [
+                0.,
+                if p.name == "loop" {
+                    self.rest_y
+                } else {
+                    p.form_y
+                },
+            ],
+            tether: self.tether,
+            rest_y: self.rest_y,
+            form_y: p.form_y,
+            loop_scale: self.loop_scale,
+            envelope: self.time.envelope,
+            shift_y: self.rest_y - self.last_rest_y,
+            held_y: p.held_y,
+            voice_mode: if p.strands.is_empty() {
+                voiced(p.name) as u8 as f32
+            } else if p.name == "helix" {
+                2.
+            } else {
+                3. + voiced(p.name) as u8 as f32
+            },
+            active_count: p.count as u32,
+            carry_velocity: [-carry[0] / crate::DT, -carry[1] / crate::DT],
+            scene_mode: self.scene_mode,
+            version: 3,
+        };
+        let o = &self.time.orbit;
+        let [rx, ry] = o.curve();
+        let orbit = OrbitUniform {
+            center: [fit.x as f32, o.y + (fit.y + fit.cy) as f32],
+            radii: [rx as f32, ry as f32],
+            arc_start: (fit.arc - fit.span / 2.) as f32,
+            arc_span: fit.span as f32,
+            open: self.time.open(),
+            closing: self.time.closing as u8 as f32,
+            fit_origin: [fit.x as f32, o.y + fit.y as f32],
+            sign: fit.sign as f32,
+            scale: fit.scale as f32,
+            peek: fit.peek as f32,
+            crescent: if !o.crescent {
+                0.
+            } else if self.time.opened && self.time.want_crescent {
+                1.
+            } else {
+                2.
+            },
+            trace_phase: o.trace_phase(),
+            wave_age: wave_age.unwrap_or(-1.),
+            hover_slot: self.time.hover.map_or(-1, |i| i as i32),
+            family: self.time.family as u8 as f32,
+            planet_count: o.len() as u32,
+            version: 3,
+        };
         self.last_rest_y = self.rest_y;
         self.queue
-            .write_buffer(&self.uniforms, 0, cast_slice(&frame));
+            .write_buffer(&self.viewport, 0, bytes_of(&viewport));
+        self.queue.write_buffer(&self.icon, 0, bytes_of(&icon));
+        self.queue
+            .write_buffer(&self.orbit_uniform, 0, bytes_of(&orbit));
+        if out.is_some() {
+            self.queue
+                .write_buffer(&self.effects, 0, bytes_of(&self.effects_uniform()));
+        }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
@@ -691,8 +895,7 @@ impl Engine {
             return;
         }
         let out = out.unwrap();
-        self.raster.resize(width, height);
-        let c = self.raster.crop.as_ref().unwrap();
+        let c = self.raster.active();
         for i in (if p.light { 4 } else { 0 })..5 {
             let clear = if self.filming && i == 4 {
                 let [r, g, b] = if p.light {
@@ -743,6 +946,11 @@ impl Engine {
                 };
                 let y = (center.round() - (cy * scale).round()).max(0.);
                 pass.set_viewport(x as f32, y, width as f32, height as f32, 0., 1.);
+            } else {
+                let d = [1, 2, 4, 2, 1][i];
+                let (w, h) = (width.div_ceil(d), height.div_ceil(d));
+                pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
+                pass.set_scissor_rect(0, 0, w, h);
             }
             if i == 0 || p.light {
                 if p.light {
@@ -785,6 +993,9 @@ impl Engine {
                 pass.set_bind_group(0, &labels.1, &[]);
                 pass.draw(0..4, 0..10);
             }
+            if i == 4 && label_count > 0 {
+                self.atlas.draw(&mut pass, label_count);
+            }
             if i == 4 && show_diagram {
                 self.layer.draw(
                     &mut pass,
@@ -797,7 +1008,7 @@ impl Engine {
                 );
             }
         }
-        if let Some(buffer) = readback {
+        if let Some((_, Some(buffer))) = offscreen {
             encoder.copy_texture_to_buffer(
                 out.texture().as_image_copy(),
                 TexelCopyBufferInfo {
@@ -809,7 +1020,11 @@ impl Engine {
                         ..Default::default()
                     },
                 },
-                out.texture().size(),
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
             );
         }
         self.queue.submit([encoder.finish()]);

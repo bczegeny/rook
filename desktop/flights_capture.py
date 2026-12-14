@@ -102,8 +102,6 @@ class Camera:
             gl.free.append((tex, sync, (bw, bh)))
         gl._build = build
         self.W, self.H = W, H
-        self.probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
-        self.sprites = {}
 
     def dust(self, sc, centre, k=1.0):
         cx, cy = centre
@@ -128,30 +126,8 @@ class Camera:
         return image
 
     def names(self, cr, sc, cx, cy, scale):
-        """The flights' names as the overlay's _append_flight_names lays them, in Cairo."""
-        fl = sc.flights
-        for text, x, top, alpha, t_r, anchor, grow, kind, cut, tint in fl.spots if fl is not None else ():
-            key = (text, scale, grow, kind, tint)
-            if key not in self.sprites:
-                self.sprites[key] = ov._flight_sprite(self.probe, text, scale, grow, kind, tint)
-            sprite, geo = self.sprites[key], fl.geometry(text, grow, kind)
-            sx, sy = fl.corner(geo, x, top, anchor)
-            px, py = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale
-            cr.set_source_surface(sprite, px, py)  # The sprite carries its own device scale.
-            tail, reveal = fl.tail(geo, sx, cut), 0.0 <= t_r < ov.REVEAL_SECONDS
-            if tail is not None and reveal:  # A cut name revealing: the reveal first, then its fade.
-                cr.push_group()
-                cr.mask(ov._reveal_mask(geo[0], t_r, ov.FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
-                cr.pop_group_to_source()
-            if tail is not None:  # A cut name, or a line too wide for the stage, fades out.
-                fade = cairo.LinearGradient(cx + tail[0], 0, cx + tail[1], 0)
-                fade.add_color_stop_rgba(0, 0, 0, 0, 1.0 if reveal else alpha)
-                fade.add_color_stop_rgba(1, 0, 0, 0, 0)
-                cr.mask(fade)
-            elif reveal:
-                cr.mask(ov._reveal_mask(geo[0], t_r, ov.FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
-            else:
-                cr.paint_with_alpha(alpha)
+        if sc.flights:
+            sc.flights.paint_names(cr, cx, cy, scale)
 
     def close(self):
         self.ctx.clear_current()
@@ -1217,32 +1193,35 @@ def check_bounded():
 
 
 def check_crescent_wrap():
-    """A planet round either end of the crescent fades whole: every grain of it and its moons in place, all lit by
-    one factor, rising smoothly from 0 to 1 as it comes in at the left and falling smoothly to 0 as it leaves at the
-    right, never pieced together or scattered into dust."""
+    """Both turns keep the planet and moon whole. The wake dies and reverses behind them."""
     flock = fm.Familiars(fm.CRESCENT)
     flock.add("a", "A", "bell", 0.0)
     flock.spawn("a", "a1", 0.0)
-    for k in range(90):
-        flock.step(k / FPS)
-        flock.rows(k / FPS)
-    b, now = flock.bodies["a"], 1.5
-    for u0, step, last in ((0.0, 1.0, 0.0), (1.0 - 2.0 * fm.EDGE_U, -1.0, 1.0)):  # In at the left, out at the right.
-        for k in range(41):
-            b.theta = fm.TAU * (u0 + 2.0 * fm.EDGE_U * k / 40 - 0.5)
+    b = flock.bodies["a"]
+    turns = 0
+    for k in range(16 * FPS):
+        now, previous, speed = k / FPS, b.angle, b.spin_rate
+        flock.step(now)
+        if not k:
+            continue
+        assert abs(b.angle - previous) < 0.006 and abs(b.angle) <= math.pi / 4
+        if speed * b.spin_rate < 0:
+            turns += 1
+            assert abs(b.spin_rate) < 0.003 and max(flock._trace_rows(now)[2::11]) < 1e-5
+        if k % 12 == 0 or speed * b.spin_rate < 0:
             chunks, used = flock._body_rows(b, now), dict(flock.pool.used)
             assert len(chunks) == 2, "its moon draws beside it"
-            rows, f = flock.rows(now), []
+            rows = flock.rows(now)
             for slot, data in chunks:
                 for j, i in enumerate(grains(slot, used)):
-                    assert rows[11 * i:11 * i + 2] == data[11 * j:11 * j + 2], ("every grain holds its place", u0, k)
-                    if data[11 * j + 2] > 1e-4:
-                        f.append(rows[11 * i + 2] / data[11 * j + 2])
-            assert max(f) - min(f) < 1e-9, ("one fade for every grain and moon", u0, k)
-            d = step * (f[0] - last)
-            assert -1e-9 <= d <= 0.12, ("it fades smoothly one way, with no pop", u0, k, last, f[0])
-            last = f[0]
-        assert abs(last - (1.0 if step > 0 else 0.0)) < 1e-9, (u0, last)
+                    assert rows[11 * i:11 * i + 3] == data[11 * j:11 * j + 3], ("whole planet and moon", k)
+            wake = flock._trace_rows(now)
+            for x, y, v in zip(wake[::11], wake[1::11], wake[2::11]):
+                if v:
+                    angle = math.atan2(x / flock.stage.rx, y / flock.stage.ry)
+                    assert (b.angle - angle) * b.spin_rate > 0
+                    assert abs(math.hypot(x / flock.stage.rx, y / flock.stage.ry) - 1) < 0.025
+    assert turns == 2
 
 
 def check_orrery_spiral():
@@ -1253,34 +1232,24 @@ def check_orrery_spiral():
     holds still. Only once it has gone does the next form start: the resting loop then rises."""
     # A turning grain can cross more of the screen as its radius falls. Follow each radius on the widest ellipse.
     st = fm.ORRERY
-    _, spread = fm.count_scale(12)
-    rx, ry = st.rx * spread, st.ry * (0.6 + 0.4 * spread ** 2)
+    rx, ry = st.rx, st.ry
     body = types.SimpleNamespace(last=(rx, st.cy), theta=fm.TAU / 4, finish_at=None,
-                                 spread=spread, slot=0, grains=range(32), old=None, young=[])
-    probe = types.SimpleNamespace(stage=st, closing=True, return_seats=None, loop_y=0, trace_slot=len(body.grains),
-                                  trace_spread=spread, trace_phase=0.0, trace_a=1.0, bodies={0: body})
-    trace = [v for j in range(st.trace) for v in (*st.at(fm.TAU * j / st.trace, spread)[:2], 1.0, *([0.0] * 8))]
+                                 slot=0, grains=range(32), old=None, young=[])
+    probe = types.SimpleNamespace(stage=st, closing=True, orbit_fit=None, loop_y=0, bodies={0: body})
+    flock = fm.Familiars(st)
+    flock.add("a", "A", "bell", 0.0)
+    for i in range(3 * FPS):
+        flock.step(i / FPS)
+    flock.closing = True
+    light = sum(flock._trace_rows(3.0)[2::11])
+    assert light > 0
     radii = [1.0] * len(body.grains)
     for step in range(1, 101):
         k = 1.0 - step / 100
-        probe.open_k = k
-        rows = fm.fold(probe, [rx, st.cy, 1.0, *([0.0] * 8)] * len(body.grains) + trace, 0.0, k)
-        rim = rows[probe.trace_slot * 11:]
-        radii_now = [math.hypot(x / rx, (y - st.cy) / ry) for x, y in zip(rim[::11], rim[1::11])]
-        if step <= 10:
-            assert all(abs(r - 1) < 1e-6 for r in radii_now), "the ring spins at full radius"
-        if step == 40:  # It swirls first and draws in after, so a tail is inside by 40%.
-            assert min(radii_now) < 0.85 and max(radii_now) > 0.999 and min(rim[2::11]) > 0, "lit tails feed the beams"
-            assert sum(r < 0.9 <= radii_now[i - 1] for i, r in enumerate(radii_now)) == 1, "one planet, one inward arc"
-        if step in (35, 45):
-            angles = sorted(math.atan2(x / rx, (y - st.cy) / ry)
-                            for x, y, v, r in zip(rim[::11], rim[1::11], rim[2::11], radii_now)
-                            if r > 0.99 and v > 0.01)
-            assert len(angles) > 8 and max((a - angles[i - 1]) % fm.TAU for i, a in enumerate(angles)) < fm.TAU / 8, (
-                step, "the lit rim still surrounds the loop as one planet draws its trail")
-        if step == 100:
-            assert not any(rim[::11] + rim[1::11] + rim[2::11]), "the ring ends at the loop"
-        rows = rows[:probe.trace_slot * 11]
+        flock.open_k = probe.open_k = k
+        wake = flock._trace_rows(3.0)
+        assert math.isclose(sum(wake[2::11]), light * k ** (2 * fm.SCREEN_GAMMA), abs_tol=1e-12)
+        rows = fm.fold(probe, [rx, st.cy, 1.0, *([0.0] * 8)] * len(body.grains), 0.0, k)
         cy = fm.infold_scale(probe) * st.cy
         points = [(x / rx, (y - cy) / ry) for x, y in zip(rows[::11], rows[1::11])]
         for j, (x, y) in enumerate(points):
@@ -1326,7 +1295,7 @@ def check_orrery_spiral():
                 assert flock.closing and fl.give == 1.0 and sc.dispatch is not None and sc.form == closing["form"], (
                     end, now, "the orrery spirals in, not cut in place, the send's form held")
                 assert fl.y_anchor == closing["y"], (end, now, "the anchor holds")
-                ring = fm.ORRERY.rx * flock.trace_spread * fm.infold_scale(flock)
+                ring = fm.ORRERY.rx * fm.infold_scale(flock)
                 assert fl.out > 0.7 or not fl.spots, (end, now, "a newborn's name fades as it draws in")
                 assert all(abs(spot[1]) < ring for spot in fl.spots), (end, now, "and draws in with it")
                 assert sc.dispatch_y_offset() == 0.0, (end, now, "Rook holds at the send's place")
@@ -1408,13 +1377,15 @@ def check_landed_stacks():
     """On the stage at 1, 10 and 20 landed lines: every landed part draws inside the 1540 x 720 window and meets no
     planet, moon or name; the shown lines plus the fold's count equal the landed count. A first landed line moves no
     seat and not the loop: a twin with no landed line is the reference."""
-    k = ov.COMPANION_SCALE
     for n in (1, 10, 20):
         sc, clock, run = live(range(6), staged=True)
         feed(sc, {"flights": roster(range(6), landed=range(30, 30 + n))}, clock.t)
         run(4.0)
         fl, st = sc.flights, ov.CompanionStage()
-        flock, (cx, cy) = fl.flock, st.centre(0.0)
+        st.step(sc, 0.0)
+        st.step(sc, clock.t)
+        k = st.zoom
+        flock, (cx, cy) = fl.flock, st.centre(clock.t)
         off = sc.rest_y_offset()
         left, top, right, bottom = -cx / k, -cy / k - off, (st.w - cx) / k, (st.h - cy) / k - off
         small = flock.stage.name_scale * fm.LANDED_SCALE
@@ -1515,7 +1486,7 @@ def check_window_height():
         assert -ov.WIDTH / 2 <= bx and bx + bw <= ov.WIDTH / 2 and top <= by and by + bh <= bottom, (by + bh, bottom)
     names = [s for s in fl.spots if s[7] == "name"]
     front = sum(1 for b in fl.flock.bodies.values()  # Behind the loop, at a crescent's end, or with no room: no name.
-                if b.last[2] > -0.1 and fm.whole(fl.flock.stage, b.theta) > 0.1 and (b.fit is None or b.fit >= fm.NAME_FADE))
+                if b.last[2] > -0.1 and (b.fit is None or b.fit >= fm.NAME_FADE))
     assert 0 < front <= len(names) <= 20, (front, len(names))
     for text, x, y, _a, _t, anchor, grow, kind, cut, _ in names:
         geo = fl.geometry(text, grow, kind)

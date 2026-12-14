@@ -26,6 +26,8 @@ import re
 import types
 import zlib
 
+import peek
+
 TAU = 2.0 * math.pi
 sin, cos, exp, sqrt = math.sin, math.cos, math.exp, math.sqrt
 POOL = 1800  # Every flights grain on screen, all threads and subagents together, stays inside these slots.
@@ -970,7 +972,7 @@ def panel_loop_scale(half):
 
 class Stage:
     """Where the orbit sits, in the presence's logical pixels about its centre, how big a body is, how big its name
-    is against the fan's names, and whether a whisper-thin trace of the orbit shows (the companion display). tilt
+    is against the fan's names, and how many grains the wakes share. tilt
     turns the orbit in the screen's plane; warp below 0 speeds a body through the orbit's ends, so bodies on a flat
     orbit spread evenly along it rather than stack at its ends; box (half width, top, bottom) is the stage's edge, which
     every body and name stays 24 px inside except on the fitted Panel; grains is the most grains a body takes."""
@@ -981,7 +983,7 @@ class Stage:
         self.panel = panel
         self.loop_scale = panel_loop_scale(box[0]) if panel else 1.0
         self._fitted = {}
-        self.arc = arc  # A crescent: the orbit shows only this half angle about its front; see at() and whole().
+        self.arc = arc  # A crescent: the orbit shows only this half angle about its front; see at().
         self.rx, self.ry, self.cy, self.size, self.name_scale, self.grain_rad = rx, ry, cy, size, name_scale, grain_rad
         self.trace, self.tilt, self.warp, self.box, self.grains = trace, tilt, warp, box, grains
         self.dim, self.names, self.stands = dim, names, stands  # stands: bodies take STANDS' heights, not size.
@@ -1135,12 +1137,14 @@ class Stage:
                 return False
         return True
 
-    def at(self, th, spread=1.0):
+    def at(self, th, spread=1.0, fit=None):
         """Orbit place for angle th: x, y, and depth z (1 in front, below the loop; -1 behind, above it). spread
         widens the orbit as the count rises."""
-        if self.arc:  # A crescent: the whole round maps onto the front arc, so a body crosses it left to right, at an
-            th = math.asin((2.0 * arc_u(th) - 1.0) * sin(self.arc))  # even pace across, so none crowd at its ends.
-        th = th + self.warp * sin(2.0 * th)
+        if fit or self in (COMPANION, ALWAYS, CRESCENT, ORRERY):
+            arc, span = _window(self, fit)
+            angle = arc + span * (arc_u(th) - 0.5) if span < TAU else th - 0.22 * sin(2 * th)
+            return _ellipse(self, fit, angle)
+        th += self.warp * sin(2.0 * th)
         z = cos(th)
         x, y = self.rx * spread * sin(th), self.ry * (0.6 + 0.4 * spread * spread) * z
         if self.tilt:
@@ -1149,7 +1153,8 @@ class Stage:
         return x, self.cy + y, z
 
 
-TRACE = 150  # Grains in the orbit's line (see TRACE_LIGHT); a finished planet's ripple lifts these same grains.
+TRACE = 150  # A fixed pool shared by the live planets' wakes.
+TRAIL_SECONDS, TRAIL_MAX = 2.5, 0.35
 HINT_BOX = (52.0, 41.0, 49.0)  # The main overlay's "LAST ANSWER" hint under the loop: half width, ink top and bottom.
 
 
@@ -1163,31 +1168,21 @@ NAME_ROOMS = ((3, 240.0), (6, 200.0), (None, 150.0))  # The main overlay's name 
 OVERLAY = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
                 grains=160, trace=TRACE, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS, dim=1.0, hint=HINT_BOX,
                 rooms=NAME_ROOMS)
-# The companion stage (logical px; it draws at 2x): bodies STAGE_WORLD of 24 px a radius, on a wide, flat orbit
-# tilted 12 degrees, out to about 80 px from its edges. Seated evenly from 30 degrees off its top, none sits straight
-# above or below the loop, where the title block and the send fan live.
-STAGE_WORLD = 0.85  # The stage's world size: body, rings and moons together; names keep theirs (the owner, 2026-12-06).
-COMPANION = Stage(rx=300.0, ry=105.0, cy=-12.0, size=24.0 * STAGE_WORLD, name_scale=0.8, grain_rad=1.22,
-                  tilt=0.21, trace=TRACE, box=(385.0, -172.0, 188.0), name_room=300.0)
-# The always-on main overlay: the main overlay's place and sizes at 0.6 of its brightness (0.9), with no names.
-ALWAYS = Stage(rx=290.0, ry=70.0, cy=70.0, size=11.0, name_scale=1.0, grain_rad=1.12, tilt=0.21, warp=-0.3,
-               grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), stands=True, rings=RINGS,
-               hint=HINT_BOX, rooms=NAME_ROOMS)
-# The main overlay's two orbits. Docked at the top of the monitor, a hover opens the crescent: the front arc only,
-# below the loop, each planet crossing it left to right, dissolving into dust at its right end and forming again at
-# its left, so none passes behind the loop or above the monitor's edge. Its view unfurls (see _trace_rows and fold).
-# Down round a send's presence there is room for the orrery: a whole flat round, its far side passing behind, opening
-# on a ripple (see fold and wave_rows). The orrery turns about the send's presence, far below the window's top (183 px
-# on a 768 px monitor): its box's top sits clear of its far side, so no planet is pulled off the orbit's line.
-CRESCENT = Stage(rx=272.0, ry=62.0, cy=20.0, size=15.0, name_scale=1.0, grain_rad=1.12, trace=TRACE, grains=160,
-                 box=(370.0, -67.0, 303.0), hint=HINT_BOX, arc=1.5)
-ORRERY = Stage(rx=250.0, ry=66.0, cy=24.0, size=15.0, name_scale=1.0, grain_rad=1.12, trace=TRACE, grains=160,
-               warp=-0.22, box=(370.0, -120.0, 303.0), hint=HINT_BOX)
+# The resting overlay shows the lower half of the same ellipse used for sends and the companion.
+RING_Y = peek.ring_ry(1, 0)
+COMPANION = Stage(rx=250.0, ry=RING_Y, cy=0.0, size=15.0, name_scale=0.8, grain_rad=1.22,
+                  trace=TRACE, box=(430.0, -210.0, 230.0), name_room=300.0)
+ALWAYS = Stage(rx=250.0, ry=RING_Y, cy=0.0, size=15.0, name_scale=1.0, grain_rad=1.12,
+               grains=120, dim=0.54, names=False, box=(370.0, -67.0, 303.0), trace=TRACE,
+               hint=HINT_BOX, rooms=NAME_ROOMS, arc=math.pi / 2)
+CRESCENT = Stage(rx=250.0, ry=RING_Y, cy=0.0, size=15.0, name_scale=1.0, grain_rad=1.12, trace=TRACE, grains=160,
+                 box=(370.0, -67.0, 303.0), hint=HINT_BOX, arc=math.pi / 2)
+ORRERY = Stage(rx=250.0, ry=RING_Y, cy=0.0, size=15.0, name_scale=1.0, grain_rad=1.12, trace=TRACE, grains=160,
+               warp=-0.22, box=(370.0, -220.0, 303.0), hint=HINT_BOX)
 MAIN_ORBITS = (CRESCENT, ORRERY)
 # The Panel shares the Orrery's motion. At the front, a hovered world needs 30 px for its moons and 21 for its name.
 PANEL = Stage(rx=250.0, ry=65.0, cy=0.0, size=10.5, name_scale=0.9, grain_rad=1.12, trace=TRACE, grains=160,
               warp=-0.12, tilt=-0.045, box=(370.0, -112.0, 112.0), base=ORRERY, panel=True)
-EDGE_U = 0.035  # A crescent's ends: a planet fades out over this share of the round as it leaves, and in as it comes.
 HOVER_LIFT = 0.16  # On a main overlay orbit a hovered planet rises toward you by this share of its size,
 HOVER_DIM = 0.45  # the others dim by this share, and the orbit eases to a stop while the pointer rests on it.
 
@@ -1198,12 +1193,18 @@ def arc_u(theta):
     return ((theta + math.pi) % TAU) / TAU
 
 
-def whole(stage, theta):
-    """How whole a planet at theta is on a crescent: 0 at the arc's ends, 1 between them; 1 on any other stage."""
-    if not stage.arc:
-        return 1.0
-    u = arc_u(theta)
-    return smooth(u / EDGE_U) * smooth((1.0 - u) / EDGE_U)
+def _window(stage, fit):
+    return (fit["arc"], fit["span"]) if fit else (0.0, 2 * stage.arc if stage.arc else TAU)
+
+
+def _ellipse(stage, fit, angle):
+    z = cos(angle)
+    x, y = peek.seat(sin(angle), z, fit) if fit else (stage.rx * sin(angle), stage.cy + stage.ry * z)
+    return x, y, z
+
+
+def _window_fade(u):
+    return smooth(min(u, 1.0 - u) / 0.075)
 
 
 def _dim(data, dim):
@@ -1342,6 +1343,9 @@ class Body:
         self.slot = self.grains = None
         self.rails = None  # The rails its grains were built for (see rails()): a change crossfades to the new set.
         self.last = None
+        self.angle = None
+        self.spin_rate = 0.0
+        self.orbit_fit = None
         self.seed = seed
         self.shrink, self.spread = 1.0, 1.0  # Its size and its orbit's width for the number of threads on screen.
         self.old = None  # (slot, grains, since): the grain set it crossfades out of after a new budget.
@@ -1409,6 +1413,8 @@ class Body:
     def home(self, now, ahead=0.0):
         """Its seat's place (x, y, z) at now, or ahead seconds later if nothing changes meanwhile."""
         st = self.stage
+        if self.angle is not None:
+            return _ellipse(st, self.orbit_fit, self.angle + ahead * self.spin_rate)
         if st.rings:  # Its ring seat, eased from the last one, with a slow drift of its own.
             k = smoother((now + ahead - self.seat_at) / GLIDE)
             (fx, fy), (sx, sy) = self.xy_from or self.xy, self.xy
@@ -1419,7 +1425,7 @@ class Body:
         if ahead:  # The orbit's pace and the seat's own ease, as step() moves them.
             k = smoother((now + ahead - self.seat_at) / GLIDE)
             theta = self.seat_from + ORBIT * ahead + (self.seat - self.seat_from) * k
-        return st.at(theta, self.spread)
+        return st.at(theta, self.spread, self.orbit_fit)
 
     def place(self, now):
         """Screen centre (x, y) about the presence, depth z, and size in px per unit of its radius. It condenses at
@@ -1427,6 +1433,8 @@ class Body:
         st = self.stage
         x, y, z = self.home(now)
         size = self.size(z) * (1.0 + HOVER_LIFT * getattr(self, "lift_k", 0.0))
+        if self.orbit_fit or self.angle is not None:
+            return x, y, z, size * (self.orbit_fit["scale"] if self.orbit_fit else 1.0)
         if st.panel:
             # Keep the centre on the trace. A new world can join a wide orbit before its size catches up.
             hw, _, bottom = st.box
@@ -1464,7 +1472,7 @@ class Body:
             x0 = x - half
         else:
             x0 = max(lo, min(hi - 2.0 * half, x - half))
-        if self.stage.box is not None:
+        if self.stage.box is not None and not self.orbit_fit:
             edge = self.stage.box[0] - 24.0
             x0 = max(-edge, min(edge - 2.0 * half, x0))
         return x0, x0 + 2.0 * half
@@ -1509,6 +1517,7 @@ class Familiars:
         landed and detail lines); gid0 is the instance number the dust shader gives the pool's first slot (0 when
         flights rows come first among the extra rows)."""
         self.stage, self.loop_y = stage, loop_y
+        self.orbit_fit = None
         self.measure = measure or (lambda name: 10.0 * len(name) * stage.name_scale * NAME_SIZE)
         self.measure_label = measure_label or (lambda text: 0.82 * self.measure(text))
         # The shader makes about one grain in eight a sparkle by its instance number; planets keep them, as the loop
@@ -1526,18 +1535,18 @@ class Familiars:
         self._pulses = set()  # The overlay's pulses already taken in (see pulse_rows).
         self.quiet = 0.0  # How far the other planets have settled while one asks.
         self.landed = {}  # {flight id: Landed}: finished work, shown as quiet lines on the companion stage.
-        self.open_k = 1.0  # API: how far the view has opened, 0 to 1: the orbit's line opens out of the loop with it.
+        self.open_k = 1.0  # How far the view has opened, from 0 to 1.
         self.hush = 0.0  # API: how far a send's fan hushes the names, 0 to 1. A newborn's name still shows (see names).
         self.closing = False  # API: the view closes (open_k falls): the orrery then spirals in (see fold).
-        self.return_seats = None
+        self.sway = 0.0
         self.spin = self.spin_v = 0.0  # The orrery's pace, a share of ORRERY_SPIN, and its rate of change.
         self.ripples = []  # (orbit angle, at): a finished planet's ripple, running both ways round the orbit's line.
         self.shocks = []  # When genesis bursts: its wave runs out from the loop across the orbit (see shock).
         self.throws = []  # (tid, at): Rook's sends thrown as orbs from the loop into planets in flight (see throw).
-        self._ring = None  # (spread, the orbit's line sampled for the genesis wave): see wave_rows.
-        self.trace_slot = None  # The orbit's line, in slots of its own (taken on first use).
+        self._ring = None  # Cached ellipse samples for the genesis wave.
+        self.trace_slot = None  # The shared pool of trail grains.
         self.trace_spread = 1.0  # The orbit line's width, eased as the planets' is.
-        self.ring_w = [0.0] * len(stage.rings or ())  # Each ring line's light, eased (see _orbit_at).
+
         self.landed_t, self.fold = None, None  # When the landed layout last ran (its glide); the fold line.
         self.hovered, self.hover_a = None, 0.0  # The body under the pointer, and its detail line's alpha.
         self.hover_k = 0.0  # How far the orbit has stopped and the others dimmed for a hovered planet (main orbits).
@@ -1558,6 +1567,7 @@ class Familiars:
         if seat is None:
             seat = self._nearest_seat(origin) if origin is not None else random.Random(seed).uniform(0, TAU)
         b = Body(tid, name, family, at, origin, seat, self.stage, seed)
+        b.orbit_fit = self.orbit_fit
         b.spread = self.trace_spread  # It joins on the orbit's line as drawn now, and eases with it from there.
         b.shrink = next((o.shrink for o in self.bodies.values() if o.finish_at is None), 1.0)  # At the others' size.
         b.name_half = self.measure(name) / 2.0
@@ -1955,15 +1965,12 @@ class Familiars:
                 self.spin += self.spin_v * dt / 2
             closing = 1.0 - self.open_k if self.closing else 0.0
             orbit = ORRERY_SPIN * self.spin * pace * (1.0 + 9.0 * smooth(closing / 0.14))
+        arc, span = _window(self.stage, self.orbit_fit)
+        if span < TAU:
+            orbit = 0.0
+        self.sway += dt * pace
+        sway = 0.25 * sin(TAU * self.sway / 16)
         self.trace_phase = getattr(self, "trace_phase", 0.0) + orbit * dt
-        if not self.closing:
-            self.return_seats = None
-        live = any(b.finish_at is None for b in self.bodies.values())
-        self.trace_a = min(1.0, max(0.0, getattr(self, "trace_a", 0.0) + (dt if live else -dt) / 0.8))
-        if self.stage.rings:  # Each ring's line eases in or out as it starts or stops holding a seat.
-            used = len(self._rings_in_use())
-            self.ring_w = [w + max(-dt / 0.8, min(dt / 0.8, (1.0 if k < used else 0.0) - w))
-                           for k, w in enumerate(self.ring_w)]
         asking = any(b.asking_at is not None and b.answered_at is None and b.finish_at is None
                      for b in self.bodies.values())
         self.quiet += max(-dt / 0.6, min(dt / 0.6, (1.0 if asking else 0.0) - self.quiet))
@@ -1976,7 +1983,7 @@ class Familiars:
         e = 1.0 - math.exp(-dt / 0.5)
         self._cut()
         self.trace_spread += (spread - self.trace_spread) * e
-        for b in self.bodies.values():
+        for slot, b in enumerate(self.bodies.values()):
             # Eased toward the count's size and width: about a second and a half to settle, never a jump.
             b.shrink += (shrink - b.shrink) * e
             b.spread += (spread - b.spread) * e
@@ -1997,6 +2004,13 @@ class Familiars:
             b.seat += orbit * dt
             b.seat_from += orbit * dt
             b.theta = b.seat_from + (b.seat - b.seat_from) * k
+            if self.orbit_fit or self.stage in (COMPANION, ALWAYS, CRESCENT, ORRERY):
+                goal = (arc + span * ((slot + 0.5 + sway) / len(self.bodies) - 0.5) if span < TAU
+                        else b.theta - 0.22 * sin(2 * b.theta))
+                old = goal if b.angle is None else b.angle
+                delta = math.remainder(goal - old, TAU)
+                b.angle = old + delta * (1 if span == TAU and abs(delta) < 0.03 else 1 - exp(-4 * dt))
+                b.spin_rate = (b.angle - old) / dt if dt else 0.0
             live = [y for y in b.young if y.gone is None]
             for k, y in enumerate(live):
                 y.place = k if y.place is None else y.place + (k - y.place) * (1.0 - math.exp(-dt / 0.8))
@@ -2100,7 +2114,7 @@ class Familiars:
             for i in range(48):
                 at = {}
                 for b in live:
-                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread)
+                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread, self.orbit_fit)
                     at[b] = (x, y, st.size * shrink * (1.0 + 0.16 * z))
                 places.append(at)
         narrowest = {}
@@ -2109,6 +2123,9 @@ class Familiars:
                 narrowest[b] = min(narrowest.get(b, 1e9), hi - lo)
         for b in live:
             b.room_w = min(st.name_room, max(NAME_FLOOR, narrowest.get(b, st.name_room)))
+
+    def _lane(self):
+        return self.orbit_fit["left"], self.orbit_fit["right"]
 
     def _stretches(self, at, seated=False, names=True):
         """Where each body's name may draw, (left, right), with the bodies at at ({body: (x, y, size)}): 24 px inside
@@ -2125,7 +2142,7 @@ class Familiars:
         lx, ly = LOOP_BOX
         out = {}
         for b, (x, y, size) in at.items():
-            lo, hi = -edge, edge
+            lo, hi = self._lane() if self.orbit_fit else (-edge, edge)
             top = y + extent(b.plan)[2] * size + NAME_GAP
             if not st.rings and top - 8.0 < self.loop_y + ly and self.loop_y - ly < top + 14.0 * ns + 8.0:
                 lo, hi = (max(lo, lx + 8.0), hi) if x >= 0.0 else (lo, min(hi, -lx - 8.0))  # Its row crosses the loop.
@@ -2176,7 +2193,8 @@ class Familiars:
         for p, q in pairs:  # Still meeting: the left one is cut short of the right one.
             out[p][1] = max(0.0, min(out[p][1], out[q][0] - space - out[p][0]))
         edge = st.box[0] - 24.0 if st.box is not None else 1e9  # A stretch closed past the edge: kept inside it.
-        return {b: (max(-edge, min(edge - w, x0)), max(-edge, min(edge - w, x0)) + w) for b, (x0, w) in out.items()}
+        left, right = self._lane() if self.orbit_fit else (-edge, edge)
+        return {b: (max(left, min(right - w, x0)), max(left, min(right - w, x0)) + w) for b, (x0, w) in out.items()}
 
     def _shown(self, name, full, wide):
         """(shown text, cut width): the whole name if it fits wide; else the whole words that fit, less any small
@@ -2227,7 +2245,7 @@ class Familiars:
         for b in self.bodies.values():
             got = self._body_rows(b, now)
             dim = 1.0 - HOVER_DIM * self.hover_k if self.hovered != b.tid else 1.0
-            dim *= whole(self.stage, b.theta) ** 2.2  # Round either end of a crescent it fades whole, never in dust.
+
             if dim < 1.0:
                 got = [(slot, _dim(data, dim)) for slot, data in got]
             chunks += got
@@ -2336,6 +2354,8 @@ class Familiars:
         b.last = (x, y, z, size, pts)
         chunks.append((b.slot, pts))
         b.low = extent(b.plan)[2] * size  # Its name starts under its system: its moonlets never cross it.
+        if self.orbit_fit:
+            b.low = SYSTEM_TALL * size
         for yg in b.young:
             if yg.slot is not None:
                 chunks.append((yg.slot, self._young_rows(b, yg, now, x, y, size, light * breath ** SCREEN_GAMMA,
@@ -2366,80 +2386,39 @@ class Familiars:
                 -0.5 * ((d - front) / RIPPLE_SIGMA) ** 2)
         return lift
 
-    def _rings_in_use(self):
-        """On a ring stage, the radii of the rings that hold a seat now, inside out."""
-        n, out, cum = sum(1 for b in self.bodies.values() if b.finish_at is None), [], 0
-        for radius, seats in self.stage.rings:
-            out.append(radius)
-            if seats is None or n <= cum + seats:
-                break
-            cum += seats
-        return out
-
-    def _orbit_at(self, i, n, spread):
-        """Grain i of n on the orbit's line, about the loop: (x, y, z, light share). On a ring stage, a half ring
-        below the loop for each ring (each holds its share of the grains always, so none jumps when a ring comes or
-        goes), its grains flowing slowly round and fading at its ends; a ring not in use is dark (see ring_w)."""
-        st, ly, ph = self.stage, self.loop_y, getattr(self, "trace_phase", 0.0)
-        if not st.rings:
-            th = TAU * i / n + ph
-            x, y, z = st.at(th, spread)
-            return x, y - ly, z, whole(st, th)
-        k = len(st.rings)
-        per = n // k
-        ring = min(i // per, k - 1)
-        r = st.rings[ring][0]
-        f = (i % per / per + ph / math.pi) % 1.0
-        phi = math.radians(-12.0 + 204.0 * f)
-        z = sin(phi)
-        return r * cos(phi), r * z, z, smooth(f / 0.12) * smooth((1.0 - f) / 0.12) * self.ring_w[ring]
-
     def _trace_rows(self, now):
-        """The orbit's line as dust rows (TRACE of them). It opens out of the loop with the view, parts round every
-        planet and its name, glows as a ripple passes, and fades once nothing orbits."""
-        st, ly, n = self.stage, self.loop_y, TRACE
-        unfurl = st.base is CRESCENT
-        grow = 1.0 if unfurl or st.base is ORRERY and self.closing else 0.25 + 0.75 * ease_out(self.open_k)
-        fade = 1.0 if unfurl or self.closing else smooth((self.open_k - 0.3) / 0.7)  # In as the opening wave settles.
-        drawn = 0.56 * ease_out(self.open_k)  # Unfurling: the line draws out both ways from under the loop.
-        ph = getattr(self, "trace_phase", 0.0)
-        alpha = getattr(self, "trace_a", 0.0)
-        rad = st.grain_rad * 0.95
-        gaps = []
-        ignite = []  # (x, y, strength) of each seat a big bang is about to light, and lights, then lets go.
-        for b in self.bodies.values():
-            if b.last is None:
+        """Sample behind each moving system. A reversal extinguishes its wake before the direction changes."""
+        st, fit = self.stage, self.orbit_fit
+        arc, span = _window(st, fit)
+        out = [0.0] * (11 * TRACE)
+        n = len(self.bodies)
+        for i, b in enumerate(self.bodies.values()):
+            if b.angle is None or not b.spin_rate:
                 continue
-            bx, by, _, size, _ = b.last
-            if b.finish_at is None:
-                r = size * reach(b.plan) * 1.25
-                if b.bang_at is not None:  # The gap opens as the planet forms.
-                    r *= 1.0 - 0.8 * smooth(0.6 - (now - b.bang_at))
-                gaps.append((bx, by, r, 0.6 * r, 2.0 * r, by + b.low + NAME_GAP + 7.0, b.half, b.half + 10.0))
-            if b.bang_at is not None and -0.1 < now - b.bang_at < BANG_SEED + 1.0:
-                k = now - b.bang_at
-                ignite.append((bx, by, smooth(k / BANG_SEED) * (1.0 - smooth((k - BANG_SEED) / 1.0))))
-        out = []
-        hit = self._shock_lift(now) if self.shocks else 0.0
-        for i in range(n):
-            x, y, z, share = self._orbit_at(i, n, self.trace_spread)
-            x, y = x * grow, ly + y * grow
-            v = TRACE_LIGHT * (TRACE_BACK + (1.0 - TRACE_BACK) * (0.5 + 0.5 * z)) * alpha * share * fade
-            if unfurl and self.open_k < 1.0:
-                u = abs(arc_u(TAU * i / n + ph) - 0.5)
-                v *= smooth((drawn - u) / 0.05) * (1.0 + 2.5 * exp(-0.5 * ((drawn - u) / 0.025) ** 2))
-            for bx, by, r, falloff, edge, ny, half, name_edge in gaps:
-                dx = abs(x - bx)
-                if dx <= edge and abs(y - by) <= edge:  # Farther out, the gap's smoothstep is already 1.
-                    v *= smooth((math.hypot(x - bx, y - by) - r) / falloff)
-                if abs(y - ny) < 12.0 and dx < name_edge:
-                    v *= smooth((dx - half - 4.0) / 6.0)
-            v *= 1.0 + self._ripple_lift(x, y, now, TRACE_RIPPLE)
-            # The genesis wave meets the line: all of it flashes. Nothing moves, so it stays on the planets' orbit.
-            v *= 1.0 + SHOCK_LIFT * hit
-            for bx, by, sb in ignite:  # Where a planet is about to be born, the line gathers light.
-                v *= 1.0 + IGNITE_LIFT * sb * exp(-0.5 * (math.hypot(x - bx, y - by) / IGNITE_SIGMA) ** 2)
-            out.extend((x, y, v ** SCREEN_GAMMA if v > 0.0 else 0.0, 0.45 * z, 0.0, 0.0, rad, 0.5, 1.0, 1.0, 1.0))
+            reach = max(-TRAIL_MAX, min(TRAIL_MAX, b.spin_rate * TRAIL_SECONDS))
+            light = 0.55 * smooth(abs(reach) / 0.08) * self.open_k * (self.open_k if self.closing else 1.0)
+            if self.hovered != b.tid:
+                light *= 1 - HOVER_DIM * self.hover_k
+            if b.bang_at is not None:
+                light *= smooth(((now - b.bang_at) / BANG - 0.48) / 0.52)
+            if b.finish_at is not None:
+                light *= 1 - smooth((now - b.finish_at) / 0.5)
+            x, y, _, radius = b.place(now)
+            nx, ny, _ = _ellipse(st, fit, b.angle + 0.01)
+            speed = max(1, math.hypot(nx - x, ny - y) / 0.01)
+            start = b.angle - math.copysign(2.2 * radius / speed, reach)
+            for j in range(TRACE // n):
+                f = (j + 0.5) / (TRACE // n)
+                back = start - reach * f
+                x, y, z = _ellipse(st, fit, back)
+                nx, ny, _ = _ellipse(st, fit, back + 0.01)
+                dx, dy = nx - x, ny - y
+                grain = j * n + i
+                d = ((grain * 0.618034 + 0.17) % 1 - 0.5) * (2 + 5 * f) / math.hypot(dx, dy)
+                fade = _window_fade(0.5 + math.remainder(back - arc, TAU) / span) if span < TAU else 1.0
+                v = (light * (1 - f) ** 1.6 * fade) ** SCREEN_GAMMA
+                out[11 * grain:11 * grain + 11] = (x - dy * d, y + dx * d, v, 0.45 * z, 0.0, 0.0,
+                                                    st.grain_rad * 0.95, 0.5, 1.0, 1.0, 1.0)
         return out
 
     def pour(self, tid, ports, at):
@@ -2589,7 +2568,7 @@ class Familiars:
             reveal = now - b.name_at
             a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.name_a * max(0.0, 1.0 - 2.0 * b.swap)  # Out, then the detail in.
             a *= NAME_LIGHT + (1.0 - NAME_LIGHT) * (self.hover_a if self.hovered == b.tid else 0.0)  # Hovered: full.
-            a *= whole(self.stage, b.theta) * (1.0 - HOVER_DIM * self.hover_k if self.hovered != b.tid else 1.0)
+            a *= (1.0 - HOVER_DIM * self.hover_k if self.hovered != b.tid else 1.0)
             # A planet just born in a big bang shows its new name for NEWBORN_NAME s once it has formed, through a
             # send's hush and on the orrery's far side, unless it meets the loop there.
             new = 0.0 if b.bang_at is None else 1.0 - smooth((now - b.bang_at - BANG - NEWBORN_NAME) / 0.5)
@@ -2833,6 +2812,16 @@ class Familiars:
         young = sum(1 for yg in b.young if yg.gone is None)
         meta = [w for w in (model_label(b.model), _duration(now - b.since),  # The model line.
                             f"{young} subagent{'' if young == 1 else 's'}" if young else None) if w]
+        if self.orbit_fit:
+            left, right = self._lane()
+            text = " · ".join(meta + ([b.doing] if b.doing else []))
+            text, _ = self._shown(text, self.measure_label(text), min(DETAIL_WIDE, right - left))
+            half = self.measure_label(text) / 2
+            if not text or half * 2 > right - left:
+                return []
+            x = max(left + half, min(right - half, x))
+            top = y + b.low + NAME_GAP + 22
+            return [(text, x, top, self.hover_a, 9.0, "c")]
         lx, ly = LOOP_BOX
         others = [(-lx - 16.0, self.loop_y - ly - 16.0, lx + 16.0, self.loop_y + ly + 16.0)]  # The loop, and 16 px.
         if st.hint:
@@ -3206,13 +3195,8 @@ RETURN = UNWIND_SPREAD + UNWIND_TRAVEL
 RIPPLE_TIME = 2.2  # Seconds the ripple takes from the finished planet's seat to the far side of the orbit.
 RIPPLE_SIGMA = 0.45  # Its bump's width, in radians of the orbit.
 RIPPLE_LIFT = 0.6  # How much brighter a planet glows as the bump passes it.
-TRACE_RIPPLE = 2.2  # The orbit's line glows this many times RIPPLE_LIFT: it is faint, so the ripple reads on it.
+
 UNWIND, FLIGHT, SETTLE = 0.0, RETURN, RIPPLE_TIME  # API: a landed planet's way home, then its ripple, from finish_at.
-# The orbit's line (the owner, 2026-12-06: "a little bit of faint orbit lines when you open Rook"): one whisper of dust
-# along the orbit the planets ride. It opens out of the loop with the view, drifts at the planets' pace, and parts
-# round each planet and name, so it never crosses one.
-TRACE_LIGHT = 0.30  # Its light in front of the loop, before SCREEN_GAMMA (behind it, TRACE_BACK of that).
-TRACE_BACK = 0.55
 # A send that starts a thread (the owner's pick, 2026-12-06: the satellite delivers the planet): the new planet's own
 # grains leave the satellite's port, ride the send strand as one stream and wind onto their rails at the seat.
 POUR_SPREAD = 0.7  # Seconds between its first grain leaving the port (the limb) and its last (the rings).
@@ -3241,7 +3225,7 @@ BANG = BANG_SEED + 0.4 * BANG_OUT + BANG_SPREAD + BANG_IN
 BANG_REACH = (0.5, 2.4)  # How far the burst throws a grain, in planet radii: a full burst of light, not a ring.
 BANG_LIGHT = 0.95  # A grain's light in the burst, against the loop's rest grain.
 NEWBORN_NAME = 1.2  # Seconds a newborn's name shows on it once it has formed, before a send's hush takes it again.
-IGNITE_LIFT, IGNITE_SIGMA = 3.0, 26.0  # How the orbit's line gathers light at a seat about to be lit, and how widely.
+
 RECEIVE_LIFT, RECEIVE_TIME = 1.2, 0.7  # A planet's glow as a send's light lands on it, and its fade's time constant.
 THROW_TIME = 0.75  # Seconds a send's comet takes from the loop to the planet: thrown, it slows into the planet.
 THROW_HELD = THROW_TIME + 5.0 * RECEIVE_TIME  # Seconds a throw is kept: its flight, then its planet's glow.
@@ -3359,53 +3343,16 @@ def infold_scale(flock):
 
 
 def fold(flock, rows, now, k):
-    """The view opening (k rises to 1) and closing (k falls to 0): each planet condenses at its seat as it does when
-    it is born (its limb first, then its bands, then its rings; its moonlets beside it), and the closing runs the
-    same way back. Nothing travels from the loop. The orrery closes otherwise: the whole system, its line and its
-    planets with their moons, draws in toward the loop as it turns, and fades as it nears it (see Familiars.step).
-    rows is flock.rows' output, changed in place."""
+    """Planets condense at their seats. A hover fades in place. A send draws the planets and moons into the loop.
+    Adjust the grain rows in place."""
     if k >= 1.0 or not rows:
         return rows
     st = flock.stage
     if st.base is ORRERY and flock.closing:
         progress, ly = 1.0 - k, flock.loop_y
-        gather = smooth((progress - 0.06) / 0.50)
-        phase = getattr(flock, "trace_phase", 0.0)
-        # Keep each arc tied to its planet in the spinning ring, even if the roster changes mid-return.
-        if flock.return_seats is None:
-            seats = sorted({(b.theta - phase + TAU) % TAU for b in flock.bodies.values()
-                            if b.finish_at is None and b.last is not None and b.slot is not None})
-            if len(seats) > 5:
-                seats = [seats[i * len(seats) // 5] for i in range(5)]
-            flock.return_seats = seats
-        seats = flock.return_seats
-        arc = 0
-        rim = 1.0 - smooth((progress - 0.15) / 0.40)
-        glow = 0.55 * gather * getattr(flock, "trace_a", 0.0)
-        rx = st.rx * flock.trace_spread
-        ry = st.ry * (0.6 + 0.4 * flock.trace_spread ** 2)
-        for j, i in enumerate(_rows_at(rows, flock.trace_slot, st.trace)):
-            if not seats:
-                rows[i + 2] *= k
-                continue
-            a = TAU * j / st.trace
-            while arc < len(seats) and seats[arc] < a:
-                arc += 1
-            end = seats[arc] if arc < len(seats) else seats[0] + TAU
-            start = seats[arc - 1] if arc else seats[-1] - TAU
-            # Only the dust just behind the planet peels away. Spread the rest across the vacated rim.
-            span = end - start
-            sweep = min(TAU / 5, 0.65 * span)
-            lag = min(1.0, (end - a) / sweep)
-            u = _peel(progress, lag)
-            t = u - 1.65 * u * u * (1.0 - u) * lag
-            th = phase + a + min(end - a, (a - start) * sweep / (span - sweep)) * gather
-            # Turn after the orbit's warp, just as the planet does.
-            th += st.warp * sin(2.0 * th) + _swirl(progress, lag)[1]
-            rows[i] = rx * sin(th) * (1.0 - t)
-            rows[i + 1] = ly + (st.cy - ly + ry * cos(th)) * (1.0 - t)
-            trail = glow * smooth((1.0 - lag) / 0.35)
-            rows[i + 2] = ((rows[i + 2] + 0.12 * glow) * rim + trail) * smooth((1.0 - t) / 0.59)
+        rx, ry, cx, cy = st.rx, st.ry, 0.0, st.cy
+        if fit := flock.orbit_fit:
+            rx, ry = 250 * fit["scale"], peek.ring_ry(fit["scale"], fit["fy"])
         p = _peel(progress)
         k = 1.0 - p
         release = smooth((progress - 0.15) / 0.5)  # The planet gives its shape to its trail as it turns.
@@ -3416,11 +3363,11 @@ def fold(flock, rows, now, k):
                 continue
             x, y = b.last[:2]
             # Turn the seat in the orbit's own proportions. Keep local offsets in screen pixels.
-            aspect = st.rx * b.spread / (st.ry * (0.6 + 0.4 * b.spread ** 2))
-            dy = y - st.cy
+            aspect = rx / ry
+            dx, dy = x - cx, y - cy
             # The way the seat turns: grains at the back trail and the front leads, so the planet stretches into
             # its trail instead of scattering.
-            tx, ty = dy * aspect, -x / aspect
+            tx, ty = dy * aspect, -dx / aspect
             norm = math.hypot(tx, ty) or 1.0
             tx, ty = tx / norm, ty / norm
             slots = [(b.slot, len(b.grains))]
@@ -3435,10 +3382,12 @@ def fold(flock, rows, now, k):
                 mix = (j * 0.618033989) % 1.0  # A planet with no extent trails in grain order.
                 tail = 0.75 * (0.5 - 0.5 * along[j] / reach) + 0.25 * mix if reach > 1e-6 else mix
                 q, angle = _swirl(progress, tail)
+                if fit and fit["span"] < TAU:
+                    angle = 0.0
                 r = 1.0 - _peel(q)
                 c, s = cos(angle), sin(angle)
-                rows[i] = r * (x * c + dy * aspect * s) + width * (rows[i] - x)
-                rows[i + 1] = ly + (st.cy - ly) * r + r * (dy * c - x / aspect * s) + width * (rows[i + 1] - y)
+                rows[i] = r * (cx + dx * c + dy * aspect * s) + width * (rows[i] - x)
+                rows[i + 1] = ly + (cy - ly) * r + r * (dy * c - dx / aspect * s) + width * (rows[i + 1] - y)
                 rows[i + 2] *= light * (1.0 - 0.35 * release * tail)
                 if rows[i + 10] < 0.0:
                     rows[i + 6] *= width
@@ -3447,7 +3396,7 @@ def fold(flock, rows, now, k):
     for b in flock.bodies.values():
         if b.last is None:
             continue
-        if b.bang_at is not None and now - b.bang_at < BANG:  # Its bang is its forming: the opening only lights it.
+        if flock.closing or (b.bang_at is not None and now - b.bang_at < BANG):
             slots = [(b.slot, len(b.grains))] + ([(b.old[0], len(b.old[1]))] if b.old is not None else [])
             slots += [(yg.slot, yg.grains) for yg in b.young if yg.slot is not None]
             for slot, n in slots:
@@ -3456,10 +3405,7 @@ def fold(flock, rows, now, k):
             continue
         x, y, _, size, _ = b.last
         kb = k
-        if st.base is CRESCENT:  # Each planet forms once the unfurling line has reached it (see _trace_rows), over nearly
-            # half the open, so it condenses and thins over many frames, never in two. Whole at the ends too by k 1.
-            kb = smooth((k - 1.1 * abs(arc_u(b.theta) - 0.5)) / 0.45)
-        elif st.base is ORRERY:  # The wave runs out first (see wave_rows); then the planets form, left to right.
+        if st.base is ORRERY:  # The wave runs out first. The planets form from left to right.
             kb = smooth((k - 0.4 - 0.4 * (0.5 + 0.5 * x / st.rx)) / 0.2)
         t = kb * CONDENSE
         sets = [(b.slot, b.grains, x, y, size, [g[7] for g in b.grains], CONDENSE, t)]
@@ -3564,38 +3510,33 @@ def wave_rows(flock, now, out):
     taken in as it meets it (the line then flashes: see Familiars._shock_lift). A ring stage draws none."""
     st = flock.stage
     live = [at for at in flock.shocks if 0.0 <= now - at < WAVE_TRAVEL + 0.12]
-    opening = st.base is ORRERY and 0.0 < flock.open_k < 1.0 and not flock.closing  # It spirals in with no ripple.
-    if st.rings or not (live or opening):
+    if st.rings or not live:
         return
-    ly, spread, rad = flock.loop_y, getattr(flock, "trace_spread", 1.0), st.grain_rad
-    if flock._ring is None or flock._ring[0] != spread:
+    ly, rad = flock.loop_y, st.grain_rad
+    key = (st, flock.orbit_fit, ly)
+    if flock._ring is None or flock._ring[0] != key:
         ring = []
+        arc, span = _window(st, flock.orbit_fit)
         for i in range(WAVE_GRAINS):
-            th = TAU * i / WAVE_GRAINS
-            ox, oy, z = st.at(th, spread)
-            nx, ny, _ = st.at(th + 0.02, spread)
-            ring.append((ox, oy - ly, z, nx - ox, ny - oy))
-        flock._ring = (spread, ring)
-    if opening:  # The view opens (or closes) on a ripple: the orbit's line runs out of the loop to its place.
-        k = flock.open_k
-        s = 0.25 + 0.75 * ease_out(min(1.0, k / 0.55))
-        # It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
-        light = WAVE_LIGHT * LOOP_REST * 0.8 * smooth(k / 0.2) * (1.0 - smooth((k - 0.5) / 0.5))
-        for i, (ox, oy, z, dx, dy) in enumerate(flock._ring[1]):
-            q = (5.0 + 10.0 * s) / (math.hypot(dx, dy) or 1.0)
-            v = light * (0.55 + 0.225 * (1.0 + z)) * (1.0 - 0.4 * (i % 2))
-            out.extend((s * ox, ly + s * oy, v, 0.45 * z, dx * q, dy * q, rad, 0.6, 1.0, 2.0, 1.0))
+            u = i / WAVE_GRAINS
+            th = arc + span * (u - 0.5)
+            if span == TAU:
+                th -= 0.22 * sin(2 * th)
+            ox, oy, z = _ellipse(st, flock.orbit_fit, th)
+            nx, ny, _ = _ellipse(st, flock.orbit_fit, th + 0.02)
+            ring.append((ox, oy - ly, z, nx - ox, ny - oy, _window_fade(u) if span < TAU else 1))
+        flock._ring = (key, ring)
     for at in live:
         age = now - at
         u = min(1.0, age / WAVE_TRAVEL)
         s = WAVE_FROM + (1.0 - WAVE_FROM) * (1.0 - (1.0 - u) ** 1.6)
         light = WAVE_LIGHT * LOOP_REST * (1.0 - 0.4 * u) * smooth(age / 0.06) * (
             1.0 - smooth((age - WAVE_TRAVEL + 0.04) / 0.16))
-        for i, (ox, oy, z, dx, dy) in enumerate(flock._ring[1]):
+        for i, (ox, oy, z, dx, dy, fade) in enumerate(flock._ring[1]):
             band = i % 2  # The front, then a fainter band just behind it: a wave with a little depth.
-            k = s * (1.0 - 0.02 * band)
+            k = 1.0 if flock.orbit_fit else s * (1.0 - 0.02 * band)
             q = (5.0 + 10.0 * s) / (math.hypot(dx, dy) or 1.0)  # Each grain streaks along the line, so it reads whole.
-            v = light * (0.55 + 0.225 * (1.0 + z)) * (1.0 - 0.4 * band)
+            v = light * fade * (0.55 + 0.225 * (1.0 + z)) * (1.0 - 0.4 * band)
             out.extend((k * ox, ly + k * oy, v, 0.45 * z, dx * q, dy * q, rad, 0.6, 1.0, 2.0, 1.0))
 
 

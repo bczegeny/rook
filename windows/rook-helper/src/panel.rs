@@ -481,7 +481,7 @@ impl Dust {
                 }
             }
         };
-        if !ok && !matches!(cmd, "throw" | "comet") {
+        if !ok && !matches!(cmd, "throw" | "comet" | "effect" | "shimmer") {
             self.stop(host)?;
         }
         Ok(json!(ok))

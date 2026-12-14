@@ -5,6 +5,9 @@ use crate::{
     presence::Presence,
 };
 
+// The Vulkan loader can crash while naming buffers if another test destroys its device.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn points_packs() {
     let base = Pack::new(Json::Null).unwrap();
@@ -99,6 +102,7 @@ fn states_and_activities() {
 #[test]
 #[ignore = "Run in release mode on a GPU with timestamp queries"]
 fn frame_times() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     use std::time::Instant;
     const N: u32 = 120;
     let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
@@ -213,6 +217,7 @@ fn read(g: &Engine, source: &Buffer) -> Vec<u8> {
 
 #[test]
 fn vertical_glide() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
     h.command(br#"{"cmd":"rest_y","value":-380}"#).unwrap();
     let mut pixels = vec![0; 740 * 640 * 4];
@@ -263,6 +268,7 @@ fn vertical_glide() {
 
 #[test]
 fn anchored_orrery() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
     h.command(br#"{"cmd":"rest_y","value":-380}"#).unwrap();
     h.command(br#"{"cmd":"orbit_y","value":-380}"#).unwrap();
@@ -275,10 +281,12 @@ fn anchored_orrery() {
         let mut pixels = vec![0; 740 * 640 * 4];
         assert!(h.pixels(DT, 740, 640, 1., 370., 480., &mut pixels));
         let layout = Json::parse(h.layout().as_bytes()).unwrap();
-        assert_eq!(layout["offset_y"].number(), Some(anchor));
+        assert_eq!(layout["offset_y"].number(), Some(0.));
+        assert_eq!(layout["orbit_y"].number(), Some(anchor));
         let p = &layout["planets"].list().unwrap()[0];
         let (x, y) = (p["x"].number().unwrap(), p["y"].number().unwrap());
-        assert!((y - anchor - 24.).abs() <= 66.);
+        let ry = 114. / (1. - (152_f32 / 250.).powi(2)).sqrt();
+        assert!(((x / 250.).powi(2) + ((y - anchor) / ry).powi(2) - 1.).abs() < 0.00001);
         assert_eq!(unsafe { rook_engine_hit_test(&mut h, x, y) }, 0);
         assert_eq!(h.hit(x, y + 380.), -1);
         let pixel = (480. + y).round() as usize * 740 + (370. + x).round() as usize;
@@ -330,6 +338,7 @@ fn anchored_orrery() {
 // Compare actual GPU rows before and after folding the very same planet and moons.
 #[test]
 fn shared_swirl_return() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
     h.command(roster(1).as_bytes()).unwrap();
     let g = &mut h.gpu;
@@ -340,8 +349,8 @@ fn shared_swirl_return() {
     let bodies = g.time.orbit.bodies();
     let [start, end, ..] = bodies[SYSTEMS];
     let [x, y, ..] = bodies[0].map(f64::from);
-    let aspect = 250. / 66.;
-    let (tx, ty) = ((y - 24.) * aspect, -x / aspect);
+    let aspect = 250. / g.time.orbit.curve()[1];
+    let (tx, ty) = (y * aspect, -x / aspect);
     let norm = tx.hypot(ty);
     let rows = &rows[start as usize..end as usize];
     let along = |p: &[f32; 12]| ((p[0] as f64 - x) * tx + (p[1] as f64 - y) * ty) / norm;
@@ -376,7 +385,7 @@ fn shared_swirl_return() {
             let (s, c) = angle.sin_cos();
             let expected = [
                 r * (x * c + tx * s) + width * (p[0] as f64 - x),
-                r * (24. + (y - 24.) * c + ty * s) + width * (p[1] as f64 - y),
+                r * (y * c + ty * s) + width * (p[1] as f64 - y),
                 p[2] as f64
                     * smooth(k / 0.59)
                     * (1. - 0.35 * release * tail)
@@ -397,7 +406,486 @@ fn shared_swirl_return() {
 }
 
 #[test]
+fn peek_seats_match_desktop() {
+    let vectors = Json::parse(include_bytes!("../../../desktop/peek_vectors.json")).unwrap();
+    let mut orbit = crate::Orbit::new(vec![]);
+    let number = |v: &Json| match v {
+        Json::Num(n) => *n,
+        _ => panic!("expected a number"),
+    };
+    let mut regimes = std::collections::BTreeSet::new();
+    for v in vectors.list().unwrap() {
+        let fit = &v["expected"]["orbit"];
+        if fit["open"].flag() != Some(true) {
+            continue;
+        }
+        orbit.set_fit(fit, false).unwrap();
+        for sample in v["seats"].list().unwrap() {
+            let crescent = sample["crescent"].flag().unwrap();
+            orbit.set_crescent(crescent);
+            let [sine, depth] = sample["args"].list().unwrap() else {
+                panic!()
+            };
+            let xy = sample["xy"].list().unwrap();
+            for n in [1, 16] {
+                let values = Json::parse(roster(n).as_bytes()).unwrap();
+                let threads = ThreadSpec::parse(values["planets"].list().unwrap(), true).unwrap();
+                orbit = orbit.roster(&threads, &[[0.5; 12]; 10], false);
+                let (x, y) = orbit.fit().seat(number(sine), number(depth));
+                assert_eq!([x, y], [number(&xy[0]), number(&xy[1])], "{sample:?}");
+            }
+            regimes.insert(fit["regime"].text().unwrap());
+        }
+    }
+    assert_eq!(regimes, ["full", "half", "quadrant"].into());
+}
+
+#[test]
+fn peek_render_and_hit() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let command = br#"{"cmd":"orbit_fit","ox":188.8,"oy":-171.2,"scale":0.8,
+        "crescent_ox":188.8,"crescent_oy":-76.8,"crescent_scale":0.8,"crescent_flip":true}"#;
+    h.command(command).unwrap();
+    h.command(roster(1).as_bytes()).unwrap();
+    h.command(br#"{"cmd":"offset_y","value":-78}"#).unwrap();
+    h.command(br#"{"cmd":"rest_y","value":78}"#).unwrap();
+    h.command(br#"{"cmd":"orbit_y","value":78}"#).unwrap();
+    h.command(br#"{"cmd":"origin","x":88,"y":296}"#).unwrap();
+    assert_eq!(h.origin, Some([88., 296.]));
+    assert!(h.command(br#"{"cmd":"orbit_fit","scale":0}"#).is_none());
+    let mut pixels = vec![0; 554 * 328 * 4];
+    for crescent in [false, true] {
+        h.gpu.time.orbit.set_crescent(crescent);
+        h.gpu.time.progress = 1.;
+        assert!(h.pixels(0., 554, 328, 1., 88., 296., &mut pixels));
+        let layout = Json::parse(h.layout().as_bytes()).unwrap();
+        assert_eq!(layout["offset_y"].number(), Some(-78.));
+        assert_eq!(layout["orbit_x"].number(), Some(188.8));
+        assert_eq!(
+            layout["orbit_y"].number(),
+            Some(if crescent { 1.2 } else { -93.2 })
+        );
+        assert_eq!(layout["orbit_scale"].number(), Some(0.8));
+        assert_eq!(layout["orbit_flip"].flag(), Some(crescent));
+        let p = &layout["planets"].list().unwrap()[0];
+        let (x, y) = (p["x"].number().unwrap(), p["y"].number().unwrap());
+        assert_eq!(x, 188.8);
+        assert_eq!(y, if crescent { -142.4 } else { -121.6 });
+        assert_eq!(p["radius"].number(), Some(13.92));
+        assert_eq!(p["label_top"].number().unwrap() < y, crescent);
+        assert_eq!(h.hit(x, y), 0);
+        assert_eq!(h.hit(x + 28., y), -1);
+        assert_eq!(h.hit(0., y), -1);
+        let pixel = (296. + y).round() as usize * 554 + (88. + x).round() as usize;
+        assert!(pixels[pixel * 4 + 3] > 0);
+        let bodies = h.gpu.time.orbit.bodies();
+        assert!((bodies[crate::orbit::PLANETS][2] - 0.22 * 13.92).abs() < 1e-5);
+        // A stationary planet has no wake.
+        let data = read(&h.gpu, &h.gpu.rows);
+        assert!(
+            bytemuck::cast_slice::<_, [f32; 12]>(&data)[640..790]
+                .iter()
+                .all(|p| p[2] == 0.)
+        );
+    }
+    h.gpu.time.progress = 0.;
+    h.command(br#"{"cmd":"orbit_fit","scale":1,"crescent_oy":40}"#)
+        .unwrap();
+    h.gpu.time.progress = 1.;
+    assert_eq!(h.hit(0., 122.), 0);
+    assert_eq!(h.gpu.time.orbit.bodies()[0][1], 78. + 122.);
+    h.gpu.time.progress = 0.;
+    h.command(br#"{"cmd":"orbit_fit"}"#).unwrap();
+    assert_eq!(
+        h.gpu.time.orbit.bodies()[0][1],
+        78. + h.gpu.time.orbit.curve()[1] as f32
+    );
+    assert_eq!(h.gpu.time.orbit.fit().scale, 1.);
+    assert_eq!(h.gpu.time.orbit.fit().peek, 0.);
+}
+
+fn peek_vector(vectors: &Json, w: f32, h: f32, x: f32, y: f32) -> &Json {
+    let v = vectors
+        .list()
+        .unwrap()
+        .iter()
+        .find(|v| {
+            let p = v["point"].list().unwrap();
+            v["area"]["w"].number() == Some(w)
+                && v["area"]["h"].number() == Some(h)
+                && p[0].number() == Some(x)
+                && p[1].number() == Some(y)
+        })
+        .expect("missing Peek sweep vector");
+    assert_eq!(v["expected"]["orbit"]["open"].flag(), Some(true));
+    &v["expected"]
+}
+
+fn check_trails(
+    rows: &[[f32; 12]],
+    bodies: &[[f32; 12]],
+    n: usize,
+    rx: f32,
+    ry: f32,
+    arc: f32,
+    span: f32,
+) {
+    let point = |a: f32| (rx * a.sin(), ry * a.cos());
+    let tangent = |a: f32| {
+        let (x, y) = point(a);
+        let (nx, ny) = point(a + 0.01);
+        (nx - x, ny - y)
+    };
+    for (k, p) in rows.iter().enumerate() {
+        if n == 0 || k / n >= 150 / n {
+            assert_eq!(p[2], 0.);
+            continue;
+        }
+        let i = k % n;
+        let rec = bodies[SYSTEMS + i];
+        let (a, spin) = (rec[3], rec[8]);
+        let (dx, dy) = tangent(a);
+        let f = ((k / n) as f32 + 0.5) / (150 / n) as f32;
+        let reach = (2.5 * spin).clamp(-0.35, 0.35);
+        if reach == 0. {
+            assert_eq!(p[2], 0.);
+            continue;
+        }
+        let back = a - reach.signum() * 2.2 * bodies[i][2] / (dx.hypot(dy) / 0.01) - reach * f;
+        let (x, y) = point(back);
+        let (tx, ty) = tangent(back);
+        let d = ((k as f32 * 0.618034 + 0.17).fract() - 0.5) * (2. + 5. * f) / tx.hypot(ty);
+        assert!(
+            (p[0] - x + ty * d).hypot(p[1] - y - tx * d) < 0.01,
+            "grain {k} {p:?}"
+        );
+        if p[2] > 0. {
+            let actual = (p[0] / rx).atan2(p[1] / ry);
+            assert!((a - actual).sin() * spin > 0.);
+            assert!((back - arc).sin().atan2((back - arc).cos()).abs() <= span / 2. + 1e-5);
+        }
+    }
+}
+
+#[test]
+fn peek_opening_and_genesis_follow_the_ellipse() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    use std::f32::consts::TAU;
+    let vectors = Json::parse(include_bytes!("../../../desktop/peek_vectors.json")).unwrap();
+    for (w, height, x, y, n) in [
+        (1280., 800., 640., 400., 16),
+        (640., 480., 284., 240., 3),
+        (1280., 800., 0., 0., 6),
+        (1280., 800., 1280., 800., 1),
+    ] {
+        // A fresh buffer keeps earlier launches and larger rosters out of the unused wave rows.
+        let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+        let layout = peek_vector(&vectors, w, height, x, y);
+        let surface = &layout["surface"];
+        let fit = &layout["orbit"];
+        let s = fit["scale"].number().unwrap();
+        let (arc, span) = (fit["arc"].number().unwrap(), fit["span"].number().unwrap());
+        let side = (86. + 66. * s) / (250. * s);
+        let (rx, ry) = (
+            250. * s,
+            (48. + 66. * s + fit["fy"].number().unwrap().abs()) / (1. - side * side).sqrt(),
+        );
+        let width = surface["width"].number().unwrap();
+        let height = surface["height"].number().unwrap();
+        let left = surface["origin_x"].number().unwrap();
+        let top = surface["origin_y"].number().unwrap();
+        let inside = |x: f32, y: f32, r: f32| {
+            assert!(
+                x + left > r && x + left < width - r && y + top > r && y + top < height - r,
+                "clipped ({x}, {y}) radius {r} in {surface:?}"
+            );
+        };
+        let on_curve = |p: &[f32; 12], a: f32| {
+            let error = (p[0] - rx * a.sin()).hypot(p[1] - ry * a.cos());
+            assert!(error < 0.01, "{error}px at {a}, {p:?}");
+            assert!(p[0].abs() >= 78. + 66. * s || p[1].abs() >= 40. + 66. * s);
+        };
+        h.command(br#"{"cmd":"state","state":"rest"}"#).unwrap();
+        h.command(roster(n).as_bytes()).unwrap();
+        h.gpu.time.orbit.set_fit(fit, false).unwrap();
+        h.command(br#"{"cmd":"open"}"#).unwrap();
+        let mut pixels = vec![0; (width * height) as usize * 4];
+        assert_eq!(h.gpu.time.open(), 0.);
+        assert!(h.pixels(0., width as u32, height as u32, 1., left, top, &mut pixels));
+        assert!(
+            Json::parse(h.layout().as_bytes()).unwrap()["planets"]
+                .list()
+                .unwrap()
+                .is_empty()
+        );
+        for genesis in [false, true] {
+            if genesis {
+                h.command(br#"{"cmd":"bang","index":0}"#).unwrap();
+                let delay = -h.gpu.time.orbit.bodies()[SYSTEMS][5] - 0.40;
+                assert!(h.tick((delay / DT).floor() * DT, None, 1., 0., 0.));
+            }
+            let mut waves = 0;
+            let mut max_spread: f32 = 0.;
+            for frame in 0..=60 {
+                assert!(h.pixels(DT, width as u32, height as u32, 1., left, top, &mut pixels));
+                let orbit = &h.gpu.time.orbit;
+                let bodies = orbit.bodies();
+                let data = read(&h.gpu, &h.gpu.rows);
+                let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
+                let end = bodies[SYSTEMS + n - 1][1] as usize;
+                for (i, p) in bodies[..n].iter().enumerate() {
+                    let a = TAU * i as f32 / n as f32 + orbit.trace_phase();
+                    let th = bodies[SYSTEMS + i][3];
+                    if span == TAU {
+                        on_curve(p, a - 0.22 * (2. * a).sin());
+                    } else {
+                        assert!((th - arc).sin().atan2((th - arc).cos()).abs() < span / 2.);
+                        on_curve(p, th);
+                    }
+                    inside(p[0], p[1], 3. * p[2]);
+                    if p[10] > 0. {
+                        inside(p[8] - p[11], p[9], 0.);
+                        inside(p[8] + p[11], p[9] + 40., 0.);
+                    }
+                }
+                check_trails(&rows[640..790], &bodies, n, rx, ry, arc, span);
+                for p in &rows[640..end] {
+                    if p[2] > 0. {
+                        inside(p[0], p[1], p[6]);
+                    }
+                }
+                let wave = &rows[end..end + 480];
+                if !genesis {
+                    assert!(orbit.wave().is_none());
+                    assert!(wave.iter().all(|p| p[2] == 0.), "opening ring at {frame}");
+                } else if let Some(birth) = orbit.wave() {
+                    let age = birth + 0.40;
+                    let w_u = (age / 0.40).clamp(0., 1.);
+                    let spread = 1. - 0.94 * (1. - w_u).powf(1.6);
+                    max_spread = max_spread.max(spread);
+                    if age > 0.02 && age < 0.40 {
+                        assert!(wave.iter().any(|p| p[2] > 0.), "dark wave at {frame}");
+                    }
+                    waves += 1;
+                    for (i, p) in wave.iter().enumerate() {
+                        let u = i as f32 / 480.;
+                        let a = arc + span * (u - 0.5);
+                        let th = if span == TAU { a - 0.22 * (2. * a).sin() } else { a };
+                        let band = (i % 2) as f32;
+                        let k = spread * (1. - 0.02 * band);
+                        let err = (p[0] - k * rx * th.sin()).hypot(p[1] - k * ry * th.cos());
+                        assert!(err < 0.02, "{err}px at {frame}/{i}, {p:?}");
+                        if span < TAU && i == 0 {
+                            assert_eq!(p[2], 0.);
+                            if age > 0.02 && age < 0.40 {
+                                assert!(wave[2][2] > 0. && wave[2][2] < wave[36][2]);
+                            }
+                        }
+                        inside(p[0], p[1], p[6] + p[4].hypot(p[5]));
+                    }
+                } else if frame >= 30 {
+                    // Once the shockwave reaches the planets (birth >= 0.02), no persistent orbit ring remains.
+                    assert!(orbit.wave().is_none(), "lingering ring at {frame}");
+                }
+            }
+            if genesis {
+                assert!((24..=26).contains(&waves), "roster {n} waves={waves}");
+                assert!(max_spread > 0.99, "shockwave must reach planet radius, got {max_spread}");
+            } else {
+                assert_eq!(waves, 0, "roster {n}");
+            }
+            assert_eq!(h.gpu.time.open(), 1.);
+        }
+        h.command(br#"{"cmd":"close"}"#).unwrap();
+        assert!(h.tick(2.1, None, 1., 0., 0.));
+    }
+}
+
+#[test]
+fn partial_arc_roster_keeps_order_after_drag_and_seam_crossing() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let fit = |arc| format!(r#"{{"cmd":"orbit_fit2","span":3.141592653589793,"arc":{arc}}}"#);
+    for (n, start, end) in [(3, 0., 1.8), (4, -0.01, 0.01)] {
+        h.gpu.time = Timeline::new(vec![], false, false);
+        h.command(roster(n).as_bytes()).unwrap();
+        h.command(fit(start).as_bytes()).unwrap();
+        h.command(br#"{"cmd":"open"}"#).unwrap();
+        for _ in 0..60 {
+            h.gpu.time.step();
+        }
+        let mut prev = h.gpu.time.orbit.bodies();
+        let mut order: Vec<_> = (0..n).collect();
+        order.sort_by(|&a, &b| prev[SYSTEMS + a][2].total_cmp(&prev[SYSTEMS + b][2]));
+        let mut peak = 0_f32;
+        for frame in 0..480 {
+            if frame < 90 {
+                let arc = start + (end - start) * (frame + 1) as f64 / 90.;
+                h.command(fit(arc).as_bytes()).unwrap();
+            }
+            if frame == 120 || frame == 300 {
+                h.command(roster(if frame == 120 { n + 1 } else { n }).as_bytes()).unwrap();
+            }
+            h.gpu.time.step();
+            let next = h.gpu.time.orbit.bodies();
+            for pair in order.windows(2) {
+                assert!(
+                    next[SYSTEMS + pair[0]][2] < next[SYSTEMS + pair[1]][2],
+                    "planets {pair:?} crossed at {frame} for {start} to {end}"
+                );
+            }
+            for i in 0..n {
+                let delta = (next[i][0] - prev[i][0]).hypot(next[i][1] - prev[i][1]);
+                assert!(delta.is_finite());
+                peak = peak.max(delta);
+            }
+            prev = next;
+        }
+        assert!(peak < 18., "peak {peak} for {start} to {end}");
+    }
+}
+
+#[test]
+fn peek_one_pixel_sweeps_glide_in_both_directions() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let vectors = Json::parse(include_bytes!("../../../desktop/peek_vectors.json")).unwrap();
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    for (x, y, dx, dy, crescent) in [
+        (640, 232, 0, 1, false),
+        (338, 400, 1, 0, false),
+        (640, 533, 0, 1, false),
+        (100, 232, 0, 1, false),
+        (640, 180, 0, 1, false),
+        (640, 203, 0, 1, false),
+        (640, 559, 0, 1, false),
+        (353, 400, 1, 0, false),
+        (100, 510, 0, 1, false),
+        (1180, 510, 0, 1, false),
+        (100, 559, 0, 1, true),
+        (1180, 559, 0, 1, true),
+    ] {
+        let layout = |i: i32| {
+            peek_vector(
+                &vectors,
+                1280.,
+                800.,
+                (x + i * dx) as f32,
+                (y + i * dy) as f32,
+            )
+        };
+        let at = |i| &layout(i)["orbit"];
+        let positions = |t: &Timeline| {
+            let b = t.orbit.bodies();
+            let fit = t.orbit.fit();
+            let mut points = vec![[fit.x as f32, fit.y as f32 + b[SYSTEMS - 2][7]]];
+            points.extend(b[..16].iter().map(|p| [p[0], p[1]]));
+            points
+        };
+        for reverse in [false, true] {
+            let index = |i| if reverse { 10 - i } else { i };
+            h.gpu.time = Timeline::new(vec![], false, false);
+            h.command(roster(16).as_bytes()).unwrap();
+            h.gpu.time.want_crescent = crescent;
+            let send_fit = |h: &mut EngineHandle, goal: &Json| {
+                let mut cmd = String::from(r#"{"cmd":"orbit_fit""#);
+                for (name, value) in goal.entries() {
+                    if let Json::Num(n) = value {
+                        cmd.push_str(&format!(r#","{name}":{n}"#));
+                    }
+                }
+                cmd.push('}');
+                h.command(cmd.as_bytes()).unwrap();
+            };
+            send_fit(&mut h, at(index(0)));
+            h.command(br#"{"cmd":"open"}"#).unwrap();
+            let warmup = if y == 203 && reverse { 1 } else { 35 };
+            for _ in 0..warmup {
+                h.gpu.time.step();
+            }
+            assert_eq!(h.gpu.time.open() == 1., warmup == 35);
+            let mut prev = positions(&h.gpu.time);
+            let mut peak = 0.0_f32;
+            for i in 1..=190 {
+                if i <= 10 {
+                    send_fit(&mut h, at(index(i)));
+                }
+                let t = &mut h.gpu.time;
+                assert_eq!(positions(t), prev);
+                t.step();
+                let next = positions(t);
+                for (a, b) in prev.iter().zip(&next) {
+                    let delta = (a[0] - b[0]).hypot(a[1] - b[1]);
+                    assert!(delta.is_finite());
+                    peak = peak.max(delta);
+                }
+                let surface = &layout(index(i.min(10)))["surface"];
+                for ([x, y], body) in next[1..].iter().zip(t.orbit.bodies()) {
+                    let r = body[2] * 3.;
+                    let px = x + surface["origin_x"].number().unwrap();
+                    let py = y + surface["origin_y"].number().unwrap();
+                    assert!(
+                        px > r
+                            && py > r
+                            && px + r < surface["width"].number().unwrap()
+                            && py + r < surface["height"].number().unwrap()
+                    );
+                }
+                prev = next;
+            }
+            let goal = at(index(10));
+            let fit = h.gpu.time.orbit.fit();
+            for (name, value) in [("arc", fit.arc), ("span", fit.span), ("scale", fit.scale)] {
+                let delta = goal[name].number().unwrap() - value as f32;
+                assert!(delta.sin().atan2(delta.cos()).abs() < 0.001);
+            }
+            assert_eq!((fit.x, fit.y, fit.sign), (0., 0., 1.));
+            let side = (86. + 66. * fit.scale) / (250. * fit.scale);
+            let ry = (48. + 66. * fit.scale + goal["fy"].number().unwrap().abs() as f64)
+                / (1. - side * side).sqrt();
+            assert!((h.gpu.time.orbit.bodies()[SYSTEMS - 2][2] as f64 - ry).abs() < 0.001);
+            assert!(peak < 18., "peak {peak} at {x},{y} reverse={reverse}");
+        }
+    }
+}
+
+#[test]
+fn optional_command_preserves_a_live_renderer() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(roster(3).as_bytes()).unwrap();
+    h.command(br#"{"cmd":"open"}"#).unwrap();
+    assert!(h.tick(0.2, None, 1., 0., 0.));
+    let before = h.layout();
+    assert!(before.contains("\"orbit_fit_v2\""));
+    h.command(br#"{"cmd":"future_effect","optional":true}"#)
+        .unwrap();
+    assert!(h.command(br#"{"cmd":"future_effect"}"#).is_none());
+    assert!(
+        h.command(br#"{"cmd":"orbit_fit","scale":0,"optional":true}"#)
+            .is_none()
+    );
+    assert!(
+        h.command(br#"{"cmd":"orbit_fit","ox":1e300,"optional":true}"#)
+            .is_none()
+    );
+    assert!(
+        h.command(br#"{"cmd":"origin","x":0,"y":1e300,"optional":true}"#)
+            .is_none()
+    );
+    assert_eq!(h.origin, None);
+    assert_eq!(before, h.layout());
+    let mut pixels = vec![0; 768 * 360 * 4];
+    let tick = h.gpu.time.tick;
+    assert!(h.pixels(DT, 768, 360, 1., 384., 150., &mut pixels));
+    assert_eq!(h.gpu.time.tick, tick + 1);
+    assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+    assert_ne!(before, h.layout());
+}
+
+#[test]
 fn offscreen_abi() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     unsafe {
         let h = rook_engine_new(ptr::null(), 0);
         assert!(!h.is_null());
@@ -436,6 +924,10 @@ fn offscreen_abi() {
         assert!(!command(&roster(17)));
         assert!(!command(r#"{"cmd":"bang","index":0}"#));
         let (layout, gold) = frame(DT, 767);
+        assert_eq!(
+            layout["capabilities"].list().unwrap()[0].text(),
+            Some("orbit_fit")
+        );
         assert_eq!(layout["form"].text(), Some("loop"));
         assert!(gold[2] > gold[0]);
         assert!(command(
@@ -525,7 +1017,27 @@ fn offscreen_abi() {
         assert_eq!(frame(1.4, 0).0["planets"].list().unwrap().len(), 9);
         assert!(command(r#"{"cmd":"close"}"#));
         assert_eq!(frame(0.8, 768).0["closing"].flag(), Some(true));
-        assert_eq!((*h).gpu.time.orbit.bodies()[SYSTEMS - 2][3], 5.);
+        let g = &(*h).gpu;
+        let folded = read(g, &g.rows);
+        let trails = &bytemuck::cast_slice::<_, [f32; 12]>(&folded)[640..790];
+        let bodies = g.time.orbit.bodies();
+        check_trails(
+            trails,
+            &bodies,
+            10,
+            250.,
+            g.time.orbit.curve()[1] as f32,
+            0.,
+            std::f32::consts::TAU,
+        );
+        for i in 0..10 {
+            let light = trails[i][2];
+            if i == 3 {
+                assert_eq!(light, 0.);
+            } else {
+                assert!(light > 0. && light < (0.55 * g.time.open().powi(2)).powf(2.2));
+            }
+        }
         assert_eq!(rook_engine_hit_test(h, 0., 0.), -1);
         assert!(frame(1.2, 0).0["planets"].list().unwrap().is_empty());
         assert!(command(r#"{"cmd":"diagram"}"#));
@@ -599,6 +1111,7 @@ fn genesis_pulse_skips_bang() {
 
 #[test]
 fn crescent_hover_fades_out() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
     h.command(br#"{"cmd":"rest_y","value":-380}"#).unwrap();
     h.command(br#"{"cmd":"orbit_y","value":-380}"#).unwrap();
@@ -693,6 +1206,7 @@ fn diagram_label_layout() {
 
 #[test]
 fn carried_grains_trail_and_regather() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     // Two resting loops on the same clock. One window glides 400 px right and 120 px up in 0.8 s, as a drag-back does.
     let mut still = EngineHandle::new(&instance(), None, &[]).unwrap();
     let mut moved = EngineHandle::new(&instance(), None, &[]).unwrap();
@@ -757,4 +1271,947 @@ fn carried_grains_trail_and_regather() {
     let rest = apart(&moved, &still).into_iter().fold(0., f32::max);
     println!("carried: widest {widest:.1} px, {settled:.2} px off at 0.4 s, {rest:.2} px at 1 s");
     assert!(settled < 2. && rest < 0.5, "{settled} {rest}");
+}
+
+#[test]
+fn msl_shader_translation() {
+    crate::metal::translate();
+}
+
+#[test]
+fn mid_flight_roster_churn_has_no_teleports() {
+    use std::f64::consts::TAU;
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    for span in [TAU, std::f64::consts::PI, std::f64::consts::FRAC_PI_2] {
+        let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+        churn(&mut h, span);
+    }
+}
+
+fn churn(h: &mut EngineHandle, span: f64) {
+    use std::f64::consts::TAU;
+    let mut max_delta_px = 0.0f32;
+    let mut previous = HashMap::<String, (f32, f32)>::new();
+    let mut revision = h.revision.unwrap_or(0);
+    for (n, frames) in [(1, 40), (2, 6), (3, 17), (16, 36), (5, 21), (2, 240)] {
+        revision += 1;
+        let mut ids = (0..n).collect::<Vec<_>>();
+        if n == 5 {
+            ids.reverse();
+        }
+        let threads = ids
+            .iter()
+            .map(|i| format!(r#"{{"id":"planet-{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut seats = HashMap::new();
+        let o = &h.gpu.time.orbit;
+        for i in &ids {
+            if let Some(j) = o.thread_index(&format!("planet-{i}")) {
+                seats.insert(*i, o.angle(j));
+            }
+        }
+        h.command(format!(r#"{{"cmd":"snapshot","revision":{revision},"orbit_fit":{{"span":{span}}},"threads":[{threads}],"orrery":{{"want_open":true}}}}"#).as_bytes()).unwrap();
+        let o = &h.gpu.time.orbit;
+        for (slot, id) in ids.iter().enumerate() {
+            let angle = o.angle(slot);
+            if let Some(&old) = seats.get(id) {
+                assert_eq!(old, angle);
+            } else if !seats.is_empty() {
+                let mut angles = seats.values().copied().collect::<Vec<_>>();
+                angles.sort_by(f64::total_cmp);
+                angles.push(angles[0] + TAU);
+                let largest = angles.windows(2).map(|w| w[1] - w[0]).fold(0., f64::max);
+                let nearest = angles
+                    .iter()
+                    .map(|a| (angle - a).cos().acos())
+                    .fold(TAU, f64::min);
+                assert!((nearest - largest / 2.).abs() < 1e-7, "{angles:?}, {angle}");
+            }
+            seats.insert(*id, angle);
+        }
+        for frame in 0..=frames {
+            if frame > 0 {
+                assert!(h.tick(DT, None, 1., 0., 0.));
+            }
+            let layout = Json::parse(h.layout().as_bytes()).unwrap();
+            let planets = layout["planets"].list().unwrap();
+            if frame != 0 || n != 1 {
+                assert_eq!(planets.len(), n);
+            }
+            let mut current = HashMap::new();
+            for p in planets {
+                let id = p["id"].text().unwrap();
+                let (x, y) = (p["x"].number().unwrap(), p["y"].number().unwrap());
+                if let Some(&(px, py)) = previous.get(id) {
+                    max_delta_px = max_delta_px.max((x - px).hypot(y - py));
+                }
+                current.insert(id.to_owned(), (x, y));
+            }
+            previous = current;
+        }
+    }
+    println!("Arc {span:.3}, peak single-frame displacement: {max_delta_px:.4} px");
+    assert!(
+        max_delta_px < 18.0,
+        "maximum displacement {max_delta_px} px"
+    );
+    let o = &h.gpu.time.orbit;
+    assert!(((o.angle(1) - o.angle(0)).abs() - TAU / 2.).abs() < 1e-5);
+    h.command(br#"{"cmd":"close"}"#).unwrap();
+    h.tick(2.1, None, 1., 0., 0.);
+    h.command(br#"{"cmd":"roster","planets":[{"id":"planet-1"},{"id":"planet-0"},{"id":"new"}]}"#)
+        .unwrap();
+    for i in 0..3 {
+        assert_eq!(h.gpu.time.orbit.angle(i), TAU * i as f64 / 3.);
+    }
+}
+
+#[test]
+fn track_free_orbits_and_panel_header() {
+    use std::f32::consts::{PI, TAU};
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let scene = |h: &mut EngineHandle, mode: &str, fit: &str, threads: &str, open: bool| {
+        let revision = h.revision.unwrap_or(0) + 1;
+        h.command(
+            format!(
+                r#"{{"cmd":"snapshot","revision":{revision},"mode":"{mode}","orbit_fit":{fit},
+            "threads":[{threads}],"orrery":{{"want_open":{open}}}}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    };
+    let roster = r#"{"id":"a","moons":[0.2]},{"id":"b"}"#;
+    for (mode, fit, span) in [
+        ("overlay", "{}", TAU),
+        ("peek", r#"{"span":3.141592653589793}"#, PI),
+        ("companion", "{}", TAU),
+    ] {
+        scene(&mut h, mode, fit, roster, true);
+        assert!(h.tick(1., None, 1., 0., 0.));
+        let o = &h.gpu.time.orbit;
+        let [rx, ry] = o.curve().map(|x| x as f32);
+        assert_eq!(o.fit().span as f32, span);
+        let bodies = o.bodies();
+        let data = read(&h.gpu, &h.gpu.rows);
+        let trails = &bytemuck::cast_slice::<_, [f32; 12]>(&data)[640..790];
+        check_trails(trails, &bodies, 2, rx, ry, 0., span);
+        for i in 0..2 {
+            let wake: Vec<_> = trails[i..].iter().step_by(2).map(|p| p[2]).collect();
+            assert!(wake[0] > 0.01 && wake.windows(2).all(|w| w[0] > w[1]));
+        }
+        if span < TAU {
+            let before = bodies[SYSTEMS][8];
+            assert!(before > 0.);
+            assert!(h.tick(5., None, 1., 0., 0.));
+            let reversed = h.gpu.time.orbit.bodies();
+            assert!(reversed[SYSTEMS][8] < 0.);
+            assert!(
+                ((reversed[SYSTEMS + 1][3] - reversed[SYSTEMS][3]).abs() - PI / 2.).abs() < 1e-5
+            );
+            let data = read(&h.gpu, &h.gpu.rows);
+            check_trails(
+                &bytemuck::cast_slice::<_, [f32; 12]>(&data)[640..790],
+                &reversed,
+                2,
+                rx,
+                ry,
+                0.,
+                span,
+            );
+        }
+        h.command(
+            format!(
+                r#"{{"cmd":"effect","event_id":{},"effect":"send","thread_id":"a"}}"#,
+                h.gpu.time.tick
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(h.tick(0.25, None, 1., 0., 0.));
+        let end = bodies[SYSTEMS + 1][1] as usize;
+        let data = read(&h.gpu, &h.gpu.rows);
+        assert!(
+            bytemuck::cast_slice::<_, [f32; 12]>(&data)[end..end + 72]
+                .iter()
+                .any(|p| p[2] > 0.5 && p[6] == 1.12)
+        );
+        h.command(
+            format!(
+                r#"{{"cmd":"effect","event_id":{},"effect":"launch","thread_id":"b"}}"#,
+                h.gpu.time.tick
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let birth = h.gpu.time.orbit.bodies()[SYSTEMS + 1][5];
+        assert!(birth < 0.);
+        assert!(h.tick(-birth - 0.12, None, 1., 0., 0.));
+        assert!(h.gpu.time.orbit.wave().is_some());
+        let data = read(&h.gpu, &h.gpu.rows);
+        let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
+        let wave = &rows[end..end + 480];
+        assert!(wave[240][2] > 0.5);
+        assert!(rows[641..790].iter().step_by(2).all(|p| p[2] == 0.));
+        if span < TAU {
+            assert_eq!(wave[0][2], 0.);
+            assert!(wave[2][2] > 0. && wave[2][2] < wave[36][2]);
+            assert!(wave[479][2] > 0. && wave[479][2] < wave[444][2]);
+        } else {
+            assert!(wave[0][2] > 0.1 && wave[479][2] > 0.1);
+        }
+        // Once the shockwave reaches the planet spawn radius (birth >= 0.02), it disappears completely (no ring).
+        assert!(h.tick(0.16, None, 1., 0., 0.));
+        assert!(h.gpu.time.orbit.wave().is_none());
+        scene(&mut h, mode, fit, "", true);
+        assert!(h.tick(DT, None, 1., 0., 0.));
+        let data = read(&h.gpu, &h.gpu.rows);
+        assert!(
+            bytemuck::cast_slice::<_, [f32; 12]>(&data)[640..790]
+                .iter()
+                .all(|p| p[2] == 0.)
+        );
+        h.command(br#"{"cmd":"close"}"#).unwrap();
+        assert!(h.tick(2.1, None, 1., 0., 0.));
+    }
+    for mode in ["overlay", "peek"] {
+        scene(&mut h, mode, "{}", roster, true);
+        h.command(br#"{"cmd":"hover","index":0}"#).unwrap();
+        assert!(h.tick(1., None, 1., 0., 0.));
+        h.command(br#"{"cmd":"return","index":1}"#).unwrap();
+        assert_eq!(h.gpu.time.hover, Some(0));
+        assert!(h.gpu.time.orbit.bodies()[SYSTEMS + 1][6] >= 0.);
+        scene(&mut h, "panel", "{}", roster, true);
+        assert_eq!(h.gpu.time.hover, None);
+        assert_eq!(h.gpu.time.orbit.len(), 0);
+        scene(&mut h, mode, "{}", r#"{"id":"a"}"#, false);
+        assert!(h.tick(DT, None, 1., 0., 0.));
+        assert_eq!(h.gpu.time.open(), 0.);
+        assert_eq!(h.gpu.time.orbit.len(), 1);
+        assert_eq!(h.gpu.time.orbit.bodies()[0][3], 1.);
+    }
+    scene(&mut h, "companion", "{}", roster, true);
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    let [x, y, ..] = h.gpu.time.orbit.bodies()[0];
+    assert_eq!(h.hit(x, y), 0);
+    scene(&mut h, "panel", "{}", roster, true);
+    h.command(br#"{"cmd":"effect","event_id":99999,"effect":"launch","thread_id":"a"}"#)
+        .unwrap();
+    h.command(br#"{"cmd":"roster","planets":[{"id":"a"}]}"#).unwrap();
+    h.command(br#"{"cmd":"open"}"#).unwrap();
+    assert!(h.command(br#"{"cmd":"bang","index":0}"#).is_none());
+    let mut pixels = vec![0; 740 * 480 * 4];
+    for dt in [0., 0.8] {
+        assert!(h.pixels(dt, 740, 480, 1., 370., 240., &mut pixels));
+        let l = Json::parse(h.layout().as_bytes()).unwrap();
+        assert_eq!(l["form"].text(), Some("loop"));
+        assert_eq!(l["open"].number(), Some(0.));
+        assert!(l["planets"].list().unwrap().is_empty());
+        assert_eq!(h.hit(x, y), -1);
+        assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(pixels.chunks_exact(4).enumerate().all(
+            |(i, p)| p[3] == 0 || (i % 740).abs_diff(370) < 105 && (i / 740).abs_diff(240) < 75
+        ));
+    }
+    h.command(br#"{"cmd":"snapshot","revision":100,"mode":"panel","voice":{"state":"listening"},"threads":[{"id":"a"}],"orrery":{"want_open":true}}"#).unwrap();
+    assert!(h.tick(0.5, None, 1., 0., 0.));
+    assert_eq!(h.gpu.presence.name, "helix");
+    assert_eq!(h.gpu.time.open(), 0.);
+    h.command(br#"{"cmd":"effect","event_id":100000,"effect":"shimmer","kind":"containment_break"}"#)
+        .unwrap();
+    assert!(h.gpu.effects_uniform().slots.iter().any(|s| s.kind != 0));
+}
+
+#[test]
+fn scene_snapshot_and_idempotent_effects() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let initial = br#"{"cmd":"snapshot","revision":9007199254740992,"mode":"peek",
+        "bounds":{"width":768,"height":320,"anchor":{"x":300,"y":100}},"origin":{"x":384,"y":128},
+        "voice":{"state":"rest"},"threads":[{"id":"a"},{"id":"b"}],
+        "orrery":{"want_open":true,"hovered_thread_id":"a"}}"#;
+    h.command(initial).unwrap();
+    assert_eq!(h.origin, Some([384., 128.]));
+    assert_eq!(h.gpu.time.open(), 0.);
+    let send =
+        br#"{"cmd":"effect","event_id":18446744073709551614,"effect":"send","thread_id":"a"}"#;
+    h.command(send).unwrap();
+    h.command(send).unwrap();
+    assert_eq!(h.pending.len(), 1);
+    h.tick(0.15, None, 1., 0., 0.);
+    h.command(br#"{"cmd":"snapshot","revision":9007199254740993,"voice":{"state":"rest"},
+        "threads":[{"id":"b"},{"id":"c"},{"id":"a"}],"orrery":{"want_open":true,"hovered_thread_id":"a"}}"#).unwrap();
+    h.command(initial).unwrap();
+    assert_eq!(h.gpu.time.orbit.thread_index("a"), Some(2));
+    assert_eq!(h.gpu.presence.name, "loop");
+    assert_eq!(h.gpu.time.orbit.bodies()[SYSTEMS + 1][4], -1.);
+    let before = h.layout();
+    assert!(
+        h.command(
+            br#"{"cmd":"snapshot","revision":9007199254740994,"theme":"light",
+        "voice":{"form":"sphere"},"threads":[{"id":"a"},{"id":"a"}]}"#
+        )
+        .is_none()
+    );
+    assert_eq!(h.layout(), before);
+    assert!(!h.gpu.presence.light);
+    for _ in 0..34 {
+        assert!(h.gpu.throws.is_empty());
+        h.tick(DT, None, 1., 0., 0.);
+        if h.gpu.time.open() == 1. {
+            break;
+        }
+    }
+    assert_eq!(h.gpu.time.open(), 1.);
+    assert_eq!(h.gpu.time.hover, Some(2));
+    assert_eq!(
+        h.gpu.throws,
+        [(crate::orbit::PlanetId::Thread("a".into()), h.gpu.time.tick)]
+    );
+    let [x, y, ..] = h.gpu.time.orbit.bodies()[2];
+    let mut id = [0u8; 8];
+    assert_eq!(
+        unsafe { rook_engine_hit_test_thread(&mut h, x, y, id.as_mut_ptr(), id.len()) },
+        1
+    );
+    assert_eq!(id[0], b'a');
+    assert!(h.pending.is_empty());
+    h.tick(DT, None, 1., 0., 0.);
+    h.command(send).unwrap();
+    assert_eq!(h.gpu.throws.len(), 1);
+    let launch =
+        br#"{"cmd":"effect","event_id":18446744073709551615,"effect":"launch","thread_id":"c"}"#;
+    h.command(launch).unwrap();
+    assert_eq!(h.gpu.presence.name, "send_genesis");
+    let events = h.gpu.time.orbit.bodies();
+    assert!(events[SYSTEMS + 1][5] < 0.);
+    assert_eq!(events[SYSTEMS][4], -1.);
+    assert_eq!(events[SYSTEMS + 2][4], -1.);
+    for _ in 0..240 {
+        h.tick(DT, None, 1., 0., 0.);
+        if h.gpu.time.orbit.wave().is_some() {
+            break;
+        }
+    }
+    assert!(h.gpu.time.orbit.wave().is_some());
+    let before = h.layout();
+    h.command(launch).unwrap();
+    h.command(
+        br#"{"cmd":"effect","event_id":3,"effect":"shimmer","kind":"future","optional":true}"#,
+    )
+    .unwrap();
+    assert_eq!(before, h.layout());
+    assert!(h.gpu.time.orbit.wave().is_some());
+    h.command(br#"{"cmd":"effect","event_id":4,"effect":"complete","thread_id":"b"}"#)
+        .unwrap();
+    h.tick(0.25, None, 1., 0., 0.);
+    let events = h.gpu.time.orbit.bodies();
+    assert!((events[SYSTEMS][6] - 0.25).abs() < 1e-5);
+    assert_eq!(events[SYSTEMS + 1][6], -1.);
+    assert_eq!(h.gpu.presence.name, "send_genesis");
+    assert!(h.tick(1., None, 1., 0., 0.));
+    assert_eq!(h.gpu.time.open(), 1.);
+    assert_eq!(h.gpu.presence.name, "loop");
+    assert_eq!(h.gpu.throws.len(), 1);
+    h.command(br#"{"cmd":"effect","event_id":5,"effect":"launch","thread_id":"later"}"#)
+        .unwrap();
+    assert_eq!(h.pending.len(), 1);
+    h.command(br#"{"cmd":"snapshot","revision":9007199254740994,"threads":[{"id":"later"}],"orrery":{"want_open":true}}"#).unwrap();
+    assert!(h.pending.is_empty());
+    assert!(h.gpu.throws.is_empty());
+    assert!(h.gpu.time.orbit.bodies()[SYSTEMS][5] < 0.);
+    for n in 6..=300 {
+        h.command(
+            format!(
+                r#"{{"cmd":"effect","effect":"shimmer","kind":"containment_break","event_id":{n}}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(h.recent.len(), EVENT_HISTORY);
+    assert_eq!(h.recent.front(), Some(&45));
+}
+
+#[test]
+fn closing_cancels_send_and_orphaned_effects_expire() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(
+        br#"{"cmd":"snapshot","revision":1,"threads":[{"id":"a"}],"orrery":{"want_open":true}}"#,
+    )
+    .unwrap();
+    assert!(h.tick(0.15, None, 1., 0., 0.));
+    h.command(br#"{"cmd":"effect","event_id":1,"effect":"send","thread_id":"a"}"#)
+        .unwrap();
+    assert_eq!(h.pending.len(), 1);
+    h.command(
+        br#"{"cmd":"snapshot","revision":2,"threads":[{"id":"a"}],"orrery":{"want_open":false}}"#,
+    )
+    .unwrap();
+    assert!(h.pending.is_empty());
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    assert_eq!(h.gpu.time.open(), 0.);
+    h.command(
+        br#"{"cmd":"snapshot","revision":3,"threads":[{"id":"a"}],"orrery":{"want_open":true}}"#,
+    )
+    .unwrap();
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    assert_eq!(h.gpu.time.open(), 1.);
+    assert!(h.gpu.throws.is_empty());
+
+    for id in 2..=EVENT_HISTORY + 1 {
+        h.command(
+            format!(
+                r#"{{"cmd":"effect","event_id":{id},"effect":"launch","thread_id":"missing-{id}"}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(h.pending.len(), EVENT_HISTORY);
+    assert!(h.tick(239. * DT, None, 1., 0., 0.));
+    assert_eq!(h.pending.len(), EVENT_HISTORY);
+    assert!(h.tick(DT, None, 1., 0., 0.));
+    assert!(h.pending.is_empty());
+    h.command(br#"{"cmd":"effect","event_id":999,"effect":"send","thread_id":"a"}"#)
+        .unwrap();
+    assert_eq!(h.gpu.throws.len(), 1);
+}
+
+#[test]
+fn snapshot_preserves_native_origin_and_diagram_close() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(br#"{"cmd":"origin","x":88,"y":296}"#).unwrap();
+    h.command(
+        br#"{"cmd":"snapshot","revision":1,"bounds":{"anchor":{"x":384,"y":128}},
+        "voice":{"diagram":{}}}"#,
+    )
+    .unwrap();
+    assert_eq!(h.origin, Some([88., 296.]));
+    assert!(h.tick(0.5, None, 1., 0., 0.));
+    h.command(
+        br#"{"cmd":"snapshot","revision":2,"origin":null,"voice":{"keep":true,"level":0.3}}"#,
+    )
+    .unwrap();
+    assert_eq!(h.origin, Some([88., 296.]));
+    assert_eq!(h.gpu.presence.name, "render");
+    h.command(br#"{"cmd":"clear"}"#).unwrap();
+    let close = h.gpu.time.tick + 1;
+    h.command(br#"{"cmd":"snapshot","revision":3,"voice":{"state":"rest"}}"#)
+        .unwrap();
+    assert!(h.tick(24. * DT, None, 1., 0., 0.));
+    assert_eq!(h.gpu.presence.close, Some(close));
+    assert_eq!(h.gpu.presence.name, "render");
+    assert!(h.tick(DT, None, 1., 0., 0.));
+    assert_eq!(h.gpu.presence.close, None);
+    assert_eq!(h.gpu.presence.name, "loop");
+}
+
+#[test]
+fn effects_uniform_containment_break_shimmer_is_render_only() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut base = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut lit = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut a = vec![0u8; 256 * 160 * 4];
+    let mut b = a.clone();
+    for (id, theme, reduce) in [(1, "dark", false), (2, "light", false), (3, "dark", true)] {
+        let scene = format!(
+            r#"{{"cmd":"snapshot","revision":{id},"theme":"{theme}","reduced_motion":{reduce}}}"#
+        );
+        for h in [&mut base, &mut lit] {
+            h.command(scene.as_bytes()).unwrap();
+            h.tick(0.5, None, 1., 0., 0.);
+        }
+        lit.command(format!(r#"{{"cmd":"effect","event_id":{id},"effect":"shimmer","kind":"containment_break"}}"#).as_bytes()).unwrap();
+        for frame in 0..=24 {
+            let dt = if frame == 0 { 0. } else { DT };
+            assert!(base.pixels(dt, 256, 160, 1., 128., 80., &mut a));
+            assert!(lit.pixels(dt, 256, 160, 1., 128., 80., &mut b));
+            assert!(
+                read(&base.gpu, &base.gpu.rows) == read(&lit.gpu, &lit.gpu.rows),
+                "physics changed at {frame}"
+            );
+            if frame == 0 || frame == 24 {
+                assert!(a == b, "visible outside the envelope at {frame}");
+                continue;
+            }
+            let mut gains = [0i64; 3];
+            for (i, (plain, shine)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+                if theme == "light" {
+                    assert_eq!(plain[3], shine[3]);
+                    assert!(shine[..3].iter().all(|v| *v <= shine[3]));
+                }
+                let x = i % 256;
+                let band = if x < 106 {
+                    0
+                } else if x < 150 {
+                    1
+                } else {
+                    2
+                };
+                for c in 0..3 {
+                    gains[band] += i64::from(shine[c]) - i64::from(plain[c]);
+                }
+            }
+            if matches!(frame, 7 | 12 | 17) {
+                let band = (frame - 7) / 5;
+                if reduce {
+                    assert!(gains.iter().all(|&v| v > 500), "pulse {frame}: {gains:?}");
+                } else {
+                    assert!(
+                        gains[band] > 500 && gains[band] > 4 * gains[(band + 2) % 3],
+                        "{theme} sweep {frame}: {gains:?}"
+                    );
+                }
+            }
+        }
+    }
+    for id in 4..=8 {
+        lit.command(format!(r#"{{"cmd":"effect","event_id":{id},"effect":"shimmer","kind":"containment_break"}}"#).as_bytes()).unwrap();
+        let slots = lit.gpu.effects_uniform().slots;
+        assert_eq!(
+            slots.iter().filter(|s| s.kind == 1).count(),
+            (id - 3).min(4)
+        );
+        assert_eq!(slots[(id - 1) % 4].progress, 0.);
+        if id == 8 {
+            assert_eq!(
+                slots.map(|s| s.progress),
+                [3. / 24., 2. / 24., 1. / 24., 0.]
+            );
+        }
+        lit.tick(DT, None, 1., 0., 0.);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dmabuf_and_async_ring_export() {
+    use crate::dmabuf::RookDmabufFrame;
+    use std::{
+        os::fd::{FromRawFd, OwnedFd},
+        time::Instant,
+    };
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut handle = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let h = &mut handle as *mut EngineHandle;
+    let mut pixels = vec![0; 256 * 208 * 4];
+    let mut layout = [0; 4096];
+    let mut len = 0;
+    let (mut w, mut height, mut ready) = (0, 0, false);
+    let start = Instant::now();
+    let mut calls = 0;
+    loop {
+        let width = if calls == 0 { 191 } else { 256 };
+        if calls == 1 {
+            handle.command(br#"{"cmd":"offset_y","value":3}"#).unwrap();
+        }
+        assert!(unsafe {
+            rook_engine_step_render_async_rgba(
+                h,
+                DT,
+                width,
+                128,
+                1.,
+                96.,
+                64.,
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                &mut w,
+                &mut height,
+                &mut ready,
+                layout.as_mut_ptr(),
+                layout.len(),
+                &mut len,
+            )
+        });
+        calls += 1;
+        assert_eq!(handle.output.waits, 0);
+        if ready {
+            break;
+        }
+        assert_eq!((w, height), (0, 0));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::yield_now();
+    }
+    assert!(calls >= 2);
+    assert!(matches!(w, 191 | 256));
+    assert_eq!(height, 128);
+    assert!(
+        pixels[..(w * height * 4) as usize]
+            .chunks_exact(4)
+            .any(|p| p[2] > 0 && p[3] > 0)
+    );
+    let data = Json::parse(&layout[..len]).unwrap();
+    assert_eq!(data["offset_y"].number(), Some(if w == 191 { 0. } else { 3. }));
+    assert_eq!(handle.output_allocations(), 3);
+    assert!(!unsafe {
+        rook_engine_step_render_async_rgba(
+            h,
+            DT,
+            192,
+            128,
+            1.,
+            96.,
+            64.,
+            pixels.as_mut_ptr(),
+            192 * 128 * 4 - 1,
+            &mut w,
+            &mut height,
+            &mut ready,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    });
+    // Short layout buffer on an async ready frame still sets out_ready/dims, preserves pending_layout across
+    // a NULL size probe, serves the exact older frame layout even after live state changes, and clears it.
+    handle.command(br#"{"cmd":"offset_y","value":7}"#).unwrap();
+    let mut short = [0u8; 8];
+    let mut need = 0usize;
+    let (mut sw, mut sh, mut sready) = (0u32, 0u32, false);
+    let start_short = Instant::now();
+    loop {
+        let ok = unsafe {
+            rook_engine_step_render_async_rgba(
+                h,
+                DT,
+                256,
+                128,
+                1.,
+                96.,
+                64.,
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                &mut sw,
+                &mut sh,
+                &mut sready,
+                short.as_mut_ptr(),
+                short.len(),
+                &mut need,
+            )
+        };
+        assert!(!ok && need > short.len());
+        if sready {
+            assert_eq!((sw, sh), (256, 128));
+            handle.command(br#"{"cmd":"offset_y","value":11}"#).unwrap();
+            let mut probe = 0usize;
+            assert!(unsafe { rook_engine_layout(h, ptr::null_mut(), 0, &mut probe) });
+            assert_eq!(probe, need);
+            let mut full = vec![0u8; need];
+            let mut got = 0usize;
+            assert!(unsafe { rook_engine_layout(h, full.as_mut_ptr(), full.len(), &mut got) });
+            assert_eq!(got, need);
+            let recovered = Json::parse(&full[..got]).unwrap();
+            assert_ne!(recovered["offset_y"].number(), Some(11.));
+            // Subsequent call serves live layout (offset_y == 11) now that pending_layout was cleared.
+            let mut live_buf = vec![0u8; need + 64];
+            let mut live_len = 0usize;
+            assert!(unsafe {
+                rook_engine_layout(h, live_buf.as_mut_ptr(), live_buf.len(), &mut live_len)
+            });
+            let live = Json::parse(&live_buf[..live_len]).unwrap();
+            assert_eq!(live["offset_y"].number(), Some(11.));
+            break;
+        }
+        assert!(start_short.elapsed() < Duration::from_secs(2));
+        std::thread::yield_now();
+    }
+    let caps = data["capabilities"].list().unwrap();
+    for name in ["gpu_labels_v3", "async_ring_v3", "pooled_targets_v3"] {
+        assert!(caps.iter().any(|c| c.text() == Some(name)));
+    }
+    assert_eq!(
+        caps.iter().any(|c| c.text() == Some("dmabuf_v3")),
+        handle.dmabuf.is_some()
+    );
+    assert!(
+        handle.dmabuf.is_some(),
+        "the Vulkan export pool must initialize"
+    );
+    assert_eq!(size_of::<RookDmabufFrame>(), 40);
+    let export = |width| {
+        let mut f = RookDmabufFrame::default();
+        if !unsafe {
+            rook_engine_step_render_dmabuf(
+                h,
+                DT,
+                width,
+                128,
+                1.,
+                96.,
+                64.,
+                &mut f,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            )
+        } {
+            return None;
+        }
+        assert!(f.fd >= 0);
+        let _owned = unsafe { OwnedFd::from_raw_fd(f.fd) };
+        assert_eq!((f.width, f.height), (width, 128));
+        assert_eq!((f.fourcc, f.modifier, f.reserved), (0x34325241, 0, 0));
+        assert!(f.stride >= width * 4);
+        let size = (f.offset + f.stride * f.height) as usize;
+        unsafe {
+            let map = libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.fd,
+                0,
+            );
+            assert_ne!(map, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+            // Linux dma-buf.h requires DMA_BUF_IOCTL_SYNC around CPU reads.
+            let sync = libc::_IOW::<u64>(b'b' as u32, 0);
+            let read = 1u64;
+            let end = 1u64 << 2;
+            assert_eq!(libc::ioctl(f.fd, sync, &read), 0);
+            let bytes = slice::from_raw_parts(map.cast::<u8>(), size);
+            let lit = bytes[f.offset as usize..]
+                .chunks_exact(f.stride as usize)
+                .any(|row| {
+                    row[..width as usize * 4]
+                        .chunks_exact(4)
+                        .any(|p| p[2] > p[0] && p[3] > 0)
+                });
+            assert_eq!(libc::ioctl(f.fd, sync, &(read | end)), 0);
+            assert_eq!(libc::munmap(map, size), 0);
+            assert!(lit, "the exported BGRA image must contain gold grains");
+        }
+        Some(f.slot)
+    };
+    let slots = [
+        export(192).unwrap(),
+        export(192).unwrap(),
+        export(192).unwrap(),
+    ];
+    assert_eq!(slots, [0, 1, 2]);
+    let tick = handle.gpu.time.tick;
+    assert!(export(192).is_none());
+    assert_eq!(handle.gpu.time.tick, tick);
+    unsafe {
+        rook_engine_dmabuf_release(h, 1);
+    }
+    assert_eq!(export(192), Some(1));
+    unsafe {
+        rook_engine_dmabuf_release(h, 1);
+    }
+    assert_eq!(export(1025), Some(1));
+    for slot in slots {
+        unsafe {
+            rook_engine_dmabuf_release(h, slot);
+        }
+    }
+    assert_eq!(export(192), Some(0));
+    unsafe {
+        rook_engine_dmabuf_release(h, 0);
+    }
+    let allocs_before = handle.output_allocations();
+    let mut bad_frame = RookDmabufFrame::default();
+    assert!(!unsafe {
+        rook_engine_step_render_dmabuf(
+            h,
+            -1.,
+            2048,
+            128,
+            1.,
+            96.,
+            64.,
+            &mut bad_frame,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    });
+    assert!(!unsafe {
+        rook_engine_step_render_dmabuf(
+            h,
+            DT,
+            2048,
+            128,
+            0.,
+            96.,
+            64.,
+            &mut bad_frame,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    });
+    assert_eq!(handle.output_allocations(), allocs_before);
+    let saved_max = handle.dmabuf.as_ref().unwrap().max_extent();
+    handle
+        .dmabuf
+        .as_mut()
+        .unwrap()
+        .set_max_extent_for_test([1536, 1536]);
+    assert!(export(2048).is_none());
+    // Must not poison pool.size — normal frames still export cleanly.
+    assert_eq!(export(192), Some(0));
+    unsafe {
+        rook_engine_dmabuf_release(h, 0);
+    }
+    handle
+        .dmabuf
+        .as_mut()
+        .unwrap()
+        .set_max_extent_for_test(saved_max);
+}
+
+#[test]
+fn zero_allocation_transition_check() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut pixels = vec![0; 1536 * 768 * 4];
+    let mut frame = |h: &mut EngineHandle, w: u32, height: u32, dt| {
+        assert!(h.pixels(
+            dt,
+            w,
+            height,
+            1.,
+            w as f32 / 2.,
+            height as f32 / 2.,
+            &mut pixels[..(w * height * 4) as usize]
+        ));
+    };
+    frame(&mut h, 192, 128, DT);
+    let counts = |h: &EngineHandle| (h.gpu.raster.allocations(), h.output_allocations());
+    let warm = counts(&h);
+    assert_eq!(warm, (16, 2));
+    h.command(roster(3).as_bytes()).unwrap();
+    for (cmd, w, height, dt) in [
+        (r#"{"cmd":"state","state":"speaking"}"#, 256, 208, DT),
+        (r#"{"cmd":"open"}"#, 768, 448, 0.6),
+        (
+            r#"{"cmd":"snapshot","revision":1,"mode":"peek","threads":[{"id":"a"}],"orrery":{"want_open":true}}"#,
+            692,
+            720,
+            DT,
+        ),
+        (r#"{"cmd":"carry","x":17,"y":-4}"#, 769, 447, DT),
+        (r#"{"cmd":"close"}"#, 768, 448, 0.2),
+        (r#"{"cmd":"state","state":"rest"}"#, 192, 128, 2.),
+    ] {
+        h.command(cmd.as_bytes()).unwrap();
+        frame(&mut h, w, height, dt);
+        assert_eq!(counts(&h), warm, "{cmd}");
+    }
+    frame(&mut h, 1025, 721, DT);
+    let overflow = counts(&h);
+    assert_eq!(overflow, (warm.0 + 8, warm.1 + 2));
+    for (w, height) in [(192, 128), (1281, 639), (1536, 768)] {
+        frame(&mut h, w, height, DT);
+        assert_eq!(counts(&h), overflow);
+    }
+}
+
+#[test]
+fn gpu_planet_labels_render_and_repack() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let roster = br#"{"cmd":"roster","planets":[{"id":"a","name_half":16,"seat":0}]}"#;
+    h.command(roster).unwrap();
+    h.command(br#"{"cmd":"offset_y","value":5}"#).unwrap();
+    let set = |h: &mut EngineHandle, id: &[u8], pixels: &[u8], w, height, scale| unsafe {
+        rook_engine_set_label(
+            h,
+            id.as_ptr(),
+            id.len(),
+            pixels.as_ptr(),
+            pixels.len(),
+            w,
+            height,
+            scale,
+        )
+    };
+    let clear = |h: &mut EngineHandle, id: &[u8]| unsafe {
+        rook_engine_clear_label(h, id.as_ptr(), id.len())
+    };
+    let green = [0, 255, 0, 255].repeat(64 * 16);
+    let red = [255, 0, 0, 255].repeat(64 * 16);
+    for bad in [&[][..], &[255], &[b'a'; 801]] {
+        assert!(!set(&mut h, bad, &green, 64, 16, 2.));
+        assert!(!clear(&mut h, bad));
+    }
+    for scale in [f32::NAN, f32::INFINITY, -1., 0.] {
+        assert!(!set(&mut h, b"a", &green, 64, 16, scale));
+    }
+    assert!(!set(&mut h, b"a", &green[1..], 64, 16, 2.));
+    assert!(!set(&mut h, b"a", &[0; 513 * 4], 513, 1, 1.));
+    assert!(!set(&mut h, b"a", &[0; 129 * 4], 1, 129, 1.));
+    let draw = |h: &mut EngineHandle| {
+        let mut pixels = vec![0; 771 * 641 * 4];
+        assert!(h.pixels(0., 771, 641, 1.5, 384.25, 241.25, &mut pixels));
+        pixels
+    };
+    let closed = draw(&mut h);
+    assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+    assert!(draw(&mut h) == closed);
+    h.command(br#"{"cmd":"open"}"#).unwrap();
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    for theme in ["dark", "light"] {
+        h.command(format!(r#"{{"cmd":"theme","value":"{theme}"}}"#).as_bytes())
+            .unwrap();
+        assert!(clear(&mut h, b"a"));
+        let bare = draw(&mut h);
+        assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+        let full = draw(&mut h);
+        let layout = Json::parse(h.layout().as_bytes()).unwrap();
+        let planet = &layout["planets"].list().unwrap()[0];
+        let value = |key: &str| planet[key].number().unwrap();
+        let x = 384.25 + 1.5 * (value("label_left") + value("label_right")) * 0.5;
+        let y = 241.25 + 1.5 * value("label_top");
+        let alpha = value("label_alpha");
+        assert!(alpha > 0.7);
+        let mut hits = 0;
+        for (i, (a, b)) in full.chunks_exact(4).zip(bare.chunks_exact(4)).enumerate() {
+            let dx = (i % 771) as f32 + 0.5 - x;
+            let dy = (i / 771) as f32 + 0.5 - y;
+            if (-24.0..24.).contains(&dx) && (0.0..12.).contains(&dy) {
+                assert!((a[1] as f32 - (255. * alpha + b[1] as f32 * (1. - alpha))).abs() < 2.);
+                hits += 1;
+            } else {
+                assert_eq!(a, b, "unexpected label pixel at {dx},{dy}");
+            }
+        }
+        assert_eq!(hits, 48 * 12);
+        let large = [0, 0, 255, 255].repeat(512 * 128);
+        for i in 0..7 {
+            assert!(set(&mut h, &[b'b' + i], &large, 512, 128, 1.));
+        }
+        assert!(!set(&mut h, b"i", &large, 512, 128, 1.));
+        assert!(draw(&mut h) == full);
+        for i in [1, 3, 5] {
+            assert!(clear(&mut h, &[b'b' + i]));
+        }
+        assert!(set(&mut h, b"i", &large, 512, 128, 1.));
+        assert!(draw(&mut h) == full);
+        assert!(set(&mut h, b"a", &red, 64, 16, 2.));
+        let renamed = draw(&mut h);
+        let center = ((y as usize + 6) * 771 + x as usize) * 4;
+        assert!(renamed[center + 2] > 180 && renamed[center + 1] < 80);
+        assert!(clear(&mut h, b"a"));
+        assert!(draw(&mut h) == bare);
+        assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+        h.command(br#"{"cmd":"roster","planets":[{"id":"b","name_half":16}]}"#)
+            .unwrap();
+        h.command(roster).unwrap();
+        let rejoined = draw(&mut h);
+        assert!(clear(&mut h, b"a"));
+        assert!(draw(&mut h) == rejoined);
+        assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+        assert!(draw(&mut h) != rejoined);
+    }
+    h.command(br#"{"cmd":"snapshot","revision":1,"mode":"panel","threads":[{"id":"a","name_half":16}],"orrery":{"want_open":true}}"#).unwrap();
+    let panel = draw(&mut h);
+    assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+    assert!(draw(&mut h) == panel);
 }

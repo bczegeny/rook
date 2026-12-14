@@ -36,12 +36,14 @@ const RookPresence = (() => {
   let ctx = null;
   let dust = null;  // The WebGL renderer, or null on the 2D canvas.
   let metal = null, metalForm = "loop", compact = false, lastConfig = null, onLayout = null;
+  let peek = null;
   let observer;
   let width = 0;
   let height = 0;
   let scale = 1;
   let zoom = 1;  // The presence-only view scales the canvas up; the canvas draws this much sharper to match.
   let animateAtRest = false;
+  let surfaceTop = 0;
   let anchorTop = null;  // Where the form's centre sits, in CSS px from the canvas top; null for the middle.
   let layer = null;  // Extra grains drawn with the form's own (see setLayer), and how far the presence drops.
   const forms = {};
@@ -65,7 +67,8 @@ const RookPresence = (() => {
   const WAVE_SECONDS = 1.1;
   const WAVE_WIDTH = 0.7;
   const WAVE_MAX = 6;
-  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false };  // gl: the Devs look draws, not the 2D fallback.
+  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false, orbitFit: false,
+                  sceneV3: false, shimmer: false, gpuLabels: false };
 
   function decode(b64, k) {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -104,7 +107,7 @@ const RookPresence = (() => {
     if (!metal) return startCanvas();
     stats.metal = stats.metalV2 = true;
     stats.running = !document.hidden;
-    compact = anchorTop === 110;
+    compact = !peek && anchorTop === 110;
     observer.observe(canvas);
     lightMode.addEventListener("change", sendTheme);
     fit(options.manifest);
@@ -147,12 +150,20 @@ const RookPresence = (() => {
   function fit(manifest) {
     const box = canvas.getBoundingClientRect();
     // WebGL draws at most four pixels to a form unit: enough for the soft grains, and a bound on the cost.
-    const dpr = QUIET ? 1 : Math.min(dust || metal ? 4 : 3 * zoom, (window.devicePixelRatio || 1) * zoom);
-    width = box.width;
-    height = box.height;
+    const backingScale = (metal && metalScale) || window.devicePixelRatio || 1;
+    const dpr = QUIET ? 1 : Math.min(dust || metal ? 4 : 3 * zoom, backingScale * zoom);
+    // The stage transform scales the whole canvas after layout.
+    const companion = document.body.classList.contains("companion");
+    const staged = companion || document.body.classList.contains("docked");
+    surfaceTop = companion ? canvas.offsetTop : 0;
+    width = staged ? canvas.offsetWidth : box.width;
+    height = staged ? canvas.offsetHeight : box.height;
     if (metal) {
       const config = { cmd: "configure", width: compact ? 256 : width, height: compact ? 200 : height,
-                       scale: dpr, top: compact ? 100 : anchorTop ?? height / 2, compact, visible: stats.running };
+                       scale: dpr, top: compact ? 100 : peek?.surface.origin_y ?? (anchorTop ?? height / 2) - surfaceTop,
+                       compact, visible: stats.running };
+      if (companion && !compact) config.y = surfaceTop;
+      if (peek) Object.assign(config, { x: box.left, y: box.top });
       const key = JSON.stringify(config);
       if (key === lastConfig) return;
       lastConfig = key;
@@ -160,8 +171,8 @@ const RookPresence = (() => {
       sendCommand(config);
       return;
     }
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
+    if (canvas.width !== Math.round(width * dpr)) canvas.width = Math.round(width * dpr);
+    if (canvas.height !== Math.round(height * dpr)) canvas.height = Math.round(height * dpr);
     scale = dpr;
     if (data) draw();
   }
@@ -557,20 +568,154 @@ const RookPresence = (() => {
     const bridge = metal;
     metal = null;
     stats.metal = stats.metalV2 = false;
+    stats.sceneV3 = stats.shimmer = stats.orbitFit = stats.gpuLabels = false;
+    uploaded.clear();
+    pending.length = 0;
     try { bridge.postMessage({ cmd: "stop" }).catch(() => {}); } catch {}
     observer.disconnect();
     lightMode.removeEventListener("change", sendTheme);
+    document.getElementById("presence-form")?.prepend(canvas);
     startCanvas();
   }
 
-  async function sendCommand(command) {
+  // Keep the current scene while the first layout negotiates capabilities. One JS turn publishes one revision.
+  const scene = { mode: "overlay", voice: { state: "rest" }, threads: [], orrery: { want_open: false,
+    crescent: false, hovered_thread_id: null }, theme: "dark", colors: "gold", rest_y: 0, form_y: 0,
+    orbit_y: 0, loop_scale: 1, offset_y: 0, viewport: "auto", origin: null, orbit_fit: {} };
+  let revision = 0, eventId = 0, scheduled = null;
+  const pending = [];
+
+  let names = [], labelScale = 1, metalScale = 0;
+  const uploaded = new Map();
+  const inks = {
+    dark: [[255, 233, 180], [186, 242, 204], [163, 194, 255], [252, 194, 153]],
+    light: [[23, 32, 51], [18, 82, 46], [26, 64, 158], [117, 56, 31]],
+  };
+
+  function setLabels(next = names) {
+    names = next;
+    if (!stats.gpuLabels) return;
+    // Publish a new roster before its bitmaps. Rust discards entries outside the current roster.
+    if (scheduled) return queueMicrotask(() => setLabels());
+    for (const thread_id of uploaded.keys()) {
+      if (names.some(l => l.thread_id === thread_id)) continue;
+      uploaded.delete(thread_id);
+      sendCommand({ cmd: "clear_label", thread_id });
+    }
+    const theme = scene.theme;
+    for (const { thread_id, text, font, hue } of names) {
+      const command = { cmd: "set_label", thread_id, text, font, size: 15,
+                        color: inks[theme][hue], theme, scale: labelScale };
+      const key = JSON.stringify(command);
+      if (uploaded.get(thread_id) === key) continue;
+      uploaded.set(thread_id, key);
+      sendCommand(command).then(ok => {
+        if (!ok && uploaded.get(thread_id) === key) uploaded.delete(thread_id);
+      });
+    }
+  }
+
+  function publish() {
+    if (!scheduled) {
+      // A direct command can flush this batch before its microtask runs. Both share the same reply.
+      let sent;
+      const flush = () => sent ??= sendSnapshot();
+      scheduled = { flush, promise: Promise.resolve().then(flush) };
+    }
+    return scheduled.promise;
+  }
+
+  function sendSnapshot() {
+    scheduled = null;
+    const snapshot = { cmd: "snapshot", revision: ++revision, ...scene, reduced_motion: view.reduce,
+                       voice: { ...scene.voice }, orrery: { ...scene.orrery } };
+    delete scene.voice.level;
+    delete scene.voice.rms;
+    if (scene.voice.diagram) scene.voice = { keep: true };
+    const sent = postCommand(snapshot);
+    for (const event of pending.splice(0)) postCommand(event);
+    return sent;
+  }
+
+  let shimmerStart = -Infinity;
+  function sendCommand(command) {
+    if (!metal && command.cmd === "shimmer" && data) {
+      shimmerStart = performance.now();
+      if (view.reduce) {
+        const pulse = () => {
+          if (document.hidden) return;
+          draw();
+          if (performance.now() - shimmerStart < 400) view.frame = requestAnimationFrame(pulse);
+          else view.frame = null;
+        };
+        cancelAnimationFrame(view.frame);
+        view.frame = requestAnimationFrame(pulse);
+      } else wake();
+      return true;
+    }
+    if (!metal) return;
+    const { cmd, ...args } = command;
+    switch (cmd) {
+      case "configure":
+        scene.bounds = { width: args.width, height: args.height };
+        if (labelScale !== args.scale) {
+          labelScale = args.scale;
+          setLabels();
+        }
+        if (stats.sceneV3) publish();
+        return postCommand(command);
+      case "mode": scene.mode = args.value; return stats.sceneV3 && publish();
+      case "state": case "form": case "activity": scene.voice = args; break;
+      case "frame": scene.voice = { frame: args }; break;
+      case "diagram": scene.voice = { diagram: args }; break;
+      case "clear": case "step": case "manifest":
+        scheduled?.flush();
+        if (cmd === "clear") scene.voice = { state: "rest" };
+        return postCommand(command);
+      case "mic_rms": scene.voice.rms = args.value; break;
+      case "speech_level": scene.voice.level = args.value; break;
+      case "theme": scene.theme = args.value; setLabels(); break;
+      case "colors": case "rest_y": case "orbit_y": case "form_y":
+      case "loop_scale": case "offset_y": case "viewport": scene[cmd] = args.value; break;
+      case "orbit_fit2": scene.orbit_fit = args; break;
+      case "origin":
+        scene.origin = args.x == null ? null : args;
+        if (args.x == null && stats.sceneV3) {
+          scheduled?.flush();
+          return postCommand(command);
+        }
+        break;
+      case "roster":
+        scene.threads = args.planets.map(({ seat, ...planet }) => planet);
+        break;
+      case "orrery": Object.assign(scene.orrery, { want_open: args.open, crescent: args.crescent }); break;
+      case "hover":
+        scene.orrery.hovered_thread_id = stats.sceneV3 ? args.thread_id : scene.threads[args.index]?.id ?? null;
+        break;
+      case "shimmer":
+        if (!stats.shimmer) return false;
+        if (!stats.sceneV3) return postCommand(command);
+        return sendCommand({ cmd: "effect", effect: "shimmer", kind: "containment_break" });
+      case "effect":
+        if (!stats.sceneV3) return false;
+        pending.push({ ...command, event_id: ++eventId });
+        return publish();
+      default: return postCommand(command);
+    }
+    return stats.sceneV3 ? publish() : postCommand(command);
+  }
+
+  async function postCommand(command) {
     if (!metal) return;
     try {
       const result = await metal.postMessage(command);
-      if (result === true || command.cmd === "hit_test" && Number.isInteger(result)) return result;
-      if (result === false && (command.cmd === "throw" || command.cmd === "comet")) return false;
-    } catch {}
-    metalFailed();
+      if (result === true || command.cmd === "hit_test" && (Number.isInteger(result) || typeof result === "string")) return result;
+      console.warn("Rook Metal rejected command", command.cmd);
+    } catch (error) {
+      console.warn("Rook Metal command failed", command.cmd, error);
+    }
+    if (command.cmd === "configure") metalFailed();
+    return false;
   }
 
   function sendTheme() {
@@ -590,15 +735,50 @@ const RookPresence = (() => {
     sendCommand({ cmd: "state", state });
   }
 
+  function sendPeekGeometry() {
+    if (!stats.orbitFit) return;
+    const surface = peek?.surface;
+    sendCommand({ cmd: "orbit_y", value: -(peek?.fy ?? 0) });
+    sendCommand(surface ? { cmd: "origin", x: surface.origin_x, y: surface.origin_y } : { cmd: "origin" });
+    sendCommand({ cmd: "orbit_fit2", ...peek?.orbit });
+  }
+
+  function setPeek(layout) {
+    peek = layout;
+    if (!data) return;
+    if (peek) compact = false;
+    fit();
+    if (!metal) return;
+    // offset_y follows the working form. Cancel it for the parked loop and both orbit lanes.
+    const dy = peek?.fy ?? 0;
+    sendCommand({ cmd: "offset_y", value: dy });
+    sendCommand({ cmd: "rest_y", value: -dy });
+    sendPeekGeometry();
+  }
+
   function onMetalLayout(layout) {
     if (!metal) return;
     metalForm = layout.form;
-    const small = anchorTop === 110 && layout.compact && !layout.active && !layout.offset_y;
+    const hadLabels = stats.gpuLabels;
+    stats.gpuLabels = layout.capabilities?.includes("gpu_labels_v3") ?? false;
+    if (hadLabels && !stats.gpuLabels) uploaded.clear();
+    stats.shimmer = layout.capabilities?.includes("shimmer") ?? false;
+    if (!stats.sceneV3 && layout.capabilities?.includes("scene_snapshot_v3")) {
+      stats.sceneV3 = true;
+      publish();
+    }
+    const supported = layout.capabilities?.includes("orbit_fit2") ?? false;
+    if (supported !== stats.orbitFit) {
+      stats.orbitFit = supported;
+      if (peek) sendPeekGeometry();
+    }
+    const small = !peek && anchorTop === 110 && layout.compact && !layout.active && !layout.offset_y;
     if (compact !== small) {
       compact = small;
       fit();
     }
     onLayout?.(layout);
+    if (!hadLabels && stats.gpuLabels) setLabels();
   }
 
   // The overlay's grain model for the dark theme: additive squares, bucketed by tone and by one of seven levels.
@@ -608,13 +788,19 @@ const RookPresence = (() => {
   let extra = { rows: null, hues: null, count: 0, offsetY: 0 };
   function draw(idx = view.form === "loop" && view.extra < 0.01 ? restIdx : allIdx) {
     // The form's centre on the canvas, in CSS px from its top, dropped by the layer's offset.
-    const top = (anchorTop ?? height / 2) + extra.offsetY;
+    const left = peek?.surface.origin_x ?? width / 2;
+    const top = peek ? peek.surface.origin_y : (anchorTop ?? height / 2) - surfaceTop + extra.offsetY;
+    const formY = peek ? (view.form === "loop" ? -REST_Y : peek.fy) : 0;
+    // ContainmentBreak affects emitted colour only. The springs and the flight layer keep their own light.
+    const p = (performance.now() - shimmerStart) / 400;
+    const envelope = p < 1 ? smooth(p / 0.12) * (1 - smooth((p - 0.82) / 0.18)) : 0;
+    const front = envelope ? -112 + 224 * p : 0;
     if (dust) {
       if (data) {
-        Object.assign(drawn, { N, x, y, vx, vy, depth, zn, g, idx, width, height, scale, t: view.clock, top,
+        Object.assign(drawn, { N, x, y, vx, vy, depth, zn, g, idx, width, height, scale, t: view.clock, left, top, formY,
                                intensity: view.intensity * (1 - 0.55 * view.dim), share: view.share, err: view.err,
                                strands: helixStrands(view.clock), extra: extra.rows, extraHues: extra.hues,
-                               extraN: extra.count, light: lightMode.matches });
+                               extraN: extra.count, light: lightMode.matches, front, envelope, reduce: view.reduce });
         dust.draw(drawn);
       }
       stats.frames += 1;
@@ -623,7 +809,7 @@ const RookPresence = (() => {
     if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(scale, 0, 0, scale, width / 2 * scale, top * scale);
+    ctx.setTransform(scale, 0, 0, scale, left * scale, (top + formY) * scale);
     ctx.globalCompositeOperation = "lighter";
     for (const b of buckets) b.length = 0;
     const sparks = [];
@@ -637,6 +823,18 @@ const RookPresence = (() => {
     }
     const tones = [...data.tones, data.blueTone];
     const grey = view.dim * 0.6;
+    function grain(i, size, r, green, b, alpha) {
+      if (envelope && i < 640) {
+        const d = (x[i] - front) / 15;
+        const shine = envelope * (view.reduce ? 1 : Math.exp(-d * d));
+        const peak = Math.max(r, green, b);
+        const rgb = [r, green, b].map((v, k) => lightMode.matches
+          ? v + (data.look.highlight_target[k] - v) * 0.4 * shine
+          : (v + ([1, 0.89, 0.64][k] * peak - v) * 0.12 * shine) * (1 + 1.15 * shine));
+        ctx.fillStyle = `rgba(${rgb.map(v => Math.round(255 * v)).join(",")},${alpha})`;
+        ctx.fillRect(x[i] - size / 2, y[i] - size / 2, size, size);
+      } else ctx.rect(x[i] - size / 2, y[i] - size / 2, size, size);
+    }
     for (let c = 0; c < 4; c++) {
       let [r, gg, b] = tones[c].map((v, k) => v + (data.ember[k] - v) * view.err);
       const mean = (r + gg + b) / 3;
@@ -644,19 +842,17 @@ const RookPresence = (() => {
       for (let level = 1; level < 8; level++) {
         const bucket = buckets[c * 8 + level];
         if (!bucket.length) continue;
-        ctx.fillStyle = `rgba(${Math.round(r * 255)},${Math.round(gg * 255)},${Math.round(b * 255)},${level / 7})`;
         ctx.beginPath();
-        for (const i of bucket) {
-          const s = g.size[i];
-          ctx.rect(x[i] - s / 2, y[i] - s / 2, s, s);
-        }
+        for (const i of bucket) grain(i, g.size[i], r, gg, b, level / 7);
+        ctx.fillStyle = `rgba(${Math.round(r * 255)},${Math.round(gg * 255)},${Math.round(b * 255)},${level / 7})`;
         ctx.fill();
       }
     }
     const [sr, sg, sb] = data.spark;
-    ctx.fillStyle = `rgba(${Math.round(sr * 255)},${Math.round(sg * 255)},${Math.round(sb * 255)},${data.sparkAlpha * view.intensity * (1 - view.dim)})`;
+    const sparkAlpha = data.sparkAlpha * view.intensity * (1 - view.dim);
     ctx.beginPath();
-    for (const i of sparks) ctx.rect(x[i] - 1.8, y[i] - 1.8, 3.6, 3.6);
+    for (const i of sparks) grain(i, 3.6, sr, sg, sb, sparkAlpha);
+    ctx.fillStyle = `rgba(${Math.round(sr * 255)},${Math.round(sg * 255)},${Math.round(sb * 255)},${sparkAlpha})`;
     ctx.fill();
     // The layer's grains as soft squares in gold blended into their tint by its weight, bowed through its bridge as
     // DustGL's tint() is, their light as alpha.
@@ -669,6 +865,7 @@ const RookPresence = (() => {
       return (h.bridge_lin || [0, 0, 0]).map((v) => v / top);
     })];
     const light = lightMode.matches, colors = planetDust[Number(light)];
+    if (formY) ctx.translate(0, -formY);
     for (let j = 0; j < extra.count; j++) {
       const k = j * 6;
       const a = Math.min(1, extra.rows[k + 2] * view.intensity * 0.8);
@@ -826,8 +1023,9 @@ const RookPresence = (() => {
     return { label: data?.activityLabels[name], form: Boolean(data?.activities[name]) };
   }
 
-  return { load, set, setLevel, linux, setSpeech, setZoom, setLayer, form, stats, wake, halt,
-           sendCommand, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
+  return { load, set, setLevel, linux, setSpeech, setZoom, setLayer, setPeek, form, stats, wake, halt,
+           sendCommand, setLabels, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
+           _onMetalScale: value => { if (metal) { metalScale = value; fit(); } },
            waves: () => view.waves.length, forms: () => Object.keys(data?.forms ?? forms), restY: REST_Y };
 })();
 window.RookPresence = RookPresence;
@@ -873,6 +1071,7 @@ layout(location = 3) in float a3;  // tint: 0 Rook's gold, k + w the look's hues
 uniform int spark;
 uniform bool light_mode;
 uniform float intensity, share, scale, err, u_time;
+uniform vec4 shimmer;
 uniform vec2 origin, size_px;
 out vec2 v_uv;
 flat out vec3 v_col;
@@ -965,6 +1164,13 @@ void main() {
   vec2 p = (centre + offs) / size_px * 2.0 - 1.0;
   gl_Position = vec4(p.x, -p.y, 0.0, 1.0);
   v_uv = vec2(corner.x * ((r_maj + 0.5) / r_maj), corner.y * ((r_min + 0.5) / r_min));
+  if (shimmer.y > 0.0 && float(gid) < shimmer.w) {
+    float d = (a0.x - shimmer.x) / 15.0;
+    float shine = shimmer.y * (shimmer.z > 0.0 ? 1.0 : exp(-d*d));
+    vec3 gold = vec3(1.0, 0.89, 0.64) * max(col.r, max(col.g, col.b));
+    col = light_mode ? mix(col, ${v3(look.highlight_target)}, 0.40 * shine)
+                     : mix(col, gold, 0.12 * shine) * (1.0 + 1.15 * shine);
+  }
   v_col = col;
 }`;
   const GRAIN_FRAG = `#version 300 es
@@ -1206,7 +1412,7 @@ void main() {
     for (const i of s.idx) {
       const k = i * 6;
       rows[k] = s.x[i];
-      rows[k + 1] = s.y[i];
+      rows[k + 1] = s.y[i] + s.formY;
       rows[k + 2] = s.depth[i];
       rows[k + 3] = s.zn[i];
       rows[k + 4] = s.vx[i];
@@ -1219,7 +1425,7 @@ void main() {
     gl.bufferData(gl.ARRAY_BUFFER, tints, gl.STREAM_DRAW, 0, s.N + extraN);
 
     // The grains, added in light.
-    const origin = [W / 2, s.top * s.scale];
+    const origin = [s.left * s.scale, s.top * s.scale];
     target(tex[0], W, H);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -1234,6 +1440,7 @@ void main() {
     gl.uniform1f(u.scale, s.scale);
     gl.uniform1f(u.err, s.err);
     gl.uniform1f(u.u_time, s.t % 3600);
+    gl.uniform4f(u.shimmer, s.front, s.envelope, Number(s.reduce), Math.min(640, s.N));
     gl.uniform2f(u.origin, origin[0], origin[1]);
     gl.uniform2f(u.size_px, W, H);
     gl.bindVertexArray(grains);
@@ -1308,7 +1515,7 @@ void main() {
         const col = [(e1 + er * s.err) * en, ((0.66 + 0.14 * zn) * e1 + eg * s.err) * en,
                      ((0.14 + 0.12 * Math.max(0, zn)) * e1 + eb * s.err) * en];
         const px = origin[0] + sx * s.scale;
-        const py = origin[1] + sy * s.scale;
+        const py = origin[1] + (sy + s.formY) * s.scale;
         verts.set([px - nx * hw, py - ny * hw, -1, ...col, px + nx * hw, py + ny * hw, 1, ...col], k * 12);
       });
       gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STREAM_DRAW);

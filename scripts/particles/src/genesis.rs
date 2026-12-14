@@ -14,6 +14,7 @@ const BACK: f64 = 0.45;
 const FALL: f64 = 0.8;
 const PULSE: f64 = 0.12;
 pub const SEND_FIRE: f32 = 2.43;
+pub const SEND_END: f32 = SEND_FIRE + (BACK + FALL) as f32;
 
 struct Grain {
     along: f64,

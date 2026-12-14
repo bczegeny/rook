@@ -1,17 +1,20 @@
 use wgpu::*;
 pub const SHADER: &str = concat!(
+    include_str!("uniforms.wgsl"),
     include_str!("motion.wgsl"),
+    include_str!("effects.wgsl"),
     include_str!("bang.wgsl"),
     include_str!("strand.wgsl"),
     include_str!("dust.wgsl"),
-    include_str!("glow.wgsl")
+    include_str!("glow.wgsl"),
+    include_str!("labels.wgsl")
 );
 pub const HDR: TextureFormat = TextureFormat::Rgba16Float;
 pub const OUTPUT: TextureFormat = TextureFormat::Bgra8Unorm;
 pub struct Pass(pub RenderPipeline, pub BindGroup);
 pub struct Crop {
-    width: u32,
-    height: u32,
+    pub width: u32,
+    pub height: u32,
     pub views: [TextureView; 4],
     pub bindings: [BindGroup; 4],
 }
@@ -114,16 +117,20 @@ pub struct Raster {
     pub paper: Pass,
     pub dust: Pass,
     pub glow: [RenderPipeline; 4],
-    pub crop: Option<Crop>,
+    crops: Vec<Crop>,
+    active: usize,
+    allocations: usize,
     sampler: Sampler,
     device: Device,
-    uniforms: Buffer,
+    viewport: Buffer,
 }
 impl Raster {
     pub fn new(
         device: &Device,
         module: &ShaderModule,
-        uniforms: &Buffer,
+        viewport: &Buffer,
+        icon: &Buffer,
+        effects: &Buffer,
         rows: &Buffer,
         braid: &Buffer,
     ) -> Self {
@@ -161,7 +168,9 @@ impl Raster {
             &device,
             dust.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (0, viewport.as_entire_binding()),
+                (13, icon.as_entire_binding()),
+                (15, effects.as_entire_binding()),
                 (12, look.as_entire_binding()),
                 (4, rows.as_entire_binding()),
             ],
@@ -172,7 +181,9 @@ impl Raster {
             &device,
             ink_pipeline.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (0, viewport.as_entire_binding()),
+                (13, icon.as_entire_binding()),
+                (15, effects.as_entire_binding()),
                 (12, look.as_entire_binding()),
                 (4, rows.as_entire_binding()),
             ],
@@ -193,7 +204,9 @@ impl Raster {
                 &device,
                 line.get_bind_group_layout(0),
                 &[
-                    (0, uniforms.as_entire_binding()),
+                    (0, viewport.as_entire_binding()),
+                    (13, icon.as_entire_binding()),
+                    (15, effects.as_entire_binding()),
                     (12, look.as_entire_binding()),
                     (10, braid.as_entire_binding()),
                 ],
@@ -208,26 +221,53 @@ impl Raster {
             pipeline("screen", "resolve", OUTPUT, over),
         ];
 
-        Self {
+        let mut raster = Self {
             look,
             ribbons,
             paper: Pass(ink_pipeline, ink_group),
             dust: Pass(dust, dust_group),
             glow,
-            crop: None,
+            crops: Vec::with_capacity(3),
+            active: 0,
+            allocations: 0,
             sampler,
             device: device.clone(),
-            uniforms: uniforms.clone(),
+            viewport: viewport.clone(),
+        };
+        for size in [384, 1024] {
+            let crop = raster.allocate(size, size);
+            raster.crops.push(crop);
         }
+        raster
     }
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if self
-            .crop
-            .as_ref()
-            .is_some_and(|c| (c.width, c.height) == (width, height))
+
+    pub fn allocations(&self) -> usize {
+        self.allocations
+    }
+
+    pub fn active(&self) -> &Crop {
+        &self.crops[self.active]
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> &Crop {
+        if let Some(i) = self
+            .crops
+            .iter()
+            .position(|c| width <= c.width && height <= c.height)
         {
-            return;
+            self.active = i;
+            return self.active();
         }
+        let previous = self.crops.get(2).map_or([0, 0], |c| [c.width, c.height]);
+        let [w, h] = grow(previous, width, height);
+        let crop = self.allocate(w, h);
+        self.crops.truncate(2);
+        self.crops.push(crop);
+        self.active = 2;
+        self.active()
+    }
+
+    fn allocate(&mut self, width: u32, height: u32) -> Crop {
         let views = [1, 2, 4, 2].map(|d| {
             texture(
                 &self.device,
@@ -243,8 +283,8 @@ impl Raster {
                 (5, BindingResource::TextureView(&views[[0, 1, 2, 0][i]])),
                 (6, BindingResource::Sampler(&self.sampler)),
             ];
+            resources.push((0, self.viewport.as_entire_binding()));
             if i != 2 {
-                resources.push((0, self.uniforms.as_entire_binding()));
                 resources.push((12, self.look.as_entire_binding()));
             }
             if i >= 2 {
@@ -259,11 +299,19 @@ impl Raster {
                 &resources,
             )
         });
-        self.crop = Some(Crop {
+        self.allocations += views.len() + bindings.len();
+        Crop {
             width,
             height,
             views,
             bindings,
-        });
+        }
     }
+}
+
+pub(crate) fn grow([w, h]: [u32; 2], width: u32, height: u32) -> [u32; 2] {
+    [
+        w.max(width.next_multiple_of(512)),
+        h.max(height.next_multiple_of(512)),
+    ]
 }

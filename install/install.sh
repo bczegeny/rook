@@ -146,8 +146,9 @@ Options:
   --from PATH|URL            Alias for --source.
   --recogniser-source PATH   AirType wheel, folder, or git URL (default: AirType's public repo at a pinned commit).
   --from-cache DIR           Use local cached packages and models from DIR.
-  --no-particles             Skip native particle installation. Keep existing files.
-  --build-particles          Try a local Cargo build if no verified prebuilt library is available.
+  --no-particles             Skip native particle installation. Keep existing files and saved mode.
+  --build-particles          Build native particles locally with Cargo (skip download; remembered on updates).
+  --prebuilt-particles       Use verified prebuilt native particles from GitHub Releases (remembered on updates).
   --use-existing-env         Use an existing unrecorded Python environment as it is (install nothing into it).
   --replace-units            Replace existing modified or unrecorded Rook systemd unit files.
   --dry-run                  Print every step and change nothing.
@@ -350,6 +351,8 @@ while [ "$#" -gt 0 ]; do
       PARTICLES=skip; shift ;;
     --build-particles)
       PARTICLES=build; shift ;;
+    --prebuilt-particles)
+      PARTICLES=prebuilt; shift ;;
     --use-existing-env)
       USE_EXISTING_ENV=1; shift ;;
     --replace-units)
@@ -606,6 +609,8 @@ payload = {
     "entries": existing.get("entries") if isinstance(existing.get("entries"), list) else [],
     "kept": existing.get("kept") if isinstance(existing.get("kept"), list) else [],
 }
+if existing.get("particles_mode") in ("prebuilt", "local"):
+    payload["particles_mode"] = existing["particles_mode"]
 fd, tmp_name = tempfile.mkstemp(prefix=".install-manifest-", suffix=".tmp", dir=manifest_path.parent)
 tmp = Path(tmp_name)
 try:
@@ -1642,8 +1647,70 @@ except (OSError, EOFError, ValueError, tarfile.TarError, subprocess.CalledProces
 PY
 }
 
+manifest_get_particles_mode() {
+  [ -f "$MANIFEST_PATH" ] && [ ! -L "$MANIFEST_PATH" ] || return 0
+  python3 - "$MANIFEST_PATH" <<'PY' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+try:
+    data = json.loads(Path(sys.argv[1]).read_text())
+    mode = data.get("particles_mode")
+    if mode in ("prebuilt", "local"):
+        print(mode)
+except (OSError, ValueError, AttributeError):
+    pass
+PY
+}
+
+manifest_set_particles_mode() {
+  local mode="$1"
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  python3 - "$MANIFEST_PATH" "$mode" <<'PY'
+import json, os, sys, tempfile
+from pathlib import Path
+
+manifest_path = Path(sys.argv[1])
+mode = sys.argv[2]
+data = json.loads(manifest_path.read_text())
+data["particles_mode"] = mode
+fd, tmp_name = tempfile.mkstemp(prefix=".install-manifest-", suffix=".tmp", dir=manifest_path.parent)
+tmp = Path(tmp_name)
+try:
+    with os.fdopen(fd, "w") as out:
+        os.fchmod(out.fileno(), 0o600)
+        json.dump(data, out, indent=2)
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, manifest_path)
+except BaseException:
+    tmp.unlink(missing_ok=True)
+    raise
+PY
+}
+
+particles_entry_matches_local() {
+  local dest="$1" fingerprint="$2"
+  [ -f "$dest" ] && [ ! -L "$dest" ] && [ -f "$MANIFEST_PATH" ] && [ -n "$fingerprint" ] || return 1
+  python3 - "$MANIFEST_PATH" "$dest" "$fingerprint" <<'PY' 2>/dev/null
+import hashlib, json, os, sys
+from pathlib import Path
+
+manifest_path, dest, fingerprint = Path(sys.argv[1]), os.path.normpath(sys.argv[2]), sys.argv[3]
+data = json.loads(manifest_path.read_text())
+for item in data.get("entries") or []:
+    if (isinstance(item, dict) and item.get("role") == "particles"
+            and isinstance(item.get("path"), str) and os.path.normpath(item["path"]) == dest):
+        if item.get("mode") != "local" or item.get("source_fingerprint") != fingerprint:
+            sys.exit(1)
+        sha = hashlib.sha256(Path(dest).read_bytes()).hexdigest()
+        sys.exit(0 if sha == item.get("sha256") else 1)
+sys.exit(1)
+PY
+}
+
 install_particles() {
-  local native="$DATA_DIR/native" target lib destination
+  local native="$DATA_DIR/native" target lib destination stored_mode effective_mode fingerprint
   if [ "$PARTICLES" = skip ]; then
     say "  Skipped native particles (--no-particles)."
     return
@@ -1661,9 +1728,23 @@ install_particles() {
     lib=librook_particles.a
     destination="$native/$lib"
   fi
+  stored_mode="$(manifest_get_particles_mode)"
+  case "$PARTICLES" in
+    build) effective_mode=local ;;
+    prebuilt) effective_mode=prebuilt ;;
+    auto)
+      if [ "$stored_mode" = local ]; then
+        effective_mode=local
+      else
+        effective_mode=prebuilt
+      fi ;;
+  esac
   if [ "$DRY_RUN" -eq 1 ]; then
-    say "  Would fetch and verify prebuilt $target native Rust particles ($PARTICLES_RELEASE) for $destination."
-    [ "$PARTICLES" != build ] || say "  Would try Cargo if needed (--build-particles)."
+    if [ "$effective_mode" = local ]; then
+      say "  Would build $target native Rust particles locally with Cargo for $destination (skipping prebuilt download)."
+    else
+      say "  Would fetch and verify prebuilt $target native Rust particles ($PARTICLES_RELEASE) for $destination."
+    fi
     return
   fi
   if [ -L "$native" ] || [ -L "$destination" ] || { [ -e "$destination" ] && ! unit_is_owned "$destination"; }; then
@@ -1671,30 +1752,49 @@ install_particles() {
     if [ "$IS_MAC" -eq 1 ] && [ ! -L "$native" ] && [ -f "$destination" ] && [ ! -L "$destination" ]; then PARTICLES_STATIC="$destination"; fi
     return
   fi
-  local staged_source="prebuilt ($PARTICLES_RELEASE)"
-  if ! stage_prebuilt_particles "$target" "$lib" "${ROOK_PARTICLES_SHA256:-}"; then
-    # Developer fallback only: if Cargo is already installed locally, build from source. Never install rustup.
-    local has_cargo=0
-    if command -v cargo >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/cargo" ]; then
-      has_cargo=1
+  fingerprint=""
+  if [ -f "$PREFIX/scripts/package-particles.sh" ]; then
+    fingerprint="$(sh "$PREFIX/scripts/package-particles.sh" --fingerprint 2>/dev/null || true)"
+  fi
+  local staged_source=""
+  if [ "$effective_mode" = local ]; then
+    if particles_entry_matches_local "$destination" "$fingerprint"; then
+      if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
+      manifest_set_particles_mode local
+      say "  OK: Native Rust particle library is already up to date at $destination (local Cargo build)."
+      return
     fi
-    if { [ "$PARTICLES" = build ] || [ "$has_cargo" -eq 1 ]; } && (
+    if [ -x "$HOME/.cargo/bin/cargo" ]; then
+      export PATH="$PATH:$HOME/.cargo/bin"
+    fi
+    if ! command -v cargo >/dev/null 2>&1; then
+      die "Local native particle build requested, but Cargo is not installed." \
+        "Install Rust/Cargo (https://rustup.rs) or switch to prebuilt particles with: bash \"$PREFIX/install/install.sh\" --prebuilt-particles"
+    fi
+    if (
       if [ -n "$FROM_CACHE" ]; then export CARGO_NET_OFFLINE=true; fi
       CARGO_TARGET_DIR="$DL_TMP/target" CARGO_BUILD_BUILD_DIR="$DL_TMP/target" \
         sh "$PREFIX/scripts/package-particles.sh" --lib-only --out "$DL_TMP"
     ); then
       staged_source="local Cargo build"
     else
+      die "Local Cargo build for native Rust particles failed." \
+        "Fix the Cargo build error above, or switch to prebuilt particles with: bash \"$PREFIX/install/install.sh\" --prebuilt-particles"
+    fi
+  else
+    staged_source="prebuilt ($PARTICLES_RELEASE)"
+    if ! stage_prebuilt_particles "$target" "$lib" "${ROOK_PARTICLES_SHA256:-}"; then
+      if [ "$PARTICLES" = prebuilt ]; then
+        die "Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE (kept existing mode untouched)." \
+          "Check network access, or keep building locally with: bash \"$PREFIX/install/install.sh\" --build-particles"
+      fi
       if [ -f "$destination" ]; then
         say "  Kept the installed native Rust particle library at $destination."
         if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
       else
-        if [ "$has_cargo" -eq 1 ]; then
-          say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE, and the local Cargo build failed."
-        else
-          say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE (and Cargo is not installed for a local fallback)."
-        fi
-        say "  WARNING: Rook will fall back to OpenGL/WebKit until native particles are installed. Re-run the installer once online or run relay.py verify --only particles."
+        say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE."
+        say "  WARNING: Rook will fall back to OpenGL/WebKit until native particles are installed."
+        say "  Fix: Re-run the installer once online, or build locally with Cargo using: bash \"$PREFIX/install/install.sh\" --build-particles"
       fi
       return
     fi
@@ -1703,10 +1803,24 @@ install_particles() {
     mkdir -m 700 "$native" || { say "  WARNING: Cannot create $native. Skipped native particles."; return; }
     manifest_mark_created_root created_native_dir
   fi
-  python3 -c 'import hashlib,json,sys; print(json.dumps({"sha256": hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()}))' \
-    "$DL_TMP/$lib" >"$DL_TMP/particle-meta.json"
+  python3 - "$DL_TMP/$lib" "$effective_mode" "$target" "$fingerprint" "$PARTICLES_RELEASE" <<'PY' >"$DL_TMP/particle-meta.json"
+import hashlib, json, sys
+path, mode, target, fingerprint, release = sys.argv[1:6]
+meta = {
+    "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest(),
+    "mode": mode,
+    "target": target,
+    "abi_version": 2,
+}
+if fingerprint:
+    meta["source_fingerprint"] = fingerprint
+if mode == "prebuilt":
+    meta["release"] = release
+print(json.dumps(meta))
+PY
   manifest_record_entry "$destination" file particles "$DL_TMP/particle-meta.json"
   copy_file_atomic "$DL_TMP/$lib" "$destination"
+  manifest_set_particles_mode "$effective_mode"
   if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
   say "  OK: Native Rust particle library at $destination ($staged_source)."
 }

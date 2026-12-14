@@ -1,9 +1,10 @@
-use super::*;
 use crate::engine::EngineHandle;
+use crate::raster::{OUTPUT, instance};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use wgpu::*;
 
 pub(super) struct SurfaceEngine {
     pub(super) handle: EngineHandle,
@@ -54,27 +55,26 @@ impl SurfaceEngine {
             cfg.height = height;
             self.surface.configure(&g.device, cfg);
         }
-        let texture = match self.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => None,
-            CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&g.device, cfg);
-                None
-            }
+        let mut drawable = self.surface.get_current_texture();
+        if matches!(drawable, CurrentSurfaceTexture::Outdated) {
+            self.surface.configure(&g.device, cfg);
+            drawable = self.surface.get_current_texture();
+        }
+        let texture = match drawable {
+            CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => t,
+            CurrentSurfaceTexture::Timeout
+            | CurrentSurfaceTexture::Occluded
+            | CurrentSurfaceTexture::Outdated => return !self.failed.load(Ordering::Acquire),
             _ => return false,
         };
-        if let Some(texture) = texture {
-            let view = texture.texture.create_view(&Default::default());
-            if !self
-                .handle
-                .tick(dt, Some(&view), scale, width as f32 * 0.5, top)
-            {
-                return false;
-            }
-            self.handle.gpu.queue.present(texture);
-        } else if !self.handle.tick(dt, None, scale, width as f32 * 0.5, top) {
+        let view = texture.texture.create_view(&Default::default());
+        if !self
+            .handle
+            .tick(dt, Some(&view), scale, width as f32 * 0.5, top)
+        {
             return false;
         }
+        self.handle.gpu.queue.present(texture);
         !self.failed.load(Ordering::Acquire)
     }
 }

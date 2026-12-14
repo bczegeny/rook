@@ -665,7 +665,7 @@ for raw_entry in manifest.get("entries") or []:
     elif kind == "file" and role == "particles":
         if (not is_file or parent_real != os.path.join(DATA_REAL, "native")
                 or os.path.dirname(norm) != os.path.join(DATA_NORM, "native")
-                or os.path.basename(norm) not in ("librook_particles_v2.so", "librook_particles.a")
+                or os.path.basename(norm) not in ("librook_particles_v2.so", "librook_particles.a", "librook_particles_v2.dylib")
                 or not is_hex_sha64(raw_entry.get("sha256"))):
             skipped_bad.append((raw_path, "invalid native particle path or checksum"))
             remaining_entries.append(raw_entry)

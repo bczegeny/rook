@@ -115,6 +115,7 @@ PRESENCE_FILES: dict[str, tuple[str, str]] = {
     "/presence": ("presence.html", "text/html; charset=utf-8"),
     "/presence.css": ("presence.css", "text/css; charset=utf-8"),
     "/presence-host.js": ("presence-host.js", "text/javascript; charset=utf-8"),
+    "/peek.js": ("peek.js", "text/javascript; charset=utf-8"),
     "/flights.js": ("flights.js", "text/javascript; charset=utf-8"),
 }
 THEME_FILE_RE = re.compile(r"^/themes/([a-z0-9_-]+)/(?:(baked)/)?([a-z0-9_.-]+)$")
@@ -1438,8 +1439,15 @@ class Server:
         presence_headers = request.headers.get("x-rook-presence-token", [])
         authenticated = bool(loopback and self.local_token and len(presence_headers) == 1
                              and secrets.compare_digest(presence_headers[0].strip(), self.local_token))
+        token = self._extract_cookie(request)
+        local_presence = bool(
+            token and self.local_token and loopback
+            and secrets.compare_digest(token, self.local_token)
+        )
         if request.method == "GET" and (
                 request.path in STATIC_FILES or (self.local_token and request.path in PRESENCE_FILES)):
+            if request.path == "/peek.js" and not local_presence:
+                raise _HttpError(403, "Only the local presence can read Peek geometry.")
             extra_headers: tuple[tuple[str, str], ...] = ()
             if request.path == "/sw.js":
                 extra_headers = (("Service-Worker-Allowed", "/"),)
@@ -1455,11 +1463,6 @@ class Server:
             await self._handle_pair(request, reader, writer)
             return
 
-        token = self._extract_cookie(request)
-        local_presence = bool(
-            token and self.local_token and loopback
-            and secrets.compare_digest(token, self.local_token)
-        )
         if request.path == "/presence-panel":
             if not local_presence:
                 raise _HttpError(403, "Only the local presence can read the panel.")
@@ -3278,7 +3281,7 @@ async def _run_check() -> str:
 
             # 12. Shared presence page, theme player assets, and read-only loopback presence token.
             # Without a local presence token (Linux), the presence page and themes are not served, as before.
-            for route in ("/presence", "/presence.css", "/presence-host.js", "/flights.js", "/themes/forge/presence.js"):
+            for route in ("/presence", "/presence.css", "/presence-host.js", "/flights.js", "/peek.js", "/themes/forge/presence.js"):
                 st, _, _ = await _raw_request(port, f"GET {route} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
                 assert st == 401, (route, st)
             server.local_token = "local-presence-check-token"
@@ -3336,9 +3339,18 @@ async def _run_check() -> str:
                 return await _raw_request(port, (f"GET /presence-panel HTTP/1.1\r\nHost: {target}\r\n"
                                                  f"{credentials}\r\n").encode())
 
+            async def peek_get(credentials=auth, target=host):
+                return await _raw_request(port, (f"GET /peek.js HTTP/1.1\r\nHost: {target}\r\n"
+                                                 f"{credentials}\r\n").encode())
+
+            st, headers, body = await peek_get()
+            assert st == 200 and b"RookPeek" in body and headers["content-security-policy"] == [CSP]
+            assert headers["content-type"] == ["text/javascript; charset=utf-8"]
+            assert (await peek_get(target="oak.tail.ts.net"))[0] == 403
             for credentials in ("", f"Cookie: {COOKIE_NAME}={ts_token}\r\n",
                                 f"X-Rook-Presence-Token: {server.local_token}\r\n"):
                 assert (await panel_get(credentials))[0] == 403
+                assert (await peek_get(credentials))[0] == 403
             assert (await panel_get(target="oak.tail.ts.net"))[0] == 403
             (source.parent / "turns.jsonl").write_text(json.dumps({"event": "media_shown", "path": str(source)}))
             (source.parent / "work.json").write_text(json.dumps({"entries": [{"title": "Test", "links": ["file:///x"]}]}))
@@ -3480,10 +3492,11 @@ async def _run_lan_check() -> str:
                                         if sock.getsockname()[0] == "127.0.0.2")
                 lan = f"127.0.0.2:{port}"
                 server.local_token = "local-presence-check-token"
-                status, _, _ = await _raw_request(
-                    port, f"GET /presence-panel HTTP/1.1\r\nHost: {lan}\r\nCookie: {COOKIE_NAME}={server.local_token}\r\n\r\n".encode(),
-                    address="127.0.0.2")
-                assert status == 403
+                for route in ("/presence-panel", "/peek.js"):
+                    status, _, _ = await _raw_request(
+                        port, f"GET {route} HTTP/1.1\r\nHost: {lan}\r\nCookie: {COOKIE_NAME}={server.local_token}\r\n\r\n".encode(),
+                        address="127.0.0.2")
+                    assert status == 403
                 status, _, _ = await _raw_request(port, f"GET / HTTP/1.1\r\nHost: {lan}\r\n\r\n".encode(),
                                                   address="127.0.0.2")
                 assert status == 200, status

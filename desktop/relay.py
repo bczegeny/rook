@@ -37,20 +37,24 @@ relay.py why THREAD|WORK|--turn ID|--text WORDS
                             request: when it came in, what held it and why, the turn that told it, and whether the
                             answer was heard. It only reads.
 relay.py get [KEY]          Print Rook's settings and where each value comes from.
+relay.py peek [open|close|toggle|status|reset]
+                            Change Peek Mode, check the saved mode or reset the current monitor's position.
+relay.py quick-type [toggle|open|close]
+                            Show or hide Quick-Type. Bind this command to a compositor shortcut.
 relay.py voices             List the voices Rook can speak with.
 relay.py fonts              List the fonts Rook can show its text in.
 relay.py dusts              List the looks of the dust that Rook's light theme draws.
 relay.py themes             List the presence theme packs installed under themes/ and ~/.config/rook/themes/.
 relay.py screens            List the connected monitors, for Companion Screen mode. "set companion_screen DP-2" makes
                             that monitor Rook's companion screen: Rook lives on a centred stage there alone, and media
-                            opens on the focused monitor. Name it or use words of its description; "off" is overlay
-                            mode, which follows focus.
+                            opens on the focused monitor. Name it or use words of its description. "off" removes the pin.
 relay.py forge <new|bake|list> ...
                             Create, bake, or list Rook's own shader icons and theme packs in ~/.config/rook/themes/.
 relay.py set KEY VALUE [--say TEXT]
                             Change one setting and apply it in the running Rook. VALUE may be "previous".
                             call_hold on holds messages during calls. voice_muted on silences Rook's voice.
                             Both take on, off or previous.
+                            presence_mode takes overlay or peek. quick_key takes a chord such as Alt+Space or off.
                             With --say, Rook speaks TEXT as part of the change: a new voice says it, and a
                             new font shows it as a caption. agent, agent_model, and agent_effort only save:
                             they take effect at Rook's next start.
@@ -359,6 +363,7 @@ import shutil
 import signal
 import socket
 import stat
+import tempfile
 import subprocess
 import sys
 import time
@@ -495,7 +500,7 @@ def leave(message=None):
 def companion_screen_said(value):
     """For companion_screen: the connected monitor value names (None when off or none matches), and a sentence that says
     no such monitor is connected now and lists the connected ones ("" when off or one matches)."""
-    if value == "off":
+    if value == "off" or desk.IS_MAC:  # RookHelper reports the actual connection to core.
         return None, ""
     monitors = desk.hyprland_json("monitors")
     if mon := desk.companion_screen_monitor(monitors, value):
@@ -506,6 +511,15 @@ def companion_screen_said(value):
                "Rook could not ask Hyprland for its monitors.")
     return None, (f" No monitor that matches {value!r} is connected now, so Rook follows the focused monitor until one "
                   "is. " + (f"Connected monitors: {listed}." if listed else missing))
+
+
+def save_presence_setting(key, value):
+    # Read again after the desktop replies so an unrelated change survives the wait.
+    saved, previous = read_settings(strict=True)
+    old = (settings.quick_key_in_force if key == "quick_key" else settings.presence_mode_in_force)(saved)[0]
+    if old != value:
+        previous[key] = old
+    write_settings({**saved, key: value}, previous, updated={key})
 
 
 def settings_command(argv):
@@ -648,6 +662,9 @@ def settings_command(argv):
         )
         # The thread watcher reads this one from the file at each look, so the file is what is in force.
         values["thread_milestones"] = dict(zip(("value", "source"), settings.thread_milestones_in_force(saved_file)))
+        if not running or not running.get("ok"):
+            values["presence_mode"] = dict(zip(("value", "source"), settings.presence_mode_in_force(saved_file)))
+            values["quick_key"] = dict(zip(("value", "source"), settings.quick_key_in_force(saved_file)))
         values["debug_replay"] = dict(zip(("value", "source"), settings.debug_replay_in_force(saved_file)))
         values["flights_view"] = dict(zip(("value", "source"), settings.flights_view_in_force(saved_file)))
         values["planet_colors"] = dict(zip(("value", "source"), settings.planet_colors_in_force(saved_file)))
@@ -669,7 +686,10 @@ def settings_command(argv):
                 utter(f"{key}: {tid} ({'settings file' if tid else 'not set'})")
                 continue
             value = values.get(key) or {"value": None, "source": "this Rook does not know it yet; it needs a restart"}
-            if key in POINT_SETTINGS:
+            if key == "quick_key" and value["value"]:
+                armed = settings.chord_words(value.get("armed") or "off")
+                utter(f"quick_key: {settings.chord_words(value['value'])} ({value['source']}). Armed: {armed}.")
+            elif key in POINT_SETTINGS:
                 label, _, hint = POINT_SETTINGS[key]
                 if value["value"] is None:
                     utter(f"{label}: None ({value['source']})")
@@ -705,6 +725,30 @@ def settings_command(argv):
                                   updated_build_threads=updated_build_threads)
         except (OSError, ValueError) as exc:
             leave(f"Could not write {CONFIG}: {str(exc).rstrip('.')}.")
+
+    if key in ("presence_mode", "quick_key"):
+        if value.lower() == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if key == "presence_mode":
+            if value.lower() not in settings.PRESENCE_MODES:
+                leave("presence_mode must be overlay or peek.")
+            return peek_command(["open" if value.lower() == "peek" else "close"])
+        if not (chord := settings.parse_chord(value)):
+            leave("quick_key needs a shortcut such as Alt+Space, or off.")
+        answer = ask_rook("quick_key", json.dumps({"key": chord}), wait=5)
+        if answer is None:
+            try:
+                save_presence_setting(key, chord)
+            except (OSError, ValueError) as exc:
+                leave(f"Rook could not save the Quick-Type shortcut. {exc}")
+            utter(f"Saved quick_key = {settings.chord_words(chord)}. Rook is not running. Armed: off.")
+        elif not answer.get("ok"):
+            leave(answer["error"])
+        else:
+            utter(f"Saved quick_key = {settings.chord_words(chord)}. Armed: {settings.chord_words(answer.get('armed') or 'off')}.")
+        return
 
     if key in ("medium_voice_url", *cloud_config_keys, "github_user") or is_build_thread_key:
         if key in cloud_config_keys:
@@ -1247,7 +1291,10 @@ def settings_command(argv):
         return
     if key == "companion_screen":
         if applied.get("companion_screen") == "off":
-            utter(f"Rook is back in overlay mode and follows the focused monitor.{left_note}")
+            if settings.presence_mode_in_force(saved)[0] == "peek":
+                utter(f"Rook is back in Peek Mode.{left_note}")
+            else:
+                utter(f"Rook is back in overlay mode and follows the focused monitor.{left_note}")
         elif screen:
             utter(f"Rook now lives on {screen.get('name')} ({screen.get('description') or 'no description'}) as "
                   f"your companion screen, whatever has focus. Media opens on the focused monitor.{left_note}")
@@ -3120,7 +3167,7 @@ def _plugin_help():
 def _usage():
     text = __doc__.strip()
     helps, edits = _optional_help()
-    helps.append("relay.py panel open|close|toggle|status|demo MODE [--width N]\n"
+    helps.append("relay.py panel open|close|toggle|status|demo MODE [--width N] [--side left|right]\n"
                  "                            Open the panel, preview a mode or return to the overlay.")
     for old, new in edits:
         text = text.replace(old, new, 1)
@@ -3926,6 +3973,7 @@ def update_command(argv):
     main branch, only on a checkout that tracks production, then leaves a detached wait for the restart grant, so
     Rook restarts once this turn has ended and reports the new version. A failure exits before any restart."""
     install = argv == ["--install"]
+    particle_flag = None
     if install:
         if why := update_check.developer():
             sys.exit(f"This is a developer checkout, since {why}, so Rook installs no update here. Update it with git.")
@@ -3941,8 +3989,20 @@ def update_command(argv):
             print("This checkout's origin is not Rook's public repository, so relay.py update fetches from that origin, "
                   "and the daily check is off here.")
         return
+    if not install:
+        rest = []
+        for arg in argv:
+            if arg in ("--build-particles", "--prebuilt-particles"):
+                if particle_flag and particle_flag != arg:
+                    sys.exit("Use only one of --build-particles or --prebuilt-particles.")
+                particle_flag = arg
+            else:
+                rest.append(arg)
+        argv = rest
     if len(argv) > 1 or argv[:1] and argv[0].startswith("-"):
-        sys.exit("Usage: relay.py update [--check | TAG | COMMIT]")
+        sys.exit("Usage: relay.py update [--check | [--build-particles | --prebuilt-particles] [TAG | COMMIT]]")
+    if desk.IS_WINDOWS and particle_flag:
+        sys.exit(f"{particle_flag} is only supported on Linux and macOS.")
     if os.environ.get("ROOK_AGENT") and not install:
         sys.exit("Rook updates itself only with relay.py update --install, when its owner asks.")
     try:
@@ -3978,21 +4038,23 @@ def update_command(argv):
     old, new = git("rev-parse", "HEAD").stdout.strip(), git("rev-parse", "FETCH_HEAD^{commit}").stdout.strip()
     if not new:
         sys.exit("Rook could not find the commit it fetched.")
-    if new == old:
+    if new == old and not particle_flag:
         print(f"Rook is already at {new[:7]}.")
         return
     requirements = ("install/requirements-rook-windows.txt", "install/requirements-voice-windows.txt") if desk.IS_WINDOWS else (
         "install/requirements-rook.txt", "install/requirements-voice.txt", "install/requirements-rook-macos.txt",
         "install/requirements-voice-macos.txt")
-    changed = git("diff", "--name-only", old, new, "--", *requirements).stdout.split()
+    changed = git("diff", "--name-only", old, new, "--", *requirements).stdout.split() if new != old else []
     # On a Mac, new helper sources need a new Rook.app. The installer's own build step rebuilds and signs it with the
     # same identity, so the permission grants survive. It leaves a Rook.app it did not make as it is. An install made
     # with --service no has neither Rook.app nor its launchd agent in the manifest, and the update keeps that choice.
     service = any(isinstance(e, dict) and e.get("role") in ("mac_app", "launchd_plist") for e in entries)
-    helper = desk.IS_MAC and service and git("diff", "--name-only", old, new, "--", "macos/RookHelper").stdout.split()
-    particles = (not desk.IS_WINDOWS) and git(
-        "diff", "--name-only", old, new, "--", "scripts/particles", "scripts/package-particles.sh"
-    ).stdout.split()
+    helper = desk.IS_MAC and service and (
+        git("diff", "--name-only", old, new, "--", "macos/RookHelper").stdout.split() if new != old else [])
+    particles = (not desk.IS_WINDOWS) and (
+        bool(particle_flag)
+        or bool(git("diff", "--name-only", old, new, "--",
+                    "scripts/particles", "scripts/package-particles.sh", "themes/devs/manifest.json").stdout.split()))
     rebuild_app = bool(desk.IS_MAC and service and (helper or particles))
     note = settings.render(f"{OWNER_START} asked you to install the update, so Rook moved from {old[:7]} to {new[:7]}. "
                            f"Tell {OWNER} in one short sentence that the update is in, and name {new[:7]}.")
@@ -4057,23 +4119,108 @@ def update_command(argv):
         sys.exit(deploy.run(new, ROOT, deploy_steps(), always_restart=True))
     # A new requirement or native particle binary must be installed between the move and the restart, which the probe
     # cannot do. A rollback cannot undo it either, so this path moves, installs and restarts as before.
-    moved = git("checkout", "-q", "--detach", new)
-    if moved.returncode:
-        sys.exit(f"Rook could not move its checkout to {new[:7]}. ({moved.stderr.strip()})")
-    print(f"Moved Rook from {old[:7]} to {new[:7]}.", flush=True)
+    if new != old:
+        moved = git("checkout", "-q", "--detach", new)
+        if moved.returncode:
+            sys.exit(f"Rook could not move its checkout to {new[:7]}. ({moved.stderr.strip()})")
+        print(f"Moved Rook from {old[:7]} to {new[:7]}.", flush=True)
     if changed or helper or particles:
         labels = [name for flag, name in ((changed, "requirements"), (helper, "Mac helper"),
                                           (particles, "native particles")) if flag]
         what = "The " + (", ".join(labels[:-1]) + " and " + labels[-1] if len(labels) > 1 else labels[0])
         print(f"{what} changed, so the installer runs again." + (" It rebuilds Rook.app." if rebuild_app else ""),
               flush=True)
+        # Back up installed native particle artifacts + particle manifest state so a failed build/fetch rolls back cleanly
+        # without leaving unowned orphans or clobbering unrelated manifest entries written before failure.
+        native_dir = desk.data_dir() / "rook/native"
+        manifest_file = desk.data_dir() / "rook/install-manifest.json"
+        prior_libs = {}
+        prior_lib_paths = set()
+        if native_dir.is_dir() and not native_dir.is_symlink():
+            for path in native_dir.glob("librook_particles*"):
+                prior_lib_paths.add(path)
+                if path.is_file() and not path.is_symlink():
+                    try:
+                        prior_libs[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+                    except OSError:
+                        pass
+        prior_manifest_raw = None
+        prior_manifest_mode = 0o600
+        prior_particles_mode = None
+        prior_particle_entries = []
+        if manifest_file.is_file() and not manifest_file.is_symlink():
+            try:
+                prior_manifest_raw = manifest_file.read_bytes()
+                prior_manifest_mode = stat.S_IMODE(manifest_file.stat().st_mode)
+                parsed_prior = json.loads(prior_manifest_raw.decode("utf-8-sig"))
+                if isinstance(parsed_prior, dict):
+                    prior_particles_mode = parsed_prior.get("particles_mode")
+                    prior_particle_entries = [
+                        item for item in (parsed_prior.get("entries") or [])
+                        if isinstance(item, dict) and item.get("role") == "particles"
+                    ]
+            except (OSError, ValueError):
+                pass
         # No model downloads, and no unit changes beyond Rook.app: an update only brings Rook's own parts up to date.
-        done = subprocess.run(["bash", str(ROOT / "install/install.sh"), "--prefix", str(ROOT), "--voice-model", "no",
-                               "--recogniser", "no", "--service", "yes" if rebuild_app else "no"],
-                              stdin=subprocess.DEVNULL)
+        # Ensure ~/.cargo/bin is on PATH so persisted local-build updates work even under launchd's stripped PATH.
+        installer_env = dict(os.environ)
+        cargo_bin = str(Path.home() / ".cargo/bin")
+        cur_path = installer_env.get("PATH", "")
+        if cargo_bin not in cur_path.split(os.pathsep):
+            installer_env["PATH"] = f"{cur_path}{os.pathsep}{cargo_bin}" if cur_path else cargo_bin
+        cmd = ["bash", str(ROOT / "install/install.sh"), "--prefix", str(ROOT), "--voice-model", "no",
+               "--recogniser", "no", "--service", "yes" if rebuild_app else "no"]
+        if particle_flag:
+            cmd.append(particle_flag)
+        done = subprocess.run(cmd, env=installer_env, stdin=subprocess.DEVNULL)
         if done.returncode:
-            git("checkout", "-q", "--detach", old)
-            sys.exit(f"The installer failed, so Rook moved back to {old[:7]}. Fix the problem above and run this again.")
+            def atomic_restore(dest_path, payload, mode):
+                tmp = None
+                try:
+                    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.rollback-", dir=dest_path.parent)
+                    tmp = Path(tmp_name)
+                    with os.fdopen(fd, "wb") as out:
+                        os.fchmod(out.fileno(), mode)
+                        out.write(payload)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.replace(tmp, dest_path)
+                except OSError:
+                    if tmp is not None:
+                        tmp.unlink(missing_ok=True)
+
+            if new != old:
+                git("checkout", "-q", "--detach", old)
+            # Remove any newly staged librook_particles* files not present before the run so no unowned orphan remains.
+            if native_dir.is_dir() and not native_dir.is_symlink():
+                for path in native_dir.glob("librook_particles*"):
+                    if path not in prior_lib_paths and path.is_file() and not path.is_symlink():
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+            for path, (data, mode) in prior_libs.items():
+                atomic_restore(path, data, mode)
+            if prior_manifest_raw is not None:
+                restored_payload = prior_manifest_raw
+                try:
+                    current_manifest = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+                    if isinstance(current_manifest, dict) and isinstance(current_manifest.get("entries"), list):
+                        kept_entries = [
+                            item for item in current_manifest["entries"]
+                            if not (isinstance(item, dict) and item.get("role") == "particles")
+                        ]
+                        current_manifest["entries"] = kept_entries + prior_particle_entries
+                        if prior_particles_mode in ("prebuilt", "local"):
+                            current_manifest["particles_mode"] = prior_particles_mode
+                        else:
+                            current_manifest.pop("particles_mode", None)
+                        restored_payload = (json.dumps(current_manifest, indent=2) + "\n").encode("utf-8")
+                except (OSError, ValueError):
+                    pass
+                atomic_restore(manifest_file, restored_payload, prior_manifest_mode)
+            back_msg = f", so Rook moved back to {old[:7]}" if new != old else ", so Rook kept the previous native particles"
+            sys.exit(f"The installer failed{back_msg}. Fix the problem above and run this again.")
     if not install:
         restart_command(["--reason", f"an update to {new[:7]}"])
         return
@@ -4249,12 +4396,58 @@ def reload_overlay_command(argv):
         restore_stop_signals(prior_signals)
 
 
+def peek_command(argv):
+    action = argv[0] if argv else "status"
+    if len(argv) > 1 or action not in ("open", "close", "toggle", "status", "reset"):
+        leave("Usage: relay.py peek [open|close|toggle|status|reset]")
+    reply = ask_rook("peek", json.dumps({"action": action}), wait=5)
+    if reply is None:
+        try:
+            mode = settings.presence_mode_in_force(read_settings(strict=True)[0])[0]
+            if action == "reset":
+                result = subprocess.run([sys.executable, str(SCRIPT.with_name("rook.py")), "--reset-peek"],
+                                        text=True, capture_output=True)
+                if result.returncode:
+                    leave(result.stderr.strip() or "Rook could not reset the Peek position.")
+            elif action != "status":
+                mode = "peek" if action == "open" or (action == "toggle" and mode == "overlay") else "overlay"
+                save_presence_setting("presence_mode", mode)
+        except (OSError, ValueError) as exc:
+            leave(f"Rook could not read or save Peek Mode. {exc}")
+        utter(f"Saved presence_mode = {mode}. Rook is not running." if action not in ("reset", "status") else
+              f"Rook is not running. The saved mode is {mode}.")
+    elif not reply.get("ok"):
+        leave(reply["error"])
+    else:
+        where = f" on {reply['monitor']}" if reply.get("monitor") else ""
+        utter(f"The base mode is {reply['mode']}. The Peek position{where} is {reply['spot']}.")
+    if action == "reset":
+        utter("Rook reset the Peek position.")
+
+
+def quick_type_command(argv):
+    action = argv[0] if argv else "toggle"
+    if len(argv) > 1 or action not in ("toggle", "open", "close"):
+        leave("Usage: relay.py quick-type [toggle|open|close]")
+    reply = ask_rook("quick_type", json.dumps({"action": action}), wait=5)
+    if reply is None:
+        leave("Start Rook before using Quick-Type.")
+    if not reply.get("ok"):
+        leave(reply["error"])
+
+
 def rail_command(argv):
-    """relay.py panel (and its old name, relay.py rail): open, close or toggle Rook's panel on the right edge,
+    """relay.py panel (and its old name, relay.py rail): open, close or toggle Rook's panel on either edge,
     preview a form in it, or say how it stands."""
     demos = ("live", "rest", "listen", "think", "speak", "orrery")  # overlay.RAIL_DEMOS
-    usage = f"Usage: relay.py panel [open|close|toggle|status|demo {'|'.join(demos)}] [--width N]"
-    argv, width = list(argv), None
+    usage = f"Usage: relay.py panel [open|close|toggle|status|demo {'|'.join(demos)}] [--width N] [--side left|right]"
+    argv, width, side = list(argv), None, None
+    if "--side" in argv:
+        at = argv.index("--side")
+        if at + 1 >= len(argv) or argv[at + 1] not in ("left", "right"):
+            sys.exit("--side takes left or right.")
+        side = argv[at + 1]
+        del argv[at:at + 2]
     if "--width" in argv:
         at = argv.index("--width")
         try:
@@ -4270,9 +4463,12 @@ def rail_command(argv):
         sys.exit(usage)
     if width is not None:
         msg["width"] = width
-    if desk.uses_helper():
-        reply = ask_rook("panel", json.dumps(msg), wait=5)
-    else:
+    if side:
+        if action != "open":
+            sys.exit("Use --side with panel open.")
+        msg["side"] = side
+    reply = ask_rook("panel", json.dumps(msg), wait=5)
+    if reply is None and not desk.uses_helper():  # A standalone overlay still serves the original rail socket.
         path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-rail.sock")
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -4288,8 +4484,13 @@ def rail_command(argv):
     if not reply.get("open"):
         print("The panel is closed.")
         return
-    where = f" on {reply['monitor']}" if reply.get("monitor") else ""
-    demo = f", previewing {reply['demo']}" if reply.get("demo") else ""
+    monitor = reply.get("monitor")
+    where = f" on {monitor}" if monitor else ""
+    if reply.get("monitor_name") and reply["monitor_name"] != monitor:
+        where += f" ({reply['monitor_name']})"
+    if reply.get("side"):
+        where += f", {reply['side']} side"
+    demo = f", previewing {reply['demo']}" if reply.get("demo") and reply["demo"] != "live" else ""
     print(f"The panel is open, {reply.get('width')} px wide{where}{demo}.")
 
 
@@ -4667,6 +4868,10 @@ def main():
         return
     if sys.argv[1:] == ["refresh"]:
         return refresh_command()
+    if len(sys.argv) >= 2 and sys.argv[1] == "peek":
+        return peek_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "quick-type":
+        return quick_type_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] in ("panel", "rail"):
         return rail_command(sys.argv[2:])
     if len(sys.argv) >= 3 and sys.argv[1:3] == ["reload", "overlay"]:

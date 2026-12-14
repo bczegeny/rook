@@ -23,22 +23,34 @@ if [ "${ROOK_PARTICLES_STATIC+x}" ]; then
   lib=$ROOK_PARTICLES_STATIC
 else
   lib="${XDG_DATA_HOME:-$HOME/.local/share}/rook/native/librook_particles.a"
-  if [ ! -f "$lib" ] || [ ! -r "$lib" ]; then
-    manifest="$here/../../scripts/particles/Cargo.toml"
-    if [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$PATH:$HOME/.cargo/bin"; fi
-    if [ -f "$manifest" ] && command -v cargo >/dev/null 2>&1; then
-      if cargo rustc --manifest-path "$manifest" --lib --locked --release -j 4 --crate-type staticlib; then
-        target=$(cargo metadata --manifest-path "$manifest" --locked --format-version 1 --no-deps |
-          python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-        lib="$target/release/librook_particles.a"
+  manifest="$here/../../scripts/particles/Cargo.toml"
+  stale=0
+  if [ -f "$lib" ] && [ -r "$lib" ] && [ -d "${manifest%/*}/src" ] &&
+      [ -n "$(find "${manifest%/*}/src" -type f -newer "$lib" -print -quit)" ]; then
+    stale=1
+  fi
+  if [ ! -f "$lib" ] || [ ! -r "$lib" ] || { [ "$stale" -eq 1 ] && [ "${ROOK_BUILD_PARTICLES:-0}" = 1 ]; }; then
+    if [ "${ROOK_BUILD_PARTICLES:-0}" = 1 ]; then
+      if [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$PATH:$HOME/.cargo/bin"; fi
+      if [ -f "$manifest" ] && command -v cargo >/dev/null 2>&1; then
+        if cargo rustc --manifest-path "$manifest" --lib --locked --release -j 4 --crate-type staticlib; then
+          target=$(cargo metadata --manifest-path "$manifest" --locked --format-version 1 --no-deps |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+          lib="$target/release/librook_particles.a"
+        else
+          echo "WARNING: Local Cargo build for native Rust particles failed. Rook will use the WebKit fallback." >&2
+          lib=
+        fi
       else
-        echo "WARNING: Native Rust particle library is unavailable (no prebuilt library at $lib and local Cargo build failed). Rook will use the WebKit fallback." >&2
+        echo "WARNING: ROOK_BUILD_PARTICLES=1 was requested, but Cargo is not installed." >&2
         lib=
       fi
     else
-      echo "WARNING: Native Rust particle library is unavailable (no prebuilt library at $lib and Cargo is not installed). Rook will use the WebKit fallback." >&2
+      echo "WARNING: Native Rust particle library not found at $lib. Run install/install.sh (or ROOK_BUILD_PARTICLES=1 for local Cargo). Rook will use the WebKit fallback." >&2
       lib=
     fi
+  elif [ "$stale" -eq 1 ]; then
+    echo "WARNING: Particle sources under scripts/particles/src are newer than $lib. Re-run with ROOK_BUILD_PARTICLES=1 to rebuild locally." >&2
   fi
 fi
 if [ -n "$lib" ]; then
@@ -50,7 +62,7 @@ if [ -n "$lib" ]; then
 fi
 
 clang -O2 -fobjc-arc -Wall -Wextra -mmacosx-version-min=14.0 \
-  -framework Cocoa -framework WebKit -framework CoreGraphics \
+  -framework Cocoa -framework Carbon -framework WebKit -framework CoreGraphics \
   -framework AVFoundation -framework ApplicationServices -framework ScreenCaptureKit \
   "$here/main.m" "$@" -o "$macos_dir/RookHelper"
 

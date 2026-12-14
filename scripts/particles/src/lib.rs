@@ -1,21 +1,30 @@
 mod card;
 mod diagram;
+#[cfg(target_os = "linux")]
+mod dmabuf;
 mod engine;
 mod genesis;
 pub mod gpu;
 mod json;
-mod live;
-mod live_filament;
+mod labels;
+#[cfg(test)]
+mod metal;
+#[cfg(target_os = "macos")]
+mod metal_layer;
 mod orbit;
 mod pack;
 pub mod presence;
 mod raster;
 mod sketch;
+#[cfg(any(target_os = "macos", windows))]
+mod surface_engine;
 mod thinking;
-mod voice;
 #[cfg(windows)]
-pub use live::VisualEngine;
+mod visual_layer;
+mod voice;
 pub use orbit::Orbit;
+#[cfg(windows)]
+pub use visual_layer::VisualEngine;
 
 pub const HZ: u64 = 60;
 pub const DT: f32 = 1.0 / HZ as f32;
@@ -93,6 +102,7 @@ impl Timeline {
         }
         let want_open = self.opened && self.orbit.crescent == self.want_crescent;
         let close_secs = if self.orbit.crescent { 0.7 } else { 2. };
+        let was_visible = self.progress > 0.;
         self.progress = if want_open {
             (self.progress + DT / 0.56).min(1.)
         } else {
@@ -100,6 +110,10 @@ impl Timeline {
         };
         if self.progress < 0.00001 && !want_open {
             self.progress = 0.;
+            self.orbit.snap_fit();
+            if was_visible {
+                self.orbit.settle_seats();
+            }
             if self.orbit.crescent != self.want_crescent {
                 self.orbit.set_crescent(self.want_crescent);
             }
@@ -110,12 +124,9 @@ impl Timeline {
             && self.progress < 1.
             && (!want_open || self.closing);
         if self.progress > 0. {
-            if self.progress < 1. {
-                self.hover = None;
-            }
             self.orbit.step(
                 DT,
-                self.hover,
+                self.hover.filter(|_| self.progress == 1.),
                 if self.closing { 1. - self.open() } else { 0. },
             );
         }

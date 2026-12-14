@@ -100,6 +100,10 @@ def find_browser():
     for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
         if found := shutil.which(name):
             return found
+    # Playwright installs Chrome for Testing outside PATH on Linux.
+    for chrome in sorted((Path.home() / ".cache/ms-playwright").glob("chromium-*/chrome-linux64/chrome"), reverse=True):
+        if os.access(chrome, os.X_OK):
+            return str(chrome)
     return None
 
 
@@ -654,6 +658,9 @@ def check_presence(phone, scratch):
           oldAllow.click();
         """)
         assert phone.js("panel().keys && el('permission').querySelector('.allow').disabled")
+        phone.js("el('permission').querySelector('input').focus(); rookPresenceHost.toggleQuickType()")
+        assert phone.js("""!panel().quick && hit('permission') && el('permission').offsetHeight > 0 &&
+            document.activeElement === el('permission').querySelector('input')""")
         phone.js("""
           el("permission-body").querySelector("button").click();
           overlay({count:3});
@@ -710,9 +717,18 @@ def check_presence(phone, scratch):
         """)
         phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=370, y=110)
         phone.wait("!el('stop').hidden && hit('stop')")
-        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=480, y=110)
+        assert phone.js("""(() => {
+            const s = el('stop').getBoundingClientRect(), h = el('swarm-hit').getBoundingClientRect();
+            return Math.abs((s.left + s.right) / 2 - (h.left + h.right) / 2) < 2 &&
+                s.top >= h.bottom - 30 && s.top <= h.bottom + 8;
+        })()""")
+        stop_x, stop_y = phone.js("""(() => {
+            const s = el('stop').getBoundingClientRect();
+            return [Math.round((s.left + s.right) / 2), Math.round((s.top + s.bottom) / 2)];
+        })()""")
+        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=stop_x, y=stop_y)
         for kind in ("mousePressed", "mouseReleased"):
-            phone.page.call("Input.dispatchMouseEvent", type=kind, x=480, y=110, button="left", clickCount=1)
+            phone.page.call("Input.dispatchMouseEvent", type=kind, x=stop_x, y=stop_y, button="left", clickCount=1)
         assert phone.js("events.filter(e => !['panel_state','permission'].includes(e.action))") == [
             {"action": "debug_replay", "shift": True}, {"action": "loop_click", "shift": True},
             {"action": "loop_click", "shift": False}, {"action": "answer_closed", "answer": "First", "newest": False},
@@ -724,7 +740,7 @@ def check_presence(phone, scratch):
         phone.js("""
           let now = performance.now(); performance.now = () => now;
           overlay({state:"ready", flights_view:"always", flights:[{id:"f", name:"Build", state:"working"}]});
-          window.layout = () => RookPresence._onMetalLayout({form:"loop", open:1, closing:false, offset_y:0,
+          window.layout = (capabilities = []) => RookPresence._onMetalLayout({capabilities, form:"loop", open:1, closing:false, offset_y:0,
             planets:[{id:"f", index:0, x:100, y:40, radius:12, label_left:60, label_right:140,
                       label_top:70, label_alpha:1}]});
           layout();
@@ -794,6 +810,8 @@ def check_presence(phone, scratch):
         phone.js(f"overlay({{state:'ready', show:{{media_id:'{key}', kind:'{kind}', title:'<b>Test</b>'}}}})")
         phone.wait("events.some(e => e.action === 'shown' && e.width === 1 && e.kind === 'animation')")
         assert phone.js("hit('viewer') && panel().keys && el('viewer-title').textContent === '<b>Test</b>'")
+        phone.js("rookPresenceHost.toggleQuickType()")
+        assert phone.js("!panel().quick && el('answer-panel').hidden && hit('viewer')")
         phone.js("el('viewer-open').click(); el('viewer-content').firstChild.click()")
         assert phone.js("events.filter(e => ['open_media','closed'].includes(e.action))") == [
             {"action": "open_media", "media_id": key}, {"action": "closed", "media_id": key, "why": "click"}]
@@ -836,6 +854,8 @@ def check_presence(phone, scratch):
         phone.wait("el('label').firstElementChild.textContent === 'LAST ANSWER'")
         phone.js("rookPresenceHost.toggleAnswer()")
         phone.wait("rookPresenceHost.info().panelOpen && el('label').firstElementChild.textContent === ''")
+        phone.js("el('answer-body').focus(); rookPresenceHost.toggleQuickType()")
+        assert phone.js("panel().open && !panel().quick && document.activeElement === el('answer-compose')")
         # Popup controls (prev, next, copy, close) respond immediately while open.
         phone.js("events.length = 0; el('answer-prev').click(); el('answer-next').click(); el('answer-copy').click(); el('answer-close').click()")
         phone.wait("!rookPresenceHost.info().panelOpen")
@@ -880,6 +900,8 @@ def check_presence(phone, scratch):
         """)
         phone.wait("el('panel-pending').textContent === '1 waiting'")
         assert phone.js("panel().docked && !panel().open && !panel().keys && hit('panel-dock')")
+        phone.js("rookPresenceHost.toggleQuickType()")
+        assert phone.js("panel().docked && !panel().quick && panel().keys && document.activeElement === el('answer-compose')")
         assert phone.js("""el('panel-send').getBoundingClientRect().top > innerHeight - 60 &&
             document.elementFromPoint(180, 110) === el('swarm-hit')""")
         assert not phone.js("el('panel-recent').querySelector('b')")
@@ -904,6 +926,8 @@ def check_presence(phone, scratch):
           dockPanel(2, true, "orrery"); overlay({state:"listening"});
         """)
         assert phone.js("panel().keys && !panel().open && rookPresenceHost.info().flights.bodies === 4")
+        assert phone.js("""!rookPresenceHost.info().flights.out && !document.querySelector('.planet-hit:not([hidden])') &&
+            !commands.findLast(c => c.cmd === "orrery")?.open""")
         phone.wait("el('panel-pending').textContent === '2 waiting'")
         assert phone.js("""editor === document.activeElement && editor.value === "Keep this draft" &&
             editor.selectionStart === 2 && editor.selectionEnd === 7 && !el("answer-pasted").hidden &&
@@ -912,14 +936,390 @@ def check_presence(phone, scratch):
         assert phone.js("lastForm().state === 'listening' && events.at(-1).action === 'panel_close'")
         phone.js("dockPanel(4, false); dockPanel(3, true)")
         assert phone.js("!panel().open && !panel().docked && !panel().keys && editor.value === 'Keep this draft'")
+        phone.js("rookPresenceHost.toggleQuickType('open')")
+        assert phone.js("""panel().quick && panel().keys && hit('answer-panel') && editor === document.activeElement &&
+            !el('answer-head').offsetHeight && !el('answer-body').offsetHeight""")
+        phone.js("rookPresenceHost.toggleQuickType()")
+        assert phone.js("""!panel().quick && !panel().keys && el('answer-panel').hidden &&
+            editor.value === 'Keep this draft' && !el('answer-pasted').hidden""")
         phone.js("dockPanel(5, true, 'think'); el('panel-send').click()")
         phone.wait("events.some(e => e.action === 'typed' && e.text === 'Keep this draft' && e.images.length === 1)")
         assert phone.js("panel().docked && !panel().open && lastForm().state === 'thinking'")
         phone.js("dockPanel(6, false)")
         assert phone.js("lastForm().state === 'listening' && !panel().docked")
+        # Precedence (PeekMode.tla Priority): connected Companion Screen preempts Panel and ignores dock open.
+        phone.js("dockPanel(7, true, 'orrery'); overlay({companion_screen:'Side Display'}); dockPanel(8, true, 'think')")
+        assert phone.js("document.body.classList.contains('companion') && !document.body.classList.contains('docked') && !panel().docked")
+        phone.js("overlay({companion_screen:'off'})")
+
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=3840, height=2160, deviceScaleFactor=1, mobile=False)
+        phone.js("""
+          const host = rookPresenceHost, area = {x:-3840, y:80, w:innerWidth, h:innerHeight};
+          const park = (x, y) => host.setPeek({on:true, revision:1, cx:x+area.x, cy:y+area.y, area});
+          const rect = id => el(id).getBoundingClientRect();
+          const inside = id => {
+            const r = rect(id);
+            return r.width && r.height && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+          };
+          overlay({state:"ready", flights_view:"always", flights:[{id:"f", name:"Build", state:"working"}]});
+          commands.length = 0;
+          park(100,44); layout();
+          RookPresence._onMetalLayout({capabilities:["orbit_fit"], form:"loop", open:0, planets:[]});
+        """)
+        assert phone.js("""host.info().metalV2 && !commands.some(c => ["origin","orbit_fit","orbit_fit2"].includes(c.cmd) ||
+            c.cmd === "orrery" && c.open)""")
+        phone.js("""
+          const capable = () => RookPresence._onMetalLayout({capabilities:["orbit_fit","orbit_fit_v2","orbit_fit2","origin"], form:"loop", open:1,
+            closing:false, offset_y:host.info().peek.fy, planets:[{id:"f",index:0,x:130,y:141,radius:12}]});
+          capable();
+        """)
+        assert phone.js("commands.some(c => c.cmd === 'orrery' && c.open && c.crescent)")
+        assert phone.js("""Math.abs(document.querySelector('.planet-hit').getBoundingClientRect().x + 1.95*12 - 230) < 1 &&
+            el('label').style.translate.includes('56px')""")
+        pointer("mousePressed", 103, 46)
+        pointer("mouseMoved", 107, 47)
+        pointer("mouseMoved", 112, 48)
+        pointer("mouseMoved", 114, 50)
+        pointer("mouseReleased", 114, 50)
+        assert phone.js("events.filter(e => e.action.includes('drag'))") == [
+            {"action": "peek_drag_start", "offsetX": 3, "offsetY": 2}]
+        assert not phone.js("panel().open")
+        phone.js("""
+          overlay({state:"speaking", guide:{text:"Test guide"}});
+          host.apply("caption", {caption:"The caption stays on screen.", seconds:10});
+        """)
+        for x in (100, 3740):
+            for y in (44, 2116):
+                phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=1920, y=1080)
+                phone.js(f"park({x},{y})")
+                phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+                assert phone.js("""(() => {
+                  const p = host.info().peek, s = p.surface, d = rect('dust');
+                  const origin = commands.findLast(c => c.cmd === "origin");
+                  const fit = commands.findLast(c => c.cmd === "orbit_fit2");
+                  return d.width === s.width && d.height === s.height && d.width < 740 && d.height < 600 &&
+                    d.left + origin.x === p.cx-area.x && d.top + origin.y === p.cy-area.y &&
+                    panel().surface.every((v,i) => v === [d.left,d.top,d.width,d.height,origin.x,origin.y][i]) &&
+                    fit.arc === p.orbit.arc && fit.span === p.orbit.span && fit.fy === p.fy && host.info().flights.drop === 0;
+                })()""")
+                assert phone.js("['dust','guide','caption','stop'].every(inside)")
+                assert phone.js("host.info().peek.stack_side") == ("above" if y > 1080 else "below")
+                assert phone.js("host.info().peek.stop_side") == ("left" if x > 1920 else "right")
+                assert phone.js("rect('caption').bottom < rect('stop').top") == (y > 1080)
+                assert phone.js("""Math.abs((rect('stop').left + rect('stop').right) / 2 - (rect('swarm-hit').left + rect('swarm-hit').right) / 2) < 2 &&
+                    rect('stop').top >= rect('swarm-hit').bottom - 30 && rect('stop').top <= rect('swarm-hit').bottom + 8""")
+                phone.js("host.toggleQuickType('open')")
+                assert phone.js("inside('answer-panel') && rect('answer-panel').width === 520 && panel().quick")
+                phone.js("overlay({state:'permission', card:'peek', details:'Long request. '.repeat(500)})")
+                assert phone.js("!panel().quick && inside('permission') && hit('permission')")
+                phone.js("overlay({state:'speaking'}); host.toggleAnswer()")
+                assert phone.js("inside('answer-panel') && panel().open")
+                phone.js("host.closeAnswer()")
+        phone.js("""host.toggleQuickType(); editor.value = "First line\\nSecond line";
+          editor.dispatchEvent(new Event("input"))""")
+        phone.wait("rect('answer-panel').height > 60 && hit('answer-panel')")
+        phone.js("""editor.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true}))""")
+        assert phone.js("!panel().quick && editor.value.includes('Second line')")
+        phone.js("""host.toggleQuickType(); editor.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true}))""")
+        phone.wait("!panel().quick && events.some(e => e.action === 'typed' && e.text.includes('Second line'))")
+        phone.js("""overlay({state:"thinking",send:[{id:"peek-send",name:"Build",flight:"f"}]}); capable()""")
+        assert phone.js("""commands.findLast(c => c.cmd === 'orrery').open &&
+            !commands.findLast(c => c.cmd === 'orrery').crescent && host.info().flights.drop === 0 &&
+            commands.findLast(c => c.cmd === 'offset_y').value === host.info().peek.fy""")
+        # The Metal bridge may stop sending layouts as soon as the Panel opens.
+        phone.js("""
+          overlay({state:"ready", flights_view:"off"});
+          const build = {id:"f", name:"Build", state:"working"};
+          const lastFlight = cmd => commands.findLast(c => c.cmd === cmd);
+          const hoverFlights = () => {
+            overlay({flights_view:"hover", flights:[build, {id:"g", name:"Test", state:"working"}]});
+            el("swarm").dispatchEvent(new PointerEvent("pointerenter"));
+            layout(["orbit_fit2"]);
+            document.querySelector(".planet-hit").dispatchEvent(new PointerEvent("pointerenter"));
+            overlay({flights:[build]});
+          };
+        """)
+        for revision in (9, 11):
+            phone.js("hoverFlights()")
+            assert phone.js("""lastFlight("orrery").open && lastFlight("hover").index === 0 &&
+                lastFlight("roster").planets.length === 2 && +el("flights").firstChild.style.opacity > 0""")
+            phone.js(f"dockPanel({revision}, true)")
+            assert phone.js("""!lastFlight("orrery").open && lastFlight("hover").index === null &&
+                !lastFlight("roster").planets.length && !+el("flights").firstChild.style.opacity &&
+                !document.querySelector(".planet-hit:not([hidden])")""")
+            phone.js(f"dockPanel({revision + 1}, false)")
+            assert phone.js("""!lastFlight("orrery").open && lastFlight("roster").planets.map(p => p.id).join() === "f" """)
+            if revision == 9:
+                phone.js("host.setPeek({on:false, revision:2}); park(100,44)")
+                assert phone.js("!host.info().peek && rect('dust').width === 740")
+        assert phone.js("""(async () => {
+          const {sendCommand: send, _onMetalLayout: layout} = RookPresence;
+          layout({capabilities:["scene_snapshot_v3"], form:"loop", open:0, planets:[], offset_y:0});
+          await Promise.resolve();
+          commands.length = 0;
+          const diagram = send({cmd:"diagram", plan:{labels:[]}});
+          send({cmd:"step", index:0});
+          send({cmd:"speech_level", value:0.5});
+          send({cmd:"manifest", manifest:null});
+          send({cmd:"hover", thread_id:null});
+          send({cmd:"clear"});
+          send({cmd:"origin", x:120, y:80});
+          send({cmd:"origin"});
+          const rest = send({cmd:"theme", value:"light"});
+          return await diagram && await rest &&
+            commands.map(c => c.cmd).join() === "snapshot,step,snapshot,manifest,snapshot,clear,snapshot,origin,snapshot" &&
+            commands[0].voice.diagram.plan && commands[2].voice.level === 0.5 &&
+            [2,4].every(i => commands[i].voice.keep && !commands[i].voice.diagram) &&
+            commands[6].origin === null && commands[7].x === undefined && commands[8].origin === null &&
+            commands[8].voice.state === "rest";
+        })()""")
+        # The native label cache follows the roster even when Metal sends no more coordinates.
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=740, height=680, deviceScaleFactor=1, mobile=False)
+        phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark"}])
+        phone.js("""
+          const gpu = () => layout(["scene_snapshot_v3", "gpu_labels_v3", "pooled_targets_v3"]);
+          const labelsFor = id => commands.filter(c => c.cmd === "set_label" && c.thread_id === id);
+          const probes = () => commands.filter(c => c.cmd === "hit_test");
+          const hovered = () => lastFlight("snapshot").orrery.hovered_thread_id;
+          const second = {id:"g", name:"Test", state:"working"};
+          const renamed = {...build, name:"Check"};
+          webkit.messageHandlers.rookMetalEngine.postMessage = async m => {
+            commands.push(m);
+            return m.cmd === "hit_test" ? (m.x === 180 ? "g" : -1) : true;
+          };
+          overlay({state:"ready", flights_view:"always", flights:[build]});
+          RookPresence.sendCommand({cmd:"theme", value:"dark"});
+          layout();
+        """)
+        assert phone.js("""!RookPresence.stats.gpuLabels && !el("flights").hidden &&
+            el("flights").firstChild.textContent === "Build" && +el("flights").firstChild.style.opacity === 1 &&
+            !labelsFor("f").length && document.querySelectorAll(".planet-hit:not([hidden])").length === 1""")
+        phone.js('gpu(); gpu(); overlay({flights:[build, second]}); overlay({flights:[build, second]}); gpu()')
+        assert phone.js("""RookPresence.stats.gpuLabels && el("flights").hidden && !el("flights").childElementCount &&
+            !document.querySelector(".planet-hit:not([hidden])") && !probes().length &&
+            labelsFor("f").length === 1 && labelsFor("f")[0].text === "Build" && labelsFor("g").length === 1""")
+        phone.js("overlay({flights:[renamed, second]}); overlay({flights:[renamed, second]})")
+        assert phone.js('labelsFor("f").map(l => l.text)') == ["Build", "Check"]
+        assert phone.js('labelsFor("g").length') == 1
+        phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "light"}])
+        phone.wait('labelsFor("f").at(-1).theme === "light"')
+        assert phone.js('labelsFor("f").length === 3 && labelsFor("g").length === 2')
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=740, height=680, deviceScaleFactor=2, mobile=False)
+        phone.js("RookPresence._onMetalScale(devicePixelRatio); RookPresence._onMetalScale(devicePixelRatio)")
+        phone.wait('labelsFor("g").at(-1).scale === 2')
+        assert phone.js('labelsFor("f").length === 4 && labelsFor("g").length === 3 && !probes().length')
+        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=550, y=175)
+        phone.wait('hovered() === "g"')
+        assert phone.js("probes()") == [{"cmd": "hit_test", "x": 180, "y": 65}]
+        # Hovering a planet under gpu_labels_v3 still renders its detail tooltip while keeping names on GPU.
+        phone.js("""
+          overlay({flights:[renamed, {...second, model:"Astra", doing:"Testing"}]});
+          RookPresence._onMetalLayout({
+            capabilities:["scene_snapshot_v3", "gpu_labels_v3", "pooled_targets_v3"],
+            form:"loop", open:1, closing:false, hover:1, offset_y:0, orbit_flip:false,
+            planets:[{id:"f"}, {id:"g", index:1, label_left:150, label_right:210, label_top:90, label_alpha:1}]
+          });
+        """)
+        assert phone.js("""!el("flights").hidden && el("flights").children.length === 1 &&
+            el("flights").firstChild.className === "detail" &&
+            el("flights").firstChild.textContent.includes("Astra") &&
+            el("flights").firstChild.textContent.includes("Testing")""")
+        phone.js("gpu()")
+        assert phone.js('el("flights").hidden && !el("flights").childElementCount')
+        pointer("mousePressed", 560, 175)
+        pointer("mouseReleased", 560, 175)
+        phone.wait("hovered() === null && probes().length === 2")
+        assert phone.js("probes().at(-1)") == {"cmd": "hit_test", "x": 190, "y": 65}
+        phone.js("overlay({flights:[renamed]}); overlay({flights:[renamed]}); gpu()")
+        assert phone.js('commands.filter(c => c.cmd === "clear_label")') == [{"cmd": "clear_label", "thread_id": "g"}]
+        phone.js("layout()")
+        assert phone.js("""!el("flights").hidden && el("flights").textContent === "Check" &&
+            document.querySelectorAll(".planet-hit:not([hidden])").length === 1""")
+        # Exercise the fallback while a second planet and a moon are still fading.
+        phone.js("""
+          RookPresence._metalFailed();
+          const flock = RookFlights.create(), ctx = {mode:"overlay", resting:true, drawable:true};
+          flock.apply([{...build, children:[{id:"moon"}]}, {id:"g", name:"Test", state:"working"}], 0);
+          flock.pointer(true, "f", 0);
+          for (let i = 0; i <= 25; i++) flock.step(i / 10, ctx);
+          flock.apply([build], 2.5);
+        """)
+        assert phone.js("""flock.info().out === 1 && flock.info().bodies === 2 &&
+            flock.labels.some(l => l.kind === "detail")""")
+        assert phone.js("""!flock.step(2.51, {mode:"panel"}).count && !flock.labels.length &&
+            !flock.boxes().length && flock.info().bodies === 1""")
+        assert phone.js("!flock.step(2.52, ctx).count && !flock.info().out")
         assert not phone.js("errors"), phone.js("errors")
+        check_spatial(phone, base, pointer)
     finally:
         shutdown()
+
+
+def check_spatial(phone, base, pointer):
+    """Drive the native sample protocol with real pointer capture and a monotonic clock."""
+    phone.page.call("Emulation.setDeviceMetricsOverride", width=1200, height=800, deviceScaleFactor=1, mobile=False)
+    phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="window.rookSpatial = true")
+    phone.page.call("Page.navigate", url=base + "presence")
+    phone.wait("window.rookPresenceHost?.spatial && rookPresenceHost.info().connected && rookPresenceHost.info().metalV2")
+    phone.js("""
+      const host = rookPresenceHost, el = id => document.getElementById(id);
+      const rect = id => el(id).getBoundingClientRect();
+      const panel = () => events.findLast(e => e.action === "panel_state");
+      const center = () => {const r = rect("swarm-hit"); return [r.x+r.width/2, r.y+r.height/2]};
+      const area = {x:-1200,y:40,w:1200,h:800}, point = (x,y) => ({x:x+area.x,y:y+area.y});
+      const screenInfo = {area, monitor:"7", monitor_name:"Side", width:360, home:point(600,110)};
+      const frames = [{x:-1200,y:0,w:1200,h:840},{x:0,y:0,w:1600,h:900}];
+      const effects = () => commands.filter(c => c.cmd === "shimmer" || c.effect === "shimmer");
+      const layout = capabilities => RookPresence._onMetalLayout({capabilities, form:"loop", open:0, planets:[], offset_y:0});
+      const editor = el("answer-compose");
+      const origin = () => ({mode:host.info().docked ? "panel" : host.info().peek ? "peek" : "overlay",
+        side:el("panel-dock").dataset.side || "right", width:360, demo:"live", displayId:"7"});
+      let gen = 0, seq, start, lastDrop;
+      const begin = (x,y) => {
+        const e = events.findLast(m => m.action === "spatial_start");
+        if (!e || e.request === start?.request) throw Error("No new spatial gesture");
+        seq = 0;
+        start = {request:e.request, revision:e.revision, session:"renderer", gen:++gen, dragToken:"drag"+gen,
+          press:point(x,y), origin:origin(), screen:screenInfo, index:0, frames};
+      };
+      const sample = (x,y,time=1) => ({...start, pointer:point(x,y), time, sampleSeq:++seq});
+      const tick = (...args) => host.spatialTick(sample(...args));
+      const drop = (...args) => {
+        lastDrop = host.spatialDrop(sample(...args));
+        host.spatialFinish(start.dragToken);
+        return lastDrop;
+      };
+      const result = (revision, accepted, snapshot, generation=gen) =>
+        host.apply("mode_result", {session:"renderer",gen:generation,revision,accepted,snapshot});
+      host.apply("overlay",{state:"ready", flights_view:"off"});
+      host.setPeek({on:false, revision:10});
+      layout([]);
+      editor.value = "draft";
+    """)
+
+    def press():
+        x, y = phone.js("center()")
+        pointer("mousePressed", x, y)
+        pointer("mouseMoved", x + 8, y)
+        pointer("mouseReleased", x + 8, y)
+        phone.js(f"begin({x},{y})")
+
+    press()
+    assert phone.js("""tick(688,110).stage[0] > 31 && Math.abs(center()[0] - 631.0588235) < 0.001 &&
+        rect("snap-dock").width === 128 && !el("snap-dock").hidden && getComputedStyle(el("snap-dock")).pointerEvents === "none" &&
+        !panel().hits.some(h => h[2] === 128) && !drop(688,110).commit && host.info().phase === "settling" """)
+    phone.wait("host.info().phase === 'idle' && center()[0] === 600 && el('snap-dock').hidden")
+    assert phone.js("!effects().length && !panel().open && editor.value === 'draft'")
+    press()
+    assert phone.js("tick(689,110).surface.length === 6 && !effects().length && host.info().phase === 'free'")
+    phone.js("""window.oldSample = sample(790,300);
+      el("swarm-hit").dispatchEvent(new MouseEvent("contextmenu",{shiftKey:true,bubbles:true,cancelable:true}))""")
+    assert phone.js("""host.info().phase === "idle" && !host.info().peek && !events.some(e => e.action === "debug_replay") &&
+        host.spatialDrop(oldSample) === null && events.some(e => e.action === "spatial_cancel") """)
+    # The working icon can be far below home. A change of form cannot move the original press.
+    phone.js("""host.apply("overlay",{state:"thinking"});
+      RookPresence._onMetalLayout({form:"rook", open:0, offset_y:180, planets:[], capabilities:[]})""")
+    assert phone.js("center()[1] === 290")
+    press()
+    assert phone.js("tick(622,290) && host.info().phase === 'tether'")
+    phone.js("host.apply('overlay',{state:'speaking'}); layout([])")
+    assert phone.js("tick(630,290) && host.info().phase === 'tether' && !drop(640,290).commit")
+    press()
+    phone.js("tick(820,390); host.apply('overlay',{state:'ready'})")
+    assert phone.js("""new Promise(resolve => setTimeout(() => resolve(host.info().phase === "free" &&
+        host.info().peek && !events.some(e => e.action === "spatial_settled" && e.dragToken === "drag" + (gen-1))), 180))""")
+    phone.js("host.spatialCancel()")
+    phone.js("""
+      layout(["scene_snapshot_v3","shimmer","orbit_fit2"]);
+      webkit.messageHandlers.rookMetalEngine.postMessage = async m => { commands.push(m); return m.effect !== "shimmer"; };
+    """)
+    press()
+    assert phone.js("""tick(689,110).surface && host.spatialTick(oldSample) === null &&
+        host.spatialTick({...sample(2,3),dragToken:"old"}) === null &&
+        tick(800,350,1.1).surface && center()[0] === 800 && center()[1] === 350""")
+    assert phone.js("""effects().length === 1 && effects()[0].kind === "containment_break" &&
+        host.info().metalV2 && !commands.some(c => c.cmd === "stop")""")
+    assert phone.js("""tick(604,110,1.2) && host.info().zone === "dock" && tick(800,350,1.3) &&
+        drop(800,350,1.4).commit.mode === "peek" && host.spatialDrop(sample(3,4)) === null &&
+        effects().length === 1 && lastDrop.commit.origin === "overlay" && lastDrop.commit.event === "mode_commit" &&
+        lastDrop.commit.revision === 10 && lastDrop.commit.monitor === "7" && lastDrop.commit.rx === 800/1200""")
+    phone.js("result(11,true); result(9,false,{},gen-1)")
+    assert phone.js("host.info().revision === 11 && host.info().peek.cy === 390")
+    press()
+    assert phone.js("""tick(1195,350,2) && el("snap-edge").hidden && tick(1195,350,2.2) &&
+        !el("snap-edge").hidden && !host.info().zone && rect("snap-edge").height === 800 &&
+        drop(1195,350,2.36).commit.side === "right" && host.info().docked""")
+    phone.js("""result(12,false,{panel:false,mode:"peek",base:"peek",side:"right",width:360,demo:"live",monitor:"7",
+        peek:{on:true,revision:12,rx:0.5,ry:0.5,monitor:"7"}})""")
+    assert phone.js("!host.info().docked && host.info().peek.cx === -600 && host.info().revision === 12")
+    press()
+    assert phone.js("""drop(5,380).commit.side === "left" && lastDrop.commit.mode === "panel" &&
+        host.info().docked && el("panel-dock").dataset.side === "left" """)
+    phone.js("result(13,true)")
+    phone.wait("host.info().phase === 'idle' && el('snap-edge').hidden")
+    assert phone.js("""rect("panel-dock").left === 0 && Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 &&
+        center()[1] === 112 && document.elementFromPoint(...center()) === el("swarm-hit") &&
+        rect("panel-status").bottom < rect("swarm-hit").top && editor.value === "draft" """)
+    phone.js("""host.apply("overlay",{state:"thinking"}); el("panel-close").click()""")
+    assert phone.js("""Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 && center()[1] === 112 &&
+        rect("panel-status").bottom < rect("swarm-hit").top &&
+        rect("swarm-hit").bottom < rect("panel-feed").top && events.at(-1).event === "panel_request" &&
+        events.at(-1).action === "close" && host.info().docked""")
+    phone.js("""host.apply("panel_result",{request_id:events.at(-1).request_id, revision:13, ok:false});
+      host.apply("overlay",{state:"ready"})""")
+    phone.js("editor.focus()")
+    press()
+    assert phone.js("""tick(150,120) && host.info().docked && !panel().keys && tick(9,150) &&
+        !host.info().docked && !host.info().zone && el("snap-edge").hidden && tick(60,170) &&
+        tick(9,180) && host.info().zone === "left" && rect("snap-edge").width === 360""")
+    phone.js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
+    assert phone.js("host.info().docked && !panel().keys && editor.value === 'draft' && !host.spatialTick(sample(1,1))")
+    press()
+    assert phone.js("""tick(400,260) && host.info().phase === "free" && tick(600,110) &&
+        drop(600,110).commit.mode === "overlay" && lastDrop.commit.origin === "panel" &&
+        lastDrop.commit.gen === gen && !host.info().docked && !host.info().peek && editor.value === "draft" """)
+    phone.js("result(14,true); result(15,false,{},gen-1)")
+    assert phone.js("host.info().revision === 15 && !panel().open && !panel().docked")
+    press()
+    assert phone.js("""drop(930,420).commit.mode === "peek" && lastDrop.commit.revision === 15""")
+    phone.js("result(16,true)")
+    press()
+    assert phone.js("drop(970,500).commit.event === 'peek_parked' && host.info().peek.cy === 540")
+    assert not phone.js("errors"), phone.js("errors")
+
+    # Hold the springs still across three rasterizations. Only the middle frame may differ.
+    pixels = """(() => {
+      const dust = document.getElementById("dust"), gl = RookPresence.stats.gl && dust.getContext("webgl2");
+      let ms = 100;
+      performance.now = () => ms;
+      function frame() {
+        RookPresence.setPeek(null);
+        if (!gl) return dust.getContext("2d").getImageData(0,0,dust.width,dust.height).data;
+        const rgb = new Uint8Array(dust.width * dust.height * 4);
+        gl.readPixels(0,0,dust.width,dust.height,gl.RGBA,gl.UNSIGNED_BYTE,rgb);
+        return rgb;
+      }
+      try {
+        const before = frame();
+        RookPresence.sendCommand({cmd:"shimmer"});
+        ms += 200;
+        const during = frame();
+        ms += 200;
+        const after = frame();
+        return before.some(v => v > 0) && before.some((v,i) => v !== during[i]) &&
+          before.every((v,i) => v === after[i]) && (!gl || gl.getError() === gl.NO_ERROR);
+      } finally { delete performance.now; }
+    })()"""
+    phone.js("host.setPeek({on:false, revision:16}); RookPresence._metalFailed()")
+    phone.wait("RookPresence.stats.gl && RookPresence.stats.frames > 2")
+    assert phone.js(pixels), "The WebGL shimmer must change the icon for 400 ms only."
+    phone.page.call("Emulation.setEmulatedMedia", features=[
+        {"name": "prefers-reduced-motion", "value": "reduce"}, {"name": "prefers-color-scheme", "value": "light"}])
+    phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="window.rookCheckPresence = 'quiet'")
+    phone.page.call("Page.navigate", url=base + "presence")
+    phone.wait("window.rookPresenceHost?.info().connected && !RookPresence.stats.metal && !RookPresence.stats.gl")
+    assert phone.js(pixels), "The 2D reduced-motion pulse must preserve the icon after 400 ms."
+    assert not phone.js("errors"), phone.js("errors")
 
 
 def outbox(phone, base, items):
