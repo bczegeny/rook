@@ -120,4 +120,83 @@ out="$(install_mac)" || rc=$?
 [[ "$rc" == 2 && -L "$model" && ! -e "$model.missing" ]]
 out="$(sh "$root/install/get.sh" "$root" --dry-run --use-existing-env --service no)"
 [[ "$out" == *"Voice:      medium (kept from your settings)"* ]]
+
+# Verify package-particles.sh --check across all four Linux + macOS release targets.
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+  out="$(sh "$root/scripts/package-particles.sh" --check --version main --target "$target")"
+  [[ "$out" == *"rook-particles-main-$target.tar.gz"* && "$out" == *"ABI 2"* ]]
+done
+
+# Verify dry-run shows native-main prebuilt fetch.
+out="$(dry_run --use-existing-env)"
+[[ "$out" == *"aarch64-apple-darwin"* && "$out" == *"native-main"* ]]
+
+# Verify prebuilt native-main download, SHA-256 check, and tamper rejection without Cargo or rustup.
+rm -f "$model"
+mv "$model.saved" "$model"
+release_dir="$cache/release"
+mkdir -p "$release_dir"
+python3 - "$release_dir" <<'PY'
+import gzip, hashlib, io, json, sys, tarfile
+from pathlib import Path
+
+out = Path(sys.argv[1])
+lib_name = "librook_particles.a"
+lib_bytes = b"!<arch>\nfake-metal-staticlib"
+lib_sha = hashlib.sha256(lib_bytes).hexdigest()
+manifest = dict(version="main", abi_version=2, target="aarch64-apple-darwin", filename=lib_name,
+                sha256=lib_sha, raw_bytes=len(lib_bytes), commit="a" * 40)
+tar_buf = io.BytesIO()
+with tarfile.open(fileobj=tar_buf, mode="w") as tar:
+    for fname, payload in [(lib_name, lib_bytes), ("SHA256SUMS.txt", f"{lib_sha}  {lib_name}\n".encode()),
+                           ("particles-manifest.json", json.dumps(manifest).encode())]:
+        info = tarfile.TarInfo(fname)
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+archive_name = "rook-particles-main-aarch64-apple-darwin.tar.gz"
+archive_bytes = gzip.compress(tar_buf.getvalue(), 9, mtime=0)
+(out / archive_name).write_bytes(archive_bytes)
+(out / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(archive_bytes).hexdigest()}  {archive_name}\n")
+PY
+
+stub uv 'case "$1" in python) echo "cpython-3.12.14-macos-aarch64-none";; esac; exit 0'
+stub cargo 'echo "cargo should not be invoked" >&2; exit 97'
+stub rustup 'echo "rustup must never be invoked" >&2; exit 97'
+cat >"$bin/curl" <<SH
+#!/bin/sh
+set -eu
+out=""
+proto=""
+url=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    --proto) proto="\$2"; shift 2 ;;
+    --max-time) shift 2 ;;
+    --) shift; url="\$1"; shift ;;
+    -*) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+[ "\$proto" = "=https" ] || exit 91
+case "\$url" in
+  https://github.com/topmass/rook/releases/download/native-main/SHA256SUMS.txt)
+    cp "$release_dir/SHA256SUMS.txt" "\$out" ;;
+  https://github.com/topmass/rook/releases/download/native-main/rook-particles-main-aarch64-apple-darwin.tar.gz)
+    cp "$release_dir/rook-particles-main-aarch64-apple-darwin.tar.gz" "\$out" ;;
+  *) exit 92 ;;
+esac
+SH
+chmod +x "$bin/curl"
+
+# Point HOME to scratch so ~/.cargo/bin on the host never leaks into the test.
+out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex)"
+[[ "$out" == *"Native Rust particle library at $data/native/librook_particles.a (prebuilt (native-main))"* ]]
+[[ "$(cat "$data/native/librook_particles.a")" == *"fake-metal-staticlib"* ]]
+
+# Tampered archive must be rejected loudly and never staged (no cargo, no rustup).
+rm -f "$data/native/librook_particles.a" "$bin/cargo"
+printf 'corrupt' >"$release_dir/rook-particles-main-aarch64-apple-darwin.tar.gz"
+out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
+[[ ! -e "$data/native/librook_particles.a" && "$out" == *"WARNING: Could not fetch verified prebuilt native Rust particles"* ]]
 printf 'Installer options passed.\n'

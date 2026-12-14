@@ -45,7 +45,15 @@ DRY_RUN=0
 FROM_CACHE=""
 PARTICLES=auto
 [ "${ROOK_BUILD_PARTICLES:-}" != 1 ] || PARTICLES=build
-PARTICLES_VERSION=0.1.0
+PARTICLES_RELEASE="${ROOK_PARTICLES_RELEASE:-native-main}"
+case "$PARTICLES_RELEASE" in
+  native-main) PARTICLES_VERSION="main" ;;
+  particles-v[0-9]*)
+    [[ "$PARTICLES_RELEASE" =~ ^particles-v[0-9][A-Za-z0-9.+-]*$ ]] \
+      || die "Invalid ROOK_PARTICLES_RELEASE: $PARTICLES_RELEASE" "Use native-main or a particles-v* tag."
+    PARTICLES_VERSION="${PARTICLES_RELEASE#particles-v}" ;;
+  *) die "Invalid ROOK_PARTICLES_RELEASE: $PARTICLES_RELEASE" "Use native-main or a particles-v* tag." ;;
+esac
 PARTICLES_STATIC=""
 ASSUME_YES=0
 USE_EXISTING_ENV=0
@@ -1523,28 +1531,77 @@ if [ "$DRY_RUN" -eq 0 ] && [ -f "$PREFIX/install/rook-recover.py" ]; then
 fi
 
 stage_prebuilt_particles() {
-  local target="$1" lib="$2" sha="$3" archive url sums
+  local target="$1" lib="$2" sha="$3" archive url sums base_url expected_version
   local name="rook-particles-$PARTICLES_VERSION-$target.tar.gz"
+  expected_version="$PARTICLES_VERSION"
   archive="${ROOK_PARTICLES_TARBALL:-}"
   if [ -z "$archive" ] && [ -n "$FROM_CACHE" ]; then
     archive="$FROM_CACHE/particles/$name"
     [ -f "$archive" ] || archive="${archive%.gz}.zst"
+    if [ ! -f "$archive" ] && [ "$PARTICLES_VERSION" = "main" ]; then
+      archive="$FROM_CACHE/particles/rook-particles-0.1.0-$target.tar.gz"
+      [ -f "$archive" ] || archive="${archive%.gz}.zst"
+    fi
   fi
   if [ -n "$archive" ]; then
     [ -f "$archive" ] || return 1
+    local base_name
+    base_name="$(basename "$archive")"
+    if [[ "$base_name" =~ ^rook-particles-([A-Za-z0-9.+-]+)-${target}\.tar\.(gz|zst)$ ]]; then
+      expected_version="${BASH_REMATCH[1]}"
+    fi
     sums="$(dirname "$archive")/SHA256SUMS.txt"
     if [ -z "$sha" ] && [ -f "$sums" ]; then
-      sha="$(awk -v name="$(basename "$archive")" '$2 == name { print $1 }' "$sums")" || return 1
+      sha="$(python3 - "$sums" "$base_name" <<'PY'
+import re, sys
+from pathlib import Path
+sums, name = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"), sys.argv[2]
+matches = []
+for line in sums.splitlines():
+    parts = line.split()
+    if len(parts) == 2 and parts[1].lstrip("*") == name and re.fullmatch(r"[0-9a-f]{64}", parts[0]) and set(parts[0]) != {"0"}:
+        matches.append(parts[0])
+if len(matches) != 1:
+    sys.exit(1)
+print(matches[0])
+PY
+      )" || return 1
     fi
   else
-    # A release pin must exist before the first request, including requests to a mirror.
+    if [ -n "${ROOK_PARTICLES_RELEASE_URL:-}" ]; then
+      base_url="${ROOK_PARTICLES_RELEASE_URL%/}"
+    elif [ -n "${ROOK_PARTICLES_URL:-}" ]; then
+      base_url="${ROOK_PARTICLES_URL%/*}"
+    else
+      base_url="https://github.com/topmass/rook/releases/download/$PARTICLES_RELEASE"
+    fi
+    if [ -z "$sha" ]; then
+      sums="$DL_TMP/SHA256SUMS.txt"
+      curl -q -fsSL --proto '=https' --max-time 15 \
+        -o "$sums" -- "$base_url/SHA256SUMS.txt" || return 1
+      sha="$(python3 - "$sums" "$name" <<'PY'
+import re, sys
+from pathlib import Path
+sums, name = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"), sys.argv[2]
+matches = []
+for line in sums.splitlines():
+    parts = line.split()
+    if len(parts) == 2 and parts[1].lstrip("*") == name and re.fullmatch(r"[0-9a-f]{64}", parts[0]) and set(parts[0]) != {"0"}:
+        matches.append(parts[0])
+if len(matches) != 1:
+    sys.exit(1)
+print(matches[0])
+PY
+      )" || return 1
+    fi
     [[ "$sha" =~ ^[0-9a-f]{64}$ && ! "$sha" =~ ^0+$ ]] || return 1
     archive="$DL_TMP/$name"
-    url="${ROOK_PARTICLES_URL:-https://github.com/topmass/rook/releases/download/particles-v$PARTICLES_VERSION/$name}"
-    curl -q -fsSL --proto '=https' --max-time 20 \
+    url="${ROOK_PARTICLES_URL:-$base_url/$name}"
+    curl -q -fsSL --proto '=https' --max-time 60 \
       -o "$archive" -- "$url" || return 1
   fi
-  python3 - "$archive" "$sha" "$PARTICLES_VERSION" "$target" "$lib" "$DL_TMP" <<'PY'
+  [[ "$sha" =~ ^[0-9a-f]{64}$ && ! "$sha" =~ ^0+$ ]] || return 1
+  python3 - "$archive" "$sha" "$expected_version" "$target" "$lib" "$DL_TMP" <<'PY'
 import hashlib, io, json, subprocess, sys, tarfile
 from pathlib import Path
 
@@ -1575,17 +1632,17 @@ PY
 }
 
 install_particles() {
-  local native="$DATA_DIR/native" target lib destination sha
+  local native="$DATA_DIR/native" target lib destination
   if [ "$PARTICLES" = skip ]; then
     say "  Skipped native particles (--no-particles)."
     return
   fi
-  # Pin each gzip archive from the release SHA256SUMS.txt after publication.
   case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) target=x86_64-unknown-linux-gnu; sha="" ;;
-    Linux-aarch64) target=aarch64-unknown-linux-gnu; sha="" ;;
-    Darwin-arm64) target=aarch64-apple-darwin; sha="" ;;
-    *) say "  This platform uses the fallback renderer."; return ;;
+    Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+    Linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+    Darwin-arm64) target=aarch64-apple-darwin ;;
+    Darwin-x86_64) target=x86_64-apple-darwin ;;
+    *) say "  WARNING: No prebuilt native Rust particle library for $(uname -s)-$(uname -m). Rook will use the fallback renderer."; return ;;
   esac
   lib=librook_particles.so
   destination="$native/librook_particles_v2.so"
@@ -1594,31 +1651,41 @@ install_particles() {
     destination="$native/$lib"
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    say "  Would check for a verified $target particle library for $destination."
+    say "  Would fetch and verify prebuilt $target native Rust particles ($PARTICLES_RELEASE) for $destination."
     [ "$PARTICLES" != build ] || say "  Would try Cargo if needed (--build-particles)."
     return
   fi
   if [ -L "$native" ] || [ -L "$destination" ] || { [ -e "$destination" ] && ! unit_is_owned "$destination"; }; then
     say "  Kept the existing native particle path untouched at $destination."
+    if [ "$IS_MAC" -eq 1 ] && [ -f "$destination" ] && [ ! -L "$destination" ]; then PARTICLES_STATIC="$destination"; fi
     return
   fi
-  if ! stage_prebuilt_particles "$target" "$lib" "${ROOK_PARTICLES_SHA256:-$sha}"; then
-    if [ "$PARTICLES" != build ] || ! (
+  local staged_source="prebuilt ($PARTICLES_RELEASE)"
+  if ! stage_prebuilt_particles "$target" "$lib" "${ROOK_PARTICLES_SHA256:-}"; then
+    # Developer fallback only: if Cargo is already installed locally, build from source. Never install rustup.
+    local has_cargo=0
+    if command -v cargo >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/cargo" ]; then
+      has_cargo=1
+    fi
+    if { [ "$PARTICLES" = build ] || [ "$has_cargo" -eq 1 ]; } && (
       if [ -n "$FROM_CACHE" ]; then export CARGO_NET_OFFLINE=true; fi
       CARGO_TARGET_DIR="$DL_TMP/target" CARGO_BUILD_BUILD_DIR="$DL_TMP/target" \
         sh "$PREFIX/scripts/package-particles.sh" --lib-only --out "$DL_TMP"
     ); then
+      staged_source="local Cargo build"
+    else
       if [ -f "$destination" ]; then
-        say "  Kept the installed particle library at $destination."
+        say "  Kept the installed native Rust particle library at $destination."
         if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
       else
-        say "  No verified native particles available. Rook will use OpenGL on Linux or WebKit on Mac."
+        say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE (and Cargo is not installed for a local build)."
+        say "  WARNING: Rook will fall back to OpenGL/WebKit until native particles are installed. Re-run the installer once online or run relay.py verify --only particles."
       fi
       return
     fi
   fi
   if [ ! -d "$native" ]; then
-    mkdir -m 700 "$native" || { say "  Cannot create $native. Skipped native particles."; return; }
+    mkdir -m 700 "$native" || { say "  WARNING: Cannot create $native. Skipped native particles."; return; }
     manifest_mark_created_root created_native_dir
   fi
   python3 -c 'import hashlib,json,sys; print(json.dumps({"sha256": hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()}))' \
@@ -1626,7 +1693,7 @@ install_particles() {
   manifest_record_entry "$destination" file particles "$DL_TMP/particle-meta.json"
   copy_file_atomic "$DL_TMP/$lib" "$destination"
   if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
-  say "  OK: Native particle library at $destination."
+  say "  OK: Native Rust particle library at $destination ($staged_source)."
 }
 install_particles
 

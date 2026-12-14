@@ -1359,7 +1359,7 @@ def onboard_command(argv):
 # relay.py verify: the checks a coding agent runs after the install and after each fix, until every piece of a first
 # turn works. Each row checks the real thing where it can. Checks that must run as Rook runs them go through the
 # running Rook (its probe request). It never reads a credential, and never clicks or approves anything.
-VERIFY_ROWS = ("python", "models", "speech", "service", "desktop", "agent", "input", "output", "mic", "keys")
+VERIFY_ROWS = ("python", "models", "speech", "service", "desktop", "particles", "agent", "input", "output", "mic", "keys")
 if desk.IS_WINDOWS:
     VERIFY_ROWS += ("rook-helper", "webview2", "voice")
 VERIFY_START_WAIT = 45
@@ -1635,6 +1635,43 @@ def row_desktop(ctx):
     return False, "Rook's overlay is not running.", "Restart Rook: systemctl --user restart rook.service"
 
 
+def row_particles(_ctx):
+    native_dir = settings.DATA / "rook/native"
+    marker = native_dir / "use-gl"
+    if os.environ.get("ROOK_PARTICLES") == "gl" or marker.exists():
+        why = "ROOK_PARTICLES=gl is set" if os.environ.get("ROOK_PARTICLES") == "gl" else f"{marker} exists"
+        return False, f"Native Rust particles are disabled ({why}; using legacy fallback).", \
+            f"Remove {marker} and unset ROOK_PARTICLES, then restart Rook."
+    if desk.IS_WINDOWS:
+        helper = Path(desk.helper_exe())
+        if helper.is_file() and helper.stat().st_size > 0:
+            return True, f"Native Rust particle helper is installed at {helper}.", None
+        return False, f"Native Rust particle helper is missing at {helper}.", install_again()
+    if desk.IS_MAC:
+        static_lib = native_dir / "librook_particles.a"
+        app_bin = Path.home() / "Applications/Rook.app/Contents/MacOS/RookHelper"
+        metal_linked = None
+        if app_bin.is_file() and shutil.which("otool"):
+            code, out = bounded(["otool", "-L", str(app_bin)], 5)
+            if code == 0:
+                metal_linked = "Metal.framework" in out
+        if metal_linked is True:
+            return True, f"Native Rust Metal particles are linked into {app_bin}.", None
+        if metal_linked is False:
+            if static_lib.is_file() and static_lib.stat().st_size > 0:
+                return False, f"{app_bin} was built without Metal (WebKit fallback), though {static_lib} is present.", \
+                    "Rebuild Rook.app with macos/RookHelper/build.sh (or re-run install/install.sh) to link Metal."
+            return False, f"{app_bin} was built without native Rust Metal particles (WebKit fallback).", install_again()
+        if static_lib.is_file() and static_lib.stat().st_size > 0:
+            return True, f"Native Rust Metal particle library is staged at {static_lib}.", None
+        return False, f"Native Rust Metal particle library is missing at {static_lib} (WebKit fallback).", install_again()
+    override = os.environ.get("ROOK_PARTICLES_LIB")
+    lib = Path(override) if override else native_dir / "librook_particles_v2.so"
+    if lib.is_file() and lib.stat().st_size > 0:
+        return True, f"Native Rust Vulkan particle library is installed at {lib}.", None
+    return False, f"Native Rust Vulkan particle library is missing at {lib} (OpenGL fallback).", install_again()
+
+
 def row_agent(ctx):
     if ctx["running"]:
         probe = ask_rook("probe agent") or {}
@@ -1834,8 +1871,8 @@ def row_talk(ctx):
 
 
 ROW_CHECKS = {"python": row_python, "models": row_models, "speech": row_speech, "service": row_service,
-              "desktop": row_desktop, "agent": row_agent, "input": row_input, "output": row_output, "mic": row_mic,
-              "keys": row_keys, "talk": row_talk}
+              "desktop": row_desktop, "particles": row_particles, "agent": row_agent, "input": row_input,
+              "output": row_output, "mic": row_mic, "keys": row_keys, "talk": row_talk}
 if desk.IS_WINDOWS:
     ROW_CHECKS.update({"rook-helper": row_helper, "webview2": row_webview2, "voice": row_voice})
 
@@ -1993,9 +2030,10 @@ def check_verify():
     with tempfile.TemporaryDirectory(prefix="rv-", dir="/tmp") as scratch:
         base = Path(scratch)
         bin_dir, data, run_dir = base / "bin", base / "data/rook", base / "run"  # data: Rook's own folder.
-        for folder in (bin_dir, data / "venv/bin", data / "voice-phonon/bin", run_dir, base / "state/rook",
-                       base / "config/rook", base / "cache/huggingface/hub"):
+        for folder in (bin_dir, data / "venv/bin", data / "voice-phonon/bin", data / "native", run_dir,
+                       base / "state/rook", base / "config/rook", base / "cache/huggingface/hub"):
             folder.mkdir(parents=True, exist_ok=True)
+        (data / "native/librook_particles_v2.so").write_bytes(b"elf")
         run_dir.chmod(0o700)
 
         def script(path, body):
@@ -2106,6 +2144,24 @@ def check_verify():
             with patch.object(desk, "find_tool", return_value=str(base / "alt/ffmpeg")):
                 got = by_id(verify(list(VERIFY_ROWS), say=said.append, settle=0))
             assert all(row["ok"] is True for row in got.values()), got
+            # Particles row: flags missing library and use-gl fallback clearly on Linux and macOS.
+            so_path = data / "native/librook_particles_v2.so"
+            marker_path = data / "native/use-gl"
+            marker_path.write_text("")
+            got_p = by_id(verify(["particles"], say=said.append, settle=0))
+            assert got_p["particles"]["ok"] is False and "disabled" in got_p["particles"]["detail"], got_p
+            marker_path.unlink()
+            so_path.unlink()
+            got_p = by_id(verify(["particles"], say=said.append, settle=0))
+            assert got_p["particles"]["ok"] is False and "missing" in got_p["particles"]["detail"], got_p
+            so_path.write_bytes(b"elf")
+            with patch.object(desk, "IS_MAC", True), patch.object(Path, "home", return_value=base / "no-home"):
+                got_p = by_id(verify(["particles"], say=said.append, settle=0))
+                assert got_p["particles"]["ok"] is False and "WebKit fallback" in got_p["particles"]["detail"], got_p
+                (data / "native/librook_particles.a").write_bytes(b"ar")
+                got_p = by_id(verify(["particles"], say=said.append, settle=0))
+                assert got_p["particles"]["ok"] is True and "Metal" in got_p["particles"]["detail"], got_p
+                (data / "native/librook_particles.a").unlink()
             assert {"probe agent", "probe keys", "probe mic", "probe desktop", "probe python"} <= set(asked), asked
             assert (base / "alt/used-python").exists() and (base / "alt/used-voice").exists(), "verify did not use Rook's own"
             assert (base / "alt/used-ffmpeg").read_text().strip() == str(base / "alt/ffmpeg")

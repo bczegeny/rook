@@ -32,7 +32,7 @@ else
         python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
       lib="$target/release/librook_particles.a"
     else
-      echo "The native particles build is unavailable. Rook will use WebKit." >&2
+      echo "WARNING: Native Rust particle library is unavailable (no prebuilt library at $lib and Cargo not installed). Rook will use the WebKit fallback." >&2
       lib=
     fi
   fi
