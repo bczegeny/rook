@@ -7,7 +7,6 @@ outcome is unknown is recorded and shown, and nothing ever sends it again.
 """
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -63,6 +62,8 @@ def parse(returncode, stdout, stderr):
 
 def call(machine, *args, timeout=SECONDS, raw=False):
     """Run one herdr command. Return its result, or its plain text with raw, as agent read prints."""
+    if desk.IS_WINDOWS:
+        raise Failed("Herdr is unavailable on Windows.", "not_installed")
     try:
         done = subprocess.run(argv(machine, *args), capture_output=True, text=True, timeout=timeout,
                               stdin=subprocess.DEVNULL)
@@ -190,8 +191,8 @@ def write_records(rows, path=None):
     path = Path(sends_path() if path is None else path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        desk.fchmod(out.fileno(), 0o600)
         json.dump(rows[-KEEP:], out, indent=1)
     temp.replace(path)
 
@@ -202,10 +203,10 @@ def sending(path=None, wait=True):
     wait, yield False at once when another process holds it, else True."""
     lock = Path(sends_path() if path is None else path).with_suffix(".lock")
     lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = desk.open_file(lock, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            desk.lock_file(fd, wait=wait)
         except BlockingIOError:
             yield False
             return

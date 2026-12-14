@@ -9,7 +9,6 @@ When that hook is missing, Rook uses $XDG_DATA_HOME/rook/memory/ (default ~/.loc
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import os
@@ -19,7 +18,6 @@ import re
 import select
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -105,17 +103,15 @@ def rook_workspace():
 
 
 def _ensure_private_dir(path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.chmod(0o700)
-    return path
+    return desk.ensure_dir(path)
 
 
 def _write_private_atomic(path, content):
     _ensure_private_dir(path.parent)
     temp = path.with_name(path.name + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    with os.fdopen(os.open(temp, flags, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    with os.fdopen(desk.open_file(temp, flags, 0o600), "w") as out:
+        desk.fchmod(out.fileno(), 0o600)
         out.write(content)
     temp.replace(path)
 
@@ -123,10 +119,10 @@ def _write_private_atomic(path, content):
 @contextmanager
 def _incoming_lock():
     state = _ensure_private_dir(desk.state_dir() / "rook")
-    fd = os.open(state / "memory-incoming.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fd = desk.open_file(state / "memory-incoming.lock", os.O_WRONLY | os.O_CREAT, 0o600)
     try:
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        desk.fchmod(fd, 0o600)
+        desk.lock_file(fd)
         yield
     finally:
         os.close(fd)
@@ -144,9 +140,9 @@ def remember(text):
     path = memory_dir() / "incoming.jsonl"
     with _incoming_lock():
         _ensure_private_dir(path.parent)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
-        with os.fdopen(os.open(path, flags, 0o600), "a") as out:
-            os.fchmod(out.fileno(), 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        with os.fdopen(desk.open_file(path, flags, 0o600), "a") as out:
+            desk.fchmod(out.fileno(), 0o600)
             out.write(line)
     return entry
 
@@ -488,16 +484,16 @@ def _agy_error_message(stage, error, signed_out_fn):
     return f"Memory dream failed: Antigravity {stage} failed: {' '.join(str(msg).split())[:200]}"
 
 
-def _kill_process_group(proc, sig, *, force=False):
+def _kill_process_group(proc, hard=False, *, force=False):
     """Signal the child's process group (started with start_new_session=True), falling back to proc itself."""
     if not force and proc.poll() is not None:
         return
     try:
-        os.killpg(proc.pid, sig)
+        desk.kill_tree(proc, force=hard)
     except OSError:
         if proc.poll() is None:
             try:
-                proc.terminate() if sig == signal.SIGTERM else proc.kill()
+                proc.kill() if hard else proc.terminate()
             except OSError:
                 pass
 
@@ -535,14 +531,14 @@ def _run_antigravity_dream(agy_exe, saved, mem_dir, prompt_text, timeout=DREAM_T
                 stderr=stderr_file,
                 cwd=str(mem_dir_real),
                 env=env,
-                start_new_session=True,
+                **desk.subprocess_kwargs(new_group=True),
             )
         except OSError as error:
             return False, f"Memory dream failed: {error}"
 
         def on_watchdog():
             watchdog_fired.set()
-            _kill_process_group(proc, signal.SIGKILL)
+            _kill_process_group(proc, hard=True)
 
         # Hard cap covering blocked stdin writes (>64 KiB prompt) as well as stalled reads.
         watchdog = threading.Timer(timeout + 5, on_watchdog)
@@ -552,7 +548,9 @@ def _run_antigravity_dream(agy_exe, saved, mem_dir, prompt_text, timeout=DREAM_T
         deadline = time.monotonic() + timeout
         in_fd = proc.stdin.fileno()
         out_fd = proc.stdout.fileno()
-        os.set_blocking(in_fd, False)
+        read_pipe = desk.pipe_reader(proc.stdout, 65536) if desk.IS_WINDOWS else None
+        if not read_pipe:
+            os.set_blocking(in_fd, False)
         buf = bytearray()
         out_eof = False
         rpc_seq = 0
@@ -568,6 +566,9 @@ def _run_antigravity_dream(agy_exe, saved, mem_dir, prompt_text, timeout=DREAM_T
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f"timed out after {timeout}s")
+                if read_pipe:  # The reader drains stdout during a blocking write. The watchdog bounds the write.
+                    sent += os.write(in_fd, view[sent:])
+                    continue
                 rlist = [] if out_eof else [out_fd]
                 readable, writable, _ = select.select(rlist, [in_fd], [], remaining)
                 if not readable and not writable:
@@ -607,10 +608,13 @@ def _run_antigravity_dream(agy_exe, saved, mem_dir, prompt_text, timeout=DREAM_T
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f"timed out after {timeout}s")
-                ready, _, _ = select.select([out_fd], [], [], remaining)
-                if not ready:
+                if read_pipe:
+                    chunk = read_pipe(remaining)
+                else:
+                    ready, _, _ = select.select([out_fd], [], [], remaining)
+                    chunk = os.read(out_fd, 65536) if ready else None
+                if chunk is None:
                     raise TimeoutError(f"timed out after {timeout}s")
-                chunk = os.read(out_fd, 65536)
                 if not chunk:
                     out_eof = True
                     if buf:
@@ -684,7 +688,7 @@ def _run_antigravity_dream(agy_exe, saved, mem_dir, prompt_text, timeout=DREAM_T
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                _kill_process_group(proc, signal.SIGKILL)
+                _kill_process_group(proc, hard=True)
                 proc.wait(timeout=2)
             if session_id and (problem := agy_harness.failure(temp_dir, session_id)):
                 return False, f"Memory dream failed: {problem}"
@@ -778,11 +782,11 @@ def _run_antigravity_dream(agy_exe, saved, mem_dir, prompt_text, timeout=DREAM_T
                     except OSError:
                         pass
             if proc.poll() is None:
-                _kill_process_group(proc, signal.SIGTERM)
+                _kill_process_group(proc)
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    _kill_process_group(proc, signal.SIGKILL)
+                    _kill_process_group(proc, hard=True)
                     try:
                         proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
@@ -850,9 +854,9 @@ def _write_codex_dream_config(codex_home, codex_harness):
     if hidden:
         cfg["skills"] = {"config": [{"path": path, "enabled": False} for path in hidden]}
     cfg_path = codex_home / "config.toml"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    with os.fdopen(os.open(cfg_path, flags, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    with os.fdopen(desk.open_file(cfg_path, flags, 0o600), "w") as out:
+        desk.fchmod(out.fileno(), 0o600)
         out.write(codex_harness.dump_toml(cfg))
 
 
@@ -929,7 +933,7 @@ def _run_codex_dream(codex_exe, saved, mem_dir, prompt_text, timeout=DREAM_TIMEO
                 env=env,
                 text=True,
                 errors="replace",
-                start_new_session=True,
+                **desk.subprocess_kwargs(new_group=True),
             )
         except OSError as error:
             return False, f"Memory dream failed: {error}"
@@ -937,12 +941,12 @@ def _run_codex_dream(codex_exe, saved, mem_dir, prompt_text, timeout=DREAM_TIMEO
         try:
             stdout, stderr = proc.communicate(input=prompt_text, timeout=timeout)
         except subprocess.TimeoutExpired:
-            _kill_process_group(proc, signal.SIGTERM, force=True)
+            _kill_process_group(proc, force=True)
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 pass
-            _kill_process_group(proc, signal.SIGKILL, force=True)
+            _kill_process_group(proc, hard=True, force=True)
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -979,12 +983,12 @@ def _run_codex_dream(codex_exe, saved, mem_dir, prompt_text, timeout=DREAM_TIMEO
     finally:
         if proc is not None:
             if proc.poll() is None:
-                _kill_process_group(proc, signal.SIGTERM, force=True)
+                _kill_process_group(proc, force=True)
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     pass
-            _kill_process_group(proc, signal.SIGKILL, force=True)
+            _kill_process_group(proc, hard=True, force=True)
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -1055,11 +1059,11 @@ def run_dream(timeout=DREAM_TIMEOUT):
     if settings.memory_in_force(settings.read_settings()[0])[0] == "off":
         return True, "Skipped dream: Rook's memory is off."
     state = _ensure_private_dir(desk.state_dir() / "rook")
-    lock_fd = os.open(state / "memory-dream.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    lock_fd = desk.open_file(state / "memory-dream.lock", os.O_WRONLY | os.O_CREAT, 0o600)
     try:
-        os.fchmod(lock_fd, 0o600)
+        desk.fchmod(lock_fd, 0o600)
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            desk.lock_file(lock_fd, wait=False)
         except BlockingIOError:
             return False, "Another memory dream is already running."
         started = time.time()
@@ -1116,6 +1120,7 @@ def run_dream(timeout=DREAM_TIMEOUT):
                     capture_output=True,
                     text=True,
                     timeout=timeout,
+                    **desk.subprocess_kwargs(),
                 )
             except (OSError, subprocess.TimeoutExpired) as error:
                 return False, f"Memory dream failed: {error}"
@@ -1174,13 +1179,15 @@ def _read_json_dict(path):
 
 
 def _write_json_atomic(path, data, default_mode=0o600):
+    if desk.IS_WINDOWS:
+        desk.reject_reparse(path)
     target = path.resolve() if path.is_symlink() else path
     mode = (target.stat().st_mode & 0o777) if target.exists() else default_mode
     target.parent.mkdir(parents=True, exist_ok=True)
     temp = target.with_name(target.name + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    with os.fdopen(os.open(temp, flags, mode), "w") as out:
-        os.fchmod(out.fileno(), mode)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    with os.fdopen(desk.open_file(temp, flags, mode), "w") as out:
+        desk.fchmod(out.fileno(), mode)
         json.dump(data, out, indent=2)
         out.write("\n")
     temp.replace(target)
@@ -1344,7 +1351,8 @@ def _render_dream_plist():
 
 
 def _resolve_shared_dir(memory_dir_bin, workspace):
-    done = subprocess.run([str(memory_dir_bin), "--start", str(workspace)], capture_output=True, text=True, timeout=15)
+    done = subprocess.run([str(memory_dir_bin), "--start", str(workspace)], capture_output=True, text=True, timeout=15,
+                          **desk.subprocess_kwargs())
     if done.returncode == 3:
         return None
     if done.returncode != 0 or not done.stdout.strip():

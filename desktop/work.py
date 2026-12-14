@@ -7,13 +7,13 @@ logic with scripts/release-checks work
 """
 
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import socket
 import time
+import desk
 import settings  # noqa: E402
 OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
 OWNER_START = settings.OWNER_START_TOKEN  # The same, as the first word of a sentence.
@@ -95,8 +95,8 @@ def save(data, path=None):
     path = worklist() if path is None else path
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        desk.fchmod(out.fileno(), 0o600)
         json.dump(data, out, indent=1)
     temp.replace(path)
 
@@ -107,8 +107,8 @@ def changing(path=None):
     both write it, so each change holds the lock from its read to its write."""
     path = worklist() if path is None else path
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with os.fdopen(os.open(path.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with os.fdopen(desk.open_file(path.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
+        desk.lock_file(lock)
         data = load(path)
         before = json.dumps(data)
         yield data
@@ -415,7 +415,7 @@ def when(at, now):
     """A time to read aloud: the clock today, the day and clock this week, else the date."""
     if time.strftime("%Y%m%d", time.localtime(at)) == time.strftime("%Y%m%d", time.localtime(now)):
         return time.strftime("%H:%M", time.localtime(at))
-    return time.strftime("%A %H:%M" if now - at < WEEK - 86400 else "%-d %B", time.localtime(at))
+    return desk.local_date("%A %H:%M" if now - at < WEEK - 86400 else "{day} %B", at)
 
 
 def sentence(text):
@@ -800,6 +800,5 @@ def check():
 
 
 if __name__ == "__main__":
-    import desk
     desk.refuse_real_state()
     check()

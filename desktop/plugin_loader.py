@@ -10,6 +10,7 @@ This module imports only the standard library, so that relay.py's fallback and t
 only when a path is needed.
 """
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -70,7 +71,9 @@ def valid_settings(value):
 
 def _read(path, limit, follow=False):
     """Up to limit + 1 bytes of a regular file. Anything else, such as a FIFO that would block, raises ValueError."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW))
+    desk = _desk()
+    opener = os.open if follow and not desk.IS_WINDOWS else desk.open_file
+    fd = opener(path, os.O_RDONLY | desk.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"its {Path(path).name} is not a regular file")
@@ -92,16 +95,32 @@ def _choices(raw):
     return (valid_settings(data.get("plugins")) or {}) if isinstance(data, dict) else {}
 
 
+def _under(root, path):
+    """Compare full path components after resolving local links."""
+    if _desk().IS_WINDOWS:
+        _desk().reject_reparse(path)
+        path = os.path.realpath(path)
+    if ntpath.splitdrive(root)[0]:
+        root, path = (ntpath.normcase(ntpath.normpath(p)) for p in (root, path))
+        return path.startswith(root + "\\")
+    return os.path.realpath(path).startswith(root + os.sep)
+
+
+def _rooted(word):
+    return word.startswith(("/", "\\")) or bool(ntpath.splitdrive(word)[0])
+
+
 def _inside(root, rel, what):
     """The real absolute path of rel inside root. A path with .., an absolute path or a link out is refused."""
-    if not isinstance(rel, str) or not rel or "\x00" in rel or os.path.isabs(rel) or ".." in Path(rel).parts:
+    if (not isinstance(rel, str) or not rel or "\x00" in rel or _rooted(rel)
+            or ".." in rel.replace("\\", "/").split("/")):
         raise ValueError(f"its {what} {rel!r} must be a plain path inside the plugin folder")
-    path = os.path.realpath(os.path.join(root, rel))
-    if not path.startswith(root + os.sep):
+    path = os.path.join(root, rel)
+    if not _under(root, path):
         raise ValueError(f"its {what} {rel!r} leads outside the plugin folder")
     # Not guarded, on purpose: hard links inside a plugin folder, the owner of the files read, and how many slots a
     # plugin names. An enabled user plugin is trusted local code, and whoever can plant those owns the account already.
-    return path
+    return os.path.realpath(path)
 
 
 def _strings(value, pattern, what):
@@ -222,7 +241,8 @@ def _manifest(pid, folder, origin, notes):
             raise ValueError(f"its tool server {spec['name']} needs a command that starts with a program name")
         plugin["mcp"].append({
             "name": spec["name"],
-            "command": [command[0], *(_inside(root, word, "server file") if word.startswith("./") else word
+            "command": [command[0], *(_inside(root, word, "server file")
+                                      if word.startswith(("./", ".\\")) or _rooted(word) else word
                                       for word in command[1:])],
             "eager_tools": _strings(spec.get("eager_tools", []), TOOL, "eager tools"),
             "denied_tools": _strings(spec.get("denied_tools", []), TOOL, "denied tools")})
@@ -330,6 +350,8 @@ def resolve(raw=None):
                 notes.append(f"The {name} plugin is off: its folder has no plugin.json.")
                 continue
             try:
+                if _desk().IS_WINDOWS:
+                    _desk().reject_reparse(folder)
                 found.append(_manifest(name, folder, origin, notes))
             except (OSError, ValueError) as error:
                 reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
@@ -403,36 +425,39 @@ def _fresh(doc, sha):
     each plugin's own folder under the two plugin folders. A missing field or a wrong type makes it stale."""
     try:
         return _whole(doc, sha)
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
         return False
 
 
 def _whole(doc, sha):
     if (not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA
-            or doc.get("snapshot_revision") != SNAPSHOT_REVISION or doc.get("checkout_root") != str(ROOT)
+            or doc.get("snapshot_revision") != SNAPSHOT_REVISION or Path(doc.get("checkout_root")) != ROOT
             or doc.get("settings_sha256") != sha or not isinstance(doc.get("diagnostics"), list)):
         return False
     bases = {"bundled": os.path.realpath(BUNDLED), "user": os.path.realpath(user_dir())}
     roots = {}
     for plugin in doc["plugins"]:
         root = plugin["root"]
-        if (not isinstance(root, str) or os.path.dirname(root) != bases[plugin["origin"]]
+        if (not isinstance(root, str) or Path(root).parent != Path(bases[plugin["origin"]])
                 or os.path.basename(root) != plugin["id"] or not isinstance(plugin["active"], bool)):
             return False
+        if _desk().IS_WINDOWS:
+            _desk().reject_reparse(root)
         roots[plugin["id"]] = root
 
     def inside(pid, path):
-        return isinstance(path, str) and os.path.realpath(path).startswith(roots[pid] + os.sep)
+        return isinstance(path, str) and _under(roots[pid], path)
     for plugin in doc["active_plugins"]:
         pid = plugin["id"]
-        if plugin["root"] != roots[pid] or not all(inside(pid, path) for path in plugin["skills"]):
+        if Path(plugin["root"]) != Path(roots[pid]) or not all(inside(pid, path) for path in plugin["skills"]):
             return False
         for fragment in plugin["prompt_slots"].values():
             if not isinstance(fragment["text"], str) or fragment["path"] is not None and not inside(pid, fragment["path"]):
                 return False
         for spec in plugin["mcp"]:
-            if not all(isinstance(word, str) and (not word.startswith("/") or inside(pid, word))
-                       for word in spec["command"]) or not SERVER.match(spec["name"]):
+            if (not PROGRAM.fullmatch(spec["command"][0]) or not SERVER.match(spec["name"])
+                    or not all(isinstance(word, str) and (not _rooted(word) or inside(pid, word))
+                               for word in spec["command"])):
                 return False
             _strings(spec["eager_tools"], TOOL, "eager tools")
             _strings(spec["denied_tools"], TOOL, "denied tools")
@@ -472,7 +497,7 @@ def publish():
     path = snapshot_path()
     temp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
     try:
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = _desk().open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         with os.fdopen(fd, "w") as out:
             json.dump(doc, out)
         os.replace(temp, path)
@@ -551,14 +576,46 @@ def servers():
     return [spec for plugin in activation()["active_plugins"] for spec in plugin["mcp"]]
 
 
+def cli(program, env=None):
+    """Return a native argv prefix. Never execute a Windows batch file or interpret its shell code."""
+    import shutil
+    path = (os.environ if env is None else env).get("PATH")
+    if not _desk().IS_WINDOWS:
+        found = shutil.which(program, path=path)
+        return [found] if found else []
+    program = str(program)
+    base, suffix = os.path.splitext(program)
+    if suffix.lower() not in (".cmd", ".exe", ".bat"):
+        base = program
+    if (exe := shutil.which(base + ".exe", path=path)) and exe.lower().endswith(".exe"):
+        return [exe]
+    shim = shutil.which(base + ".cmd", path=path)
+    if not shim or not shim.lower().endswith(".cmd"):
+        return []
+    # npm's shim passes all arguments to a single script relative to %dp0% or %~dp0.
+    folder = Path(shim).parent
+    try:
+        text = Path(shim).read_text(encoding="utf-8")
+        scripts = set(re.findall(r'"(?:%dp0%|%~dp0)[\\/]*([^"%\r\n]+\.[cm]?js)"\s+%\*', text, re.I))
+        if len(scripts) != 1:
+            return []
+        script = (folder / scripts.pop().replace("\\", "/")).resolve(strict=True)
+        if not script.is_file() or not script.is_relative_to(folder.resolve()):
+            return []
+        node = folder / "node.exe"
+        node = str(node) if node.is_file() else shutil.which("node.exe", path=path)
+        return [node, str(script)] if node and node.lower().endswith(".exe") else []
+    except (OSError, ValueError):
+        return []
+
+
 def server_configs(specs=None):
     """Launch configs for the active plugins' tool servers whose program is installed. A server whose program is
     missing is left out, with one log line."""
-    import shutil
     configs = {}
     for spec in servers() if specs is None else specs:
-        if program := shutil.which(spec["command"][0]):
-            configs[spec["name"]] = {"command": program, "args": spec["command"][1:]}
+        if program := cli(spec["command"][0]):
+            configs[spec["name"]] = {"command": program[0], "args": program[1:] + spec["command"][1:]}
         else:
             _log(f"the {spec['name']} tool server is left out: its program {spec['command'][0]} is not installed.")
     return configs
@@ -693,6 +750,9 @@ def check():
     import shutil
     import subprocess
     import tempfile
+    assert _under(r"C:\Users\jesse\Plugin", "c:/USERS/Jesse/plugin/Server.py")
+    assert not _under(r"C:\Users\jesse\Plugin", "c:/users/jesse/plugin/../outside")
+    assert not _under(r"\\share\disk\Plugin", r"\\SHARE\disk\Plugin2\secret")
     root = ROOT
     SCRIPT = Path(__file__).resolve().with_name("relay.py")
     # With --wow the checkout root comes first on sys.path. A top-level module file, or a folder with __init__.py,
@@ -715,12 +775,12 @@ def check():
     snapshot, policy = base / "run/rook-plugins.json", base / "run/rook-antigravity/config/guard_policy.json"
 
     def relay(*args):
-        done = subprocess.run([sys.executable, str(SCRIPT), *args], env=env, capture_output=True, text=True,
+        done = subprocess.run([sys.executable, str(SCRIPT), *args], **_desk().subprocess_kwargs(), env=env, capture_output=True, text=True,
                               timeout=60)
         return done.returncode, done.stdout + done.stderr
 
     def omarchy_surface():
-        done = subprocess.run([sys.executable, "-c", OMARCHY_SURFACE, str(SCRIPT.parent)], env=env,
+        done = subprocess.run([sys.executable, "-c", OMARCHY_SURFACE, str(SCRIPT.parent)], **_desk().subprocess_kwargs(), env=env,
                               capture_output=True, text=True, timeout=120)
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
@@ -729,14 +789,14 @@ def check():
         return next(line for line in relay("plugin", "list")[1].splitlines() if line.startswith("omarchy: "))
 
     def surface():  # Its stderr must hold the one line for the tool server whose program is missing.
-        done = subprocess.run([sys.executable, "-c", PLUGIN_SURFACE, str(SCRIPT.parent)], env=env,
+        done = subprocess.run([sys.executable, "-c", PLUGIN_SURFACE, str(SCRIPT.parent)], **_desk().subprocess_kwargs(), env=env,
                               capture_output=True, text=True, timeout=120)
         assert done.returncode == 0 and "the gone tool server is left out" in done.stderr, done.stderr
         return json.loads(done.stdout)
 
     def guard(tool, args=None):
         call = {"toolCall": {"name": tool, "args": args or {}}, "workspacePaths": ["/tmp"]}
-        done = subprocess.run(["/usr/bin/python3", "-I", str(SCRIPT.with_name("antigravity_home.py")), "guard"],
+        done = subprocess.run(["/usr/bin/python3", "-I", str(SCRIPT.with_name("antigravity_home.py")), "guard"], **_desk().subprocess_kwargs(),
                               input=json.dumps(call), env=env, cwd="/tmp", capture_output=True, text=True, timeout=60)
         return json.loads(done.stdout)["decision"]
 

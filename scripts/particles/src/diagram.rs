@@ -1,4 +1,5 @@
-use std::{cell::Cell, sync::Arc};
+use crate::json::{Json, quote};
+use std::{cell::Cell, fmt::Write, sync::Arc};
 use wgpu::*;
 
 const LOOP: usize = 640;
@@ -91,6 +92,7 @@ pub struct Diagram {
     links: Vec<Link>,
     grains: Vec<Vec4>,
     labels: usize,
+    names: Vec<(String, f32, f32)>,
     art: Arc<Art>,
     lit: Option<usize>,
     lit_at: f32,
@@ -117,7 +119,17 @@ fn color(a: Vec4, b: Vec4, t: f32, alpha: f32) -> Vec4 {
 
 impl Diagram {
     pub fn new() -> Self {
-        Self::decode(include_bytes!("../diagram.z")).expect("Invalid embedded diagram")
+        let mut diagram =
+            Self::decode(include_bytes!("../diagram.z")).expect("Invalid embedded diagram");
+        // DGM1 carries raster labels only. These are the source names in diagram.py's DEFAULT.
+        for ((text, _, _), name) in diagram
+            .names
+            .iter_mut()
+            .zip(["browser", "DNS", "server", "page", "database"])
+        {
+            *text = name.into();
+        }
+        diagram
     }
 
     /// Load the zlib packet from diagram.py. A damaged packet opens the built-in diagram.
@@ -198,16 +210,163 @@ impl Diagram {
             pixels: seed.0.to_vec(),
             rects,
         });
+        let names = art.rects[2..2 + n]
+            .iter()
+            .map(|rect| {
+                let [x, y, w, h] = rect[0];
+                (String::new(), x + w / 2., y + h / 2.)
+            })
+            .collect();
         Some(Self {
             nodes,
             links,
             grains,
             labels,
+            names,
             art,
             lit: None,
             lit_at: 0.,
             ending: None,
         })
+    }
+
+    // The desktop supplies the same filament strokes on hosts without Cairo. Rasterize the
+    // shader's coverage, outline, progress and element channels once, at two pixels per point.
+    pub(crate) fn from_plan(plan: &Json) -> Option<Self> {
+        let labels = plan["labels"].list()?;
+        let edges = plan["links"].list()?;
+        let lines = plan["lines"].list()?;
+        if !(2..=MAX_NODES).contains(&labels.len())
+            || edges.len() > MAX_LINKS
+            || lines.len() != labels.len() + edges.len()
+        {
+            return None;
+        }
+        let bounded = |v: &Json| v.number().filter(|n| n.abs() <= 400.);
+        let mut nodes = Vec::new();
+        let mut names = Vec::new();
+        for label in labels {
+            let lead = label["lead"].flag()?;
+            let level = if lead { LEAD } else { QUIET };
+            nodes.push(Node {
+                lead,
+                known: false,
+                from: level,
+                to: level,
+                since: f32::NEG_INFINITY,
+            });
+            names.push((
+                label["text"].text()?.to_owned(),
+                bounded(&label["x"])?,
+                bounded(&label["y"])?,
+            ));
+        }
+        let mut links = Vec::new();
+        for edge in edges {
+            let [from, to, arrow] = edge.list()? else {
+                return None;
+            };
+            let index = |i: &Json| i.uint().map(|n| n as usize).filter(|&n| n < nodes.len());
+            links.push(Link {
+                from: index(from)?,
+                to: index(to)?,
+                arrow: arrow.flag()?,
+            });
+        }
+        const W: usize = 1480;
+        const H: usize = 440;
+        let mut pixels = vec![0; W * H * 4];
+        let mut points = Vec::new();
+        let mut budget = 100_000usize;
+        for (i, strokes) in lines.iter().enumerate() {
+            for stroke in strokes.list()? {
+                let mut prev: Option<(f32, f32)> = None;
+                for point in stroke.list()? {
+                    let [x, y, t] = point.list()? else {
+                        return None;
+                    };
+                    let (x, y, t) = (bounded(x)?, bounded(y)?, t.number()?);
+                    if let Some((a, b)) = prev {
+                        let steps = ((x - a).hypot(y - b) * 2.).ceil().max(1.) as usize;
+                        budget = budget.checked_sub(steps)?;
+                        for step in 1..=steps {
+                            let f = step as f32 / steps as f32;
+                            let (px, py) = (mix(a, x, f), mix(b, y, f));
+                            if i < nodes.len() {
+                                points.push([px, py, 1., i as f32]);
+                            }
+                            let (u, v) = (px * 2. + W as f32 / 2., py * 2. + H as f32 / 2.);
+                            let radius = if i < nodes.len() { 1.8 } else { 1.2 };
+                            for row in (v as usize).saturating_sub(4)..(v as usize + 5).min(H) {
+                                for col in (u as usize).saturating_sub(4)..(u as usize + 5).min(W) {
+                                    let dist = (u - col as f32).hypot(v - row as f32);
+                                    let ink = ((radius + 0.5 - dist).clamp(0., 1.) * 255.) as u8;
+                                    let outline =
+                                        ((radius + 2.5 - dist).clamp(0., 1.) * 255.) as u8;
+                                    let k = (row * W + col) * 4;
+                                    if ink > pixels[k] || pixels[k] == 0 && outline > pixels[k + 1]
+                                    {
+                                        pixels[k..k + 4].copy_from_slice(&[
+                                            ink,
+                                            outline,
+                                            (255. * t) as u8,
+                                            i as u8 + 1,
+                                        ]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    prev = Some((x, y));
+                }
+            }
+        }
+        if points.is_empty() {
+            return None;
+        }
+        // Interleave all glyphs among the loop grains, including when the graph is wide.
+        let grains = (0..1600)
+            .map(|i| points[(i * 997 % 1600) * points.len() / 1600])
+            .collect();
+        let rect = [[-370., -110., 740., 220.], [0., 0., W as f32, H as f32]];
+        let art = Arc::new(Art {
+            size: Extent3d {
+                width: W as u32,
+                height: H as u32,
+                depth_or_array_layers: 1,
+            },
+            pixels,
+            rects: vec![rect, rect],
+        });
+        Some(Self {
+            nodes,
+            links,
+            grains,
+            labels: 0,
+            names,
+            art,
+            lit: None,
+            lit_at: 0.,
+            ending: None,
+        })
+    }
+
+    pub(crate) fn layout(&self, out: &mut String, offset: f32) {
+        out.push_str(r#","labels":["#);
+        for (i, (text, x, y)) in self.names.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write!(
+                out,
+                r#"{{"text":{},"x":{x},"y":{},"lit":{}}}"#,
+                quote(text),
+                y + offset,
+                self.lit == Some(i)
+            )
+            .unwrap();
+        }
+        out.push(']');
     }
 
     /// Light a one-based node. Zero marks the whole diagram as known.

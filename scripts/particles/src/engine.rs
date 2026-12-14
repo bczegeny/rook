@@ -175,7 +175,9 @@ impl EngineHandle {
                 g.presence.select("frame", tick)
             }
             "diagram" => {
-                let diagram = if let Some(path) = cmd["path"].text() {
+                let diagram = if cmd["plan"] != Json::Null {
+                    Diagram::from_plan(&cmd["plan"])?
+                } else if let Some(path) = cmd["path"].text() {
                     let file = std::fs::File::open(path).ok()?;
                     let meta = file.metadata().ok()?;
                     if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
@@ -215,7 +217,7 @@ impl EngineHandle {
             .hit(x, y - self.offset)
             .map_or(-1, |i| i as i32)
     }
-    fn layout(&self) -> String {
+    pub(crate) fn layout(&self) -> String {
         let g = &self.gpu;
         let t = &g.time;
         let p = &g.presence;
@@ -235,7 +237,11 @@ impl EngineHandle {
             t.orbit
                 .layout(&mut out, t.open(), t.closing, self.offset, fold_y);
         }
-        out.push_str("]}");
+        out.push(']');
+        if p.name == "render" {
+            p.diagram.layout(&mut out, self.offset);
+        }
+        out.push('}');
         out
     }
 

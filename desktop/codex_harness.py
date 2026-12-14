@@ -10,8 +10,8 @@ Codex is launched with `CODEX_HOME` pointed at a private folder under `desk.runt
 Linux) or a private `0700` temp folder when no runtime directory is available (such as macOS), with
 `history.persistence = "none"`. Threads start with `ephemeral: true` (no rollout files or thread history database),
 images travel inline as `data:image/...;base64,...` URLs (no image file is ever written), and the private `CODEX_HOME`
-is removed at each launch and when the session ends. Credentials (`auth.json` and `.credentials.json`) are symlinked
-from the user's real Codex folder and never copied, read, or printed. Verified on `codex-cli 0.169.0`: Codex resolves
+is removed at each launch and when the session ends. Windows synchronizes auth.json and .credentials.json in that private home
+at launch, turn boundaries and exit. POSIX links these files directly to the user's real Codex folder. Verified on `codex-cli 0.169.0`: Codex resolves
 the `auth.json` symlink and atomically replaces the target file in the real `~/.codex/` directory while leaving the
 symlink intact. Any provider secret stored inside the person's own `config.toml` is deliberately copied into the
 private `config.toml` (mode `0600`, in memory on Linux, wiped at session end and at the next launch).
@@ -114,7 +114,7 @@ def resolve_home(home=None):
         return Path(home)
     if HOME is not None:
         return Path(HOME)
-    if os.environ.get("XDG_RUNTIME_DIR") or (desk.IS_LINUX and Path(f"/run/user/{os.getuid()}").is_dir()):
+    if desk.IS_WINDOWS or os.environ.get("XDG_RUNTIME_DIR") or (desk.IS_LINUX and desk.runtime_dir().is_dir()):
         return desk.runtime_dir() / "rook-codex"
     return Path(tempfile.mkdtemp(prefix="rook-codex-"))
 
@@ -295,14 +295,14 @@ def render_skills(target, source=None, wow=False, table=None, banned=CLAUDE_ONLY
             if file.suffix != ".md":
                 shutil.copyfile(file, out)
                 continue
-            text = (file.read_text().replace("${CLAUDE_SKILL_DIR}", str(folder / rel.parts[0]))
+            text = (file.read_text(encoding="utf-8").replace("${CLAUDE_SKILL_DIR}", str(folder / rel.parts[0]))
                     .replace("${CLAUDE_PLUGIN_ROOT}", str(ROOT / "plugin")))
             if rel.name == "SKILL.md":  # Claude Code frontmatter; Codex ignores/doesn't enforce allowed-tools.
                 text = re.sub(r"(?m)^allowed-tools:.*\n", "", text, count=1)
-            text = bare_skill_names(edit(text, edits.pop(str(rel), []), f"{folder.name}/{rel}"))  # As Codex and Pi list them.
+            text = bare_skill_names(edit(text, edits.pop(rel.as_posix(), []), f"{folder.name}/{rel}"))
             if left := [name for name in banned if name in text]:
                 raise ValueError(f"{folder.name}/{rel} still names {left}. Add an entry to SKILLS in {__file__}.")
-            out.write_text(rook_settings.render(text))
+            out.write_text(rook_settings.render(text), encoding="utf-8")
     if edits:
         raise ValueError(f"skills/ has no {sorted(edits)}. Update SKILLS in {__file__}.")
 
@@ -323,6 +323,8 @@ def read_user_config(user_home):
     if not path.exists() and not path.is_symlink():
         return {}
     try:
+        if desk.IS_WINDOWS:
+            desk.reject_reparse(path)
         raw = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         msg = f"Could not read {path} (invalid UTF-8 at byte {exc.start})."
@@ -373,6 +375,8 @@ def clear(home=None):
     """Remove Rook's private CODEX_HOME. shutil.rmtree unlinks symlinks without touching targets."""
     target = home if home is not None else HOME
     if target is not None:
+        if desk.IS_WINDOWS:
+            desk.reject_reparse(target)
         shutil.rmtree(Path(target), ignore_errors=True)
 
 
@@ -400,7 +404,7 @@ def write_skills(link, wow=False, plugin_skills=None, user_rook_skills=None, age
                     continue
                 dest = skills_dir / entry.name
                 if not dest.exists() and not dest.is_symlink():
-                    dest.symlink_to(entry)
+                    harness.directory_link(dest, entry)
         for folder in plugin_user_skills():  # Active user plugins' skills, linked as the user's own are.
             try:
                 entries = sorted(folder.iterdir())
@@ -410,7 +414,7 @@ def write_skills(link, wow=False, plugin_skills=None, user_rook_skills=None, age
             for entry in entries:
                 dest = skills_dir / entry.name
                 if (entry / "SKILL.md").is_file() and not dest.exists() and not dest.is_symlink():
-                    dest.symlink_to(entry)
+                    harness.directory_link(dest, entry)
         allowed_host = tuple(dict.fromkeys(plugin_loader.host_skills_allow() if host_skills is None else host_skills))
         for name in allowed_host:
             if (agents / "skills" / name / "SKILL.md").is_file():
@@ -418,7 +422,7 @@ def write_skills(link, wow=False, plugin_skills=None, user_rook_skills=None, age
             for extra in (GEMINI_SKILLS / name, real_home / "skills" / name):
                 dest = skills_dir / name
                 if (extra / "SKILL.md").is_file() and not dest.exists() and not dest.is_symlink():
-                    dest.symlink_to(extra)
+                    harness.directory_link(dest, extra)
                     break
     return harness.swap_folder(link, fill)
 
@@ -441,20 +445,18 @@ def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_
 
     if not keep:  # A warm start keeps the home, and the thread it holds; Rook's own files below are written again.
         clear(target)
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    target.chmod(0o700)
+    desk.ensure_dir(target)
 
-    # Link credentials and user execpolicy rules without copying or inspecting secrets.
+    # On Windows launch() synchronizes the two named credentials inside the private home.
     for name in ("auth.json", ".credentials.json", "rules"):
-        if (target / name).is_symlink():
-            (target / name).unlink()
+        harness.unlink_link(target / name)
     for name in ("auth.json", ".credentials.json"):
         src = real_home / name
-        if src.exists():
+        if not desk.IS_WINDOWS and src.exists():
             (target / name).symlink_to(src)
     rules_src = real_home / "rules"
     if rules_src.is_dir():
-        (target / "rules").symlink_to(rules_src)
+        harness.directory_link(target / "rules", rules_src)
 
     # The person's global coding instructions, ~/.agents/AGENTS.md or ~/.codex/AGENTS.md, stay out of Rook's session.
 
@@ -485,7 +487,7 @@ def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_
     # Replace mcp_servers with Rook's own servers only so unrelated user servers never start inside Rook.
     plugin_denied = {spec["name"]: spec["denied_tools"] for spec in plugin_loader.servers()}
     mcp_cfg = {}
-    for name, server in (servers or {}).items():
+    for name, server in harness.native_servers(servers or {}).items():
         if not isinstance(server, dict):
             continue
         entry = {}
@@ -519,8 +521,8 @@ def build_home(servers, denied=(), mode=None, home=None, user_home=None, plugin_
         cfg["skills"] = skills_cfg
 
     cfg_path = target / "config.toml"
-    with os.fdopen(os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    with os.fdopen(desk.open_file(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w", encoding="utf-8") as out:
+        desk.fchmod(out.fileno(), 0o600)
         out.write(dump_toml(cfg))
     return target
 
@@ -534,7 +536,7 @@ def memory(workspace, agents_dir=None):
     if not hook.is_file():
         return ""
     try:
-        done = subprocess.run(["bash", str(hook)], cwd=workspace, timeout=10,
+        done = subprocess.run(harness.native_argv(["bash", str(hook)]), cwd=workspace, timeout=10, **desk.subprocess_kwargs(),
                               input=json.dumps({"cwd": str(workspace)}), capture_output=True, text=True)
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -672,19 +674,19 @@ class Codex(Harness):
         """codex login status: exit 0 is signed in; a failure that says "not logged in" is signed out; anything
         else cannot be told. The output is dropped."""
         from harness import signin_sentence, status_run
-        program = shutil.which("codex", path=(env if env is not None else os.environ).get("PATH"))
-        ran = program and status_run([program, "login", "status"], env=env)
+        program = plugin_loader.cli("codex", env)
+        ran = program and status_run([*program, "login", "status"], env=env)
         if not ran:
             return "unknown", None
         if ran[0] == 0:
             return "in", None
         if re.search(r"not (logged|signed) in", ran[1], re.I):
-            return "out", signin_sentence(self.name, f"{program} login")
+            return "out", signin_sentence(self.name, f"{subprocess.list2cmdline(program)} login")
         return "unknown", None
 
     def ready(self):
         """Return None when `codex` is installed, else one short sentence on why it cannot start."""
-        if shutil.which("codex"):
+        if plugin_loader.cli("codex"):
             return None
         print("codex: not ready: codex is not installed.", file=sys.stderr)
         return "codex is not installed. Install the Codex CLI, or ask Rook to use Claude Code."
@@ -700,8 +702,10 @@ class Codex(Harness):
         self.home = build_home(self.servers, denied=self.denied, mode=self.mode, keep=bool(self.resume))
         self.rendered_skills = self.home / "skills"
         self.wow = "wow" in self.servers
-        return ["env", f"CODEX_HOME={self.home}", f"BROWSER={desk.false_exe()}",
-                "codex", "app-server", "--listen", "stdio://"]
+        credentials = [(user_codex_home() / name, self.home / name)
+                       for name in ("auth.json", ".credentials.json")] if desk.IS_WINDOWS else []
+        return self.launch(["codex", "app-server", "--listen", "stdio://"],
+                           {"CODEX_HOME": str(self.home), "BROWSER": desk.false_exe()}, credentials)
 
     def resumable(self, resume_id):
         """Whether the private CODEX_HOME in RAM still holds the thread resume_id names."""
@@ -766,9 +770,11 @@ class Codex(Harness):
             "clientInfo": {"name": "rook", "title": "Rook", "version": "1"},
             "capabilities": {"experimentalApi": True},
         })
+        self.launched()
 
     def turn(self, process, session, uuid, text, shots, steer):
         """Send one user turn with inline image data URLs (no image files on disk). steer uses turn/steer."""
+        self.refresh_credentials()
         items = [{"type": "image", "url": f"data:{image_type(shot)};base64," + base64.b64encode(shot).decode()}
                  for shot in shots] + [{"type": "text", "text": text}]
         # If an approval card (or held queue) is open when a new request arrives, decline every one so Codex proceeds.
@@ -845,6 +851,8 @@ class Codex(Harness):
                 for converted in self.flush():
                     yield converted
                 for converted in self.handle(message, prepared):
+                    if converted["type"] == "result":
+                        self.refresh_credentials()
                     if (converted["type"] == "result" and not self.setup_done
                             and self.setup_uuid in (converted.get("user_message_uuids") or ())):
                         self.setup_done = True
@@ -855,6 +863,7 @@ class Codex(Harness):
                 waiting.cancel()
             self._wake = None
             if self.process is process:
+                self.finish_launch()
                 self._decline_all_asks(process, cancel=True, withdraw=False, ignore_io=True)
             if self.process is process and not self.setup_done:
                 print(f"codex: setup ended unanswered {self.progress()}", file=sys.stderr)
@@ -1973,7 +1982,7 @@ def check():
             assert argv[:2] == ["env", f"CODEX_HOME={HOME}"] and "codex" in argv
             env = {**os.environ, "FAKE_CODEX_MODE": "normal", "FAKE_CODEX_LOG": str(log_file)}
             proc = await asyncio.create_subprocess_exec(
-                *argv, cwd="/tmp", env=env,
+                *argv, **desk.subprocess_kwargs(), cwd="/tmp", env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
             )
             cx.begin(proc, "sess-1", "u-setup", cx.setup({}, [], False))
@@ -2096,7 +2105,7 @@ def check():
             cx2 = Codex()
             argv2 = cx2.command(prompt_text, sample_servers, "sess-2", ROOT / "plugin", ())
             proc2 = await asyncio.create_subprocess_exec(
-                *argv2, cwd="/tmp", env={**os.environ, "FAKE_CODEX_MODE": "signed_out"},
+                *argv2, **desk.subprocess_kwargs(), cwd="/tmp", env={**os.environ, "FAKE_CODEX_MODE": "signed_out"},
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
             )
             cx2.begin(proc2, "sess-2", "u-so", cx2.setup({}, [], False))
@@ -2109,7 +2118,7 @@ def check():
             cx3 = Codex()
             argv3 = cx3.command(prompt_text, sample_servers, "sess-3", ROOT / "plugin", ())
             proc3 = await asyncio.create_subprocess_exec(
-                *argv3, cwd="/tmp", env={**os.environ, "FAKE_CODEX_MODE": "t3_needs_auth"},
+                *argv3, **desk.subprocess_kwargs(), cwd="/tmp", env={**os.environ, "FAKE_CODEX_MODE": "t3_needs_auth"},
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
             )
             cx3.begin(proc3, "sess-3", "u-t3", cx3.setup({}, [], False))

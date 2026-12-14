@@ -1,0 +1,920 @@
+use crate::{
+    Result,
+    bridge::{Message, native},
+    emit, option,
+    talk_key::hook,
+};
+use rook_particles::VisualEngine;
+use serde_json::{Value, json};
+use std::{
+    cell::Cell,
+    env, io,
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use webview2_com::{
+    CreateCoreWebView2CompositionControllerCompletedHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    CursorChangedEventHandler, ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    wait_with_pump,
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{DirectComposition::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::{HSTRING, Interface, w},
+};
+
+thread_local! {
+    static RESIZE: Cell<bool> = const { Cell::new(false) };
+    static FOLLOW: Cell<bool> = const { Cell::new(false) };
+    static CURSOR: Cell<HCURSOR> = Cell::default();
+}
+
+unsafe extern "system" fn foreground(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    FOLLOW.set(true);
+}
+
+unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_DPICHANGED | WM_DISPLAYCHANGE => RESIZE.set(true),
+            WM_NCHITTEST
+                if GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TRANSPARENT.0 as isize != 0 =>
+            {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            WM_SETCURSOR if !CURSOR.get().is_invalid() => {
+                SetCursor(Some(CURSOR.get()));
+                return LRESULT(1);
+            }
+            WM_CLOSE => PostQuitMessage(0),
+            _ => return DefWindowProcW(h, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+fn window(owner: Option<HWND>) -> Result<HWND> {
+    unsafe {
+        Ok(CreateWindowExW(
+            WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_TRANSPARENT,
+            w!("RookPanel"),
+            w!("Rook"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            owner,
+            None,
+            Some(GetModuleHandleW(None)?.into()),
+            None,
+        )?)
+    }
+}
+
+fn environment() -> Result<ICoreWebView2Environment> {
+    let path = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing LocalAppData.")?)
+        .join("Rook/WebView2");
+    let (tx, rx) = mpsc::channel();
+    let handler =
+        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
+            let _ = tx.send(hr.map(|_| env));
+            Ok(())
+        }));
+    unsafe {
+        CreateCoreWebView2EnvironmentWithOptions(
+            None,
+            &HSTRING::from(path.as_os_str()),
+            None,
+            &handler,
+        )?;
+    }
+    wait_with_pump(rx)??.ok_or_else(|| "WebView2 did not start.".into())
+}
+
+struct Host {
+    base: HWND,
+    input: HWND,
+    device: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    particles: IDCompositionVisual,
+    controller: ICoreWebView2Controller,
+    composition: Option<ICoreWebView2CompositionController>,
+    web: ICoreWebView2,
+}
+
+impl Host {
+    fn composition(
+        env: &ICoreWebView2Environment,
+        hwnd: HWND,
+    ) -> Result<ICoreWebView2CompositionController> {
+        let (tx, rx) = mpsc::channel();
+        let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
+            move |hr, c| {
+                let _ = tx.send(hr.map(|_| c));
+                Ok(())
+            },
+        ));
+        unsafe {
+            env.cast::<ICoreWebView2Environment3>()?
+                .CreateCoreWebView2CompositionController(hwnd, &handler)?;
+        }
+        wait_with_pump(rx)??.ok_or_else(|| "WebView2 composition failed.".into())
+    }
+
+    fn stacked(
+        env: &ICoreWebView2Environment,
+        base: HWND,
+    ) -> Result<(HWND, ICoreWebView2Controller)> {
+        let input = window(Some(base))?;
+        let (tx, rx) = mpsc::channel();
+        let handler =
+            CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
+                let _ = tx.send(hr.map(|_| c));
+                Ok(())
+            }));
+        unsafe {
+            env.CreateCoreWebView2Controller(input, &handler)?;
+        }
+        Ok((
+            input,
+            wait_with_pump(rx)??.ok_or("WebView2 window creation failed.")?,
+        ))
+    }
+
+    fn new(env: &ICoreWebView2Environment) -> Result<Self> {
+        unsafe {
+            let class = WNDCLASSW {
+                lpszClassName: w!("RookPanel"),
+                lpfnWndProc: Some(procedure),
+                hInstance: GetModuleHandleW(None)?.into(),
+                style: CS_DBLCLKS,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err(windows_core::Error::from_thread().into());
+            }
+            let base = window(None)?;
+            let device: IDCompositionDevice = DCompositionCreateDevice2(None)?;
+            let target = device.CreateTargetForHwnd(base, true)?;
+            let root = device.CreateVisual()?;
+            let particles = device.CreateVisual()?;
+            root.AddVisual(&particles, false, None)?;
+            target.SetRoot(&root)?;
+            let composition = if env::var("ROOK_WINDOWS_STACKED").as_deref() == Ok("1") {
+                None
+            } else {
+                Self::composition(env, base)
+                    .map_err(|e| eprintln!("WebView2 composition failed. {e}"))
+                    .ok()
+            };
+            let (input, controller) = if let Some(c) = &composition {
+                let page = device.CreateVisual()?;
+                root.AddVisual(&page, true, &particles)?;
+                c.SetRootVisualTarget(&page)?;
+                let mut token = 0;
+                c.add_CursorChanged(
+                    &CursorChangedEventHandler::create(Box::new(|sender, _| {
+                        if let Some(c) = sender {
+                            let mut cursor = HCURSOR::default();
+                            c.Cursor(&mut cursor)?;
+                            CURSOR.set(cursor);
+                            SetCursor(Some(cursor));
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+                (base, c.cast()?)
+            } else {
+                Self::stacked(env, base)?
+            };
+            device.Commit()?;
+            controller
+                .cast::<ICoreWebView2Controller2>()?
+                .SetDefaultBackgroundColor(COREWEBVIEW2_COLOR::default())?;
+            let web = controller.CoreWebView2()?;
+            let settings = web.Settings()?;
+            settings.SetAreDevToolsEnabled(false)?;
+            settings.SetAreDefaultContextMenusEnabled(false)?;
+            settings.SetIsZoomControlEnabled(false)?;
+            Ok(Self {
+                base,
+                input,
+                device,
+                _target: target,
+                particles,
+                controller,
+                composition,
+                web,
+            })
+        }
+    }
+
+    fn post(&self, value: Value) -> Result {
+        unsafe {
+            self.web
+                .PostWebMessageAsJson(&HSTRING::from(value.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn mouse(&self, msg: &MSG) -> Result {
+        let Some(c) = &self.composition else {
+            return Ok(());
+        };
+        let kind = msg.message;
+        let keys = (msg.wParam.0 & 0xffff) as i32;
+        let mut point = POINT {
+            x: msg.lParam.0 as i16 as i32,
+            y: (msg.lParam.0 >> 16) as i16 as i32,
+        };
+        unsafe {
+            let mut data = 0;
+            match kind {
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    ScreenToClient(self.input, &mut point).ok()?;
+                    data = (msg.wParam.0 >> 16) as i16 as i32 as u32;
+                }
+                WM_MOUSEMOVE => {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.input,
+                        ..Default::default()
+                    };
+                    let _ = TrackMouseEvent(&mut track);
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
+                    SetCapture(self.input);
+                }
+                WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP if keys & 0x73 == 0 => {
+                    let _ = ReleaseCapture();
+                }
+                _ => (),
+            }
+            if matches!(kind, WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK) {
+                data = (msg.wParam.0 >> 16) as u32;
+            }
+            c.SendMouseInput(
+                COREWEBVIEW2_MOUSE_EVENT_KIND(kind as i32),
+                COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(keys),
+                data,
+                point,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.controller.Close();
+            let _ = DestroyWindow(self.base);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Dust {
+    engine: Option<VisualEngine>,
+    width: u32,
+    height: u32,
+    scale: f32,
+    top: f32,
+    stage: Option<(f32, f32, f32)>,
+    last_tick: Option<Instant>,
+    last_push: Option<Instant>,
+    sent: Vec<u8>,
+    frames: u64,
+}
+
+impl Dust {
+    fn position(&self, host: &Host, width: i32, dpi: f32) -> Result {
+        unsafe {
+            let visual = &host.particles;
+            if self.last_tick.is_some() {
+                let (dx, dy, zoom) = self.stage.unwrap_or((0., 0., 1.));
+                let ratio = dpi * zoom / self.scale;
+                let transform = host.device.CreateScaleTransform()?;
+                transform.SetScaleX2(ratio)?;
+                transform.SetScaleY2(ratio)?;
+                visual.SetTransform(&transform)?;
+                visual.SetOffsetX2(
+                    ((width as f32 - self.width as f32 * ratio) * 0.5 + dx * dpi).round(),
+                )?;
+                visual.SetOffsetY2(((110. + dy) * dpi - self.top * ratio).round())?;
+            } else {
+                visual.SetOffsetY2(-65536.)?;
+            }
+            host.device.Commit()?;
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, host: &Host) -> Result {
+        *self = Self::default();
+        unsafe {
+            host.particles.SetContent(None)?;
+            host.device.Commit()?;
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self, host: &Host, config: &Value, width: i32, dpi: f32) -> Result<bool> {
+        let number = |name: &str| config[name].as_f64().unwrap_or(-1.) as f32;
+        let (w, h, scale, top) = (
+            number("width"),
+            number("height"),
+            number("scale"),
+            number("top"),
+        );
+        let (px, py) = ((w * scale).round() as u32, (h * scale).round() as u32);
+        if w > 8192.
+            || h > 8192.
+            || scale <= 0.
+            || scale > 4.
+            || top < 0.
+            || top > h
+            || !(1..=8192).contains(&px)
+            || !(1..=8192).contains(&py)
+        {
+            return Ok(false);
+        }
+        if self.engine.is_none() {
+            let mut manifest = Vec::new();
+            if !config["manifest"].is_null() {
+                manifest = serde_json::to_vec(&config["manifest"])?;
+            }
+            self.engine = unsafe { VisualEngine::new(host.particles.as_raw(), &manifest) };
+            if self.engine.is_none() {
+                return Ok(false);
+            }
+        }
+        self.width = px;
+        self.height = py;
+        self.scale = scale;
+        self.top = top * scale;
+        self.last_tick = (config["visible"] == true).then(Instant::now);
+        self.position(host, width, dpi)?;
+        Ok(true)
+    }
+
+    fn command(&mut self, host: &Host, body: &Value, width: i32, dpi: f32) -> Result<Value> {
+        let cmd = body["cmd"].as_str().unwrap_or("");
+        let ok = match cmd {
+            "configure" => self.configure(host, body, width, dpi)?,
+            "stop" => {
+                self.stop(host)?;
+                true
+            }
+            _ => {
+                let Some(engine) = &mut self.engine else {
+                    return Ok(json!(false));
+                };
+                match cmd {
+                    "hit_test" => {
+                        return Ok(json!(engine.hit_test(
+                            body["x"].as_f64().unwrap_or_default() as f32,
+                            body["y"].as_f64().unwrap_or_default() as f32
+                        )));
+                    }
+                    "batch" => body["commands"].as_array().is_some_and(|commands| {
+                        commands.len() <= 64
+                            && commands
+                                .iter()
+                                .all(|item| engine.command(item.to_string().as_bytes()))
+                    }),
+                    _ => engine.command(body.to_string().as_bytes()),
+                }
+            }
+        };
+        if !ok && !matches!(cmd, "throw" | "comet") {
+            self.stop(host)?;
+        }
+        Ok(json!(ok))
+    }
+
+    fn tick(&mut self, host: &Host) -> Result {
+        let (Some(engine), Some(last)) = (&mut self.engine, self.last_tick) else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32().min(0.1);
+        self.last_tick = Some(now);
+        let mut layout = Vec::new();
+        if !engine.tick(
+            dt,
+            self.width,
+            self.height,
+            self.scale,
+            self.top,
+            &mut layout,
+        ) {
+            self.stop(host)?;
+            return host.post(json!({"failed":true}));
+        }
+        self.frames += 1;
+        if self.sent != layout
+            && self
+                .last_push
+                .is_none_or(|t| (now - t).as_secs_f32() >= 1. / 30.)
+        {
+            // VisualEngine writes the complete JSON object. Keep it intact across the WebView boundary.
+            let raw = std::str::from_utf8(&layout)?;
+            unsafe {
+                host.web
+                    .PostWebMessageAsJson(&HSTRING::from(format!(r#"{{"layout":{raw}}}"#)))?;
+            }
+            self.sent = layout;
+            self.last_push = Some(now);
+        }
+        Ok(())
+    }
+}
+
+fn monitor_named(name: &str) -> Option<HMONITOR> {
+    unsafe extern "system" fn visit(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> windows_core::BOOL {
+        unsafe {
+            let (name, found) = &mut *(data.0 as *mut (&str, Option<HMONITOR>));
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+                let device = String::from_utf16_lossy(&info.szDevice);
+                let device = device.trim_end_matches(char::from(0));
+                let short = device.trim_start_matches(r"\\.\");
+                if name.eq_ignore_ascii_case(device)
+                    || name.eq_ignore_ascii_case(short)
+                    || short.strip_prefix("DISPLAY") == Some(*name)
+                    || name.eq_ignore_ascii_case("primary")
+                        && info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0
+                {
+                    *found = Some(monitor);
+                    return false.into();
+                }
+            }
+            true.into()
+        }
+    }
+    let mut data: (&str, Option<HMONITOR>) = (name.trim(), None);
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(visit), LPARAM((&raw mut data) as isize));
+    }
+    data.1
+}
+
+struct Panel {
+    dust: Dust,
+    host: Host,
+    base_size: (f32, f32),
+    screen: HMONITOR,
+    companion: Option<String>,
+    pending: Option<(HMONITOR, Instant)>,
+    at_rest: bool,
+    width: i32,
+    dpi: f32,
+    state: Value,
+    keys: bool,
+    previous: HWND,
+    interactive: bool,
+    smoke: bool,
+}
+
+impl Panel {
+    fn place(&mut self) -> Result {
+        unsafe {
+            if let Some(screen) = self.companion.as_deref().and_then(monitor_named) {
+                self.screen = screen;
+            }
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(self.screen, &mut info).ok()?;
+            let (mut dx, mut dy) = (96, 96);
+            GetDpiForMonitor(self.screen, MDT_EFFECTIVE_DPI, &mut dx, &mut dy)?;
+            let dpi = dx as f32 / 96.;
+            let area = info.rcWork;
+            let max_w = (area.right - area.left) as f32 / dpi;
+            let max_h = (area.bottom - area.top) as f32 / dpi;
+            let (mut w, mut h) = self.base_size;
+            let staged = self.companion.is_some();
+            let margin = if staged { 0. } else { 24. };
+            if staged {
+                (w, h) = (max_w, max_h);
+            } else if self.state["viewer"] == true {
+                w = 1280.;
+                h = 860.;
+            } else if self.state["open"] == true {
+                w = w.max(932.);
+                h = h.max(244. + (0.7 * max_h).min(max_h - 32.));
+            }
+            w = w
+                .max(self.state["minWidth"].as_f64().unwrap_or_default() as f32)
+                .min(max_w);
+            h = h
+                .max(self.state["minHeight"].as_f64().unwrap_or_default() as f32)
+                .min(max_h - margin);
+            let (width, height) = ((w * dpi).round() as i32, (h * dpi).round() as i32);
+            let x = (area.left + area.right - width) / 2;
+            let y = area.top + (margin * dpi).round() as i32;
+            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            SetWindowPos(
+                self.host.base,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                flags,
+            )?;
+            if self.host.input != self.host.base {
+                SetWindowPos(
+                    self.host.input,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    width,
+                    height,
+                    flags,
+                )?;
+            }
+            let control = &self.host.controller;
+            if let Ok(c) = control.cast::<ICoreWebView2Controller3>() {
+                c.SetShouldDetectMonitorScaleChanges(false)?;
+                c.SetRasterizationScale(dpi.into())?;
+            }
+            control.SetBounds(RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            })?;
+            control.NotifyParentWindowPositionChanged()?;
+            control.SetIsVisible(true)?;
+            self.width = width;
+            self.dpi = dpi;
+            self.dust.position(&self.host, width, dpi)?;
+        }
+        Ok(())
+    }
+
+    fn focus(&mut self, keys: bool) -> Result {
+        if self.keys == keys {
+            return Ok(());
+        }
+        self.keys = keys;
+        unsafe {
+            let h = self.host.input;
+            let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if keys {
+                let prev = GetForegroundWindow();
+                if prev != h && prev != self.host.base && !prev.is_invalid() {
+                    self.previous = prev;
+                    SetPropW(h, w!("RookPreviousWindow"), Some(HANDLE(prev.0)))?;
+                }
+                SetWindowLongPtrW(h, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as isize));
+                let _ = SetForegroundWindow(h);
+                self.host
+                    .controller
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)?;
+            } else {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+                if GetForegroundWindow() == h && IsWindow(Some(self.previous)).as_bool() {
+                    let _ = SetForegroundWindow(self.previous);
+                }
+                let _ = RemovePropW(h, w!("RookPreviousWindow"));
+            }
+        }
+        Ok(())
+    }
+
+    fn pointer(&mut self) {
+        unsafe {
+            let h = self.host.input;
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() || !ScreenToClient(h, &mut pt).as_bool() {
+                return;
+            }
+            let (x, y) = (pt.x as f64 / self.dpi as f64, pt.y as f64 / self.dpi as f64);
+            let hit = self.state["hits"].as_array().is_some_and(|hits| {
+                hits.iter().any(|r| {
+                    let Some([l, t, w, h]) = r.as_array().map(Vec::as_slice) else {
+                        return false;
+                    };
+                    let (Some(l), Some(t), Some(w), Some(h)) =
+                        (l.as_f64(), t.as_f64(), w.as_f64(), h.as_f64())
+                    else {
+                        return false;
+                    };
+                    x >= l && x < l + w && y >= t && y < t + h
+                })
+            });
+            let held = self.interactive
+                && [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                    .iter()
+                    .any(|key| GetAsyncKeyState(key.0 as i32) < 0);
+            let take = !self.smoke && (hit || held);
+            if take != self.interactive {
+                self.interactive = take;
+                let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                let flag = WS_EX_TRANSPARENT.0 as isize;
+                SetWindowLongPtrW(
+                    h,
+                    GWL_EXSTYLE,
+                    if take { style & !flag } else { style | flag },
+                );
+                if !take && let Some(c) = &self.host.composition {
+                    let _ = c.SendMouseInput(
+                        COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE,
+                        COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(0),
+                        0,
+                        POINT::default(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn follow(&mut self) -> Result {
+        if self.companion.is_some() {
+            return Ok(());
+        }
+        unsafe {
+            let front = GetForegroundWindow();
+            if front.is_invalid() || front == self.host.input || front == self.host.base {
+                self.pending = None;
+                return Ok(());
+            }
+            let target = MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST);
+            if self.screen == target {
+                self.pending = None;
+            } else if let Some((screen, since)) = self.pending
+                && screen == target
+            {
+                let settle = if self.at_rest { 2.5 } else { 0.6 };
+                if since.elapsed().as_secs_f64() >= settle {
+                    self.screen = target;
+                    self.pending = None;
+                    self.place()?;
+                }
+            } else {
+                self.pending = Some((target, Instant::now()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn stdin(smoke: bool) -> mpsc::Receiver<Value> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in io::stdin().lines().map_while(std::result::Result::ok) {
+            if let Ok(value @ Value::Object(_)) = serde_json::from_str(&line)
+                && tx.send(value).is_err()
+            {
+                break;
+            }
+        }
+        if !smoke {
+            let _ = tx.send(json!({"quit":true}));
+        }
+    });
+    rx
+}
+
+fn smoke_report(panel: &Panel, loaded: bool) -> Result {
+    let (tx, rx) = mpsc::channel();
+    let callback = ExecuteScriptCompletedHandler::create(Box::new(move |hr, value| {
+        let _ = tx.send(hr.map(|_| value));
+        Ok(())
+    }));
+    unsafe {
+        panel
+            .host
+            .web
+            .ExecuteScript(w!("window.rookPresenceHost?.info() ?? {}"), &callback)?;
+        let mut host: Value = serde_json::from_str(&wait_with_pump(rx)??)?;
+        if host.is_object() {
+            host["frames"] = json!(panel.dust.frames);
+        }
+        emit(
+            json!({"type":"smoke","loaded":loaded,"active":GetForegroundWindow()==panel.host.input,
+            "ignoresMouseEvents":!panel.interactive,"isOpaque":false,"host":host,
+            "stacked":panel.host.composition.is_none()}),
+        );
+    }
+    Ok(())
+}
+
+pub fn run(args: &[String]) -> Result {
+    let url = option(args, "--url").unwrap_or("http://127.0.0.1:47326/presence");
+    let smoke = option(args, "--smoke-seconds")
+        .map(str::parse::<f64>)
+        .transpose()?
+        .map(Duration::try_from_secs_f64)
+        .transpose()?;
+    let width = option(args, "--width").unwrap_or("220").parse::<f32>()?;
+    let height = option(args, "--height").unwrap_or("220").parse::<f32>()?;
+    if !(1.0..=10000.).contains(&width) || !(1.0..=10000.).contains(&height) {
+        return Err("Invalid panel size.".into());
+    }
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        let env = environment()?;
+        let host = Host::new(&env)?;
+        let (tx, rx) = mpsc::channel();
+        let mut panel = Panel {
+            dust: Dust::default(),
+            host,
+            base_size: (width, height),
+            companion: None,
+            screen: MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY),
+            pending: None,
+            at_rest: true,
+            width: 0,
+            dpi: 1.,
+            state: Value::Null,
+            keys: false,
+            previous: HWND::default(),
+            interactive: false,
+            smoke: smoke.is_some(),
+        };
+        panel.place()?;
+        native::install(&panel.host.web, &env, url, tx)?;
+        let key_tx = args
+            .iter()
+            .any(|s| s == "--enable-keys")
+            .then(|| hook::start(option(args, "--talk-keys")));
+        let input = stdin(panel.smoke);
+        let mut backlog = Vec::new();
+        let mut loaded = false;
+        let listener = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        let hwnd = panel.host.input;
+        if SetTimer(Some(hwnd), 1, 16, None) == 0 || SetTimer(Some(hwnd), 2, 1000, None) == 0 {
+            return Err(windows_core::Error::from_thread().into());
+        }
+        let start = Instant::now();
+        let mut msg = MSG::default();
+        'pump: loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => return Err(windows_core::Error::from_thread().into()),
+                0 => break,
+                _ => (),
+            }
+            if msg.hwnd == hwnd
+                && panel.host.composition.is_some()
+                && ((WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message)
+                    || msg.message == COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE.0 as u32)
+            {
+                panel.host.mouse(&msg)?;
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if msg.hwnd != hwnd || msg.message != WM_TIMER {
+                continue;
+            }
+            if msg.wParam.0 == 2 || FOLLOW.replace(false) || panel.pending.is_some() {
+                panel.follow()?;
+            }
+            if RESIZE.replace(false) {
+                panel.screen = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                panel.place()?;
+            }
+            for event in rx.try_iter() {
+                match event {
+                    Message::Loaded(ok) => {
+                        loaded = ok;
+                        if ok {
+                            emit(
+                                json!({"type":"ready","url":url,"active":GetForegroundWindow()==hwnd,
+                                "ignoresMouseEvents":!panel.interactive,"isOpaque":false}),
+                            );
+                        } else {
+                            return Err("The presence page failed to load.".into());
+                        }
+                    }
+                    Message::Panel(state) => {
+                        let resize = ["open", "viewer", "minWidth", "minHeight"]
+                            .iter()
+                            .any(|&k| state[k] != panel.state[k]);
+                        panel.focus(state["keys"].as_bool().unwrap_or(state["open"] == true))?;
+                        let reposition = state["stage"] != panel.state["stage"];
+                        panel.dust.stage = state["stage"].as_array().and_then(|values| {
+                            let [x, y, scale] = values.as_slice() else {
+                                return None;
+                            };
+                            Some((
+                                x.as_f64()?.clamp(-10000., 10000.) as f32,
+                                y.as_f64()?.clamp(-10000., 10000.) as f32,
+                                scale.as_f64()?.clamp(0.1, 4.) as f32,
+                            ))
+                        });
+                        panel.state = state;
+                        if resize {
+                            panel.place()?;
+                        } else if reposition {
+                            panel.dust.position(&panel.host, panel.width, panel.dpi)?;
+                        }
+                    }
+                    Message::Url(url) => native::open(&url),
+                    Message::Copy(text) => {
+                        if let Err(e) = native::copy(hwnd, &text) {
+                            eprintln!("Clipboard error. {e}");
+                        }
+                    }
+                    Message::Emit(row) => emit(row),
+                    Message::Engine(id, body) => {
+                        let result =
+                            panel
+                                .dust
+                                .command(&panel.host, &body, panel.width, panel.dpi)?;
+                        panel.host.post(json!({"id":id,"result":result}))?;
+                    }
+                }
+            }
+            for body in input.try_iter() {
+                if body["quit"] == true {
+                    break 'pump;
+                }
+                let kind = body["event"].as_str().unwrap_or("state");
+                if kind == "talk_keys" {
+                    if let Some(tx) = &key_tx {
+                        let _ = tx.send(hook::Event::Arm(body["keys"].clone()));
+                    }
+                    continue;
+                }
+                let overlay = body.get("overlay").unwrap_or(&body);
+                if let Some(screen) = overlay.get("companion_screen") {
+                    panel.companion = screen
+                        .as_str()
+                        .filter(|s| !s.is_empty() && *s != "off")
+                        .map(str::to_owned);
+                    panel.pending = None;
+                    panel.follow()?;
+                    panel.place()?;
+                }
+                if kind == "overlay"
+                    && let Some(state) = body["overlay"]["state"].as_str()
+                {
+                    panel.at_rest = matches!(state, "ready" | "hidden" | "result" | "error")
+                        || state == "thinking" && body["overlay"]["quiet"] == true;
+                }
+                backlog.push(json!({"event":kind,"body":body}));
+            }
+            if loaded {
+                for value in backlog.drain(..) {
+                    panel.host.post(value)?;
+                }
+            }
+            panel.pointer();
+            if msg.wParam.0 == 1 {
+                panel.dust.tick(&panel.host)?;
+            }
+            if smoke.is_some_and(|limit| start.elapsed() >= limit) {
+                smoke_report(&panel, loaded)?;
+                break;
+            }
+        }
+        panel.focus(false)?;
+        if !listener.is_invalid() {
+            let _ = UnhookWinEvent(listener);
+        }
+    }
+    Ok(())
+}

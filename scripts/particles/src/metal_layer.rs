@@ -145,14 +145,10 @@ unsafe extern "C" fn rook_metal_free(state: *mut Metal) {
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(state) })));
 }
 
-use crate::engine::{EngineHandle, input};
+use crate::engine::input;
 use std::{panic::catch_unwind, ptr};
 
-struct MetalEngine {
-    handle: EngineHandle,
-    surface: Surface<'static>,
-    failed: Arc<AtomicBool>,
-}
+use super::surface_engine::SurfaceEngine as MetalEngine;
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rook_metal_engine_new(
@@ -164,27 +160,9 @@ unsafe extern "C" fn rook_metal_engine_new(
         if layer.is_null() {
             return None;
         }
-        let gpu = instance();
-        let surface =
-            unsafe { gpu.create_surface_unsafe(SurfaceTargetUnsafe::CoreAnimationLayer(layer)) }
-                .ok()?;
-        let handle = EngineHandle::new(&gpu, Some(&surface), unsafe { input(data, len) }?)?;
-        let failed = Arc::new(AtomicBool::new(false));
-        let lost = failed.clone();
-        handle
-            .gpu
-            .device
-            .set_device_lost_callback(move |_, _| lost.store(true, Ordering::Release));
-        let error = failed.clone();
-        handle
-            .gpu
-            .device
-            .on_uncaptured_error(Arc::new(move |_| error.store(true, Ordering::Release)));
-        Some(Box::into_raw(Box::new(MetalEngine {
-            handle,
-            surface,
-            failed,
-        })))
+        let target = SurfaceTargetUnsafe::CoreAnimationLayer(layer);
+        let engine = unsafe { MetalEngine::new(target, input(data, len)?) }?;
+        Some(Box::into_raw(Box::new(engine)))
     })
     .ok()
     .flatten()
@@ -221,43 +199,7 @@ unsafe extern "C" fn rook_metal_engine_tick(
         let Some(s) = (unsafe { state.as_mut() }) else {
             return false;
         };
-        if s.failed.load(Ordering::Acquire)
-            || !(1..=8192).contains(&width)
-            || !(1..=8192).contains(&height)
-        {
-            return false;
-        }
-        let g = &mut s.handle.gpu;
-        let Some(cfg) = g.config.as_mut() else {
-            return false;
-        };
-        if (cfg.width, cfg.height) != (width, height) {
-            cfg.width = width;
-            cfg.height = height;
-            s.surface.configure(&g.device, cfg);
-        }
-        let texture = match s.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => Some(t),
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => None,
-            CurrentSurfaceTexture::Outdated => {
-                s.surface.configure(&g.device, cfg);
-                None
-            }
-            _ => return false,
-        };
-        if let Some(texture) = texture {
-            let view = texture.texture.create_view(&Default::default());
-            if !s
-                .handle
-                .tick(dt, Some(&view), scale, width as f32 * 0.5, top)
-            {
-                return false;
-            }
-            s.handle.gpu.queue.present(texture);
-        } else if !s.handle.tick(dt, None, scale, width as f32 * 0.5, top) {
-            return false;
-        }
-        !s.failed.load(Ordering::Acquire) && unsafe { s.handle.write_layout(layout, cap, len) }
+        s.tick(dt, width, height, scale, top) && unsafe { s.handle.write_layout(layout, cap, len) }
     }))
     .unwrap_or(false)
 }

@@ -231,7 +231,7 @@ def text_of(selector):
     return f"(document.querySelector({json.dumps(selector)})?.textContent ?? '')"
 
 
-def _serve_real(scratch):
+def _serve_real(scratch, local_token=None):
     """Start desktop/server.py with a fake session that matches phone/standin.py."""
     import asyncio
     import threading
@@ -381,7 +381,7 @@ def _serve_real(scratch):
     store = server_mod.DeviceStore(Path(scratch) / "devices.db").open()
     store.create_code(code=standin.CODE)
     srv = server_mod.Server(session, store, port=0, static_dir=Path(__file__).resolve().parent, secure_cookies=False,
-                            pair_on_loopback=True)
+                            pair_on_loopback=True, local_token=local_token)
     loop = asyncio.new_event_loop()
     ready = threading.Event()
 
@@ -400,6 +400,8 @@ def _serve_real(scratch):
 
     def hook(body):
         do = body.get("do")
+        if do == "register_media":
+            return srv.register_media(body["path"])
         if do == "set":
             for key in ("answer_delay", "refuse_streams", "drop_next_reply"):
                 if key in body:
@@ -601,10 +603,178 @@ def check(scratch, use_server=False):
         # No sideways scroll at 360 px.
         phone.page.call("Emulation.setDeviceMetricsOverride", width=360, height=740, deviceScaleFactor=3, mobile=True)
         assert phone.js("document.documentElement.scrollWidth <= 360"), "The page scrolls sideways at 360 px."
+        check_presence(phone, scratch)
     finally:
         phone.close()
         shutdown()
     print("Phone app against desktop/server.py: all checks passed." if use_server else "Phone app: all checks passed.")
+
+
+def check_presence(phone, scratch):
+    """The desktop page reads through the loopback token. Only its native bridge takes decisions."""
+    token = "test-local-presence"
+    base, hook, shutdown = _serve_real(Path(scratch) / "presence", token)
+    try:
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=740, height=680, deviceScaleFactor=1, mobile=False)
+        phone.page.call("Network.enable")
+        phone.page.call("Network.setExtraHTTPHeaders", headers={"X-Rook-Presence-Token": token})
+        phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="""
+          window.events = []; window.commands = []; window.errors = [];
+          addEventListener("error", e => errors.push(e.message));
+          addEventListener("securitypolicyviolation", e => errors.push(e.violatedDirective));
+          window.webkit = {messageHandlers: {
+            rookPanel: {postMessage: m => events.push(m)},
+            rookMetalEngine: {postMessage: async m => { commands.push(m); return true; }}
+          }};
+        """)
+        phone.page.call("Page.navigate", url=base + "presence")
+        phone.wait("window.rookPresenceHost?.info().connected && rookPresenceHost.info().metalV2")
+        phone.js("""
+          window.el = id => document.getElementById(id);
+          window.overlay = overlay => rookPresenceHost.apply("overlay", {overlay});
+          window.panel = () => events.findLast(e => e.action === "panel_state");
+          window.hit = id => {
+            const {left, top, width, height} = el(id).getBoundingClientRect();
+            return panel().hits.some(box => box.every((v, i) => v === Math.round([left, top, width, height][i])));
+          };
+          window.clickLoop = (type, shiftKey) => el("swarm-hit").dispatchEvent(new MouseEvent(type, {shiftKey}));
+          overlay({state:"permission", card:"A.001", tool:"Bash", who:"Claude", details:"echo <b>hello</b>", count:2});
+        """)
+        assert phone.js("hit('permission') && !panel().keys && !el('permission').hidden")
+        assert phone.js(text_of("#permission-title")) == "Claude · Bash"
+        assert phone.js(text_of("#permission-body")) == "echo <b>hello</b>"
+        assert phone.js(text_of("#permission-count")) == "Card 1 of 2"
+        phone.js("overlay({count:1}); el('permission').querySelector('.allow').click()")
+        assert phone.js("el('permission-count').hidden")
+        phone.js("""
+          overlay({state:"permission", card:"stale", details:"Wait"});
+          window.oldAllow = el("permission").querySelector(".allow");
+          overlay({state:"permission", card:"B", tool:"AskUserQuestion", details:JSON.stringify({
+            questions:[{question:"Which?", options:[{label:"Blue"}]}]})});
+          oldAllow.click();
+        """)
+        assert phone.js("panel().keys && el('permission').querySelector('.allow').disabled")
+        phone.js("""
+          el("permission-body").querySelector("button").click();
+          overlay({count:3});
+          el("permission").querySelector(".allow").click();
+          overlay({state:"permission", card:"C", questions:[{question:"Why?"}]});
+          el("permission").querySelector("footer button").click();
+          overlay({state:"listening"});
+        """)
+        assert phone.js("events.filter(e => e.action === 'permission')") == [
+            {"action": "permission", "allow": True, "card": "A.001", "answers": {}},
+            {"action": "permission", "allow": True, "card": "B", "answers": {"Which?": "Blue"}},
+            {"action": "permission", "allow": False, "card": "C", "answers": {}}]
+        assert phone.js("el('permission').hidden && !panel().keys && panel().hits.length === 1")
+        phone.js("overlay({state:'permission', card:'D', details:'Long request. '.repeat(500)})")
+        assert phone.js("hit('permission') && el('permission-body').scrollHeight > el('permission-body').clientHeight")
+        phone.js("overlay({state:'thinking'})")
+        assert phone.js("el('permission').hidden && panel().hits.length === 1")
+
+        phone.js("overlay({state:'ready', guide:{text:'x'.repeat(80), code:'123456789012345', seconds:600}})")
+        assert phone.js("[el('guide-text').textContent.length, el('guide-code').textContent, el('guide').hidden]") == [
+            75, "123456789012", False]
+        phone.js("overlay({dark:true})")
+        assert phone.js("el('guide').hidden")
+        phone.js("overlay({dark:false, state:'hidden'})")
+        assert phone.js("el('guide').hidden")
+        phone.js("overlay({state:'ready', guide:{text:'Hold Right Alt', until:'listening'}})")
+        assert phone.js("!el('guide').hidden && el('guide').offsetTop < 200")
+        phone.js("overlay({state:'listening'})")
+        assert phone.js(text_of("#guide-text")) == "Let go, or tap again, when you're done"
+        assert phone.js("el('guide').offsetTop > 220")
+        phone.js("overlay({state:'thinking'})")
+        assert phone.js("el('guide').hidden")
+        phone.js("overlay({guide:{code:'482 913', seconds:0.15}})")
+        assert phone.js("!el('guide').hidden")
+        phone.wait("el('guide').hidden")
+        phone.js("overlay({guide:{text:'Hold'}}); overlay({guide:null})")
+        assert phone.js("el('guide').hidden")
+
+        phone.js("""
+          overlay({state:"ready", answers:["First","Last"], debug_replay:true, light_dust:"umber"});
+          clickLoop("contextmenu", false); clickLoop("contextmenu", true);
+          overlay({replay_armed:true}); clickLoop("click", true); clickLoop("click", false);
+        """)
+        assert phone.js("!rookPresenceHost.info().panelOpen && el('swarm-hit').classList.contains('replay')")
+        assert phone.js("el('dust').dataset.lightDust") == "umber"
+        phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "light"}])
+        assert phone.js("getComputedStyle(el('dust')).filter.includes('sepia')")
+        phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark"}])
+        assert phone.js("getComputedStyle(el('dust')).filter") == "none"
+        phone.js("""
+          overlay({toggle_answer:true}); el("answer-prev").click(); overlay({toggle_answer:true});
+          overlay({debug_replay:false}); clickLoop("click", false); el("answer-close").click();
+          overlay({state:"speaking"}); clickLoop("contextmenu", true);
+        """)
+        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=370, y=110)
+        phone.wait("!el('stop').hidden && hit('stop')")
+        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=480, y=110)
+        for kind in ("mousePressed", "mouseReleased"):
+            phone.page.call("Input.dispatchMouseEvent", type=kind, x=480, y=110, button="left", clickCount=1)
+        assert phone.js("events.filter(e => !['panel_state','permission'].includes(e.action))") == [
+            {"action": "debug_replay", "shift": True}, {"action": "loop_click", "shift": True},
+            {"action": "loop_click", "shift": False}, {"action": "answer_closed", "answer": "First", "newest": False},
+            {"action": "answer_closed", "answer": "Last", "newest": True}, {"action": "interrupt"}]
+
+        # A send reopens the Orrery. A stale open layout cannot launch a throw until Rust reports a fresh one.
+        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=10, y=10)
+        phone.wait("!panel().open")
+        phone.js("""
+          let now = performance.now(); performance.now = () => now;
+          overlay({state:"ready", flights_view:"always", flights:[{id:"f", name:"Build", state:"working"}]});
+          window.layout = () => RookPresence._onMetalLayout({form:"loop", open:1, closing:false, offset_y:0,
+            planets:[{id:"f", index:0, x:100, y:40, radius:12, label_left:60, label_right:140,
+                      label_top:70, label_alpha:1}]});
+          layout();
+        """)
+        assert phone.js("el('flights').textContent === 'Build' && panel().hits.length === 2")
+        phone.js("""
+          now += 2000; overlay({state:"thinking"}); overlay({send:[{id:"s", name:"Build", flight:"f"}]});
+          now += 1000; overlay({planet_colors:true});
+        """)
+        assert phone.js("commands.filter(c => c.cmd === 'orrery').map(c => c.open).slice(-3)") == [True, False, True]
+        assert not phone.js("commands.some(c => c.cmd === 'throw')")
+        phone.js("layout(); layout()")
+        assert phone.js("commands.filter(c => c.cmd === 'throw')") == [{"cmd": "throw", "index": 0}]
+        phone.js("""
+          window.chrome.webview = {postMessage:m => events.push(m)};
+          delete window.webkit.messageHandlers.rookPanel;
+          overlay({state:"speaking", guide:{text:"Type this code", code:"482 913"}});
+          rookPresenceHost.apply("caption", {caption:"Use this code on your phone.", seconds:2});
+        """)
+        assert phone.js("el('guide').offsetTop > el('caption').getBoundingClientRect().bottom")
+        assert phone.js("panel().minHeight >= el('guide').getBoundingClientRect().bottom")
+        phone.js("overlay({state:'permission', card:'webview2'}); el('permission').querySelector('footer button').click()")
+        assert phone.js("events.at(-1)") == {"action": "permission", "allow": False, "card": "webview2", "answers": {}}
+        phone.page.call("Network.setExtraHTTPHeaders", headers={})
+        image = Path(scratch).resolve() / "preview.gif"
+        image.write_bytes(base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="))
+        key, kind = hook({"do": "register_media", "path": image})
+        phone.js(f"overlay({{state:'ready', show:{{media_id:'{key}', kind:'{kind}', title:'<b>Test</b>'}}}})")
+        phone.wait("events.some(e => e.action === 'shown' && e.width === 1 && e.kind === 'animation')")
+        assert phone.js("hit('viewer') && panel().keys && el('viewer-title').textContent === '<b>Test</b>'")
+        phone.js("el('viewer-open').click(); el('viewer-content').firstChild.click()")
+        assert phone.js("events.filter(e => ['open_media','closed'].includes(e.action))") == [
+            {"action": "open_media", "media_id": key}, {"action": "closed", "media_id": key, "why": "click"}]
+        phone.js("overlay({show:{path:'x',url:'https://example.org/x'}})")
+        assert phone.js("events.at(-1).action === 'show_error' && el('viewer').hidden")
+        phone.js("overlay({render:{id:'d',stage:true,diagram:{graph:'browser > server*'}}})")
+        phone.wait("events.some(e => e.action === 'rendered' && e.id === 'd' && e.ok)")
+        assert not phone.js("commands.some(c => c.cmd === 'diagram')")
+        phone.js("overlay({render:{step:2}}); overlay({render:{reveal:'d'}})")
+        phone.wait("commands.some(c => c.cmd === 'step' && c.index === 2)")
+        phone.js("""RookPresence._onMetalLayout({form:'render', open:0, offset_y:0, planets:[],
+          labels:commands.find(c => c.cmd === 'diagram').plan.labels.map((l,i) => ({...l,lit:i===1}))})""")
+        assert phone.js("el('diagram-labels').querySelector('.lit').textContent") == "server"
+        phone.js("overlay({render:{clear:true}, companion_screen:'DISPLAY2'})")
+        phone.wait("!el('diagram-labels').childElementCount && panel().stage?.[0] < -150 && hit('swarm-hit')")
+        phone.js("overlay({companion_screen:null})")
+        assert phone.js("!panel().stage && hit('swarm-hit')")
+        assert not phone.js("errors"), phone.js("errors")
+    finally:
+        shutdown()
 
 
 def outbox(phone, base, items):

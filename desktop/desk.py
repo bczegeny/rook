@@ -1,4 +1,4 @@
-"""Platform seam for Rook's desk services: Linux (Omarchy/Hyprland/PipeWire/systemd) and macOS.
+"""Platform seam for Rook's desk services: Linux, macOS and Windows.
 
 Chosen once at import. On Linux, every function matches Rook's existing behaviour. On macOS,
 milestone 1 provides paths, a sleep-counting monotonic clock, audio output (afplay on a
@@ -12,6 +12,10 @@ from pathlib import Path
 import sys
 import threading
 
+IS_WINDOWS = sys.platform == "win32"
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 NOT_YET = "Not on this system yet."
@@ -69,11 +73,11 @@ CALL_ROLES = frozenset({"communication", "phone"})
 NON_CALL_ROLES = frozenset({"production", "music", "video", "game", "event", "notification"})
 CALL_BROWSERS = frozenset({
     "chromium", "chrome", "google-chrome", "brave", "vivaldi", "edge", "microsoft-edge", "opera",
-    "firefox", "zen", "librewolf", "floorp", "waterfox", "helium",
+    "firefox", "zen", "librewolf", "floorp", "waterfox", "helium", "msedge",
 })
 CALL_APPS = frozenset({
     "discord", "vesktop", "webcord", "armcord", "legcord", "dorion", "equibop",
-    "zoom", "slack", "teams", "teams-for-linux",
+    "zoom", "slack", "teams", "ms-teams", "teams-for-linux",
     "telegram", "telegram-desktop", "signal", "signal-desktop",
     "element", "element-desktop", "mumble",
     "teamspeak", "ts3client_linux_amd64", "ts5client",
@@ -105,7 +109,7 @@ def _stream_tokens(props):
     raw_bin = str(props.get("application.process.binary") or "").strip()
     bin_base = os.path.basename(raw_bin).lower() if raw_bin else ""
     tokens = set()
-    for val in (raw_app, bin_base):
+    for val in (raw_app.removesuffix(".exe"), bin_base.removesuffix(".exe")):
         if val:
             tokens.add(val)
             first = val.split()[0]
@@ -1107,7 +1111,142 @@ def _mac_session(keys):
     return values
 
 
-class _Mac(_Linux):
+def uses_helper():
+    return IS_MAC or IS_WINDOWS
+
+
+def helper_exe():
+    if path := os.environ.get("ROOK_HELPER") or os.environ.get("ROOK_MAC_HELPER"):
+        return path
+    if IS_MAC:
+        return str(mac_app() / "Contents/MacOS/RookHelper")
+    native = data_dir() / "rook/native/rook-helper.exe"
+    installed = data_dir() / "rook/rook-helper.exe"
+    return str(installed if not native.is_file() and installed.is_file() else native)
+
+
+class _HelperDesktop(_Linux):
+    def _helper_command(self, *args):
+        return [helper_exe(), *args]
+
+    async def capture_focused(self, max_width, timeout):
+        """Return the focused window's name and JPEG, or None. Reap the helper on timeout or cancellation."""
+        import asyncio
+        import base64
+        import contextlib
+        import json
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self._helper_command("--capture-focused", "--max-width", str(int(max_width))),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, **subprocess_kwargs())
+        except OSError:
+            return None
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        except BaseException as exc:  # A hung helper, or a caller that stopped waiting, never leaves it running.
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+            if isinstance(exc, TimeoutError):
+                return None
+            raise
+        try:
+            item = json.loads(out.decode().strip().splitlines()[-1])
+            jpeg = base64.b64decode(item["jpeg"], validate=True)
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            return None
+        app, title = item.get("app"), item.get("title")
+        named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
+        return (named, jpeg) if proc.returncode == 0 and jpeg else None
+
+    @staticmethod
+    def scale_pcm(data, volume):
+        if volume == 1.0 or not data:
+            return data
+        from array import array
+        arr = array("h")
+        arr.frombytes(data)
+        for idx in range(len(arr)):
+            val = int(round(arr[idx] * volume))
+            arr[idx] = -32768 if val < -32768 else (32767 if val > 32767 else val)
+        return arr.tobytes()
+
+    @staticmethod
+    def _play_queued(sink, backend, sample_rate, generate, text, stop, voiced, on_start, on_length, played, levels):
+        import queue
+        error = None
+        chunks, made, finished, halt = queue.Queue(), [0, 0, 0], threading.Event(), threading.Event()
+        done_playing = threading.Event()
+
+        def stop_player():
+            while not done_playing.is_set():
+                if stop.wait(0.01):
+                    sink.abort()
+                    chunks.put(None)
+                    return
+
+        stopper = threading.Thread(target=stop_player, daemon=True)
+        stopper.start()
+
+        def produce():
+            try:
+                for audio in generate(text, stop):
+                    if stop.is_set() or halt.is_set():
+                        return
+                    voiced(made, audio)
+                    chunks.put(audio)
+                finished.set()
+            except Exception as exc:
+                chunks.put(exc)
+            finally:
+                chunks.put(None)
+
+        producer = threading.Thread(target=produce, daemon=True)
+        producer.start()
+        told = False
+        try:
+            while (audio := chunks.get()) is not None:
+                if isinstance(audio, Exception):
+                    raise audio
+                if stop.is_set():
+                    break
+                if not played[0]:
+                    on_start()
+                if levels is not None:
+                    levels.push(audio)
+                sink.write(audio, stop)
+                if stop.is_set():
+                    break
+                voiced(played, audio)
+                if finished.is_set() and not told:
+                    told = True
+                    on_length(round(made[2] / sample_rate, 2))
+            if finished.is_set() and not told and not stop.is_set():
+                told = True
+                on_length(round(made[2] / sample_rate, 2))
+            if not stop.is_set():
+                sink.drain(stop)
+            if levels is not None:
+                levels.finish()
+        except Exception as exc:
+            if not stop.is_set():
+                error = f"{backend} could not play the reply: {exc}"
+        finally:
+            halt.set()
+            done_playing.set()
+            stopper.join()
+            if stop.is_set() or error:
+                sink.abort()
+            sink.close()
+            if levels is not None:
+                levels.close()
+            producer.join()  # The next item shares the same voice model.
+        return error
+
+
+class _Mac(_HelperDesktop):
     supports_overlay = False
     supports_capture = False
     supports_hyprland = False
@@ -1464,42 +1603,6 @@ class _Mac(_Linux):
         state = self.helper_access()
         return None if state is None else state.get("microphone") == "allowed"
 
-    async def capture_focused(self, max_width, timeout):
-        """(name, jpeg) for the front window of the front app, at most max_width pixels wide, or None. Rook.app's helper
-        captures that window only, never a screen region, and needs Screen Recording. A helper still running after
-        timeout seconds, or whose caller stops waiting, is killed and reaped."""
-        import asyncio
-        import base64
-        import contextlib
-        import json
-        helper = os.environ.get("ROOK_MAC_HELPER")
-        if not helper:
-            return None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                helper, "--capture-focused", "--max-width", str(int(max_width)), stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        except OSError:
-            return None
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-        except BaseException as exc:  # A hung helper, or a caller that stopped waiting, never leaves it running.
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
-            if isinstance(exc, TimeoutError):
-                return None
-            raise
-        try:
-            item = json.loads(out.decode().strip().splitlines()[-1])
-            jpeg = base64.b64decode(item["jpeg"], validate=True)
-        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
-            return None
-        app, title = item.get("app"), item.get("title")
-        named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
-        return (named, jpeg) if proc.returncode == 0 and jpeg else None
-
     def audio_device(self, direction="input", timeout=10.0):
         """The default input (or output) device, from system_profiler: virtual for a CoreAudio virtual device such as
         a loopback driver, real for built-in, USB, Bluetooth and other hardware, unknown for an aggregate."""
@@ -1640,23 +1743,10 @@ class _Mac(_Linux):
 
     def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
         import ctypes
-        import queue
-        import threading
         import time
         import wave
         # Stream 16-bit mono PCM through native CoreAudio AudioQueue (no PortAudio), or a null/file sink when ROOK_AUDIO_OUT is set.
         sink_spec = (os.environ.get("ROOK_AUDIO_OUT") or "").strip()
-
-        def scale_pcm(data):
-            if volume == 1.0 or not data:
-                return data
-            from array import array
-            arr = array("h")
-            arr.frombytes(data)
-            for idx in range(len(arr)):
-                val = int(round(arr[idx] * volume))
-                arr[idx] = -32768 if val < -32768 else (32767 if val > 32767 else val)
-            return arr.tobytes()
 
         class _FileSink:
             def __init__(self):
@@ -1679,7 +1769,7 @@ class _Mac(_Linux):
             def write(self, data, _stop):
                 if self._closed or not data:
                     return
-                scaled = scale_pcm(data)
+                scaled = _HelperDesktop.scale_pcm(data, volume)
                 if self._wav is not None:
                     self._wav.writeframes(scaled)
                 elif self._raw is not None:
@@ -1891,72 +1981,12 @@ class _Mac(_Linux):
                             self._at.AudioQueueStop(q, 1 if (stop.is_set() or self._aborted) else 0)
                         self._at.AudioQueueDispose(q, 1)
 
-        error = None
         try:
             sink = _FileSink() if sink_spec else _AudioQueueSink()
         except Exception as exc:
             return None if stop.is_set() else f"CoreAudio could not play the reply: {exc}"
-        chunks, made, finished, halt = queue.Queue(), [0, 0, 0], threading.Event(), threading.Event()
-        done_playing = threading.Event()
-
-        def stop_player():
-            while not done_playing.is_set():
-                if stop.wait(0.05):
-                    sink.abort()
-                    return
-
-        stopper = threading.Thread(target=stop_player, daemon=True)
-        stopper.start()
-
-        def produce():
-            try:
-                for audio in generate(text, stop):
-                    if stop.is_set() or halt.is_set():
-                        return
-                    voiced(made, audio)
-                    chunks.put(audio)
-                finished.set()
-            except Exception as exc:
-                chunks.put(exc)
-            finally:
-                chunks.put(None)
-
-        producer = threading.Thread(target=produce, daemon=True)
-        producer.start()
-        told = False
-        try:
-            while (audio := chunks.get()) is not None:
-                if isinstance(audio, Exception):
-                    raise audio
-                if stop.is_set():
-                    break
-                if not played[0]:
-                    on_start()
-                if levels is not None:
-                    levels.push(audio)
-                sink.write(audio, stop)
-                voiced(played, audio)
-                if finished.is_set() and not told:
-                    told = True
-                    on_length(round(made[2] / sample_rate, 2))
-            if finished.is_set() and not told and not stop.is_set():
-                told = True
-                on_length(round(made[2] / sample_rate, 2))
-            if not stop.is_set():
-                sink.drain(stop)
-            if levels is not None:
-                levels.finish()
-        except Exception as exc:
-            if not stop.is_set():
-                error = f"CoreAudio could not play the reply: {exc}"
-        finally:
-            done_playing.set()
-            sink.close()
-            if levels is not None:
-                levels.close()
-            halt.set()
-            producer.join()
-        return error
+        return self._play_queued(sink, "CoreAudio", sample_rate, generate, text, stop, voiced, on_start,
+                                 on_length, played, levels)
 
     def copy_clipboard(self, text):
         import subprocess
@@ -2003,13 +2033,557 @@ class _Mac(_Linux):
         sys.exit(code)
 
 
-PLATFORM = _Mac() if IS_MAC else _Linux()
+class _Windows(_HelperDesktop):
+    supports_overlay = supports_capture = supports_hyprland = False
+
+    def runtime_dir(self):
+        return self.cache_dir() / "rook/run"
+
+    def python_exe(self):
+        return sys.executable
+
+    python3_exe = python_exe
+
+    def find_tool(self, name):
+        import shutil
+        return shutil.which(name) if Path(name).suffix else shutil.which(f"{name}.exe") or shutil.which(name)
+
+    def ffmpeg_exe(self):
+        return self.find_tool("ffmpeg") or "ffmpeg.exe"
+
+    def tailscale_exe(self):
+        installed = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale/tailscale.exe"
+        return str(installed) if installed.is_file() else self.find_tool("tailscale") or "tailscale.exe"
+
+    def uptime_seconds(self):
+        import ctypes
+        tick = ctypes.windll.kernel32.GetTickCount64
+        tick.restype = ctypes.c_uint64
+        return tick() / 1000.0
+
+    def process_cwd(self, pid, fallback=None):
+        return fallback or os.getcwd()
+
+    def desktop_capabilities(self, timeout=1.0):
+        return {"hyprland": False, "overlay": False, "capture": Path(helper_exe()).is_file(), "grim": False}
+
+    def find_session(self):
+        return []
+
+    sound_settings = "Windows Settings > System > Sound"
+    _player_pass = threading.local()
+
+    def has_keys(self):
+        return Path(helper_exe()).is_file()
+
+    def has_media(self):
+        return os.environ.get("ROOK_DISABLE_MEDIA") != "1" and Path(helper_exe()).is_file()
+
+    def stage_command(self):
+        return None
+
+    def seconds_since_key(self):
+        import ctypes as c
+        info = (c.c_uint32 * 2)(8, 0)  # LASTINPUTINFO has a size and a 32-bit tick count.
+        if c.windll.user32.GetLastInputInfo(info):
+            return ((round(self.uptime_seconds() * 1000) - info[1]) & 0xffffffff) / 1000
+        return None
+
+    def screen_locked(self):
+        import ctypes as c
+        user = c.WinDLL("user32", use_last_error=True)
+        user.OpenInputDesktop.restype = c.c_void_p
+        desktop = c.c_void_p(user.OpenInputDesktop(0, False, 0x0100))  # DESKTOP_SWITCHDESKTOP
+        if not desktop:
+            return True if c.get_last_error() == 5 else None
+        try:
+            return not user.SwitchDesktop(desktop)
+        finally:
+            user.CloseDesktop(desktop)
+
+    def hyprland_json(self, command, timeout=0.5):
+        if command != "monitors":
+            return None
+        import ctypes as c
+        from ctypes import wintypes as w
+        user = c.windll.user32
+        monitors = []
+        callback = c.WINFUNCTYPE(w.BOOL, w.HANDLE, w.HDC, c.POINTER(w.RECT), w.LPARAM)
+
+        class MonitorInfo(c.Structure):
+            _fields_ = [("size", w.DWORD), ("bounds", w.RECT), ("work", w.RECT), ("flags", w.DWORD),
+                        ("device", w.WCHAR * 32)]
+
+        @callback
+        def collect(handle, dc, rect, data):
+            info = MonitorInfo(c.sizeof(MonitorInfo))
+            if user.GetMonitorInfoW(w.HANDLE(handle), c.byref(info)):
+                name = info.device.removeprefix("\\\\.\\")
+                monitors.append({"name": name, "description": info.device + (" (primary)" if info.flags & 1 else "")})
+            return True
+
+        return monitors if user.EnumDisplayMonitors(None, None, collect, 0) else None
+
+    def _helper(self, *args, timeout):
+        import subprocess
+        try:
+            result = subprocess.run(self._helper_command(*args), stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=timeout, **subprocess_kwargs())
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return None, str(error)
+        if result.returncode:
+            return None, result.stderr.decode(errors="replace").strip() or "The helper failed."
+        return result.stdout, None
+
+    def _rows(self, *args, timeout):
+        import json
+        output, _ = self._helper(*args, timeout=timeout)
+        try:
+            rows = json.loads(output) if output else None
+        except ValueError:
+            return None
+        return rows if isinstance(rows, list) and all(isinstance(r, dict) for r in rows) else None
+
+    def sink_inputs(self, timeout=0.5):
+        return self._rows("audio", "sessions", timeout=timeout)
+
+    def set_sink_input_volume(self, index, values, timeout=0.5):
+        if isinstance(values, (list, tuple)):
+            if not values:
+                return False, "No channel volumes given."
+            values = max(values)
+        output, error = self._helper("audio", "set-volume", str(index), str(int(values)), timeout=timeout)
+        return output is not None, error
+
+    def sink_input_watch_command(self):
+        return self._helper_command("audio", "watch") if self.has_media() else None
+
+    def talk_key_access(self):
+        return self.has_keys()
+
+    def microphone_busy(self, timeout=0.4):
+        rows = self._rows("audio", "capture-sessions", timeout=timeout)
+        if rows is None or any(not isinstance(row.get("properties"), dict) or "index" not in row for row in rows):
+            return None
+        return call_streams(rows)
+
+    def mpris_list(self, timeout=0.5):
+        import time
+        rows = self._rows("media", "list", timeout=timeout) or []
+        self._player_pass.rows = {row["bus"]: row for row in rows if row.get("bus")}
+        self._player_pass.stale_at = time.monotonic() + timeout
+        return [{"bus": bus, "pid": row.get("pid"), "process": row.get("app")}
+                for bus, row in self._player_pass.rows.items()]
+
+    def mpris_properties(self, bus_name, interface="org.mpris.MediaPlayer2.Player", timeout=0.5):
+        import time
+        mine = self._player_pass
+        if time.monotonic() >= getattr(mine, "stale_at", 0) or bus_name not in mine.rows:
+            self.mpris_list(timeout)
+        row = mine.rows.get(bus_name)
+        if not row:
+            return {}
+        if interface == "org.mpris.MediaPlayer2":
+            return {"Identity": row.get("app")}
+        mine.rows.pop(bus_name)
+        return {"PlaybackStatus": row.get("status"), "Metadata": {
+            "xesam:title": row.get("title"), "xesam:artist": [row.get("artist")], "xesam:album": row.get("album")}}
+
+    def mpris_call(self, bus_name, method, timeout=1.0):
+        if method == "PlayPause":
+            status = self.mpris_properties(bus_name, timeout=timeout).get("PlaybackStatus")
+            if not status:
+                return False, "The player did not report its playback state."
+            method = "Pause" if status == "Playing" else "Play"
+        if method not in ("Pause", "Play"):
+            return False, NOT_YET
+        self._player_pass.stale_at = 0
+        output, error = self._helper("media", method.lower(), bus_name, timeout=timeout)
+        return output is not None, error
+
+    def audio_device(self, direction="input", timeout=2.0):
+        try:
+            import sounddevice as sd
+            device = sd.query_devices(kind=direction)
+        except (ImportError, OSError):
+            return {"name": None, "kind": "unknown"}
+        except sd.PortAudioError:
+            return {"name": None, "kind": "none"}
+        name = device["name"]
+        virtual = ("stereo mix", "what u hear", "virtual audio cable", "vb-audio virtual cable", "cable output",
+                   "voicemeeter output", "loopback")
+        return {"name": name, "kind": "virtual" if any(v in name.lower() for v in virtual) else "real"}
+
+    def mic_access(self):
+        try:
+            import winreg
+            path = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+            for root, key in ((winreg.HKEY_LOCAL_MACHINE, path), (winreg.HKEY_CURRENT_USER, path + r"\NonPackaged")):
+                with winreg.OpenKey(root, key) as handle:
+                    if winreg.QueryValueEx(handle, "Value")[0] == "Deny":
+                        return False
+            return True
+        except OSError:
+            return None
+
+    def desktop_theme(self):
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                return "light" if winreg.QueryValueEx(key, "AppsUseLightTheme")[0] else "dark"
+        except OSError:
+            return None
+
+    def service_health(self, timeout=5.0):
+        return {"active": self.service_state("rook.service") == "active", "restarts": None}
+
+    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
+        if stop.is_set():
+            return None
+        stream = None
+        try:
+            import sounddevice as sd
+            device = next((api["default_output_device"] for api in sd.query_hostapis()
+                           if api["name"] == "Windows WASAPI"), -1)
+            if device < 0:
+                return "Windows has no default WASAPI output device."
+            stream = sd.RawOutputStream(device=device, samplerate=sample_rate, channels=1, dtype="int16",
+                                        extra_settings=sd.WasapiSettings(auto_convert=True))
+            stream.start()
+            if levels is not None:
+                levels.latency = stream.latency
+        except Exception as exc:
+            if stream is not None:
+                stream.close()
+            return None if stop.is_set() else f"WASAPI could not play the reply: {exc}"
+
+        class WasapiSink:
+            aborted = False
+
+            def write(self, audio, stop):
+                pcm = _HelperDesktop.scale_pcm(audio, volume)
+                if not stop.is_set():
+                    stream.write(pcm)
+
+            def drain(self, stop):
+                if not stop.is_set():
+                    stream.stop()
+
+            def abort(self):
+                if not self.aborted:
+                    self.aborted = True
+                    stream.abort()
+
+            def close(self):
+                stream.close()
+
+        return self._play_queued(WasapiSink(), "WASAPI", sample_rate, generate, text, stop, voiced, on_start,
+                                 on_length, played, levels)
+
+    def copy_clipboard(self, text):
+        try:
+            import pyperclip
+            pyperclip.copy(text)
+        except Exception as error:
+            return f"Could not copy to the clipboard: {error}"
+        return None
+
+    def service_state(self, unit):
+        if unit == "rook.service":
+            import relay
+            if relay.ask_rook("ready", wait=2) is not None:
+                return "active"
+        return "inactive"
+
+    def service_restart(self, try_only=False):
+        import relay
+        answer = relay.ask_rook("restart", wait=5)
+        if answer is None:
+            return (0, "") if try_only else (1, "Rook is not running.")
+        return (0, "") if answer.get("ok") else (1, answer.get("error", "Rook did not restart."))
+
+
+PLATFORM = _Windows() if IS_WINDOWS else _Mac() if IS_MAC else _Linux()
+
+
+def local_date(pattern, at=None):
+    """Format the local day without a leading zero on every platform."""
+    import time
+    local = time.localtime(at)
+    return time.strftime(pattern.replace("{day}", str(local.tm_mday)), local)
+
+
+def venv_python(venv_dir):
+    return Path(venv_dir) / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
+
+
+def pid_alive(pid):
+    if pid <= 0 or pid > 0xffffffff:
+        return False
+    if IS_WINDOWS:
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel.OpenProcess(0x1000, False, pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied.
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def subprocess_kwargs(new_group=False):
+    if IS_WINDOWS:
+        import subprocess
+        return {"creationflags": subprocess.CREATE_NO_WINDOW | (subprocess.CREATE_NEW_PROCESS_GROUP if new_group else 0)}
+    return {"start_new_session": True} if new_group else {}
+
+
+def group_alive(pgid):
+    if IS_WINDOWS:
+        return pid_alive(pgid)
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def kill_tree(proc, force=False):
+    import signal
+    if not IS_WINDOWS:
+        os.killpg(proc if isinstance(proc, int) else proc.pid, signal.SIGKILL if force else signal.SIGTERM)
+        return
+    if proc.returncode is not None:
+        return
+    if not force:
+        if proc.stdin and not getattr(proc.stdin, "closed", False):
+            proc.stdin.close()
+        return
+    import subprocess
+    try:
+        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+        done = subprocess.run([str(taskkill), "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                              timeout=5, **subprocess_kwargs())
+        if not done.returncode:
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    proc.kill()
+
+
+def lock_file(fd_or_file, wait=True):
+    if not IS_WINDOWS:
+        import fcntl
+        fcntl.flock(fd_or_file, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return
+    _windows_lock(fd_or_file, wait)
+
+
+def unlock_file(fd_or_file):
+    if not IS_WINDOWS:
+        import fcntl
+        fcntl.flock(fd_or_file, fcntl.LOCK_UN)
+        return
+    _windows_lock(fd_or_file, None)
+
+
+def _windows_lock(file, wait):
+    """Lock the first byte on a synchronous handle. LockFileEx waits without a retry limit."""
+    import ctypes
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(file if isinstance(file, int) else file.fileno()))
+    position = ctypes.create_string_buffer(32)  # Zeroed OVERLAPPED, offset 0 on both 32- and 64-bit Windows.
+    if wait is None:
+        ok = kernel.UnlockFileEx(handle, 0, 1, 0, position)
+    else:
+        ok = kernel.LockFileEx(handle, 2 if wait else 3, 0, 1, 0, position)
+    if not ok:
+        error = ctypes.get_last_error()
+        if wait is False and error == 33:  # ERROR_LOCK_VIOLATION
+            raise BlockingIOError("Another process holds the lock.")
+        raise ctypes.WinError(error)
+
+
+def pipe_reader(stream, size):
+    """Return a timed pipe read for Windows, where select only accepts sockets."""
+    import queue
+    chunks = queue.SimpleQueue()
+
+    def pump():
+        try:
+            while chunk := os.read(stream.fileno(), size):
+                chunks.put(chunk)
+        except (OSError, ValueError) as error:
+            chunks.put(error)
+        finally:
+            chunks.put(b"")
+
+    def read(timeout):
+        try:
+            chunk = chunks.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if isinstance(chunk, Exception):
+            raise chunk
+        return chunk
+
+    threading.Thread(target=pump, daemon=True).start()
+    return read
+
+
+def reject_reparse(path):
+    """Reject redirected Windows ancestors as well as the final name, including broken links."""
+    import stat
+    path = Path(path).absolute()
+    for part in (*reversed(path.parents), path) if IS_WINDOWS else (path,):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(f"Refusing redirected path {part}")
+
+
+def _windows_private(handle, directory=False):
+    """Set a protected DACL containing only the current token's user. The handle needs WRITE_DAC."""
+    import ctypes as c
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    security = c.WinDLL("advapi32", use_last_error=True)
+    handle = c.c_void_p(handle)
+    attrs = (c.c_ulong * 2)()
+    if not kernel.GetFileInformationByHandleEx(handle, 9, attrs, c.sizeof(attrs)):  # FileAttributeTagInfo
+        raise c.WinError(c.get_last_error())
+    if attrs[0] & 0x400 or bool(attrs[0] & 0x10) != directory:
+        raise OSError("Refusing a reparse point or unexpected file type.")
+    flags = c.c_ulong()
+    if not kernel.GetVolumeInformationByHandleW(handle, None, 0, None, None, c.byref(flags), None, 0):
+        raise c.WinError(c.get_last_error())
+    if not flags.value & 8:  # FILE_PERSISTENT_ACLS
+        raise OSError("The volume cannot store private file permissions.")
+    user = c.create_string_buffer(512)  # TOKEN_USER and its SID.
+    length = c.c_ulong()
+    if not security.GetTokenInformation(c.c_void_p(-4), 1, user, len(user), c.byref(length)):
+        raise c.WinError(c.get_last_error())
+    sid = c.c_void_p.from_buffer(user)
+    default_owner = c.create_string_buffer(512)  # An elevated token can create files owned by Administrators.
+    if not security.GetTokenInformation(c.c_void_p(-4), 4, default_owner, len(default_owner), c.byref(length)):
+        raise c.WinError(c.get_last_error())
+    owner_sid = c.c_void_p.from_buffer(default_owner)
+    owner, descriptor = c.c_void_p(), c.c_void_p()
+    result = security.GetSecurityInfo(handle, 1, 1, c.byref(owner), None, None, None, c.byref(descriptor))
+    if result:
+        raise c.WinError(result)
+    try:
+        if not owner or not (security.EqualSid(owner, sid) or security.EqualSid(owner, owner_sid)):
+            raise PermissionError("The current user does not own this path.")
+    finally:
+        kernel.LocalFree(descriptor)
+    acl = c.create_string_buffer(512)
+    if not security.InitializeAcl(acl, len(acl), 2) or not security.AddAccessAllowedAceEx(
+            acl, 2, 3 if directory else 0, 0x1f01ff, sid):  # FILE_ALL_ACCESS, inheritable for folders.
+        raise c.WinError(c.get_last_error())
+    result = security.SetSecurityInfo(handle, 1, c.c_ulong(0x80000004), None, None, acl, None)  # Protected DACL.
+    if result:
+        raise c.WinError(result)
+
+
+def _windows_open(path, flags, directory=False):
+    import _winapi
+    import msvcrt
+    reject_reparse(path)
+    access = 0x80  # FILE_READ_ATTRIBUTES
+    if directory or flags & (os.O_WRONLY | os.O_RDWR):
+        access |= 0x60000  # READ_CONTROL | WRITE_DAC
+    if not directory:
+        access |= 0xc0000000 if flags & os.O_RDWR else 0x40000000 if flags & os.O_WRONLY else 0x80000000
+    disposition = 1 if flags & os.O_EXCL else 4 if flags & os.O_CREAT else 3
+    # OPEN_REPARSE_POINT also protects the final name if it changed since lstat. Truncate only after validation.
+    handle = _winapi.CreateFile(str(path), access, 7, 0, disposition, 0x02200000, 0)
+    try:
+        if directory or flags & (os.O_WRONLY | os.O_RDWR):
+            _windows_private(handle, directory)
+        else:
+            import ctypes
+            attrs = (ctypes.c_ulong * 2)()
+            if not ctypes.windll.kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(handle), 9, attrs, 8) \
+                    or attrs[0] & 0x410:
+                raise OSError(f"Refusing unsafe file {path}")
+        if directory:
+            return
+        fd = msvcrt.open_osfhandle(handle, os.O_BINARY | flags & (os.O_APPEND | os.O_RDWR | os.O_WRONLY))
+        handle = None  # The descriptor now owns the handle.
+        if flags & os.O_TRUNC:
+            try:
+                os.ftruncate(fd, 0)
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+    finally:
+        if handle is not None:
+            _winapi.CloseHandle(handle)
+
+
+def open_file(path, flags, mode=0o600):
+    """Open a private file without following a link."""
+    if IS_WINDOWS:
+        return _windows_open(path, flags)
+    return os.open(path, flags | O_NOFOLLOW, mode)
+
+
+def fchmod(fd, mode):
+    if not IS_WINDOWS:
+        return os.fchmod(fd, mode)
+    import ctypes
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.ReOpenFile.restype = ctypes.c_void_p
+    handle = kernel.ReOpenFile(ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0x60080, 7, 0x00200000)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        _windows_private(handle)
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
+def ensure_private_file(path):
+    """Require an existing regular file and restrict it to this user."""
+    import stat
+    path = Path(path)
+    reject_reparse(path)
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise OSError(f"Refusing unsafe file {path}")
+    fd = open_file(path, os.O_WRONLY | O_NONBLOCK)
+    try:
+        if not IS_WINDOWS:
+            fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    return path
 
 
 def ensure_dir(path):
     """Create a private directory (mode 0700) owned by this user, refusing symlinks."""
     import stat
     folder = Path(path)
+    if IS_WINDOWS:
+        reject_reparse(folder)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _windows_open(folder, 0, directory=True)
+        return folder
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = folder.lstat()
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
@@ -2018,12 +2592,111 @@ def ensure_dir(path):
     return folder
 
 
+def tcp_inbox():
+    return IS_WINDOWS or os.environ.get("ROOK_FORCE_TCP_INBOX") == "1"
+
+
+def inbox_file(path):
+    return Path(f"{path}.json") if tcp_inbox() else Path(path)
+
+
+async def serve_inbox(path, handler):
+    """Authenticate loopback clients before the normal request reader sees any bytes."""
+    import asyncio
+    import hmac
+    import json
+    import secrets
+    import tempfile
+    if not tcp_inbox():
+        server = await asyncio.start_unix_server(handler, path)
+        Path(path).chmod(0o600)
+        return server
+
+    token = secrets.token_hex(32)
+
+    async def accept(reader, writer):
+        try:
+            try:
+                header = json.loads(await asyncio.wait_for(reader.readline(), 2))
+            except (OSError, ValueError, RecursionError):
+                return
+            key = header.get("token") if isinstance(header, dict) else None
+            if isinstance(key, str) and key.isascii() and hmac.compare_digest(key, token):
+                await handler(reader, writer)
+        finally:
+            writer.close()
+
+    target = inbox_file(path)
+    reject_reparse(target)
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    try:
+        fd, temp = tempfile.mkstemp(dir=target.parent, prefix=".rook-inbox-")
+        try:
+            with os.fdopen(fd, "w") as out:
+                fchmod(fd, 0o600)
+                json.dump({"port": server.sockets[0].getsockname()[1], "token": token}, out)
+            os.replace(temp, target)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    except BaseException:
+        server.close()
+        raise
+    return server
+
+
+def _inbox_address(path):
+    import json
+    with os.fdopen(open_file(inbox_file(path), os.O_RDONLY), "rb") as file:
+        try:
+            record = json.loads(file.read(4096))
+            port, token = record["port"], record["token"]
+            if type(port) is int and 0 < port <= 65535 and isinstance(token, str) and token:
+                return ("127.0.0.1", port), (json.dumps({"token": token}) + "\n").encode()
+        except (ValueError, KeyError, TypeError, RecursionError):
+            pass
+    raise OSError("The inbox address is invalid.")
+
+
+def connect_inbox(path, timeout):
+    import socket
+    if tcp_inbox():
+        address, header = _inbox_address(path)
+        sock = socket.socket(socket.AF_INET)
+    else:
+        address, header = str(path), None
+        sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(address)
+        if header:
+            sock.sendall(header)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+async def open_inbox(path):
+    import asyncio
+    if not tcp_inbox():
+        return await asyncio.open_unix_connection(path)
+    address, header = _inbox_address(path)
+    reader, writer = await asyncio.open_connection(*address)
+    try:
+        writer.write(header)
+        await writer.drain()
+    except BaseException:
+        writer.close()
+        raise
+    return reader, writer
+
+
 def paste_folder():
     """A descriptor of $XDG_RUNTIME_DIR/rook-paste, where the overlay leaves pasted images for Rook: made 0700 when
     missing, never reached through a link, and only when this user owns it. Every open, listing and removal in it goes
     through this descriptor. None without XDG_RUNTIME_DIR or when the folder is not safe: then nothing is pasted."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if not runtime:
+    if IS_WINDOWS or not runtime:
         return None
     path = os.path.join(runtime, "rook-paste")
     try:
@@ -2124,23 +2797,33 @@ def refuse_real_state():
     that a check only reads, and a copy per check would cost hundreds of MB. A working folder inside a git repository
     is refused even when that repository is the home folder itself, because git and the memory tools would then work
     on that repository."""
-    import pwd
-
     def refuse(problem):
         sys.exit(f"Check refused: {problem}. Run checks through scripts/release-checks.")
 
     for name in ("CLAUDE_PROJECT_DIR", *CHECK_GIT_LOCATORS):
         if name in os.environ:
             refuse(f"{name} is set, and it can lead a check to a real project")
-    uid = os.getuid()
-    real = [Path(f"/run/user/{uid}")]
-    if f"/run/user/{uid}/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""):
-        refuse(f"DBUS_SESSION_BUS_ADDRESS names the user bus in /run/user/{uid}, which reaches the owner's desktop")
-    try:
-        real.append(Path(os.path.realpath(pwd.getpwuid(uid).pw_dir)))
-    except KeyError:  # No passwd entry, as in some containers. HOME is the scratch one here, so it cannot stand in.
-        pass
+    if IS_WINDOWS:
+        import ctypes
+        profile = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 40, None, 0, profile):  # CSIDL_PROFILE
+            refuse("Windows could not identify the user profile")
+        real = [Path(profile.value).resolve()]
+    else:
+        import pwd
+        uid = os.getuid()
+        real = [Path(f"/run/user/{uid}")]
+        if f"/run/user/{uid}/" in os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""):
+            refuse(f"DBUS_SESSION_BUS_ADDRESS names the user bus in /run/user/{uid}, which reaches the owner's desktop")
+        try:
+            real.append(Path(os.path.realpath(pwd.getpwuid(uid).pw_dir)))
+        except KeyError:  # No passwd entry, as in some containers. HOME is the scratch one here, so it cannot stand in.
+            pass
     folders = {name: os.environ.get(name) for name in CHECK_FOLDERS}
+    if IS_WINDOWS:
+        folders = {name: value for name, value in folders.items() if value is not None}
+        folders["USERPROFILE"] = os.environ.get("USERPROFILE") or Path.home()
+        folders["the home folder"] = Path.home()
     folders |= {name: os.environ[name] for name in CHECK_AGENT_FOLDERS if name in os.environ}
     folders |= {"the working folder": os.getcwd(), "the runtime folder": runtime_dir(), "the config folder": config_dir(),
                 "the state folder": state_dir(), "the data folder": data_dir(), "the cache folder": cache_dir()}
@@ -2149,7 +2832,9 @@ def refuse_real_state():
             refuse(f"{label} is not set")
         path = Path(os.path.realpath(folder))
         base = next((p for p in (path, *path.parents) if (p / CHECK_SCRATCH_MARK).is_file()), None)
-        if base is None or base.stat().st_uid != uid or any(r == base or base in r.parents for r in real):
+        if IS_WINDOWS and base:
+            reject_reparse(base / CHECK_SCRATCH_MARK)
+        if base is None or (not IS_WINDOWS and base.stat().st_uid != uid) or any(r == base or base in r.parents for r in real):
             refuse(f"{label} {path} is not inside a check's scratch folder")
     work = Path(os.path.realpath(os.getcwd()))
     for folder in (work, *work.parents):
@@ -2388,6 +3073,174 @@ class MacTalkRouter:
         return None
 
 
+def _check_portability():
+    import asyncio
+    import json
+    import socket
+    import tempfile
+    import time
+    from unittest.mock import Mock, patch
+    import relay
+
+    windows = _Windows()
+    with patch.dict(os.environ):
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+            os.environ.pop(key, None)
+        assert windows.runtime_dir() == Path.home() / ".cache/rook/run"
+        assert windows.config_dir() == Path.home() / ".config"
+        assert windows.data_dir() == Path.home() / ".local/share"
+        assert windows.state_dir() == Path.home() / ".local/state"
+        assert windows.process_cwd(1, "fallback") == "fallback"
+        assert windows.python_exe() == windows.python3_exe() == sys.executable
+    for win, rel in ((True, "Scripts/python.exe"), (False, "bin/python")):
+        with patch.dict(globals(), IS_WINDOWS=win):
+            assert venv_python("voice") == Path("voice") / rel
+    assert pid_alive(os.getpid()) and not pid_alive(0)
+    at = time.mktime((2025, 4, 3, 14, 5, 6, 0, 0, -1))
+    assert local_date("{day} %m", at) == "3 04"
+    assert relay.time_of_day(at, seconds=True).startswith("2:05:06")
+
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, ROOK_DISABLE_MEDIA="0"):
+        helper = Path(folder) / "rook-helper.py"
+        helper.write_text("""import json, os, sys
+args = sys.argv[1:]
+if args == ["audio", "sessions"]:
+    print('[{"index":9,"app":"Spotify","volumes":[65536]}]')
+elif args == ["audio", "capture-sessions"]:
+    if os.environ.get("FAIL_CAPTURE"):
+        sys.exit(1)
+    print(json.dumps([{"index": i, "properties": {"application.name": app, "application.process.id": "9999999"}}
+                      for i, app in enumerate(["Discord", "OBS", "Discord"])]))
+elif args == ["media", "list"]:
+    print('[{"bus":"org.mpris.MediaPlayer2.VLC","app":"VLC","status":"Playing","title":"Film"}]')
+elif args == ["--capture-focused", "--max-width", "800"]:
+    print('{"app":"Editor","title":"Note","jpeg":"YWJj"}')
+elif args not in (["audio", "set-volume", "9", "32768"], ["media", "pause", "org.mpris.MediaPlayer2.VLC"],
+                  ["media", "play", "org.mpris.MediaPlayer2.VLC"]):
+    sys.exit(2)
+""")
+        os.environ["ROOK_HELPER"] = str(helper)
+        assert windows.sink_input_watch_command() == [str(helper), "audio", "watch"]
+        with patch.object(windows, "_helper_command", lambda *args: [sys.executable, helper_exe(), *args]):
+            assert windows.sink_inputs()[0]["volumes"] == [65536]
+            assert windows.set_sink_input_volume(9, [32768]) == (True, None)
+            assert [row["stream"] for row in windows.microphone_busy()] == [0, 2]
+            with patch.dict(os.environ, FAIL_CAPTURE="1"):
+                assert windows.microphone_busy() is None
+            assert windows.microphone_busy(timeout=0.001) is None
+            bus = windows.mpris_list()[0]["bus"]
+            assert windows.mpris_properties(bus)["Metadata"]["xesam:title"] == "Film"
+            assert all(windows.mpris_call(bus, method)[0] for method in ("Pause", "Play"))
+            assert asyncio.run(windows.capture_focused(800, 2)) == ("Editor: Note", b"abc")
+
+    sd = Mock()
+    sd.query_hostapis.return_value = [{"name": "Windows WASAPI", "default_output_device": 4}]
+    stream, levels = sd.RawOutputStream.return_value, Mock()
+    stream.latency = 0.027
+    pcm = b"\x00\x10" * 1200
+
+    def voiced(span, audio):
+        span[0] += len(audio) // 2
+        span[2] = span[0]
+
+    with patch.dict(sys.modules, sounddevice=sd):
+        stop, played, started, lengths = threading.Event(), [0, 0, 0], [], []
+        args = (24000, 0.5, lambda *_: [pcm], "Hi", stop, voiced, lambda: started.append(1), lengths.append, played)
+        assert windows.play_pcm(*args, levels=levels) is None
+        sd.WasapiSettings.assert_called_once_with(auto_convert=True)
+        sd.RawOutputStream.assert_called_once_with(device=4, samplerate=24000, channels=1, dtype="int16",
+                                                   extra_settings=sd.WasapiSettings.return_value)
+        assert levels.latency == stream.latency and started == [1] and lengths == [0.05] and played[0] == 1200
+        stream.write.assert_called_once_with(b"\x00\x08" * 1200)
+        stream.stop.assert_called_once()
+        stream.reset_mock()
+        aborted = threading.Event()
+
+        def blocked_write(audio):
+            stop.set()
+            assert aborted.wait(1)
+
+        stream.write.side_effect = blocked_write
+        stream.abort.side_effect = aborted.set
+        assert windows.play_pcm(*args) is None
+        stream.abort.assert_called_once()
+        stream.stop.assert_not_called()
+        stream.close.assert_called_once()
+        assert played[0] == 1200
+
+    async def inbox_check(path):
+        received = []
+
+        async def echo(reader, writer):
+            received.append(await reader.read())
+            writer.write(b"ok")
+            await writer.drain()
+            writer.close()
+
+        async with await serve_inbox(path, echo) as server:
+            meta = json.loads(inbox_file(path).read_text())
+            assert server.sockets[0].getsockname() == ("127.0.0.1", meta["port"])
+            if not IS_WINDOWS:
+                assert inbox_file(path).stat().st_mode & 0o777 == 0o600
+            for header in (b"{}", b'{"token":"wrong"}', b'{"token":null}', b"rook-settings:stop"):
+                reader, writer = await asyncio.open_connection("127.0.0.1", meta["port"])
+                writer.write(header + b"\nprivate")
+                writer.write_eof()
+                assert await asyncio.wait_for(reader.read(), 1) == b""
+                writer.close()
+            assert not received
+            reader, writer = await open_inbox(path)
+            writer.write(b"first")
+            writer.write_eof()
+            assert await asyncio.wait_for(reader.read(), 1) == b"ok"
+            writer.close()
+
+            def send():
+                with connect_inbox(path, 2) as sock:
+                    sock.sendall(b"second")
+                    sock.shutdown(socket.SHUT_WR)
+                    assert sock.recv(8) == b"ok"
+
+            await asyncio.to_thread(send)
+            assert received == [b"first", b"second"]
+
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, ROOK_FORCE_TCP_INBOX="1"):
+        run = ensure_dir(Path(folder) / "run")
+        lock = run / "rook.lock"
+        with os.fdopen(open_file(lock, os.O_CREAT | os.O_WRONLY), "w") as first, open(lock, "a") as second:
+            lock_file(first.fileno())
+            try:
+                lock_file(second, wait=False)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("The second lock succeeded while the first was held.")
+            acquired = threading.Event()
+
+            def wait():
+                lock_file(second)
+                acquired.set()
+                unlock_file(second)
+
+            thread = threading.Thread(target=wait, daemon=True)
+            thread.start()
+            assert not acquired.wait(0.05)
+            unlock_file(first)
+            thread.join(2)
+            assert acquired.is_set()
+        ensure_private_file(lock)
+        if not IS_WINDOWS:
+            link = run / "link"
+            link.symlink_to(lock)
+            try:
+                ensure_private_file(link)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("A link was accepted as a private file.")
+        asyncio.run(inbox_check(run / "rook.sock"))
+
+
 def _check():
     """Self-check platform paths, clock, size command, Linux seam, macOS streaming playback, and Mac talk key."""
     import json
@@ -2400,6 +3253,10 @@ def _check():
     assert uptime_seconds() > 0
     assert Path(python_exe()).exists()
     assert Path(python3_exe()).exists()
+    _check_portability()
+    if IS_WINDOWS:
+        print("Desk platform seam: all checks passed.")
+        return
     assert Path(false_exe()).exists()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="rkd-") as folder:
         base = Path(folder)

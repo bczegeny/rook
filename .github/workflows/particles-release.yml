@@ -26,6 +26,8 @@ jobs:
           # GitHub retired macos-14. Keep the deployment target at 14.
           - os: macos-15
             target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -35,10 +37,37 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
       - name: Build the release archive
+        if: runner.os != 'Windows'
         run: |
           [[ "$TAG" == particles-v* ]]
           scripts/package-particles.sh --out dist --version "${TAG#particles-v}"
           test -s "dist/rook-particles-${TAG#particles-v}-${{ matrix.target }}.tar.gz"
+      - name: Build and verify the Windows helper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:TAG -cnotmatch '^particles-v([0-9][A-Za-z0-9.+-]*)$') { throw 'Invalid release tag.' }
+          $version = $Matches[1]
+          $target = '${{ matrix.target }}'
+          cargo build --release --locked --target $target --manifest-path windows/rook-helper/Cargo.toml
+          if ($LASTEXITCODE) { throw 'The helper build failed.' }
+          $exe = "windows/rook-helper/target/$target/release/rook-helper.exe"
+          $events = '{"event":"keyDown","keyCode":163,"ts":1}', '{"event":"tick","ts":1.2}'
+          $result = $events | & $exe --test-keys | ConvertFrom-Json
+          if ($LASTEXITCODE -or $result.action -ne 'down') { throw 'The Right Control smoke check failed.' }
+          New-Item -ItemType Directory dist | Out-Null
+          $name = "rook-helper-$version-$target.zip"
+          Compress-Archive -LiteralPath $exe -DestinationPath "dist/$name"
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$pwd/dist/SHA256SUMS.txt", "$hash  $name`n")
+          @{
+            version = $version
+            target = $target
+            filename = 'rook-helper.exe'
+            sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            raw_bytes = (Get-Item $exe).Length
+            archives = @{ $name = (Get-Item "dist/$name").Length }
+          } | ConvertTo-Json | Set-Content dist/particles-manifest.json -Encoding utf8NoBOM
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
@@ -54,7 +83,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: builds
-      - name: Publish one checksum list and manifest for both targets
+      - name: Publish one checksum list and manifest for all targets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -62,4 +91,4 @@ jobs:
           cat builds/*/SHA256SUMS.txt > SHA256SUMS.txt
           jq -s . builds/*/particles-manifest.json > particles-manifest.json
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
-            --title "Rook particles ${TAG#particles-v}" builds/*/*.tar.* SHA256SUMS.txt particles-manifest.json
+            --title "Rook particles ${TAG#particles-v}" builds/*/*.tar.* builds/*/*.zip SHA256SUMS.txt particles-manifest.json

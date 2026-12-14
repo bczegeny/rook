@@ -23,6 +23,8 @@ from pathlib import Path
 import re
 import time
 
+import desk
+
 FILE = "rook-baseline.json"  # In the runtime folder, beside rook-started.json.
 PRELOADED = ("skill:delegate", "owner-skill:workspace")  # The setup turn carries these two skills' bodies.
 ABOUT_LIMIT = 300  # Characters of a skill's description in a note: enough to tell what it does.
@@ -175,7 +177,7 @@ def save(baseline, path):
     path = Path(path)
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
+        with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
             json.dump(baseline.as_dict(), out)
         os.replace(temp, path)
     except OSError:
