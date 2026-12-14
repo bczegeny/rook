@@ -1022,12 +1022,15 @@ def check_presence(phone, scratch):
           send({cmd:"manifest", manifest:null});
           send({cmd:"hover", thread_id:null});
           send({cmd:"clear"});
+          send({cmd:"origin", x:120, y:80});
+          send({cmd:"origin"});
           const rest = send({cmd:"theme", value:"light"});
           return await diagram && await rest &&
-            commands.map(c => c.cmd).join() === "snapshot,step,snapshot,manifest,snapshot,clear,snapshot" &&
+            commands.map(c => c.cmd).join() === "snapshot,step,snapshot,manifest,snapshot,clear,snapshot,origin,snapshot" &&
             commands[0].voice.diagram.plan && commands[2].voice.level === 0.5 &&
             [2,4].every(i => commands[i].voice.keep && !commands[i].voice.diagram) &&
-            commands[6].voice.state === "rest";
+            commands[6].origin === null && commands[7].x === undefined && commands[8].origin === null &&
+            commands[8].voice.state === "rest";
         })()""")
         assert not phone.js("errors"), phone.js("errors")
     finally:

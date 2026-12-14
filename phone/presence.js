@@ -618,7 +618,13 @@ const RookPresence = (() => {
       case "theme": case "colors": case "rest_y": case "orbit_y": case "form_y":
       case "loop_scale": case "offset_y": case "viewport": scene[cmd] = args.value; break;
       case "orbit_fit": scene.orbit_fit = args; break;
-      case "origin": scene.origin = args.x == null ? null : args; break;
+      case "origin":
+        scene.origin = args.x == null ? null : args;
+        if (args.x == null && stats.sceneV3) {
+          scheduled?.flush();
+          return postCommand(command);
+        }
+        break;
       case "roster":
         scene.threads = args.planets.map(({ seat, ...planet }) => planet);
         break;
