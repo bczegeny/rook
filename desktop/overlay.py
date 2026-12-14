@@ -18026,7 +18026,8 @@ class Overlay(Gtk.Application):
         if self.rail_open:
             LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.ON_DEMAND)
         elif getattr(self, "rail_win", None) is not None and not getattr(self, "_rail_fade_id", 0):
-            self.rail_win.set_visible(False)
+            if hasattr(self.rail_win, "set_visible"):
+                self.rail_win.set_visible(False)
 
     def _carry_cancel(self, *_):
         c = self.carry
@@ -18856,7 +18857,7 @@ class Overlay(Gtk.Application):
             if not parked and scene.guide_shown and scene.guide_shown[2] and (
                     guide_box := scene.guide_rect(x + cx_a, y + scene.lift + ORB / 2 + scene.rest_y_offset() + GUIDE_REST_DY)):
                 rects.append(guide_box)
-        if self.stop_btn.get_visible() and (stop_box := origin(self.stop_btn)):
+        if (stop := getattr(self, "stop_btn", None)) is not None and stop.get_visible() and (stop_box := origin(stop)):
             rects.append(stop_box)
         if self.card.get_visible() and (card := origin(self._peek_card if parked else self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
@@ -21238,7 +21239,7 @@ def _check_rail_docking():
                                          dispatch=types.SimpleNamespace(layout_for_canvas=lambda *_: None))
         Overlay._size_canvas(ov, 0.0)
         Overlay._size_canvas(ov, 0.0)  # GTK has laid the wide window out: its margin moves.
-        assert ov._win_width == 1400 and ov.left + ov._dispatch_cx == 5120 - 360 + 100, (ov.left, ov._dispatch_cx)
+        assert ov._win_width == 1400 and ov.left + ov._dispatch_cx == 5120 - 180, (ov.left, ov._dispatch_cx)
         assert 0 <= ov._dispatch_cx <= 1400 and ov.left + 1400 <= 5120, (ov.left, ov._dispatch_cx)
 
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="rkr-") as folder:
@@ -21515,7 +21516,7 @@ def _check_rail_docking():
                     ov.scene.rest_pad, ov.scene.lift = 64, RAIL_LIFT
                     ov._centred = False
                     ov._carry_begin(None, 45, 64)
-                    assert ov.carry.anchor == dict(x=100, y=82) and ov.carry.grab_offset == (-70, 0)
+                    assert ov.carry.anchor == dict(x=180, y=82) and ov.carry.grab_offset == (-150, 0)
                     assert keyboard.call_args.args[1] == LayerShell.KeyboardMode.NONE
                     ov._carry_motion(dict(x=30, y=153), 1.)
                     assert ov.rail_open and ov.top == 52 and not ov._emit.called
@@ -21523,7 +21524,7 @@ def _check_rail_docking():
                     assert not ov.rail_open and not ov._rail_glide and ov.carry.phase == "free"
                     assert zones[-1] == 0 and keyboard.call_args.args[1] == LayerShell.KeyboardMode.NONE
                     assert ov.rail_win.get_surface().set_input_region.call_args.args[0].is_empty()
-                    assert ov.carry.suppress == "left" and ov.carry.zone is None and ov.left + WIDTH / 2 == 100
+                    assert ov.carry.suppress == "left" and ov.carry.zone is None and ov.left + WIDTH / 2 == 180
                     assert ov._pending_zone and ov.carry.outputs["DP-1"][2] == (0, 0)
                     mon["reserved"] = [0, 0, 0, 0]
                     ov._carry_tick(2.4)
@@ -21531,8 +21532,8 @@ def _check_rail_docking():
                     ov._carry_motion(dict(x=49, y=154), 3.)
                     ov._carry_motion(dict(x=30, y=154), 4.)
                     assert ov.carry.zone == "left" and ov.carry.suppress is None
-                    point.update(x=2490, y=72)
-                    ov._carry_end(None, 2460, -10)
+                    point.update(x=2410, y=72)
+                    ov._carry_end(None, 2380, -10)
                     ov._emit.assert_called_once_with(dict(event="mode_commit", session="rail-test", revision=5, gen=1,
                                                          origin="panel", mode="overlay", monitor="DP-1", monitor_name="DP-1"))
                     assert ov._pending_zone is None and not ov.rail_open and ov._dock_hold == ("DP-1", "DP-1")
@@ -21838,7 +21839,7 @@ def _check_rail_window():
         "ShortcutController", "Revealer")}, RevealerTransitionType=Gtk.RevealerTransitionType,
         AccessibleProperty=Gtk.AccessibleProperty, Shortcut=Gtk.Shortcut, ShortcutTrigger=Gtk.ShortcutTrigger,
         CallbackAction=Gtk.CallbackAction,
-        GestureClick=Gtk.GestureClick, EventControllerMotion=Gtk.EventControllerMotion, Overflow=Gtk.Overflow,
+        GestureClick=Gtk.GestureClick, GestureDrag=Gtk.GestureDrag, EventControllerMotion=Gtk.EventControllerMotion, Overflow=Gtk.Overflow,
         AccessibleState=Gtk.AccessibleState, Orientation=Gtk.Orientation,
         Align=Gtk.Align, PolicyType=Gtk.PolicyType, CssProvider=Gtk.CssProvider,
         StyleContext=types.SimpleNamespace(add_provider_for_display=lambda *_: None),
@@ -21867,7 +21868,7 @@ def _check_rail_window():
         assert feed["propagate_natural_width"] is False and feed["propagate_natural_height"] is False
         buttons = [w.kw.get("label") for w in Fake.made if isinstance(w, gtk.Button)]
         assert not ov.rail_pending.kw["visible"]
-        assert buttons == [None, "Overlay", "Latest answer", None, None, None, None, None] and not hasattr(ov, "rail_pills"), buttons
+        assert buttons == [None, "Overlay", "Stop", "Latest answer", None, None, None, None, None] and not hasattr(ov, "rail_pills"), buttons
         _check_rail_lists(ov, gtk, Fake)
     finally:
         globals()["Gtk"] = saved_gtk
@@ -22206,11 +22207,11 @@ def _check_answer_while_busy():
     ov.scene.captions, ov.scene.caption_box = True, (0, 0, 100, 20)
     ov._caption_clicked()
     assert not ov._stage_panel and len(ov._input_rects()) == 1, ov._input_rects()
-    # The Panel owns its caption. No invisible desktop caption can intercept a click on the feed.
+    # The Panel owns its caption and working hero (Stop + drag-out), so no desktop rect intercepts clicks on the rail.
     ov.answer = "Previous answer."
     assert len(ov._input_rects()) == 2
     ov.rail_open, ov._rail_connector = True, "DP-1"
-    assert len(ov._input_rects()) == 1
+    assert len(ov._input_rects()) == 0
     # The box at the panel's foot: Enter sends and clears it, Shift+Enter is the text view's own new line, and
     # whitespace sends nothing. The panel opens with no answer too; it takes the keyboard on demand, never in the game,
     # and closing gives it back.
