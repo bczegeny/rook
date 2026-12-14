@@ -759,6 +759,16 @@ def check_presence(phone, scratch):
         assert phone.js("lastForm().state") == "rest"
         phone.js("overlay({flights_view:'off', state:'thinking', send:[{id:'off', name:'No flight'}]}); activity('editing')")
         assert phone.js("lastForm().activity === 'Edit' && !rookPresenceHost.info().flights.fan")
+        # As on Linux: Rook's exact activity picks the form, an empty one thinks plainly, and a quiet turn rests with
+        # the engine's quiet glare and starts no send fan.
+        phone.js("overlay({activity:'git'})")
+        assert phone.js("lastForm().activity") == "git"
+        phone.js("overlay({activity:''})")
+        assert phone.js("lastForm().state") == "thinking"
+        phone.js("""overlay({state:'ready'}); overlay({flights_view:'always', state:'thinking', quiet:true, activity:'git',
+                   send:[{id:'q', name:'Quiet', launch:true}]})""")
+        assert phone.js("lastForm().state === 'quiet' && !rookPresenceHost.info().flights.fan")
+        phone.js("overlay({flights_view:'off'})")
         phone.js("""
           window.chrome.webview = {postMessage:m => events.push(m)};
           delete window.webkit.messageHandlers.rookPanel;

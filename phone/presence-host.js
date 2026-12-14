@@ -717,8 +717,10 @@
       const held = !diagram && !media && !panelOpen && !state.dark && flights?.hold(now);
       if (state.quiet && !held) return ["quiet", null, null];  // Rests on the loop with its glare, as on Linux.
       // Rook's exact activity picks the desktop's own form, as on Linux. A send shows its form only with its fan.
-      const exact = presence?.linux?.(state.linuxActivity).form && state.linuxActivity;
-      const kind = ["sending", "launching"].includes(state.activity?.kind) ? null : state.activity?.kind;
+      const linux = presence?.linux?.(state.linuxActivity);
+      const exact = linux?.form && state.linuxActivity;
+      const send = (linux?.label && !linux.form) || ["sending", "launching"].includes(state.activity?.kind);
+      const kind = send ? null : state.activity?.kind;
       return ["thinking", held || exact || kind || null, state.activity?.n, held];
     }
     if (state.activity && state.rook !== "speaking") return ["thinking", state.activity.kind || null, state.activity.n];
@@ -753,7 +755,7 @@
       const send = (linux?.label && !linux.form) || ["sending", "launching"].includes(state.activity?.kind);
       text = linux?.form ? linux.label : send ? STATE_LABELS.thinking : state.activity?.label || STATE_LABELS.thinking;
       text = text.replace(/\.$/, "");
-      detail = state.activity?.detail || "";
+      detail = send ? "" : state.activity?.detail || "";
     } else {
       text = STATE_LABELS[state.rook] || "";
     }
@@ -1338,7 +1340,11 @@
         const flights = liveFlights;
         if (typeof o.flights_view === "string") flights.setView(o.flights_view);
         flights.setColors(o.planet_colors);
-        if (Array.isArray(o.send)) flights.send(o.send, now, sendFormAt === null ? 0 : sendFormAt + SEND_SETTLE - now);
+        // Linux starts a send's fan only while Rook thinks aloud. Outcomes still reach a fan that shows.
+        const fan = state.rook === "thinking" && !state.quiet && !state.dark;
+        if (Array.isArray(o.send) && (fan || !o.send.some((e) => e?.name || e?.thread))) {
+          flights.send(o.send, now, sendFormAt === null ? 0 : sendFormAt + SEND_SETTLE - now);
+        }
         if (Array.isArray(o.flights)) flights.apply(o.flights, now);
         if (o.flight_pulse && typeof o.flight_pulse === "object") flights.pulse(o.flight_pulse.id, o.flight_pulse.way, now);
       }
