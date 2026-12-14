@@ -24,6 +24,7 @@ import threading
 import time
 from uuid import uuid4
 
+import ble_proximity
 import desk
 import journal
 import local_tls
@@ -51,7 +52,11 @@ SERVE_PORT = 8447  # The HTTPS port tailscale serve gives the phone, so the serv
 # device with no tailnet. ROOK_PHONE_PORT gives it a port of its own; else it is PORT.
 LAN_ENV, LAN_PORT_ENV = "ROOK_PHONE_LISTEN", "ROOK_PHONE_PORT"
 TLS_ENV, TLS_PORT_ENV = "ROOK_PHONE_TLS", "ROOK_PHONE_TLS_PORT"
+BLE_PROXIMITY_ENV = "ROOK_BLE_PROXIMITY"
 DESKTOP_ROUTE_IDLE_SECONDS = 120  # Route proactive Web Push updates after 2 min of desktop inactivity (or screen lock).
+BLE_AWAY_MIN_IDLE_SECONDS = 10.0  # Instant walk-away routing when BLE beacon is away and HID is idle >= 10 s.
+PHONE_SESSION_TTL_SECONDS = 900.0  # Keep active phone-session routing for 15 min unless owner returns to the laptop.
+AT_DESK_RETURN_IDLE_SECONDS = 15.0  # Fresh Mac HID input after a phone turn (within 15s) snaps routing back to desktop.
 TAILSCALE_SECONDS = 3  # How long one read of the tailnet name may wait for tailscale status.
 NAME_RETRY_SECONDS = 60  # A request with an unknown Host reads the tailnet name again, at most this often.
 ADMIT_SECONDS = 5  # A command whose admission write takes longer is refused with a 5xx, and the app retries it.
@@ -374,40 +379,13 @@ class PhoneSession:
         self._turn_speech = {}  # turn_id: speech_id
         self._turn_text = {}  # turn_id: spoken text for lazy re-render after SpeechStore TTL expires.
         self._turn_origin = {}  # turn_id: {"client": ..., "source": ...} for smart push gating.
+        self._phone_session_at = None  # Monotonic time of last phone-origin turn; cleared when owner returns to laptop.
         self._event_routes = {}  # seq: "phone" | "desktop" remembered for SSE reconnect replay.
+        self._desktop_spoken_turns = deque(maxlen=64)  # Turns already spoken on Mac speakers: never replay on phone.
+        self.proximity = ble_proximity.ProximityTracker()
+        self.ble_scanner = None
 
     # Events.
-    @staticmethod
-    def _should_tag_route(kind, data):
-        return isinstance(data, dict) and (
-            (kind == "request" and data.get("state") in ("answered", "closed")) or kind == "notice"
-        )
-
-    def _event_route(self, turn, kind="request", data=None, origins=None):
-        """Return 'phone' when thin clients should auto-play/notify for this event, else 'desktop'."""
-        origin = None
-        if turn:
-            if origins and turn in origins:
-                origin = origins[turn]
-            elif turn in self._turn_origin:
-                origin = self._turn_origin[turn]
-        if origin is None and isinstance(data, dict) and (data.get("client") or data.get("source")):
-            origin = {
-                "client": str(data.get("client") or ""),
-                "source": str(data.get("source") or ""),
-            }
-        if origin:
-            client = origin.get("client") or ""
-            source = origin.get("source") or ""
-            # Turns spoken/typed at the desktop already played on desktop speakers: never echo on phone.
-            if client == "desktop" and source in ("spoken", "typed"):
-                return "desktop"
-            # Turns originated from a paired phone/watch always route back to the phone.
-            if client and client != "desktop":
-                return "phone"
-        # Proactive watcher / timer / notice turns route to phone only when desktop is away (lock/idle).
-        return "phone" if self._desktop_away() else "desktop"
-
     def publish(self, event):
         with self.lock:
             subscribers = list(self.subscribers)
@@ -417,11 +395,6 @@ class PhoneSession:
     def stored(self, seq, kind, data):
         """The record's hook: an event committed, on the record's worker, in commit order."""
         route = None
-        if self._should_tag_route(kind, data):
-            route = self._event_route(data.get("turn"), kind, data=data)
-            self._event_routes[seq] = route
-            if len(self._event_routes) > 256:
-                self._event_routes.pop(next(iter(self._event_routes)))
         push_always = os.environ.get("ROOK_PUSH_ALWAYS", "").strip() == "1"
         if isinstance(data, dict):
             turn = data.get("turn")
@@ -430,13 +403,20 @@ class PhoneSession:
                 if self.latest_turn_info.get("turn") == turn:
                     self.latest_turn_info["speech_id"] = data["id"]
             elif kind == "request" and data.get("state") == "accepted" and turn:
+                client_name = str(data.get("client") or "")
+                source_name = str(data.get("source") or "")
                 self._turn_origin[turn] = {
-                    "client": str(data.get("client") or ""),
-                    "source": str(data.get("source") or ""),
+                    "client": client_name,
+                    "source": source_name,
                 }
                 if len(self._turn_origin) > 64:
                     self._turn_origin.pop(next(iter(self._turn_origin)))
+                if client_name and client_name != "desktop":
+                    self._phone_session_at = time.monotonic()
+                elif client_name == "desktop" and source_name in ("spoken", "typed"):
+                    self._phone_session_at = None
             elif kind == "request" and data.get("state") == "answered" and turn:
+                route = self._event_route(turn, "request")
                 raw_answer = (data.get("answer") or data.get("spoken") or data.get("text") or "").strip()
                 if raw_answer and raw_answer.upper() != "PASS":
                     spoken = raw_answer.split("\n\n", 1)[0].strip() or raw_answer
@@ -451,13 +431,14 @@ class PhoneSession:
                         }
                     self._maybe_send_web_push(turn=turn, kind="request")
             elif kind in ("answer", "reply", "done") and turn:
+                route = self._event_route(turn, kind)
                 text = (data.get("spoken") or data.get("answer") or data.get("text") or "").strip()
                 if text and text.upper() != "PASS":
                     spoken = text.split("\n\n", 1)[0].strip() or text
                     self._turn_text[turn] = spoken
                     if len(self._turn_text) > 32:
                         self._turn_text.pop(next(iter(self._turn_text)))
-                    if self._event_route(turn, kind, data=data) == "phone" or push_always:
+                    if route == "phone" or push_always:
                         self.latest_turn_info = {
                             "turn": turn,
                             "preview": spoken[:240],
@@ -465,10 +446,11 @@ class PhoneSession:
                         }
                     self._maybe_send_web_push(turn=turn, kind=kind)
             elif kind == "notice":
+                route = self._event_route(turn, "notice")
                 text = (data.get("text") or data.get("summary") or "").strip()
                 if text:
                     if turn:
-                        self._turn_text.setdefault(turn, text)
+                        self._turn_text[turn] = text
                         if len(self._turn_text) > 32:
                             self._turn_text.pop(next(iter(self._turn_text)))
                     if route == "phone" or push_always:
@@ -478,9 +460,50 @@ class PhoneSession:
                             "speech_id": self._turn_speech.get(turn) if turn else None,
                         }
                     self._maybe_send_web_push(turn=turn, kind="notice")
-        out_data = {**data, "route": route} if route is not None else data
+        out_data = self._annotate_route(kind, data, replay=False, seq=seq, route=route)
         if self.subscribers:
             self.publish(server.Event(kind, out_data, seq))
+
+    def _annotate_route(self, kind, data, *, replay=False, seq=None, route=None):
+        if isinstance(data, dict) and (
+            (kind == "request" and data.get("state") in ("answered", "closed")) or kind == "notice"
+        ):
+            if route is None and seq is not None and seq in self._event_routes:
+                route = self._event_routes[seq]
+            if route is None:
+                route = self._event_route(data.get("turn"), kind, replay=replay)
+            if not replay and seq is not None:
+                self._event_routes[seq] = route
+                if len(self._event_routes) > 256:
+                    self._event_routes.pop(next(iter(self._event_routes)))
+            return {**data, "route": route}
+        return data
+
+    def mark_spoken_on_desktop(self, turn_id):
+        """Record that desktop speakers already spoke this turn so phone clients never take over or echo it."""
+        if turn_id and turn_id not in self._desktop_spoken_turns:
+            self._desktop_spoken_turns.append(turn_id)
+
+    def _event_route(self, turn, kind="request", *, replay=False):
+        """Return 'phone' when thin clients should auto-play/notify for this event, else 'desktop'."""
+        if turn and turn in self._desktop_spoken_turns:
+            return "desktop"
+        origin = self._turn_origin.get(turn) if turn else None
+        if origin:
+            client = origin.get("client") or ""
+            source = origin.get("source") or ""
+            # Turns spoken/typed at the desktop already played on desktop speakers: never echo on phone.
+            if client == "desktop" and source in ("spoken", "typed"):
+                return "desktop"
+            # Turns originated from a paired phone/watch always route back to the phone.
+            if client and client != "desktop":
+                return "phone"
+        elif replay and kind != "notice":
+            # On SSE reconnect replay, unknown historical request turns fail closed to 'desktop' so reconnecting
+            # never replays old desk turns onto phone speakers.
+            return "desktop"
+        # Proactive watcher / timer / notice turns route to phone only when desktop is away (BLE/lock/idle).
+        return "phone" if self._desktop_away() else "desktop"
 
     def _desktop_idle_seconds(self):
         """Return seconds since desktop input, preferring OS-wide HID idle time when available."""
@@ -499,8 +522,24 @@ class PhoneSession:
             candidates.append(max(0.0, time.monotonic() - last_key))
         return min(candidates) if candidates else float(DESKTOP_ROUTE_IDLE_SECONDS)
 
+    def _phone_session_active(self):
+        """True when the owner's last turn came from a paired phone and they have not actively returned to the laptop."""
+        if self._phone_session_at is None or not self.has_connected_client():
+            return False
+        since_phone = max(0.0, time.monotonic() - self._phone_session_at)
+        if since_phone > PHONE_SESSION_TTL_SECONDS:
+            self._phone_session_at = None
+            return False
+        idle = self._desktop_idle_seconds()
+        # A fresh keypress on the laptop *after* the phone turn (within AT_DESK_RETURN_IDLE_SECONDS) means the owner
+        # sat back down at the desk -> clear phone-session routing immediately.
+        if idle < since_phone and idle < AT_DESK_RETURN_IDLE_SECONDS:
+            self._phone_session_at = None
+            return False
+        return idle >= BLE_AWAY_MIN_IDLE_SECONDS
+
     def _desktop_away(self):
-        """True when the desktop screen is locked or HID input has been idle past DESKTOP_ROUTE_IDLE_SECONDS."""
+        """True when the desktop screen is locked, an active phone session is underway, BLE proximity is away with >=10s idle, or HID idle exceeds threshold."""
         platform = getattr(desk, "PLATFORM", None)
         lock_fn = getattr(platform, "screen_locked", None)
         if callable(lock_fn):
@@ -509,7 +548,12 @@ class PhoneSession:
                     return True
             except Exception:
                 pass
-        return self._desktop_idle_seconds() >= DESKTOP_ROUTE_IDLE_SECONDS
+        if self._phone_session_active():
+            return True
+        idle = self._desktop_idle_seconds()
+        if self.proximity.is_away() and idle >= BLE_AWAY_MIN_IDLE_SECONDS:
+            return True
+        return idle >= DESKTOP_ROUTE_IDLE_SECONDS
 
     def _device_connected(self, device_id):
         srv = self.server
@@ -520,11 +564,48 @@ class PhoneSession:
             return False
         return any(not getattr(s, "closed", False) for s in streams.get(device_id, ()))
 
+    def has_connected_client(self):
+        """True when any paired non-local device (e.g. RookiOS) has an open, non-closed SSE stream."""
+        srv = self.server
+        if not srv:
+            return False
+        streams = getattr(srv, "_streams_by_device", None)
+        if not isinstance(streams, dict):
+            return False
+        for device_id, bucket in streams.items():
+            if not device_id or device_id == "local-presence":
+                continue
+            if any(not getattr(s, "closed", False) for s in bucket):
+                return True
+        return False
+
+    def is_away_routed(self):
+        """True when proactive speech should route to a connected mobile client and stay quiet on desktop speakers."""
+        if not self.has_connected_client():
+            return False
+        platform = getattr(desk, "PLATFORM", None)
+        lock_fn = getattr(platform, "screen_locked", None)
+        if callable(lock_fn):
+            try:
+                if lock_fn() is True:
+                    return True
+            except Exception:
+                pass
+        if self._phone_session_active():
+            return True
+        return bool(self.proximity.is_away() and self._desktop_idle_seconds() >= BLE_AWAY_MIN_IDLE_SECONDS)
+
     def _should_send_web_push(self, turn=None, kind="request"):
         if not self.push_subs.list():
             return False
         if os.environ.get("ROOK_PUSH_ALWAYS", "").strip() == "1":
             return True
+        if turn and turn in self._desktop_spoken_turns:
+            return False
+        # When a paired client (e.g. RookiOS) already holds an active SSE stream, it handles its own native
+        # notification and audio playback — suppress duplicate PWA Web Push notifications.
+        if self.has_connected_client():
+            return False
         origin = self._turn_origin.get(turn) if turn else None
         if origin:
             client = origin.get("client") or ""
@@ -765,22 +846,15 @@ class PhoneSession:
         rows = await asyncio.to_thread(journal.read_events, self.c.journal.file, cursor, upto)
         if rows is None:
             return None
-        batch_origins = {}
-        events = []
+        out = []
         for seq, kind, data in rows:
             if isinstance(data, dict) and kind == "request" and data.get("state") == "accepted" and data.get("turn"):
-                batch_origins[data["turn"]] = {
-                    "client": str(data.get("client") or ""),
-                    "source": str(data.get("source") or ""),
-                }
-            out_data = data
-            if self._should_tag_route(kind, data) and "route" not in data:
-                route = self._event_routes.get(seq) or self._event_route(
-                    data.get("turn"), kind, data=data, origins=batch_origins
+                self._turn_origin.setdefault(
+                    data["turn"],
+                    {"client": str(data.get("client") or ""), "source": str(data.get("source") or "")},
                 )
-                out_data = {**data, "route": route}
-            events.append(server.Event(kind, out_data, seq))
-        return events
+            out.append(server.Event(kind, self._annotate_route(kind, data, replay=True, seq=seq), seq))
+        return out
 
     async def watch_lists(self):
         """While a client is attached, note when the work list or the mailbox changed, as a stored event, so a
@@ -1310,19 +1384,35 @@ class PhoneSession:
                     print(f"rook: the phone server does not listen on {lan['lan']}: {error.strerror or error}. It "
                           "listens on loopback only.", file=sys.stderr)
                     lan = {}
-            if self.server and tls_extra and tls_extra.get("tls_bundle"):
-                bundle = tls_extra["tls_bundle"]
-                tport = self.server.tls_port or tls_extra["tls_port"]
-                tls_hosts = [f"{h}:{tport}" for h in bundle.hostnames] + [f"{ip}:{tport}" for ip in bundle.ips]
-                self.server.allow_hosts(tls_hosts)
-                primary = next((h for h in bundle.hostnames if h != "localhost"), "localhost")
-                print(f"rook: local HTTPS ready at https://{primary}:{tport} (cert setup: /cert)", file=sys.stderr)
+            if self.server:
+                http_ports = {self.server.port}
+                if self.server.lan_port:
+                    http_ports.add(self.server.lan_port)
+                if tls_extra and tls_extra.get("tls_bundle"):
+                    bundle = tls_extra["tls_bundle"]
+                    tport = self.server.tls_port or tls_extra["tls_port"]
+                    tls_hosts = [f"{h}:{tport}" for h in bundle.hostnames] + [f"{ip}:{tport}" for ip in bundle.ips]
+                    http_hosts = [
+                        f"{host}:{hp}"
+                        for hp in http_ports
+                        for host in (*bundle.hostnames, *bundle.ips)
+                    ]
+                    self.server.allow_hosts(tls_hosts + http_hosts)
+                    primary = next((h for h in bundle.hostnames if h != "localhost"), "localhost")
+                    print(f"rook: local HTTPS ready at https://{primary}:{tport} (cert setup: /cert)", file=sys.stderr)
+                elif lan:
+                    local_host = await asyncio.to_thread(local_tls.local_hostname)
+                    self.server.allow_hosts([f"{local_host}:{hp}" for hp in http_ports])
         except Exception as error:
             print(f"rook: the phone server did not start: {type(error).__name__}", file=sys.stderr)
             self.server = None
             return None
         self.c.journal.on_event = self.stored
         await self.read_name()
+        if os.environ.get(BLE_PROXIMITY_ENV, "").strip().lower() in ("1", "true", "yes"):
+            scanner = ble_proximity.MacBleScanner(self.proximity)
+            if scanner.start():
+                self.ble_scanner = scanner
         return self.server
 
     async def read_name(self):
@@ -1340,6 +1430,9 @@ class PhoneSession:
             self.c.loop.create_task(self.read_name())
 
     async def stop(self):
+        if self.ble_scanner:
+            scanner, self.ble_scanner = self.ble_scanner, None
+            scanner.stop()
         if self.lists_task:
             self.lists_task.cancel()
         for turn in list(self.speech_workers):
