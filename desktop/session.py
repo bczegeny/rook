@@ -595,6 +595,13 @@ class PhoneSession:
         return {"protocol": PROTOCOL, **durable, **live, "work": listed, "mailbox": mail,
                 "focus": focus and {"topic": focus.get("topic"), "until": focus.get("until")}}
 
+    def panel_flights(self):
+        return self.c.flights_sent or []
+
+    @property
+    def panel_media(self):
+        return self.c.panel_media
+
     async def work(self):
         return await asyncio.to_thread(read_work)
 

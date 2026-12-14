@@ -2599,7 +2599,16 @@ def check_agent():
                         assert (str(ROOK_AGENTS_MD) in err.getvalue()) is left_out and "Metric" not in err.getvalue()
                 # A workspace skill that is not UTF-8 still starts the session, its body read as the agent would.
                 workspace_md.write_bytes(b"---\nname: workspace\n---\n\nMachine \xff oak.\n")
-                c, _, _ = await start_session("claude")
+                from unittest.mock import patch
+                which = shutil.which
+                with patch.object(shutil, "which", lambda name: "/bin/t3" if name == "t3" else which(name)):
+                    c, _, _ = await start_session("claude")
+                await c.agent_reader
+                c.agent.stdout = asyncio.StreamReader()
+                c.agent.stdout.feed_data(b'{"type":"system","subtype":"init","mcp_servers":[]}\n')
+                c.agent.stdout.feed_eof()
+                await c.read_stream()
+                assert c.t3_status == "not-running"
                 setup = "\n".join(strings(c.check_setup))
                 assert "Machine � oak." in setup and setup.endswith("Then reply ready."), setup[-200:]
                 assert ("The rook:delegate and rook-user:workspace skills are loaded below. Do not load either again unless a "
@@ -4471,6 +4480,10 @@ def check_agent():
                 assert "scoped to each target" in upgraded and old_bullet not in upgraded, upgraded
             custom = "- **Send their full words to agents.** Summarize first unless I say verbatim."
             assert upgrade_starter_personality(custom) == custom
+            starter = (ROOT / "prompts/personality.md").read_text().strip()
+            previous = starter.split("- **Agent updates in plain words.**")[0].rstrip()
+            assert upgrade_starter_personality(previous) == upgrade_starter_personality(starter) == starter
+            assert upgrade_starter_personality(previous + "\nBe brief.") == previous + "\nBe brief."
             rc.interrupt()
             assert rc.turn_sent_quotes == {} and rc.pending_quote_calls == {}
         finally:
@@ -5716,6 +5729,60 @@ def check_speech():
     agent and speech worker. Run it with Rook's Python:
     ~/.local/share/rook/venv/bin/python desktop/rook.py --check-speech"""
     from types import SimpleNamespace
+    import queue
+    from unittest.mock import patch
+
+    # Drive the worker's real command loop with no model or audio device.
+    commands, reports, synthesized = queue.Queue(), queue.Queue(), []
+
+    def generate(text, stop, voices):
+        synthesized.append(text)
+
+    def play(rate, volume, generate, text, stop, voiced, start, length, played, levels, muted):
+        generate(text, stop)
+        start()
+        assert muted.wait(2) and not stop.is_set()
+        played[:] = [240, 0, 240]
+
+    def send_command(kind, **fields):
+        commands.put(json.dumps({"type": kind, **fields}))
+
+    def report():
+        return json.loads(reports.get(timeout=2))
+
+    with patch.object(speech, "load", lambda args: (24000, generate)), patch.object(_desk, "play_pcm", play), \
+            patch.object(sys, "argv", ["speech.py"]), patch.object(sys, "stdin", iter(commands.get, None)), \
+            patch.object(speech, "print", lambda row, **kw: reports.put(row), create=True):
+        runner = threading.Thread(target=speech.main, daemon=True)
+        runner.start()
+        try:
+            send_command("mute", on=True)
+            send_command("speak", id="probe", text="Ready.", volume=0)
+            assert report()["id"] == "probe"
+            began = time.monotonic()
+            send_command("speak", id="quiet", text="Quiet.", read=0.04)
+            assert report() == {"id": "quiet", "event": "start"}
+            assert report() == {"id": "quiet", "event": "length", "seconds": 0.04}
+            end = report()
+            assert end["id"] == "quiet" and end["error"] is None and end["seconds"] == 0 and not synthesized
+            assert time.monotonic() - began >= 0.04
+            send_command("mute", on=False)
+            began = time.monotonic()
+            send_command("speak", id="playing", text="Already playing.", read=0.08)
+            send_command("speak", id="queued", text="Next.", read=30)
+            assert report() == {"id": "playing", "event": "start"}
+            send_command("mute", on=True)
+            assert report() == {"id": "playing", "event": "length", "seconds": 0.08}
+            end = report()
+            assert end["id"] == "playing" and end["error"] is None and end["seconds"] == 0
+            assert time.monotonic() - began >= 0.08
+            assert report() == {"id": "queued", "event": "start"} and report()["seconds"] == 30
+            send_command("stop")
+            assert report()["id"] == "queued" and synthesized == ["Already playing."]
+        finally:
+            commands.put(None)
+            runner.join(2)
+        assert not runner.is_alive() and reports.empty()
 
     answers = [
         ("one_plain", "The build is green.", False),
@@ -5783,6 +5850,7 @@ def check_speech():
         c.__dict__.update(
             agent=SimpleNamespace(returncode=None, stdout=None), warming=False, warm_waits=0, pending_turns=set(),
             latest_turn=None, turn_spoken=[], scene_steps=scene_steps, held_note=None, spoke_at=None, playing=set(),
+            turn_lock=asyncio.Lock(), talking=lambda: False, recording=False,
             silenced_at=None, silenced_turn=None, missed_events=0, fired=[], dark=None, matt_turn=False,
             dark_turn=None, dark_call=None, session="s", waiters={}, permission=None, last_reply={}, voice_id=None,
             voice_texts={}, voice_steps={}, step_loop=None, step_task=None, step_lit=False, speech_rate=0.0,
@@ -7242,6 +7310,42 @@ def check_speech():
                     else:
                         os.environ["ROOK_NO_MODEL_DOWNLOAD"] = orig_no_dl
 
+        # Disabling call hold wakes the waiting delivery and invalidates both kinds of microphone read.
+        c, sent, *_ = make_companion()
+        caller = {"name": "Zoom", "stream": 42}
+        gate = asyncio.Event()
+
+        async def slow_mic(timeout):
+            await gate.wait()
+            return [caller]
+
+        c.microphone_streams = slow_mic
+        c.call_release, c.hold_seen, c.call_seen_at = {"old"}, {"call": [caller]}, time.time()
+        c.deliver_hold_reason = "microphone"
+        c.media_ducker = SimpleNamespace(call_hold=True)
+        reading = asyncio.create_task(c.microphone_busy())
+        releasing = asyncio.create_task(c.call_request("muted"))
+        waiting = asyncio.create_task(c.wait_call_tick())
+        await asyncio.sleep(0)
+        c.args = SimpleNamespace(voice=None, voice_pace=-0.2, voice_volume=0.5, voice_temperature=0.6)
+        c.voice_lock, c.send_font, c.arm_talk_keys, c.talk_key_names = asyncio.Lock(), lambda: None, lambda saved: None, []
+        c.voice_settings = {key: value for key, (value, _) in c.voice_values().items()}
+        c.voice_settings["medium_voice_url"] = relay.MEDIUM_VOICE_URL or relay.medium_voice_url()
+        c.restore_media_duck = lambda: setattr(c, "duck_wanted", False)
+        c.duck_wanted = True
+        with patch.object(relay, "read_settings", return_value=({"call_hold": "off", "voice_muted": "on"}, {})):
+            applied = await c.request("apply", "A sample.")
+        assert applied["ok"] and not applied["said"] and not c.duck_wanted
+        assert sent == [(0, {"type": "mute", "on": True})]
+        assert (await c.request("audition", '[{"text":"A sample."}]'))["refused"] == "muted"
+        await asyncio.wait_for(waiting, 0.2)
+        assert not c.media_ducker.call_hold and not c.call_seen_at and not c.hold_seen and not c.deliver_hold_reason
+        assert await c.microphone_busy() == [] and c.call_release is None
+        assert (await c.request("apply", ""))["ok"] and sent[-1][1] == {"type": "mute", "on": False}
+        gate.set()
+        assert await reading == [] and not (await releasing)["released"] and c.media_ducker.call_hold
+        assert await c.microphone_busy() == [caller]
+
         # 17. WoW Friend respelling: captions keep the written text while both voice engines receive "wow friend".
         import speech
         for written, spoken_want in (
@@ -7301,6 +7405,7 @@ def check_speech():
         finally:
             speech.prompted = before
         assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
+        assert json.loads(heard_by_voice[-1])["read"] == 0.4
         # On a Mac, RookHelper's pipe gets each caption and level as one line for its presence page. Linux: no line.
         # A broken pipe never raises into show(). A missing, closing or full pipe gets no line and no error.
         piped, buffered = [], [0]
@@ -7380,6 +7485,8 @@ def check_speech():
                     await Companion.read_mac_helper(c, helper)
                 del piped[:]
                 c.make_mac_talk_router = lambda: None
+                c.mac_helper.stdin.drain = lambda: asyncio.sleep(0)
+                c.loop, c.panel_lock = asyncio.get_running_loop(), asyncio.Lock()
                 cleared = []
                 c.panel_media["m1"] = "/tmp/example.png"
                 c.phone = SimpleNamespace(server=SimpleNamespace(clear_media=lambda: cleared.append(True)))
@@ -7387,7 +7494,47 @@ def check_speech():
                 assert not c.panel_media and cleared == [True], (c.panel_media, cleared)
                 c.phone = None
                 assert [json.loads(line) for line in piped] == [
-                    {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}}]
+                    {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}},
+                    {"event": "panel", "revision": 0, "open": False, "width": 360, "demo": "live"}]
+
+                docked, controls = [], []
+                c.phone = SimpleNamespace(server=SimpleNamespace(set_panel_docked=docked.append))
+                out = c.mac_helper.stdout = asyncio.StreamReader()
+
+                def respond(line):
+                    command = json.loads(line)
+                    controls.append(command)
+                    out.feed_data((json.dumps({**command, "event": "panel_applied", "monitor": "Desk",
+                                               "width": min(400, command["width"])}) + "\n").encode())
+
+                async def panel(action, **options):
+                    return await c.request("panel", json.dumps({"action": action, **options}))
+
+                c.mac_helper.stdin.write = respond
+                reader = asyncio.create_task(c.read_mac_helper(c.mac_helper))
+                try:
+                    opened, closed = await asyncio.gather(panel("open", width=550), panel("toggle"))
+                    assert controls[0]["width"] == 480 and opened == {
+                        "ok": True, "open": True, "width": 400, "monitor": "Desk", "demo": "live"}
+                    assert not closed["open"] and not (await panel("demo", mode="bad"))["ok"]
+                    demo = await panel("demo", mode="orrery", width=1)
+                    assert demo["open"] and demo["demo"] == "orrery" and demo["width"] == 280
+                    respond(json.dumps(controls[1]))  # A late close must not undo this preview.
+                    await asyncio.sleep(0)
+                    assert await panel("status") == demo
+                    assert not (await panel("close"))["open"]
+                    assert (await panel("toggle"))["open"]
+                    out.feed_data(b'{"event":"panel_close"}\n')
+                    async with asyncio.timeout(1):
+                        while c.panel_open:
+                            await asyncio.sleep(0)
+                    assert docked == [True, False, True, False, True, False]
+                    assert (await panel("open"))["open"]
+                finally:
+                    out.feed_eof()
+                    await reader
+                    c.phone = None
+                assert docked[-2:] == [True, False]
                 # The panel's typing box: RookHelper's typed line is the owner's typed request, as on Linux.
                 asked = []
                 pictures = []

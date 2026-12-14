@@ -1,13 +1,13 @@
 ---
 name: settings
-description: "Switch between the desktop Panel and Overlay, or change basic settings by voice: voice and engine, speed, volume, expressiveness, caption font, light-theme dust, listening after Rook talks, Smart Turn, recording length, talk keys, screenshots, main agent and model, names Rook uses, update checks, nightly reflection, memory, and how Rook talks. Use when ⟦owner⟧ asks to change, compare, revert or check one, such as \"change your voice\", \"use Quiet Pilot\", \"use your medium voice\", \"talk slower\", \"quieter\", \"change the temperature\", \"try the mono font\", \"change light mode dust\", \"listen after you ask me\", \"turn on smart turn\", \"live on that screen\", \"go back to the previous one\", \"use Gemini\", \"say X like Y\", \"which model are you on\", \"be more friendly\", \"call yourself Nova\", \"stop checking for updates\" or \"install the update\". Colours, layout and behaviour go to the build thread."
-allowed-tools: Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py panel *), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py get*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py voices*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py fonts*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dusts*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py screens*), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py set *), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py agent use *), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py pronounce *), Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py update --install), Read(~/.config/rook/personality.md), Edit(~/.config/rook/personality.md)
+description: "Switch between the desktop Panel and Overlay, or change basic settings by voice: voice and engine, mute, call hold, speed, volume, expressiveness, caption font, light-theme dust, listening after Rook talks, Smart Turn, recording length, talk keys, screenshots, main agent and model, names Rook uses, update checks, nightly reflection, memory, and how Rook talks. Use when ⟦owner⟧ asks to change, compare, revert or check one, such as \"change your voice\", \"use Quiet Pilot\", \"use your medium voice\", \"talk slower\", \"quieter\", \"change the temperature\", \"try the mono font\", \"change light mode dust\", \"listen after you ask me\", \"turn on smart turn\", \"live on that screen\", \"go back to the previous one\", \"use Gemini\", \"say X like Y\", \"which model are you on\", \"be more friendly\", \"call yourself Nova\", \"stop checking for updates\" or \"install the update\". Colours, layout and behaviour go to the build thread."
+allowed-tools: Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py panel *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py get*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py voices*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py fonts*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dusts*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py screens*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py set *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py agent use *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py pronounce *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py update --install), Read(~/.config/rook/personality.md), Edit(~/.config/rook/personality.md)
 ---
 
 # Rook's settings
 
 For “go to Panel”, run `relay.py panel open`. For “switch to Overlay”, run `relay.py panel close`.
-Use `relay.py panel status` to check the current mode. The Panel is the right column on Linux.
+Use `relay.py panel status` to check the current mode. The Panel occupies the right side of the screen.
 
 You may change exactly the settings in this table yourself. Everything else about you, such as your other colours, layout, prompt, or behaviour, is a change to Rook's code. Hand that to the build thread, as your system prompt says, and never attempt it here. Two exceptions: ⟦Owner⟧'s model choices for the threads you start are Rook's models file, which you change yourself with `relay.py models set`, as the rook:delegate skill's models.md says. And how you talk lives in `~/.config/rook/personality.md`, which you edit only when ⟦owner⟧ tells you to change how you talk or behave, as your system prompt says.
 
@@ -15,8 +15,10 @@ You may change exactly the settings in this table yourself. Everything else abou
 |---|---|---|
 | `voice` | The small voice, by its catalogue name. It is also the medium voice's fallback | One of the voices `relay.py voices` lists |
 | `voice_engine` | Which voice speaks: the small one on this computer, or the medium one on its own voice server | `small` (the default) or `medium` |
-| `voice_medium` | The medium voice | `late-night-architect` (the default), `quiet-pilot`, `fireside-alto`, `ember`, `coastal-calm`, `lone-star`, `soft-synth`, `coffee-desk`, or `sound-engineer` |
-| `speed` | How fast the voice speaks. Higher is faster | 1 to 100. Default is 75 |
+| `voice_medium` | The medium voice | `sound-engineer` (the default), `late-night-architect`, `quiet-pilot`, `fireside-alto`, `ember`, `coastal-calm`, `lone-star`, `soft-synth`, or `coffee-desk` |
+| `speed` | How fast the voice speaks. Higher is faster | 1 to 100. Default is 70 |
+| `voice_muted` | Mute desk speech and keep captions. Phone audio and the volume setting stay the same. | `off` (the default) or `on` |
+| `call_hold` | Hold updates while another app uses the microphone | `on` (the default) or `off` |
 | `volume` | Speech volume. Higher is louder | 1 to 100, or 0 for silent |
 | `expressiveness` | How freely the voice varies. Higher is more expressive | 1 to 100. Default is 60 |
 | `font` | The font of Rook's captions and labels on screen | One of the fonts `relay.py fonts` lists |
@@ -65,9 +67,11 @@ Change only what ⟦owner⟧ asks for. A new voice keeps the current speed, volu
 
 ## Commands
 
-The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/usr/bin/python`.
+The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `⟦python⟧`.
 
 - `relay.py get` prints each setting, its value, and where the value comes from.
+- "Mute yourself" or "stop talking out loud" means `relay.py set voice_muted on`. "Unmute" means `relay.py set voice_muted off`.
+- "Keep talking during calls" means `relay.py set call_hold off`. "Hold updates during calls" means `relay.py set call_hold on`.
 - `relay.py voices` lists every voice with a short description. The current one is marked.
 - `relay.py set voice "<name>"` switches the voice. Add `--say "<one short line>"` only when ⟦owner⟧ asks to hear a demo, and the new voice says the line.
 - `relay.py set voice previous` goes back to the voice before the last change.
@@ -91,7 +95,7 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/
 - "Say X like Y" means `relay.py pronounce add "X" "Y"`. It changes only what you say, never captions, and only on the voice in use. Add `--voice small|medium` for the other voice. `pronounce list` and `pronounce remove "X"` show or undo one. `pronounce medium-fixes off` stops Rook's built-in respellings on the medium voice, for a larger voice model, and `on` restores them.
 - When the voice says a word right in one sense and wrong in another, such as "say tear like teer when it means crying", run `relay.py pronounce sense add "tear" "teer" "the noun for a drop from the eye"`. The last part names the sense and follows "only as". The spelling must not be a real word, because captions turn it back into the word. `pronounce sense remove "tear"` undoes it.
 
-`set` checks the value, saves it, and tells the running Rook to apply it. Rook swaps only its speech worker, so the conversation goes on. The command prints the result. When it fails, it prints why, and Rook keeps its old voice.
+`set` checks the value, saves it, and tells the running Rook to apply it. Mute changes immediately. A voice change replaces the speech worker and keeps the conversation. The command prints the result. When it fails, it prints why, and Rook keeps its old voice.
 
 ## The main agent
 
@@ -162,10 +166,10 @@ The swarm redraws at once in the light theme. In the dark theme the choice is sa
 - Speak speed, volume, and expressiveness as points from 1 to 100. Never say raw decimals.
 - Higher means faster, louder, and more expressive. Volume 0 is silent.
 - When ⟦owner⟧ says "temperature" about your voice, ⟦verb:he means|they mean⟧ expressiveness.
-- Rook's default speed is 75, about 10% faster than the medium server's own pace. Normal speed means 75. Default expressiveness is 60.
+- Rook's default speed is 70, about 8% faster than the medium server's own pace. Normal speed means 70. Default expressiveness is 60.
 - Read the current value with `relay.py get` first, and stay inside the range.
 - "A bit faster" means about 10 points up. Use about 10 points for "a bit slower", "a bit louder", "quieter", "steadier", or "more expressive".
 - Near 100 expressiveness, a word may come out less clear.
-- Say the new point value after the change, such as "Speed is at 75 now".
+- Say the new point value after the change, such as "Speed is at 70 now".
 
 Claim only what the command output shows.

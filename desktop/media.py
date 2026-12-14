@@ -681,6 +681,7 @@ class Ducker:
     def __init__(self, state_path, *, ratio=DUCK_RATIO, steps=DUCK_STEPS,
                  step_seconds=DUCK_STEP_SECONDS, tolerance=DUCK_TOLERANCE):
         self.state_path = Path(state_path)
+        self.call_hold = True
         self.ratio = float(ratio)
         self.steps = max(1, int(steps))
         self.step_seconds = max(0.0, float(step_seconds))
@@ -763,14 +764,11 @@ class Ducker:
         streams = [s for s in raw if _stream_is_duckable(s, own_pid)]
         if not streams:
             return []
-        # Never duck while any other program uses the microphone, or when call status cannot be read.
-        callers = _desk.microphone_busy(timeout=timeout)
-        if callers is None:
-            self.last_skip = "microphone_unknown"
-            return []
-        if callers:
-            self.last_skip = "microphone_busy"
-            return []
+        if self.call_hold:
+            callers = _desk.microphone_busy(timeout=timeout)
+            if self.call_hold and (callers is None or callers):
+                self.last_skip = "microphone_unknown" if callers is None else "microphone_busy"
+                return []
         state = state or attention(timeout=timeout)
         players = state["players"]
         music_players = state["music"]

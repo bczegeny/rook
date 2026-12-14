@@ -1943,6 +1943,26 @@ for fname, want_size, want_sha in checks:
 PY
 }
 
+copy_asr_from_cache() {
+  local src="$1"
+  mkdir -p "$(dirname "$ASR_MODEL_DIR")"
+  STAGE_TMP="$(make_stage_dir "$(dirname "$ASR_MODEL_DIR")" ".rook-stage-asr")"
+  if [ "$IS_MAC" -eq 1 ]; then
+    cp -a "$src" "$STAGE_TMP/model"
+  else
+    cp -a --reflink=auto "$src" "$STAGE_TMP/model"
+  fi
+  verify_asr_checksums "$ASR_NAME" "$STAGE_TMP/model" \
+    || die "Recogniser model checksum verification failed in cache." "Check $src."
+  if [ -e "$ASR_MODEL_DIR" ] || [ -L "$ASR_MODEL_DIR" ]; then
+    die "A recogniser model folder already exists at $ASR_MODEL_DIR." \
+        "Check the existing folder and run install/install.sh again."
+  fi
+  mv "$STAGE_TMP/model" "$ASR_MODEL_DIR"
+  rm -rf -- "$STAGE_TMP"
+  STAGE_TMP=""
+}
+
 copy_hf_from_cache() {
   local src_hub="$1"
   local dst_hub="$2"
@@ -2078,14 +2098,24 @@ PY
   ASR_SOURCE="${ASR_META[3]}"
   ASR_MODEL_DIR="${ASR_META[4]}"
   ASR_EXISTS="${ASR_META[5]}"
+  MAC_ASR_DIR="$HOME/Library/Caches/airtype/models/$ASR_DIR_NAME"
 
   if [ "$ASR_EXISTS" = "1" ] && verify_asr_checksums "$ASR_NAME" "$ASR_MODEL_DIR" >/dev/null 2>&1; then
     say "  OK: Recogniser model ($ASR_NAME) is already cached and checksum-verified at $ASR_MODEL_DIR."
+  elif [ "$IS_MAC" -eq 1 ] && [ ! -e "$ASR_MODEL_DIR" ] && [ ! -L "$ASR_MODEL_DIR" ] &&
+       [ -d "$MAC_ASR_DIR" ] && [ ! -L "$MAC_ASR_DIR" ] && [ -z "$(find "$MAC_ASR_DIR" -type l -print)" ] &&
+       verify_asr_checksums "$ASR_NAME" "$MAC_ASR_DIR" >/dev/null 2>&1; then
+    say "  Recovering the verified recogniser model from $MAC_ASR_DIR into $ASR_MODEL_DIR."
+    copy_asr_from_cache "$MAC_ASR_DIR"
   else
     say "  Recogniser model: $ASR_NAME"
     say "  Official source:  $ASR_SOURCE"
     say "  Download size:    $ASR_SIZE"
     if decide_yes_no "--recogniser" "$RECOGNISER_CHOICE" "  Download the speech recogniser model ($ASR_SIZE)?"; then
+      if [ "$IS_MAC" -eq 1 ] && { [ -e "$ASR_MODEL_DIR" ] || [ -L "$ASR_MODEL_DIR" ]; }; then
+        die "The existing recogniser model at $ASR_MODEL_DIR failed verification." \
+            "Move it aside and run install/install.sh again."
+      fi
       mkdir -p "$AIRTYPE_CONFIG_DIR" "$AIRTYPE_MODELS_DIR"
       if [ ! -f "$AIRTYPE_CONFIG_FILE" ]; then
         "$ROOK_VENV/bin/python" - "$AIRTYPE_CONFIG_FILE" "$ASR_NAME" <<'PY'
@@ -2100,22 +2130,7 @@ PY
       fi
       if [ -n "$FROM_CACHE" ] && [ -d "$FROM_CACHE/airtype/models/$ASR_DIR_NAME" ]; then
         say "  Copying recogniser model from local cache ($FROM_CACHE/airtype/models/$ASR_DIR_NAME)..."
-        if [ -e "$ASR_MODEL_DIR" ] || [ -L "$ASR_MODEL_DIR" ]; then
-          die "Existing recogniser model folder at $ASR_MODEL_DIR failed verification." \
-              "Move or remove $ASR_MODEL_DIR and re-run install/install.sh."
-        fi
-        mkdir -p "$(dirname "$ASR_MODEL_DIR")"
-        STAGE_TMP="$(make_stage_dir "$(dirname "$ASR_MODEL_DIR")" ".rook-stage-asr")"
-        if [ "$IS_MAC" -eq 1 ]; then
-          cp -a "$FROM_CACHE/airtype/models/$ASR_DIR_NAME" "$STAGE_TMP/model"
-        else
-          cp -a --reflink=auto "$FROM_CACHE/airtype/models/$ASR_DIR_NAME" "$STAGE_TMP/model"
-        fi
-        verify_asr_checksums "$ASR_NAME" "$STAGE_TMP/model" \
-          || die "Recogniser model checksum verification failed in cache." "Check $FROM_CACHE/airtype/models/$ASR_DIR_NAME."
-        mv "$STAGE_TMP/model" "$ASR_MODEL_DIR"
-        rm -rf -- "$STAGE_TMP"
-        STAGE_TMP=""
+        copy_asr_from_cache "$FROM_CACHE/airtype/models/$ASR_DIR_NAME"
       else
         say "  Downloading recogniser model (using disk temp dir $DL_TMP, never /tmp)..."
         TMPDIR="$DL_TMP" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" \
@@ -2132,6 +2147,10 @@ PY
       say "  Skipped recogniser model download."
       INCOMPLETE_REASONS+=("speech recogniser model (--recogniser yes)")
     fi
+  fi
+  if [ "$IS_MAC" -eq 1 ] && [ -d "$ASR_MODEL_DIR" ] && [ -d "$MAC_ASR_DIR" ] &&
+     [ ! -L "$MAC_ASR_DIR" ] && ! [ "$MAC_ASR_DIR" -ef "$ASR_MODEL_DIR" ]; then
+    say "  Rook left the unused copy at $MAC_ASR_DIR ($(du -sh "$MAC_ASR_DIR" | awk '{print $1}'))."
   fi
 fi
 
@@ -2208,7 +2227,8 @@ defaults = {
     "agent": agent,
     "voice_engine": voice,
     "voice": "Miles",
-    "voice_pace": -0.25,
+    "voice_medium": "sound-engineer",
+    "voice_pace": -0.2,
     "voice_volume": 0.5,
     "voice_temperature": 0.6,
     "recogniser_model": recogniser,
@@ -2367,6 +2387,11 @@ if [ "$VOICE" = "medium" ]; then
     fi
     [ "$MEDIUM_OK" -eq 0 ] || [ "$MEDIUM_SKIP" -eq 1 ] || say "  OK: Medium voice installed in $MEDIUM_DIR."
   fi
+fi
+
+if [ "$IS_MAC" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "${#INCOMPLETE_REASONS[@]}" -eq 0 ]; then
+  step "Checking Python and speech models without XDG overrides"
+  env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME "$ROOK_VENV/bin/python" "$PREFIX/desktop/relay.py" verify --only python,models
 fi
 
 if [ "$AGENT" = "claude" ]; then
