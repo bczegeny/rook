@@ -1109,6 +1109,8 @@ class Watcher:
             # A needs-only watch outlives a dead link: it watches for a wait that must never be missed.
             if gone or not entry.get("needs_only") and now - entry["failed_since"] > UNREACHABLE_SECONDS:
                 self.log("watch_dropped", thread=entry["thread"], machine=entry["machine"], error=error)
+                if gone:
+                    self.keep_work(work.thread_gone, *key, error)
                 self.drop(key, f"Rook's watcher let it go, since it cannot be read: {error}")
             return
         entry["failed_since"] = None
@@ -1446,6 +1448,10 @@ class Watcher:
                 self.sync_build_threads()
                 if self.entries:
                     await self.poll(None if full else dirty)
+                if full and (getattr(self, "_work_reconciled_at", None) is None
+                             or time.monotonic() - self._work_reconciled_at >= 600):
+                    self._work_reconciled_at = time.monotonic()
+                    self.keep_work(work.reconcile, set(self.entries))
                 self.listen(full)
             except Exception as exc:  # The watcher must never take Rook down.
                 self.log("watch_error", error=str(exc))

@@ -201,8 +201,8 @@ def read_work():
             print(f"rook: {msg}", file=sys.stderr)
         return []
     entries.sort(key=lambda e: (e.get("project") or "", -(e.get("changed") or 0)))
-    return [{"id": e["id"], "project": e.get("project"), "wish": e.get("wish"), "state": e.get("state"),
-             "news": e.get("news"), "try": e.get("try")} for e in entries]
+    return [{"id": e["id"], "project": e.get("project"), "wish": work.display_title(e) or e.get("wish"),
+             "state": e.get("state"), "news": e.get("news"), "try": e.get("try")} for e in entries]
 
 
 def read_mailbox():

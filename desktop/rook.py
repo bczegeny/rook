@@ -1796,7 +1796,23 @@ def work_lines(started, log=None):
         if at < started and row.get("event") == "request" and row.get("source", "spoken") in ("spoken", "typed", "side"):
             spoke = at
     try:
-        return work.catch_up(work.load(STATE / "work.json"), spoke, time.time())
+        work_path = STATE / "work.json"
+        now = time.time()
+        if work_path.exists():
+            active = None
+            watch_path = STATE / "watching.json"
+            if watch_path.exists():
+                try:
+                    raw_watch = json.loads(watch_path.read_text())
+                    if isinstance(raw_watch, list):
+                        active = {(item.get("machine"), item.get("thread")) for item in raw_watch
+                                  if isinstance(item, dict) and item.get("thread")}
+                except (OSError, ValueError):
+                    active = None
+            with work.changing(work_path) as data:
+                work.reconcile(data, active, now)
+            return work.catch_up(data, spoke, now)
+        return work.catch_up(work.empty(), spoke, now)
     except Exception as exc:
         if log:
             log("work_error", error=str(exc) or repr(exc))
