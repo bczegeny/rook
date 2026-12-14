@@ -107,7 +107,7 @@ impl Presence {
         if self.name == name {
             if matches!(
                 name,
-                "send_genesis" | "send_turbine" | "send_array" | "breath" | "render"
+                "send_turbine" | "send_array" | "breath" | "render"
             ) {
                 self.since = tick;
                 self.close = None;

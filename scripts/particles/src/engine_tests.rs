@@ -592,6 +592,9 @@ fn genesis_pulse_skips_bang() {
     p.select("send_genesis", 50);
     assert_eq!(p.name, "send_genesis");
     assert!((p.age(50) - 40. * DT).abs() < 1e-5);
+    // A planet's bang selects genesis again mid-gather: the gather clock keeps running.
+    p.select("genesis", 70);
+    assert!((p.age(70) - 60. * DT).abs() < 1e-5);
 }
 
 #[test]
