@@ -13990,9 +13990,9 @@ class Overlay(Gtk.Application):
         if not self.rail_open:
             return
         Overlay._clear_quick_focus(self)
-        if not home:
+        if not home and not getattr(self.carry, "from_hero", False):
             LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.NONE)
-            if not getattr(self.carry, "from_hero", False) and (surface := self.rail_win.get_surface()):
+            if surface := self.rail_win.get_surface():
                 surface.set_input_region(cairo.Region())
         if getattr(self, "_snap_win", None):
             self._snap_preview(None)
@@ -16313,7 +16313,8 @@ class Overlay(Gtk.Application):
 
     def _hover_card(self):
         """Whether the Stop pill shows because the pointer rests on Rook in a turn. It never moves Rook."""
-        return self.hovered and not getattr(self.scene, "home", False) and self.scene.state in ("thinking", "speaking")
+        return (self.hovered and self.scene.state in ("thinking", "speaking")
+                and not (self.scene.state == "thinking" and getattr(self.scene, "quiet", False)))
 
     def _place_card(self, stage):
         x, _, w, _ = stage.panel()
@@ -17056,7 +17057,7 @@ class Overlay(Gtk.Application):
 
     def _held(self):
         """Hovering keeps an error open."""
-        return self.hovered and not getattr(self.scene, "home", False) and self.scene.state == "error"
+        return self.hovered and self.scene.state == "error"
 
     # ---- the written answer ----
     def _build_answer(self):
@@ -18048,10 +18049,11 @@ class Overlay(Gtk.Application):
             self._snap_preview(None)
         if self.rail_open:
             LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.ON_DEMAND)
-        elif getattr(self, "rail_win", None) is not None and not getattr(self, "_rail_fade_id", 0):
+        elif getattr(self, "rail_win", None) is not None:
+            LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.NONE)
             if surface := getattr(self.rail_win, "get_surface", lambda: None)():
                 surface.set_input_region(cairo.Region())
-            if hasattr(self.rail_win, "set_visible"):
+            if not getattr(self, "_rail_fade_id", 0) and hasattr(self.rail_win, "set_visible"):
                 self.rail_win.set_visible(False)
 
     def _carry_cancel(self, *_):
@@ -22258,14 +22260,18 @@ def _check_answer_while_busy():
     ov_stop._centred = True
     ov_stop._hover_card = Overlay._hover_card.__get__(ov_stop)
     ov_stop._canvas_cx = Overlay._canvas_cx.__get__(ov_stop)
-    ov_stop.scene.home, ov_stop.scene.state, ov_stop.scene.lift = True, "ready", 20
+    ov_stop.scene.home, ov_stop.scene.state, ov_stop.scene.quiet, ov_stop.scene.lift = True, "ready", False, 20
     Overlay._hover(ov_stop, True)
     assert ov_stop.hovered and not stop_state["vis"]
-    ov_stop.scene.home, ov_stop.scene.state = False, "thinking"
+    # Even while scene.home is still stale True before Scene.step() runs, thinking reveals Stop (unless quiet).
+    ov_stop.scene.state = "thinking"
     for _ in range(5):
         Overlay._place_stop(ov_stop, home=False)
     assert stop_state["vis"] and stop_state["ms"] == round(WIDTH / 2 - 58 / 2), stop_state
     assert stop_state["mt"] == round(20 + ORB - 28), stop_state
+    ov_stop.scene.quiet = True
+    Overlay._place_stop(ov_stop, home=False)
+    assert not stop_state["vis"], stop_state
     # The box at the panel's foot: Enter sends and clears it, Shift+Enter is the text view's own new line, and
     # whitespace sends nothing. The panel opens with no answer too; it takes the keyboard on demand, never in the game,
     # and closing gives it back.
