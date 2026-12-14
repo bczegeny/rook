@@ -19511,6 +19511,11 @@ def check_desktop():
         await c.replay_presence(c.overlay)
         assert sent[-2] == {"event": "peek", "revision": 4, "on": True, "monitor": "DP-2", "rx": 0.5, "ry": 0.14}
         assert c.quick_key_armed == rook_settings.DEFAULT_QUICK_KEY
+        c.panel_event({"event": "quick_key_refused", "key": rook_settings.DEFAULT_QUICK_KEY,
+                       "owner": "Hyprland", "reason": "reload failed"})
+        assert c.quick_key_armed is None
+        await c.replay_presence(c.overlay)
+        assert c.quick_key_armed == rook_settings.DEFAULT_QUICK_KEY
         for action in ("open", "close", "toggle"):
             assert await c.request("quick_type", json.dumps({"action": action})) == {"ok": True}
             assert sent[-1] == {"event": "quick_type", "action": action}

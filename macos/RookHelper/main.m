@@ -623,6 +623,8 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, copy) NSString *peekDesiredMonitor, *peekCurrentMonitor, *peekSessionId, *companionScreen;
 @property (nonatomic, strong) NSScreen *companionDisplay;
 @property (nonatomic, assign) CGFloat peekRx, peekRy;
+@property (nonatomic, strong) NSScreen *peekDragLastScreen;
+@property (nonatomic, assign) NSPoint peekDragLastPoint;
 @property (nonatomic, assign) NSUInteger peekDragGen;
 @property (nonatomic, strong) NSTimer *peekDragTimer;
 @property (nonatomic, strong) id localMouseUp, globalMouseUp;
@@ -1063,9 +1065,14 @@ static NSPoint parkPoint(NSPoint point, NSRect area) {
     if (NSIsEmptyRect(area)) { [self stopPeekDrag]; return; }
     NSPoint point = parkPoint(NSMakePoint(mouse.x - NSMinX(area) - self.peekGrab.x,
                                          NSMaxY(area) - mouse.y - self.peekGrab.y), area);
-    [self showPeekOn:screen point:point];
+    if (self.peekDragLastScreen != screen || !NSEqualPoints(self.peekDragLastPoint, point)) {
+        self.peekDragLastScreen = screen;
+        self.peekDragLastPoint = point;
+        [self showPeekOn:screen point:point];
+    }
     if (!released && (NSEvent.pressedMouseButtons & 1)) return;
     [self stopPeekDrag];
+    self.peekDragLastScreen = nil;
     self.peekDesiredMonitor = self.peekCurrentMonitor;
     self.peekRx = point.x / NSWidth(area);
     self.peekRy = point.y / NSHeight(area);
@@ -1078,6 +1085,7 @@ static NSPoint parkPoint(NSPoint point, NSRect area) {
 - (void)startPeekDrag:(NSPoint)offset {
     [self cancelMotion];
     self.peekGrab = offset;
+    self.peekDragLastScreen = nil;
     __weak typeof(self) weakSelf = self;
     self.localMouseUp = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp handler:^NSEvent *(NSEvent *event) {
         [weakSelf trackPeekDrag:YES];
@@ -1126,19 +1134,24 @@ static NSPoint parkPoint(NSPoint point, NSRect area) {
 - (void)applyDock:(NSDictionary *)command screen:(NSScreen *)screen seconds:(double)seconds {
     [self cancelMotion];
     self.dockCommand = command;
-    self.dockOpen = [command[@"open"] boolValue] && screen != nil;
+    // Precedence (PeekMode.tla Priority): connected Companion Screen always wins over Panel.
+    BOOL wantOpen = [command[@"open"] boolValue] && screen != nil && self.companionDisplay == nil;
+    self.dockOpen = wantOpen;
     self.dockDisplay = self.dockOpen ? screen.deviceDescription[@"NSScreenNumber"] : nil;
     [self watchOutsideClicks:(self.panelOpen || self.quickOpen) && !self.dockOpen];
-    NSRect area = screen.visibleFrame;
+    NSScreen *active = self.companionDisplay ?: screen;
+    NSRect area = active.visibleFrame;
     NSInteger requested = [command[@"width"] isKindOfClass:NSNumber.class] ? [command[@"width"] integerValue] : 360;
     NSInteger width = MAX(1, MIN(MAX(280, MIN(480, requested)), (NSInteger)(NSWidth(area) * 0.30)));
     NSRect target = self.dockOpen ? NSMakeRect(NSMaxX(area) - width, NSMinY(area), width, NSHeight(area))
-                                  : [self panelFrameOn:screen];
+                                  : [self panelFrameOn:active];
     if (self.peekOn) [self applyPeek];
-    if (!self.dockOpen && self.companionDisplay) [self.panel setFrame:self.companionDisplay.visibleFrame display:YES];
-    else if (!self.peekVisible) [self moveOn:screen to:target seconds:seconds];
-    NSDictionary *state = @{@"event": @"panel_applied", @"revision": command[@"revision"], @"open": @(self.dockOpen),
-                            @"width": @(width), @"monitor": screen.localizedName ?: @"", @"demo": command[@"demo"]};
+    if (self.companionDisplay) [self.panel setFrame:self.companionDisplay.visibleFrame display:YES];
+    else if (!self.peekVisible) [self moveOn:active to:target seconds:seconds];
+    NSString *demo = self.dockOpen ? command[@"demo"] : @"live";
+    NSDictionary *state = @{@"event": @"panel_applied", @"revision": command[@"revision"] ?: @0,
+                            @"open": @(self.dockOpen), @"width": @(width),
+                            @"monitor": active.localizedName ?: @"", @"demo": demo ?: @"live"};
     NSData *data = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
     NSString *js = [NSString stringWithFormat:@"window.rookPresenceHost?.setPanelDock(%@)",
                     [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]];
@@ -1158,6 +1171,12 @@ static NSPoint parkPoint(NSPoint point, NSRect area) {
     }
     BOOL changed = (screen != nil) != (self.companionDisplay != nil);
     self.companionDisplay = screen;
+    if (screen && self.dockOpen) {
+        NSMutableDictionary *close = self.dockCommand ? self.dockCommand.mutableCopy : [NSMutableDictionary dictionary];
+        close[@"open"] = @NO;
+        close[@"demo"] = @"live";
+        [self applyDock:close screen:screen seconds:0];
+    }
     if (changed && notifyPage) {
         [self.webView callAsyncJavaScript:@"window.rookPresenceHost?.apply('overlay', {overlay:{companion_screen:name}})"
             arguments:@{@"name": screen ? self.companionScreen : NSNull.null} inFrame:nil

@@ -914,6 +914,10 @@ def check_presence(phone, scratch):
         assert phone.js("panel().docked && !panel().open && lastForm().state === 'thinking'")
         phone.js("dockPanel(6, false)")
         assert phone.js("lastForm().state === 'listening' && !panel().docked")
+        # Precedence (PeekMode.tla Priority): connected Companion Screen preempts Panel and ignores dock open.
+        phone.js("dockPanel(7, true, 'orrery'); overlay({companion_screen:'Side Display'}); dockPanel(8, true, 'think')")
+        assert phone.js("document.body.classList.contains('companion') && !document.body.classList.contains('docked') && !panel().docked")
+        phone.js("overlay({companion_screen:'off'})")
 
         phone.page.call("Emulation.setDeviceMetricsOverride", width=3840, height=2160, deviceScaleFactor=1, mobile=False)
         phone.js("""

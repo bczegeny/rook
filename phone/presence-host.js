@@ -1345,6 +1345,7 @@
     if (typeof command === "object" && command) {
       if ("companion_screen" in command) {
         companion = Boolean(command.companion_screen && command.companion_screen !== "off");
+        if (companion && docked) setPanelDock({ revision: dockRevision, open: false, width: 360, monitor: "", demo: "live" });
         sizeStage();
         document.body.classList.toggle("companion", companion);
         park();
@@ -1584,6 +1585,7 @@
   function setPanelDock({ revision, open, width, monitor, demo: mode }) {
     if (revision < dockRevision) return;
     dockRevision = revision;
+    if (companion) open = false;
     dock.style.setProperty("--dock-width", width + "px");
     dock.dataset.monitor = monitor;
     if (docked !== open) {

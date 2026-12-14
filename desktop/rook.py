@@ -9462,6 +9462,9 @@ class Companion:
                         self.log(kind, owner=message.get("owner"), reason=message.get("reason"))
                     if self.quick_key_waiter and not self.quick_key_waiter.done():
                         self.quick_key_waiter.set_result(message)
+                elif kind == "quick_key_refused" and message.get("key") == self.quick_key_armed:
+                    self.quick_key_armed = None
+                    self.log(kind, owner=message.get("owner"), reason=message.get("reason"))
             case "quick_key":
                 if not (helper and _desk.IS_MAC):  # RookHelper already toggled its page on the key press.
                     self.loop.create_task(self.quick_type_request("toggle"))

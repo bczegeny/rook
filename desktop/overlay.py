@@ -587,10 +587,13 @@ except (OSError, ValueError, KeyError, TypeError):
 CAPTION_SPACING = 0.0  # Letter spacing of the captions, in pixels; only a pack's lettering sets it.
 CAPTION_LEFT = False  # The companion stage sets its captions as a left-aligned column (see CompanionStage).
 CAPTION_COLUMN = None  # The companion stage's caption column width, in place of CAPTION_W; None keeps CAPTION_W.
+PEEK_CAPTION_W = None  # Peek's clamped two-line caption width; keeps CAPTION_COLUMN None so 2-line paging stays on.
 
 
 def _caption_w():
-    return CAPTION_W if CAPTION_COLUMN is None else CAPTION_COLUMN
+    if CAPTION_COLUMN is not None:
+        return CAPTION_COLUMN
+    return CAPTION_W if PEEK_CAPTION_W is None else PEEK_CAPTION_W
 _FONT_ENTRY = None  # The voice font in force, or None for fonts.json's first entry, the default.
 
 # A pack's own lettering: the manifest's "text" block (themes/forge/FORMAT.md), resolved by _pack_lettering. LETTERING
@@ -2600,7 +2603,8 @@ def _quick_bind(chord, instance, suppressed=False):
     def matches():
         binds = _hypr_socket("j/binds")
         if isinstance(binds, list):
-            return [b for b in binds if b.get("modmask") == mask and b.get("key", "").upper() == key.upper()]
+            return [b for b in binds if not b.get("submap") and b.get("modmask") == mask
+                    and b.get("key", "").upper() == key.upper()]
 
     occupied = matches()
     if occupied is None:
@@ -13222,8 +13226,11 @@ class Overlay(Gtk.Application):
 
     def _peek_widgets(self, p):
         """The upper and lower stacks share the real caption and controls. Neither resizes the dust canvas."""
-        global CAPTION_COLUMN
+        global PEEK_CAPTION_W
         if p is None:
+            if PEEK_CAPTION_W is not None:
+                PEEK_CAPTION_W = None
+                self.scene.refont()
             self._peek_box.remove_overlay(self.lower)
             self.lower.set_visible(True)
             self.lower.set_can_target(True)
@@ -13274,13 +13281,14 @@ class Overlay(Gtk.Application):
         stack.set_halign(Gtk.Align.START)
         stack.set_valign(Gtk.Align.START)
         box = p["caption"]
-        stack.set_margin_start(round(box["x"] - self.left))
-        stack.set_margin_top(round(box["y"] - self.top))
+        hx, hy = self.home_xy or (self.left, self.top)
+        stack.set_margin_start(round(box["x"] - hx))
+        stack.set_margin_top(round(box["y"] - hy))
         self.caption_area.set_content_width(int(box["width"]))
         self.caption_area.set_content_height(int(box["height"]))
-        column = min(CAPTION_W, int(box["width"]))
-        if CAPTION_COLUMN != column:
-            CAPTION_COLUMN = column
+        width = min(CAPTION_W, int(box["width"]))
+        if PEEK_CAPTION_W != width:
+            PEEK_CAPTION_W = width
             self.scene.refont()
 
     def _peek_card_place(self):
@@ -13294,10 +13302,11 @@ class Overlay(Gtk.Application):
         w, cap = int(b["width"]), int(b["height"])
         h = min(cap, self.card.measure(Gtk.Orientation.VERTICAL, w)[1])
         y = b["y"] + ((cap - h) / 2 if stop else cap - h if b["side"] == "above" and not b["centered"] else 0)
+        hx, hy = self.home_xy or (self.left, self.top)
         view.set_max_content_height(cap)
         view.set_size_request(w, h)
-        view.set_margin_start(round(b["x"] - self.left))
-        view.set_margin_top(round(y - self.top))
+        view.set_margin_start(round(b["x"] - hx))
+        view.set_margin_top(round(y - hy))
 
     def _leave_peek(self):
         self._peek = self.scene.orbit_fit = None
@@ -16437,6 +16446,14 @@ class Overlay(Gtk.Application):
         self.compose, self.compose_box, self.compose_area = compose, compose_box, compose_area
         self._show_history()
 
+    def _clear_quick_focus(self):
+        pending = getattr(self, "_quick_focus_handler", None)
+        if pending is not None:
+            win, handler = pending
+            self._quick_focus_handler = None
+            with contextlib.suppress(Exception):
+                win.disconnect(handler)
+
     def _quick_type(self, action):
         if action == "close" or action == "toggle" and self._quick:
             if self._quick:
@@ -16448,12 +16465,18 @@ class Overlay(Gtk.Application):
         if self.rail_open or self.answer_open:
             win = self.rail_win if self.rail_open else self.answer_win
             # Transfer focus to the existing editor, then let the next click leave its surface.
+            self._clear_quick_focus()
             if not self._quick and not win.is_active():
                 def entered(window, _prop):
-                    if window.is_active():
-                        window.disconnect(handler)
+                    if not window.is_active():
+                        return
+                    self._clear_quick_focus()
+                    if (not self._quick and not (self.wow and self.in_game)
+                            and ((window is getattr(self, "rail_win", None) and self.rail_open)
+                                 or (window is self.answer_win and self.answer_open))):
                         LayerShell.set_keyboard_mode(window, LayerShell.KeyboardMode.ON_DEMAND)
                 handler = win.connect("notify::is-active", entered)
+                self._quick_focus_handler = (win, handler)
                 LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
             win.set_focus(self.compose)
             self.compose.grab_focus()
@@ -16913,6 +16936,7 @@ class Overlay(Gtk.Application):
 
     def _close_answer(self, at_once=False):
         """Close the floating answer or the stage panel and return the keyboard."""
+        self._clear_quick_focus()
         quick = getattr(self, "_quick", False)
         if (self.answer_open and not quick) or self._stage_panel:  # Rook pins the answer it closed on for Shift+left-click.
             self._emit({"event": "answer_closed", "answer": self.answer,
@@ -21072,7 +21096,29 @@ def _check_answer_while_busy():
         focused.clear()
         Overlay._quick_type(ov, "toggle")
         assert not ov._quick and ov.answer_open and focused[-1] is ov.compose and buffer.props.text == "Unsent"
+        # A denied/unactivated focus transfer disconnects on close and never corrupts a later Quick-Type open.
+        callbacks = {}
+        ov.answer_win.is_active = lambda: False
+        ov.answer_win.connect = lambda sig, fn: callbacks.setdefault(1, fn) and 1
+        ov.answer_win.disconnect = lambda hid: callbacks.pop(hid, None)
+        Overlay._quick_type(ov, "toggle")
+        assert 1 in callbacks and modes[-1] == LayerShell.KeyboardMode.EXCLUSIVE
         ov._close_answer()
+        assert not callbacks and getattr(ov, "_quick_focus_handler", None) is None
+        ov.answer_win.is_active = lambda: True
+        Overlay._quick_type(ov, "toggle")
+        assert ov._quick and modes[-1] == LayerShell.KeyboardMode.EXCLUSIVE
+        ov._close_answer()
+        # Peek Mode keeps two-line caption paging (CAPTION_COLUMN stays None while PEEK_CAPTION_W clamps width).
+        global PEEK_CAPTION_W
+        old_peek_w = PEEK_CAPTION_W
+        try:
+            PEEK_CAPTION_W = CAPTION_W
+            assert CAPTION_COLUMN is None and _caption_w() == CAPTION_W
+            pages = _caption_pages(("word " * 18).split())
+            assert len(pages) == 1, f"expected 2-line single page in Peek Mode, got {len(pages)}"
+        finally:
+            PEEK_CAPTION_W = old_peek_w
         ov.wow = ov.in_game = True
         ov._open_answer()
         assert ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, "the box took the keyboard in the game"
