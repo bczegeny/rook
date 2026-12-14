@@ -818,13 +818,17 @@ impl Panel {
                     GWL_EXSTYLE,
                     if take { style & !flag } else { style | flag },
                 );
-                if !take && let Some(c) = &self.host.composition {
-                    let _ = c.SendMouseInput(
-                        COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE,
-                        COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(0),
-                        0,
-                        POINT::default(),
-                    );
+                if !take {
+                    if let Some(c) = &self.host.composition {
+                        let _ = c.SendMouseInput(
+                            COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE,
+                            COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(0),
+                            0,
+                            POINT::default(),
+                        );
+                    }
+                    // Clear JS hover state in both composition and stacked modes once WS_EX_TRANSPARENT re-engages.
+                    let _ = self.host.post(json!({"clearHover": true}));
                 }
             }
         }
@@ -977,6 +981,13 @@ pub fn run(args: &[String]) -> Result {
                 && ((WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message)
                     || msg.message == COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE.0 as u32)
             {
+                if msg.message == WM_LBUTTONDOWN && panel.keys && GetForegroundWindow() != hwnd {
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = panel
+                        .host
+                        .controller
+                        .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
                 panel.host.mouse(&msg)?;
                 continue;
             }

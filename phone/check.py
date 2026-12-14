@@ -809,7 +809,35 @@ def check_presence(phone, scratch):
         assert phone.js("events.filter(e => e.action.startsWith('drag'))") == [
             {"action": "drag", "dx": 0, "dy": 6}, {"action": "drag", "dx": -4, "dy": 2}, {"action": "drag_end"}]
         assert not phone.js("rookPresenceHost.info().panelOpen")
-        phone.js("rookPresenceHost.toggleAnswer(); rookPresenceHost.closeAnswer(); rookPresenceHost.closeAnswer()")
+        # Hovering the resting loop shows LAST ANSWER; clearHover() (called when macOS/Windows re-enable click-through
+        # without delivering pointerleave) clears loop, caption, and planet hover cleanly and is idempotent.
+        phone.js("""
+          overlay({state:"ready", answers:["First answer.", "Second answer."], details:"Second answer."});
+          el("swarm").dispatchEvent(new PointerEvent("pointerenter"));
+        """)
+        phone.wait("el('label').firstElementChild.textContent === 'LAST ANSWER'")
+        phone.js("rookPresenceHost.toggleAnswer()")
+        phone.wait("rookPresenceHost.info().panelOpen && el('label').firstElementChild.textContent === ''")
+        # Popup controls (prev, next, copy, close) respond immediately while open.
+        phone.js("events.length = 0; el('answer-prev').click(); el('answer-next').click(); el('answer-copy').click(); el('answer-close').click()")
+        phone.wait("!rookPresenceHost.info().panelOpen")
+        assert phone.js("events.some(e => e.action === 'copy_text' && e.text === 'Second answer.')")
+        assert phone.js("events.filter(e => e.action === 'answer_closed').length") == 1
+        # After closing, hoverLoop is still set until pointerleave or clearHover(): clearHover() drops LAST ANSWER.
+        phone.wait("el('label').firstElementChild.textContent === 'LAST ANSWER'")
+        phone.js("rookPresenceHost.clearHover()")
+        phone.wait("el('label').firstElementChild.textContent === ''")
+        phone.js("events.length = 0; rookPresenceHost.clearHover()")
+        assert phone.js("events.length === 0"), "clearHover() must be a no-op when already unhovered"
+        # Caption hover clears on clearHover() too.
+        phone.js("""
+          rookPresenceHost.apply("caption", {caption:"Click to read.", seconds:5});
+          el("caption").dispatchEvent(new PointerEvent("pointerenter"));
+        """)
+        assert phone.js("document.body.classList.contains('caption-hover')")
+        phone.js("rookPresenceHost.clearHover()")
+        assert not phone.js("document.body.classList.contains('caption-hover')")
+        phone.js("events.length = 0; rookPresenceHost.toggleAnswer(); rookPresenceHost.closeAnswer(); rookPresenceHost.closeAnswer()")
         assert phone.js("events.filter(e => e.action === 'answer_closed').length") == 1
 
         phone.page.call("Emulation.setDeviceMetricsOverride", width=360, height=680, deviceScaleFactor=1, mobile=False)

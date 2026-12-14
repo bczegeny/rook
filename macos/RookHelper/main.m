@@ -519,20 +519,42 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
     return windows;
 }
 
+@interface FirstMouseView : NSView
+@end
+
+@implementation FirstMouseView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+@end
+
 @interface PresenceWebView : WKWebView
 @end
 
 @implementation PresenceWebView
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 @end
 
 @interface PresencePanel : NSPanel
 @property (nonatomic, assign) BOOL takesKeys;  // The answer panel and permission questions can take the keyboard.
+@property (nonatomic, weak) NSView *focusView; // The WKWebView that should become first responder when key.
 @end
 
 @implementation PresencePanel
 - (BOOL)canBecomeKeyWindow { return self.takesKeys; }
 - (BOOL)canBecomeMainWindow { return NO; }
+
+// If a key-taking panel is not key yet when clicked (for example after focus moved elsewhere), make it key before
+// AppKit handles the click so the first click reaches the button instead of only focusing the panel.
+- (void)sendEvent:(NSEvent *)event {
+    if (self.takesKeys && !self.isKeyWindow
+        && (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown)) {
+        [self makeKeyWindow];
+        if (self.focusView && self.firstResponder != self.focusView) {
+            [self makeFirstResponder:self.focusView];
+        }
+    }
+    [super sendEvent:event];
+}
 
 // An accessory app has no Edit menu, so with the answer panel open Cmd+X, Cmd+V, Cmd+Z and Shift+Cmd+Z go to the page
 // here, for its typing box. Cmd+C and Cmd+A stay with the page (presence-host.js).
@@ -669,7 +691,7 @@ static BOOL isLoopbackURL(NSURL *url) {
 #ifdef ROOK_METAL
     if (self.dust) {
         self.dust.webView = webView;
-        NSView *stack = [[NSView alloc] initWithFrame:webView.frame];
+        NSView *stack = [[FirstMouseView alloc] initWithFrame:webView.frame];
         stack.wantsLayer = YES;
         [stack addSubview:self.dust];
         [stack addSubview:webView];
@@ -679,6 +701,7 @@ static BOOL isLoopbackURL(NSURL *url) {
     {
         panel.contentView = webView;
     }
+    panel.focusView = webView;
     [panel orderFrontRegardless];
     self.panel = panel;
     self.webView = webView;
@@ -879,7 +902,25 @@ static BOOL isLoopbackURL(NSURL *url) {
         }
         if (!take && !self.panel.ignoresMouseEvents && NSEvent.pressedMouseButtons != 0) take = YES;
     }
+    BOOL wasInteractive = !self.panel.ignoresMouseEvents;
+    if (wasInteractive && !take) {
+        // Once ignoresMouseEvents is YES, AppKit stops delivering mouse events so WKWebView never fires pointerleave.
+        // Move the pointer out of bounds for CSS :hover and clear JS hover state directly.
+        NSEvent *leave = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                            location:NSMakePoint(-1, -1)
+                                       modifierFlags:0
+                                           timestamp:NSProcessInfo.processInfo.systemUptime
+                                        windowNumber:self.panel.windowNumber
+                                             context:nil
+                                         eventNumber:0
+                                          clickCount:0
+                                            pressure:0];
+        if (leave) [self.webView mouseMoved:leave];
+    }
     if (self.panel.ignoresMouseEvents == take) self.panel.ignoresMouseEvents = !take;
+    if (wasInteractive && !take) {
+        [self.webView evaluateJavaScript:@"window.rookPresenceHost?.clearHover()" completionHandler:nil];
+    }
 }
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
@@ -913,9 +954,12 @@ static BOOL isLoopbackURL(NSURL *url) {
         self.minHeight = nextHeight;
         // keys turns off at once when the answer panel closes; open stays on while it fades out.
         BOOL nextKeys = [body[@"keys"] respondsToSelector:@selector(boolValue)] ? [body[@"keys"] boolValue] : nextOpen;
+        BOOL becomeKey = NO;
         if (nextKeys != self.panel.takesKeys && self.panel) {
             self.panel.takesKeys = nextKeys;
-            if (!nextKeys && self.panel.isKeyWindow) {
+            if (nextKeys && self.smokeSeconds == nil) {
+                becomeKey = YES;
+            } else if (!nextKeys && self.panel.isKeyWindow) {
                 // Hand the keyboard back to the app the owner was in: a panel ordered out gives up key.
                 [self.panel orderOut:nil];
                 [self.panel orderFrontRegardless];
@@ -930,6 +974,14 @@ static BOOL isLoopbackURL(NSURL *url) {
             NSScreen *scr = self.panel.screen ?: NSScreen.mainScreen;
             NSRect next = [self panelFrameOn:scr];
             if (!NSEqualRects(next, self.panel.frame)) [self.panel setFrame:next display:YES];
+        }
+        if (becomeKey && self.panel && self.panel.takesKeys) {
+            // Non-activating panel: becoming key routes keyboard input and first-click controls immediately without
+            // activating RookHelper or stealing menu-bar focus from the front app.
+            [self.panel makeKeyAndOrderFront:nil];
+            if (self.webView && self.panel.firstResponder != self.webView) {
+                [self.panel makeFirstResponder:self.webView];
+            }
         }
 #ifdef ROOK_METAL
         NSArray *stage = body[@"stage"];
