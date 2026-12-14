@@ -1,0 +1,30 @@
+:root {
+  --draw-bg: #0c0b0a;
+  color-scheme: dark;
+}
+
+html,
+body,
+#app {
+  block-size: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--draw-bg);
+}
+
+/* View only: keep the canvas, hide every piece of Excalidraw's own UI. */
+.excalidraw .layer-ui__wrapper,
+.excalidraw .App-menu,
+.excalidraw .App-toolbar,
+.excalidraw .footer,
+.excalidraw .welcome-screen-center,
+.excalidraw .HintViewer,
+.excalidraw .Island,
+.excalidraw .default-sidebar {
+  display: none !important;
+}
+
+.excalidraw {
+  --theme-filter: none;
+  background: var(--draw-bg);
+}
