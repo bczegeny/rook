@@ -2,7 +2,6 @@
 // commands (reset, slide, show, light, close). See README.md for the format.
 "use strict";
 
-window.EXCALIDRAW_ASSET_PATH = new URL("vendor/", location.href).href;
 const { React, createRoot, Excalidraw, convertToExcalidrawElements } = window.ExcalidrawLib;
 
 const FONT = 5; // Excalifont, Excalidraw's hand-drawn face
@@ -19,7 +18,7 @@ const PALETTE = {
   purple: ["#bba6ec", "#211c30"],
   grey: ["#a29d94", "#1a1918"],
 };
-const DIM = 18; // opacity of the unlit part of a slide
+const DIM = 30; // opacity of the unlit part of a slide: it recedes, and its labels stay readable
 const MAX_ZOOM = 1.3; // camera zoom ceiling: thicker lines than this look heavy
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -87,7 +86,8 @@ function build(n, title, list) {
       Object.assign(el, { strokeColor: el.strokeColor ?? stroke ?? ARROW, x: el.x ?? 0, y: el.y ?? 0 });
       if (el.label) el.label.fontSize = raw.label?.fontSize ?? 16;
     } else if (el.type === "text") {
-      el.text = String(el.text ?? "");
+      el.text = String(el.text ?? el.label?.text ?? ""); // Rook's prompt gives every shape a label
+      delete el.label;
       el.fontSize ??= 20;
       el.strokeColor ??= stroke ?? INK.text;
     } else {

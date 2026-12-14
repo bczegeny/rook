@@ -641,12 +641,12 @@ SCENE_GONE = ("show_scene and show_step are gone. Call show_diagram with a graph
 # The prompt's paragraph for the slide viewer's mark, in place of the diagram's when the viewer can show.
 SLIDE_PROMPT = (
     "To show how things connect, start the spoken answer with one slide mark, such as {slide How a request flows "
-    '[{"id":"app","type":"rectangle","x":0,"y":0,"label":"App"},{"id":"db","type":"ellipse","x":260,"y":0,'
-    '"label":"Database","color":"gold"},{"type":"arrow","from":"app","to":"db","label":"reads"}]}. The shapes are '
-    "rectangle, ellipse, diamond, text, arrow and line. Each shape has an id, x, y and a label, and may have a color "
-    "name. Arrows use from and to. Give two to eight shapes per slide, about 260 apart. For a longer explanation, put "
-    "another mark right before the sentences for the next slide, and give each slide two or three sentences. Marks "
-    "are never spoken, and each shape lights as your voice names its label.\n")
+    '[{"id":"app","type":"rectangle","label":"App"},{"id":"db","type":"ellipse","label":"Database","color":"gold"},'
+    '{"type":"arrow","from":"app","to":"db","label":"reads"}]}. The shapes are rectangle, ellipse, diamond, text, '
+    "arrow and line. Each shape has an id and a label. Colors are gold, blue, green, red, purple and grey. Arrows use "
+    "from and to. Leave out x and y for a row, or give x and y about 360 apart across and 180 down. Give two to "
+    "eight shapes per slide. For a longer explanation, put each next slide's mark right before its two or three "
+    "sentences. Marks are never spoken, and each shape lights as your voice names its label.\n")
 # The longest a staged scene waits for Rook's voice. Then it shows, or it drops if Rook is dark or the owner is away.
 STAGE_SECONDS = 20
 # The overlay's states of a turn under way. A scene holds through them, and a reloaded overlay gets them again.

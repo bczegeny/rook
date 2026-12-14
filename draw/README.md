@@ -6,6 +6,4 @@ Rook's drawing viewer. It is a view-only Excalidraw canvas that Rook's local ser
 
 ## Prompt text
 
-To explain with a drawing, write `{slide TITLE [ELEMENTS]}`. ELEMENTS is a JSON list. Shapes are `rectangle`, `ellipse` and `diamond`. Give each shape a short `id` and a `label`. As you speak, you light a shape by its id. Join two shapes with `{"type":"arrow","from":"a","to":"b"}`, and add a `label` if the link needs one. Free text is `{"type":"text","text":"..."}`. `color` takes gold, blue, green, red, purple or grey. Leave out x and y to get a left-to-right row, or set them in pixels, about 250 apart. Example:
-
-`{slide How a request flows [{"id":"app","type":"rectangle","label":"App"},{"id":"api","type":"diamond","label":"API","color":"gold"},{"type":"arrow","from":"app","to":"api","label":"request"}]}`
+The model learns the `{slide}` mark from `SLIDE_PROMPT` in `desktop/rook.py`. A shape lights when Rook's voice names its label. Rook sends the shape's id in the `light` command.
