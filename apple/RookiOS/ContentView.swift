@@ -726,7 +726,9 @@ final class RookCompanionViewModel: ObservableObject {
     private func apply(snapshot: RookSnapshot) {
         lastCursor = max(lastCursor, snapshot.cursor)
         rookState = snapshot.state
-        exchanges = snapshot.requests
+        if !snapshot.requests.isEmpty || exchanges.isEmpty {
+            exchanges = snapshot.requests
+        }
         activeCard = snapshot.card
         latestActivityLabel = snapshot.activity.last?.label
         syncLiveActivity()
@@ -1139,10 +1141,12 @@ struct ContentView: View {
     }
 
     private var transcriptList: some View {
-        ScrollViewReader { proxy in
+        let visible = model.visibleExchanges
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    let visible = model.visibleExchanges
+                // Use eager VStack (bounded recent journal) instead of LazyVStack so live height
+                // changes while thinking/streaming never evict visible cells into a blank viewport.
+                VStack(alignment: .leading, spacing: 0) {
                     if visible.isEmpty {
                         VStack(spacing: 8) {
                             Text("Tap Rook above to speak, or type below.")
@@ -1155,36 +1159,53 @@ struct ContentView: View {
                         .padding(.horizontal, 32)
                     } else {
                         ForEach(Array(visible.enumerated()), id: \.element.id) { index, exchange in
-                            if index > 0 {
-                                Rectangle()
-                                    .fill(RookPalette.hairline)
-                                    .frame(height: 1)
-                                    .padding(.vertical, 20)
-                            }
-
-                            EditorialExchangeRow(
-                                exchange: exchange,
-                                liveDraft: exchange.turn == model.liveDraftTurn ? model.liveDraftText : nil,
-                                isPlayingThisTurn: model.audioController.isPlaying
-                                    && model.audioController.playingTurnID == exchange.turn,
-                                onToggleAudio: {
-                                    Task { await model.toggleReplyAudio(for: exchange) }
+                            VStack(alignment: .leading, spacing: 0) {
+                                if index > 0 {
+                                    Rectangle()
+                                        .fill(RookPalette.hairline)
+                                        .frame(height: 1)
+                                        .padding(.vertical, 20)
                                 }
-                            )
-                            .id(exchange.id)
+
+                                EditorialExchangeRow(
+                                    exchange: exchange,
+                                    liveDraft: exchange.turn == model.liveDraftTurn ? model.liveDraftText : nil,
+                                    isPlayingThisTurn: model.audioController.isPlaying
+                                        && model.audioController.playingTurnID == exchange.turn,
+                                    onToggleAudio: {
+                                        Task { await model.toggleReplyAudio(for: exchange) }
+                                    }
+                                )
+                            }
                         }
                     }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("transcript-bottom")
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 22)
                 .padding(.top, 10)
                 .padding(.bottom, 24)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .scrollIndicators(.hidden)
-            .onChange(of: model.visibleExchanges.count) { _, _ in
-                if let lastID = model.visibleExchanges.last?.id {
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
+            .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                DispatchQueue.main.async {
+                    proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: visible.last?.id) { _, _ in
+                DispatchQueue.main.async {
+                    proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: visible.last?.state) { _, _ in
+                DispatchQueue.main.async {
+                    proxy.scrollTo("transcript-bottom", anchor: .bottom)
                 }
             }
         }
