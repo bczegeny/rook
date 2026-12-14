@@ -610,6 +610,7 @@ static NSPoint screenPoint(NSEvent *event) {
 @property (nonatomic, strong) WKWebView *webView;
 #ifdef ROOK_METAL
 @property (nonatomic, strong) MetalDust *dust;
+@property (nonatomic, strong) id localPlanetMonitor, globalPlanetMonitor;
 #endif
 @property (nonatomic, strong) EventTapHost *eventTap;
 @property (nonatomic, assign) EventHandlerRef quickHandler;
@@ -935,7 +936,20 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
         (void)timer;
         [weakFollower followActiveScreen];
     }];
-    // Take the pointer only over the boxes the page reports, so the rest of the screen stays clickable.
+#ifdef ROOK_METAL
+    if (self.dust) {
+        // A click-through panel receives no local move when the pointer first reaches a planet.
+        NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDown;
+        self.globalPlanetMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
+            [weakFollower updatePlanetHit:event];
+        }];
+        self.localPlanetMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+            [weakFollower updatePlanetHit:event];
+            return event;
+        }];
+    }
+#endif
+    // Recheck the page's other boxes as the window moves under a stationary pointer.
     [NSTimer scheduledTimerWithTimeInterval:0.03 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
         [weakFollower updateMouseHitTest];
@@ -979,6 +993,10 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
 
 - (void)dealloc {
     if (_outsideMonitor) [NSEvent removeMonitor:_outsideMonitor];
+#ifdef ROOK_METAL
+    if (_globalPlanetMonitor) [NSEvent removeMonitor:_globalPlanetMonitor];
+    if (_localPlanetMonitor) [NSEvent removeMonitor:_localPlanetMonitor];
+#endif
 }
 
 - (void)watchOutsideClicks:(BOOL)watch {
@@ -1113,15 +1131,11 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
 #ifdef ROOK_METAL
     if (!self.dust) return;
     if ((self.spatialDragging || self.peekVisible) && [surface isKindOfClass:NSArray.class] && surface.count == 6) {
-        [self.dust.layer setAffineTransform:CGAffineTransformIdentity];
         [self.dust applySurface:surface];
     } else if ([stage isKindOfClass:NSArray.class] && stage.count == 3) {
         for (id n in stage) if (![n isKindOfClass:NSNumber.class] || !isfinite([n doubleValue])) return;
-        CGFloat zoom = MIN(4, MAX(0.1, [stage[2] doubleValue]));
-        CGFloat anchor = NSHeight(self.dust.superview.bounds) - 110 - NSMidY(self.dust.frame);
-        [self.dust.layer setAffineTransform:CGAffineTransformMake(zoom, 0, 0, zoom, [stage[0] doubleValue],
-                                                                -[stage[1] doubleValue] + anchor * (1 - zoom))];
-    } else [self.dust.layer setAffineTransform:CGAffineTransformIdentity];
+        [self.dust applyStage:stage];
+    } else [self.dust applyStage:nil];
 #else
     (void)stage; (void)surface;
 #endif
@@ -1405,7 +1419,24 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
     [self applyDock:close screen:NSScreen.mainScreen seconds:0 notify:YES];
 }
 
-// The panel stays click-through except over the boxes the page reports: the swarm while there is an answer, the
+#ifdef ROOK_METAL
+- (void)updatePlanetHit:(NSEvent *)event {
+    NSPoint point = [self.panel convertPointFromScreen:screenPoint(event)];
+    BOOL hit = NSPointInRect(point, self.panel.contentView.bounds) && [self.dust planetAtPoint:point];
+    if (hit == self.dust.planetHit) return;
+    self.dust.planetHit = hit;
+    BOOL entering = hit && self.panel.ignoresMouseEvents;
+    [self updateMouseHitTest];
+    if (entering && !self.panel.ignoresMouseEvents) {
+        NSEvent *move = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:point
+            modifierFlags:event.modifierFlags timestamp:event.timestamp windowNumber:self.panel.windowNumber
+            context:nil eventNumber:0 clickCount:0 pressure:0];
+        if (move) [self.webView mouseMoved:move];
+    }
+}
+#endif
+
+// The panel stays click-through except over the planets and boxes the page reports: the swarm while there is an answer, the
 // captions while they open it, and the open answer panel. A press that started on the page keeps the pointer.
 - (void)updateMouseHitTest {
     if (!self.panel) return;
@@ -1414,6 +1445,9 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
         NSRect pf = self.panel.frame;
         NSPoint at = NSEvent.mouseLocation;
         NSPoint page = NSMakePoint(at.x - NSMinX(pf), NSMaxY(pf) - at.y);  // The page measures down from its top.
+#ifdef ROOK_METAL
+        take = self.dust.planetHit;
+#endif
         for (NSValue *rect in self.hitRects) {
             if (NSPointInRect(page, rect.rectValue)) take = YES;
         }

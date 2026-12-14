@@ -67,7 +67,8 @@ const RookPresence = (() => {
   const WAVE_SECONDS = 1.1;
   const WAVE_WIDTH = 0.7;
   const WAVE_MAX = 6;
-  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false, orbitFit: false, sceneV3: false, shimmer: false };
+  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false, orbitFit: false,
+                  sceneV3: false, shimmer: false, gpuLabels: false };
 
   function decode(b64, k) {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -149,7 +150,8 @@ const RookPresence = (() => {
   function fit(manifest) {
     const box = canvas.getBoundingClientRect();
     // WebGL draws at most four pixels to a form unit: enough for the soft grains, and a bound on the cost.
-    const dpr = QUIET ? 1 : Math.min(dust || metal ? 4 : 3 * zoom, (window.devicePixelRatio || 1) * zoom);
+    const backingScale = (metal && metalScale) || window.devicePixelRatio || 1;
+    const dpr = QUIET ? 1 : Math.min(dust || metal ? 4 : 3 * zoom, backingScale * zoom);
     // The stage transform scales the whole canvas after layout.
     const companion = document.body.classList.contains("companion");
     const staged = companion || document.body.classList.contains("docked");
@@ -566,7 +568,8 @@ const RookPresence = (() => {
     const bridge = metal;
     metal = null;
     stats.metal = stats.metalV2 = false;
-    stats.sceneV3 = stats.shimmer = stats.orbitFit = false;
+    stats.sceneV3 = stats.shimmer = stats.orbitFit = stats.gpuLabels = false;
+    uploaded.clear();
     pending.length = 0;
     try { bridge.postMessage({ cmd: "stop" }).catch(() => {}); } catch {}
     observer.disconnect();
@@ -581,6 +584,36 @@ const RookPresence = (() => {
     orbit_y: 0, loop_scale: 1, offset_y: 0, viewport: "auto", origin: null, orbit_fit: {} };
   let revision = 0, eventId = 0, scheduled = null;
   const pending = [];
+
+  let names = [], labelScale = 1, metalScale = 0;
+  const uploaded = new Map();
+  const inks = {
+    dark: [[255, 233, 180], [186, 242, 204], [163, 194, 255], [252, 194, 153]],
+    light: [[23, 32, 51], [18, 82, 46], [26, 64, 158], [117, 56, 31]],
+  };
+
+  function setLabels(next = names) {
+    names = next;
+    if (!stats.gpuLabels) return;
+    // Publish a new roster before its bitmaps. Rust discards entries outside the current roster.
+    if (scheduled) return queueMicrotask(() => setLabels());
+    for (const thread_id of uploaded.keys()) {
+      if (names.some(l => l.thread_id === thread_id)) continue;
+      uploaded.delete(thread_id);
+      sendCommand({ cmd: "clear_label", thread_id });
+    }
+    const theme = scene.theme;
+    for (const { thread_id, text, font, hue } of names) {
+      const command = { cmd: "set_label", thread_id, text, font, size: 15,
+                        color: inks[theme][hue], theme, scale: labelScale };
+      const key = JSON.stringify(command);
+      if (uploaded.get(thread_id) === key) continue;
+      uploaded.set(thread_id, key);
+      sendCommand(command).then(ok => {
+        if (!ok && uploaded.get(thread_id) === key) uploaded.delete(thread_id);
+      });
+    }
+  }
 
   function publish() {
     if (!scheduled) {
@@ -625,6 +658,10 @@ const RookPresence = (() => {
     switch (cmd) {
       case "configure":
         scene.bounds = { width: args.width, height: args.height };
+        if (labelScale !== args.scale) {
+          labelScale = args.scale;
+          setLabels();
+        }
         if (stats.sceneV3) publish();
         return postCommand(command);
       case "mode": scene.mode = args.value; return stats.sceneV3 && publish();
@@ -637,7 +674,8 @@ const RookPresence = (() => {
         return postCommand(command);
       case "mic_rms": scene.voice.rms = args.value; break;
       case "speech_level": scene.voice.level = args.value; break;
-      case "theme": case "colors": case "rest_y": case "orbit_y": case "form_y":
+      case "theme": scene.theme = args.value; setLabels(); break;
+      case "colors": case "rest_y": case "orbit_y": case "form_y":
       case "loop_scale": case "offset_y": case "viewport": scene[cmd] = args.value; break;
       case "orbit_fit2": scene.orbit_fit = args; break;
       case "origin":
@@ -671,7 +709,7 @@ const RookPresence = (() => {
     if (!metal) return;
     try {
       const result = await metal.postMessage(command);
-      if (result === true || command.cmd === "hit_test" && Number.isInteger(result)) return result;
+      if (result === true || command.cmd === "hit_test" && (Number.isInteger(result) || typeof result === "string")) return result;
       console.warn("Rook Metal rejected command", command.cmd);
     } catch (error) {
       console.warn("Rook Metal command failed", command.cmd, error);
@@ -721,6 +759,9 @@ const RookPresence = (() => {
   function onMetalLayout(layout) {
     if (!metal) return;
     metalForm = layout.form;
+    const hadLabels = stats.gpuLabels;
+    stats.gpuLabels = layout.capabilities?.includes("gpu_labels_v3") ?? false;
+    if (hadLabels && !stats.gpuLabels) uploaded.clear();
     stats.shimmer = layout.capabilities?.includes("shimmer") ?? false;
     if (!stats.sceneV3 && layout.capabilities?.includes("scene_snapshot_v3")) {
       stats.sceneV3 = true;
@@ -737,6 +778,7 @@ const RookPresence = (() => {
       fit();
     }
     onLayout?.(layout);
+    if (!hadLabels && stats.gpuLabels) setLabels();
   }
 
   // The overlay's grain model for the dark theme: additive squares, bucketed by tone and by one of seven levels.
@@ -982,7 +1024,8 @@ const RookPresence = (() => {
   }
 
   return { load, set, setLevel, linux, setSpeech, setZoom, setLayer, setPeek, form, stats, wake, halt,
-           sendCommand, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
+           sendCommand, setLabels, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
+           _onMetalScale: value => { if (metal) { metalScale = value; fit(); } },
            waves: () => view.waves.length, forms: () => Object.keys(data?.forms ?? forms), restY: REST_Y };
 })();
 window.RookPresence = RookPresence;

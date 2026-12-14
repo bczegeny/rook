@@ -154,6 +154,7 @@ const RookFlights = (() => {
     const metalBoxes = [];
     let roster = [], metalOpen = false, metalCrescent = false, metalHover = null, metalColors = null;
     let metalContext = null, snapshot = null, layoutFresh = false, rosterDirty = true;
+    let wakeTimer;
     const returning = new Set();
 
     function planetEvent(effect, id) {
@@ -167,11 +168,12 @@ const RookFlights = (() => {
     function metalRoster(now) {
       rosterDirty = false;
       const planets = [];
+      const font = metalContext.face();
       for (const b of bodies.values()) {
         if (metalContext.mode === "panel" || planets.length === 16) break;
         const moons = b.moons.filter((m) => m.gone === null).slice(0, 6).map(() => 0.21);
         planets.push({ id: b.id, seed: hashId(b.id), size: b.look.size, rhythm: b.look.rhythm,
-                       family: b.hue, moons, name_half: metalContext.measure(b.name) / 2,
+                       family: b.hue, moons, name_half: metalContext.measure(b.name, font) / 2,
                        ...(v3() ? { status: fl.known.get(b.id)?.state ?? "working" } : { seat: b.seat }) });
       }
       const fresh = planets.filter((p) => !roster.some((old) => old.id === p.id) || returning.has(p.id));
@@ -191,6 +193,10 @@ const RookFlights = (() => {
         roster = planets;
         RookPresence.sendCommand({ cmd: "roster", planets });
       }
+      RookPresence.setLabels(planets.filter(p => bodies.has(p.id)).map(({ id }) => {
+        const b = bodies.get(id);
+        return { thread_id: id, text: b.name, font, hue: fl.planetColors ? b.hue : 0 };
+      }));
       if (v3() || !fanAtLoop(now)) return;
       for (const p of fresh) {
         const row = fl.fan.rows.find((r) => r.flight === p.id);
@@ -207,6 +213,7 @@ const RookFlights = (() => {
         RookPresence.sendCommand({ cmd: "mode", value: ctx.mode });
         rosterDirty = true;
       }
+      if (metalContext?.font !== ctx.font) rosterDirty = true;
       metalContext = ctx;
       fl.drawable = ctx.mode !== "panel" && ctx.drawable && fl.view !== "off" && (!ctx.peek || ctx.peek.open && RookPresence.stats.orbitFit);
       if (fl.fan && !ctx.thinking && fl.fan.leftAt === null) fl.fan.leftAt = now;
@@ -219,6 +226,9 @@ const RookFlights = (() => {
       }
       if (rosterDirty) metalRoster(now);
       const fan = fanAtLoop(now);
+      // The GPU sends no coordinates to wake us when a hover expires or the next send is due.
+      let next = !fl.hoverOn && fl.hoverUntil > now ? fl.hoverUntil : Infinity;
+      if (fan) next = min(next, fl.fan.until);
       const hover = fl.hoverOn || now < fl.hoverUntil;
       const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
         (fan || ctx.mode === "companion" || ctx.resting && (hover || fl.view === "always")));
@@ -257,12 +267,19 @@ const RookFlights = (() => {
             body.bangAt = now + METAL_BANG_DELAY;
             planetEvent("launch", row.flight);
           } else {
-            if (now < fl.fan.t0 + row.begin) continue;
+            if (now < fl.fan.t0 + row.begin) {
+              next = min(next, fl.fan.t0 + row.begin);
+              continue;
+            }
             planetEvent("send", row.flight);
           }
           row.familiar = row.thrown = true;
           if (!v3()) break;  // Older engines accept one throw per tick.
         }
+      }
+      clearTimeout(wakeTimer);
+      if (RookPresence.stats.gpuLabels && Number.isFinite(next)) {
+        wakeTimer = setTimeout(() => syncMetal(performance.now() / 1000), Math.ceil((next - now) * 1000));
       }
     }
 
@@ -277,7 +294,7 @@ const RookFlights = (() => {
       }
       syncMetal(now);
       labels.length = metalBoxes.length = 0;
-      if (metalContext?.mode === "panel" || metalContext?.peek && !fl.drawable) return;
+      if (RookPresence.stats.gpuLabels || metalContext?.mode === "panel" || metalContext?.peek && !fl.drawable) return;
       for (const p of layout.planets) {
         const b = bodies.get(p.id);
         if (!b) continue;
@@ -307,10 +324,14 @@ const RookFlights = (() => {
       let end = f.rows.every((r) => r.outcome !== "pending") ? max(land, f.settledAt) + DISPATCH_HOLD
         : f.t0 + DISPATCH_MAX_WAIT;
       if (f.leftAt !== null) end = min(end, max(f.leftAt, land + DISPATCH_MIN_SHOW));
-      if (now < end + DISPATCH_OUT) return true;
+      f.until = end + DISPATCH_OUT;
+      if (now < f.until) return true;
       // A planet's big bang still plays on the shown orrery: the fan keeps it open until the planet has formed.
       const banging = (b) => b.bangAt !== null && b.finishAt === null && now < b.bangAt + BANG;
-      if ((native() ? metalOpen : visible()) && [...bodies.values()].some(banging)) return true;
+      if (native() ? metalOpen : visible()) {
+        for (const b of bodies.values()) if (banging(b)) f.until = max(f.until, b.bangAt + BANG);
+        if (now < f.until) return true;
+      }
       fl.fan = null;
       return false;
     }
@@ -1234,8 +1255,15 @@ const RookFlights = (() => {
 
     return {
       apply, send, hold, pulse, pointer, step, boxes, room, labels, syncMetal, metalLayout,
+      canHit: id => metalOpen && !fl.fan && snapshot?.open === 1 && !snapshot.closing && (!id || bodies.has(id)),
+      hitId(hit) {
+        const id = typeof hit === "string" ? hit : roster[hit]?.id;
+        return bodies.has(id) ? id : null;
+      },
       resetMetal() {
         if (!native()) return;
+        clearTimeout(wakeTimer);
+        RookPresence.setLabels([]);
         RookPresence.sendCommand({ cmd: "orrery", open: false, crescent: false });
         RookPresence.sendCommand({ cmd: "roster", planets: [] });
         RookPresence.sendCommand({ cmd: "offset_y", value: 0 });
@@ -1252,7 +1280,10 @@ const RookFlights = (() => {
       },
       // The planet_colors setting, true or false: every frame's rows and names read it.
       setColors(on) {
-        if (typeof on === "boolean") fl.planetColors = on;
+        if (typeof on === "boolean" && fl.planetColors !== on) {
+          fl.planetColors = on;
+          rosterDirty = true;
+        }
       },
       // Whether a hover on the resting loop may open the crescent: flights in flight, and room to draw them.
       hoverable: () => fl.view !== "off" && fl.drawable && [...bodies.values()].some((b) => b.finishAt === null),

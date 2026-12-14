@@ -1063,6 +1063,53 @@ def check_presence(phone, scratch):
             commands[6].origin === null && commands[7].x === undefined && commands[8].origin === null &&
             commands[8].voice.state === "rest";
         })()""")
+        # The native label cache follows the roster even when Metal sends no more coordinates.
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=740, height=680, deviceScaleFactor=1, mobile=False)
+        phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark"}])
+        phone.js("""
+          const gpu = () => layout(["scene_snapshot_v3", "gpu_labels_v3", "pooled_targets_v3"]);
+          const labelsFor = id => commands.filter(c => c.cmd === "set_label" && c.thread_id === id);
+          const probes = () => commands.filter(c => c.cmd === "hit_test");
+          const hovered = () => lastFlight("snapshot").orrery.hovered_thread_id;
+          const second = {id:"g", name:"Test", state:"working"};
+          const renamed = {...build, name:"Check"};
+          webkit.messageHandlers.rookMetalEngine.postMessage = async m => {
+            commands.push(m);
+            return m.cmd === "hit_test" ? (m.x === 180 ? "g" : -1) : true;
+          };
+          overlay({state:"ready", flights_view:"always", flights:[build]});
+          RookPresence.sendCommand({cmd:"theme", value:"dark"});
+          layout();
+        """)
+        assert phone.js("""!RookPresence.stats.gpuLabels && !el("flights").hidden &&
+            el("flights").firstChild.textContent === "Build" && +el("flights").firstChild.style.opacity === 1 &&
+            !labelsFor("f").length && document.querySelectorAll(".planet-hit:not([hidden])").length === 1""")
+        phone.js('gpu(); gpu(); overlay({flights:[build, second]}); overlay({flights:[build, second]}); gpu()')
+        assert phone.js("""RookPresence.stats.gpuLabels && el("flights").hidden && !el("flights").childElementCount &&
+            !document.querySelector(".planet-hit:not([hidden])") && !probes().length &&
+            labelsFor("f").length === 1 && labelsFor("f")[0].text === "Build" && labelsFor("g").length === 1""")
+        phone.js("overlay({flights:[renamed, second]}); overlay({flights:[renamed, second]})")
+        assert phone.js('labelsFor("f").map(l => l.text)') == ["Build", "Check"]
+        assert phone.js('labelsFor("g").length') == 1
+        phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "light"}])
+        phone.wait('labelsFor("f").at(-1).theme === "light"')
+        assert phone.js('labelsFor("f").length === 3 && labelsFor("g").length === 2')
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=740, height=680, deviceScaleFactor=2, mobile=False)
+        phone.js("RookPresence._onMetalScale(devicePixelRatio); RookPresence._onMetalScale(devicePixelRatio)")
+        phone.wait('labelsFor("g").at(-1).scale === 2')
+        assert phone.js('labelsFor("f").length === 4 && labelsFor("g").length === 3 && !probes().length')
+        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=550, y=175)
+        phone.wait('hovered() === "g"')
+        assert phone.js("probes()") == [{"cmd": "hit_test", "x": 180, "y": 65}]
+        pointer("mousePressed", 560, 175)
+        pointer("mouseReleased", 560, 175)
+        phone.wait("hovered() === null && probes().length === 2")
+        assert phone.js("probes().at(-1)") == {"cmd": "hit_test", "x": 190, "y": 65}
+        phone.js("overlay({flights:[renamed]}); overlay({flights:[renamed]}); gpu()")
+        assert phone.js('commands.filter(c => c.cmd === "clear_label")') == [{"cmd": "clear_label", "thread_id": "g"}]
+        phone.js("layout()")
+        assert phone.js("""!el("flights").hidden && el("flights").textContent === "Check" &&
+            document.querySelectorAll(".planet-hit:not([hidden])").length === 1""")
         # Exercise the fallback while a second planet and a moon are still fading.
         phone.js("""
           RookPresence._metalFailed();

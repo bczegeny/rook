@@ -80,6 +80,7 @@
   let planetBoxes = [];
   let flightRoom = { minWidth: 0, below: 0 };
   let hoverPlanet = null;
+  let hitRequest = 0;
   let sendFormAt = null;
   let labelDrop = 0;
 
@@ -239,13 +240,16 @@
              orrery: demo === "orrery", peek: peekLayout?.orbit,
              mode: docked ? "panel" : companion ? "companion" : peekLayout ? "peek" : "overlay",
              drawable: !docked && (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media,
-             form, measure: measureName };
+             form, font: state.font, face: flightFace, measure: measureName };
   }
 
   let nameContext;
-  function measureName(name) {
+  function flightFace() {
+    return getComputedStyle(document.getElementById("flights")).getPropertyValue("--face");
+  }
+
+  function measureName(name, face = flightFace()) {
     nameContext ??= document.createElement("canvas").getContext("2d");
-    const face = getComputedStyle(document.getElementById("flights")).getPropertyValue("--face");
     nameContext.font = `600 15px ${face}`;  // As #flights > .name draws it, with its 0.15px tracking.
     return Math.ceil(nameContext.measureText(name).width + 0.15 * [...name].length);
   }
@@ -289,6 +293,8 @@
 
   function drawFlightLabels(drop, toolDrop = drop) {
     const layer = document.getElementById("flights");
+    layer.hidden = Boolean(presence.stats?.gpuLabels);
+    if (layer.hidden && layer.childElementCount) layer.replaceChildren();
     const list = flights.labels;
     while (layer.children.length < list.length) layer.append(node("div"));
     for (let i = 0; i < layer.children.length; i++) {
@@ -319,7 +325,23 @@
     }
   }
 
-  // The planets' boxes in page px, on a 4 px grid, so a slow orbit reports them a few times a second, not each frame.
+  async function hitPlanet(event) {
+    if (!presence?.stats?.gpuLabels || !flights.canHit()) return;
+    const request = ++hitRequest;
+    const bounds = form.getBoundingClientRect();
+    const zoom = bounds.width / form.offsetWidth;
+    const cx = peekLayout ? peekLayout.cx - peekLayout.area.x : innerWidth / 2;
+    const cy = peekLayout ? peekLayout.cy - peekLayout.area.y : ANCHOR_TOP;
+    const hit = await presence.sendCommand({ cmd: "hit_test", x: (event.clientX - bounds.left) / zoom - cx,
+                                             y: (event.clientY - bounds.top) / zoom - cy });
+    if (request !== hitRequest || !presence.stats.gpuLabels || !flights.canHit()) return;
+    const id = flights.hitId(hit);
+    if (id === hoverPlanet) return;
+    hoverPlanet = id;
+    flights.pointer(hoverLoop, id, performance.now() / 1000);
+  }
+
+  // The fallback reports its planet boxes on a 4 px grid.
   function syncFlightHits(drop) {
     const q = (v) => Math.round(v / 4) * 4;
     const cx = peekLayout ? peekLayout.cx - peekLayout.area.x : innerWidth / 2;
@@ -350,7 +372,8 @@
       Object.assign(hit.style, { left: `${b[1] + (native ? cx : 0)}px`, top: `${b[2] + (native ? cy : 0)}px`,
                                  width: `${b[3]}px`, height: `${b[4]}px` });
     });
-    if (hoverPlanet && !boxes.some((b) => b[0] === hoverPlanet)) {
+    const stillOver = presence?.stats?.gpuLabels ? flights.canHit(hoverPlanet) : boxes.some(b => b[0] === hoverPlanet);
+    if (hoverPlanet && !stillOver) {
       hoverPlanet = null;
       flights.pointer(hoverLoop, null, performance.now() / 1000);
     }
@@ -797,6 +820,7 @@
   }
 
   function clearHover() {
+    hitRequest++;
     if (!hoverLoop && !hoverCaption && hoverPlanet === null) return;
     hoverLoop = false;
     hoverPlanet = null;
@@ -2013,6 +2037,8 @@
     const swarm = document.getElementById("swarm");
     swarm.addEventListener("pointerenter", () => loopHover(true));
     swarm.addEventListener("pointerleave", () => loopHover(false));
+    document.addEventListener("pointermove", hitPlanet, true);
+    document.addEventListener("click", hitPlanet, true);
     document.documentElement.addEventListener("mouseleave", clearHover);
     // The captions sit under the pointer-less body; RookHelper passes the pointer to the page only over their box.
     caption.style.pointerEvents = "auto";
