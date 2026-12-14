@@ -1082,6 +1082,11 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
     self.dust.spatialDragging = NO;
     self.dust.peek = self.peekVisible;
 #endif
+    if (self.panel && !self.panel.takesKeys && self.panel.isKeyWindow) {
+        // Complete any keyboard handback deferred while spatialDragging kept the panel ordered front.
+        [self.panel orderOut:nil];
+        [self.panel orderFrontRegardless];
+    }
 }
 
 - (void)restoreFrame:(NSString *)displayId {
@@ -1268,7 +1273,7 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
     void (^observe)(NSEvent *) = ^(NSEvent *event) {
         if (![token isEqual:weakSelf.dragToken]) return;
         if (event.type == NSEventTypeLeftMouseUp) [weakSelf trackSpatialDrag:event];
-        else if (event.type == NSEventTypeRightMouseDown || event.keyCode == kVK_Escape) [weakSelf cancelSpatialDrag];
+        else if (event.type == NSEventTypeRightMouseDown || (event.type == NSEventTypeKeyDown && event.keyCode == kVK_Escape)) [weakSelf cancelSpatialDrag];
     };
     self.localMouseUp = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         observe(event);
@@ -1473,7 +1478,7 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
             if (nextKeys && self.smokeSeconds == nil) {
                 becomeKey = YES;
             } else if (!nextKeys && self.panel.isKeyWindow && self.spatialDragging) {
-                [self.panel resignKeyWindow];
+                [self.panel makeFirstResponder:nil];
             } else if (!nextKeys && self.panel.isKeyWindow) {
                 // Hand the keyboard back to the app the owner was in: a panel ordered out gives up key.
                 [self.panel orderOut:nil];
@@ -1728,6 +1733,14 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if ([kind isEqual:@"drag_cancel"]) {
         [self cancelSpatialDrag];
         return YES;
+    }
+    if ([kind isEqual:@"panel_result"]) {
+        NSNumber *revision = message[@"revision"];
+        if ([revision isKindOfClass:NSNumber.class] && !isJSONBool(revision)
+            && [revision compare:self.peekRevision] == NSOrderedDescending) {
+            self.peekRevision = revision;
+        }
+        return NO;
     }
     if ([kind isEqual:@"mode_result"]) {
         NSNumber *revision = message[@"revision"];

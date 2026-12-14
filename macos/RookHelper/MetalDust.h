@@ -101,8 +101,9 @@
     __weak typeof(self) weakSelf = self;
     NSData *sent = _sent;
     NSData *data = [NSJSONSerialization dataWithJSONObject:layout options:0 error:nil];
-    NSString *script = [NSString stringWithFormat:@"window.RookPresence?._onMetalLayout(%@)",
-                        [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]];
+    NSString *json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    if (!json) { _pending = NO; return NO; }
+    NSString *script = [NSString stringWithFormat:@"window.RookPresence?._onMetalLayout(%@); true", json];
     [self.webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
         (void)result;
         MetalDust *dust = weakSelf;

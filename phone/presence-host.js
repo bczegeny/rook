@@ -1780,7 +1780,7 @@
       } else {
         resetStage();
         postNative({ action: "spatial_settled", dragToken: d.dragToken });
-        reportHits();
+        if (!glide) reportHits();
       }
     };
     requestAnimationFrame(frame);
