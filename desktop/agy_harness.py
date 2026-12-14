@@ -32,6 +32,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import sys
 import time
 
@@ -283,6 +284,35 @@ def safe_shell(command):
     return True
 
 
+def rook_shot_read(name, tool_input):
+    """Whether this Read call opens a regular ephemeral screenshot inside Rook's private rook-shots folder."""
+    if name != "Read" or not isinstance(tool_input, dict):
+        return False
+    raw = tool_input.get("Path") or tool_input.get("AbsolutePath") or tool_input.get("file_path") or tool_input.get("path")
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        shots_dir = desk.runtime_dir() / "rook-shots"
+        if not shots_dir.is_dir() or shots_dir.is_symlink():
+            return False
+        target = Path(raw)
+        if target.is_symlink():
+            return False
+        if desk.IS_WINDOWS:
+            desk.reject_reparse(shots_dir)
+            desk.reject_reparse(target)
+        root = Path(os.path.realpath(shots_dir))
+        resolved = Path(os.path.realpath(target))
+        if resolved == root or not resolved.is_relative_to(root):
+            return False
+        info = target.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        return desk.IS_WINDOWS or info.st_uid == os.getuid()
+    except OSError:
+        return False
+
+
 def decide(name, tool_input, denied):
     """Answer an ask by the fixed policy: "deny", "allow", or "ask" the owner on the card. The hook in antigravity_home
     denies the same tools and commands first, so that the model hears why; this is the second line."""
@@ -299,7 +329,7 @@ def decide(name, tool_input, denied):
         return "deny"
     if name == "Bash" and desk.IS_WINDOWS and antigravity_home.unsupported_shell(command):
         return "ask"
-    if PERMISSIONS == "full":
+    if PERMISSIONS == "full" or rook_shot_read(name, tool_input):
         return "allow"
     if PERMISSIONS == "ask":
         return "ask"

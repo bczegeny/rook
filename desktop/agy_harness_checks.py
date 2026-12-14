@@ -1496,6 +1496,25 @@ def check():
     finally:
         recorded_output, failure, antigravity_home.prompt = real_recorded, real_failure, real_prompt
         machine.Machine.strict = saved_strict
+    PERMISSIONS = "ask"
+    shots_dir = desk.ensure_dir(desk.runtime_dir() / "rook-shots")
+    shot_file = shots_dir / "turn-000001-abcd.jpg"
+    shot_file.write_bytes(b"\xff\xd8\xff\xd9")
+    outside_file = desk.runtime_dir() / "rook-outside.jpg"
+    outside_file.write_bytes(b"\xff\xd8\xff\xd9")
+    link_file = shots_dir / "link.jpg"
+    link_file.symlink_to(outside_file)
+    try:
+        assert decide("Read", {"Path": str(shot_file)}, ()) == "allow"
+        assert decide("Read", {"file_path": str(shot_file)}, ()) == "allow"
+        assert decide("Read", {"Path": str(outside_file)}, ()) == "ask"
+        assert decide("Read", {"Path": str(link_file)}, ()) == "ask"
+        assert decide("Read", {"Path": str(shots_dir / ".." / outside_file.name)}, ()) == "ask"
+        assert decide("Write", {"Path": str(shot_file)}, ()) == "ask"
+    finally:
+        link_file.unlink(missing_ok=True)
+        outside_file.unlink(missing_ok=True)
+        shot_file.unlink(missing_ok=True)
     PERMISSIONS = mode
     shutil.rmtree(home, ignore_errors=True)
     print("Antigravity converter and policy: all checks passed.")
