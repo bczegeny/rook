@@ -1137,13 +1137,16 @@ class Stage:
                 return False
         return True
 
-    def at(self, th, spread=1.0):
+    def at(self, th, spread=1.0, fit=None):
         """Orbit place for angle th: x, y, and depth z (1 in front, below the loop; -1 behind, above it). spread
         widens the orbit as the count rises."""
         if self.arc:  # A crescent: the whole round maps onto the front arc, so a body crosses it left to right, at an
             th = math.asin((2.0 * arc_u(th) - 1.0) * sin(self.arc))  # even pace across, so none crowd at its ends.
         th = th + self.warp * sin(2.0 * th)
         z = cos(th)
+        if fit:
+            x, y = peek.seat(sin(th), z, fit, self.base is CRESCENT)
+            return x, y, z
         x, y = self.rx * spread * sin(th), self.ry * (0.6 + 0.4 * spread * spread) * z
         if self.tilt:
             c, s = cos(self.tilt), sin(self.tilt)
@@ -1422,7 +1425,7 @@ class Body:
         if ahead:  # The orbit's pace and the seat's own ease, as step() moves them.
             k = smoother((now + ahead - self.seat_at) / GLIDE)
             theta = self.seat_from + ORBIT * ahead + (self.seat - self.seat_from) * k
-        return st.at(theta, self.spread)
+        return st.at(theta, self.spread, self.orbit_fit)
 
     def place(self, now):
         """Screen centre (x, y) about the presence, depth z, and size in px per unit of its radius. It condenses at
@@ -1432,7 +1435,6 @@ class Body:
         size = self.size(z) * (1.0 + HOVER_LIFT * getattr(self, "lift_k", 0.0))
         if self.orbit_fit:
             crescent = st.base is CRESCENT
-            x, y = peek.seat(x, y, z, size, self.orbit_fit, crescent)
             return x, y, z, size * self.orbit_fit["crescent_scale" if crescent else "scale"]
         if st.panel:
             # Keep the centre on the trace. A new world can join a wide orbit before its size catches up.
@@ -2109,7 +2111,7 @@ class Familiars:
             for i in range(48):
                 at = {}
                 for b in live:
-                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread)
+                    x, y, z = st.at(b.seat + TAU * i / 48.0, spread, self.orbit_fit)
                     at[b] = (x, y, st.size * shrink * (1.0 + 0.16 * z))
                 places.append(at)
         narrowest = {}
@@ -2403,9 +2405,7 @@ class Familiars:
         st, ly, ph = self.stage, self.loop_y, getattr(self, "trace_phase", 0.0)
         if not st.rings:
             th = TAU * i / n + ph
-            x, y, z = st.at(th, spread)
-            if self.orbit_fit:
-                x, y = peek.seat(x, y, z, 0, self.orbit_fit, st.base is CRESCENT)
+            x, y, z = st.at(th, spread, self.orbit_fit)
             return x, y - ly, z, whole(st, th)
         k = len(st.rings)
         per = n // k
@@ -2421,7 +2421,7 @@ class Familiars:
         planet and its name, glows as a ripple passes, and fades once nothing orbits."""
         st, ly, n = self.stage, self.loop_y, TRACE
         unfurl = st.base is CRESCENT
-        grow = 1.0 if unfurl or st.base is ORRERY and self.closing else 0.25 + 0.75 * ease_out(self.open_k)
+        grow = 1.0 if self.orbit_fit or unfurl or st.base is ORRERY and self.closing else 0.25 + 0.75 * ease_out(self.open_k)
         fade = 1.0 if unfurl or self.closing else smooth((self.open_k - 0.3) / 0.7)  # In as the opening wave settles.
         drawn = 0.56 * ease_out(self.open_k)  # Unfurling: the line draws out both ways from under the loop.
         ph = getattr(self, "trace_phase", 0.0)
@@ -3416,6 +3416,10 @@ def fold(flock, rows, now, k):
         glow = 0.55 * gather * getattr(flock, "trace_a", 0.0)
         rx = st.rx * flock.trace_spread
         ry = st.ry * (0.6 + 0.4 * flock.trace_spread ** 2)
+        cx, cy = 0., st.cy
+        if fit := flock.orbit_fit:
+            cx, cy = fit["ox"], fit["oy"]
+            rx, ry = st.rx * fit["scale"], peek.ARC_Y * fit["scale"] if cy else peek.RING_Y
         for j, i in enumerate(_rows_at(rows, flock.trace_slot, st.trace)):
             if not seats:
                 rows[i + 2] *= k
@@ -3434,8 +3438,8 @@ def fold(flock, rows, now, k):
             th = phase + a + min(end - a, (a - start) * sweep / (span - sweep)) * gather
             # Turn after the orbit's warp, just as the planet does.
             th += st.warp * sin(2.0 * th) + _swirl(progress, lag)[1]
-            rows[i] = rx * sin(th) * (1.0 - t)
-            rows[i + 1] = ly + (st.cy - ly + ry * cos(th)) * (1.0 - t)
+            rows[i] = (cx + rx * sin(th)) * (1.0 - t)
+            rows[i + 1] = ly + (cy - ly + ry * cos(th)) * (1.0 - t)
             trail = glow * smooth((1.0 - lag) / 0.35)
             rows[i + 2] = ((rows[i + 2] + 0.12 * glow) * rim + trail) * smooth((1.0 - t) / 0.59)
         p = _peel(progress)
@@ -3448,11 +3452,11 @@ def fold(flock, rows, now, k):
                 continue
             x, y = b.last[:2]
             # Turn the seat in the orbit's own proportions. Keep local offsets in screen pixels.
-            aspect = st.rx * b.spread / (st.ry * (0.6 + 0.4 * b.spread ** 2))
-            dy = y - st.cy
+            aspect = rx / ry if fit else st.rx * b.spread / (st.ry * (0.6 + 0.4 * b.spread ** 2))
+            dx, dy = x - cx, y - cy
             # The way the seat turns: grains at the back trail and the front leads, so the planet stretches into
             # its trail instead of scattering.
-            tx, ty = dy * aspect, -x / aspect
+            tx, ty = dy * aspect, -dx / aspect
             norm = math.hypot(tx, ty) or 1.0
             tx, ty = tx / norm, ty / norm
             slots = [(b.slot, len(b.grains))]
@@ -3469,8 +3473,8 @@ def fold(flock, rows, now, k):
                 q, angle = _swirl(progress, tail)
                 r = 1.0 - _peel(q)
                 c, s = cos(angle), sin(angle)
-                rows[i] = r * (x * c + dy * aspect * s) + width * (rows[i] - x)
-                rows[i + 1] = ly + (st.cy - ly) * r + r * (dy * c - x / aspect * s) + width * (rows[i + 1] - y)
+                rows[i] = r * (cx + dx * c + dy * aspect * s) + width * (rows[i] - x)
+                rows[i + 1] = ly + (cy - ly) * r + r * (dy * c - dx / aspect * s) + width * (rows[i + 1] - y)
                 rows[i + 2] *= light * (1.0 - 0.35 * release * tail)
                 if rows[i + 10] < 0.0:
                     rows[i + 6] *= width
@@ -3600,17 +3604,18 @@ def wave_rows(flock, now, out):
     if st.rings or not (live or opening):
         return
     ly, spread, rad = flock.loop_y, getattr(flock, "trace_spread", 1.0), st.grain_rad
-    if flock._ring is None or flock._ring[0] != spread:
+    key = (spread, flock.orbit_fit, ly)
+    if flock._ring is None or flock._ring[0] != key:
         ring = []
         for i in range(WAVE_GRAINS):
             th = TAU * i / WAVE_GRAINS
-            ox, oy, z = st.at(th, spread)
-            nx, ny, _ = st.at(th + 0.02, spread)
+            ox, oy, z = st.at(th, spread, flock.orbit_fit)
+            nx, ny, _ = st.at(th + 0.02, spread, flock.orbit_fit)
             ring.append((ox, oy - ly, z, nx - ox, ny - oy))
-        flock._ring = (spread, ring)
+        flock._ring = (key, ring)
     if opening:  # The view opens (or closes) on a ripple: the orbit's line runs out of the loop to its place.
         k = flock.open_k
-        s = 0.25 + 0.75 * ease_out(min(1.0, k / 0.55))
+        s = 1.0 if flock.orbit_fit else 0.25 + 0.75 * ease_out(min(1.0, k / 0.55))
         # It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
         light = WAVE_LIGHT * LOOP_REST * 0.8 * smooth(k / 0.2) * (1.0 - smooth((k - 0.5) / 0.5))
         for i, (ox, oy, z, dx, dy) in enumerate(flock._ring[1]):
@@ -3625,7 +3630,7 @@ def wave_rows(flock, now, out):
             1.0 - smooth((age - WAVE_TRAVEL + 0.04) / 0.16))
         for i, (ox, oy, z, dx, dy) in enumerate(flock._ring[1]):
             band = i % 2  # The front, then a fainter band just behind it: a wave with a little depth.
-            k = s * (1.0 - 0.02 * band)
+            k = 1.0 if flock.orbit_fit else s * (1.0 - 0.02 * band)
             q = (5.0 + 10.0 * s) / (math.hypot(dx, dy) or 1.0)  # Each grain streaks along the line, so it reads whole.
             v = light * (0.55 + 0.225 * (1.0 + z)) * (1.0 - 0.4 * band)
             out.extend((k * ox, ly + k * oy, v, 0.45 * z, dx * q, dy * q, rad, 0.6, 1.0, 2.0, 1.0))

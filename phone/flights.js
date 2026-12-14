@@ -63,7 +63,7 @@ const RookFlights = (() => {
     out[0] = st.rx * spread * sin(th);
     out[1] = st.cy + st.ry * (0.6 + 0.4 * spread * spread) * cos(th);
     out[2] = cos(th);
-    if (fit) [out[0], out[1]] = RookPeek.seat(out[0], out[1], out[2], 0, fit, st === CRESCENT);
+    if (fit) [out[0], out[1]] = RookPeek.seat(sin(th), out[2], fit, st === CRESCENT);
     return out;
   }
 
@@ -790,7 +790,7 @@ const RookFlights = (() => {
 
     function trace(now) {
       const st = fl.stage, unfurl = st === CRESCENT;
-      const grow = unfurl || (st === ORRERY && fl.closing) ? 1 : 0.25 + 0.75 * easeOut(fl.out);
+      const grow = fit || unfurl || (st === ORRERY && fl.closing) ? 1 : 0.25 + 0.75 * easeOut(fl.out);
       const fade = unfurl || fl.closing ? 1 : smooth((fl.out - 0.3) / 0.7);  // In as the opening wave settles.
       const drawn = 0.56 * easeOut(fl.out);
       const hit = fl.shocks.length ? shockLift(now) : 0;
@@ -834,12 +834,12 @@ const RookFlights = (() => {
           const ox = p3[0], oy = p3[1], z = p3[2];
           at(st, th + 0.02, fl.spread, p3, fit);
           const dx = p3[0] - ox, dy = p3[1] - oy, q = (5 + 10 * s) / (hypot(dx, dy) || 1), b = band ? i % 2 : 0;
-          const k = s * (1 - 0.02 * b);
+          const k = fit ? 1 : s * (1 - 0.02 * b);
           put(k * ox, k * oy, light * (0.55 + 0.225 * (1 + z)) * (1 - 0.4 * (i % 2)), 0.45 * z, dx * q, dy * q);
         }
       };
       if (opening) {
-        const k = fl.out, s = 0.25 + 0.75 * easeOut(min(1, k / 0.55));
+        const k = fl.out, s = fit ? 1 : 0.25 + 0.75 * easeOut(min(1, k / 0.55));
         // It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
         ring(s, WAVE_LIGHT * 0.8 * smooth(k / 0.2) * (1 - smooth((k - 0.5) / 0.5)), false);
       }
@@ -912,8 +912,9 @@ const RookFlights = (() => {
         const p = peel(1 - k);
         k = 1 - p;
         const release = smooth((1 - fl.out - 0.15) / 0.5), light = smooth(k / 0.59);
-        const aspect = ORRERY.rx * b.spread / (ORRERY.ry * (0.6 + 0.4 * b.spread ** 2));
-        const cx = fit?.ox ?? 0, cy = fit ? fit.oy + ORRERY.cy * fit.scale : ORRERY.cy;
+        const aspect = fit ? ORRERY.rx * fit.scale / (fit.oy ? RookPeek.ARC_Y * fit.scale : RookPeek.RING_Y)
+          : ORRERY.rx * b.spread / (ORRERY.ry * (0.6 + 0.4 * b.spread ** 2));
+        const cx = fit?.ox ?? 0, cy = fit?.oy ?? ORRERY.cy;
         const dx = x - cx, dy = y - cy, width = k * (1 - 0.60 * release);
         // The way the seat turns: grains at the back trail and the front leads, so the planet stretches into its trail.
         const norm = hypot(dy * aspect, dx / aspect) || 1, tx = dy * aspect / norm, ty = -dx / aspect / norm;
@@ -985,13 +986,9 @@ const RookFlights = (() => {
         b.seatFrom += orbit * dt;
         const gliding = now < b.seatAt + GLIDE;
         b.theta = b.seatFrom + (b.seat - b.seatFrom) * smoother((now - b.seatAt) / GLIDE);
-        at(fl.stage, b.theta, b.spread, p3);
+        at(fl.stage, b.theta, b.spread, p3, fit);
         let size = fl.stage.size * b.shrink * (1 + 0.16 * p3[2]) * b.look.size * (1 + HOVER_LIFT * b.liftK);
-        if (fit) {
-          const crescent = fl.stage === CRESCENT;
-          [p3[0], p3[1]] = RookPeek.seat(p3[0], p3[1], p3[2], size, fit, crescent);
-          size *= crescent ? fit.crescent_scale : fit.scale;
-        }
+        if (fit) size *= fl.stage === CRESCENT ? fit.crescent_scale : fit.scale;
         b.low = (b.moons.some((m) => m.gone === null) ? SYSTEM_TALL : BARE_TALL) * size;
         b.last = [p3[0], p3[1], p3[2], size];
         // Its name waits while it condenses, and while it glides to a new seat.
@@ -1098,7 +1095,7 @@ const RookFlights = (() => {
           let th = fl.phase + a + min(end - a, (a - start) * sweep / (span - sweep)) * gather;
           th += ORRERY.warp * sin(2 * th) + swirl(progress, lag)[1];
           let x = rx * sin(th), y = ORRERY.cy + ry * cos(th);
-          if (fit) [x, y] = RookPeek.seat(x, y, cos(th), 0, fit);
+          if (fit) [x, y] = RookPeek.seat(sin(th), cos(th), fit);
           rows[j * 6] = x * (1 - t);
           rows[j * 6 + 1] = loopY + y * (1 - t);
           const trail = glow * smooth((1 - lag) / 0.35);

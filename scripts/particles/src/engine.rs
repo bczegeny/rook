@@ -117,10 +117,11 @@ impl EngineHandle {
             }
             "roster" => g.roster(cmd["planets"].list().or(value.list())?)?,
             "orrery" => {
-                g.time.opened = cmd["open"].flag().or(value.flag())?;
+                let open = cmd["open"].flag().or(value.flag())?;
                 if cmd["crescent"] != Json::Null {
                     g.time.want_crescent = cmd["crescent"].flag()?;
                 }
+                g.time.opened = open;
             }
             "open" => g.time.opened = true,
             "close" => g.time.opened = false,
@@ -158,11 +159,15 @@ impl EngineHandle {
             "loop_scale" => g.loop_scale = value.number().or(cmd[key].number())?.clamp(0.1, 2.),
             "form_y" => g.form_y = value.number().or(cmd[key].number())?,
             "orbit_y" => g.time.orbit.y = value.number().or(cmd[key].number())?,
-            "orbit_fit" => g.time.orbit.set_fit(&cmd)?,
+            "orbit_fit" => g.time.orbit.set_fit(&cmd, g.time.open() > 0.)?,
             "origin" => {
                 self.origin = match (&cmd["x"], &cmd["y"]) {
                     (Json::Null, Json::Null) => None,
-                    (x, y) => Some([x.number()?, y.number()?]),
+                    (x, y) => {
+                        let origin = [x.number()?, y.number()?];
+                        origin.iter().all(|v| v.is_finite()).then_some(())?;
+                        Some(origin)
+                    }
                 };
             }
             "carry" => {
@@ -216,6 +221,9 @@ impl EngineHandle {
                 g.presence.diagram.end(g.presence.age(tick));
                 g.presence.close = Some(tick);
             }
+            _ if cmd["optional"] == Json::Bool(true) => {
+                eprintln!("Rook ignored unsupported optional command {key:?}");
+            }
             _ => return None,
         }
         Some(())
@@ -242,7 +250,7 @@ impl EngineHandle {
         let hover = t.hover.map_or(-1, |n| n as i32);
         let fit = t.orbit.fit();
         let mut out = format!(
-            r#"{{"capabilities":["orbit_fit"],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
+            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","origin","carry"],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
             p.name,
             !wide,
             p.active() || self.visible(),
@@ -252,7 +260,7 @@ impl EngineHandle {
             fit.x,
             f64::from(t.orbit.y) + fit.y,
             fit.scale,
-            fit.flip
+            fit.sign < 0.
         );
         if self.visible() {
             let fold_y = if p.name == "loop" { g.rest_y } else { p.form_y };

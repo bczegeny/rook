@@ -949,12 +949,13 @@ def check_presence(phone, scratch):
           overlay({state:"ready", flights_view:"always", flights:[{id:"f", name:"Build", state:"working"}]});
           commands.length = 0;
           park(100,44); layout();
+          RookPresence._onMetalLayout({capabilities:["orbit_fit"], form:"loop", open:0, planets:[]});
         """)
         assert phone.js("""host.info().metalV2 && !commands.some(c => ["origin","orbit_fit"].includes(c.cmd) ||
             c.cmd === "orrery" && c.open)""")
         phone.js("""
-          const capable = () => RookPresence._onMetalLayout({capabilities:["orbit_fit"], form:"loop", open:1,
-            closing:false, offset_y:host.info().peek.fy, planets:[{id:"f",index:0,x:130,y:106,radius:12}]});
+          const capable = () => RookPresence._onMetalLayout({capabilities:["orbit_fit","orbit_fit_v2","origin"], form:"loop", open:1,
+            closing:false, offset_y:host.info().peek.fy, planets:[{id:"f",index:0,x:130,y:141,radius:12}]});
           capable();
         """)
         assert phone.js("commands.some(c => c.cmd === 'orrery' && c.open && c.crescent)")

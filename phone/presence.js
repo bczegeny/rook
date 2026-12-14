@@ -571,9 +571,12 @@ const RookPresence = (() => {
     try {
       const result = await metal.postMessage(command);
       if (result === true || command.cmd === "hit_test" && Number.isInteger(result)) return result;
-      if (result === false && (command.cmd === "throw" || command.cmd === "comet")) return false;
-    } catch {}
-    metalFailed();
+      console.warn("Rook Metal rejected command", command.cmd);
+    } catch (error) {
+      console.warn("Rook Metal command failed", command.cmd, error);
+    }
+    if (command.cmd === "configure") metalFailed();
+    return false;
   }
 
   function sendTheme() {
@@ -617,7 +620,7 @@ const RookPresence = (() => {
   function onMetalLayout(layout) {
     if (!metal) return;
     metalForm = layout.form;
-    const supported = layout.capabilities?.includes("orbit_fit") ?? false;
+    const supported = layout.capabilities?.includes("orbit_fit_v2") ?? false;
     if (supported !== stats.orbitFit) {
       stats.orbitFit = supported;
       if (peek) sendPeekGeometry();

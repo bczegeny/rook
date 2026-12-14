@@ -6,6 +6,7 @@
   "use strict";
   const { min, max, abs, floor, ceil, hypot } = Math;
   const MARGIN = 12, EDGE = 346, MIN_SCALE = 0.8, WAVE = 66, LABEL = 48;
+  const RING_Y = 130, ARC_Y = 62, SYSTEM_Y = 42, HUNG = 2 * ARC_Y + WAVE + SYSTEM_Y;
   const DOCK = 128, ARM = 64, RELEASE = 88, REVEAL = 320, TETHER_K = 48;
   const EDGE_ENTER = 32, EDGE_EXIT = 48, SEAM_TOL = 2, DWELL = 0.35, SEAM_DELAY = 0.07, DETACH = 72;
   const clamp = (v, lo, hi) => min(max(v, lo), hi);
@@ -46,8 +47,8 @@
     const t = clamp(min((near - 88) / 168, (U - 32) / 140, (D - 32) / 164), 0, 1);
     const target = MIN_SCALE + (1 - MIN_SCALE) * t * t * (3 - 2 * t);
     const limit = min(target, (area.w - 2 * MARGIN) / (2 * EDGE));
-    const round = min(limit, (near - 94) / 162, (U - 40) / 132, (D - 40 - LABEL) / 108);
-    const hung = min(limit, (max(U, D) - 40 - LABEL) / 259);
+    const round = min(limit, (near + 40) / 386, (U - RING_Y) / WAVE, (D - RING_Y - LABEL) / SYSTEM_Y);
+    const hung = min(limit, (max(U, D) - 40 - LABEL) / HUNG);
     if (max(round, hung) < MIN_SCALE - 1e-9) {
       return { open: false, regime: "closed", ox: 0, oy: 0, scale: MIN_SCALE,
         crescent_ox: 0, crescent_oy: 0, crescent_flip: false, crescent_scale: MIN_SCALE };
@@ -58,33 +59,26 @@
     if (round >= hung) {
       regime = ox ? "shift" : "center";
       oy = 0;
-    } else if (D + 1e-9 >= 40 + 259 * scale + LABEL || D >= U) {
+    } else if (D + 1e-9 >= 40 + HUNG * scale + LABEL || D >= U) {
       regime = "below";
-      oy = 40 + 117 * scale;
+      oy = 40 + (ARC_Y + WAVE) * scale;
     } else {
       regime = "above";
-      oy = -(40 + 142 * scale + LABEL);
+      oy = -(40 + (ARC_Y + SYSTEM_Y) * scale + LABEL);
     }
-    const cs = oy ? max(MIN_SCALE, limit) : scale;
-    const drop = oy ? 40 + (WAVE - 20) * cs : 0;
-    const reach = (oy ? drop + 133 * cs : 40 + 108 * cs) + LABEL;
-    const flip = Boolean(oy) && D + 1e-9 < reach && D < U;
-    return { open: true, regime, ox, oy, scale, crescent_ox: tuck(cs),
-      crescent_oy: flip ? -drop : drop, crescent_flip: flip, crescent_scale: cs };
+    const drop = oy ? 40 + (WAVE - 20) * scale : 40;
+    const reach = drop + (20 + ARC_Y + SYSTEM_Y) * scale + LABEL;
+    const flip = D + 1e-9 < reach && D < U;
+    return { open: true, regime, ox, oy, scale, crescent_ox: ox,
+      crescent_oy: flip ? -drop : drop, crescent_flip: flip, crescent_scale: scale };
   }
 
-  // Transform a nominal orbit.rs seat before rendering or hit testing.
-  function seat(x, y, depth, radius, fit, crescent = false) {
-    const prefix = crescent ? "crescent_" : "";
-    const s = fit[prefix + "scale"], edge = EDGE - 3 * radius;
-    x = fit[prefix + "ox"] + s * clamp(x, -edge, edge);
-    y = fit[prefix + "oy"] + s * y * (crescent && fit.crescent_flip ? -1 : 1);
-    if (!fit[prefix + "oy"]) {
-      const sign = crescent ? (fit.crescent_flip ? -1 : 1) : (depth >= 0 ? 1 : -1);
-      const t = clamp((94 + WAVE * s - abs(x)) / 16, 0, 1);
-      y += sign * max(0, 40 + WAVE * s - sign * y) * t * t * (3 - 2 * t);
+  function seat(sine, depth, fit, crescent = false) {
+    if (crescent) {
+      const s = fit.crescent_scale, y = (20 + ARC_Y * depth) * s;
+      return [fit.crescent_ox + 272 * s * sine, fit.crescent_oy + (fit.crescent_flip ? -y : y)];
     }
-    return [x, y];
+    return [fit.ox + 250 * fit.scale * sine, fit.oy + (fit.oy ? ARC_Y * fit.scale : RING_Y) * depth];
   }
 
   function place_box(cx, cy, fy, area, width, height, gap = null, side = null) {
@@ -104,14 +98,11 @@
   function surface_box({ cx, cy, fy, orbit: fit, area }) {
     let left = -88, right = 88, top = min(-32, fy - 88), bottom = max(32, fy + 110);
     if (fit.open) {
-      const { scale: s, crescent_scale: cs, ox, oy, crescent_ox: dx, crescent_oy: dy } = fit;
-      left = min(left, ox - EDGE * s, dx - EDGE * cs);
-      right = max(right, ox + EDGE * s, dx + EDGE * cs);
-      top = min(top, oy ? oy - 117 * s : -40 - 132 * s);
-      bottom = max(bottom, (oy ? oy + 142 * s : 40 + 108 * s) + LABEL);
-      const reach = (dy ? abs(dy) + 133 * cs : 40 + 108 * cs) + LABEL;
-      if (fit.crescent_flip) top = min(top, -reach);
-      else bottom = max(bottom, reach);
+      const reach = 40 + HUNG + LABEL;
+      left = min(-EDGE, fit.ox - EDGE * fit.scale);
+      right = max(EDGE, fit.ox + EDGE * fit.scale);
+      top = -reach;
+      bottom = reach;
     }
     const mx = min(MARGIN, area.w / 2), my = min(MARGIN, area.h / 2);
     const x = max(area.x + mx, floor(cx + left)), y = max(area.y + my, floor(cy + top));
@@ -241,7 +232,7 @@
     return { zone, candidate: edge_candidate, seam: is_seam, dock_glow, edge_glow, shown, suppress_cleared };
   }
 
-  return { MARGIN, EDGE, MIN_SCALE, WAVE, LABEL, DOCK, ARM, RELEASE, REVEAL, TETHER_K, EDGE_ENTER, EDGE_EXIT,
+  return { MARGIN, EDGE, MIN_SCALE, WAVE, LABEL, ARC_Y, RING_Y, DOCK, ARM, RELEASE, REVEAL, TETHER_K, EDGE_ENTER, EDGE_EXIT,
     SEAM_TOL, DWELL, SEAM_DELAY, DETACH, rooms, park_clamp, form_dy, stack_side, stop_side, orbit_fit, seat,
     place_box, surface_box, to_spot, from_spot, layout, tether_pos, detached, dock_rect, seams, snap };
 });

@@ -6862,7 +6862,7 @@ class Scene:
         dt = min(0.1, max(0.0, now - self.last))
         self.last = now
         self.home = self.is_home(now, held)
-        if self.orbit_fit and engine and engine.layout and "orbit_fit" not in engine.layout.get("capabilities", ()):
+        if self.orbit_fit and engine and engine.layout and not engine.supports("orbit_fit_v2"):
             engine = None  # An older library can still draw the Python model's fitted rows.
         self.engine = engine if engine and self.native_points() else None
         if self.flights is not None:
@@ -11831,6 +11831,8 @@ class _DustGL:
 class _ParticleEngine:
     """One GTK thread owns the v2 handle and its two reusable output buffers."""
 
+    OPTIONAL = {"orbit_fit": "orbit_fit_v2", "carry": "carry", "origin": "origin"}
+
     def __init__(self, lib):
         self.lib = lib
         ptr, size, f, u = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_float, ctypes.c_uint32
@@ -11850,6 +11852,7 @@ class _ParticleEngine:
         self.pixels = self.last = self.pack = self.roster_key = None
         self.layout_buf, self.length = ctypes.create_string_buffer(4096), size()
         self.layout, self.sent, self.events, self.ids = {}, {}, set(), []
+        self.unsupported = set()
         self.level_at = -math.inf
         self.layout_bytes = None
         self.origin, self.update_input = (0, 0), False
@@ -11865,16 +11868,27 @@ class _ParticleEngine:
         i = self.lib.rook_engine_hit_test(self.handle, x, y)
         return self.ids[i] if 0 <= i < len(self.ids) else None
 
+    def supports(self, capability):
+        return capability not in self.unsupported and capability in self.layout.get("capabilities", ())
+
     def command(self, cmd, **args):
+        capability = self.OPTIONAL.get(cmd, cmd if args.get("optional") else None)
+        if capability and not self.supports(capability):
+            return False
         data = json.dumps({"cmd": cmd, **args}, ensure_ascii=False, separators=(",", ":")).encode()
         if not self.lib.rook_engine_command(self.handle, data, len(data)):
+            if capability:
+                self.unsupported.add(capability)
+            if capability or cmd in ("throw", "comet"):
+                print(f"Rook ignored a rejected optional command {cmd!r}", file=sys.stderr)
+                return False
             raise RuntimeError(f"Rust rejected {cmd}")
+        return True
 
     def change(self, cmd, **args):
         # State, activity, frame and form all replace the same selection.
         key = "selection" if cmd in ("state", "activity", "frame", "form") else cmd
-        if self.sent.get(key) != (cmd, args):
-            self.command(cmd, **args)
+        if self.sent.get(key) != (cmd, args) and self.command(cmd, **args):
             self.sent[key] = cmd, args
 
     def select(self, scene):
@@ -11929,7 +11943,7 @@ class _ParticleEngine:
                                     moons=[y.spec.size for y in b.young if y.gone is None][:6], name_half=b.name_half))
             self.change("roster", planets=planets)
             self.roster_key, self.ids = key, ids
-        opened = bool(fl and fl.native_open and (not scene.orbit_fit or "orbit_fit" in self.layout.get("capabilities", ())))
+        opened = bool(fl and fl.native_open and (not scene.orbit_fit or self.supports("orbit_fit_v2")))
         crescent = bool(fl and fl.flock and fl.flock.stage.base is familiars.CRESCENT)
         self.change("orrery", open=opened, crescent=crescent)
         self.change("colors", value="family" if familiars.PLANET_HUES else "gold")
@@ -11995,7 +12009,7 @@ class _ParticleEngine:
         form_y = scene.dispatch_y_offset() if scene.dispatch else 0.0
         self.change("form_y", value=form_y)
         self.change("orbit_y", value=scene.flights_y_offset())
-        if "orbit_fit" in self.layout.get("capabilities", ()) and (scene.orbit_fit or "orbit_fit" in self.sent):
+        if scene.orbit_fit or "orbit_fit" in self.sent:
             self.change("orbit_fit", **(scene.orbit_fit or {}))
         viewport = "wide" if width >= WIDTH * scale else "compact"
         self.change("viewport", value="auto" if scene.flights_staged else viewport)
@@ -12008,9 +12022,9 @@ class _ParticleEngine:
         self.anchor = anchor
         self.wide = 1.2 if scene.dispatch or scene.state == "frame" else max(0.0, self.wide - dt)
         if scene.window_moved != (0.0, 0.0):
-            self.command("carry", x=scene.window_moved[0], y=scene.window_moved[1])
+            if self.command("carry", x=scene.window_moved[0], y=scene.window_moved[1]):
+                self.carry = 1.2
             scene.window_moved = (0.0, 0.0)
-            self.carry = 1.2
         else:
             self.carry = max(0.0, self.carry - dt)
         x, y, visible, height = self._crop(scene, width, height, centre, scale, at_rest)

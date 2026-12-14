@@ -100,6 +100,7 @@ impl Timeline {
         };
         if self.progress < 0.00001 && !want_open {
             self.progress = 0.;
+            self.orbit.snap_fit();
             if self.orbit.crescent != self.want_crescent {
                 self.orbit.set_crescent(self.want_crescent);
             }

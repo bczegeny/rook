@@ -4,7 +4,7 @@ struct Frame {
     clock: vec4f, mode: vec4f, motion: vec4f, spring: vec4f, kick: vec4f,
     wave_age: f32, shift_y: f32, held_y: f32, crescent: f32,
     rest_y: f32, loop_scale: f32, form_y: f32, orbit_y: f32,
-    orbit_fit: vec4f, // Horizontal offset, vertical sign, scale and padding.
+    orbit_fit: vec4f, // Horizontal offset, vertical sign, scale and Peek weight.
     // The grains' shift as the host window moves, their swirl, and their gather back into the form.
     carry: vec4f,
 }
@@ -126,29 +126,20 @@ fn arc_u(theta: f32) -> f32 {
 }
 
 fn orbit_center() -> vec2f {
-    let cy = select(24.0, 20.0, frame.crescent > 0.0);
-    return vec2f(frame.orbit_fit.x, frame.orbit_y + cy * frame.orbit_fit.y * frame.orbit_fit.z);
+    return vec2f(frame.orbit_fit.x, frame.orbit_y + bodies[ORBIT].motion.w);
 }
 
-fn orbit_tangent(delta: vec2f, depth: f32) -> vec2f {
+fn orbit_tangent(delta: vec2f) -> vec2f {
     let radii = bodies[ORBIT].place.yz;
     let aspect = radii.x / radii.y;
-    // Keep the nominal horizontal reach when the lane bends around the loop.
-    let tx = select(delta.y * aspect, depth * radii.x * frame.orbit_fit.z, bodies[ORBIT].motion.w > 0.0);
-    return vec2f(tx, -delta.x / aspect);
+    return vec2f(delta.y * aspect, -delta.x / aspect);
 }
 
 fn orbit(a: f32) -> vec3f {
     let crescent = frame.crescent > 0.0;
     let th = select(a - 0.22 * sin(2.0 * a), asin((2.0 * arc_u(a) - 1.0) * sin(1.5)), crescent);
-    let scale = frame.orbit_fit.z;
     let depth = cos(th);
-    var xy = orbit_center() + scale * bodies[ORBIT].place.yz * vec2f(sin(th), frame.orbit_fit.y * depth);
-    if bodies[ORBIT].motion.w > 0.0 {
-        let side = select(select(-1.0, 1.0, depth >= 0.0), frame.orbit_fit.y, crescent);
-        let t = smoothstep(0.0, 16.0, 94.0 + 66.0 * scale - abs(xy.x));
-        xy.y += side * max(0.0, 40.0 + 66.0 * scale - side * (xy.y - frame.orbit_y)) * t;
-    }
+    let xy = orbit_center() + bodies[ORBIT].place.yz * vec2f(sin(th), frame.orbit_fit.y * depth);
     return vec3f(xy, depth);
 }
 
@@ -160,7 +151,7 @@ fn trace(s: Seed) -> Particle {
     let progress = 1.0 - frame.clock.y;
     var xy = pt.xy;
     if !crescent && frame.clock.z == 0.0 {
-        xy = mix(pt.xy, vec2f(frame.orbit_fit.x,frame.orbit_y), 0.75*progress*progress*progress);
+        xy = mix(pt.xy, vec2f(frame.orbit_fit.x,frame.orbit_y), 0.75*progress*progress*progress*(1.0-frame.orbit_fit.w));
     }
     var v = 0.30 * (0.55 + 0.45 * (0.5 + 0.5 * pt.z));
     if !crescent && frame.clock.z == 0.0 {
@@ -213,7 +204,7 @@ fn trace(s: Seed) -> Particle {
             let point = orbit(th);
             let delta = point.xy - orbit_center();
             let turn = swirl(progress,lag).y;
-            let rim_pt = orbit_center() + delta*cos(turn) + orbit_tangent(delta,point.z)*sin(turn);
+            let rim_pt = orbit_center() + delta*cos(turn) + orbit_tangent(delta)*sin(turn);
             xy = mix(rim_pt,vec2f(0,fold_y),t);
             let rim = 1.0-smoothstep(0.15,0.55,progress);
             let glow = 0.55*gather;
@@ -326,9 +317,9 @@ fn wave(i: u32, j: u32) -> Particle {
     let p = orbit(a);
     let k = frame.clock.y;
     let u = max(0.0,1.0-k/0.55);
-    let spread = 1.0 - 0.75*u*u*u;
+    let spread = 1.0 - 0.75*u*u*u*(1.0-frame.orbit_fit.w);
     let velocity = (5.0+10.0*spread)*normalize(orbit(a+0.02).xy-p.xy);
-    // It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
+    // In Peek the light and streaks change while the wave stays on the fitted ellipse.
     var v = 1.4*0.8*smoothstep(0.0,0.2,k)*(1.0-smoothstep(0.5,1.0,k));
     v *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*f32(j%2u));
     if ((i-640u)*2654435761u)%100u < 12u { v *= 0.5; }

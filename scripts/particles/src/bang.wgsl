@@ -117,7 +117,7 @@ fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
     var light = 1.4*(1.0-0.4*u)*smoothstep(0.0, 0.06, age)*(1.0-smoothstep(0.71, 0.87, age));
     light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band);
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
-    let xy = mix(vec2f(0,frame.form_y),p.xy,spread*(1.0-0.02*band));
+    let xy = mix(vec2f(0,frame.form_y),p.xy,mix(spread*(1.0-0.02*band),1.0,frame.orbit_fit.w));
     return Particle(vec4f(xy,light,0.45*p.z),
                     vec4f(velocity,1.064,0.6),vec4f(1,2,1,0));
 }
@@ -130,7 +130,7 @@ fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     let seat = bodies[group.x].place.xy;
     let range = vec2u(bodies[SYSTEMS+group.x].place.xy);
     let delta = seat - orbit_center();
-    let t = orbit_tangent(delta, bodies[group.x].motion.z);
+    let t = orbit_tangent(delta);
     let tangent = t/max(length(t),1e-20);
     var extent = 0.0;
     for (var i=range.x+lane; i<range.y; i+=64u) {

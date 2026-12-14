@@ -665,7 +665,7 @@ impl Engine {
                 p.form_y,
                 self.time.orbit.y + fit.y as f32,
             ],
-            [fit.x as f32, fit.sign() as f32, fit.scale as f32, 0.],
+            [fit.x as f32, fit.sign as f32, fit.scale as f32, fit.peek as f32],
             carry,
         ];
         self.last_rest_y = self.rest_y;

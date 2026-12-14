@@ -202,7 +202,9 @@
 - (BOOL)command:(NSDictionary *)command {
     if (!_engine || ![command isKindOfClass:NSDictionary.class]) return NO;
     NSData *json = [NSJSONSerialization dataWithJSONObject:command options:0 error:nil];
-    return json && rook_metal_engine_command(_engine, json.bytes, json.length);
+    BOOL accepted = json && rook_metal_engine_command(_engine, json.bytes, json.length);
+    if (!accepted) NSLog(@"Rook Metal rejected command %@", command[@"cmd"]);
+    return accepted;
 }
 
 - (NSNumber *)handle:(NSDictionary *)body {
@@ -219,8 +221,11 @@
     if ([cmd isEqualToString:@"batch"]) {
         NSArray *commands = body[@"commands"];
         if (![commands isKindOfClass:NSArray.class] || commands.count > 64) return @NO;
-        for (NSDictionary *command in commands) if (![self command:command]) return @NO;
-        return @YES;
+        BOOL accepted = YES;
+        for (NSDictionary *command in commands) {
+            if (![self command:command]) accepted = NO;
+        }
+        return @(accepted);
     }
     return @([self command:body]);
 }
@@ -233,11 +238,10 @@
     if (message.frameInfo.mainFrame && [message.body isKindOfClass:NSDictionary.class] &&
         [message.frameInfo.request.URL.path isEqualToString:@"/presence"]) {
         id cmd = message.body[@"cmd"];
-        BOOL nonFatal = [cmd isKindOfClass:NSString.class] &&
-            ([cmd isEqualToString:@"throw"] || [cmd isEqualToString:@"comet"]);
+        BOOL configuring = [cmd isEqual:@"configure"];
         @try { result = [self handle:message.body]; }
         @catch (NSException *exception) { NSLog(@"Rook Metal: %@", exception.name); }
-        if (result == (__bridge NSNumber *)kCFBooleanFalse && !nonFatal) {
+        if (result == (__bridge NSNumber *)kCFBooleanFalse && configuring) {
             _failed = YES;
             [self stop];
         }
