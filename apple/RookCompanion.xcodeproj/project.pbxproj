@@ -21,6 +21,7 @@
 		B10000070000000000000001 /* RookCore in Frameworks */ = {isa = PBXBuildFile; productRef = P10000010000000000000001 /* RookCore */; };
 		B10000080000000000000001 /* RookWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = F20000990000000000000001 /* RookWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B100000E0000000000000001 /* RookLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F30000990000000000000001 /* RookLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B100000F0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F100000D0000000000000001 /* Assets.xcassets */; };
 
 		B20000010000000000000001 /* RookWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000001 /* RookWatchApp.swift */; };
 		B20000020000000000000001 /* WatchContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000020000000000000001 /* WatchContentView.swift */; };
@@ -28,6 +29,7 @@
 		B20000040000000000000001 /* WatchAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000040000000000000001 /* WatchAudio.swift */; };
 		B20000050000000000000001 /* PhoneProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000050000000000000001 /* PhoneProxy.swift */; };
 		B20000060000000000000001 /* RookCore in Frameworks */ = {isa = PBXBuildFile; productRef = P20000010000000000000001 /* RookCore */; };
+		B20000070000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20000070000000000000001 /* Assets.xcassets */; };
 
 		B30000010000000000000001 /* RookLiveActivityBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000010000000000000001 /* RookLiveActivityBundle.swift */; };
 		B30000020000000000000001 /* RookLiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000020000000000000001 /* RookLiveActivityWidget.swift */; };
@@ -88,6 +90,7 @@
 		F100000A0000000000000001 /* LiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityManager.swift; sourceTree = "<group>"; };
 		F100000B0000000000000001 /* BonjourBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BonjourBrowser.swift; sourceTree = "<group>"; };
 		F100000C0000000000000001 /* ShareToRookIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareToRookIntent.swift; sourceTree = "<group>"; };
+		F100000D0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F10000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F10000990000000000000001 /* RookiOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RookiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 
@@ -96,6 +99,7 @@
 		F20000030000000000000001 /* TalkToRookIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkToRookIntent.swift; sourceTree = "<group>"; };
 		F20000040000000000000001 /* WatchAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchAudio.swift; sourceTree = "<group>"; };
 		F20000050000000000000001 /* PhoneProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneProxy.swift; sourceTree = "<group>"; };
+		F20000070000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F20000060000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F20000990000000000000001 /* RookWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RookWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 
@@ -157,6 +161,7 @@
 				F100000A0000000000000001 /* LiveActivityManager.swift */,
 				F100000B0000000000000001 /* BonjourBrowser.swift */,
 				F100000C0000000000000001 /* ShareToRookIntent.swift */,
+				F100000D0000000000000001 /* Assets.xcassets */,
 				F10000070000000000000001 /* Info.plist */,
 			);
 			path = RookiOS;
@@ -170,6 +175,7 @@
 				F20000030000000000000001 /* TalkToRookIntent.swift */,
 				F20000040000000000000001 /* WatchAudio.swift */,
 				F20000050000000000000001 /* PhoneProxy.swift */,
+				F20000070000000000000001 /* Assets.xcassets */,
 				F20000060000000000000001 /* Info.plist */,
 			);
 			path = RookWatch;
@@ -311,6 +317,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B100000F0000000000000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -318,6 +325,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B20000070000000000000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -430,6 +438,7 @@
 		K10000010000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
@@ -454,6 +463,7 @@
 		K10000020000000000000001 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
@@ -478,6 +488,7 @@
 		K20000010000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
@@ -502,6 +513,7 @@
 		K20000020000000000000001 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
