@@ -5879,8 +5879,6 @@ class Scene:
 
     def _infold(self):
         """Keep the gathered send form while the Orrery folds into it."""
-        if self.engine and self.home:
-            return False  # Rust folds into the rising loop as soon as the fan finishes.
         fl = self.flights
         return (self.dispatch is not None and fl is not None and not fl.staged and fl.flock is not None
                 and (fl.native_away if self.engine else fl.flock.stage is familiars.ORRERY) and fl.visible())
@@ -15038,7 +15036,7 @@ class Overlay(Gtk.Application):
                 image = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(w * scale), math.ceil(h * scale))
                 image.set_device_scale(scale, scale)
                 cr = cairo.Context(image)
-                scene._label(cr, cx, cy)
+                scene._label(cr, cx, cy, grains=scene.engine is not None)  # Rust draws no reveal grains.
                 scene.draw_guide(cr, cx, cy + scene.rest_y_offset() + GUIDE_REST_DY, True)
                 if render is not None:
                     scene._render_labels(cr, cx, cy)
@@ -20725,9 +20723,9 @@ def _check_rust_engine():
             frames(10)
             assert fl.flock.hovered == p["id"] and engine.layout["hover"] == p["index"]
             fl.clear_hover()
-            frames(8)
-            assert not engine.layout["closing"] and 0 < fl.out < 1 and not fl.boxes
-            frames(12)
+            frames(8)  # The crescent fades out in place over DISPATCH_OUT, as the Python path eases it.
+            assert not engine.layout["closing"] and 0.8 < fl.out < 1 and not fl.boxes, fl.out
+            frames(35)
             assert not fl.visible() and not fl.spots and not engine.update_input
             # Existing-thread wake send during an active turn: opens full Orrery, selects Rust's ball-and-pulse
             # ("breath"), never bangs, throws a beam, and swirls closed once the send finishes.
@@ -20750,6 +20748,7 @@ def _check_rust_engine():
                 if engine.layout["closing"]:
                     break
             assert engine.layout["closing"] and 0 < fl.out < 1
+            assert engine.layout["form"] == "breath"  # The gathered form holds while the Orrery folds into it.
             frames(125)
             assert not fl.visible()
             # Only t3_thread_launch bangs. A send whose thread Rook cannot place (no flight id) is still a send.

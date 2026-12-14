@@ -92,7 +92,7 @@ impl Timeline {
             self.orbit.set_crescent(self.want_crescent);
         }
         let want_open = self.opened && self.orbit.crescent == self.want_crescent;
-        let close_secs = if self.orbit.crescent { 0.25 } else { 2. };
+        let close_secs = if self.orbit.crescent { 0.7 } else { 2. };
         self.progress = if want_open {
             (self.progress + DT / 0.56).min(1.)
         } else {
