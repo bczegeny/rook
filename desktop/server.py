@@ -740,7 +740,7 @@ class Server:
         self.store = store
         self.on_unknown_host = on_unknown_host  # Told of a refused Host, such as a tailnet name that came up late.
         self.on_paired = on_paired  # Told when a device pairs, so the overlay can drop the pairing code.
-        # A desktop browser on 127.0.0.1 is never paired by accident: only a check pairs on a loopback name.
+        # A desktop browser on 127.0.0.1 cannot pair unless pair_on_loopback is enabled (or in a check).
         self.pair_on_loopback = pair_on_loopback
         # The native helper authenticates the initial page. Its HttpOnly cookie covers subsequent media requests.
         self.local_token = local_token
@@ -1496,7 +1496,8 @@ class Server:
             except Exception:
                 pass
         cookie = f"{COOKIE_NAME}={token}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict"
-        if self.secure_cookies and not request.lan:  # A browser drops a Secure cookie that plain HTTP sets.
+        # A browser drops a Secure cookie that plain HTTP sets (LAN or local loopback HTTP).
+        if self.secure_cookies and not request.lan and request.host != self._loopback_host:
             cookie += "; Secure"
         await self._send_json(
             writer,
@@ -2987,13 +2988,67 @@ async def _run_check() -> str:
                 await asyncio.sleep(0.02)
             assert len(session.subscribers) == 0, f"Leaked subscribers: {len(session.subscribers)}"
 
-            # 11. Explicit secure_cookies=False omits the Secure flag for plain HTTP checks.
+            # 11. Loopback pairing gate (disabled vs enabled), plain-HTTP loopback cookie handling (omits Secure even
+            # when secure_cookies=True so Safari/Chrome/Firefox store it), and explicit secure_cookies=False on HTTPS.
+            server.pair_on_loopback = False
+            blocked_code = store.create_code()
+            blocked_body = json.dumps({"code": blocked_code, "name": "BlockedLocal"}).encode()
+            st, _, _ = await _raw_request(
+                port,
+                f"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(blocked_body)}\r\n\r\n".encode()
+                + blocked_body,
+            )
+            assert st == 403, st
+            server.pair_on_loopback = True
+            assert server.secure_cookies is True
+            local_body = json.dumps({"code": blocked_code, "name": "LocalBrowser"}).encode()
+            st, hdrs, body = await _raw_request(
+                port,
+                f"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(local_body)}\r\n\r\n".encode()
+                + local_body,
+            )
+            assert st == 200 and json.loads(body)["ok"] is True, (st, body)
+            local_cookie = hdrs["set-cookie"][0]
+            assert "HttpOnly" in local_cookie and "SameSite=Strict" in local_cookie and "Secure" not in local_cookie, local_cookie
+            local_token = _parse_cookie_value(local_cookie)
+            # End-to-end paired loopback flow: snapshot, command, SSE events, audio, and speech all work.
+            st, _, snap_body = await _raw_request(
+                port, f"GET /snapshot HTTP/1.1\r\nHost: {host}\r\nCookie: {COOKIE_NAME}={local_token}\r\n\r\n".encode()
+            )
+            assert st == 200 and "cursor" in json.loads(snap_body), (st, snap_body)
+            local_cmd = json.dumps({"id": "local-cmd-1", "kind": "ask", "text": "hello local"}).encode()
+            st, _, cmd_body = await _raw_request(
+                port,
+                f"POST /command HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"Cookie: {COOKIE_NAME}={local_token}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(local_cmd)}\r\n\r\n".encode() + local_cmd,
+            )
+            assert st == 200 and json.loads(cmd_body).get("ok") is True, (st, cmd_body)
+            st, r_local, w_local = await _open_sse(port, local_token, f"/events?after={session.seq}")
+            assert st == 200
+            await _read_sse_frame(r_local)
+            w_local.close()
+            await w_local.wait_closed()
+            st, _, speech_body = await _raw_request(
+                port, f"GET /speech/clip-1 HTTP/1.1\r\nHost: {host}\r\nCookie: {COOKIE_NAME}={local_token}\r\n\r\n".encode()
+            )
+            assert st == 200 and speech_body == b"0123456789", (st, speech_body)
+            st, _, _ = await _raw_request(
+                port,
+                f"POST /audio HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"Cookie: {COOKIE_NAME}={local_token}\r\nContent-Type: audio/webm;codecs=opus\r\n"
+                f"X-Rook-Command: local-rec-1\r\nContent-Length: 4\r\n\r\nOggS".encode(),
+            )
+            assert st == 200, st
+            # Explicit secure_cookies=False omits Secure even on HTTPS tailnet hosts.
             server.secure_cookies = False
             plain_code = store.create_code()
             plain_body = json.dumps({"code": plain_code, "name": "PlainHTTP"}).encode()
             st, hdrs, _ = await _raw_request(
                 port,
-                f"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"POST /pair HTTP/1.1\r\nHost: oak.tail.ts.net\r\nOrigin: https://oak.tail.ts.net\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(plain_body)}\r\n\r\n".encode()
                 + plain_body,
             )

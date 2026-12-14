@@ -1358,6 +1358,12 @@ esac
             assert "must be on or off" in run_cli("set", "side_chat", "maybe").stderr
             assert "Saved side_chat = off. A side question is an ordinary request again." in run_cli(
                 "set", "side_chat", "previous").stdout
+            # pair_on_loopback: off by default, toggles on/off/previous, rejects invalid values.
+            assert "pair_on_loopback: off (default)" in run_cli("get", "pair_on_loopback").stdout
+            assert "Saved pair_on_loopback = on." in run_cli("set", "pair_on_loopback", "On").stdout
+            assert "pair_on_loopback: on (settings file)" in run_cli("get", "pair_on_loopback").stdout
+            assert "must be on or off" in run_cli("set", "pair_on_loopback", "maybe").stderr
+            assert "Saved pair_on_loopback = off." in run_cli("set", "pair_on_loopback", "previous").stdout
             # relay.py ask --side passes the flag to Rook's ask request, with the words as they are.
             import contextlib
             import io

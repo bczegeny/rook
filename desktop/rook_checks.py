@@ -14788,6 +14788,17 @@ def check_phone():
         assert set(snap) >= {"cursor", "state", "requests", "card", "notices", "work", "mailbox", "dark", "focus",
                              "restart"}, snap
         assert (await http(c, "GET", "/snapshot"))[0] == 401  # An unpaired request is refused.
+        # A damaged work.json (e.g. null machine) degrades cleanly to [] instead of breaking GET /snapshot with 503.
+        bad_work = work.worklist()
+        bad_work.parent.mkdir(parents=True, exist_ok=True)
+        bad_work.write_text('{"next_id": 2, "entries": [{"id": 1, "state": "drafted", "machine": null, "changed": 1}]}')
+        try:
+            st_bad, snap_bad, _ = await http(c, "GET", "/snapshot", cookie=cookie)
+            assert st_bad == 200 and snap_bad["work"] == [], (st_bad, snap_bad)
+            st_w, work_bad, _ = await http(c, "GET", "/work", cookie=cookie)
+            assert st_w == 200 and work_bad == [], (st_w, work_bad)
+        finally:
+            bad_work.unlink(missing_ok=True)
 
         # A typed request from the phone: queued in the record, then answered there. Its answer is not spoken at the
         # desk, and it is no presence at the desk.

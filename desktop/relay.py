@@ -615,7 +615,8 @@ def settings_command(argv):
                                           if "recogniser_model" in saved_file else "not set; AirType's own model"}
             for key, default in (("voice_engine", VOICE_ENGINES[0]), ("voice_medium", MEDIUM_VOICES[0]),
                                  ("voice_pace", settings.DEFAULT_VOICE_PACE), ("call_hold", settings.CALL_HOLD),
-                                 ("voice_muted", settings.VOICE_MUTED)):
+                                 ("voice_muted", settings.VOICE_MUTED),
+                                 ("pair_on_loopback", settings.PAIR_ON_LOOPBACK)):
                 if key not in saved_file:
                     values[key] = {"value": default, "source": "default"}
         values["medium_voice_url"] = (
@@ -1017,7 +1018,7 @@ def settings_command(argv):
     in_force = ({k: v["value"] for k, v in running["settings"].items()} if running and running.get("ok")
                 else {"voice_engine": VOICE_ENGINES[0], "voice_medium": MEDIUM_VOICES[0],
                       "voice_pace": settings.DEFAULT_VOICE_PACE, "call_hold": settings.CALL_HOLD,
-                      "voice_muted": settings.VOICE_MUTED, **saved,
+                      "voice_muted": settings.VOICE_MUTED, "pair_on_loopback": settings.PAIR_ON_LOOPBACK, **saved,
                       "listen_after": listen_after_in_force(saved)[0],
                       "smart_turn": smart_turn_in_force(saved)[0],
                       "smart_turn_threshold": smart_turn_threshold_in_force(saved)[0],
@@ -1134,7 +1135,7 @@ def settings_command(argv):
             leave(f"smart_turn must be {' or '.join(SMART_TURNS)}. {value} is not one of them.")
         if value != "off":
             fetch_smart_turn_model()
-    elif key in ("call_hold", "voice_muted"):
+    elif key in ("call_hold", "voice_muted", "pair_on_loopback"):
         value = value.lower()
         if key not in valid({key: value}):
             leave(f"{key} must be on or off. {value} is not one of them.")
@@ -1259,7 +1260,7 @@ def settings_command(argv):
     if key == "smart_turn":
         utter(f"Smart turn detection is now {applied.get('smart_turn')}, starting from the next listen window.{left_note}")
         return
-    if key in ("call_hold", "voice_muted"):
+    if key in ("call_hold", "voice_muted", "pair_on_loopback"):
         utter(f"{key} is now {applied[key]}.{left_note}")
         return
     if key == "speak_thoughts":
@@ -4317,12 +4318,17 @@ def device_command(argv):
             utter(f"Pairing code {code[:3]} {code[3:]}. It works once, within ten minutes.")
             name = session.tailnet_name()
             host = f"{name}:{session.SERVE_PORT}" if name else None
+            local_pair = settings.pair_on_loopback_in_force(read_settings()[0])[0] == "on"
+            local_url = f"http://127.0.0.1:{session.PORT}"
             line = (f"On your phone, open {host}" if len(f"On your phone, open {host}") <= 75 else host) if host \
-                else "Open Rook on your phone and enter this code"
+                else (f"Open {local_url}/ and enter this code" if local_pair
+                      else "Open Rook on your phone and enter this code")
             if "--no-overlay" not in argv:
                 guide({"code": f"{code[:3]} {code[3:]}", "text": line, "seconds": 600})  # The overlay shows both.
             if host:
                 utter(f"Phone address: https://{host}/#code={code}")
+            if local_pair:
+                utter(f"Local address: {local_url}/#code={code}")
             utter("Open Rook on the phone, and enter the code with a name for the phone.")
             return
         if argv == ["list"]:
