@@ -428,8 +428,7 @@ def thread_title(data, machine, thread, title, now):
     machine = _machine_name(machine)
     for entry in data["entries"]:
         if is_open(entry) and entry["machine"] == machine and entry["thread"] == thread and entry.get("title") != clean_title:
-            entry["title"] = clean_title
-            entry["updated"] = now
+            change(entry, {"title": clean_title}, "watcher", now)
 
 
 def owner_wait(entry):

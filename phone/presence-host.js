@@ -1570,7 +1570,9 @@
     const row = node("div", "panel-row");
     const pr = section === "prs";
     const url = safeUrl(item.url || item.link || "");
-    const title = item.title || item.name;
+    const title = section === "flights"
+      ? (item.name || item.model || item.agent || "New thread")
+      : (item.title || item.name);
     const label = node(url || item.media_id ? "button" : "span", "panel-title", title);
     if (url) label.onclick = () => postNative({ action: "open_url", url });
     else if (item.media_id) label.onclick = () => (
@@ -1598,7 +1600,8 @@
     if (section === "flights") {
       const waiting = item.state === "asking" || item.state === "waiting";
       row.classList.toggle("waiting", waiting);
-      const doing = waiting ? "Waiting for you" : item.doing !== title && item.doing || item.model;
+      const doing = waiting ? "Waiting for you" : (
+        item.doing && item.doing !== title && item.doing !== item.name ? item.doing : item.model);
       source = [item.machine, doing || item.agent || "Working"].filter(Boolean).join(" · ");
     }
     if (pr) {
