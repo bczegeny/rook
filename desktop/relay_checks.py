@@ -2722,6 +2722,27 @@ def check_herdr():
         assert code == 0 and "Restart Rook" in out, out
         assert (base / "pi-calls.log").read_text().splitlines() == [
             "mcp add t3 --url http://127.0.0.1:4321/mcp", "mcp login t3", "mcp remove t3"]
+        # Wildcard bind host 0.0.0.0 (written by t3 service) normalizes to loopback via origin or host fallback,
+        # while remote/thin-client origins and non-wildcard hosts stay intact.
+        (base / "pi-calls.log").unlink()
+        (base / "home/.t3/userdata/server-runtime.json").write_text(
+            '{"host": "0.0.0.0", "port": 3773, "origin": "127.0.0.1:3773", "serviceManaged": true}')
+        code, out = run("pi", "t3-login")
+        assert code == 0 and (base / "pi-calls.log").read_text().splitlines() == [
+            "mcp add t3 --url http://127.0.0.1:3773/mcp", "mcp login t3", "mcp remove t3"]
+        assert t3_mcp_url({"host": "0.0.0.0", "port": 3773, "origin": "http://127.0.0.1:3773", "serviceManaged": True}) == "http://127.0.0.1:3773/mcp"
+        assert t3_mcp_url({"host": "0.0.0.0", "port": 3773, "origin": "127.0.0.1:3773", "serviceManaged": True}) == "http://127.0.0.1:3773/mcp"
+        assert t3_mcp_url({"host": "0.0.0.0", "port": 3773}) == "http://127.0.0.1:3773/mcp"
+        assert t3_mcp_url({"host": "::", "port": 3773}) == "http://127.0.0.1:3773/mcp"
+        assert t3_mcp_url({"host": "[::]", "port": 3773}) == "http://127.0.0.1:3773/mcp"
+        assert t3_mcp_url({"host": "0.0.0.0", "port": 3773, "origin": "http://0.0.0.0:3773"}) == "http://127.0.0.1:3773/mcp"
+        assert t3_mcp_url({"origin": "http://127.0.0.1:3773/"}) == "http://127.0.0.1:3773/mcp"
+        assert t3_mcp_url({"origin": "http://127.0.0.1:3773/mcp"}) == "http://127.0.0.1:3773/mcp"
+        assert t3_mcp_url({"host": "::1", "port": 3773}) == "http://[::1]:3773/mcp"
+        assert t3_mcp_url({"host": "100.64.1.2", "port": 3773}) == "http://100.64.1.2:3773/mcp"
+        assert t3_mcp_url({"host": "0.0.0.0", "port": 3773, "origin": "https://t3.mybox.ts.net/"}) == "https://t3.mybox.ts.net/mcp"
+        assert t3_mcp_url({"origin": "https://remote-t3.ts.net:8443/t3/"}) == "https://remote-t3.ts.net:8443/t3/mcp"
+        assert t3_mcp_url({"host": "fd7a:115c:a1e0::1", "port": 3773}) == "http://[fd7a:115c:a1e0::1]:3773/mcp"
         (base / "pi-agent").mkdir()
         (base / "pi-agent/mcp.json").write_text('{"mcpServers": {"t3": {"url": "http://elsewhere/mcp"}}}')
         (base / "pi-calls.log").unlink()

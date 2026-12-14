@@ -1530,20 +1530,68 @@ def herdr_command(argv):
     leave("Usage: relay.py herdr agents | read AGENT | send AGENT TEXT | start FOLDER --kind KIND TEXT | install [--dry-run]")
 
 
+def t3_mcp_url(runtime):
+    """Build T3 Code's MCP URL from server-runtime.json, preferring origin and normalizing wildcard bind hosts."""
+    if not isinstance(runtime, dict):
+        raise ValueError("T3 runtime must be a JSON object")
+    origin = runtime.get("origin")
+    if isinstance(origin, str):
+        candidate = origin.strip()
+        if candidate and not any(ch.isspace() or ord(ch) < 32 for ch in candidate):
+            raw_origin = candidate if "://" in candidate else f"http://{candidate}"
+            parsed = urlparse(raw_origin)
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+                parsed = None
+            if (parsed is not None and parsed.scheme in ("http", "https") and parsed.hostname
+                    and parsed.hostname not in ("0.0.0.0", "::")
+                    and parsed.username is None and parsed.password is None
+                    and not parsed.query and not parsed.fragment
+                    and (port is None or 0 < port <= 65535)):
+                host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+                netloc = f"{host}:{port}" if port is not None else host
+                path = parsed.path.rstrip("/")
+                if not path.endswith("/mcp"):
+                    path = f"{path}/mcp"
+                return f"{parsed.scheme}://{netloc}{path}"
+    raw_host = runtime["host"]
+    if not isinstance(raw_host, str):
+        raise TypeError("T3 runtime host must be a string")
+    host = raw_host.strip()
+    if host in ("0.0.0.0", "::", "[::]"):
+        host = "127.0.0.1"
+    elif not host or any(ch.isspace() or ord(ch) < 32 or ch in "/?@#" for ch in host):
+        raise ValueError("T3 runtime host is invalid")
+    elif host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]") and len(host) > 2):
+            raise ValueError("T3 runtime IPv6 host is malformed")
+    elif ":" in host:
+        host = f"[{host}]"
+    raw_port = runtime["port"]
+    if isinstance(raw_port, (bool, float)):
+        raise TypeError("T3 runtime port must be an integer")
+    port = int(raw_port)
+    if not 0 < port <= 65535:
+        raise ValueError("T3 runtime port out of range")
+    return f"http://{host}:{port}/mcp"
+
+
 def t3_runtime_url():
     """Use the exact address Rook gives the agent. OAuth sign-ins belong to that URL."""
     import ipaddress
     runtime = json.loads((Path.home() / ".t3/userdata/server-runtime.json").read_text())
-    pid, host, port = runtime["pid"], runtime["host"], runtime["port"]
-    if type(pid) is not int or not desk.pid_alive(pid) or type(port) is not int or not 1 <= port <= 65535:
+    pid = runtime["pid"]
+    if type(pid) is not int or not desk.pid_alive(pid):
         raise ValueError
+    url = t3_mcp_url(runtime)
+    host = urlparse(url).hostname or ""
     if host != "localhost":
         address = ipaddress.ip_address(host)
-        if not isinstance(host, str) or not (address.is_loopback or address.is_unspecified) or "%" in host:
+        if not address.is_loopback or "%" in host:
             raise ValueError
-        if address.version == 6:
-            host = f"[{host}]"
-    return f"http://{host}:{port}/mcp"
+    return url
 
 
 def t3_registration(agent, url):
@@ -1760,7 +1808,7 @@ def pi_command(argv):
     if verb == "t3-login" and not args:
         try:
             runtime = json.loads((Path.home() / ".t3/userdata/server-runtime.json").read_text())
-            url = f"http://{runtime['host']}:{int(runtime['port'])}/mcp"
+            url = t3_mcp_url(runtime)
         except (OSError, ValueError, KeyError, TypeError):
             sys.exit("T3 Code has not written its address. Start T3 Code, then run this again.")
         if not shutil.which("pi"):
