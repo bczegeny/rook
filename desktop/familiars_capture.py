@@ -229,7 +229,7 @@ LIFE_PRE = 3.2  # Seconds of scene before the clip: the loop rests, then the sen
 def life_script():
     S = -2.4  # The send form starts here; its strand fires about 2.43 s later, near the clip's start.
     scene = [(-LIFE_PRE, {"state": "ready"}), (S - 0.1, {"state": "thinking"}), (S, {"activity": "t3_thread_send"}),
-             (S + 0.05, {"send": [{"id": "t0", "name": "Tech"}]}),
+             (S + 0.05, {"send": [{"id": "t0", "name": "Tech", "launch": True}]}),
              (0.9, {"send": [{"id": "t0", "outcome": "landed"}]}), (1.0, {"state": "ready"})]
     events = [
         (0.52, "birth", "t0", "Tech", "opus", 0.7),  # It takes a seat on the near arc, below and right of the loop.
@@ -1246,10 +1246,10 @@ def p1_strip(out):
     hand_names_to({"new"})
     S = -2.4  # As life_script: the send form starts here, and its strand fires near 0.
     scene = [(-LIFE_PRE, {"state": "ready"}), (S - 0.1, {"state": "thinking"}), (S, {"activity": "t3_thread_send"}),
-             (S + 0.05, {"send": [{"id": "new", "name": TITLES[6]}]}),
+             (S + 0.05, {"send": [{"id": "new", "name": TITLES[6], "launch": True}]}),
              (0.9, {"send": [{"id": "new", "outcome": "landed"}]}), (1.0, {"state": "ready"}),
              (2.6, {"state": "thinking"}), (2.7, {"activity": "t3_thread_send"}),
-              (2.75, {"send": [{"id": "f1", "name": "Docs Pass"}, {"id": "f2", "name": "Voice Takes"}]}),
+              (2.75, {"send": [{"id": "f1", "name": "Docs Pass", "launch": True}, {"id": "f2", "name": "Voice Takes", "launch": True}]}),
               (5.3, {"send": [{"id": "f1", "outcome": "landed"}, {"id": "f2", "outcome": "landed"}]}),
               (5.4, {"state": "ready"})]
     scene.sort(key=lambda s: s[0])

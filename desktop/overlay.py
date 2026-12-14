@@ -77,6 +77,7 @@ Protocol, stdin (one JSON object per line):
       - "id" (optional string): stable send key (e.g. journal sends.key / tool call id) used to match outcome updates.
       - "project", "machine" (optional strings, capped at 60 chars): shown as "PROJECT · MACHINE" under a single send.
       - "outcome" (optional string): "pending" (default/unset), "landed", "failed" (or "not-landed"), or "unknown".
+      - "launch" (optional bool): true for t3_thread_launch. Only a launch gets the big bang.
     When to send from the companion: send the full pending list when send intent is recorded (e.g. desktop/rook.py
     journal_send for t3_thread_send/t3_thread_launch/t3_pending_request), then send a follow-up {"send": [{"id": ...,
     "outcome": "landed"|"failed"|"unknown"}, ...]} as each send settles (send_settle). Matching every entry by id or
@@ -17427,7 +17428,7 @@ def _activity_scenes():
     # Each send takes the next send form, so two sends show both, held once assembled.
     sends = []
     for _ in devs_pack.SEND_FORMS:
-        scene, t = _simulate(_thinking_on(SENDS[0]) + [(0.6, {"send": [{"id": "c", "name": "A thread"}]})], 4.0, lift=0)
+        scene, t = _simulate(_thinking_on(SENDS[0]) + [(0.6, {"send": [{"id": "c", "name": "A thread", "launch": True}]})], 4.0, lift=0)
         sends.append((f"{SENDS[0]}: {scene.form}", scene, t))
     return [(f"{tool}: {ACTIVITY_FORMS[tool]}", *_simulate(_thinking_on(tool), 3.0, lift=0))
             for tool in desktop] + sends + [
@@ -18257,8 +18258,8 @@ def _check_companion_stage():
         assert x() == 770.0
         st.open_panel(sc, t[0]).step(t[0] + 1 / 60)  # A panel opened while the presence holds an icon steps cleanly.
         st.panel_scene = None
-        sc.handle({"activity": "t3_thread_send", "send": [{"id": "a", "name": "Rook build"},
-                                                          {"id": "b", "name": "Docs"}]}, t[0])
+        sc.handle({"activity": "t3_thread_send", "send": [{"id": "a", "name": "Rook build", "launch": True},
+                                                          {"id": "b", "name": "Docs", "launch": True}]}, t[0])
         sc.handle({"caption": "Sending it to both threads now.", "seconds": 1.2}, t[0])
         run(COMPANION_GLIDE + 0.2)
         fan_fits()
@@ -18266,9 +18267,9 @@ def _check_companion_stage():
         assert fy - 1 <= words(cap)[1] and abs(words(cap)[0] + words(cap)[2] / 2 - st.w / 2) < 2, cap
         assert st.zoom == COMPANION_SCALE and sc.label == ""
         sc.handle({"send": []}, t[0])
-        sc.handle({"send": [{"id": "c", "name": "Companion screen polish: the narration and the send fan"},
-                            {"id": "d", "name": "Release notes for the companion screen and the viewer"},
-                            {"id": "e", "name": "Docs"}]}, t[0])
+        sc.handle({"send": [{"id": "c", "name": "Companion screen polish: the narration and the send fan", "launch": True},
+                            {"id": "d", "name": "Release notes for the companion screen and the viewer", "launch": True},
+                            {"id": "e", "name": "Docs", "launch": True}]}, t[0])
         run(1.0)
         fan_fits()
         assert 1.0 <= st.zoom < COMPANION_SCALE, st.zoom
@@ -19886,7 +19887,7 @@ def _check_rail_orrery():
                 # takes a seat in the rail, and a report's pulse flies in.
                 _, t = run(sc, t, 2.0, half, [
                     (t, {"state": "thinking", "activity": "t3_thread_launch"}),
-                    (t + 0.2, {"send": [{"id": "s1", "name": "New work"}]}),
+                    (t + 0.2, {"send": [{"id": "s1", "name": "New work", "launch": True}]}),
                     (t + 0.6, {"send": [{"id": "s1", "outcome": "landed"}],
                                "flights": flights(n, [{"id": "oak/new", "name": "New work", "agent": "claude",
                                                        "state": "working", "since": 0, "children": []}])})])
@@ -21076,7 +21077,7 @@ def _check_render():
     sd.handle({"send": [{"name": "  \x00\t\n  "}]}, 0.15)
     assert not sd.dispatch_active(0.15)
     # 2) Forty names -> capped to 6 rows with "and 35 more" on row 6, alternating right/left
-    forty = [{"id": f"k{i}", "name": f"Thread {i}", "outcome": "pending"} for i in range(40)]
+    forty = [{"id": f"k{i}", "name": f"Thread {i}", "outcome": "pending", "launch": True} for i in range(40)]
     sd.handle({"send": forty}, 0.2)
     assert sd.dispatch_active(0.2) and len(sd.dispatch.rows) == 6
     assert sd.dispatch.rows[5]["more"] and sd.dispatch.rows[5]["name"] == "and 35 more"
@@ -21520,7 +21521,8 @@ def _check_render():
     # centre, and nothing jumps.
     assert devs_pack.SEND_LOOP_FLOW == 2 * math.pi / LOOP_PERIOD
     assert set(devs_pack.ICONS["cascade"]["cycle"]) == set(devs_pack.SEND_FORMS) >= set(SEND_CYCLE)
-    three = [{"id": f"x{i}", "name": name, "outcome": "pending"} for i, name in enumerate(("Lark", "Harbor", "Ferns"))]
+    three = [{"id": f"x{i}", "name": name, "outcome": "pending", "launch": True}
+             for i, name in enumerate(("Lark", "Harbor", "Ferns"))]
     ss, t_s, sent, cost = Scene(0.0), 0.0, [], {}
     loop_line = [(60.0 * math.sin(a), 52.0 * math.sin(a) * math.cos(a))
                  for a in (k * math.tau / 360 for k in range(360))]

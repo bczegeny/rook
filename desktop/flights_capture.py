@@ -971,7 +971,7 @@ def check_launch_ten():
     for waves in (False, True):
         sc, clock, run = live(ids=(0, 1))
         feed(sc, {"state": "thinking", "activity": "t3_thread_launch"}, clock.t)
-        sent = [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending"} for i in range(10)]
+        sent = [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending", "launch": True} for i in range(10)]
         failed = {} if waves else {3: "unknown", 7: "failed"}
         events = ([(0.3 * i, "send", i + 1) for i in range(10)] + [(0.3 * i + 1.0, "land", i) for i in range(10)]
                   if waves else [(0.0, "send", 10)] + [(1.5, "land", i) for i in range(10)] + [(None, "late", 0)])
@@ -1036,7 +1036,7 @@ def check_launch_retry():
         sc, clock, run = live(ids=(0, 1))
         feed(sc, {"state": "thinking", "activity": "t3_thread_launch"}, clock.t)
         run(0.5)  # Rook streams a call after its turn starts: the presence has left its rest.
-        sent = [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending"} for i in range(3)]
+        sent = [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending", "launch": True} for i in range(3)]
         landed = [{"id": "k0", "outcome": "landed", "flight": "oak/t10"},
                   {"id": "k1", "outcome": "landed", "flight": "oak/t11"}]
         again = [*[dict(r, **o) for r, o in zip(sent, landed)], dict(sent[2], outcome="not-landed"),
@@ -1062,7 +1062,7 @@ def check_launch_retry():
     run(0.5)
     feed(sc, {"state": "thinking", "activity": "t3_thread_launch"}, clock.t)
     run(0.5)
-    seen = turn(sc, clock, run, [(0.0, {"send": [{"id": "k4", "name": NAMES[14], "outcome": "pending"}]})], 3.0)
+    seen = turn(sc, clock, run, [(0.0, {"send": [{"id": "k4", "name": NAMES[14], "outcome": "pending", "launch": True}]})], 3.0)
     assert len(seen["fires"]) == 1 and len(sc.flights.flock.shocks) == 2, ("a new turn's big bang", seen)
     sc, clock, run = live(ids=(0, 1))  # A comet to a planet in flight, then a launch in the same turn.
     feed(sc, {"state": "thinking", "activity": "t3_thread_send"}, clock.t)
@@ -1070,7 +1070,7 @@ def check_launch_retry():
     comet = {"id": "k0", "name": NAMES[0], "flight": "oak/t0", "outcome": "pending"}
     seen = turn(sc, clock, run, [
         (0.0, {"send": [dict(comet)]}),
-        (3.0, {"send": [dict(comet, outcome="landed"), {"id": "k5", "name": NAMES[15], "outcome": "pending"}]}),
+        (3.0, {"send": [dict(comet, outcome="landed"), {"id": "k5", "name": NAMES[15], "outcome": "pending", "launch": True}]}),
         (3.5, {"send": [{"id": "k5", "outcome": "landed", "flight": "oak/t15"}]}),
         (3.5, {"flights": roster([0, 1, 15])}),
     ], 6.5)
@@ -1295,7 +1295,8 @@ def check_orrery_spiral():
         fl = sc.flights
         feed(sc, {"state": "thinking", "activity": "t3_thread_launch"}, clock.t)
         run(0.5)
-        feed(sc, {"send": [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending"} for i in range(3)]}, clock.t)
+        feed(sc, {"send": [{"id": f"k{i}", "name": NAMES[10 + i], "outcome": "pending", "launch": True}
+                           for i in range(3)]}, clock.t)
         run(1.2)
         feed(sc, {"send": [{"id": f"k{i}", "outcome": "landed", "flight": f"oak/t1{i}"} for i in range(3)]}, clock.t)
         feed(sc, {"flights": roster([0, 1, 10, 11, 12])}, clock.t)
@@ -1344,7 +1345,7 @@ def check_orrery_spiral():
     assert sc.flights is None
     feed(sc, {"state": "thinking", "activity": "t3_thread_launch"}, clock.t)
     run(0.5)
-    feed(sc, {"send": [{"id": "k0", "name": NAMES[10], "outcome": "pending"}]}, clock.t)
+    feed(sc, {"send": [{"id": "k0", "name": NAMES[10], "outcome": "pending", "launch": True}]}, clock.t)
     run(ov.devs_pack.SEND_FIRE + fm.WAVE_LAG + 0.08)  # First flights arrives slightly after fire, mid-wave.
     feed(sc, {"flights": roster([10])}, clock.t)
     fl = sc.flights
