@@ -1040,7 +1040,7 @@ def check_launch_retry():
         landed = [{"id": "k0", "outcome": "landed", "flight": "oak/t10"},
                   {"id": "k1", "outcome": "landed", "flight": "oak/t11"}]
         again = [*[dict(r, **o) for r, o in zip(sent, landed)], dict(sent[2], outcome="not-landed"),
-                 {"id": "k3", "name": name, "outcome": "pending"}]
+                 {"id": "k3", "name": name, "outcome": "pending", "launch": True}]
         start = clock.t
         seen = turn(sc, clock, run, [
             (0.0, {"send": [dict(r) for r in sent]}),
