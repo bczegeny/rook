@@ -139,6 +139,20 @@ def machines():
     return {host: {"environmentId": "", "run": [], "t3": "t3", "code": str(Path.home() / "Code")}}
 
 
+def recent_main_commits(repo=None):
+    """Recent commit SHAs on origin/main (or main) in Rook's repo for merged-work reconciliation, or empty set."""
+    root = Path(repo) if repo else Path(__file__).resolve().parent.parent
+    for ref in ("origin/main", "main"):
+        try:
+            done = subprocess.run(["git", "-C", str(root), "log", "-n", "60", "--format=%H", ref],
+                                  capture_output=True, text=True, timeout=2, **desk.subprocess_kwargs())
+            if done.returncode == 0 and done.stdout.strip():
+                return {ln.strip().lower() for ln in done.stdout.splitlines() if ln.strip()}
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return set()
+
+
 def local_machine():
     """Name of the local machine entry (empty run prefix), or this host's short name when none is configured."""
     for name, entry in machines().items():
@@ -1451,7 +1465,8 @@ class Watcher:
                 if full and (getattr(self, "_work_reconciled_at", None) is None
                              or time.monotonic() - self._work_reconciled_at >= 600):
                     self._work_reconciled_at = time.monotonic()
-                    self.keep_work(work.reconcile, set(self.entries))
+                    merged = recent_main_commits()
+                    self.keep_work(lambda data, now, m=merged: work.reconcile(data, set(self.entries), now, m))
                 self.listen(full)
             except Exception as exc:  # The watcher must never take Rook down.
                 self.log("watch_error", error=str(exc))

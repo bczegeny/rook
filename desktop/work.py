@@ -206,7 +206,7 @@ BOILERPLATE_LINE = re.compile(
     r"^(?:"
     r"(?:[^\n:]{1,40}['’]s\s+)?(?:verbatim\s+)?words(?:\s*\([^)]*\))?:?"
     r"|rook['’]s\s+reading(?:\s+and\s+[^\n:]{1,40})?:?"
-    r"|from\s+rook\.?"
+    r"|from\s+rook(?:,[^\n]{0,120})?\.?"
     r"|this\s+(?:is\s+a\s+new\s+request\s+in\s+this\s+thread|continues\s+the\s+work\s+above)\.?"
     r")\s*$",
     re.I,
@@ -214,8 +214,8 @@ BOILERPLATE_LINE = re.compile(
 
 
 def is_boilerplate(text):
-    """Whether text is only a handoff header such as "Matt's verbatim words:" rather than a real task summary."""
-    return bool(text and BOILERPLATE_LINE.match(str(text).strip()))
+    """Whether text is only a handoff header such as "Owner's verbatim words:" rather than a real task summary."""
+    return bool(isinstance(text, str) and BOILERPLATE_LINE.match(text.strip()))
 
 
 def _clean_utterance(line_text):
@@ -229,20 +229,26 @@ def _clean_utterance(line_text):
 def display_title(entry):
     """Short human title for an entry: its explicit work name (or marker in brief), else a non-boilerplate wish,
     else the first meaningful line recovered from brief, else the thread title."""
-    name = name_form(entry.get("name")) or (marked(entry.get("brief")) or "")
+    raw_name = entry.get("name")
+    raw_brief = entry.get("brief")
+    name = (name_form(raw_name) if isinstance(raw_name, str) else "") or (
+        marked(raw_brief) if isinstance(raw_brief, str) else ""
+    ) or ""
     if name:
         return one_line(name)
-    wish = wish_form(entry.get("wish"))
+    raw_wish = entry.get("wish")
+    wish = wish_form(raw_wish) if isinstance(raw_wish, str) else None
     if wish and not is_boilerplate(wish):
         return wish
-    if entry.get("brief"):
-        recovered = from_send(entry["brief"]).get("wish")
+    if isinstance(raw_brief, str) and raw_brief:
+        recovered = from_send(raw_brief).get("wish")
         if recovered and not is_boilerplate(recovered):
             return recovered
-    title = wish_form(entry.get("title"))
+    raw_title = entry.get("title")
+    title = wish_form(raw_title) if isinstance(raw_title, str) else None
     if title and not is_boilerplate(title):
         return title
-    return wish
+    return None if is_boilerplate(wish) else wish
 
 
 def name_form(text):
@@ -359,7 +365,7 @@ def heard(data, ids, now):
 
 def landing_line(entry):
     """One line for an entry that went live: its project, what landed and its commit."""
-    about = entry.get("name") or entry.get("wish")
+    about = (entry.get("name") if isinstance(entry.get("name"), str) and entry.get("name").strip() else None) or display_title(entry)
     text = f"Landed in {where(entry)}: {sentence(about)}" if about else f"Landed in {where(entry)}."
     return text + (f" Commit {entry['commit']}." if entry.get("commit") else "")
 
@@ -477,16 +483,16 @@ def thread_quiet(data, machine, thread, since, now):
 
 
 def thread_gone(data, machine, thread, reason, now):
-    """The watcher dropped a thread because it is gone/deleted: close its open running/sent work entries."""
+    """The watcher dropped a thread because it is gone/deleted: drop its open running/sent work entries without
+    stamping closed so promise_item can still deliver any open promises on that thread."""
     machine = _machine_name(machine)
-    closed = []
+    dropped = []
     for entry in data["entries"]:
         if (is_open(entry) and entry["state"] in ("running", "sent")
                 and entry["machine"] == machine and entry["thread"] == thread):
-            change(entry, {"state": "done", "news": reason or "Thread is no longer available."}, "watcher", now)
-            entry["closed"], entry["closed_by"] = now, "gone"
-            closed.append(entry["id"])
-    return closed
+            change(entry, {"state": "dropped", "news": reason or "Thread is no longer available."}, "watcher", now)
+            dropped.append(entry["id"])
+    return dropped
 
 
 def _commit_merged(commit, merged_commits):
@@ -526,20 +532,23 @@ def reconcile(data, active_threads=None, now=None, merged_commits=None):
             entry["closed"], entry["closed_by"] = now, "stale draft"
             touched.append(entry["id"])
             continue
-        # 3. Auto-close open entries whose commit is already merged into main (leaving fresh unheard finishes alone).
+        # 3. Auto-close running/sent (or aged finished) entries whose commit is already merged into main;
+        # never auto-close a wait on the owner or a fresh unheard finish.
         if merged and _commit_merged(entry.get("commit"), merged) and (
-                state in OPEN or now - (entry.get("finished") or entry["changed"]) >= STALE_FAILED_DRAFT):
+                state in ("running", "sent")
+                or (state in FINISHED and now - (entry.get("finished") or entry["changed"]) >= STALE_FAILED_DRAFT)):
             if state not in FINISHED:
                 change(entry, {"state": "done", "news": "Closed automatically: commit is on main."}, "rook", now)
             entry["closed"], entry["closed_by"] = now, "merged"
             touched.append(entry["id"])
             continue
-        # 4. Auto-close multi-day stale running/sent entries whose thread is no longer actively watched.
+        # 4. Auto-retire multi-day stale running/sent entries whose thread is no longer actively watched.
+        # Drop rather than stamping done so abandoned threads never crowd Panel Recent Work or --since today.
         key = (entry["machine"], entry.get("thread"))
         is_watched = active is not None and key in active
         if state in ("running", "sent") and not is_watched and (
                 (active is not None and age >= STALE_RUNNING) or age >= STALE_ORPHAN):
-            change(entry, {"state": "done", "news": "Closed automatically: thread idle or unwatched for days."},
+            change(entry, {"state": "dropped", "news": "Retired automatically: thread idle or unwatched for days."},
                    "rook", now)
             entry["closed"], entry["closed_by"] = now, "stale"
             touched.append(entry["id"])
@@ -952,19 +961,23 @@ def check():
             assert sent_null["state"] == "running"
         reloaded = load(path)
         assert all(well_formed(e) for e in reloaded["entries"])
-        # Boilerplate headers never become the title/wish; explicit work name leads line() and display_title().
+        # Boilerplate headers never become the title/wish; explicit work name leads display_title() and catch_up().
         vb = ("New work on Rook's list: Fix work-list titles and stale cleanup.\n\n"
-              "Matt's verbatim words:\n\"So what's going into things with Matt's verbatim words?\"\n\n"
+              "From Rook, Test Owner's voice assistant on oak.\n\n"
+              "Test Owner's verbatim words:\n\"So what's going into things with those verbatim headers?\"\n\n"
               "Rook's reading:\nClean it up.")
         parsed_vb = from_send(vb)
         assert parsed_vb["name"] == "Fix work-list titles and stale cleanup", parsed_vb
-        assert parsed_vb["wish"] == "So what's going into things with Matt's verbatim words?", parsed_vb
-        assert not is_boilerplate(parsed_vb["wish"]) and is_boilerplate("Matt's verbatim words:")
-        assert is_boilerplate("Matt's words:") and is_boilerplate("Matt's verbatim words (7:31 AM):")
-        # Reconcile heals existing boilerplate wishes, retires stale failed drafts (>24h), closes stale unwatched
-        # running entries (>3d) while keeping watched ones open, and closes entries whose commit merged into main.
+        assert parsed_vb["wish"] == "So what's going into things with those verbatim headers?", parsed_vb
+        assert not is_boilerplate(parsed_vb["wish"]) and is_boilerplate("Test Owner's verbatim words:")
+        assert is_boilerplate("Test Owner's words:") and is_boilerplate("Test Owner's verbatim words (7:31 AM):")
+        assert is_boilerplate("From Rook, Test Owner's voice assistant on oak.")
+        assert display_title({"id": 9, "wish": "Test Owner's verbatim words:"}) is None
+        assert display_title({"id": 10, "name": ["bad"], "wish": 42}) is None
+        # Reconcile heals existing boilerplate wishes, retires stale failed drafts (>24h), drops stale unwatched
+        # running entries (>3d) while keeping watched ones open, and closes running/sent (never waiting) merged commits.
         rec = empty()
-        e_heal = add(rec, {"wish": "Matt's verbatim words:", "brief": vb, "project": "rook", "thread": "t-live",
+        e_heal = add(rec, {"wish": "Test Owner's verbatim words:", "brief": vb, "project": "rook", "thread": "t-live",
                            "machine": "oak", "state": "running"}, "rook", now - 60)
         e_fail_old = add(rec, {"wish": "old failed launch", "project": "rook", "machine": "oak"}, "rook",
                          now - STALE_FAILED_DRAFT - 10)
@@ -977,6 +990,8 @@ def check():
                               "state": "running"}, "rook", now - STALE_RUNNING - 60)
         e_merged = add(rec, {"wish": "merged branch", "project": "rook", "thread": "t-m", "machine": "oak",
                              "state": "running", "commit": "abc1234"}, "rook", now - 60)
+        e_wait_merged = add(rec, {"wish": "waiting on owner", "project": "rook", "thread": "t-w", "machine": "oak",
+                                  "state": "waiting", "waits_on": "decision", "commit": "abc1234"}, "rook", now - 60)
         e_unheard_merged = add(rec, {"wish": "just finished", "project": "rook", "thread": "t-u", "machine": "oak",
                                      "state": "done", "commit": "def5678"}, "rook", now - 60)
         touched = reconcile(rec, active_threads={("oak", "t-active"), ("oak", "t-live")}, now=now,
@@ -987,14 +1002,17 @@ def check():
         assert line(e_heal, now).startswith("rook on oak: So what's going into things"), line(e_heal, now)
         assert (e_fail_old["state"], e_fail_old["closed_by"]) == ("dropped", "stale draft"), e_fail_old
         assert e_fail_fresh["state"] == "drafted" and not e_fail_fresh.get("closed"), e_fail_fresh
-        assert (e_stale["state"], e_stale["closed_by"]) == ("done", "stale"), e_stale
+        assert (e_stale["state"], e_stale["closed_by"]) == ("dropped", "stale"), e_stale
+        assert e_stale not in listing(rec, now, since=now - 3600), "stale entry must not appear in --since today"
         assert e_watched["state"] == "running" and not e_watched.get("closed"), e_watched
         assert (e_merged["state"], e_merged["closed_by"]) == ("done", "merged"), e_merged
+        assert e_wait_merged["state"] == "waiting" and not e_wait_merged.get("closed"), e_wait_merged
         assert e_unheard_merged["state"] == "done" and not e_unheard_merged.get("closed"), e_unheard_merged
         assert e_heal["id"] in touched and e_stale["id"] in touched
-        # thread_gone closes open running/sent entries when the watcher drops a deleted thread.
+        # thread_gone drops open running/sent entries without stamping closed so promise_item still delivers open promises.
         gone_ids = thread_gone(rec, "oak", "t-active", "404 not found", now)
-        assert gone_ids == [e_watched["id"]] and e_watched["closed_by"] == "gone"
+        assert gone_ids == [e_watched["id"]] and e_watched["state"] == "dropped" and not e_watched.get("closed")
+        assert not is_open(e_watched)
         assert all(well_formed(e) for e in rec["entries"])
     print("Work list: all checks passed.")
 

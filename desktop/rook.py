@@ -1805,12 +1805,18 @@ def work_lines(started, log=None):
                 try:
                     raw_watch = json.loads(watch_path.read_text())
                     if isinstance(raw_watch, list):
-                        active = {(item.get("machine"), item.get("thread")) for item in raw_watch
+                        active = {(work._machine_name(item.get("machine")), item.get("thread")) for item in raw_watch
                                   if isinstance(item, dict) and item.get("thread")}
+                        # Include needs_only build threads (omitted from watching.json, synced from settings).
+                        for value in relay.settings.build_thread_details().values():
+                            thread = value.get("thread") if isinstance(value, dict) else value
+                            if isinstance(thread, str) and thread:
+                                machine = (value.get("machine") if isinstance(value, dict) else None) or watch.local_machine()
+                                active.add((work._machine_name(machine), thread))
                 except (OSError, ValueError):
                     active = None
             with work.changing(work_path) as data:
-                work.reconcile(data, active, now)
+                work.reconcile(data, active, now, watch.recent_main_commits(ROOT))
             return work.catch_up(data, spoke, now)
         return work.catch_up(work.empty(), spoke, now)
     except Exception as exc:
