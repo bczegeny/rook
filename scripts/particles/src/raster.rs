@@ -6,7 +6,7 @@ pub const SHADER: &str = concat!(
     include_str!("dust.wgsl"),
     include_str!("glow.wgsl")
 );
-pub const FRAME_BYTES: usize = 12 * 16;
+pub const FRAME_BYTES: usize = 13 * 16;
 pub const HDR: TextureFormat = TextureFormat::Rgba16Float;
 pub const OUTPUT: TextureFormat = TextureFormat::Bgra8Unorm;
 pub struct Pass(pub RenderPipeline, pub BindGroup);

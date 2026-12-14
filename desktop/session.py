@@ -185,9 +185,21 @@ def card_question(request):
     return json.dumps(request.get("input"), indent=2)
 
 
+_WORK_UNREADABLE_LOGGED = None
+
+
 def read_work():
     """The open work list for a client, led by project. A person reads no work number in it."""
-    entries = [e for e in work.load()["entries"] if work.is_open(e)]
+    global _WORK_UNREADABLE_LOGGED
+    try:
+        entries = [e for e in work.load()["entries"] if work.is_open(e)]
+        _WORK_UNREADABLE_LOGGED = None
+    except work.Unreadable as error:
+        msg = str(error)
+        if _WORK_UNREADABLE_LOGGED != msg:
+            _WORK_UNREADABLE_LOGGED = msg
+            print(f"rook: {msg}", file=sys.stderr)
+        return []
     entries.sort(key=lambda e: (e.get("project") or "", -(e.get("changed") or 0)))
     return [{"id": e["id"], "project": e.get("project"), "wish": e.get("wish"), "state": e.get("state"),
              "news": e.get("news"), "try": e.get("try")} for e in entries]

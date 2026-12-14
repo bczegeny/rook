@@ -111,6 +111,10 @@ CALL_HOLD_MODES = ("on", "off")
 CALL_HOLD = "on"
 VOICE_MUTED_MODES = ("on", "off")
 VOICE_MUTED = "off"
+# Whether a local browser on this computer may pair with the phone app at http://127.0.0.1:<port>/. Off by default so
+# only Tailscale or LAN pairs unless the owner opts in.
+PAIR_ON_LOOPBACK_MODES = ("off", "on")
+PAIR_ON_LOOPBACK = "off"
 # Whether a watched thread that still waits on its subagents may report its new "For Rook:" milestones before it
 # finishes. Off by default, so Rook stays quiet until a thread finishes. The watcher reads it at each look.
 THREAD_MILESTONES_MODES = ("off", "on")
@@ -187,7 +191,7 @@ DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
             "thread_milestones", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
-            "call_hold", "voice_muted", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
+            "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model", "presence_mode", "quick_key")
 CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins")
@@ -290,6 +294,8 @@ def valid(data):
         elif key == "call_hold" and isinstance(value, str) and value.strip().lower() in CALL_HOLD_MODES:
             found[key] = value.strip().lower()
         elif key == "voice_muted" and isinstance(value, str) and value.strip().lower() in VOICE_MUTED_MODES:
+            found[key] = value.strip().lower()
+        elif key == "pair_on_loopback" and isinstance(value, str) and value.strip().lower() in PAIR_ON_LOOPBACK_MODES:
             found[key] = value.strip().lower()
         elif key == "thread_milestones" and isinstance(value, str) and value.strip().lower() in THREAD_MILESTONES_MODES:
             found[key] = value.strip().lower()
@@ -815,6 +821,13 @@ def side_chat_in_force(saved):
     if saved.get("side_chat") in SIDE_CHAT_MODES:
         return saved["side_chat"], "settings file"
     return SIDE_CHAT, "default"
+
+
+def pair_on_loopback_in_force(saved):
+    """Return (pair_on_loopback mode, source): the saved mode while valid, else the default (off)."""
+    if saved.get("pair_on_loopback") in PAIR_ON_LOOPBACK_MODES:
+        return saved["pair_on_loopback"], "settings file"
+    return PAIR_ON_LOOPBACK, "default"
 
 
 def side_keys_in_force(saved):

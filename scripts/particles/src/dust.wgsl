@@ -238,7 +238,8 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
             }
         }
         let spd = length(a1.xy);
-        if (spd > 18.0 && a1.z <= 8.0) {
+        // A carried grain moves mostly by the window's motion, not its own on screen, so it stays a crisp dot.
+        if (spd > 18.0 && a1.z <= 8.0 && all(frame.carry == vec4f(0.0))) {
             stretch = look.effects.y * min(1.35, (spd - 18.0) / 145.0);
             vdir = a1.xy / spd;
         }
@@ -359,7 +360,8 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
             col = mix(col, vec3f(0.70,0.18,0.10), err);
         }
         let spd = length(a1.xy);
-        if (spd > 18.0 && a1.z <= 8.0) {
+        // A carried grain moves mostly by the window's motion, not its own on screen, so it stays a crisp dot.
+        if (spd > 18.0 && a1.z <= 8.0 && all(frame.carry == vec4f(0.0))) {
             stretch = look.effects.y * min(1.35, (spd - 18.0) / 145.0);
             vdir = a1.xy / spd;
         }

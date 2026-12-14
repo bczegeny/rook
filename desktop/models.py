@@ -352,8 +352,8 @@ def check():
                   "Backend with no AI in it: Sol 6.2 high.", "Writing and machine learning: Neon high.",
                   "Bulk fixes and research: Terra 6.1 high.", "Research swarms: Luna 6 max.",
                   "Post-work checker: first of Neon high, Sol 6.2 high, Terra 6.1 high, Opus 5.5 high that did not do "
-                  "the work.", "Pre-PR review: first of Opus 5.5 high, Neon high, Astra 6.2 high, Sol 6.2 high that did "
-                  "not do the work.", "Planning: Fable 5.2 high writes the plan, Astra 6.2 high reviews and adds notes, "
+                  "the work.", "Pre-PR review: first of Opus 5.5 high, Neon high, Astra 6.3 high, Sol 6.2 high that did "
+                  "not do the work.", "Planning: Fable 5.2 high writes the plan, Astra 6.3 high reviews and adds notes, "
                   "Fable 5.2 settles consensus and finalizes, Opus 5.5 high orchestrates implementation.",
                   "Work that mixes Opus and Neon: Fable 5.2 high may coordinate both", "models brief` anytime"):
         assert words in block, (words, block)

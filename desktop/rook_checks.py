@@ -3586,12 +3586,12 @@ def check_agent():
                     await c.read_stream()
                     f1, f2, f3 = (f"call:{c.session}:{target}:{uid}" for target, uid in (
                         (relay.BUILD_THREAD, "f1"), ("t2", "f2"), ("rook", "f3")))
-                    fan = [{"id": f1, "name": "Fable", "outcome": "pending", "machine": local_m,
+                    fan = [{"id": f1, "name": "Fable", "outcome": "pending", "machine": local_m, "launch": False,
                             "flight": f"{local_m}/{relay.BUILD_THREAD}"},
-                           {"id": f2, "name": "Fix the halo", "outcome": "pending", "machine": local_m,
+                           {"id": f2, "name": "Fix the halo", "outcome": "pending", "machine": local_m, "launch": False,
                             "flight": f"{local_m}/t2"},
                            {"id": f3, "name": "New look study", "outcome": "pending", "machine": local_m,
-                            "project": "rook"}]
+                            "launch": True, "project": "rook"}]
                     assert shown[0] == {"send": fan}, shown[0]
                     assert shown[1:4] == [{"send": [{"id": f1, "outcome": "landed"}]},
                                           {"send": [{"id": f2, "outcome": "failed"}]},
@@ -3607,7 +3607,8 @@ def check_agent():
                     c.harness.read = stream_of({"type": "assistant", "message": {"content": [send_call("g1", "t2")]}})
                     await c.read_stream()
                     assert shown[5] == {"send": [{"id": f"call:{c.session}:t2:g1", "name": "Fix the halo", "outcome": "pending",
-                                                   "machine": local_m, "flight": f"{local_m}/t2"}]} and len(shown) == 6
+                                                   "machine": local_m, "launch": False, "flight": f"{local_m}/t2"}]}
+                    assert len(shown) == 6
                     # An answer to a thread's question is a send: its fan names the thread. Listing or reading the
                     # questions sends nothing, and the overlay shows them as reading.
                     c.latest_turn, c.pending_turns = "turn-2b", {"turn-2b"}
@@ -3624,7 +3625,7 @@ def check_agent():
                     await c.read_stream()
                     assert acts[-1] == "t3_pending_request" and shown[6] == {"send": [
                         {"id": "answer:t2:r1", "name": "Fix the halo", "outcome": "pending", "machine": local_m,
-                         "flight": f"{local_m}/t2"}]}, (
+                         "launch": False, "flight": f"{local_m}/t2"}]}, (
                         acts, shown[6:])
                     assert len(shown) == 7
                     # No overlay, such as --no-overlay or the Mac: nothing is sent, and nothing fails.
@@ -14793,6 +14794,17 @@ def check_phone():
         assert set(snap) >= {"cursor", "state", "requests", "card", "notices", "work", "mailbox", "dark", "focus",
                              "restart"}, snap
         assert (await http(c, "GET", "/snapshot"))[0] == 401  # An unpaired request is refused.
+        # A damaged work.json (e.g. null machine) degrades cleanly to [] instead of breaking GET /snapshot with 503.
+        bad_work = work.worklist()
+        bad_work.parent.mkdir(parents=True, exist_ok=True)
+        bad_work.write_text('{"next_id": 2, "entries": [{"id": 1, "state": "drafted", "machine": null, "changed": 1}]}')
+        try:
+            st_bad, snap_bad, _ = await http(c, "GET", "/snapshot", cookie=cookie)
+            assert st_bad == 200 and snap_bad["work"] == [], (st_bad, snap_bad)
+            st_w, work_bad, _ = await http(c, "GET", "/work", cookie=cookie)
+            assert st_w == 200 and work_bad == [], (st_w, work_bad)
+        finally:
+            bad_work.unlink(missing_ok=True)
 
         # A typed request from the phone: queued in the record, then answered there. Its answer is not spoken at the
         # desk, and it is no presence at the desk.

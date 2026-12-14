@@ -165,6 +165,13 @@ impl EngineHandle {
                     (x, y) => Some([x.number()?, y.number()?]),
                 };
             }
+            "carry" => {
+                let (x, y) = (cmd["x"].number()?, cmd["y"].number()?);
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                g.carry(x, y)
+            }
             "offset_y" => self.offset = value.number().or(cmd[key].number())?,
             "viewport" => {
                 self.wide = match name()? {

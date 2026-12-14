@@ -23,12 +23,12 @@ const RookPresence = (() => {
   // it, the server serves the same files, and the content-security policy runs no script but the app's own.
   const QUIET = window.rookCheckPresence === "quiet";
   const QUIET_FPS = 10;
-  const KIND_FORMS = {
-    sending: "breath", launching: "send_genesis",
-    reading: "page", searching: "magnifier", running: "prompt", editing: "quill",
-    waiting: "spinner", showing: "film", drawing: "eye", timing: "hourglass", game: "sword", tool: "cog",
-    speaking: "sphere",
-  };
+  const KIND_FORMS = { sending: "breath", launching: "send_genesis", game: "sword3_a", speaking: "sphere" };
+  // The tool each other kind of activity stands for. Its form is the desktop's own for that tool (forms.json
+  // activities, from overlay.py ACTIVITY_FORMS). Rook's exact activity, when the page has it, is its own key there.
+  const activities = { reading: "Read", searching: "WebSearch", running: "Bash", editing: "Edit",
+                       waiting: "background", showing: "media", drawing: "screenshot", timing: "timer", tool: "Skill" };
+  const turns = {};  // Each rotation's appearances, as the desktop's FORM_ROTATIONS counts them.
 
   let data = null;
   let N = 0;
@@ -386,17 +386,23 @@ const RookPresence = (() => {
   // Which form a mood takes, as the overlay's Scene.step chooses it.
   function chooseForm(t) {
     const m = view.mood;
-    if (m === "resting" || m === "dark" || m === "away") return "loop";
+    if (m === "resting" || m === "quiet" || m === "dark" || m === "away") return "loop";
     if (m === "listening") return "helix";  // On the phone, listening is always the helix.
     if (m === "transcribing") return "rows";
     if (m === "speaking") return "sphere";
     if (m === "waiting") return "question";
     if (m === "error") return "sink";
     if (m === "thinking" && view.kind && view.kind !== "thinking") {
-      return KIND_FORMS[view.kind] ?? "cog";
+      const rotation = rotationOf(view.kind);
+      if (!rotation) return KIND_FORMS[view.kind] ?? "cog2_a";
+      if (rotation.includes(view.form)) return view.form;
+      return rotation[((turns[rotation.join(" ")] ?? -1) + 1) % rotation.length];  // enterForm counts it.
     }
+    // Plain thinking alternates the rook with each of the theme's thinking forms, as the desktop does.
     if (view.thinkingSince === null) view.thinkingSince = t;
-    return ["lattice", "rook"][Math.floor((t - view.thinkingSince) / data.thinkTurn) % 2];
+    const turn = Math.floor((t - view.thinkingSince) / data.thinkTurn);
+    const [anchor, ...others] = data.thinkForms;
+    return turn % 2 === 0 ? anchor : others[Math.floor(turn / 2) % others.length];
   }
 
   function glide(dt, tau) {
@@ -454,7 +460,7 @@ const RookPresence = (() => {
     view.dim += ((m === "away" || m === "dark" ? 1 : 0) - view.dim) * glide(dt, 0.4);
     view.err += ((m === "error" ? 1 : 0) - view.err) * glide(dt, 0.8);
     const form = chooseForm(t);
-    if (form !== "lattice" && form !== "rook") view.thinkingSince = null;
+    if (!data.thinkForms.includes(form)) view.thinkingSince = null;
     if (form !== view.form) {
       enterForm(form);
       view.formAt = t;
@@ -574,8 +580,6 @@ const RookPresence = (() => {
     sendCommand({ cmd: "theme", value: lightMode.matches ? "light" : "dark" });
   }
 
-  const activities = { reading: "Read", searching: "WebSearch", running: "Bash", editing: "Edit",
-                       waiting: "background", showing: "media", drawing: "screenshot", timing: "timer", tool: "Skill" };
   function sendState() {
     let state = view.mood;
     if (state === "resting") state = "rest";
@@ -790,13 +794,22 @@ const RookPresence = (() => {
     }
   }
 
-  // The swarm takes a new form.
+  function rotationOf(kind) {
+    return view.mood === "thinking" && kind && kind !== "thinking" ? data.activities[activities[kind] ?? kind] : null;
+  }
+
+  // The swarm takes a new form. A rotation's next appearance takes its next form.
   function enterForm(form) {
+    const rotation = rotationOf(view.kind);
+    if (rotation?.includes(form) && !rotation.includes(view.form)) {
+      const key = rotation.join(" ");
+      turns[key] = (turns[key] ?? -1) + 1;
+    }
     view.prev = view.form;
     view.form = form;
   }
 
-  // mood: resting, listening, transcribing, thinking, speaking, waiting, error, dark or away. kind: the newest
+  // mood: resting, quiet, listening, transcribing, thinking, speaking, waiting, error, dark or away. kind: the newest
   // activity's kind while thinking.
   function set(mood, kind = null) {
     if (mood === view.mood && kind === view.kind) return;
@@ -839,7 +852,13 @@ const RookPresence = (() => {
     return view.reduce || !data ? view.form : chooseForm(view.clock);
   }
 
-  return { load, set, setLevel, setSpeech, setZoom, setLayer, setPeek, form, stats, wake, halt,
+  // The desktop's label for Rook's exact activity (overlay.py ACTIVITY_LABELS), and whether it has a form of its own
+  // here: a send's form shows only with its fan, so a send tool has none.
+  function linux(name) {
+    return { label: data?.activityLabels[name], form: Boolean(data?.activities[name]) };
+  }
+
+  return { load, set, setLevel, linux, setSpeech, setZoom, setLayer, setPeek, form, stats, wake, halt,
            sendCommand, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
            waves: () => view.waves.length, forms: () => Object.keys(data?.forms ?? forms), restY: REST_Y };
 })();

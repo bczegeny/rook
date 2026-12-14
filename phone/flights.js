@@ -148,6 +148,7 @@ const RookFlights = (() => {
       ripples: [], shocks: [], throws: [], beams: [], fan: null, drawable: false, visible: false,
       heldIds: [],  // The sends held for their planet (see send): ids are per call, so the last 64 cover a turn.
       heldLaunches: [],  // Subset of heldIds that launched a new thread (only launches get the Big Bang).
+      woken: [],  // Flights a send went to: threads that exist, whose planets never bang.
       turnFire: null,  // When this thinking turn's one genesis wave fires (see send), or null.
     };
 
@@ -186,7 +187,7 @@ const RookFlights = (() => {
       if (!fanAtLoop(now)) return;
       for (const p of fresh) {
         const row = fl.fan.rows.find((r) => r.flight === p.id);
-        if (row ? !row.launch : !fl.fan.born) continue;
+        if (row ? !row.launch : !fl.fan.born || fl.woken.includes(p.id)) continue;
         if (row) row.familiar = true;
         bodies.get(p.id).bangAt = now + METAL_BANG_DELAY;
         RookPresence.sendCommand({ cmd: "bang", index: roster.indexOf(p) });
@@ -336,11 +337,13 @@ const RookFlights = (() => {
           const flight = typeof e.flight === "string" && e.flight ? e.flight : null;
           return {
             id: e.id, name: String(e.name || "A thread"), outcome: normOutcome(e.outcome),
-            flight, launch: !flight || fl.heldLaunches.includes(e.id),
+            flight, launch: e.launch === true || fl.heldLaunches.includes(e.id),  // Rook marks t3_thread_launch.
             begin: lead + k * DISPATCH_STAGGER, familiar: false, held: false, thrown: false,
           };
         }),
       };
+      fl.woken = [...new Set([...fl.woken, ...fl.fan.rows.filter((r) => r.flight && !r.launch).map((r) => r.flight)])]
+        .slice(-64);
       // Whether a row starts a planet on screen (a launch, or a send that wakes an idle thread).
       const starts = (r) => !r.flight || !bodies.has(r.flight) || bodies.get(r.flight).finishAt !== null;
       // One wave a turn: only launches get the Big Bang; sends to existing threads get the ball's pulse and beam.
@@ -447,7 +450,7 @@ const RookFlights = (() => {
       if (row) {
         row.familiar = true;
         if (row.launch) bang(b, when);
-      } else if (fl.shocks.some((s) => now - s < SHOCK_LINK)) {  // A send just burst for it.
+      } else if (!fl.woken.includes(f.id) && fl.shocks.some((s) => now - s < SHOCK_LINK)) {  // A launch burst for it.
         bang(b, when);
       }
       return b;
@@ -788,13 +791,14 @@ const RookFlights = (() => {
     function trace(now) {
       const st = fl.stage, unfurl = st === CRESCENT;
       const grow = unfurl || (st === ORRERY && fl.closing) ? 1 : 0.25 + 0.75 * easeOut(fl.out);
+      const fade = unfurl || fl.closing ? 1 : smooth((fl.out - 0.3) / 0.7);  // In as the opening wave settles.
       const drawn = 0.56 * easeOut(fl.out);
       const hit = fl.shocks.length ? shockLift(now) : 0;
       for (let i = 0; i < TRACE; i++) {
         const th = TAU * i / TRACE + fl.phase;
         at(st, th, fl.spread, p3, fit);
         const x = p3[0] * grow, y = p3[1] * grow, z = p3[2];
-        let v = TRACE_LIGHT * (TRACE_BACK + (1 - TRACE_BACK) * (0.5 + 0.5 * z)) * fl.traceA * whole(st, th);
+        let v = TRACE_LIGHT * (TRACE_BACK + (1 - TRACE_BACK) * (0.5 + 0.5 * z)) * fl.traceA * whole(st, th) * fade;
         if (unfurl && fl.out < 1) {  // Unfurling: the line draws out both ways from under the loop.
           const u = abs(arcU(th) - 0.5);
           v *= smooth((drawn - u) / 0.05) * (1 + 2.5 * exp(-0.5 * ((drawn - u) / 0.025) ** 2));
@@ -836,7 +840,8 @@ const RookFlights = (() => {
       };
       if (opening) {
         const k = fl.out, s = 0.25 + 0.75 * easeOut(min(1, k / 0.55));
-        ring(s, WAVE_LIGHT * 0.8 * smooth(k / 0.05) * (1 - smooth((k - 0.45) / 0.15)), false);
+        // It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
+        ring(s, WAVE_LIGHT * 0.8 * smooth(k / 0.2) * (1 - smooth((k - 0.5) / 0.5)), false);
       }
       for (const s0 of live) {
         const age = now - s0, u = min(1, age / WAVE_TRAVEL), s = WAVE_FROM + (1 - WAVE_FROM) * (1 - (1 - u) ** 1.6);

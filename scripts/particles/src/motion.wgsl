@@ -5,6 +5,8 @@ struct Frame {
     wave_age: f32, shift_y: f32, held_y: f32, crescent: f32,
     rest_y: f32, loop_scale: f32, form_y: f32, orbit_y: f32,
     orbit_fit: vec4f, // Horizontal offset, vertical sign, scale and padding.
+    // The grains' shift as the host window moves, their swirl, and their gather back into the form.
+    carry: vec4f,
 }
 struct Particle { a0: vec4f, a1: vec4f, a2: vec4f }
 struct Seed { id: vec4f, geometry: vec4f, color: vec4f, axis: vec4f }
@@ -29,6 +31,18 @@ fn rotate(p: vec2f, a: f32) -> vec2f {
 
 fn loop_point(a: f32) -> vec2f {
     return vec2f(60.0*frame.loop_scale*sin(a), frame.rest_y+52.0*frame.loop_scale*sin(a)*cos(a));
+}
+
+// The window moved, so the grain keeps some of its place on screen. A few heavy grains keep most of it and trail
+// furthest. The shift eases off as a grain nears 70 px from its goal, and stops at the edge of the drawn area.
+fn carried(hash: u32, xy: vec2f, goal: vec2f) -> vec2f {
+    let lo = -frame.origin.xy / frame.view.z + 10.0;
+    let hi = (frame.view.xy - frame.origin.xy) / frame.view.z - 10.0;
+    let u = f32(hash >> 24u) / 255.0;
+    var s = frame.carry.xy * (0.1 + 0.5 * u * u);
+    let off = xy - goal;
+    if dot(s, off) > 0.0 { s *= saturate((70.0 - length(off)) / 35.0); }
+    return xy + clamp(s, min(vec2f(0.0), lo - xy), max(vec2f(0.0), hi - xy));
 }
 
 fn spring(i: u32, s: Seed) -> Particle {
@@ -66,6 +80,7 @@ fn spring(i: u32, s: Seed) -> Particle {
         let scatter = select(0.0,9.0/0.49*s.color.w*s.color.w*sin(0.5*TAU*e),goal.w<1.5);
         goal = mix(old,goal,e)+vec4f(rotate(vec2f(scatter,0),f32(i)*2.39996),0,0);
     }
+    if frame.carry.x != 0.0 || frame.carry.y != 0.0 { xy = carried(hash, xy, goal.xy); }
     let fleck = 0.8 + 0.35 * sin(TAU * now / period + f32((hash >> 16u) & 1023u));
     let dim = select(0.3,fleck,hash%100u<14u);
     var gain = mix(1.0,dim,smoothstep(0.0,1.0,frame.spring.z));
@@ -83,12 +98,16 @@ fn spring(i: u32, s: Seed) -> Particle {
         loose=now+frame.kick.w;
     }
     let w = s.id.z*1.08*frame.spring.x*pace;
-    let k = w*w*select(1.0,0.03,loose>now);
+    // Gather stiffens the spring and damps it fully, so the form settles fast and without overshoot.
+    let gather = frame.carry.w;
+    let k = w*w*select(1.0,0.03,loose>now)*(1.0+3.0*gather);
     let d = goal.xy-xy;
     let phase = now*s.id.w+s.geometry.x;
     let jitter = frame.spring.y*vec2f(sin(phase),cos(2.0*phase));
     let bend = select(0.0,s.color.w*k*0.5*(1.0-since*2.0*pace),since>0.0 && since<0.5/pace);
-    velocity += (k*d-1.18*w*velocity+bend*vec2f(-d.y,d.x)+jitter)/60.0;
+    // Swirl turns each grain about its goal, some one way and some the other.
+    let curl = 0.7*frame.carry.z*s.color.w*k*vec2f(-d.y,d.x);
+    velocity += (k*d-mix(1.18*w,2.0*sqrt(k),gather)*velocity+bend*vec2f(-d.y,d.x)+jitter+curl)/60.0;
     xy += velocity/60.0;
     return Particle(vec4f(xy,glow,z),vec4f(velocity,0,s.geometry.z),vec4f(s.geometry.w,s.color.xy,loose));
 }
