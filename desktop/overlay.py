@@ -15533,7 +15533,7 @@ class Overlay(Gtk.Application):
                 image = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(place[2] * scale), math.ceil(place[3] * scale))
                 image.set_device_scale(scale * k, scale * k)
                 lx, ly = stage.label_spot(scene, now, foot, centre)
-                scene._label(cairo.Context(image), lx, ly, fade=fade)
+                scene._label(cairo.Context(image), lx, ly, fade=fade, grains=scene.engine is not None)
                 cr.set_source_surface(image, 0, 0)
                 cr.paint()
             layer("label", label_key, label, place)
@@ -17173,7 +17173,8 @@ class Overlay(Gtk.Application):
         else:
             guide = self.scene.guide_shown and self.scene.guide_shown[2]  # At home it may be wider than the loop.
             width = min(WIDTH, max(ORB_W, 2 * math.ceil(self.scene.guide_w / 2 + GUIDE_MARGIN))) if guide else ORB_W
-            if now < getattr(self, "_rail_wake_until", 0.0) or self.scene.engine and self.scene.engine.carry:
+            carried = self.scene.engine and (self.scene.engine.carry or self.scene.window_moved != (0.0, 0.0))
+            if now < getattr(self, "_rail_wake_until", 0.0) or carried:  # A flick may end before the engine draws.
                 width = WIDTH  # Hold full column width until the glide wake, landing whip or carried grains settle.
             grow = 0
             if self.scene.flights is not None and self.scene.flights.visible():

@@ -13,6 +13,7 @@
     card: null,
     activity: null,
     linuxActivity: "",  // Rook's exact activity, from the overlay line Linux gets.
+    fanned: false,  // A send fan showed during this activity: after it, the label thinks on (fanned_at on Linux).
     quiet: false,
     font: "",
     lightDust: "",
@@ -757,7 +758,9 @@
       // Linux names the running tool. After a send's fan, it thinks on.
       const linux = presence?.linux?.(state.linuxActivity);
       const send = (linux?.label && !linux.form) || ["sending", "launching"].includes(state.activity?.kind);
-      text = linux?.form ? linux.label : send ? STATE_LABELS.thinking : state.activity?.label || STATE_LABELS.thinking;
+      // Before its fan shows, a send names itself ("SENDING TO AGENT"), as on Linux.
+      text = linux?.form || (linux?.label && !state.fanned) ? linux.label
+        : send ? STATE_LABELS.thinking : state.activity?.label || STATE_LABELS.thinking;
       text = text.replace(/\.$/, "");
       detail = send ? "" : state.activity?.detail || "";
     } else {
@@ -1236,6 +1239,7 @@
   function syncForm() {
     if (!presence || diagram) return;
     const [mood, kind, n, held] = moodAndKind();
+    if (held) state.fanned = true;
     presence.set(mood, kind, n, state.lightDust);
     if (held && !holdFrame) {
       holdFrame = requestAnimationFrame(() => {
@@ -1331,7 +1335,10 @@
       if ("guide" in o) showGuide(o.guide);
       updateState(o);
       // After the state, as on Linux; "" clears it. Only thinking shows it.
-      if (typeof o.activity === "string") state.linuxActivity = o.activity;
+      if (typeof o.activity === "string" && o.activity !== state.linuxActivity) {
+        state.linuxActivity = o.activity;
+        state.fanned = false;
+      }
       if (o.activity === "") state.activity = null;  // Plain thinking, as on Linux: no tool runs now.
       if (o.state === "permission") showPermission(o);
       else if ("count" in o && !permission.hidden) cardCount(o.count);

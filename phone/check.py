@@ -768,6 +768,14 @@ def check_presence(phone, scratch):
         phone.js("""overlay({state:'ready'}); overlay({flights_view:'always', state:'thinking', quiet:true, activity:'git',
                    send:[{id:'q', name:'Quiet', launch:true}]})""")
         assert phone.js("lastForm().state === 'quiet' && !rookPresenceHost.info().flights.fan")
+        # A send names itself until its fan shows, then thinks on, as on Linux.
+        phone.js("overlay({state:'ready'}); overlay({state:'thinking', activity:'t3_thread_send'})")
+        phone.wait("el('label').firstElementChild.textContent === 'SENDING TO AGENT'")
+        phone.js("overlay({send:[{id:'s9', name:'Nine'}]})")
+        phone.wait("rookPresenceHost.info().flights.fan")
+        phone.js("overlay({send:[{id:'s9', outcome:'landed'}]}); now += 9000")
+        phone.wait("!rookPresenceHost.info().flights.fan && el('label').firstElementChild.textContent === 'Thinking'",
+                   timeout=12)
         phone.js("overlay({flights_view:'off'})")
         phone.js("""
           window.chrome.webview = {postMessage:m => events.push(m)};

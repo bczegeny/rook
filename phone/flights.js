@@ -338,7 +338,8 @@ const RookFlights = (() => {
           };
         }),
       };
-      fl.woken = [...fl.woken, ...fl.fan.rows.filter((r) => r.flight && !r.launch).map((r) => r.flight)].slice(-64);
+      fl.woken = [...new Set([...fl.woken, ...fl.fan.rows.filter((r) => r.flight && !r.launch).map((r) => r.flight)])]
+        .slice(-64);
       // Whether a row starts a planet on screen (a launch, or a send that wakes an idle thread).
       const starts = (r) => !r.flight || !bodies.has(r.flight) || bodies.get(r.flight).finishAt !== null;
       // One wave a turn: only launches get the Big Bang; sends to existing threads get the ball's pulse and beam.
