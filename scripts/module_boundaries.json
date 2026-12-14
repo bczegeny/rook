@@ -15,6 +15,7 @@
       "desktop/codex_harness.py",
       "desktop/pi_harness.py",
       "desktop/settings.py",
+      "desktop/peek.py",
       "desktop/plugin_loader.py",
       "desktop/journal.py",
       "desktop/mailbox.py",

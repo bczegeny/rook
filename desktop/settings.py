@@ -91,6 +91,15 @@ STAGE = "off"
 # or a Hyprland connector name, such as DP-2, or text in that monitor's description. Rook follows focus again while
 # no connected monitor matches.
 COMPANION_SCREEN = "off"
+PRESENCE_MODES = ("overlay", "peek")
+PRESENCE_MODE = "overlay"
+DEFAULT_QUICK_KEY = "Meta+Space" if desk.IS_MAC else "Alt+Space"
+MODIFIERS = ("Ctrl", "Alt", "Shift", "Meta")
+MODIFIER_NAMES = {**{name.lower(): name for name in MODIFIERS}, "control": "Ctrl", "option": "Alt", "opt": "Alt",
+                  "cmd": "Meta", "command": "Meta", "super": "Meta", "win": "Meta"}
+QUICK_KEYS = {name.lower(): name for name in ("Space", "Return", "Tab", "BackSpace", "Escape",
+                                              *"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-=[];',./`", *(f"F{n}" for n in range(1, 21)))}
+QUICK_KEYS["enter"] = "Return"
 # When Rook keeps listening for 5 seconds after it speaks: never, after news the owner did not ask for, after a
 # question to the owner, or after both. A change applies to the next answer.
 LISTEN_AFTERS = ("off", "passive", "questions", "both")
@@ -180,7 +189,7 @@ SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "them
             "thread_milestones", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "call_hold", "voice_muted", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
-            "recogniser_model")
+            "recogniser_model", "presence_mode", "quick_key")
 CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins")
 # The text fields a build thread entry may hold when it is an object: its id, and what started it.
 BUILD_THREAD_FIELDS = ("thread", "machine", "provider", "model", "effort", "subagents")
@@ -239,6 +248,25 @@ def valid_cloud_voice_url(value):
     return url
 
 
+def parse_chord(raw) -> str | None:
+    """Accept only printable ASCII names. The renderer receives one canonical spelling per key."""
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isprintable():
+        return None
+    *prefix, key = (part.strip().lower() for part in raw.split("+"))
+    if not prefix and key in ("off", "none"):
+        return "off"
+    mods = {MODIFIER_NAMES.get(part) for part in prefix}
+    if None in mods or len(mods) != len(prefix) or not 1 <= len(mods) <= 3 or mods == {"Shift"} or key not in QUICK_KEYS:
+        return None
+    return "+".join([name for name in MODIFIERS if name in mods] + [QUICK_KEYS[key]])
+
+
+def chord_words(chord) -> str:
+    if desk.IS_MAC:
+        return chord.replace("Meta", "Command").replace("Alt", "Option").replace("Ctrl", "Control")
+    return chord.replace("Meta", "Windows" if desk.IS_WINDOWS else "Super")
+
+
 def valid(data):
     """The allowed settings in data with values Rook can use. Anything else is ignored."""
     found = {}
@@ -249,6 +277,10 @@ def valid(data):
             found[key] = value
         elif key == "stage" and isinstance(value, str) and value.strip().lower() in STAGES:
             found[key] = value.strip().lower()
+        elif key == "presence_mode" and isinstance(value, str) and value.strip().lower() in PRESENCE_MODES:
+            found[key] = value.strip().lower()
+        elif key == "quick_key" and (chord := parse_chord(value)):
+            found[key] = chord
         elif key == "companion_screen" and isinstance(value, str) and value.strip():
             found[key] = "off" if value.strip().lower() == "off" else " ".join(value.split())
         elif key == "listen_after" and isinstance(value, str) and value.strip().lower() in LISTEN_AFTERS:
@@ -634,6 +666,18 @@ def stage_in_force(saved):
     if saved.get("stage") in STAGES:
         return saved["stage"], "settings file"
     return STAGE, "default"
+
+
+def presence_mode_in_force(saved) -> tuple[str, str]:
+    if mode := valid({"presence_mode": saved.get("presence_mode")}).get("presence_mode"):
+        return mode, "settings file"
+    return PRESENCE_MODE, "default"
+
+
+def quick_key_in_force(saved) -> tuple[str, str]:
+    if chord := parse_chord(saved.get("quick_key")):
+        return chord, "settings file"
+    return DEFAULT_QUICK_KEY, "default"
 
 
 def companion_screen_in_force(saved):
