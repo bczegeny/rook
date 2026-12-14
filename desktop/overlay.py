@@ -5859,8 +5859,6 @@ class Scene:
 
     def _infold(self):
         """Keep the gathered send form while the Orrery folds into it."""
-        if self.engine and self.home:
-            return False  # Rust folds into the rising loop as soon as the fan finishes.
         fl = self.flights
         return (self.dispatch is not None and fl is not None and not fl.staged and fl.flock is not None
                 and (fl.native_away if self.engine else fl.flock.stage is familiars.ORRERY) and fl.visible())
@@ -20651,6 +20649,7 @@ def _check_rust_engine():
                 if engine.layout["closing"]:
                     break
             assert engine.layout["closing"] and 0 < fl.out < 1
+            assert engine.layout["form"] == "breath"  # The gathered form holds while the Orrery folds into it.
             frames(125)
             assert not fl.visible()
             # Only t3_thread_launch bangs. A send whose thread Rook cannot place (no flight id) is still a send.
