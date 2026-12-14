@@ -383,7 +383,7 @@ const RookPresence = (() => {
   // Which form a mood takes, as the overlay's Scene.step chooses it.
   function chooseForm(t) {
     const m = view.mood;
-    if (m === "resting" || m === "dark" || m === "away") return "loop";
+    if (m === "resting" || m === "quiet" || m === "dark" || m === "away") return "loop";
     if (m === "listening") return "helix";  // On the phone, listening is always the helix.
     if (m === "transcribing") return "rows";
     if (m === "speaking") return "sphere";
@@ -777,7 +777,7 @@ const RookPresence = (() => {
     view.form = form;
   }
 
-  // mood: resting, listening, transcribing, thinking, speaking, waiting, error, dark or away. kind: the newest
+  // mood: resting, quiet, listening, transcribing, thinking, speaking, waiting, error, dark or away. kind: the newest
   // activity's kind while thinking.
   function set(mood, kind = null) {
     if (mood === view.mood && kind === view.kind) return;

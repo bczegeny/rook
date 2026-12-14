@@ -164,7 +164,8 @@
     const sending = /^(?:send_|breath$)/.test(form);
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
-    return { resting: moodAndKind(now)[0] === "resting", thinking: demo === "live" && state.rook === "thinking",
+    const mood = moodAndKind(now)[0];
+    return { resting: mood === "resting" || mood === "quiet", thinking: demo === "live" && state.rook === "thinking",
              orrery: demo === "orrery",
              drawable: (demo !== "live" || !state.dark) && !panelOpen && !diagram && !media, form, measure: measureName };
   }
@@ -714,7 +715,7 @@
     if (state.card || state.rook === "permission") return ["waiting", null, null];
     if (state.rook === "thinking") {
       const held = !diagram && !media && !panelOpen && !state.dark && flights?.hold(now);
-      if (state.quiet && !held) return ["resting", null, null];  // A quiet turn rests on the loop, as on Linux.
+      if (state.quiet && !held) return ["quiet", null, null];  // Rests on the loop with its glare, as on Linux.
       // Rook's exact activity picks the desktop's own form, as on Linux. A send shows its form only with its fan.
       const exact = presence?.linux?.(state.linuxActivity).form && state.linuxActivity;
       const kind = ["sending", "launching"].includes(state.activity?.kind) ? null : state.activity?.kind;
@@ -744,9 +745,14 @@
       text = "LAST ANSWER";
     } else if (state.quiet || state.card) {
       // Nothing to show.
+    } else if (state.rook === "thinking" && moodAndKind()[3]) {
+      // A send's fan shows its own names, as on Linux.
     } else if (state.rook === "thinking" && (state.activity || state.linuxActivity)) {  // Only while thinking, as on Linux.
-      const linux = presence?.linux?.(state.linuxActivity);  // A send's label goes with its fan, as on Linux.
-      text = ((linux?.form && linux.label) || state.activity?.label || STATE_LABELS.thinking).replace(/\.$/, "");
+      // Linux names the running tool. After a send's fan, it thinks on.
+      const linux = presence?.linux?.(state.linuxActivity);
+      const send = (linux?.label && !linux.form) || ["sending", "launching"].includes(state.activity?.kind);
+      text = linux?.form ? linux.label : send ? STATE_LABELS.thinking : state.activity?.label || STATE_LABELS.thinking;
+      text = text.replace(/\.$/, "");
       detail = state.activity?.detail || "";
     } else {
       text = STATE_LABELS[state.rook] || "";
@@ -1225,7 +1231,10 @@
       holdFrame = requestAnimationFrame(() => {
         holdFrame = 0;
         syncForm();
-        if (!holdFrame) syncMetalFlights();
+        if (!holdFrame) {
+          syncMetalFlights();
+          drawLabel();  // The fan let go: the label comes back.
+        }
       });
     }
   }
@@ -1236,7 +1245,7 @@
     stop.hidden = demo !== "live" || !hoverLoop || state.quiet || !["thinking", "speaking"].includes(state.rook);
     if (docked) {
       const mood = moodAndKind()[0];
-      const status = mood === "resting" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
+      const status = mood === "resting" || mood === "quiet" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
       document.getElementById("panel-status").textContent = demo === "live" ? status : `Demo · ${demo}`;
     }
     reportHits();
@@ -1313,6 +1322,7 @@
       updateState(o);
       // After the state, as on Linux; "" clears it. Only thinking shows it.
       if (typeof o.activity === "string") state.linuxActivity = o.activity;
+      if (o.activity === "") state.activity = null;  // Plain thinking, as on Linux: no tool runs now.
       if (o.state === "permission") showPermission(o);
       else if ("count" in o && !permission.hidden) cardCount(o.count);
       if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;
