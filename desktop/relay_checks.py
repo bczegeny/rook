@@ -1043,7 +1043,7 @@ esac
             scan = run_cli("onboard", "--scan", "--as", "t3")
             assert "Starter threads: only with T3 Code or Herdr" in scan.stdout and "the Architect on Neon at high effort, " \
                 "the Tech Builder on Opus 5.5 at high effort, the Designer on Opus 5.5 at high effort" in scan.stdout \
-                and "For planning, Fable 5.2 writes the plan and Astra 6.2 reviews it." in scan.stdout \
+                and "For planning, Fable 5.2 writes the plan and Astra 6.3 reviews it." in scan.stdout \
                 and "--starters architect,lead[,designer]" in scan.stdout, scan.stdout
             # Single-model provider (Antigravity/Neon only): planning falls back to a fresh-context review pass.
             models_file = cfg_home / "rook/models.toml"
