@@ -446,18 +446,21 @@ def commands(command):
 SAFE_TEMP_PATH = re.compile(r"^/(?:var/)?tmp/[A-Za-z0-9._/*?+-]+\Z")
 # Only read-only inspection and rm/rmdir may share a compound command with the /tmp cleanup exemption,
 # preventing same-command TOCTOU such as `ln -s ~/.local/share/rook /tmp/rook-x && rm -rf /tmp/rook-x/*` or `shopt`.
-SAFE_TEMP_COMPANIONS = frozenset({"rm", "rmdir", "du", "ls", "stat", "echo", "printf", "true", "wc", "sort", "head", "tail"})
+SAFE_TEMP_COMPANIONS = frozenset({"rm", "rmdir", "du", "ls", "stat", "echo", "true", "wc", "head", "tail"})
+SAFE_TEMP_COMMANDS = frozenset({cmd for name in SAFE_TEMP_COMPANIONS for cmd in (name, f"/bin/{name}", f"/usr/bin/{name}")})
 SAFE_TEMP_SEPS = frozenset({";", "&&", "||", "|"})
 
 
 def _is_safe_temp_cleanup_command(command):
     """Fail-closed parser for the /tmp cleanup exemption. Unlike commands(), never strips wrappers, shells,
-    or assignments, and rejects substitution, grouping, redirection, comments, newlines, escapes, and backgrounding."""
+    or assignments, keeps quotes intact (posix=False) so quoted separators cannot spoof segments, requires exact
+    safe command names (bare or /bin, /usr/bin), and rejects substitution, grouping, redirection, comments,
+    newlines, escapes, and backgrounding."""
     if desk.IS_WINDOWS or not isinstance(command, str) or not command.strip():
         return False
     if any(ch in command for ch in "$`(){}<>#\n\r\x00\\"):
         return False
-    lex = shlex.shlex(command, posix=True, punctuation_chars=";|&")
+    lex = shlex.shlex(command, posix=False, punctuation_chars=";|&")
     lex.whitespace_split = True
     lex.commenters = ""
     try:
@@ -480,8 +483,7 @@ def _is_safe_temp_cleanup_command(command):
     if not current:
         return False
     segments.append(current)
-    return all("=" not in seg[0] and not seg[0].startswith("-") and program_name(seg[0]) in SAFE_TEMP_COMPANIONS
-               for seg in segments)
+    return all(seg[0] in SAFE_TEMP_COMMANDS for seg in segments)
 
 
 def _protected_delete_roots():
@@ -1054,6 +1056,15 @@ def check():
         "ls -d /home/owner/.local/share/rook | xargs rm -rf /tmp/rook-x",
         "PATH=/tmp/evil rm -rf /tmp/rook-x",
         "rm -rf /tmp/rook-x # comment\nrm -rf /home/owner/.local/share/rook",
+        'rm -rf /tmp/rook-x ";" ls /home/owner/.local/share/rook',
+        "rm -rf /tmp/rook-x '&&' ls /home/owner/.local/share/rook",
+        "/tmp/evil/true && rm -rf /tmp/rook-x/live",
+        "./rm -rf /tmp/rook-x",
+        "~/true && rm -rf /tmp/rook-x",
+        "/tmp/*/true && rm -rf /tmp/rook-x",
+        "printf -v PATH /tmp/evil && rm -rf /tmp/rook-x/live",
+        "sort --compress-program=/tmp/evil /dev/null && rm -rf /tmp/rook-x/live",
+        "sort -o /home/owner/.local/share/rook /dev/null && rm -rf /tmp/rook-x/live",
     ):
         assert denied_command(command), command
     assert not _is_safe_temp_path("/tmp/rook-x\n")
