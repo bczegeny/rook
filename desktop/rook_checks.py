@@ -19614,6 +19614,27 @@ def check_desktop():
             assert all(saved_paths) and len(set(saved_paths)) == SHOTS_KEEP + 4
             assert not any(p.exists() for p in saved_paths[:4]), "oldest ephemeral shots must be pruned"
             assert all(p.is_file() for p in saved_paths[4:])
+            # Concurrent save_shot calls (identical + distinct frames) never raise ValueError or corrupt shot_files.
+            c_conc, _ = _make_companion()
+            payloads = [b"\xff\xd8\xff\xe0same"] * 12 + [b"\xff\xd8\xff\xe0" + bytes([i]) for i in range(16)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                conc_results = list(pool.map(c_conc.save_shot, payloads))
+            assert all(conc_results), conc_results
+            assert len(c_conc.shot_files) <= SHOTS_KEEP, c_conc.shot_files
+            assert len(c_conc.shot_files) == len(set(c_conc.shot_files)), c_conc.shot_files
+            assert all(p.is_file() for p in c_conc.shot_files), c_conc.shot_files
+            # Multi-shot game_screenshots replaces the whole Images: clause without leaving a dangling '2 is ...'.
+            async def _two_game_shots(_win):
+                return ("Mode: World of Warcraft. Images: 1 is whole window. 2 is minimap.\nExtra context.",
+                        [b"\xff\xd8\xff\xe1a", b"\xff\xd8\xff\xe1b"])
+            old_game_cap = c_cap.game
+            c_cap.game = SimpleNamespace(screenshots=_two_game_shots)
+            try:
+                g_lbl, g_shots = await c_cap.game_screenshots(normal_win)
+            finally:
+                c_cap.game = old_game_cap
+            assert g_shots == [] and "2 is" not in g_lbl and g_lbl.endswith("\nExtra context."), g_lbl
+            assert "Images: none. Focused window (World of Warcraft); screenshots at " in g_lbl, g_lbl
             # Claude harness grants --add-dir for SHOTS_DIR so Read needs no permission prompt.
             claude_argv = harness.Claude().command("PROMPT", {}, "s", ROOT / "plugin", ())
             add_idx = claude_argv.index("--add-dir")

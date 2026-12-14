@@ -288,27 +288,28 @@ def rook_shot_read(name, tool_input):
     """Whether this Read call opens a regular ephemeral screenshot inside Rook's private rook-shots folder."""
     if name != "Read" or not isinstance(tool_input, dict):
         return False
-    raw = tool_input.get("Path") or tool_input.get("AbsolutePath") or tool_input.get("file_path") or tool_input.get("path")
-    if not isinstance(raw, str) or not raw:
+    paths = [tool_input[key] for key in ("Path", "AbsolutePath", "file_path", "path")
+             if tool_input.get(key) is not None]
+    if len(paths) != 1 or not isinstance(paths[0], str) or not paths[0]:
         return False
     try:
-        shots_dir = desk.runtime_dir() / "rook-shots"
-        if not shots_dir.is_dir() or shots_dir.is_symlink():
+        target = Path(paths[0])
+        if not target.is_absolute() or ".." in target.parts:
             return False
-        target = Path(raw)
-        if target.is_symlink():
+        shots_dir = desk.runtime_dir() / "rook-shots"
+        dir_info = shots_dir.lstat()
+        if not stat.S_ISDIR(dir_info.st_mode) or (not desk.IS_WINDOWS and dir_info.st_uid != os.getuid()):
             return False
         if desk.IS_WINDOWS:
             desk.reject_reparse(shots_dir)
             desk.reject_reparse(target)
         root = Path(os.path.realpath(shots_dir))
-        resolved = Path(os.path.realpath(target))
-        if resolved == root or not resolved.is_relative_to(root):
+        if target.parent not in (shots_dir, root):
             return False
         info = target.lstat()
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or (not desk.IS_WINDOWS and info.st_uid != os.getuid()):
             return False
-        return desk.IS_WINDOWS or info.st_uid == os.getuid()
+        return Path(os.path.realpath(target)).parent == root
     except OSError:
         return False
 

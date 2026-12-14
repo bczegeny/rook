@@ -1504,14 +1504,30 @@ def check():
     outside_file.write_bytes(b"\xff\xd8\xff\xd9")
     link_file = shots_dir / "link.jpg"
     link_file.symlink_to(outside_file)
+    alias_dir = desk.runtime_dir() / "rook-shots-alias"
+    alias_dir.symlink_to(shots_dir)
+    nested_dir = shots_dir / "nested"
+    nested_dir.mkdir(exist_ok=True)
+    nested_file = nested_dir / "sub.jpg"
+    nested_file.write_bytes(b"\xff\xd8\xff\xd9")
+    old_cwd = os.getcwd()
     try:
         assert decide("Read", {"Path": str(shot_file)}, ()) == "allow"
         assert decide("Read", {"file_path": str(shot_file)}, ()) == "allow"
         assert decide("Read", {"Path": str(outside_file)}, ()) == "ask"
         assert decide("Read", {"Path": str(link_file)}, ()) == "ask"
         assert decide("Read", {"Path": str(shots_dir / ".." / outside_file.name)}, ()) == "ask"
+        assert decide("Read", {"Path": str(shot_file), "AbsolutePath": str(outside_file)}, ()) == "ask"
+        assert decide("Read", {"Path": str(alias_dir / shot_file.name)}, ()) == "ask"
+        assert decide("Read", {"Path": str(nested_file)}, ()) == "ask"
+        os.chdir(desk.runtime_dir())
+        assert decide("Read", {"Path": f"rook-shots/{shot_file.name}"}, ()) == "ask"
         assert decide("Write", {"Path": str(shot_file)}, ()) == "ask"
     finally:
+        os.chdir(old_cwd)
+        nested_file.unlink(missing_ok=True)
+        shutil.rmtree(nested_dir, ignore_errors=True)
+        alias_dir.unlink(missing_ok=True)
         link_file.unlink(missing_ok=True)
         outside_file.unlink(missing_ok=True)
         shot_file.unlink(missing_ok=True)

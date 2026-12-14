@@ -566,6 +566,7 @@ AUDIO_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-phone-audio"))
 # 0600, rotated to SHOTS_KEEP files, and wiped on startup and clean shutdown so they are never archived.
 SHOTS_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-shots"))
 SHOTS_KEEP = 8
+_SHOT_INIT_LOCK = threading.Lock()
 RENDER_TEXT_LIMIT = 2000  # Characters after spoken_lead's SPOKEN_SENTENCES cap.
 RENDER_SPEECH_SECONDS = 60  # Bound on one render_speech() wait.
 # Phone audio transcription through the live recogniser: bounds on size, decoded length, chunk, and total wait.
@@ -3408,6 +3409,7 @@ class Companion:
         shutil.rmtree(RENDER_DIR, ignore_errors=True)
         shutil.rmtree(AUDIO_DIR, ignore_errors=True)
         shutil.rmtree(SHOTS_DIR, ignore_errors=True)
+        self.shot_lock = threading.Lock()
         self.shot_files, self.shot_seq, self.shot_last = [], 0, None
         try:
             SKILLS.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4656,59 +4658,91 @@ class Companion:
         """While dark, a question carries no screenshot, and its first line says why."""
         return ("Mode: World of Warcraft. " if in_game else "") + DARK_IMAGES, []
 
+    def _shot_lock(self):
+        """Per-instance lock serializing ephemeral screenshot file writes, reuse checks, and ring rotation."""
+        lock = getattr(self, "shot_lock", None)
+        if lock is None:
+            with _SHOT_INIT_LOCK:
+                lock = self.__dict__.setdefault("shot_lock", threading.Lock())
+        return lock
+
+    def _save_shot_sync(self, data):
+        """Worker-safe implementation of save_shot: returns (Path | None, error_name | None) without calling self.log."""
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            return None, None
+        digest = hashlib.blake2b(data, digest_size=16).digest()
+        with self._shot_lock():
+            files = getattr(self, "shot_files", None)
+            if files is None:
+                files = self.shot_files = []
+            last = getattr(self, "shot_last", None)
+            if last and last[0] == digest:
+                prev = last[1]
+                try:
+                    shots_dir = Path(SHOTS_DIR)
+                    if _desk.IS_WINDOWS:
+                        _desk.reject_reparse(shots_dir)
+                        _desk.reject_reparse(prev)
+                    dir_info = shots_dir.lstat()
+                    info = prev.lstat()
+                    root = Path(os.path.realpath(shots_dir))
+                    if (stat.S_ISDIR(dir_info.st_mode)
+                            and (_desk.IS_WINDOWS or dir_info.st_uid == os.getuid())
+                            and stat.S_ISREG(info.st_mode)
+                            and (_desk.IS_WINDOWS or info.st_uid == os.getuid())
+                            and prev.parent in (shots_dir, root)
+                            and Path(os.path.realpath(prev)).parent == root):
+                        if prev in files:
+                            files.remove(prev)
+                        files.append(prev)
+                        while len(files) > SHOTS_KEEP:
+                            old = files.pop(0)
+                            with contextlib.suppress(OSError):
+                                old.unlink(missing_ok=True)
+                        return prev, None
+                except OSError:
+                    pass
+            try:
+                folder = _desk.ensure_dir(SHOTS_DIR)
+                mime = harness.image_type(data)
+                ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}.get(mime, ".jpg")
+                seq = getattr(self, "shot_seq", 0) + 1
+                self.shot_seq = seq
+                path = folder / f"turn-{seq:06d}-{secrets.token_hex(4)}{ext}"
+                fd = _desk.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as out:
+                        if not _desk.IS_WINDOWS:
+                            _desk.fchmod(out.fileno(), 0o600)
+                        out.write(data)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
+                    raise
+                self.shot_last = (digest, path)
+                files.append(path)
+                while len(files) > SHOTS_KEEP:
+                    old = files.pop(0)
+                    with contextlib.suppress(OSError):
+                        old.unlink(missing_ok=True)
+                return path, None
+            except OSError as error:
+                return None, type(error).__name__
+
     def save_shot(self, data):
         """Write one ephemeral screenshot into SHOTS_DIR (mode 0600, bounded to SHOTS_KEEP) and return its Path.
         Reuses the previous file when the bytes are unchanged and that file still exists safely in SHOTS_DIR."""
-        if not isinstance(data, (bytes, bytearray)) or not data:
-            return None
-        digest = hashlib.blake2b(data, digest_size=16).digest()
-        files = getattr(self, "shot_files", None)
-        if files is None:
-            files = self.shot_files = []
-        last = getattr(self, "shot_last", None)
-        if last and last[0] == digest:
-            prev = last[1]
-            try:
-                if _desk.IS_WINDOWS:
-                    _desk.reject_reparse(SHOTS_DIR)
-                    _desk.reject_reparse(prev)
-                info = prev.lstat()
-                if (not prev.is_symlink() and stat.S_ISREG(info.st_mode)
-                        and (_desk.IS_WINDOWS or info.st_uid == os.getuid())
-                        and Path(os.path.realpath(prev)).parent == Path(os.path.realpath(SHOTS_DIR))):
-                    if prev in files:
-                        files.remove(prev)
-                    files.append(prev)
-                    return prev
-            except OSError:
-                pass
-        try:
-            folder = _desk.ensure_dir(SHOTS_DIR)
-            mime = harness.image_type(data)
-            ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}.get(mime, ".jpg")
-            seq = getattr(self, "shot_seq", 0) + 1
-            self.shot_seq = seq
-            path = folder / f"turn-{seq:06d}-{secrets.token_hex(4)}{ext}"
-            fd = _desk.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "wb") as out:
-                    if not _desk.IS_WINDOWS:
-                        _desk.fchmod(out.fileno(), 0o600)
-                    out.write(data)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    path.unlink(missing_ok=True)
-                raise
-            self.shot_last = (digest, path)
-            files.append(path)
-            while len(files) > SHOTS_KEEP:
-                old = files.pop(0)
-                with contextlib.suppress(OSError):
-                    old.unlink(missing_ok=True)
-            return path
-        except OSError as error:
-            self.log("shot_save_failed", error=type(error).__name__)
-            return None
+        path, error = self._save_shot_sync(data)
+        if error and threading.current_thread() is threading.main_thread():
+            self.log("shot_save_failed", error=error)
+        return path
+
+    async def save_shot_async(self, data):
+        """Save one ephemeral screenshot on a worker thread and log any failure on the event loop thread."""
+        path, error = await asyncio.to_thread(self._save_shot_sync, data)
+        if error:
+            self.log("shot_save_failed", error=error)
+        return path
 
     async def game_screenshots(self, window):
         """The game's whole-window capture for a request asked in the game, unless the person turned screenshots off."""
@@ -4719,15 +4753,16 @@ class Companion:
             return label, shots
         paths = []
         for shot in shots:
-            path = await asyncio.to_thread(self.save_shot, shot)
+            path = await self.save_shot_async(shot)
             if path:
                 paths.append(str(path))
         if not paths:
             return "Mode: World of Warcraft. Images: none. The focused window could not be saved.", []
         first, sep, rest = label.partition("\n")
+        noun = "screenshot" if len(paths) == 1 else "screenshots"
         where = paths[0] if len(paths) == 1 else ", ".join(paths)
-        note = f"Images: none. Focused window (World of Warcraft); screenshot at {where}."
-        updated = re.sub(r"Images:\s*\d+\s+is\s+[^.]+\.", lambda _: note, first, count=1)
+        note = f"Images: none. Focused window (World of Warcraft); {noun} at {where}."
+        updated = re.sub(r"Images:\s*\d+\s+is\s+.*$", lambda _: note, first, count=1)
         if updated == first:
             updated = f"Mode: World of Warcraft. {note}"
         return f"{updated}{sep}{rest}", []
@@ -4761,7 +4796,7 @@ class Companion:
         app, title = window.get("app"), window.get("title")
         named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
         named = " ".join(str(named).split()) or "no name"
-        path = await asyncio.to_thread(self.save_shot, shot)
+        path = await self.save_shot_async(shot)
         if not path:
             return f"Images: none. The focused window on the {surface.name} ({named}) could not be saved.", []
         return f"Images: none. Focused window on the {surface.name} ({named}); screenshot at {path}.", []
@@ -4778,7 +4813,7 @@ class Companion:
                 return "Images: none. The focused window could not be captured.", []
             named, shot = found
             named = " ".join(str(named).split()) or "no name"
-            path = await asyncio.to_thread(self.save_shot, shot)
+            path = await self.save_shot_async(shot)
             if not path:
                 return f"Images: none. The focused window ({named}) could not be saved.", []
             return f"Images: none. Focused window ({named}); screenshot at {path}.", []
@@ -4800,7 +4835,7 @@ class Companion:
         if not shot:
             return "Images: none. The focused window could not be captured.", []
         named = " ".join(f"{window.get('class')}: {window.get('title')}".split())
-        path = await asyncio.to_thread(self.save_shot, shot)
+        path = await self.save_shot_async(shot)
         if not path:
             return f"Images: none. The focused window ({named}) could not be saved.", []
         return f"Images: none. Focused window ({named}); screenshot at {path}.", []
