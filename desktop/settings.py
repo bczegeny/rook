@@ -22,6 +22,7 @@ import desk
 # change to Rook, and goes to the build thread. Pace works from about -0.5 to 0.5: negative is faster.
 # Temperature is how freely the voice varies: lower is steadier, higher more varied. Above 1 words start to slip.
 CONFIG = desk.LazyPath(lambda: desk.config_dir() / "rook/settings.json")
+DEFAULT_VOICE_PACE = -0.2
 RANGES = {
     "voice_pace": (-0.5, 0.5),
     "voice_volume": (0.0, 1.5),
@@ -97,6 +98,10 @@ LISTEN_AFTER = "off"
 # Smart Turn v3.2 end-of-turn detection during listen_after(): off by default so zero extra RAM/CPU until enabled.
 SMART_TURNS = ("off", "on")
 SMART_TURN = "off"
+CALL_HOLD_MODES = ("on", "off")
+CALL_HOLD = "on"
+VOICE_MUTED_MODES = ("on", "off")
+VOICE_MUTED = "off"
 # Whether a watched thread that still waits on its subagents may report its new "For Rook:" milestones before it
 # finishes. Off by default, so Rook stays quiet until a thread finishes. The watcher reads it at each look.
 THREAD_MILESTONES_MODES = ("off", "on")
@@ -152,10 +157,10 @@ DEFAULT_CLOUD_VOICE = "ash"
 CLOUD_VOICE_URL = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/") or DEFAULT_CLOUD_VOICE_URL
 # The two speech-to-text models a public install offers, by AirType model name. Unset keeps AirType's own choice.
 RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-tdt-0.6b-v3-int8"}
-MEDIUM_VOICES = ("late-night-architect", "quiet-pilot",
+MEDIUM_VOICES = ("sound-engineer", "late-night-architect", "quiet-pilot",
                  "fireside-alto", "ember",
                  "coastal-calm", "lone-star",
-                 "soft-synth", "coffee-desk", "sound-engineer")  # The first is the default. The server's /health lists its own.
+                 "soft-synth", "coffee-desk")  # The first is the default. The server's /health lists its own.
 # Each medium voice's name and a few words on how it sounds. Each turn names the voice in use with these words.
 MEDIUM_VOICE_LOOKS = {"late-night-architect": "Late Night Architect - a midnight desk friend a step ahead",
                       "quiet-pilot": "Quiet Pilot - a calm mission lead",
@@ -173,7 +178,7 @@ DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
             "thread_milestones", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
-            "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
+            "call_hold", "voice_muted", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model")
 CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins")
@@ -249,6 +254,10 @@ def valid(data):
         elif key == "listen_after" and isinstance(value, str) and value.strip().lower() in LISTEN_AFTERS:
             found[key] = value.strip().lower()
         elif key == "smart_turn" and isinstance(value, str) and value.strip().lower() in SMART_TURNS:
+            found[key] = value.strip().lower()
+        elif key == "call_hold" and isinstance(value, str) and value.strip().lower() in CALL_HOLD_MODES:
+            found[key] = value.strip().lower()
+        elif key == "voice_muted" and isinstance(value, str) and value.strip().lower() in VOICE_MUTED_MODES:
             found[key] = value.strip().lower()
         elif key == "thread_milestones" and isinstance(value, str) and value.strip().lower() in THREAD_MILESTONES_MODES:
             found[key] = value.strip().lower()
@@ -701,6 +710,18 @@ def smart_turn_in_force(saved):
     if saved.get("smart_turn") in SMART_TURNS:
         return saved["smart_turn"], "settings file"
     return SMART_TURN, "default"
+
+
+def call_hold_in_force(saved) -> tuple[str, str]:
+    if saved.get("call_hold") in CALL_HOLD_MODES:
+        return saved["call_hold"], "settings file"
+    return CALL_HOLD, "default"
+
+
+def voice_muted_in_force(saved) -> tuple[str, str]:
+    if saved.get("voice_muted") in VOICE_MUTED_MODES:
+        return saved["voice_muted"], "settings file"
+    return VOICE_MUTED, "default"
 
 
 def debug_replay_in_force(saved):

@@ -154,6 +154,20 @@ def call_streams(streams, own_pid=None):
     return callers
 
 
+class _PlaybackStop(threading.Event):
+    """Latch a mute for this item without cancelling later items that share the caller's stop event."""
+
+    def __init__(self, stop, muted):
+        super().__init__()
+        self.stop = stop
+        self.muted = muted
+
+    def is_set(self):
+        if not super().is_set() and (self.stop.is_set() or self.muted.is_set()):
+            self.set()
+        return super().is_set()
+
+
 class _Linux:
     supports_overlay = True
     supports_capture = True
@@ -623,10 +637,14 @@ class _Linux:
             return None
         return "light" if "prefer-light" in scheme else "dark" if scheme.strip() else None
 
-    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
+    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
         import queue
         import subprocess
         import threading
+        if muted is not None:
+            stop = _PlaybackStop(stop, muted)
+            if stop.is_set():
+                return None
         error = None
         with subprocess.Popen(
             ["pw-play", "--raw", "--rate", str(sample_rate),
@@ -636,7 +654,7 @@ class _Linux:
         ) as player:
             def stop_player():
                 while player.poll() is None:
-                    if stop.wait(0.1):
+                    if stop.wait(0.01) or stop.is_set():
                         player.terminate()
                         return
 
@@ -671,8 +689,12 @@ class _Linux:
                         on_start()
                     if levels is not None:
                         levels.push(audio)
+                    if stop.is_set():
+                        break
                     player.stdin.write(audio)
                     player.stdin.flush()
+                    if stop.is_set():
+                        break
                     voiced(played, audio)
                     if finished.is_set() and not told:
                         told = True
@@ -683,6 +705,11 @@ class _Linux:
                 if player.wait() and not stop.is_set():
                     error = "PipeWire could not play the reply."
             except BrokenPipeError:
+                # A terminated player can also reject the buffered writer's final flush.
+                try:
+                    player.stdin.close()
+                except BrokenPipeError:
+                    pass
                 if not stop.is_set():
                     error = "PipeWire closed the audio stream."
             finally:
@@ -693,7 +720,37 @@ class _Linux:
         return error
 
     def copy_clipboard(self, text):
-        return NOT_YET
+        import subprocess
+        writer, _ = self._clipboard_commands()
+        if not writer:
+            return "Install wl-clipboard, xclip or xsel to copy text."
+        try:
+            result = subprocess.run(writer, input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=5, **subprocess_kwargs())
+        except (OSError, UnicodeError, subprocess.TimeoutExpired):
+            return "Could not copy to the clipboard."
+        return None if result.returncode == 0 else "Could not copy to the clipboard."
+
+    def read_clipboard(self):
+        import subprocess
+        _, reader = self._clipboard_commands()
+        if not reader:
+            return None
+        try:
+            result = subprocess.run(reader, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=2, **subprocess_kwargs())
+            return result.stdout.decode("utf-8") if result.returncode == 0 else None
+        except (OSError, UnicodeError, subprocess.TimeoutExpired):
+            return None
+
+    def _clipboard_commands(self):
+        if (os.environ.get("WAYLAND_DISPLAY") or not os.environ.get("DISPLAY")) and self.find_tool("wl-copy"):
+            return ["wl-copy"], ["wl-paste", "-n"]
+        if self.find_tool("xclip"):
+            return ["xclip", "-selection", "clipboard"], ["xclip", "-selection", "clipboard", "-out"]
+        if self.find_tool("xsel"):
+            return ["xsel", "--clipboard", "--input"], ["xsel", "--clipboard", "--output"]
+        return None, None
 
     def service_state(self, unit):
         return "inactive"
@@ -1182,7 +1239,7 @@ class _HelperDesktop(_Linux):
 
         def stop_player():
             while not done_playing.is_set():
-                if stop.wait(0.01):
+                if stop.wait(0.01) or stop.is_set():
                     sink.abort()
                     chunks.put(None)
                     return
@@ -1216,6 +1273,8 @@ class _HelperDesktop(_Linux):
                     on_start()
                 if levels is not None:
                     levels.push(audio)
+                if stop.is_set():
+                    break
                 sink.write(audio, stop)
                 if stop.is_set():
                     break
@@ -1741,10 +1800,14 @@ class _Mac(_HelperDesktop):
                 return dev["uid"]
         return hardware[0]["uid"] if hardware else None
 
-    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
+    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
         import ctypes
         import time
         import wave
+        if muted is not None:
+            stop = _PlaybackStop(stop, muted)
+            if stop.is_set():
+                return None
         # Stream 16-bit mono PCM through native CoreAudio AudioQueue (no PortAudio), or a null/file sink when ROOK_AUDIO_OUT is set.
         sink_spec = (os.environ.get("ROOK_AUDIO_OUT") or "").strip()
 
@@ -1988,20 +2051,13 @@ class _Mac(_HelperDesktop):
         return self._play_queued(sink, "CoreAudio", sample_rate, generate, text, stop, voiced, on_start,
                                  on_length, played, levels)
 
+    def _clipboard_commands(self):
+        return ["/usr/bin/pbcopy"], ["/usr/bin/pbpaste"]
+
     def copy_clipboard(self, text):
-        import subprocess
-        try:
-            copied = subprocess.run(["/usr/bin/pbcopy"], input=text, text=True, capture_output=True, timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            return f"Could not run pbcopy: {error}"
-        if copied.returncode:
-            return (copied.stderr or copied.stdout).strip() or f"pbcopy failed with exit code {copied.returncode}."
-        try:
-            pasted = subprocess.run(["/usr/bin/pbpaste"], stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=2)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            return f"Could not read the clipboard: {error}"
-        if pasted.returncode != 0 or pasted.stdout != text:
+        if error := super().copy_clipboard(text):
+            return error
+        if self.read_clipboard() != text:
             return "Clipboard did not hold the copied text."
         return None
 
@@ -2238,7 +2294,9 @@ class _Windows(_HelperDesktop):
     def service_health(self, timeout=5.0):
         return {"active": self.service_state("rook.service") == "active", "restarts": None}
 
-    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
+    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
+        if muted is not None:
+            stop = _PlaybackStop(stop, muted)
         if stop.is_set():
             return None
         stream = None
@@ -2281,13 +2339,10 @@ class _Windows(_HelperDesktop):
         return self._play_queued(WasapiSink(), "WASAPI", sample_rate, generate, text, stop, voiced, on_start,
                                  on_length, played, levels)
 
-    def copy_clipboard(self, text):
-        try:
-            import pyperclip
-            pyperclip.copy(text)
-        except Exception as error:
-            return f"Could not copy to the clipboard: {error}"
-        return None
+    def _clipboard_commands(self):
+        ps = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
+        return (ps + ["[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd()) -ErrorAction Stop"],
+                ps + ["[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write((Get-Clipboard -Raw -ErrorAction Stop))"])
 
     def service_state(self, unit):
         if unit == "rook.service":
@@ -2739,6 +2794,37 @@ def cache_dir():
     return PLATFORM.cache_dir()
 
 
+AIRTYPE_PINS = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+_AIRTYPE_LOCK = threading.RLock()
+
+
+def airtype_env(base=None) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    if IS_MAC:
+        env.update(XDG_CONFIG_HOME=str(config_dir()), XDG_CACHE_HOME=str(cache_dir()))
+    return env
+
+
+def import_airtype():
+    """AirType reads config paths at import and resolves its model directory later."""
+    if not IS_MAC:
+        import airtype
+        return airtype
+    with _AIRTYPE_LOCK:
+        previous = {key: os.environ.get(key) for key in AIRTYPE_PINS}
+        try:
+            os.environ.update(airtype_env({}))
+            import airtype.config
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        airtype.config.model_base_dir = lambda: cache_dir() / "airtype" / "models"
+        return airtype
+
+
 class LazyPath(os.PathLike):
     """A module's path, worked out from the environment each time it is used, never once at import. Code uses it as
     a Path: it passes to open() and Path(), joins with /, and reads any Path attribute. A self-check that points HOME
@@ -2974,12 +3060,17 @@ def desktop_theme():
     return PLATFORM.desktop_theme()
 
 
-def play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
-    return PLATFORM.play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=levels)
+def play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
+    return PLATFORM.play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played,
+                             levels=levels, muted=muted)
 
 
 def copy_clipboard(text):
     return PLATFORM.copy_clipboard(text)
+
+
+def read_clipboard() -> str | None:
+    return PLATFORM.read_clipboard()
 
 
 def service_state(unit):
@@ -3083,6 +3174,35 @@ def _check_portability():
     import relay
 
     windows = _Windows()
+    base = {"XDG_CONFIG_HOME": "caller", "OTHER": "kept"}
+    for mac in (False, True):
+        with patch.dict(globals(), IS_MAC=mac):
+            env = airtype_env(base)
+            assert env is not base and base == {"XDG_CONFIG_HOME": "caller", "OTHER": "kept"}
+            assert env == ({**base, "XDG_CONFIG_HOME": str(config_dir()), "XDG_CACHE_HOME": str(cache_dir())}
+                           if mac else base)
+    with patch.dict(globals(), IS_MAC=True), patch.dict(os.environ, XDG_CONFIG_HOME=""):
+        os.environ.pop("XDG_CACHE_HOME", None)
+        module = Mock()
+        with patch.dict(sys.modules, {"airtype": module, "airtype.config": module.config}):
+            assert import_airtype() is module
+            assert module.config.model_base_dir() == cache_dir() / "airtype" / "models"
+        assert os.environ["XDG_CONFIG_HOME"] == "" and "XDG_CACHE_HOME" not in os.environ
+
+    sample = "private test text\n"
+    for platform, writer, reader in ((_Linux(), "wl-copy", "wl-paste"), (_Linux(), "xclip", "xclip"),
+                                     (_Linux(), "xsel", "xsel"), (_Mac(), "/usr/bin/pbcopy", "/usr/bin/pbpaste"),
+                                     (windows, "powershell.exe", "powershell.exe")):
+        with patch.dict(globals(), PLATFORM=platform), patch.dict(os.environ, WAYLAND_DISPLAY="test"), \
+                patch.object(platform, "find_tool", side_effect=lambda name: name == writer), patch("subprocess.run") as run:
+            run.return_value = Mock(returncode=0, stdout=sample.encode())
+            assert copy_clipboard(sample) is None and read_clipboard() == sample
+            first, last = run.call_args_list[0], run.call_args_list[-1]
+            assert first.args[0][0] == writer and first.kwargs["input"] == sample.encode()
+            assert last.args[0][0] == reader and all(sample.strip() not in " ".join(call.args[0]) for call in run.call_args_list)
+            run.return_value = Mock(returncode=1, stderr=sample.encode())
+            assert sample not in copy_clipboard(sample) and read_clipboard() is None
+
     with patch.dict(os.environ):
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
             os.environ.pop(key, None)
@@ -3153,20 +3273,25 @@ elif args not in (["audio", "set-volume", "9", "32768"], ["media", "pause", "org
         assert levels.latency == stream.latency and started == [1] and lengths == [0.05] and played[0] == 1200
         stream.write.assert_called_once_with(b"\x00\x08" * 1200)
         stream.stop.assert_called_once()
-        stream.reset_mock()
-        aborted = threading.Event()
+        for muted in (None, threading.Event()):
+            stream.reset_mock()
+            stop.clear()
+            aborted = threading.Event()
 
-        def blocked_write(audio):
-            stop.set()
-            assert aborted.wait(1)
+            def blocked_write(audio):
+                (stop if muted is None else muted).set()
+                assert aborted.wait(1)
 
-        stream.write.side_effect = blocked_write
-        stream.abort.side_effect = aborted.set
-        assert windows.play_pcm(*args) is None
-        stream.abort.assert_called_once()
-        stream.stop.assert_not_called()
-        stream.close.assert_called_once()
-        assert played[0] == 1200
+            stream.write.side_effect = blocked_write
+            stream.abort.side_effect = aborted.set
+            with patch.dict(globals(), PLATFORM=windows):
+                assert play_pcm(*args[:2], lambda *_: [pcm, pcm], *args[3:], muted=muted) is None
+                assert play_pcm(*args, muted=muted) is None
+            stream.write.assert_called_once()
+            stream.abort.assert_called_once()
+            stream.stop.assert_not_called()
+            stream.close.assert_called_once()
+            assert stop.is_set() == (muted is None) and played[0] == 1200
 
     async def inbox_check(path):
         received = []
