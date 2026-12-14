@@ -11099,8 +11099,9 @@ class Companion:
             roster and roster.title(watch.machine_for(args.get("environmentId")), thread)) or next(
             (entry.get("title") for entry in watched.values() if entry.get("thread") == thread and entry.get("title")),
             None) or "A thread"
+        # Only a launch starts a thread, so only a launch gets the big bang, whether or not its thread is known.
         row = {"id": key, "name": " ".join(str(name).split())[:200], "outcome": "pending",
-               "machine": watch.machine_for(args.get("environmentId"))}
+               "machine": watch.machine_for(args.get("environmentId")), "launch": tool == "t3_thread_launch"}
         if isinstance(args.get("projectId"), str):
             row["project"] = args["projectId"][:60]
         if tool == "t3_thread_launch" and isinstance(args.get("modelSelection"), dict):  # Its planet's kind (fan_flight).

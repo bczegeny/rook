@@ -77,6 +77,7 @@ Protocol, stdin (one JSON object per line):
       - "id" (optional string): stable send key (e.g. journal sends.key / tool call id) used to match outcome updates.
       - "project", "machine" (optional strings, capped at 60 chars): shown as "PROJECT · MACHINE" under a single send.
       - "outcome" (optional string): "pending" (default/unset), "landed", "failed" (or "not-landed"), or "unknown".
+      - "launch" (optional bool): true for t3_thread_launch. Only a launch gets the big bang.
     When to send from the companion: send the full pending list when send intent is recorded (e.g. desktop/rook.py
     journal_send for t3_thread_send/t3_thread_launch/t3_pending_request), then send a follow-up {"send": [{"id": ...,
     "outcome": "landed"|"failed"|"unknown"}, ...]} as each send settles (send_settle). Matching every entry by id or
@@ -4082,6 +4083,7 @@ class DispatchState:
                 "settled": None,
                 "more": False,
                 "flight": _clean_dispatch_text(entry.get("flight")) or None,  # Its flight's id, when Rook knows it.
+                "launch": entry.get("launch") is True,  # Rook marks a t3_thread_launch; every other send is not one.
             })
         self.folded_rows = []
         shown = list(parsed)
@@ -4123,6 +4125,7 @@ class DispatchState:
                 "settled": None,
                 "grains": grains,
                 "flight": item.get("flight"),
+                "launch": item.get("launch", False),
                 "familiar": False,  # A flight's body was born at its strand's end: the body is its mark.
             })
         self._apply_side_mode("both")
@@ -5294,7 +5297,7 @@ class FlightsState:
             return b
         b = self._add(f, now)
         b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
-        if self.flock.shocked(now):  # A send just burst the loop for it: it is born in a big bang.
+        if self.flock.shocked(now) and f["id"] not in scene.woken:  # A launch just burst the loop for it: a big bang.
             self.flock.bang(f["id"], at)
         return b
 
@@ -5835,6 +5838,7 @@ class Scene:
         self.fanned_at = None  # The activity_at of the activity whose send fan has shown; after it, no send form.
         self.send_burst = 1.0  # Genesis: 1 bursts for a send that starts a thread, 0 pulses to a thread that exists.
         self.held_sends = {}  # Ids of the sends held (see handle), so a list sent again keeps them held: True a launch.
+        self.woken = {}  # Flights the last sends went to: threads that exist, so their planets never bang.
         self.genesis_fire = None  # When this thinking turn's one big bang fires (see handle), or None.
         # The companion stage (see CompanionStage): an acceleration every grain feels while the stage carries the presence, so it
         # travels as a body that trails a little; and the room a diagram lays out in there, or None for WIDTH_MAX.
@@ -6515,8 +6519,12 @@ class Scene:
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
                     if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
-                        for r in ds._tracked_rows():  # A launch names no thread yet; sent again with its id, it still is.
-                            r["launch"] = not r["flight"] or bool(self.held_sends.get(r["id"]))
+                        for r in ds._tracked_rows():  # A launch sent again with its thread's id still is one.
+                            r["launch"] = r["launch"] or bool(self.held_sends.get(r["id"]))
+                        self.woken.update(dict.fromkeys(r["flight"] for r in ds._tracked_rows()
+                                                        if r["flight"] and not r["launch"]))
+                        for k in list(self.woken)[:-64]:
+                            del self.woken[k]
                         new = 1.0 if self._send_new() and not spent else 0.0
                         self.send_burst = max(self.send_burst, new) if riding else new  # One fire serves both.
                         if spent:
@@ -17458,7 +17466,7 @@ def _activity_scenes():
     # Each send takes the next send form, so two sends show both, held once assembled.
     sends = []
     for _ in devs_pack.SEND_FORMS:
-        scene, t = _simulate(_thinking_on(SENDS[0]) + [(0.6, {"send": [{"id": "c", "name": "A thread"}]})], 4.0, lift=0)
+        scene, t = _simulate(_thinking_on(SENDS[0]) + [(0.6, {"send": [{"id": "c", "name": "A thread", "launch": True}]})], 4.0, lift=0)
         sends.append((f"{SENDS[0]}: {scene.form}", scene, t))
     return [(f"{tool}: {ACTIVITY_FORMS[tool]}", *_simulate(_thinking_on(tool), 3.0, lift=0))
             for tool in desktop] + sends + [
@@ -18288,8 +18296,8 @@ def _check_companion_stage():
         assert x() == 770.0
         st.open_panel(sc, t[0]).step(t[0] + 1 / 60)  # A panel opened while the presence holds an icon steps cleanly.
         st.panel_scene = None
-        sc.handle({"activity": "t3_thread_send", "send": [{"id": "a", "name": "Rook build"},
-                                                          {"id": "b", "name": "Docs"}]}, t[0])
+        sc.handle({"activity": "t3_thread_send", "send": [{"id": "a", "name": "Rook build", "launch": True},
+                                                          {"id": "b", "name": "Docs", "launch": True}]}, t[0])
         sc.handle({"caption": "Sending it to both threads now.", "seconds": 1.2}, t[0])
         run(COMPANION_GLIDE + 0.2)
         fan_fits()
@@ -18297,9 +18305,9 @@ def _check_companion_stage():
         assert fy - 1 <= words(cap)[1] and abs(words(cap)[0] + words(cap)[2] / 2 - st.w / 2) < 2, cap
         assert st.zoom == COMPANION_SCALE and sc.label == ""
         sc.handle({"send": []}, t[0])
-        sc.handle({"send": [{"id": "c", "name": "Companion screen polish: the narration and the send fan"},
-                            {"id": "d", "name": "Release notes for the companion screen and the viewer"},
-                            {"id": "e", "name": "Docs"}]}, t[0])
+        sc.handle({"send": [{"id": "c", "name": "Companion screen polish: the narration and the send fan", "launch": True},
+                            {"id": "d", "name": "Release notes for the companion screen and the viewer", "launch": True},
+                            {"id": "e", "name": "Docs", "launch": True}]}, t[0])
         run(1.0)
         fan_fits()
         assert 1.0 <= st.zoom < COMPANION_SCALE, st.zoom
@@ -19962,7 +19970,7 @@ def _check_rail_orrery():
                 # takes a seat in the rail, and a report's pulse flies in.
                 _, t = run(sc, t, 2.0, half, [
                     (t, {"state": "thinking", "activity": "t3_thread_launch"}),
-                    (t + 0.2, {"send": [{"id": "s1", "name": "New work"}]}),
+                    (t + 0.2, {"send": [{"id": "s1", "name": "New work", "launch": True}]}),
                     (t + 0.6, {"send": [{"id": "s1", "outcome": "landed"}],
                                "flights": flights(n, [{"id": "oak/new", "name": "New work", "agent": "claude",
                                                        "state": "working", "since": 0, "children": []}])})])
@@ -20744,6 +20752,32 @@ def _check_rust_engine():
             assert engine.layout["closing"] and 0 < fl.out < 1
             frames(125)
             assert not fl.visible()
+            # Only t3_thread_launch bangs. A send whose thread Rook cannot place (no flight id) is still a send.
+            scene.handle({"state": "transcribing"}, scene.last)
+            scene.handle({"state": "thinking", "activity": "t3_thread_send"}, scene.last)
+            before = len(sent.call_args_list)
+            scene.handle({"send": [{"id": "w2", "name": "Architect", "outcome": "pending", "launch": False}]},
+                         scene.last)
+            frames(40)
+            assert scene.send_burst == 0.0 and engine.layout["form"] == "breath"
+            # A launch and a wake in one turn: the new thread bangs, the woken one never does, even when its planet
+            # comes in after the fan, inside the launch's wave.
+            scene.handle({"send": [{"id": "l3", "name": "New", "outcome": "pending", "launch": True},
+                                   {"id": "w3", "name": "Old", "outcome": "pending", "flight": "t11",
+                                    "launch": False}]}, scene.last)
+            frames(20)
+            scene.handle({"send": [{"id": "l3", "outcome": "landed", "flight": "t12"}, {"id": "w3", "outcome": "landed"}],
+                          "flights": [{"id": "t9", "state": "working", "name": "Wake", "agent": "codex"},
+                                      {"id": "t12", "state": "working", "name": "New", "agent": "codex"}]}, scene.last)
+            frames(300)
+            scene.handle({"flights": [{"id": f, "state": "working", "name": f, "agent": "codex"}
+                                      for f in ("t9", "t12", "t11")]}, scene.last)
+            frames(60)
+            bodies = fl.flock.bodies
+            assert bodies["t11"].bang_at is None and bodies["t12"].bang_at is not None
+            assert [c.args[0] for c in sent.call_args_list[before:]].count("bang") == 1
+            scene.handle({"state": "ready"}, scene.last)
+            frames(240)
             scene.handle({"state": "ready", "flights": []}, scene.last)
             frames(5)
             pack = desk.config_dir() / "rook/themes/blue"
@@ -21142,7 +21176,7 @@ def _check_render():
     sd.handle({"send": [{"name": "  \x00\t\n  "}]}, 0.15)
     assert not sd.dispatch_active(0.15)
     # 2) Forty names -> capped to 6 rows with "and 35 more" on row 6, alternating right/left
-    forty = [{"id": f"k{i}", "name": f"Thread {i}", "outcome": "pending"} for i in range(40)]
+    forty = [{"id": f"k{i}", "name": f"Thread {i}", "outcome": "pending", "launch": True} for i in range(40)]
     sd.handle({"send": forty}, 0.2)
     assert sd.dispatch_active(0.2) and len(sd.dispatch.rows) == 6
     assert sd.dispatch.rows[5]["more"] and sd.dispatch.rows[5]["name"] == "and 35 more"
@@ -21586,7 +21620,8 @@ def _check_render():
     # centre, and nothing jumps.
     assert devs_pack.SEND_LOOP_FLOW == 2 * math.pi / LOOP_PERIOD
     assert set(devs_pack.ICONS["cascade"]["cycle"]) == set(devs_pack.SEND_FORMS) >= set(SEND_CYCLE)
-    three = [{"id": f"x{i}", "name": name, "outcome": "pending"} for i, name in enumerate(("Lark", "Harbor", "Ferns"))]
+    three = [{"id": f"x{i}", "name": name, "outcome": "pending", "launch": True}
+             for i, name in enumerate(("Lark", "Harbor", "Ferns"))]
     ss, t_s, sent, cost = Scene(0.0), 0.0, [], {}
     loop_line = [(60.0 * math.sin(a), 52.0 * math.sin(a) * math.cos(a))
                  for a in (k * math.tau / 360 for k in range(360))]

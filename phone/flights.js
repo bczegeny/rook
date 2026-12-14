@@ -147,6 +147,7 @@ const RookFlights = (() => {
       ripples: [], shocks: [], throws: [], beams: [], fan: null, drawable: false, visible: false,
       heldIds: [],  // The sends held for their planet (see send): ids are per call, so the last 64 cover a turn.
       heldLaunches: [],  // Subset of heldIds that launched a new thread (only launches get the Big Bang).
+      woken: [],  // Flights a send went to: threads that exist, whose planets never bang.
       turnFire: null,  // When this thinking turn's one genesis wave fires (see send), or null.
     };
 
@@ -185,7 +186,7 @@ const RookFlights = (() => {
       if (!fanAtLoop(now)) return;
       for (const p of fresh) {
         const row = fl.fan.rows.find((r) => r.flight === p.id);
-        if (row ? !row.launch : !fl.fan.born) continue;
+        if (row ? !row.launch : !fl.fan.born || fl.woken.includes(p.id)) continue;
         if (row) row.familiar = true;
         bodies.get(p.id).bangAt = now + METAL_BANG_DELAY;
         RookPresence.sendCommand({ cmd: "bang", index: roster.indexOf(p) });
@@ -332,11 +333,12 @@ const RookFlights = (() => {
           const flight = typeof e.flight === "string" && e.flight ? e.flight : null;
           return {
             id: e.id, name: String(e.name || "A thread"), outcome: normOutcome(e.outcome),
-            flight, launch: !flight || fl.heldLaunches.includes(e.id),
+            flight, launch: e.launch === true || fl.heldLaunches.includes(e.id),  // Rook marks t3_thread_launch.
             begin: lead + k * DISPATCH_STAGGER, familiar: false, held: false, thrown: false,
           };
         }),
       };
+      fl.woken = [...fl.woken, ...fl.fan.rows.filter((r) => r.flight && !r.launch).map((r) => r.flight)].slice(-64);
       // Whether a row starts a planet on screen (a launch, or a send that wakes an idle thread).
       const starts = (r) => !r.flight || !bodies.has(r.flight) || bodies.get(r.flight).finishAt !== null;
       // One wave a turn: only launches get the Big Bang; sends to existing threads get the ball's pulse and beam.
@@ -443,7 +445,7 @@ const RookFlights = (() => {
       if (row) {
         row.familiar = true;
         if (row.launch) bang(b, when);
-      } else if (fl.shocks.some((s) => now - s < SHOCK_LINK)) {  // A send just burst for it.
+      } else if (!fl.woken.includes(f.id) && fl.shocks.some((s) => now - s < SHOCK_LINK)) {  // A launch burst for it.
         bang(b, when);
       }
       return b;

@@ -748,7 +748,7 @@ def check_presence(phone, scratch):
         phone.js("now += 9000")
         phone.wait("lastForm().activity === 'Read'")
         phone.js("""
-          overlay({state:"ready"}); overlay({state:"thinking", send:[{id:"launch", name:"New", outcome:"landed"}],
+          overlay({state:"ready"}); overlay({state:"thinking", send:[{id:"launch", name:"New", outcome:"landed", launch:true}],
             flights:[{id:"f", name:"Build", state:"working"}, {id:"g", name:"New", state:"working"}]});
           now += 4100; layout(); activity("running");
         """)
