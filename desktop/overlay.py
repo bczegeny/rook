@@ -153,6 +153,7 @@ import threading
 import time
 import types
 import urllib.parse
+import weakref
 from array import array
 from bisect import bisect_right
 from collections import OrderedDict
@@ -12718,7 +12719,15 @@ class _DragGhost(Gtk.Widget):
         super().__init__(width_request=ORB, height_request=ORB_H, overflow=Gtk.Overflow.HIDDEN)
         self.overlay = overlay
         self.image = Gtk.WidgetPaintable.new(overlay.area)
-        self.image.connect("invalidate-contents", lambda *_: self.queue_draw())
+        ref = weakref.ref(self)
+        self._signal = self.image.connect("invalidate-contents", lambda *_: (w := ref()) and w.queue_draw())
+
+    def do_unmap(self):
+        if self._signal:
+            self.image.disconnect(self._signal)
+            self._signal = 0
+        self.image.set_widget(None)
+        Gtk.Widget.do_unmap(self)
 
     def do_snapshot(self, snap):
         ov = self.overlay
@@ -13533,6 +13542,7 @@ class Overlay(Gtk.Application):
             return
         monitor, left, top, lift, height, self.scene.rest_pad, game, self.bounds = placed
         pinned = self._pinned()
+        self._companion_connected = bool(pinned)
         in_game = in_game and not pinned  # The companion screen wins over the game window.
         if getattr(self, "rail_open", False) and not pinned:
             self._rail_size()
@@ -14561,7 +14571,7 @@ class Overlay(Gtk.Application):
 
     def _rail_status(self):
         monitor = self._rail_monitor or self.monitor
-        name = monitor.get_connector() if monitor else ""
+        name = (monitor.get_connector() or "") if monitor else ""
         return {"ok": True, "open": self.rail_open, "width": self.rail_width, "monitor": name,
                 "monitor_name": (monitor.get_description() or name) if monitor else "",
                 "side": self.rail_side, "demo": self.rail_demo}
@@ -17525,6 +17535,7 @@ class Overlay(Gtk.Application):
         c.source = self.monitor.get_connector()
         if c.source not in c.outputs:
             return
+        c.interrupted_glide = self._rail_glide is not None
         if self._rail_glide:
             left, top = self._rail_glide[1]
             self.home_xy = round(left + (self._dispatch_cx or WIDTH / 2) - WIDTH / 2), top
@@ -17535,7 +17546,7 @@ class Overlay(Gtk.Application):
             self._focus_move = None
         self._dock_hold = None
         self._rgen += 1
-        c.gen, c.rev = self._rgen, self._rrev
+        c.gen = self._rgen
         c.origin = "panel" if self.rail_open else "peek" if self._peek else "overlay"
         c.phase = "free" if (self.in_game and not self.rail_open) or self._peek else "tether"
         c.side, c.demo = self.rail_side, getattr(self, "rail_demo", None)
@@ -17575,6 +17586,7 @@ class Overlay(Gtk.Application):
                 self.left, self._dispatch_cx = self.left - off, WIDTH / 2 + off
             if self._peek:
                 self._peek_canvas(self._peek, True)
+                self._move_window(self.left, self.top)
         c.pointer = point
         free = dict(x=point["x"] - c.grab_offset[0], y=point["y"] - c.grab_offset[1])
         if c.phase == "tether":
@@ -17710,6 +17722,8 @@ class Overlay(Gtk.Application):
             self._move_window(*c.interrupted[-2:])
             return True
         if not c.press or not c.moving:
+            if getattr(c, "interrupted_glide", False) and self.home_xy:
+                self._move_window(*self.home_xy)
             return True
         if c.origin == "panel" and not self.rail_open:
             if self.monitor.is_valid():
@@ -17767,6 +17781,8 @@ class Overlay(Gtk.Application):
         self._carry_clear()
         if c.interrupted:
             self._move_window(*c.interrupted[-2:])
+        elif getattr(c, "interrupted_glide", False) and self.home_xy:
+            self._move_window(*self.home_xy)
         self._carry_click(gesture, *c.click)
 
     def _carry_click(self, gesture, x, y):
@@ -17791,7 +17807,8 @@ class Overlay(Gtk.Application):
         edge = c.zone in ("left", "right")
         self._carry_clear(keep_edge=edge)
         if c.phase == "tether":
-            hx, hy = self.home_xy
+            self._dock_hold = c.hold
+            hx, hy = self.home_xy or c.start
             hx += round(WIDTH / 2 - (self._dispatch_cx or WIDTH / 2))
             if _reduced_motion():
                 self._move_window(hx, hy)
@@ -17808,7 +17825,7 @@ class Overlay(Gtk.Application):
             return
         monitor, area, _, _ = c.outputs[c.target]
         mode = "panel" if edge else "overlay" if c.zone == "dock" else "peek"
-        msg = dict(event="mode_commit", session=self._instance, revision=c.rev, gen=c.gen,
+        msg = dict(event="mode_commit", session=self._instance, revision=self._rrev, gen=c.gen,
                    origin=c.origin, mode=mode, monitor=c.target, monitor_name=monitor.get_description() or c.target)
         if edge:
             msg["side"] = c.zone
