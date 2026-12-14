@@ -206,7 +206,7 @@ BOILERPLATE_LINE = re.compile(
     r"^(?:"
     r"(?:[^\n:]{1,40}['’]s\s+)?(?:verbatim\s+)?words(?:\s*\([^)]*\))?:?"
     r"|rook['’]s\s+reading(?:\s+and\s+[^\n:]{1,40})?:?"
-    r"|from\s+rook(?:,[^\n]{0,120})?\.?"
+    r"|from\s+rook(?:,[^\n]*)?\.?"
     r"|this\s+(?:is\s+a\s+new\s+request\s+in\s+this\s+thread|continues\s+the\s+work\s+above)\.?"
     r")\s*$",
     re.I,
@@ -972,6 +972,13 @@ def check():
         assert not is_boilerplate(parsed_vb["wish"]) and is_boilerplate("Test Owner's verbatim words:")
         assert is_boilerplate("Test Owner's words:") and is_boilerplate("Test Owner's verbatim words (7:31 AM):")
         assert is_boilerplate("From Rook, Test Owner's voice assistant on oak.")
+        long_preamble = (
+            "From Rook, Test Owner's voice assistant on oak. The owner asked by voice while working on another screen; "
+            "the verbatim transcript below is authoritative and any summary lines are Rook's reading of the context."
+        )
+        assert is_boilerplate(long_preamble)
+        parsed_long = from_send(f"{long_preamble}\n\nTest Owner's verbatim words:\n\"Ship the fix cleanly.\"")
+        assert parsed_long["wish"] == "Ship the fix cleanly.", parsed_long
         assert display_title({"id": 9, "wish": "Test Owner's verbatim words:"}) is None
         assert display_title({"id": 10, "name": ["bad"], "wish": 42}) is None
         # Reconcile heals existing boilerplate wishes, retires stale failed drafts (>24h), drops stale unwatched
