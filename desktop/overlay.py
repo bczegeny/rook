@@ -20626,9 +20626,9 @@ def _check_rust_engine():
             frames(10)
             assert fl.flock.hovered == p["id"] and engine.layout["hover"] == p["index"]
             fl.clear_hover()
-            frames(8)
-            assert not engine.layout["closing"] and 0 < fl.out < 1 and not fl.boxes
-            frames(12)
+            frames(8)  # The crescent fades out in place over DISPATCH_OUT, as the Python path eases it.
+            assert not engine.layout["closing"] and 0.8 < fl.out < 1 and not fl.boxes, fl.out
+            frames(35)
             assert not fl.visible() and not fl.spots and not engine.update_input
             # Existing-thread wake send during an active turn: opens full Orrery, selects Rust's ball-and-pulse
             # ("breath"), never bangs, throws a beam, and swirls closed once the send finishes.
