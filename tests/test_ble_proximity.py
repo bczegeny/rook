@@ -356,7 +356,7 @@ class PhoneSessionProximityTests(unittest.TestCase):
             self.assertTrue(phone_session._should_send_web_push(turn="t-watch", kind="request"))
 
     def test_is_away_routed_requires_ble_away_idle_10s_and_connected_client(self):
-        _, phone_session = self._make_session()
+        session, phone_session = self._make_session()
         now = time.monotonic()
 
         class FakeStream:
@@ -369,13 +369,13 @@ class PhoneSessionProximityTests(unittest.TestCase):
         phone_session.server = types.SimpleNamespace(
             _streams_by_device={"dev-iphone": {open_stream}}
         )
-        with mock.patch.object(self.session.desk.PLATFORM, "screen_locked", return_value=False), \
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
              mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=15.0):
             self.assertFalse(phone_session.is_away_routed())
 
         # BLE near + 15s idle + connected client -> False.
         phone_session.proximity.observe(-55, now=now)
-        with mock.patch.object(self.session.desk.PLATFORM, "screen_locked", return_value=False), \
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
              mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=15.0):
             self.assertFalse(phone_session.is_away_routed())
 
@@ -385,7 +385,8 @@ class PhoneSessionProximityTests(unittest.TestCase):
         self.assertTrue(phone_session.proximity.is_away())
 
         # BLE away + connected client, but idle < 10s -> False.
-        with mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=9.9):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
+             mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=9.9):
             self.assertFalse(phone_session.is_away_routed())
 
         # BLE away + idle >= 10s, but only local-presence connected -> False.
