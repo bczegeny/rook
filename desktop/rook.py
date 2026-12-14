@@ -1882,7 +1882,7 @@ def t3_server():
     It is named t3, because the owner's sign-in belongs to that name and URL."""
     try:
         runtime = json.loads(T3_RUNTIME.read_text())
-        return {"type": "http", "url": f"http://{runtime['host']}:{int(runtime['port'])}/mcp"}
+        return {"type": "http", "url": relay.t3_mcp_url(runtime)}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

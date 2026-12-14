@@ -4624,6 +4624,37 @@ def check_agent():
         assert c.retry_entries(transient, ["t1"]) == []  # Given again once already.
         c.redone, c.harness = frozenset(), SimpleNamespace(marks_tools_first=False)
         assert c.retry_entries(transient, ["t1"]) == []  # Antigravity cannot prove that no tool ran.
+
+        # t3_server() prefers origin (bare or with scheme) and normalizes wildcard bind hosts (0.0.0.0, ::, [::])
+        # to loopback, while preserving remote/thin-client origins and non-wildcard hosts.
+        global T3_RUNTIME
+        old_t3_runtime = T3_RUNTIME
+        try:
+            rt = Path(cfg_dir) / "server-runtime.json"
+            T3_RUNTIME = rt
+            assert t3_server() is None
+            for payload, want in (
+                ('{"host": "0.0.0.0", "port": 3773, "origin": "127.0.0.1:3773", "serviceManaged": true}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "0.0.0.0", "port": 3773, "origin": "http://127.0.0.1:3773", "serviceManaged": true}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "0.0.0.0", "port": 3773}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "::", "port": 3773}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "[::]", "port": 3773}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "0.0.0.0", "port": 3773, "origin": "http://0.0.0.0:3773"}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "127.0.0.1", "port": 4321}', "http://127.0.0.1:4321/mcp"),
+                ('{"host": "100.64.1.2", "port": 3773}', "http://100.64.1.2:3773/mcp"),
+                ('{"host": "0.0.0.0", "port": 3773, "origin": "https://t3.mybox.ts.net/"}', "https://t3.mybox.ts.net/mcp"),
+                ('{"origin": "https://remote-t3.ts.net:8443"}', "https://remote-t3.ts.net:8443/mcp"),
+                ('{"host": "fd7a:115c:a1e0::1", "port": 3773}', "http://[fd7a:115c:a1e0::1]:3773/mcp"),
+            ):
+                rt.write_text(payload)
+                assert t3_server() == {"type": "http", "url": want}, (payload, t3_server())
+            for bad in ("[]", '{"host": "", "port": 3773}', '{"host": "127.0.0.1", "port": 0}',
+                        '{"host": "127.0.0.1", "port": true}', '{"host": null, "port": 3773}',
+                        '{"origin": "file:///etc/passwd"}', '{"host": "127.0.0.1/evil", "port": 3773}'):
+                rt.write_text(bad)
+                assert t3_server() is None, (bad, t3_server())
+        finally:
+            T3_RUNTIME = old_t3_runtime
     finally:
         harness.HARNESSES["codex"], harness.HARNESSES["pi"] = real_codex, real_pi
         relay.settings.CONFIG = relay.CONFIG = old_cfg
