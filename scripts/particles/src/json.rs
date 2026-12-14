@@ -1,10 +1,11 @@
-// Keep integers exact through u32::MAX.
-#[derive(Debug, Default, PartialEq)]
+// Preserve large integer tokens for host revisions and effect IDs.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Json {
     #[default]
     Null,
     Bool(bool),
     Num(f64),
+    LargeUint(u64),
     Str(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -52,6 +53,12 @@ impl Json {
             return (*n == i as f64).then_some(i);
         }
         None
+    }
+    pub fn uint64(&self) -> Option<u64> {
+        match self {
+            Self::LargeUint(n) => Some(*n),
+            _ => self.uint().map(u64::from),
+        }
     }
     pub fn flag(&self) -> Option<bool> {
         if let Self::Bool(b) = self {
@@ -206,7 +213,15 @@ impl Parser<'_> {
             }
             self.digits()?;
         }
-        let n = start[..start.len() - self.0.len()].parse::<f64>().ok()?;
+        let token = &start[..start.len() - self.0.len()];
+        if token.len() >= 10 && token.bytes().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = token.parse::<u64>()
+                && n > u64::from(u32::MAX)
+            {
+                return Some(Json::LargeUint(n));
+            }
+        }
+        let n = token.parse::<f64>().ok()?;
         (n as f32).is_finite().then_some(Json::Num(n))
     }
 }

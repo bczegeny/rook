@@ -66,7 +66,7 @@ const RookPresence = (() => {
   const WAVE_SECONDS = 1.1;
   const WAVE_WIDTH = 0.7;
   const WAVE_MAX = 6;
-  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false, orbitFit: false };
+  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false, orbitFit: false, sceneV3: false, shimmer: false };
 
   function decode(b64, k) {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -566,7 +566,67 @@ const RookPresence = (() => {
     startCanvas();
   }
 
-  async function sendCommand(command) {
+  // Keep the current scene while the first layout negotiates capabilities. One JS turn publishes one revision.
+  const scene = { mode: "overlay", voice: { state: "rest" }, threads: [], orrery: { want_open: false,
+    crescent: false, hovered_thread_id: null }, theme: "dark", colors: "gold", rest_y: 0, form_y: 0,
+    orbit_y: 0, loop_scale: 1, offset_y: 0, viewport: "auto", origin: null, orbit_fit: {} };
+  let revision = 0, eventId = 0, scheduled = null;
+  const pending = [];
+
+  function publish() {
+    if (!scheduled) scheduled = Promise.resolve().then(() => {
+      scheduled = null;
+      const snapshot = { cmd: "snapshot", revision: ++revision, ...scene, reduced_motion: view.reduce,
+                         voice: { ...scene.voice }, orrery: { ...scene.orrery } };
+      delete scene.voice.level;
+      delete scene.voice.rms;
+      const sent = postCommand(snapshot);
+      for (const event of pending.splice(0)) postCommand(event);
+      return sent;
+    });
+    return scheduled;
+  }
+
+  function sendCommand(command) {
+    if (!metal) return;
+    const { cmd, ...args } = command;
+    switch (cmd) {
+      case "configure":
+        scene.bounds = { width: args.width, height: args.height, anchor: { x: args.width / 2, y: args.top } };
+        if (stats.sceneV3) publish();
+        return postCommand(command);
+      case "mode": scene.mode = args.value; return stats.sceneV3 && publish();
+      case "state": case "form": case "activity": scene.voice = args; break;
+      case "frame": scene.voice = { frame: args }; break;
+      case "diagram": scene.voice = { diagram: args }; break;
+      case "clear": scene.voice = { state: "rest" }; return postCommand(command);
+      case "mic_rms": scene.voice.rms = args.value; break;
+      case "speech_level": scene.voice.level = args.value; break;
+      case "theme": case "colors": case "rest_y": case "orbit_y": case "form_y":
+      case "loop_scale": case "offset_y": case "viewport": scene[cmd] = args.value; break;
+      case "orbit_fit": scene.orbit_fit = args; break;
+      case "origin": scene.origin = args.x == null ? null : args; break;
+      case "roster":
+        scene.threads = args.planets.map(({ seat, ...planet }) => planet);
+        break;
+      case "orrery": Object.assign(scene.orrery, { want_open: args.open, crescent: args.crescent }); break;
+      case "hover":
+        scene.orrery.hovered_thread_id = stats.sceneV3 ? args.thread_id : scene.threads[args.index]?.id ?? null;
+        break;
+      case "shimmer":
+        if (!stats.shimmer) return false;
+        if (!stats.sceneV3) return postCommand(command);
+        return sendCommand({ cmd: "effect", effect: "shimmer", kind: "containment_break" });
+      case "effect":
+        if (!stats.sceneV3) return false;
+        pending.push({ ...command, event_id: ++eventId });
+        return publish();
+      default: return postCommand(command);
+    }
+    return stats.sceneV3 ? publish() : postCommand(command);
+  }
+
+  async function postCommand(command) {
     if (!metal) return;
     try {
       const result = await metal.postMessage(command);
@@ -620,6 +680,11 @@ const RookPresence = (() => {
   function onMetalLayout(layout) {
     if (!metal) return;
     metalForm = layout.form;
+    stats.shimmer = layout.capabilities?.includes("shimmer") ?? false;
+    if (!stats.sceneV3 && layout.capabilities?.includes("scene_snapshot_v3")) {
+      stats.sceneV3 = true;
+      publish();
+    }
     const supported = layout.capabilities?.includes("orbit_fit_v2") ?? false;
     if (supported !== stats.orbitFit) {
       stats.orbitFit = supported;

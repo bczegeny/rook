@@ -1,9 +1,10 @@
-use super::*;
 use crate::engine::EngineHandle;
+use crate::raster::{OUTPUT, instance};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use wgpu::*;
 
 pub(super) struct SurfaceEngine {
     pub(super) handle: EngineHandle,
@@ -63,11 +64,7 @@ impl SurfaceEngine {
             }
             _ => return false,
         };
-        let [cx, cy] = self
-            .handle
-            .origin
-            .map(|[x, y]| [x * scale, y * scale])
-            .unwrap_or([width as f32 * 0.5, top]);
+        let (cx, cy) = (width as f32 * 0.5, top);
         if let Some(texture) = texture {
             let view = texture.texture.create_view(&Default::default());
             if !self.handle.tick(dt, Some(&view), scale, cx, cy) {

@@ -1,12 +1,13 @@
 use wgpu::*;
 pub const SHADER: &str = concat!(
+    include_str!("uniforms.wgsl"),
     include_str!("motion.wgsl"),
+    include_str!("effects.wgsl"),
     include_str!("bang.wgsl"),
     include_str!("strand.wgsl"),
     include_str!("dust.wgsl"),
     include_str!("glow.wgsl")
 );
-pub const FRAME_BYTES: usize = 13 * 16;
 pub const HDR: TextureFormat = TextureFormat::Rgba16Float;
 pub const OUTPUT: TextureFormat = TextureFormat::Bgra8Unorm;
 pub struct Pass(pub RenderPipeline, pub BindGroup);
@@ -118,13 +119,15 @@ pub struct Raster {
     pub crop: Option<Crop>,
     sampler: Sampler,
     device: Device,
-    uniforms: Buffer,
+    viewport: Buffer,
 }
 impl Raster {
     pub fn new(
         device: &Device,
         module: &ShaderModule,
-        uniforms: &Buffer,
+        viewport: &Buffer,
+        icon: &Buffer,
+        effects: &Buffer,
         rows: &Buffer,
         braid: &Buffer,
     ) -> Self {
@@ -162,7 +165,9 @@ impl Raster {
             &device,
             dust.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (0, viewport.as_entire_binding()),
+                (13, icon.as_entire_binding()),
+                (15, effects.as_entire_binding()),
                 (12, look.as_entire_binding()),
                 (4, rows.as_entire_binding()),
             ],
@@ -173,7 +178,9 @@ impl Raster {
             &device,
             ink_pipeline.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (0, viewport.as_entire_binding()),
+                (13, icon.as_entire_binding()),
+                (15, effects.as_entire_binding()),
                 (12, look.as_entire_binding()),
                 (4, rows.as_entire_binding()),
             ],
@@ -194,7 +201,9 @@ impl Raster {
                 &device,
                 line.get_bind_group_layout(0),
                 &[
-                    (0, uniforms.as_entire_binding()),
+                    (0, viewport.as_entire_binding()),
+                    (13, icon.as_entire_binding()),
+                    (15, effects.as_entire_binding()),
                     (12, look.as_entire_binding()),
                     (10, braid.as_entire_binding()),
                 ],
@@ -218,7 +227,7 @@ impl Raster {
             crop: None,
             sampler,
             device: device.clone(),
-            uniforms: uniforms.clone(),
+            viewport: viewport.clone(),
         }
     }
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -244,8 +253,8 @@ impl Raster {
                 (5, BindingResource::TextureView(&views[[0, 1, 2, 0][i]])),
                 (6, BindingResource::Sampler(&self.sampler)),
             ];
+            resources.push((0, self.viewport.as_entire_binding()));
             if i != 2 {
-                resources.push((0, self.uniforms.as_entire_binding()));
                 resources.push((12, self.look.as_entire_binding()));
             }
             if i >= 2 {

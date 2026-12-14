@@ -1129,3 +1129,273 @@ fn carried_grains_trail_and_regather() {
     println!("carried: widest {widest:.1} px, {settled:.2} px off at 0.4 s, {rest:.2} px at 1 s");
     assert!(settled < 2. && rest < 0.5, "{settled} {rest}");
 }
+
+#[test]
+fn msl_shader_translation() {
+    crate::metal::translate();
+}
+
+#[test]
+fn mid_flight_roster_churn_has_no_teleports() {
+    use std::f64::consts::TAU;
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut max_delta_px = 0.0f32;
+    let mut previous = HashMap::<String, (f32, f32)>::new();
+    let mut revision = 0;
+    for (n, frames) in [(1, 40), (2, 6), (3, 17), (16, 36), (5, 21), (2, 240)] {
+        revision += 1;
+        let mut ids = (0..n).collect::<Vec<_>>();
+        if n == 5 {
+            ids.reverse();
+        }
+        let threads = ids
+            .iter()
+            .map(|i| format!(r#"{{"id":"planet-{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut seats = HashMap::new();
+        let o = &h.gpu.time.orbit;
+        for i in &ids {
+            if let Some(j) = o.thread_index(&format!("planet-{i}")) {
+                seats.insert(*i, o.angle(j));
+            }
+        }
+        h.command(format!(r#"{{"cmd":"snapshot","revision":{revision},"threads":[{threads}],"orrery":{{"want_open":true}}}}"#).as_bytes()).unwrap();
+        let o = &h.gpu.time.orbit;
+        for (slot, id) in ids.iter().enumerate() {
+            let angle = o.angle(slot);
+            if let Some(&old) = seats.get(id) {
+                assert_eq!(old, angle);
+            } else if !seats.is_empty() {
+                let mut angles = seats.values().copied().collect::<Vec<_>>();
+                angles.sort_by(f64::total_cmp);
+                angles.push(angles[0] + TAU);
+                let largest = angles.windows(2).map(|w| w[1] - w[0]).fold(0., f64::max);
+                let nearest = angles
+                    .iter()
+                    .map(|a| (angle - a).cos().acos())
+                    .fold(TAU, f64::min);
+                assert!((nearest - largest / 2.).abs() < 1e-7, "{angles:?}, {angle}");
+            }
+            seats.insert(*id, angle);
+        }
+        for frame in 0..=frames {
+            if frame > 0 {
+                assert!(h.tick(DT, None, 1., 0., 0.));
+            }
+            let layout = Json::parse(h.layout().as_bytes()).unwrap();
+            let planets = layout["planets"].list().unwrap();
+            if frame != 0 || n != 1 {
+                assert_eq!(planets.len(), n);
+            }
+            let mut current = HashMap::new();
+            for p in planets {
+                let id = p["id"].text().unwrap();
+                let (x, y) = (p["x"].number().unwrap(), p["y"].number().unwrap());
+                if let Some(&(px, py)) = previous.get(id) {
+                    max_delta_px = max_delta_px.max((x - px).hypot(y - py));
+                }
+                current.insert(id.to_owned(), (x, y));
+            }
+            previous = current;
+        }
+    }
+    println!("Peak single-frame displacement: {max_delta_px:.4} px");
+    assert!(
+        max_delta_px < 18.0,
+        "maximum displacement {max_delta_px} px"
+    );
+    let o = &h.gpu.time.orbit;
+    assert!(((o.angle(1) - o.angle(0)).abs() - TAU / 2.).abs() < 1e-5);
+    h.command(br#"{"cmd":"close"}"#).unwrap();
+    h.tick(2.1, None, 1., 0., 0.);
+    h.command(br#"{"cmd":"roster","planets":[{"id":"planet-1"},{"id":"planet-0"},{"id":"new"}]}"#)
+        .unwrap();
+    for i in 0..3 {
+        assert_eq!(h.gpu.time.orbit.angle(i), TAU * i as f64 / 3.);
+    }
+}
+
+#[test]
+fn scene_snapshot_and_idempotent_effects() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let initial = br#"{"cmd":"snapshot","revision":9007199254740992,"mode":"peek",
+        "bounds":{"width":768,"height":320,"anchor":{"x":384,"y":128}},
+        "voice":{"state":"rest"},"threads":[{"id":"a"},{"id":"b"}],
+        "orrery":{"want_open":true,"hovered_thread_id":"a"}}"#;
+    h.command(initial).unwrap();
+    assert_eq!(h.origin, Some([384., 128.]));
+    assert_eq!(h.gpu.time.open(), 0.);
+    let send =
+        br#"{"cmd":"effect","event_id":18446744073709551614,"effect":"send","thread_id":"a"}"#;
+    h.command(send).unwrap();
+    h.command(send).unwrap();
+    assert_eq!(h.pending.len(), 1);
+    h.tick(0.15, None, 1., 0., 0.);
+    h.command(br#"{"cmd":"snapshot","revision":9007199254740993,"voice":{"state":"rest"},
+        "threads":[{"id":"b"},{"id":"c"},{"id":"a"}],"orrery":{"want_open":true,"hovered_thread_id":"a"}}"#).unwrap();
+    h.command(initial).unwrap();
+    assert_eq!(h.gpu.time.orbit.thread_index("a"), Some(2));
+    assert_eq!(h.gpu.presence.name, "loop");
+    assert_eq!(h.gpu.time.orbit.bodies()[SYSTEMS + 1][4], -1.);
+    let before = h.layout();
+    assert!(
+        h.command(
+            br#"{"cmd":"snapshot","revision":9007199254740994,"theme":"light",
+        "voice":{"form":"sphere"},"threads":[{"id":"a"},{"id":"a"}]}"#
+        )
+        .is_none()
+    );
+    assert_eq!(h.layout(), before);
+    assert!(!h.gpu.presence.light);
+    for _ in 0..34 {
+        assert!(h.gpu.throws.is_empty());
+        h.tick(DT, None, 1., 0., 0.);
+        if h.gpu.time.open() == 1. {
+            break;
+        }
+    }
+    assert_eq!(h.gpu.time.open(), 1.);
+    assert_eq!(h.gpu.time.hover, Some(2));
+    assert_eq!(
+        h.gpu.throws,
+        [(crate::orbit::PlanetId::Thread("a".into()), h.gpu.time.tick)]
+    );
+    let [x, y, ..] = h.gpu.time.orbit.bodies()[2];
+    let mut id = [0u8; 8];
+    assert_eq!(
+        unsafe { rook_engine_hit_test_thread(&mut h, x, y, id.as_mut_ptr(), id.len()) },
+        1
+    );
+    assert_eq!(id[0], b'a');
+    assert!(h.pending.is_empty());
+    h.tick(DT, None, 1., 0., 0.);
+    h.command(send).unwrap();
+    assert_eq!(h.gpu.throws.len(), 1);
+    let launch =
+        br#"{"cmd":"effect","event_id":18446744073709551615,"effect":"launch","thread_id":"c"}"#;
+    h.command(launch).unwrap();
+    assert_eq!(h.gpu.presence.name, "send_genesis");
+    let events = h.gpu.time.orbit.bodies();
+    assert!(events[SYSTEMS + 1][5] < 0.);
+    assert_eq!(events[SYSTEMS][4], -1.);
+    assert_eq!(events[SYSTEMS + 2][4], -1.);
+    for _ in 0..240 {
+        h.tick(DT, None, 1., 0., 0.);
+        if h.gpu.time.orbit.wave().is_some() {
+            break;
+        }
+    }
+    assert!(h.gpu.time.orbit.wave().is_some());
+    let before = h.layout();
+    h.command(launch).unwrap();
+    h.command(
+        br#"{"cmd":"effect","event_id":3,"effect":"shimmer","kind":"future","optional":true}"#,
+    )
+    .unwrap();
+    assert_eq!(before, h.layout());
+    assert!(h.gpu.time.orbit.wave().is_some());
+    h.command(br#"{"cmd":"effect","event_id":4,"effect":"complete","thread_id":"b"}"#)
+        .unwrap();
+    h.tick(0.25, None, 1., 0., 0.);
+    let events = h.gpu.time.orbit.bodies();
+    assert!((events[SYSTEMS][6] - 0.25).abs() < 1e-5);
+    assert_eq!(events[SYSTEMS + 1][6], -1.);
+    h.command(br#"{"cmd":"effect","event_id":5,"effect":"launch","thread_id":"later"}"#)
+        .unwrap();
+    assert_eq!(h.pending.len(), 1);
+    h.command(br#"{"cmd":"snapshot","revision":9007199254740994,"threads":[{"id":"later"}],"orrery":{"want_open":true}}"#).unwrap();
+    assert!(h.pending.is_empty());
+    assert!(h.gpu.throws.is_empty());
+    assert!(h.gpu.time.orbit.bodies()[SYSTEMS][5] < 0.);
+    for n in 6..=300 {
+        h.command(
+            format!(
+                r#"{{"cmd":"effect","effect":"shimmer","kind":"containment_break","event_id":{n}}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(h.recent.len(), EVENT_HISTORY);
+    assert_eq!(h.recent.front(), Some(&45));
+}
+
+#[test]
+fn effects_uniform_containment_break_shimmer_is_render_only() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut base = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut lit = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut a = vec![0u8; 256 * 160 * 4];
+    let mut b = a.clone();
+    for (id, theme, reduce) in [(1, "dark", false), (2, "light", false), (3, "dark", true)] {
+        let scene = format!(
+            r#"{{"cmd":"snapshot","revision":{id},"theme":"{theme}","reduced_motion":{reduce}}}"#
+        );
+        for h in [&mut base, &mut lit] {
+            h.command(scene.as_bytes()).unwrap();
+            h.tick(0.5, None, 1., 0., 0.);
+        }
+        lit.command(format!(r#"{{"cmd":"effect","event_id":{id},"effect":"shimmer","kind":"containment_break"}}"#).as_bytes()).unwrap();
+        for frame in 0..=24 {
+            let dt = if frame == 0 { 0. } else { DT };
+            assert!(base.pixels(dt, 256, 160, 1., 128., 80., &mut a));
+            assert!(lit.pixels(dt, 256, 160, 1., 128., 80., &mut b));
+            assert!(
+                read(&base.gpu, &base.gpu.rows) == read(&lit.gpu, &lit.gpu.rows),
+                "physics changed at {frame}"
+            );
+            if frame == 0 || frame == 24 {
+                assert!(a == b, "visible outside the envelope at {frame}");
+                continue;
+            }
+            let mut gains = [0i64; 3];
+            for (i, (plain, shine)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+                if theme == "light" {
+                    assert_eq!(plain[3], shine[3]);
+                    assert!(shine[..3].iter().all(|v| *v <= shine[3]));
+                }
+                let x = i % 256;
+                let band = if x < 106 {
+                    0
+                } else if x < 150 {
+                    1
+                } else {
+                    2
+                };
+                for c in 0..3 {
+                    gains[band] += i64::from(shine[c]) - i64::from(plain[c]);
+                }
+            }
+            if matches!(frame, 7 | 12 | 17) {
+                let band = (frame - 7) / 5;
+                if reduce {
+                    assert!(gains.iter().all(|&v| v > 500), "pulse {frame}: {gains:?}");
+                } else {
+                    assert!(
+                        gains[band] > 500 && gains[band] > 4 * gains[(band + 2) % 3],
+                        "{theme} sweep {frame}: {gains:?}"
+                    );
+                }
+            }
+        }
+    }
+    for id in 4..=8 {
+        lit.command(format!(r#"{{"cmd":"effect","event_id":{id},"effect":"shimmer","kind":"containment_break"}}"#).as_bytes()).unwrap();
+        let slots = lit.gpu.effects_uniform().slots;
+        assert_eq!(
+            slots.iter().filter(|s| s.kind == 1).count(),
+            (id - 3).min(4)
+        );
+        assert_eq!(slots[(id - 1) % 4].progress, 0.);
+        if id == 8 {
+            assert_eq!(
+                slots.map(|s| s.progress),
+                [3. / 24., 2. / 24., 1. / 24., 0.]
+            );
+        }
+        lit.tick(DT, None, 1., 0., 0.);
+    }
+}

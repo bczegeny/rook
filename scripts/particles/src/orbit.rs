@@ -9,8 +9,8 @@ pub const SYSTEMS: usize = PLANETS * (1 + MOONS) + 2;
 pub const THROWS: usize = SYSTEMS + PLANETS;
 pub type Seed = [f32; 16];
 
-fn scale(count: usize) -> (f64, f64) {
-    let k = ((count as f64 - 3.) / 9.).clamp(0., 1.);
+fn scale(count: f64) -> (f64, f64) {
+    let k = ((count - 3.) / 9.).clamp(0., 1.);
     (1. - 0.3 * k, 1. + 0.16 * k)
 }
 pub fn peel(progress: f64, lag: f64) -> f64 {
@@ -156,8 +156,148 @@ impl Fit {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Spring {
+    value: f64,
+    velocity: f64,
+    target: f64,
+}
+
+impl Spring {
+    fn settled(value: f64) -> Self {
+        Self {
+            value,
+            velocity: 0.,
+            target: value,
+        }
+    }
+
+    fn step(&mut self, dt: f64) {
+        const OMEGA: f64 = 4.;
+        let d = self.value - self.target;
+        let t = (self.velocity + OMEGA * d) * dt;
+        let decay = (-OMEGA * dt).exp();
+        self.value = self.target + (d + t) * decay;
+        self.velocity = (self.velocity - OMEGA * t) * decay;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PlanetId {
+    Thread(String),
+    Legacy(u32),
+}
+
+impl std::fmt::Display for PlanetId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Thread(id) => f.write_str(&quote(id)),
+            Self::Legacy(n) => n.fmt(f),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) struct ThreadSpec {
+    id: PlanetId,
+    size: f64,
+    family: u32,
+    rhythm: f64,
+    lap: Option<f64>,
+    seed: u32,
+    moons: Vec<f64>,
+    name_half: f64,
+    status: Option<String>,
+    kind: u32,
+    seat: Option<f64>,
+}
+
+impl ThreadSpec {
+    pub(crate) fn parse(values: &[Json], legacy: bool) -> Option<Vec<Self>> {
+        if values.len() > PLANETS {
+            return None;
+        }
+        let mut threads = Vec::with_capacity(values.len());
+        for v in values {
+            let id = match &v["id"] {
+                Json::Str(s) if s.len() <= 800 && (legacy || !s.is_empty()) => {
+                    PlanetId::Thread(s.clone())
+                }
+                n if legacy => PlanetId::Legacy(n.uint()?),
+                _ => return None,
+            };
+            if threads.iter().any(|p: &Self| p.id == id) {
+                return None;
+            }
+            let number = |k: &str, default: f64| match &v[k] {
+                Json::Null => Some(default),
+                Json::Num(x) if x.abs() < 1e8 => Some(*x),
+                _ => None,
+            };
+            let seed = match &v["seed"] {
+                Json::Null => id
+                    .to_string()
+                    .bytes()
+                    .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)),
+                n => n.uint()?,
+            };
+            let family = if v["family"] == Json::Null {
+                0
+            } else {
+                v["family"].uint()?
+            };
+            let size = number("size", 1.)?;
+            let lap = number("lap", 1.)?;
+            let name_half = number("name_half", 0.)?;
+            if family > 3 || size <= 0. || size > 10. || lap < 0.01 || name_half < 0. {
+                return None;
+            }
+            let mut moons = Vec::new();
+            if v["moons"] != Json::Null {
+                let sizes = v["moons"].list()?;
+                if sizes.len() > MOONS {
+                    return None;
+                }
+                for m in sizes {
+                    let size = m.number()?;
+                    if size <= 0. || size > 2. {
+                        return None;
+                    }
+                    moons.push(f64::from(size));
+                }
+            }
+            threads.push(Self {
+                id,
+                size,
+                family,
+                seed,
+                name_half,
+                moons,
+                rhythm: number("rhythm", 1.)?,
+                lap: (v["lap"] != Json::Null).then_some(lap),
+                kind: if v["kind"] == Json::Null {
+                    seed
+                } else {
+                    v["kind"].uint()?
+                },
+                status: match &v["status"] {
+                    Json::Null => None,
+                    status => Some(status.text()?.to_owned()),
+                },
+                seat: match &v["seat"] {
+                    Json::Null => None,
+                    _ if legacy => Some(number("seat", 0.)?.rem_euclid(TAU)),
+                    _ => return None,
+                },
+            });
+        }
+        Some(threads)
+    }
+}
+
+// Each planet owns its seat spring. A roster change transfers it by ID, including its velocity.
 struct Planet {
-    seat: f64,
+    seat: Spring,
     phase: f64,
     rhythm: f64,
     size: f64,
@@ -165,7 +305,8 @@ struct Planet {
     moon_at: f64,
     moon_roll: f64,
     moon_sizes: Vec<f64>,
-    id: String,
+    id: PlanetId,
+    landed: bool,
     family: Option<u32>,
     kind: usize,
     range: [usize; 2],
@@ -194,7 +335,7 @@ impl Planet {
             low,
         ] = seed.map(f64::from);
         Self {
-            seat,
+            seat: Spring::settled(seat),
             phase,
             rhythm,
             size,
@@ -202,7 +343,8 @@ impl Planet {
             moon_at,
             moon_roll,
             moon_sizes: vec![moon0, moon1],
-            id: String::new(),
+            id: PlanetId::Legacy(0),
+            landed: false,
             family: None,
             kind: 0,
             range: [0; 2],
@@ -216,7 +358,7 @@ impl Planet {
     }
 
     fn place(&mut self, trace_phase: f64, (shrink, spread): (f64, f64), crescent: bool, fit: Fit) {
-        let raw = self.seat + trace_phase;
+        let raw = self.seat.value + trace_phase;
         let th = if crescent {
             ((2.0 * arc_u(raw) - 1.0) * CRESCENT_ARC.sin()).asin()
         } else {
@@ -249,6 +391,7 @@ pub struct Orbit {
     velocities: [Fit; 2],
     pub(crate) crescent: bool,
     planets: Vec<Planet>,
+    population: Spring,
     seats: Option<Vec<f64>>,
     name_spans: Vec<[f64; 2]>,
     trace_phase: f64,
@@ -265,7 +408,7 @@ impl Orbit {
             .enumerate()
             .map(|(i, seed)| {
                 let mut p = Planet::new(seed);
-                p.id = i.to_string();
+                p.id = PlanetId::Legacy(i as u32);
                 p.kind = i % 10;
                 p
             })
@@ -282,6 +425,7 @@ impl Orbit {
             crescent,
             seats: None,
             name_spans: Vec::new(),
+            population: Spring::settled(planets.len() as f64),
             planets,
             trace_phase: phase,
             hover: None,
@@ -296,21 +440,30 @@ impl Orbit {
         self.fits[self.crescent as usize]
     }
 
+    pub(crate) fn parse_fit(cmd: &Json) -> Option<[Fit; 2]> {
+        Some(
+            if cmd
+                .entries()
+                .iter()
+                .all(|(k, _)| k == "cmd" || k == "optional")
+            {
+                [Fit::IDENTITY; 2]
+            } else {
+                [Fit::parse(cmd, false)?, Fit::parse(cmd, true)?]
+            },
+        )
+    }
+
     pub(crate) fn set_fit(&mut self, cmd: &Json, open: bool) -> Option<()> {
-        let fits = if cmd
-            .entries()
-            .iter()
-            .all(|(k, _)| k == "cmd" || k == "optional")
-        {
-            [Fit::IDENTITY; 2]
-        } else {
-            [Fit::parse(cmd, false)?, Fit::parse(cmd, true)?]
-        };
+        self.apply_fit(Self::parse_fit(cmd)?, open);
+        Some(())
+    }
+
+    pub(crate) fn apply_fit(&mut self, fits: [Fit; 2], open: bool) {
         self.targets = fits;
         if !open {
             self.snap_fit();
         }
-        Some(())
     }
 
     pub(crate) fn snap_fit(&mut self) {
@@ -319,6 +472,14 @@ impl Orbit {
             self.fits = self.targets;
             self.place();
         }
+    }
+
+    pub(crate) fn settle_seats(&mut self) {
+        self.population = Spring::settled(self.len() as f64);
+        for p in &mut self.planets {
+            p.seat = Spring::settled(p.seat.target.rem_euclid(TAU));
+        }
+        self.place();
     }
 
     pub(crate) fn set_crescent(&mut self, crescent: bool) {
@@ -330,7 +491,7 @@ impl Orbit {
     }
 
     fn place(&mut self) {
-        let size = scale(self.len());
+        let size = scale(self.population.value);
         let fit = self.fit();
         for p in &mut self.planets {
             p.place(self.trace_phase, size, self.crescent, fit);
@@ -344,84 +505,120 @@ impl Orbit {
     pub(crate) fn len(&self) -> usize {
         self.planets.len()
     }
-    pub(crate) fn id(&self, i: usize) -> &str {
+    pub(crate) fn id(&self, i: usize) -> &PlanetId {
         &self.planets[i].id
     }
-    pub(crate) fn index(&self, id: &str) -> Option<usize> {
-        self.planets.iter().position(|p| p.id == id)
+    pub(crate) fn index(&self, id: &PlanetId) -> Option<usize> {
+        self.planets.iter().position(|p| &p.id == id)
     }
-    pub(crate) fn roster(&self, values: &[Json], templates: &[[f32; 12]]) -> Option<Self> {
-        if values.len() > PLANETS {
-            return None;
-        }
-        let mut planets = Vec::new();
-        for (i, v) in values.iter().enumerate() {
-            let id = match &v["id"] {
-                Json::Str(s) if s.len() <= 256 => quote(s),
-                n => n.uint()?.to_string(),
-            };
-            if planets.iter().any(|p: &Planet| p.id == id) {
-                return None;
-            }
-            let seed = v["seed"].uint().unwrap_or_else(|| {
-                id.bytes()
-                    .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
-            });
-            let kind = v["kind"].uint().unwrap_or(seed) as usize % templates.len();
+    pub(crate) fn thread_index(&self, id: &str) -> Option<usize> {
+        self.planets
+            .iter()
+            .position(|p| matches!(&p.id, PlanetId::Thread(t) if t == id))
+    }
+    pub(crate) fn roster(
+        &self,
+        values: &[ThreadSpec],
+        templates: &[[f32; 12]],
+        open: bool,
+    ) -> Self {
+        let mut planets = Vec::with_capacity(values.len());
+        for (i, spec) in values.iter().enumerate() {
+            let kind = spec.kind as usize % templates.len();
             let mut p = Planet::new(templates[kind]);
-            p.id = id;
+            p.id = spec.id.clone();
+            p.landed = spec.status.as_deref() == Some("landed");
             p.kind = kind;
-            let number = |k: &str, default: f64| match &v[k] {
-                Json::Null => Some(default),
-                Json::Num(x) if x.abs() < 1e8 => Some(*x),
-                _ => None,
-            };
-            p.seat = number("seat", TAU * i as f64 / values.len() as f64)?.rem_euclid(TAU);
-            p.size = number("size", 1.)?;
-            p.rhythm = number("rhythm", 1.)?;
-            p.lap = number("lap", p.lap)?;
-            p.name_half = number("name_half", 0.)?;
-            let family = if v["family"] == Json::Null {
-                0
-            } else {
-                v["family"].uint()?
-            };
-            if family > 3 || p.size <= 0. || p.size > 10. || p.lap < 0.01 || p.name_half < 0. {
-                return None;
-            }
-            p.family = Some(family);
-            p.moon_sizes.clear();
-            if v["moons"] != Json::Null {
-                let moons = v["moons"].list()?;
-                if moons.len() > MOONS {
-                    return None;
-                }
-                for m in moons {
-                    let size = m.number()?;
-                    if size <= 0. || size > 2. {
-                        return None;
-                    }
-                    p.moon_sizes.push(size as f64);
-                }
-            }
-            p.phase = seed as f64 % 100.;
+            p.seat = Spring::settled(spec.seat.unwrap_or(TAU * i as f64 / values.len() as f64));
+            p.size = spec.size;
+            p.rhythm = spec.rhythm;
+            p.lap = spec.lap.unwrap_or(p.lap);
+            p.name_half = spec.name_half;
+            p.family = Some(spec.family);
+            p.moon_sizes.clone_from(&spec.moons);
+            p.phase = spec.seed as f64 % 100.;
             p.behind = 0.;
             if let Some(old) = self.planets.iter().find(|q| q.id == p.id) {
+                if open {
+                    p.seat = old.seat;
+                    p.low = old.low;
+                }
                 p.phase = old.phase;
-                p.event = old.event;
+                if !old.landed || p.landed || old.event[2] < 0. {
+                    p.event = old.event;
+                }
                 p.lift = old.lift;
                 p.behind = old.behind;
             }
             planets.push(p);
         }
         let mut next = Self::from_planets(planets, self.trace_phase, self.crescent, self.fits);
+        if open {
+            next.population = self.population;
+            next.population.target = next.len() as f64;
+            next.rebalance(self, values);
+            next.place();
+        }
         next.y = self.y;
         next.targets = self.targets;
         next.velocities = self.velocities;
         next.seats = self.seats.clone();
         next.hover_k = self.hover_k;
         next.hover_a = self.hover_a;
-        Some(next)
+        next
+    }
+
+    fn rebalance(&mut self, previous: &Self, values: &[ThreadSpec]) {
+        let mut occupied = Vec::new();
+        let mut added = Vec::new();
+        for (i, p) in self.planets.iter().enumerate() {
+            if previous.index(&p.id).is_some() {
+                occupied.push((p.seat.value.rem_euclid(TAU), i));
+            } else {
+                added.push(i);
+            }
+        }
+        if occupied.is_empty() {
+            return;
+        }
+        occupied.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for i in added {
+            // Visit gaps clockwise from zero. Equal gaps keep the first midpoint.
+            let (mut widest, mut midpoint) = (0., 0.);
+            for (j, &(start, _)) in occupied.iter().enumerate() {
+                let end = occupied.get(j + 1).map_or(occupied[0].0 + TAU, |v| v.0);
+                if end - start > widest + 1e-12 {
+                    widest = end - start;
+                    midpoint = (start + widest / 2.).rem_euclid(TAU);
+                }
+            }
+            self.planets[i].seat = Spring::settled(midpoint);
+            let at = occupied.partition_point(|v| v.0 < midpoint);
+            occupied.insert(at, (midpoint, i));
+        }
+        // Preserve circular order. The mean offset minimizes total squared angular travel.
+        let spacing = TAU / occupied.len() as f64;
+        let phase = occupied
+            .iter()
+            .enumerate()
+            .map(|(j, (a, _))| a - spacing * j as f64)
+            .sum::<f64>()
+            / occupied.len() as f64;
+        for (j, (_, i)) in occupied.into_iter().enumerate() {
+            let seat = &mut self.planets[i].seat;
+            let goal = values[i].seat.unwrap_or(phase + spacing * j as f64);
+            seat.target = seat.value + (goal - seat.value + PI).rem_euclid(TAU) - PI;
+        }
+    }
+
+    pub(crate) fn curve(&self) -> [f64; 3] {
+        self.fit()
+            .curve(scale(self.population.value).1, self.crescent)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn angle(&self, i: usize) -> f64 {
+        self.planets[i].seat.value.rem_euclid(TAU)
     }
 
     // Keep each system contiguous so the GPU can reduce all its grains to one trail scale.
@@ -485,7 +682,7 @@ impl Orbit {
                 .planets
                 .iter()
                 .filter(|p| p.event[2] < 0.)
-                .map(|p| p.seat.rem_euclid(TAU))
+                .map(|p| p.seat.value.rem_euclid(TAU))
                 .collect::<Vec<_>>();
             a.sort_by(f64::total_cmp);
             a.dedup();
@@ -515,7 +712,8 @@ impl Orbit {
             self.name_spans = place_names(&self.planets, fit);
         }
         let lift_ease = 1.0 - (-dt / 0.22).exp();
-        let size = scale(self.len());
+        self.population.step(dt);
+        let size = scale(self.population.value);
         for (index, planet) in self.planets.iter_mut().enumerate() {
             let lift = f64::from(u8::from(self.hover == Some(index)));
             planet.lift += (lift - planet.lift) * lift_ease;
@@ -525,6 +723,7 @@ impl Orbit {
                     planet.event[2] += dt as f32;
                 }
             }
+            planet.seat.step(dt);
             planet.phase += dt * planet.rhythm;
             planet.place(self.trace_phase, size, self.crescent, fit);
 
@@ -549,7 +748,7 @@ impl Orbit {
         for (index, planet) in self.planets.iter().enumerate() {
             if planet.event[2] >= 0.
                 || planet.event[1] < 0.
-                || whole(self.crescent, planet.seat + self.trace_phase) < 0.05
+                || whole(self.crescent, planet.seat.value + self.trace_phase) < 0.05
             {
                 continue;
             }
@@ -567,10 +766,9 @@ impl Orbit {
 
     pub fn bodies(&self) -> Vec<[f32; 12]> {
         let mut bodies = vec![[0.0; 12]; THROWS];
-        let (_, spread) = scale(self.len());
         let seats = self.seats.as_deref().unwrap_or_default();
         let lane = self.fit();
-        let [rx, ry, cy] = lane.curve(spread, self.crescent);
+        let [rx, ry, cy] = self.curve();
         bodies[SYSTEMS - 2][..4].copy_from_slice(&[
             self.len() as f32,
             rx as f32,
@@ -590,7 +788,7 @@ impl Orbit {
                 radius,
             } = planet.place;
             let y = y + f64::from(self.y);
-            let raw = planet.seat + self.trace_phase;
+            let raw = planet.seat.value + self.trace_phase;
             let edge = whole(self.crescent, raw);
             bodies[SYSTEMS + index][..3].copy_from_slice(&[
                 planet.range[0] as f32,

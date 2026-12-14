@@ -3,7 +3,7 @@ use crate::{
     orbit::{self, Seed},
     pack::Pack,
 };
-use bytemuck::cast_slice;
+use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use wgpu::{util::DeviceExt, *};
 
 pub use crate::raster::*;
@@ -14,6 +14,98 @@ use crate::{
 // A send lasts 45 ticks. A new click can arrive on every tick.
 const SENDS: usize = 45;
 const WAVE: u32 = 480;
+
+// Version 3. Each row starts on a WGSL 16-byte boundary.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct ViewportUniform {
+    backing: [f32; 2],
+    scale: f32,
+    elapsed: f32,
+    rect: [f32; 4],
+    uv_bounds: [f32; 4],
+    origin: [f32; 2],
+    theme: f32,
+    reduced_motion: u32,
+    dust_time: f32,
+    count: u32,
+    step: u32,
+    version: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct PresenceUniform {
+    style: [f32; 4],
+    mode: [f32; 4],
+    motion: [f32; 4],
+    spring: [f32; 4],
+    kick: [f32; 4],
+    carry: [f32; 4],
+    anchor: [f32; 2],
+    tether: [f32; 2],
+    rest_y: f32,
+    form_y: f32,
+    loop_scale: f32,
+    envelope: f32,
+    shift_y: f32,
+    held_y: f32,
+    voice_mode: f32,
+    active_count: u32,
+    carry_velocity: [f32; 2],
+    scene_mode: u32,
+    version: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct OrbitUniform {
+    center: [f32; 2],
+    radii: [f32; 2],
+    arc_start: f32,
+    arc_span: f32,
+    open: f32,
+    closing: f32,
+    fit_origin: [f32; 2],
+    sign: f32,
+    scale: f32,
+    peek: f32,
+    crescent: f32,
+    trace_phase: f32,
+    wave_age: f32,
+    hover_slot: i32,
+    family: f32,
+    planet_count: u32,
+    version: u32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct EffectSlot {
+    pub kind: u32,
+    pub progress: f32,
+    origin_xy: [f32; 2],
+    params: [f32; 4],
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct EffectsUniform {
+    pub slots: [EffectSlot; 4],
+}
+
+const _: () = {
+    assert!(size_of::<ViewportUniform>() == 80 && align_of::<ViewportUniform>() == 16);
+    assert!(size_of::<PresenceUniform>() == 160 && align_of::<PresenceUniform>() == 16);
+    assert!(size_of::<OrbitUniform>() == 80 && align_of::<OrbitUniform>() == 16);
+    assert!(size_of::<EffectSlot>() == 32 && align_of::<EffectSlot>() == 16);
+    assert!(size_of::<EffectsUniform>() == 128 && align_of::<EffectsUniform>() == 16);
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Effect {
+    ContainmentBreak = 1,
+}
 
 pub struct Engine {
     pub device: Device,
@@ -30,8 +122,16 @@ pub struct Engine {
     drift: f32,
     peak: f32,
     still: u32,
-    throws: Vec<(usize, u64)>,
-    uniforms: Buffer,
+    pub(crate) throws: Vec<(orbit::PlanetId, u64)>,
+    viewport: Buffer,
+    icon: Buffer,
+    orbit_uniform: Buffer,
+    effects: Buffer,
+    active_effects: [Option<(Effect, u64)>; 4],
+    next_effect: usize,
+    pub(crate) reduced_motion: bool,
+    pub(crate) scene_mode: u32,
+    pub(crate) tether: [f32; 2],
     bodies: Buffer,
     pub rows: Buffer,
     count: u32,
@@ -138,10 +238,11 @@ impl Engine {
             cast_slice(&initial),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let uniforms = storage(
-            &[0; FRAME_BYTES],
-            BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        );
+        let uniform = |bytes: &[u8]| storage(bytes, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let viewport = uniform(bytes_of(&ViewportUniform::zeroed()));
+        let icon = uniform(bytes_of(&PresenceUniform::zeroed()));
+        let orbit_uniform = uniform(bytes_of(&OrbitUniform::zeroed()));
+        let effects = uniform(bytes_of(&EffectsUniform::zeroed()));
         let bodies = storage(
             &[0; (orbit::THROWS + SENDS) * 48],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -160,7 +261,7 @@ impl Engine {
             label: Some("Rook"),
             source: ShaderSource::Wgsl(SHADER.into()),
         });
-        let raster = Raster::new(&device, &module, &uniforms, &rows, &braid);
+        let raster = Raster::new(&device, &module, &viewport, &icon, &effects, &rows, &braid);
         let fold = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("Orrery return"),
             layout: None,
@@ -173,7 +274,8 @@ impl Engine {
             &device,
             fold.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (13, icon.as_entire_binding()),
+                (14, orbit_uniform.as_entire_binding()),
                 (2, bodies.as_entire_binding()),
                 (3, rows.as_entire_binding()),
             ],
@@ -190,7 +292,9 @@ impl Engine {
             &device,
             compute.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (0, viewport.as_entire_binding()),
+                (13, icon.as_entire_binding()),
+                (14, orbit_uniform.as_entire_binding()),
                 (1, seeds.as_entire_binding()),
                 (2, bodies.as_entire_binding()),
                 (3, rows.as_entire_binding()),
@@ -210,7 +314,7 @@ impl Engine {
             &device,
             arrive.get_bind_group_layout(0),
             &[
-                (0, uniforms.as_entire_binding()),
+                (13, icon.as_entire_binding()),
                 (4, rows.as_entire_binding()),
                 (9, goals.as_entire_binding()),
                 (11, braid.as_entire_binding()),
@@ -254,7 +358,9 @@ impl Engine {
                 &device,
                 labels.get_bind_group_layout(0),
                 &[
-                    (0, uniforms.as_entire_binding()),
+                    (0, viewport.as_entire_binding()),
+                    (13, icon.as_entire_binding()),
+                    (14, orbit_uniform.as_entire_binding()),
                     (2, bodies.as_entire_binding()),
                     (
                         5,
@@ -280,7 +386,15 @@ impl Engine {
             peak: 0.,
             still: u32::MAX,
             throws: Vec::new(),
-            uniforms,
+            viewport,
+            icon,
+            orbit_uniform,
+            effects,
+            active_effects: [None; 4],
+            next_effect: 0,
+            reduced_motion: false,
+            scene_mode: 0,
+            tether: [0.; 2],
             bodies,
             rows,
             count,
@@ -302,24 +416,21 @@ impl Engine {
         }
     }
 
-    pub(crate) fn roster(&mut self, values: &[crate::json::Json]) -> Option<()> {
+    pub(crate) fn prepare_roster(&self, values: &[orbit::ThreadSpec]) -> orbit::Orbit {
+        self.time
+            .orbit
+            .roster(values, &self.planets, self.time.open() > 0.)
+    }
+
+    pub(crate) fn roster(&mut self, mut next: orbit::Orbit) {
         let old = &self.time.orbit;
-        let mut next = old.roster(values, &self.planets)?;
         let remap = |i: usize| next.index(old.id(i));
-        self.throws.retain_mut(|(i, _)| {
-            if let Some(n) = remap(*i) {
-                *i = n;
-                true
-            } else {
-                false
-            }
-        });
+        self.throws.retain(|(id, _)| next.index(id).is_some());
         self.time.hover = self.time.hover.and_then(remap);
         let grains = next.grains(&self.templates);
         self.count = grains.len() as u32;
         self.queue.write_buffer(&self.seeds, 0, cast_slice(&grains));
         self.time.orbit = next;
-        Some(())
     }
 
     pub(crate) fn pack(&mut self, pack: Pack) {
@@ -454,7 +565,8 @@ impl Engine {
                 .last()
                 .is_none_or(|&(_, tick)| tick != self.time.tick)
             {
-                self.throws.push((target, self.time.tick));
+                self.throws
+                    .push((self.time.orbit.id(target).clone(), self.time.tick));
             }
         }
     }
@@ -506,6 +618,34 @@ impl Engine {
         }
         let swirl = (self.drift / 900.).min(1.) * (1. - gather);
         [-shift[0], -shift[1], swirl, gather.max(0.)]
+    }
+
+    pub(crate) fn start_effect(&mut self, kind: Effect) {
+        self.active_effects[self.next_effect] = Some((kind, self.time.tick));
+        self.next_effect = (self.next_effect + 1) % self.active_effects.len();
+    }
+
+    pub(crate) fn effects_uniform(&self) -> EffectsUniform {
+        if self.presence.name == "render" {
+            return EffectsUniform::zeroed();
+        }
+        let slots = self.active_effects.map(|active| match active {
+            Some((kind, start)) if self.time.tick - start < 24 => EffectSlot {
+                kind: kind as u32,
+                progress: (self.time.tick - start) as f32 / 24.,
+                origin_xy: [
+                    0.,
+                    if self.presence.name == "loop" {
+                        self.rest_y
+                    } else {
+                        self.form_y
+                    },
+                ],
+                params: [112., 15., 1.15, 0.40],
+            },
+            _ => EffectSlot::zeroed(),
+        });
+        EffectsUniform { slots }
     }
 
     pub(crate) fn render(
@@ -580,7 +720,10 @@ impl Engine {
                 (wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 1.)
                     as u8 as f32,
             ]);
-            for &(target, tick) in &self.throws {
+            for (id, tick) in &self.throws {
+                let Some(target) = self.time.orbit.index(id) else {
+                    continue;
+                };
                 let age = (self.time.tick - tick) as f32 / 60.;
                 if age < 0.75 {
                     let mut send = [0.; 12];
@@ -611,66 +754,99 @@ impl Engine {
             );
         }
         let fit = self.time.orbit.fit();
-        let frame = [
-            [
-                width as f32,
-                height as f32,
-                scale,
-                ((elapsed + 6.) % (40. * std::f64::consts::PI)) as f32,
-            ],
-            p.style,
-            [
-                count as f32,
-                steps.min(1) as f32,
-                self.time.orbit.trace_phase(),
-                self.time.family as u8 as f32,
-            ],
-            [
-                center[0],
-                center[1],
-                if p.strands.is_empty() {
-                    voiced(p.name) as u8 as f32
-                } else if p.name == "helix" {
-                    2.
-                } else {
-                    3. + voiced(p.name) as u8 as f32
-                },
-                p.count as f32,
-            ],
-            [
-                elapsed as f32,
-                self.time.open(),
-                self.time.closing as u8 as f32,
-                self.time.envelope,
-            ],
-            p.mode,
-            p.motion,
-            p.spring,
-            p.kick,
-            [
-                wave_age.unwrap_or(-1.),
-                self.rest_y - self.last_rest_y,
-                p.held_y,
-                if !self.time.orbit.crescent {
-                    0.
-                } else if self.time.opened && self.time.orbit.crescent == self.time.want_crescent {
-                    1.
-                } else {
-                    2.
-                },
-            ],
-            [
-                self.rest_y,
-                self.loop_scale,
-                p.form_y,
-                self.time.orbit.y + fit.y as f32,
-            ],
-            [fit.x as f32, fit.sign as f32, fit.scale as f32, fit.peek as f32],
+        let viewport = ViewportUniform {
+            backing: [width as f32, height as f32],
+            scale,
+            elapsed: elapsed as f32,
+            rect: [0., 0., width as f32, height as f32],
+            uv_bounds: [0., 0., 1., 1.],
+            origin: center.map(|v| v / scale),
+            theme: p.light as u8 as f32,
+            reduced_motion: self.reduced_motion as u32,
+            dust_time: ((elapsed + 6.) % (40. * std::f64::consts::PI)) as f32,
+            count,
+            step: steps.min(1),
+            version: 3,
+        };
+        let icon = PresenceUniform {
+            style: p.style,
+            mode: p.mode,
+            motion: p.motion,
+            spring: p.spring,
+            kick: p.kick,
             carry,
-        ];
+            anchor: [
+                0.,
+                if p.name == "loop" {
+                    self.rest_y
+                } else {
+                    p.form_y
+                },
+            ],
+            tether: self.tether,
+            rest_y: self.rest_y,
+            form_y: p.form_y,
+            loop_scale: self.loop_scale,
+            envelope: self.time.envelope,
+            shift_y: self.rest_y - self.last_rest_y,
+            held_y: p.held_y,
+            voice_mode: if p.strands.is_empty() {
+                voiced(p.name) as u8 as f32
+            } else if p.name == "helix" {
+                2.
+            } else {
+                3. + voiced(p.name) as u8 as f32
+            },
+            active_count: p.count as u32,
+            carry_velocity: [-carry[0] / crate::DT, -carry[1] / crate::DT],
+            scene_mode: self.scene_mode,
+            version: 3,
+        };
+        let o = &self.time.orbit;
+        let [rx, ry, curve_y] = o.curve();
+        let orbit = OrbitUniform {
+            center: [fit.x as f32, o.y + (fit.y + curve_y) as f32],
+            radii: [rx as f32, ry as f32],
+            arc_start: if o.crescent {
+                -1.5
+            } else {
+                -std::f32::consts::PI
+            },
+            arc_span: if o.crescent {
+                3.
+            } else {
+                std::f32::consts::TAU
+            },
+            open: self.time.open(),
+            closing: self.time.closing as u8 as f32,
+            fit_origin: [fit.x as f32, o.y + fit.y as f32],
+            sign: fit.sign as f32,
+            scale: fit.scale as f32,
+            peek: fit.peek as f32,
+            crescent: if !o.crescent {
+                0.
+            } else if self.time.opened && self.time.want_crescent {
+                1.
+            } else {
+                2.
+            },
+            trace_phase: o.trace_phase(),
+            wave_age: wave_age.unwrap_or(-1.),
+            hover_slot: self.time.hover.map_or(-1, |i| i as i32),
+            family: self.time.family as u8 as f32,
+            planet_count: o.len() as u32,
+            version: 3,
+        };
         self.last_rest_y = self.rest_y;
         self.queue
-            .write_buffer(&self.uniforms, 0, cast_slice(&frame));
+            .write_buffer(&self.viewport, 0, bytes_of(&viewport));
+        self.queue.write_buffer(&self.icon, 0, bytes_of(&icon));
+        self.queue
+            .write_buffer(&self.orbit_uniform, 0, bytes_of(&orbit));
+        if out.is_some() {
+            self.queue
+                .write_buffer(&self.effects, 0, bytes_of(&self.effects_uniform()));
+        }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {

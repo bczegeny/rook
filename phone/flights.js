@@ -154,10 +154,18 @@ const RookFlights = (() => {
 
     const visible = () => fl.give * fl.out > 0.001;
     const native = () => typeof RookPresence !== "undefined" && RookPresence.stats.metalV2;
+    const v3 = () => RookPresence.stats.sceneV3;
     const metalBoxes = [];
     let roster = [], metalOpen = false, metalCrescent = false, metalHover = null, metalColors = null;
     let metalContext = null, snapshot = null, layoutFresh = false, rosterDirty = true;
     const returning = new Set();
+
+    function planetEvent(effect, id) {
+      if (v3()) return RookPresence.sendCommand({ cmd: "effect", effect, thread_id: id });
+      const index = roster.findIndex((p) => p.id === id);
+      const cmd = { launch: "bang", complete: "return", send: "throw" }[effect];
+      if (index >= 0) RookPresence.sendCommand({ cmd, index });
+    }
 
     // Keep a returning planet in Rust's roster until its last grains reach the loop.
     function metalRoster(now) {
@@ -166,16 +174,19 @@ const RookFlights = (() => {
       for (const b of bodies.values()) {
         if (planets.length === 16) break;
         const moons = b.moons.filter((m) => m.gone === null).slice(0, 6).map(() => 0.21);
-        planets.push({ id: b.id, seed: hashId(b.id), seat: b.seat, size: b.look.size, rhythm: b.look.rhythm,
-                       family: b.hue, moons, name_half: metalContext.measure(b.name) / 2 });
+        planets.push({ id: b.id, seed: hashId(b.id), size: b.look.size, rhythm: b.look.rhythm,
+                       family: b.hue, moons, name_half: metalContext.measure(b.name) / 2,
+                       ...(v3() ? { status: fl.known.get(b.id)?.state ?? "working" } : { seat: b.seat }) });
       }
       const fresh = planets.filter((p) => !roster.some((old) => old.id === p.id) || returning.has(p.id));
       for (const planet of roster) {
         if (bodies.has(planet.id)) continue;
-        if (returning.has(planet.id) && planets.length < 16) planets.push(planet);
+        if (returning.has(planet.id) && planets.length < 16) {
+          planets.push(v3() ? { ...planet, status: "landed" } : planet);
+        }
       }
       // Rust preserves events by ID. Remove an old return before the same thread wakes.
-      if (fresh.some((p) => returning.has(p.id))) {
+      if (!v3() && fresh.some((p) => returning.has(p.id))) {
         roster = roster.filter((p) => !returning.has(p.id) || !bodies.has(p.id));
         RookPresence.sendCommand({ cmd: "roster", planets: roster });
       }
@@ -184,18 +195,19 @@ const RookFlights = (() => {
         roster = planets;
         RookPresence.sendCommand({ cmd: "roster", planets });
       }
-      if (!fanAtLoop(now)) return;
+      if (v3() || !fanAtLoop(now)) return;
       for (const p of fresh) {
         const row = fl.fan.rows.find((r) => r.flight === p.id);
         if (row ? !row.launch : !fl.fan.born || fl.woken.includes(p.id)) continue;
         if (row) row.familiar = true;
         bodies.get(p.id).bangAt = now + METAL_BANG_DELAY;
-        RookPresence.sendCommand({ cmd: "bang", index: roster.indexOf(p) });
+        planetEvent("launch", p.id);
       }
     }
 
     function syncMetal(now, ctx = metalContext) {
       if (!native() || !ctx) return;
+      if (metalContext?.mode !== ctx.mode) RookPresence.sendCommand({ cmd: "mode", value: ctx.mode });
       metalContext = ctx;
       fl.drawable = ctx.drawable && fl.view !== "off" && (!ctx.peek || ctx.peek.open && RookPresence.stats.orbitFit);
       if (fl.fan && !ctx.thinking && fl.fan.leftAt === null) fl.fan.leftAt = now;
@@ -225,20 +237,26 @@ const RookFlights = (() => {
         metalColors = fl.planetColors;
         RookPresence.sendCommand({ cmd: "colors", value: metalColors ? "family" : "gold" });
       }
-      const index = open && !fan ? roster.findIndex((p) => p.id === fl.hovered) : -1;
-      const hit = index < 0 ? null : index;
+      const hovered = open && !fan && roster.some((p) => p.id === fl.hovered) ? fl.hovered : null;
+      const hit = v3() || !hovered ? hovered : roster.findIndex((p) => p.id === hovered);
       if (metalHover !== hit) {
         metalHover = hit;
-        RookPresence.sendCommand({ cmd: "hover", index: hit });
+        RookPresence.sendCommand(v3() ? { cmd: "hover", thread_id: hit } : { cmd: "hover", index: hit });
       }
-      if (fan && open && layoutFresh && snapshot?.open === 1 && !snapshot.closing) {
+      if (fan && open && (v3() || layoutFresh && snapshot?.open === 1 && !snapshot.closing)) {
         for (const row of fl.fan.rows) {
-          if (row.thrown || row.launch || !row.flight || now < fl.fan.t0 + row.begin || !bodies.has(row.flight)) continue;
-          const index = roster.findIndex((p) => p.id === row.flight);
-          if (index < 0) continue;
-          RookPresence.sendCommand({ cmd: "throw", index });
+          if (row.thrown || !row.flight || !bodies.has(row.flight) || !roster.some((p) => p.id === row.flight)) continue;
+          if (row.launch) {
+            const body = bodies.get(row.flight);
+            if (!v3() || body.bangAt !== null || row.outcome === "not-landed") continue;
+            body.bangAt = now + METAL_BANG_DELAY;
+            planetEvent("launch", row.flight);
+          } else {
+            if (now < fl.fan.t0 + row.begin) continue;
+            planetEvent("send", row.flight);
+          }
           row.familiar = row.thrown = true;
-          break;  // Rust accepts one throw per tick.
+          if (!v3()) break;  // Older engines accept one throw per tick.
         }
       }
     }
@@ -458,10 +476,9 @@ const RookFlights = (() => {
 
     function finish(b, now) {
       if (fl.hovered === b.id) fl.hovered = null;
-      if (native() && metalOpen) {
-        const index = roster.findIndex((p) => p.id === b.id);
-        if (index >= 0) {
-          RookPresence.sendCommand({ cmd: "return", index });
+      if (native() && (metalOpen || v3() && snapshot?.open > 0)) {
+        if (roster.some((p) => p.id === b.id)) {
+          planetEvent("complete", b.id);
           returning.add(b.id);
         }
       }

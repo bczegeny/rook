@@ -5402,7 +5402,8 @@ class FlightsState:
             return b
         b = self._add(f, now)
         b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
-        if self.flock.shocked(now) and f["id"] not in scene.woken:  # A launch just burst the loop for it: a big bang.
+        if (not (scene.engine and scene.engine.supports("scene_snapshot_v3"))
+                and self.flock.shocked(now) and f["id"] not in scene.woken):
             self.flock.bang(f["id"], at)
         return b
 
@@ -5424,13 +5425,19 @@ class FlightsState:
         """On the stage, a send to a planet in flight draws no strand and no name: as its strand would leave, the loop
         throws a comet into that planet, and the planet glows as it lands (Familiars.throw)."""
         ds = scene.dispatch if self._fan_at_loop(scene, now) else None
+        v3 = scene.engine and scene.engine.supports("scene_snapshot_v3")
         for row in ds.rows if ds is not None and self.visible() else ():
+            if v3 and row.get("launch") and row.get("flight") and not row["more"]:
+                # A launch result can name its thread after the first roster that contains it.
+                body = self.flock.bodies.get(row["flight"])
+                if body and body.bang_at is None and row.get("outcome") != "not-landed":
+                    self.flock.bang(body.tid, now)
             if (row.get("thrown") or row.get("launch") or row["more"] or not row.get("flight")
                     or now > ds.t0 + row["begin"] and not row.get("held")):
                 continue  # Thrown already, a new planet's, folded, or its strand has left for its name. A held wake
                 # has no strand: its beam waits for its planet, however late it comes.
             b = self.flock.bodies.get(row["flight"])
-            if b is None or b.last is None or b.finish_at is not None or (
+            if b is None or (not v3 and b.last is None) or b.finish_at is not None or (
                     b.bang_at is not None and now < b.bang_at + familiars.BANG):
                 continue  # Not a planet in flight: the strand keeps its name.
             row["familiar"] = row["thrown"] = True
@@ -10807,7 +10814,7 @@ class _DustGL:
 
     # ---- the main window's grains ----
     @staticmethod
-    def _spring_seed(scene, now, padded=False):
+    def _spring_seed(scene, now):
         """The grains the main window draws (scene.idx) onto the chip, where their springs left them in Python: their
         state, and their rows for drawing. Times count from an epoch near now, for the chip's single precision."""
         tau, state, rows, sparks = 2 * math.pi, [], [], False
@@ -10821,8 +10828,6 @@ class _DustGL:
             zi = scene.z[i] if i < n_z else 0.0
             rows += (scene.x[i], scene.y[i], scene.depth[i] * (1.0 if i % rest_every == 0 else scene.extra), zi,
                      scene.vx[i], scene.vy[i], 0.0, scene.base[i], scene.size[i], scene.tone[i], scene.blue_rank[i])
-            if padded:
-                rows.append(0.0)
             if scene.base[i] > 0.85:
                 sparks = True
         return state, rows, sparks
@@ -11831,7 +11836,7 @@ class _DustGL:
 class _ParticleEngine:
     """One GTK thread owns the v2 handle and its two reusable output buffers."""
 
-    OPTIONAL = {"orbit_fit": "orbit_fit_v2", "carry": "carry", "origin": "origin"}
+    OPTIONAL = {"orbit_fit": "orbit_fit_v2", "carry": "carry", "origin": "origin", "shimmer": "shimmer"}
 
     def __init__(self, lib):
         self.lib = lib
@@ -11849,10 +11854,19 @@ class _ParticleEngine:
         lib.rook_engine_layout.restype = ctypes.c_bool
         lib.rook_engine_hit_test.argtypes = [ptr, f, f]
         lib.rook_engine_hit_test.restype = ctypes.c_int32
+        self.hit_thread = getattr(lib, "rook_engine_hit_test_thread", None)
+        if self.hit_thread:
+            self.hit_thread.argtypes = [ptr, f, f, ptr, size]
+            self.hit_thread.restype = size
+            self.hit_buf = ctypes.create_string_buffer(800)
         self.pixels = self.last = self.pack = self.roster_key = None
         self.layout_buf, self.length = ctypes.create_string_buffer(4096), size()
         self.layout, self.sent, self.events, self.ids = {}, {}, set(), []
         self.unsupported = set()
+        self.snapshot = {"voice": {}, "orrery": {}, "offset_y": 0.0}
+        self.pending = []
+        self.revision = self.event_id = 0
+        self.dirty = False
         self.level_at = -math.inf
         self.layout_bytes = None
         self.origin, self.update_input = (0, 0), False
@@ -11865,6 +11879,9 @@ class _ParticleEngine:
             self.handle = None
 
     def hit(self, x, y):
+        if self.hit_thread and self.supports("scene_snapshot_v3"):
+            n = self.hit_thread(self.handle, x, y, self.hit_buf, len(self.hit_buf))
+            return self.hit_buf[:n].decode() if 0 < n <= len(self.hit_buf) else None
         i = self.lib.rook_engine_hit_test(self.handle, x, y)
         return self.ids[i] if 0 <= i < len(self.ids) else None
 
@@ -11872,6 +11889,58 @@ class _ParticleEngine:
         return capability not in self.unsupported and capability in self.layout.get("capabilities", ())
 
     def command(self, cmd, **args):
+        if cmd == "shimmer":
+            if not self.supports("shimmer"):
+                return False
+            args.setdefault("kind", "containment_break")
+        if not self.supports("scene_snapshot_v3") or cmd == "manifest":
+            return self._send(cmd, **args)
+        # Collect all state changes before the draw. Effects follow the revision that names their targets.
+        if cmd in ("throw", "bang", "return", "shimmer"):
+            self.event_id += 1
+            effect = {"throw": "send", "bang": "launch", "return": "complete", "shimmer": "shimmer"}[cmd]
+            self.pending.append(dict(event_id=self.event_id, effect=effect, **args))
+            return True
+        if cmd in ("state", "activity", "form", "frame"):
+            self.snapshot["voice"] = {"frame": args} if cmd == "frame" else args.copy()
+        elif cmd in ("mic_rms", "speech_level"):
+            self.snapshot["voice"]["rms" if cmd == "mic_rms" else "level"] = args["value"]
+        elif cmd == "roster":
+            self.snapshot["threads"] = args["planets"]
+        elif cmd == "orrery":
+            self.snapshot["orrery"].update(want_open=args["open"], crescent=args["crescent"])
+        elif cmd == "hover":
+            self.snapshot["orrery"]["hovered_thread_id"] = args["thread_id"]
+        elif cmd in ("orbit_fit", "carry"):
+            self.snapshot[cmd] = args
+        else:
+            self.snapshot[cmd] = args["value"]
+        self.dirty = True
+        return True
+
+    def _flush(self, scene, width, height, centre, scale, x, y):
+        mode = ("peek" if scene.orbit_fit else "companion" if scene.flights_staged else
+                "panel" if scene.rail_half and scene.game_origin is None else "overlay")
+        origin = {"x": centre[0] - x / scale, "y": centre[1] - y / scale}
+        bounds = dict(width=width / scale, height=height / scale, anchor=dict(x=centre[0], y=centre[1]))
+        carry = self.snapshot.pop("carry", None)
+        if carry:
+            bounds.update(carry=carry, drag={"state": "free"})
+        if self.dirty or mode != self.snapshot.get("mode") or bounds != self.snapshot.get("bounds") or (
+                origin != self.snapshot.get("origin")):
+            self.revision += 1
+            settings = Gtk.Settings.get_default()
+            self.snapshot.update(mode=mode, bounds=bounds, origin=origin,
+                                 reduced_motion=bool(settings and not settings.get_property("gtk-enable-animations")))
+            self._send("snapshot", revision=self.revision, **self.snapshot)
+            self.snapshot["voice"].pop("level", None)
+            self.snapshot["voice"].pop("rms", None)
+            self.dirty = False
+        for event in self.pending:
+            self._send("effect", **event)
+        self.pending.clear()
+
+    def _send(self, cmd, **args):
         capability = self.OPTIONAL.get(cmd, cmd if args.get("optional") else None)
         if capability and not self.supports(capability):
             return False
@@ -11879,7 +11948,7 @@ class _ParticleEngine:
         if not self.lib.rook_engine_command(self.handle, data, len(data)):
             if capability:
                 self.unsupported.add(capability)
-            if capability or cmd in ("throw", "comet"):
+            if capability or cmd in ("throw", "comet", "effect"):
                 print(f"Rook ignored a rejected optional command {cmd!r}", file=sys.stderr)
                 return False
             raise RuntimeError(f"Rust rejected {cmd}")
@@ -11929,6 +11998,7 @@ class _ParticleEngine:
                 self.command("mic_rms" if state == "listening" else "speech_level", value=scene.said)
 
     def flights(self, scene):
+        v3 = self.supports("scene_snapshot_v3")
         fl = scene.flights
         flock = fl.flock if fl else None
         ids = flock.order[:16] if flock else []
@@ -11938,17 +12008,22 @@ class _ParticleEngine:
             for i, tid in enumerate(ids):
                 b = flock.bodies[tid]
                 b.name_half = fl.width(_cased(b.name, "name"), flock.stage.name_scale * familiars.NAME_SIZE) / 2
-                planets.append(dict(id=tid if len(tid.encode()) <= 256 else i, size=b.spec.size, rhythm=b.rhythm,
+                planets.append(dict(id=tid if v3 or len(tid.encode()) <= 256 else i, size=b.spec.size, rhythm=b.rhythm,
                                     lap=b.spec.lap, family=familiars.HUES.get(b.family, 0), seed=b.seed,
                                     moons=[y.spec.size for y in b.young if y.gone is None][:6], name_half=b.name_half))
+                if v3:
+                    planets[-1]["status"] = fl.known.get(tid, {}).get("state", "landed")
             self.change("roster", planets=planets)
             self.roster_key, self.ids = key, ids
         opened = bool(fl and fl.native_open and (not scene.orbit_fit or self.supports("orbit_fit_v2")))
         crescent = bool(fl and fl.flock and fl.flock.stage.base is familiars.CRESCENT)
         self.change("orrery", open=opened, crescent=crescent)
         self.change("colors", value="family" if familiars.PLANET_HUES else "gold")
-        hover = flock.hovered if opened and self.layout.get("open") == 1 else None
-        self.change("hover", index=ids.index(hover) if hover in ids else None)
+        hover = flock.hovered if opened and (v3 or self.layout.get("open") == 1) else None
+        if v3:
+            self.change("hover", thread_id=hover if hover in ids else None)
+        else:
+            self.change("hover", index=ids.index(hover) if hover in ids else None)
         due = set()
         if flock:
             for tid in ids:
@@ -11958,14 +12033,19 @@ class _ParticleEngine:
                 elif b.bang_at is not None:
                     due.add(("bang", tid, b.bang_at))
             due.update(("throw", tid, at) for tid, at in flock.throws if tid in ids and at <= scene.last)
-        for cmd, tid, at in due - self.events:
-            if cmd == "throw" and self.layout.get("open") != 1:
+        for cmd, tid, at in sorted(due - self.events, key=lambda e: (e[2], e[1], e[0])):
+            if not v3 and cmd == "throw" and self.layout.get("open") != 1:
                 due.remove((cmd, tid, at))  # Rust only accepts a throw once the orbit has fully opened.
                 continue
             if cmd == "bang" and not opened:
+                if v3:
+                    due.remove((cmd, tid, at))
                 continue
-            self.command(cmd, index=ids.index(tid))
-            if cmd == "bang":
+            if v3:
+                self.command(cmd, thread_id=tid)
+            else:
+                self.command(cmd, index=ids.index(tid))
+            if not v3 and cmd == "bang":
                 self.sent.pop("selection", None)  # A birth selects genesis in Rust.
         self.events = due
 
@@ -11998,6 +12078,8 @@ class _ParticleEngine:
             self.handle = self.lib.rook_engine_new(None, 0)
             if not self.handle:
                 raise RuntimeError("could not start the Rust particle engine")
+            if self.lib.rook_engine_layout(self.handle, self.layout_buf, len(self.layout_buf), ctypes.byref(self.length)):
+                self.layout = json.loads(self.layout_buf[:self.length.value])
         prev_selection = self.sent.get("selection")
         self.select(scene)
         selection_changed = self.sent.get("selection") != prev_selection
@@ -12029,6 +12111,8 @@ class _ParticleEngine:
             self.carry = max(0.0, self.carry - dt)
         x, y, visible, height = self._crop(scene, width, height, centre, scale, at_rest)
         self.origin = x, y
+        if self.supports("scene_snapshot_v3"):
+            self._flush(scene, width, height, centre, scale, x, y)
         # Pad only the readback when the window itself is narrower than an aligned crop.
         width = (visible + 63) // 64 * 64
         size = width * height * 4
@@ -12070,8 +12154,6 @@ class _NativeDust(_DustGL):
         path = folder / "librook_particles_v2.so"
         if override and os.path.isabs(override):
             path = folder / override
-        elif not path.is_file():
-            path = folder / "librook_particles_v1.so"
         if (PARTICLE_VARIANT != "C" or os.environ.get("ROOK_PARTICLES") == "gl"
                 or not path.is_file() or (folder / "use-gl").exists() or path.with_name("use-gl").exists()):
             return _DustGL(display, context)
@@ -12084,13 +12166,7 @@ class _NativeDust(_DustGL):
     def __init__(self, display, path, context=None):
         super().__init__(display, context)
         lib = ctypes.CDLL(os.fspath(path))
-        self.engine = _ParticleEngine(lib) if hasattr(lib, "rook_engine_new") else None
-        self.frame = None
-        if self.engine is None:
-            self.frame = lib.rook_frame_v1
-            self.frame.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
-            self.frame.restype = ctypes.c_bool
-        self.native_rows = self.art_key = None
+        self.engine = _ParticleEngine(lib)
         self.sample_mode = None
 
     def sample(self, clock, mode):
@@ -12121,125 +12197,11 @@ class _NativeDust(_DustGL):
                   f"presented {rate(self.presented)} ({len(self.presented)}/180 timestamps)",
                   file=sys.stderr, flush=True)
 
-    def _publish(self, scene, release=False):
-        # The first two position and velocity components live in separate vec4s in WGSL.
-        rows, idx = self.native_rows, self.spring_idx
-        n = min(len(scene.x), len(idx))
-        for dest, column in ((scene.x, 0), (scene.y, 1), (scene.vx, 4), (scene.vy, 5)):
-            dest[:n] = rows[column:n * 12:12].tolist()
-        if release:
-            scene.depth[:n] = rows[2:n * 12:12].tolist()
-            self.springs_owned = False
-            self.native_rows = self.spring_scene = None
-
-    def _native_frame(self, scene, width=0, height=0, centre=(0, 0), scale=1.0):
-        # 40 floats (see live.rs and motion.wgsl), followed by optional seeds, steps and live layers.
-        reset = not self.springs_owned or self.spring_scene is not scene or self.native_rows is None
-        idx = scene.idx if reset else self.spring_idx
-        n = len(idx)
-        if not n or idx[0] != 0 or idx[-1] != n - 1:
-            raise ValueError("a sparse swarm needs the GL path")
-        packet = []
-
-        def floats(values):
-            packet.append(struct.pack(f"{len(values)}f", *values))
-
-        if reset:
-            self.spring_epoch = scene.spring_steps[0][0] if scene.spring_steps else scene.last
-            state, rows, _ = self._spring_seed(scene, self.spring_epoch, padded=True)
-            floats(state)
-            floats(rows)
-        epoch = self.spring_epoch
-        for (now, dt, steps, pace, cohesion, jitter, extra, kicks, targets, old, start, dscale, unloose,
-             push, glow_tau, fly) in scene.spring_steps:
-            floats((now - epoch, dt, steps, pace, cohesion, jitter, extra, len(kicks), start - epoch,
-                    dscale, bool(old), unloose, *push, glow_tau, fly, n, _rest_every(), SWITCH_SCATTER / 0.49, 0))
-            floats(targets)
-            if old:
-                floats(old)
-            if kicks:
-                floats([v for i, x, y, until in kicks for v in (i, x, y, until - epoch)])
-        light = PALETTE["operator"] != cairo.OPERATOR_ADD
-        cx, cy = centre
-        layers = scene.dispatch_gl_rows(scene.last) if width else ()
-        strands = devs_pack.eval_helix_strands(scene, scene.last) if width else ()
-        if layers:
-            floats(layers)
-        if strands:
-            floats([v for strand in strands for point in strand for v in point] + [1.0])
-        diagram = scene.filament_frame(scene.last) if width and scene.render is not None else None
-        lines = ()
-        tw = th = 0
-        if diagram:
-            con, t, dy = diagram
-            art = None
-            if self.art_key is None or self.art_key[0] is not con.elements or self.art_key[1] != scale:
-                art, tw, th = filament.art(con.elements, con.plan["size"], scale)
-                self.art_key = con.elements, scale, tw, th
-            _, _, tw, th = self.art_key
-            hot = filament.LIGHT[filament.HOT] if light else filament.HOT
-            lines = (width, height, 0, 0, round(cx * scale) - tw // 2, round((cy + dy) * scale) - th // 2,
-                     tw, th, *hot, 1, *con.lines(t, scene.last, light))
-            floats(lines)
-            if art:
-                packet.append(art)
-        else:
-            self.art_key = None
-        header = struct.pack("40f", width, height, scale, scene.last % _TIME_WRAP,
-                             scene.intensity, scene.share, PALETTE["size"], scene.size_k,
-                             n + len(layers) // 11, 0, 0, 0, cx * scale, cy * scale, 0, n,
-                             0, 0, 0, 0, light, 0, 0, scene.err, reset, len(scene.spring_steps),
-                             bool(strands), len(lines), tw, th, *([0] * 10))
-        data = b"".join([header, *packet])
-        stride = (width * 4 + 255) & ~255
-        pixels = stride * height
-        size = pixels + n * 48
-        if getattr(self, "_output_size", None) != size:
-            self._output = ctypes.create_string_buffer(size)
-            self._output_size = size
-        if not self.frame(data, len(data), self._output, size):
-            raise RuntimeError("the GPU rejected a native frame")
-        self.native_rows = array("f", self._output[pixels:])
-        self.springs_owned, self.spring_scene, self.spring_idx = True, scene, idx
-        scene.spring_steps.clear()
-        if scene.grains_read:
-            self._publish(scene)
-        if width:
-            return Gdk.MemoryTexture.new(width, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
-                                         GLib.Bytes.new(self._output[:pixels]), stride)
-
     def _fallback(self, scene, error):
         print(f"Rust particle frame failed, using GL: {error}", file=sys.stderr, flush=True)
         if self.engine:
             self.engine.close()
             self.engine = scene.engine = None
-        self.frame = None
-        if self.native_rows is not None and self.spring_scene is scene:
-            self._publish(scene, release=True)
-
-    def read_springs(self, scene):
-        if self.native_rows is not None and self.spring_scene is scene:
-            if scene.spring_steps:
-                try:
-                    self._native_frame(scene)
-                except Exception as error:
-                    self._fallback(scene, error)
-                    if scene.spring_steps:
-                        super().catch_up(scene)
-                        super().read_springs(scene)
-                    return
-            self._publish(scene, release=True)
-        else:
-            super().read_springs(scene)
-
-    def catch_up(self, scene):
-        if self.native_rows is not None and self.springs_owned and self.spring_scene is scene:
-            try:
-                self._native_frame(scene)
-                return
-            except Exception as error:
-                self._fallback(scene, error)
-        super().catch_up(scene)
 
     def draw_main(self, scene, w, h, centre, scale, under, window=False):
         if self.engine and scene.engine is self.engine:
@@ -12254,15 +12216,6 @@ class _NativeDust(_DustGL):
             if scene.flights:
                 scene._step_flights(scene.last)
             scene._step_particles(scene.last, 1 / 60)
-        if self.frame and scene.pack_name == pack_player.DEFAULT_PACK and under is None and not window:
-            if self.springs_owned and self.native_rows is None:
-                super().read_springs(scene)
-            try:
-                return self._native_frame(scene, math.ceil(w * scale), math.ceil(h * scale), centre, scale)
-            except Exception as error:
-                self._fallback(scene, error)
-        elif self.native_rows is not None and self.spring_scene is scene:
-            self.read_springs(scene)
         return super().draw_main(scene, w, h, centre, scale, under, window)
 
 
@@ -13333,7 +13286,10 @@ class Overlay(Gtk.Application):
             self._peek_card = Gtk.ScrolledWindow(child=self.card, propagate_natural_height=True,
                                                  halign=Gtk.Align.START, valign=Gtk.Align.START)
             self._peek_card.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-            self._peek_guide = Gtk.DrawingArea(halign=Gtk.Align.START, valign=Gtk.Align.START, can_target=False)
+            self._peek_guide = Gtk.DrawingArea(halign=Gtk.Align.START, valign=Gtk.Align.START)
+            click = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY)
+            click.connect("released", lambda *_: self.scene.dismiss_guide())
+            self._peek_guide.add_controller(click)
             self._peek_guide.set_draw_func(lambda _a, cr, w, _h: self.scene.draw_guide(
                 cr, w / 2, 4, None, max(self._caption_dim(), self.scene.caption_hint_mix)))
             for widget in (self.upper, self.lower, self._peek_guide, self._peek_card):
@@ -15339,7 +15295,7 @@ class Overlay(Gtk.Application):
             return False
         if scene.engine and scene.engine.update_input:
             self._update_input_region()
-        if isinstance(self._dust_gl, _NativeDust) and (scene.engine or self._dust_gl.native_rows is not None):
+        if isinstance(self._dust_gl, _NativeDust) and scene.engine:
             self._dust_gl.sample(self.area.get_frame_clock(), "Panel" if self._rail_pinned() else "Overlay")
         x, y = scene.engine.origin if scene.engine else (0, 0)
         snap.append_texture(texture, Graphene.Rect().init(x / scale, y / scale, texture.get_width() / scale,
@@ -17048,7 +17004,7 @@ class Overlay(Gtk.Application):
         if stage is not None:
             guide_rect = getattr(stage, "guide_rect", None)
             rect = guide_rect(scene) if guide_rect else None
-        elif scene.guide_shown[2]:
+        elif not getattr(self, "_peek", None) and scene.guide_shown[2]:
             cx = self._canvas_cx(self.area.get_width() or self._win_width)
             top = scene.lift + ORB / 2 + scene.rest_y_offset() + GUIDE_REST_DY
             rect = scene.guide_rect(cx, top)
@@ -17057,7 +17013,8 @@ class Overlay(Gtk.Application):
         return bool(rect and rect[0] <= x <= rect[0] + rect[2] and rect[1] <= y <= rect[1] + rect[3])
 
     def _caption_clicked(self, *args):
-        if len(args) >= 4 and self.scene.guide and self.scene.guide_shown and not self.scene.guide_shown[2]:
+        if (not getattr(self, "_peek", None) and len(args) >= 4 and self.scene.guide and self.scene.guide_shown
+                and not self.scene.guide_shown[2]):
             x, y = args[2], args[3]
             widget = args[0].get_widget() if hasattr(args[0], "get_widget") else None
             docked = widget is getattr(self, "rail_speech", None) or self._rail_pinned()
@@ -17941,6 +17898,7 @@ class Overlay(Gtk.Application):
         The whole window moves with a drag, so its home spot is free while Rook is away. The
         answer panel is a window of its own."""
         scene, rects = self.scene, []
+        parked = getattr(self, "_peek", None)
 
         def origin(widget):
             ok, bounds = widget.compute_bounds(self.win)
@@ -17976,15 +17934,17 @@ class Overlay(Gtk.Application):
                 for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
                     # Each body the pointer may rest on, only while the flights' view is open.
                     rects.append((x + cx_a + bx_, y + scene.rest_pad + by_, bw_, bh_))
-            if scene.guide_shown and scene.guide_shown[2] and (
+            if not parked and scene.guide_shown and scene.guide_shown[2] and (
                     guide_box := scene.guide_rect(x + cx_a, y + scene.lift + ORB / 2 + scene.rest_y_offset() + GUIDE_REST_DY)):
                 rects.append(guide_box)
-        if self.card.get_visible() and (card := origin(self._peek_card if getattr(self, "_peek", None) else self.card)):
+        if self.card.get_visible() and (card := origin(self._peek_card if parked else self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
         caption_hit = bool(scene.captions and scene.caption_box and self.details.strip() and self.answer
                            and not self.answer_open)
-        guide_hit = bool(scene.guide_shown and not scene.guide_shown[2])
+        if parked and scene.guide and self._peek_guide.get_visible() and (guide := origin(self._peek_guide)):
+            rects.append(guide)
+        guide_hit = bool(not parked and scene.guide_shown and not scene.guide_shown[2])
         if (stage is None and not self._rail_pinned() and not self._viewer_drawing()
                 and (caption_hit or guide_hit) and (captions := origin(self.caption_area))):
             if caption_hit:

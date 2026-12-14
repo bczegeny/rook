@@ -1,17 +1,6 @@
-struct Frame {
-    view: vec4f, style: vec4f, scene: vec4f, origin: vec4f,
-    // Elapsed seconds, open fraction, spiral flag and voice envelope.
-    clock: vec4f, mode: vec4f, motion: vec4f, spring: vec4f, kick: vec4f,
-    wave_age: f32, shift_y: f32, held_y: f32, crescent: f32,
-    rest_y: f32, loop_scale: f32, form_y: f32, orbit_y: f32,
-    orbit_fit: vec4f, // Horizontal offset, vertical sign, scale and Peek weight.
-    // The grains' shift as the host window moves, their swirl, and their gather back into the form.
-    carry: vec4f,
-}
 struct Particle { a0: vec4f, a1: vec4f, a2: vec4f }
 struct Seed { id: vec4f, geometry: vec4f, color: vec4f, axis: vec4f }
 struct Body { place: vec4f, motion: vec4f, label: vec4f }
-@group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> seeds: array<Seed>;
 @group(0) @binding(2) var<storage, read> bodies: array<Body>;
 @group(0) @binding(3) var<storage, read_write> rows: array<Particle>;
@@ -30,16 +19,16 @@ fn rotate(p: vec2f, a: f32) -> vec2f {
 @group(0) @binding(9) var<storage,read> goals: array<vec4f>;
 
 fn loop_point(a: f32) -> vec2f {
-    return vec2f(60.0*frame.loop_scale*sin(a), frame.rest_y+52.0*frame.loop_scale*sin(a)*cos(a));
+    return vec2f(60.0*icon.loop_scale*sin(a), icon.rest_y+52.0*icon.loop_scale*sin(a)*cos(a));
 }
 
 // The window moved, so the grain keeps some of its place on screen. A few heavy grains keep most of it and trail
 // furthest. The shift eases off as a grain nears 70 px from its goal, and stops at the edge of the drawn area.
 fn carried(hash: u32, xy: vec2f, goal: vec2f) -> vec2f {
-    let lo = -frame.origin.xy / frame.view.z + 10.0;
-    let hi = (frame.view.xy - frame.origin.xy) / frame.view.z - 10.0;
+    let lo = -viewport.origin + 10.0;
+    let hi = viewport.rect.zw / viewport.scale - viewport.origin - 10.0;
     let u = f32(hash >> 24u) / 255.0;
-    var s = frame.carry.xy * (0.1 + 0.5 * u * u);
+    var s = icon.carry.xy * (0.1 + 0.5 * u * u);
     let off = xy - goal;
     if dot(s, off) > 0.0 { s *= saturate((70.0 - length(off)) / 35.0); }
     return xy + clamp(s, min(vec2f(0.0), lo - xy), max(vec2f(0.0), hi - xy));
@@ -54,15 +43,15 @@ fn spring(i: u32, s: Seed) -> Particle {
     var loose = prev.a2.w;
     let hash = i * 2654435761u;
     let period = 2.0 + 2.0 * f32((hash >> 8u) & 255u) / 255.0;
-    let now = frame.clock.x + 6.0;
-    let age = frame.motion.x;
-    let pace = frame.motion.w;
-    let since = age - s.color.z*frame.motion.y;
+    let now = viewport.elapsed + 6.0;
+    let age = icon.motion.x;
+    let pace = icon.motion.w;
+    let since = age - s.color.z*icon.motion.y;
     let a = s.id.x + now * TAU / 10.5;
     let loop_goal = vec4f(loop_point(a)+vec2f(0,s.id.y),0.775+0.225*cos(a),0);
     var goal = loop_goal;
-    if frame.mode.y > 0.0 { goal = goals[i]; goal.y += frame.form_y; }
-    if i<640u && frame.mode.y>0.0 {
+    if icon.mode.y > 0.0 { goal = goals[i]; goal.y += icon.form_y; }
+    if i<640u && icon.mode.y>0.0 {
         let gate = goals[32768u+i/4u][i%4u];
         if gate>0.0 {
             let dist = abs(xy-goal.xy);
@@ -72,41 +61,41 @@ fn spring(i: u32, s: Seed) -> Particle {
     if i >= 640u && age == 0.0 {
         xy = vec2f(0); velocity = vec2f(0); glow = 0.0; z = 0.0;
     }
-    if i < 640u && frame.mode.z > 0.0 && since < frame.motion.z {
+    if i < 640u && icon.mode.z > 0.0 && since < icon.motion.z {
         var old = loop_goal;
-        if frame.mode.z == 2.0 { old = goals[16384u+i]; old.y += frame.held_y; }
-        let u = max(0.0,since)/max(frame.motion.z,0.00001);
+        if icon.mode.z == 2.0 { old = goals[16384u+i]; old.y += icon.held_y; }
+        let u = max(0.0,since)/max(icon.motion.z,0.00001);
         let e = 1.0-pow(1.0-u,3.0);
         let scatter = select(0.0,9.0/0.49*s.color.w*s.color.w*sin(0.5*TAU*e),goal.w<1.5);
         goal = mix(old,goal,e)+vec4f(rotate(vec2f(scatter,0),f32(i)*2.39996),0,0);
     }
-    if frame.carry.x != 0.0 || frame.carry.y != 0.0 { xy = carried(hash, xy, goal.xy); }
+    if icon.carry.x != 0.0 || icon.carry.y != 0.0 { xy = carried(hash, xy, goal.xy); }
     let fleck = 0.8 + 0.35 * sin(TAU * now / period + f32((hash >> 16u) & 1023u));
     let dim = select(0.3,fleck,hash%100u<14u);
-    var gain = mix(1.0,dim,smoothstep(0.0,1.0,frame.spring.z));
-    if frame.spring.w>0.0 {
+    var gain = mix(1.0,dim,smoothstep(0.0,1.0,icon.spring.z));
+    if icon.spring.w>0.0 {
         let d = (fract((a-now*TAU/4.0)/TAU+0.5)-0.5)*TAU/0.4;
-        gain = mix(gain,1.0+1.4*exp(-d*d),smoothstep(0.0,1.0,frame.spring.w));
+        gain = mix(gain,1.0+1.4*exp(-d*d),smoothstep(0.0,1.0,icon.spring.w));
     }
-    let delta = select(1.0/6.0,100.0,frame.origin.z>0.0 && frame.origin.z!=3.0 && age>0.6);
+    let delta = select(1.0/6.0,100.0,icon.voice_mode>0.0 && icon.voice_mode!=3.0 && age>0.6);
     if i % max(1u,u32(look.tone.w)) != 0u { gain *= bodies[ORBIT].motion.x; }
     glow = clamp(goal.z*gain,glow-delta,glow+delta);
     z += (goal.w-z)*(1.0-exp(-1.0/8.4));
     if age==0.0 { loose=0.0; }
-    if f32(i)==frame.kick.x {
-        velocity+=frame.kick.yz;
-        loose=now+frame.kick.w;
+    if f32(i)==icon.kick.x {
+        velocity+=icon.kick.yz;
+        loose=now+icon.kick.w;
     }
-    let w = s.id.z*1.08*frame.spring.x*pace;
+    let w = s.id.z*1.08*icon.spring.x*pace;
     // Gather stiffens the spring and damps it fully, so the form settles fast and without overshoot.
-    let gather = frame.carry.w;
+    let gather = icon.carry.w;
     let k = w*w*select(1.0,0.03,loose>now)*(1.0+3.0*gather);
     let d = goal.xy-xy;
     let phase = now*s.id.w+s.geometry.x;
-    let jitter = frame.spring.y*vec2f(sin(phase),cos(2.0*phase));
+    let jitter = icon.spring.y*vec2f(sin(phase),cos(2.0*phase));
     let bend = select(0.0,s.color.w*k*0.5*(1.0-since*2.0*pace),since>0.0 && since<0.5/pace);
     // Swirl turns each grain about its goal, some one way and some the other.
-    let curl = 0.7*frame.carry.z*s.color.w*k*vec2f(-d.y,d.x);
+    let curl = 0.7*icon.carry.z*s.color.w*k*vec2f(-d.y,d.x);
     velocity += (k*d-mix(1.18*w,2.0*sqrt(k),gather)*velocity+bend*vec2f(-d.y,d.x)+jitter+curl)/60.0;
     xy += velocity/60.0;
     return Particle(vec4f(xy,glow,z),vec4f(velocity,0,s.geometry.z),vec4f(s.geometry.w,s.color.xy,loose));
@@ -126,52 +115,52 @@ fn arc_u(theta: f32) -> f32 {
 }
 
 fn orbit_center() -> vec2f {
-    return vec2f(frame.orbit_fit.x, frame.orbit_y + bodies[ORBIT].motion.w);
+    return lane.center;
 }
 
 fn orbit_tangent(delta: vec2f) -> vec2f {
-    let radii = bodies[ORBIT].place.yz;
+    let radii = lane.radii;
     let aspect = radii.x / radii.y;
     return vec2f(delta.y * aspect, -delta.x / aspect);
 }
 
 fn orbit(a: f32) -> vec3f {
-    let crescent = frame.crescent > 0.0;
-    let th = select(a - 0.22 * sin(2.0 * a), asin((2.0 * arc_u(a) - 1.0) * sin(1.5)), crescent);
+    let crescent = lane.crescent > 0.0;
+    let th = select(a - 0.22 * sin(2.0 * a), asin(mix(sin(lane.arc_start), sin(lane.arc_start + lane.arc_span), arc_u(a))), crescent);
     let depth = cos(th);
-    let xy = orbit_center() + bodies[ORBIT].place.yz * vec2f(sin(th), frame.orbit_fit.y * depth);
+    let xy = orbit_center() + lane.radii * vec2f(sin(th), lane.sign * depth);
     return vec3f(xy, depth);
 }
 
 fn trace(s: Seed) -> Particle {
     let a = TAU*s.id.z/150.0;
-    let angle = a + frame.scene.z;
+    let angle = a + lane.trace_phase;
     let pt = orbit(angle);
-    let crescent = frame.crescent > 0.0;
-    let progress = 1.0 - frame.clock.y;
+    let crescent = lane.crescent > 0.0;
+    let progress = 1.0 - lane.open;
     var xy = pt.xy;
-    if !crescent && frame.clock.z == 0.0 {
-        xy = mix(pt.xy, vec2f(frame.orbit_fit.x,frame.orbit_y), 0.75*progress*progress*progress*(1.0-frame.orbit_fit.w));
+    if !crescent && lane.closing == 0.0 {
+        xy = mix(pt.xy, lane.fit_origin, 0.75*progress*progress*progress*(1.0-lane.peek));
     }
     var v = 0.30 * (0.55 + 0.45 * (0.5 + 0.5 * pt.z));
-    if !crescent && frame.clock.z == 0.0 {
-        v *= smoothstep(0.3, 1.0, frame.clock.y);  // The line fades in as the opening wave settles onto it.
+    if !crescent && lane.closing == 0.0 {
+        v *= smoothstep(0.3, 1.0, lane.open);  // The line fades in as the opening wave settles onto it.
     }
     if crescent {
         let u = arc_u(angle);
         v *= smoothstep(0.0, 0.035, u) * smoothstep(0.0, 0.035, 1.0 - u);
-        if frame.clock.y < 1.0 {
-            if frame.crescent < 1.5 {
+        if lane.open < 1.0 {
+            if lane.crescent < 1.5 {
                 let drawn = 0.56 * (1.0 - progress * progress * progress);
                 let d = abs(u - 0.5);
                 let lead = (drawn - d) / 0.025;
                 v *= smoothstep(0.0, 0.05, drawn - d) * (1.0 + 2.5 * exp(-0.5 * lead * lead));
             } else {
-                v *= frame.clock.y;
+                v *= lane.open;
             }
         }
     }
-    for (var i = 0; i < i32(bodies[ORBIT].place.x); i++) {
+    for (var i = 0; i < i32(lane.planet_count); i++) {
         let b = bodies[i];
         let r = b.place.z * 1.95 * 1.25;
         v *= smoothstep(r, 1.6*r, distance(xy,b.place.xy));
@@ -180,11 +169,11 @@ fn trace(s: Seed) -> Particle {
         }
     }
     v = pow(v, 2.2);
-    if frame.clock.z > 0.0 {
+    if lane.closing > 0.0 {
         let gather = smoothstep(0.06,0.56,progress);
         let n = u32(bodies[ORBIT].place.w);
         if n == 0u {
-            v *= frame.clock.y;
+            v *= lane.open;
         } else {
             var seats = array<f32,5>(bodies[SEATS].place.x,bodies[SEATS].place.y,
                 bodies[SEATS].place.z,bodies[SEATS].place.w,bodies[SEATS].motion.x);
@@ -200,7 +189,7 @@ fn trace(s: Seed) -> Particle {
             let u = peel(progress,lag);
             let t = u - 1.65*u*u*(1.0-u)*lag;
             let th = angle + min(end-a,(a-start)*sweep/(span-sweep))*gather;
-            let fold_y = select(frame.rest_y,frame.form_y,frame.mode.y > 0.0);
+            let fold_y = select(icon.rest_y,icon.form_y,icon.mode.y > 0.0);
             let point = orbit(th);
             let delta = point.xy - orbit_center();
             let turn = swirl(progress,lag).y;
@@ -222,7 +211,7 @@ fn lit(p: vec3f) -> f32 {
 fn world(s: Seed, b: Body) -> Particle {
     let kind = i32(s.id.x);
     let g = s.geometry;
-    let family = frame.scene.w > 0.0;
+    let family = lane.family > 0.0;
     let spin = b.motion.x;
     if kind == 2 {
         let hue = select(0.0,g.y,family);
@@ -277,11 +266,11 @@ fn comet(i: u32, slot: u32) -> Particle {
     let send = bodies[THROWS + slot/72u].place;
     let b = bodies[u32(send.x)].place;
     let side = select(-1.0,1.0,b.x >= 0.0);
-    let start = vec2f(side*9.0*frame.loop_scale,select(frame.rest_y,frame.form_y,frame.mode.y > 0.0));
+    let start = vec2f(side*9.0*icon.loop_scale,select(icon.rest_y,icon.form_y,icon.mode.y > 0.0));
     let d = b.xy-start;
-    var mid = start + vec2f(side*max(70.0*frame.orbit_fit.z,0.5*length(d)),0) + 0.25*d;
-    let reach = 346.0 * frame.orbit_fit.z - 8.0;
-    mid.x = clamp(mid.x, frame.orbit_fit.x-reach, frame.orbit_fit.x+reach);
+    var mid = start + vec2f(side*max(70.0*lane.scale,0.5*length(d)),0) + 0.25*d;
+    let reach = 346.0 * lane.scale - 8.0;
+    mid.x = clamp(mid.x, lane.fit_origin.x-reach, lane.fit_origin.x+reach);
     let end = b.xy-normalize(b.xy-mid)*b.z;
     let t = send.y;
     let tail = j >= 24u;
@@ -315,32 +304,32 @@ fn comet(i: u32, slot: u32) -> Particle {
 fn wave(i: u32, j: u32) -> Particle {
     let a = TAU*f32(j)/480.0;
     let p = orbit(a);
-    let k = frame.clock.y;
+    let k = lane.open;
     let u = max(0.0,1.0-k/0.55);
-    let spread = 1.0 - 0.75*u*u*u*(1.0-frame.orbit_fit.w);
+    let spread = 1.0 - 0.75*u*u*u*(1.0-lane.peek);
     let velocity = (5.0+10.0*spread)*normalize(orbit(a+0.02).xy-p.xy);
     // In Peek the light and streaks change while the wave stays on the fitted ellipse.
     var v = 1.4*0.8*smoothstep(0.0,0.2,k)*(1.0-smoothstep(0.5,1.0,k));
     v *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*f32(j%2u));
     if ((i-640u)*2654435761u)%100u < 12u { v *= 0.5; }
-    return Particle(vec4f(mix(vec2f(frame.orbit_fit.x,frame.orbit_y),p.xy,spread),v,0.45*p.z),vec4f(velocity,1.12,0.6),vec4f(1,2,1,0));
+    return Particle(vec4f(mix(lane.fit_origin,p.xy,spread),v,0.45*p.z),vec4f(velocity,1.12,0.6),vec4f(1,2,1,0));
 }
 
 @compute @workgroup_size(64)
 fn advance(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
-    if i >= u32(frame.scene.x) { return; }
-    if i < u32(frame.origin.w) {
+    if i >= viewport.count { return; }
+    if i < icon.active_count {
         // Rebase once even when the host redraws without advancing the clock.
-        if i<640u && frame.shift_y!=0.0 { rows[i].a0.y += frame.shift_y; }
-        if frame.scene.y>0.0 { rows[i] = spring(i,seeds[i%640u]); }
+        if i<640u && icon.shift_y!=0.0 { rows[i].a0.y += icon.shift_y; }
+        if viewport.step>0u { rows[i] = spring(i,seeds[i%640u]); }
         return;
     }
     if i >= u32(bodies[ORBIT].motion.y) {
         let slot = i-u32(bodies[ORBIT].motion.y);
-        if frame.wave_age>=-0.30 && frame.wave_age<0.57 && slot<480u {
-            rows[i]=genesis_wave(i,slot,frame.wave_age+0.30);
-        } else if frame.crescent == 0.0 && frame.clock.z == 0.0 && frame.clock.y < 1.0 && slot<480u { rows[i] = wave(i,slot); }
+        if lane.wave_age>=-0.30 && lane.wave_age<0.57 && slot<480u {
+            rows[i]=genesis_wave(i,slot,lane.wave_age+0.30);
+        } else if lane.crescent == 0.0 && lane.closing == 0.0 && lane.open < 1.0 && slot<480u { rows[i] = wave(i,slot); }
         else { rows[i] = comet(i,slot-u32(bodies[ORBIT].motion.z)*480u); }
         return;
     }

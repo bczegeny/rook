@@ -1,18 +1,303 @@
 //! v2 handles belong to one host thread. All buffers are disjoint and borrowed for one call.
 //! Origins are physical pixels. Layout and hit tests use logical pixels relative to that origin.
 use crate::{
-    diagram::Diagram, gpu::Engine, json::Json, pack::Pack, presence::form_name, raster::*,
+    Orbit,
+    diagram::Diagram,
+    gpu::{Effect, Engine},
+    json::Json,
+    orbit::{Fit, ThreadSpec},
+    pack::Pack,
+    presence::form_name,
+    raster::*,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
     time::Duration,
 };
 use wgpu::*;
 
+#[derive(Clone, PartialEq)]
+enum Selection {
+    Named(&'static str, String),
+    Frame([f32; 2]),
+    Diagram(Json),
+}
+
+fn frame_size(v: &Json) -> Option<[f32; 2]> {
+    let (w, h) = (v["width"].number()?, v["height"].number()?);
+    ((48.0..=736.).contains(&w) && (48.0..=240.).contains(&h)).then_some([w, h])
+}
+
+fn point(v: &Json) -> Option<[f32; 2]> {
+    Some([v["x"].number()?, v["y"].number()?])
+}
+
+fn viewport(value: &str) -> Option<Option<bool>> {
+    match value {
+        "compact" => Some(Some(false)),
+        "wide" => Some(Some(true)),
+        "auto" => Some(None),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SceneMode {
+    Overlay,
+    Peek,
+    Panel,
+    Companion,
+}
+
+struct Bounds {
+    work_area: [f32; 4],
+    anchor: Option<[f32; 2]>,
+    tether: [f32; 2],
+    carry: [f32; 2],
+}
+
+struct SceneSnapshot<'a> {
+    revision: u64,
+    mode: SceneMode,
+    bounds: Bounds,
+    orbit_fit: [Fit; 2],
+    rest_y: f32,
+    form_y: f32,
+    orbit_y: f32,
+    loop_scale: f32,
+    offset_y: f32,
+    viewport: Option<bool>,
+    origin: Option<[f32; 2]>,
+    voice: Selection,
+    level: Option<f32>,
+    rms: Option<f32>,
+    threads: Vec<ThreadSpec>,
+    want_open: bool,
+    crescent: bool,
+    hovered_thread_id: Option<&'a str>,
+    light: bool,
+    family: bool,
+    reduced_motion: bool,
+}
+
+impl<'a> SceneSnapshot<'a> {
+    fn parse(cmd: &'a Json, revision: u64) -> Option<Self> {
+        let bounds = &cmd["bounds"];
+        let voice = &cmd["voice"];
+        let orrery = &cmd["orrery"];
+        if [bounds, voice, orrery, &cmd["orbit_fit"]]
+            .iter()
+            .any(|v| !matches!(v, Json::Object(_) | Json::Null))
+        {
+            return None;
+        }
+        let number = |v: &Json, default| {
+            if *v == Json::Null {
+                Some(default)
+            } else {
+                v.number()
+            }
+        };
+        let flag = |v: &Json| {
+            if *v == Json::Null {
+                Some(false)
+            } else {
+                v.flag()
+            }
+        };
+        let pair = |v: &Json| {
+            if *v == Json::Null {
+                Some(None)
+            } else {
+                point(v).map(Some)
+            }
+        };
+        let sample = |v: &Json| {
+            if *v == Json::Null {
+                Some(None)
+            } else {
+                v.number().map(Some)
+            }
+        };
+        let drag = &bounds["drag"];
+        let tether = match &drag["state"] {
+            Json::Null if *drag == Json::Null => [0.; 2],
+            Json::Str(state) => match state.as_str() {
+                "idle" | "free" | "settling" => [0.; 2],
+                "tether" => [drag["dx"].number()?, drag["dy"].number()?],
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let work_area = [
+            number(&bounds["x"], 0.)?,
+            number(&bounds["y"], 0.)?,
+            number(&bounds["width"], 0.)?,
+            number(&bounds["height"], 0.)?,
+        ];
+        if work_area[2] < 0. || work_area[3] < 0. {
+            return None;
+        }
+        let threads = match &cmd["threads"] {
+            Json::Null => &[][..],
+            v => v.list()?,
+        };
+        let selection = if voice["diagram"] != Json::Null {
+            let diagram = &voice["diagram"];
+            if !matches!(diagram, Json::Object(_)) {
+                return None;
+            }
+            Selection::Diagram(diagram.clone())
+        } else if voice["frame"] != Json::Null {
+            Selection::Frame(frame_size(&voice["frame"])?)
+        } else {
+            let key = ["form", "activity", "state"]
+                .into_iter()
+                .find(|k| voice[*k] != Json::Null);
+            match key {
+                Some(k) => Selection::Named(k, voice[k].text()?.to_owned()),
+                None => Selection::Named("state", "rest".into()),
+            }
+        };
+        let loop_scale = number(&cmd["loop_scale"], 1.)?;
+        if !(0.1..=2.).contains(&loop_scale) {
+            return None;
+        }
+        Some(Self {
+            revision,
+            mode: match &cmd["mode"] {
+                Json::Null => SceneMode::Overlay,
+                v => match v.text()? {
+                    "overlay" => SceneMode::Overlay,
+                    "peek" => SceneMode::Peek,
+                    "panel" => SceneMode::Panel,
+                    "companion" => SceneMode::Companion,
+                    _ => return None,
+                },
+            },
+            bounds: Bounds {
+                work_area,
+                anchor: pair(&bounds["anchor"])?,
+                tether,
+                carry: pair(&bounds["carry"])?.unwrap_or_default(),
+            },
+            orbit_fit: Orbit::parse_fit(&cmd["orbit_fit"])?,
+            rest_y: number(&cmd["rest_y"], 0.)?,
+            form_y: number(&cmd["form_y"], 0.)?,
+            orbit_y: number(&cmd["orbit_y"], 0.)?,
+            loop_scale,
+            offset_y: number(&cmd["offset_y"], 0.)?,
+            viewport: if cmd["viewport"] == Json::Null {
+                None
+            } else {
+                viewport(cmd["viewport"].text()?)?
+            },
+            origin: pair(&cmd["origin"])?,
+            voice: selection,
+            level: sample(&voice["level"])?,
+            rms: sample(&voice["rms"])?,
+            threads: ThreadSpec::parse(threads, false)?,
+            want_open: flag(&orrery["want_open"])?,
+            crescent: flag(&orrery["crescent"])?,
+            hovered_thread_id: match &orrery["hovered_thread_id"] {
+                Json::Null => None,
+                v => Some(v.text()?),
+            },
+            light: match &cmd["theme"] {
+                Json::Null => false,
+                v => match v.text()? {
+                    "light" => true,
+                    "dark" => false,
+                    _ => return None,
+                },
+            },
+            family: match &cmd["colors"] {
+                Json::Null => false,
+                v => match v.text()? {
+                    "family" => true,
+                    "gold" => false,
+                    _ => return None,
+                },
+            },
+            reduced_motion: flag(&cmd["reduced_motion"])?,
+        })
+    }
+}
+
+const EVENT_HISTORY: usize = 256;
+
+enum EffectEvent {
+    Launch { event_id: u64, thread_id: String },
+    Send { event_id: u64, thread_id: String },
+    Complete { event_id: u64, thread_id: String },
+    Shimmer { event_id: u64, kind: Effect },
+}
+
+impl EffectEvent {
+    fn parse(cmd: &Json) -> Option<Option<Self>> {
+        let event_id = cmd["event_id"].uint64()?;
+        let thread = || {
+            cmd["thread_id"]
+                .text()
+                .filter(|s| !s.is_empty() && s.len() <= 800)
+                .map(str::to_owned)
+        };
+        let effect = cmd["effect"].text().or(cmd["kind"].text())?;
+        Some(Some(match effect {
+            "launch" => Self::Launch {
+                event_id,
+                thread_id: thread()?,
+            },
+            "send" => Self::Send {
+                event_id,
+                thread_id: thread()?,
+            },
+            "complete" => Self::Complete {
+                event_id,
+                thread_id: thread()?,
+            },
+            "shimmer" if cmd["kind"].text() == Some("containment_break") => Self::Shimmer {
+                event_id,
+                kind: Effect::ContainmentBreak,
+            },
+            _ => {
+                eprintln!(
+                    "Rook ignored unsupported effect {effect:?} ({:?})",
+                    cmd["kind"].text()
+                );
+                return Some(None);
+            }
+        }))
+    }
+
+    fn id(&self) -> u64 {
+        match self {
+            Self::Launch { event_id, .. }
+            | Self::Send { event_id, .. }
+            | Self::Complete { event_id, .. }
+            | Self::Shimmer { event_id, .. } => *event_id,
+        }
+    }
+
+    fn thread(&self) -> Option<&str> {
+        match self {
+            Self::Launch { thread_id, .. }
+            | Self::Send { thread_id, .. }
+            | Self::Complete { thread_id, .. } => Some(thread_id),
+            Self::Shimmer { .. } => None,
+        }
+    }
+}
+
 pub(crate) struct EngineHandle {
     pub gpu: Engine,
+    revision: Option<u64>,
+    selection: Option<Selection>,
+    threads: Option<Vec<ThreadSpec>>,
+    pending: VecDeque<EffectEvent>,
+    recent: VecDeque<u64>,
     fraction: f64,
     offset: f32,
     // JSON commands use logical pixels. Native tick arguments use physical pixels.
@@ -49,6 +334,11 @@ impl EngineHandle {
         gpu.pack(pack);
         Some(Self {
             gpu,
+            revision: None,
+            selection: None,
+            threads: None,
+            pending: VecDeque::new(),
+            recent: VecDeque::new(),
             fraction: 0.,
             offset: 0.,
             origin: None,
@@ -59,20 +349,19 @@ impl EngineHandle {
         })
     }
 
-    pub(crate) fn command(&mut self, bytes: &[u8]) -> Option<()> {
-        let cmd = Json::parse(bytes)?;
-        let key = cmd["cmd"].text()?;
-        let value = &cmd["value"];
-        let name = || cmd[key].text().or(value.text());
-        let index = || cmd["index"].uint().or(value.uint()).map(|i| i as usize);
+    fn select(&mut self, selection: Selection, force: bool) -> Option<()> {
+        if !force && self.selection.as_ref() == Some(&selection) {
+            return Some(());
+        }
         let g = &mut self.gpu;
         let tick = g.time.tick + 1;
-        match key {
-            "state" | "activity" | "form" => {
-                let key_name = name()?;
+        match &selection {
+            Selection::Named(key, key_name) => {
+                let (key, key_name) = (*key, key_name.as_str());
                 if key == "activity" && !g.presence.pack.maps_activity(key_name) {
                     self.mapped = None;
                     g.presence.select(&format!("activity {key_name}"), tick);
+                    self.selection = Some(selection);
                     return Some(());
                 }
                 let turn = self.turns.get(key_name).copied().unwrap_or(0);
@@ -88,6 +377,177 @@ impl EngineHandle {
                     self.turns.insert(key_name.to_owned(), turn + 1);
                 }
                 g.presence.select(&target, tick);
+            }
+            Selection::Frame(size) => {
+                self.mapped = None;
+                g.presence.card = *size;
+                g.presence.select("frame", tick);
+            }
+            Selection::Diagram(diagram) => {
+                let diagram = if diagram["plan"] != Json::Null {
+                    Diagram::from_plan(&diagram["plan"])?
+                } else if let Some(path) = diagram["path"].text() {
+                    let file = std::fs::File::open(path).ok()?;
+                    let meta = file.metadata().ok()?;
+                    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+                        return None;
+                    }
+                    use std::io::Read;
+                    let mut data = Vec::new();
+                    file.take(32 * 1024 * 1024).read_to_end(&mut data).ok()?;
+                    Diagram::decode(&data)?
+                } else {
+                    Diagram::new()
+                };
+                self.mapped = None;
+                g.diagram(diagram);
+            }
+        }
+        self.selection = Some(selection);
+        Some(())
+    }
+
+    fn replace_roster(&mut self, threads: &[ThreadSpec]) {
+        let next = self.gpu.prepare_roster(threads);
+        let old = &self.gpu.time.orbit;
+        self.pending.retain(|event| {
+            event
+                .thread()
+                .is_none_or(|id| old.thread_index(id).is_none() || next.thread_index(id).is_some())
+        });
+        self.gpu.roster(next);
+    }
+
+    fn snapshot(&mut self, scene: SceneSnapshot) -> Option<()> {
+        // Prepare every fallible change before publishing any part of this revision.
+        let leaving_launch = !scene.want_open && self.gpu.presence.name == "send_genesis";
+        self.select(scene.voice, leaving_launch)?;
+        if self.threads.as_ref() != Some(&scene.threads) {
+            self.replace_roster(&scene.threads);
+            self.threads = Some(scene.threads);
+        }
+        let g = &mut self.gpu;
+        let t = &mut g.time;
+        t.orbit.apply_fit(scene.orbit_fit, t.open() > 0.);
+        t.orbit.y = scene.orbit_y;
+        t.opened = scene.want_open;
+        t.want_crescent = scene.crescent;
+        t.hover = scene
+            .hovered_thread_id
+            .and_then(|id| t.orbit.thread_index(id));
+        t.family = scene.family;
+        if let Some(rms) = scene.rms {
+            t.mic(rms.max(0.));
+        }
+        if let Some(level) = scene.level {
+            t.level(level);
+        }
+        g.rest_y = scene.rest_y;
+        g.form_y = scene.form_y;
+        g.loop_scale = scene.loop_scale;
+        g.presence.light = scene.light;
+        g.reduced_motion = scene.reduced_motion;
+        g.scene_mode = scene.mode as u32;
+        g.tether = scene.bounds.tether;
+        let [dx, dy] = scene.bounds.carry;
+        if dx != 0. || dy != 0. {
+            g.carry(dx, dy);
+        }
+        self.origin = scene.origin.or_else(|| {
+            scene.bounds.anchor.map(|[x, y]| {
+                let [left, top, ..] = scene.bounds.work_area;
+                [x - left, y - top]
+            })
+        });
+        self.offset = scene.offset_y;
+        self.wide = scene.viewport;
+        self.revision = Some(scene.revision);
+        self.fire_pending();
+        Some(())
+    }
+
+    fn effect(&mut self, event: EffectEvent) -> Option<()> {
+        let id = event.id();
+        if self.recent.contains(&id) || self.pending.iter().any(|e| e.id() == id) {
+            return Some(());
+        }
+        if let EffectEvent::Shimmer { kind, .. } = event {
+            self.gpu.start_effect(kind);
+        } else {
+            if self.pending.len() >= EVENT_HISTORY {
+                return None;
+            }
+            self.pending.push_back(event);
+            self.fire_pending();
+        }
+        if self.recent.len() == EVENT_HISTORY {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(id);
+        Some(())
+    }
+
+    fn fire_pending(&mut self) {
+        let g = &mut self.gpu;
+        self.pending.retain(|event| {
+            let Some(index) = event.thread().and_then(|id| g.time.orbit.thread_index(id)) else {
+                return true;
+            };
+            match event {
+                EffectEvent::Launch { .. } => {
+                    if g.time.orbit.crescent != g.time.want_crescent {
+                        return true;
+                    }
+                    self.mapped = None;
+                    g.planet_event("bang", index);
+                }
+                EffectEvent::Send { .. } => {
+                    if g.time.open() != 1.
+                        || !g.time.opened
+                        || g.time.orbit.crescent != g.time.want_crescent
+                        || g.throws
+                            .last()
+                            .is_some_and(|&(_, tick)| tick == g.time.tick)
+                    {
+                        return true;
+                    }
+                    g.send(index);
+                }
+                EffectEvent::Complete { .. } => g.planet_event("return", index),
+                EffectEvent::Shimmer { .. } => unreachable!(),
+            }
+            false
+        });
+    }
+
+    pub(crate) fn command(&mut self, bytes: &[u8]) -> Option<()> {
+        let cmd = Json::parse(bytes)?;
+        let key = cmd["cmd"].text()?;
+        let value = &cmd["value"];
+        let name = || cmd[key].text().or(value.text());
+        let index = || cmd["index"].uint().or(value.uint()).map(|i| i as usize);
+        let g = &mut self.gpu;
+        let tick = g.time.tick + 1;
+        match key {
+            "snapshot" => {
+                let revision = cmd["revision"].uint64()?;
+                if self.revision.is_none_or(|old| revision > old) {
+                    self.snapshot(SceneSnapshot::parse(&cmd, revision)?)?;
+                }
+            }
+            "effect" => {
+                if let Some(event) = EffectEvent::parse(&cmd)? {
+                    self.effect(event)?;
+                }
+            }
+            "shimmer" => g.start_effect(Effect::ContainmentBreak),
+            "state" | "activity" | "form" => {
+                let key = match key {
+                    "state" => "state",
+                    "activity" => "activity",
+                    _ => "form",
+                };
+                self.select(Selection::Named(key, name()?.to_owned()), true)?;
             }
             "manifest" => {
                 let custom = take(cmd, "manifest")?;
@@ -115,7 +575,12 @@ impl EngineHandle {
                     _ => return None,
                 }
             }
-            "roster" => g.roster(cmd["planets"].list().or(value.list())?)?,
+            "roster" => {
+                let planets = cmd["planets"].list().or(value.list())?;
+                self.replace_roster(&ThreadSpec::parse(planets, true)?);
+                self.threads = None;
+                self.fire_pending();
+            }
             "orrery" => {
                 let open = cmd["open"].flag().or(value.flag())?;
                 if cmd["crescent"] != Json::Null {
@@ -151,6 +616,7 @@ impl EngineHandle {
                     return None;
                 }
                 if key == "bang" {
+                    self.selection = None;
                     self.mapped = None;
                 }
                 g.planet_event(key, i);
@@ -178,45 +644,12 @@ impl EngineHandle {
                 g.carry(x, y)
             }
             "offset_y" => self.offset = value.number().or(cmd[key].number())?,
-            "viewport" => {
-                self.wide = match name()? {
-                    "compact" => Some(false),
-                    "wide" => Some(true),
-                    "auto" => None,
-                    _ => return None,
-                }
-            }
-            "frame" => {
-                let w = cmd["width"].number()?;
-                let h = cmd["height"].number()?;
-                if !(48.0..=736.).contains(&w) || !(48.0..=240.).contains(&h) {
-                    return None;
-                }
-                self.mapped = None;
-                g.presence.card = [w, h];
-                g.presence.select("frame", tick)
-            }
-            "diagram" => {
-                let diagram = if cmd["plan"] != Json::Null {
-                    Diagram::from_plan(&cmd["plan"])?
-                } else if let Some(path) = cmd["path"].text() {
-                    let file = std::fs::File::open(path).ok()?;
-                    let meta = file.metadata().ok()?;
-                    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
-                        return None;
-                    }
-                    use std::io::Read;
-                    let mut data = Vec::new();
-                    file.take(32 * 1024 * 1024).read_to_end(&mut data).ok()?;
-                    Diagram::decode(&data)?
-                } else {
-                    Diagram::new()
-                };
-                self.mapped = None;
-                g.diagram(diagram);
-            }
+            "viewport" => self.wide = viewport(name()?)?,
+            "frame" => self.select(Selection::Frame(frame_size(&cmd)?), true)?,
+            "diagram" => self.select(Selection::Diagram(cmd), true)?,
             "step" => g.presence.diagram.step(index()?, g.presence.age(tick)),
             "clear" => {
+                self.selection = None;
                 self.mapped = None;
                 g.presence.diagram.end(g.presence.age(tick));
                 g.presence.close = Some(tick);
@@ -242,6 +675,19 @@ impl EngineHandle {
             .hit(x, y - self.offset)
             .map_or(-1, |i| i as i32)
     }
+    pub(crate) unsafe fn hit_thread(&self, x: f32, y: f32, out: *mut u8, cap: usize) -> usize {
+        let Ok(i) = usize::try_from(self.hit(x, y)) else {
+            return 0;
+        };
+        let crate::orbit::PlanetId::Thread(id) = self.gpu.time.orbit.id(i) else {
+            return 0;
+        };
+        if !out.is_null() && cap >= id.len() {
+            unsafe { ptr::copy_nonoverlapping(id.as_ptr(), out, id.len()) };
+        }
+        id.len()
+    }
+
     pub(crate) fn layout(&self) -> String {
         let g = &self.gpu;
         let t = &g.time;
@@ -250,7 +696,7 @@ impl EngineHandle {
         let hover = t.hover.map_or(-1, |n| n as i32);
         let fit = t.orbit.fit();
         let mut out = format!(
-            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","origin","carry"],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
+            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","origin","carry","scene_snapshot_v3","effects_v3","shimmer"],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
             p.name,
             !wide,
             p.active() || self.visible(),
@@ -314,21 +760,29 @@ impl EngineHandle {
         self.fraction += f64::from(dt) * 60.;
         let n = (self.fraction + 1e-6).floor() as u32;
         self.fraction -= n as f64;
+        let [cx, cy] = self.origin.map_or([cx, cy], |xy| xy.map(|v| v * scale));
         let origin = Some([cx, cy + self.offset * scale]);
-        let readback = self.output.as_ref().map(|(_, buffer)| buffer);
         for remaining in (1..=n).rev() {
             self.gpu.time.step();
+            self.fire_pending();
             self.gpu.render(
                 if remaining == 1 { out } else { None },
                 scale,
                 1,
                 None,
                 origin,
-                readback,
+                self.output.as_ref().map(|(_, buffer)| buffer),
             );
         }
         if n == 0 && out.is_some() {
-            self.gpu.render(out, scale, 0, None, origin, readback)
+            self.gpu.render(
+                out,
+                scale,
+                0,
+                None,
+                origin,
+                self.output.as_ref().map(|(_, buffer)| buffer),
+            )
         }
         true
     }
@@ -448,6 +902,20 @@ pub(crate) unsafe extern "C" fn rook_engine_hit_test(h: *mut EngineHandle, x: f3
         unsafe { h.as_ref() }.map_or(-1, |h| h.hit(x, y))
     }))
     .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rook_engine_hit_test_thread(
+    h: *mut EngineHandle,
+    x: f32,
+    y: f32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        h.as_ref().map_or(0, |h| h.hit_thread(x, y, out, cap))
+    }))
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]

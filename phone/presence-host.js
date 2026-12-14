@@ -234,6 +234,7 @@
     const mood = moodAndKind(now)[0];
     return { resting: mood === "resting" || mood === "quiet", thinking: demo === "live" && state.rook === "thinking",
              orrery: demo === "orrery", peek: peekLayout?.orbit,
+             mode: docked ? "panel" : companion ? "companion" : peekLayout ? "peek" : "overlay",
              drawable: (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media,
              form, measure: measureName };
   }
@@ -1247,7 +1248,7 @@
   async function renderCommand(spec) {
     const engine = window.webkit?.messageHandlers?.rookMetalEngine;
     const send = async command => {
-      if (!engine || await engine.postMessage(command) !== true) throw Error("The particle engine could not draw this diagram.");
+      if (!engine || await presence.sendCommand(command) !== true) throw Error("The particle engine could not draw this diagram.");
     };
     if (spec.clear) {
       staged = null;

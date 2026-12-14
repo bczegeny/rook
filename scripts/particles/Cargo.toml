@@ -17,11 +17,14 @@ path = "src/main.rs"
 required-features = ["player"]
 
 [dependencies]
-bytemuck = "1.25"
+bytemuck = { version = "1.25", features = ["derive"] }
 miniz_oxide = "0.8"
 pollster = "1"
 naga = { version = "31", optional = true, features = ["wgsl-in", "msl-out"] }
 winit = { optional = true, version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in", "msl-out"] }
 
 [profile.dev]
 debug = "line-tables-only"
