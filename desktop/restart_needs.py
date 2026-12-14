@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PROCESSES = (
     ("desktop/rook.py", "Rook itself", "restart"),
     ("desktop/overlay.py", "the overlay", "reload overlay"),
+    ("desktop/mac_host.py", "the Mac host", "restart"),
     ("desktop/speech.py", "the speech worker", "restart"),
     ("desktop/render_tool.py", "the render tool server", "restart"),
     ("wow/gamedata.py", "the game tool server", "restart"),

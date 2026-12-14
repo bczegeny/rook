@@ -143,7 +143,7 @@ Options:
                              25 European languages.
   --service yes|no           Install the systemd user units or the Mac login agent.
   --no-service               Alias for --service no.
-  --mac-host helper|python   Use the signed helper (default) or the Python host. Updates keep this choice.
+  --mac-host python|helper   Use the Python host (default) or the signed helper. Updates keep this choice.
   --mac-tier 1|2             Run private Python directly (1, default) or as Rook.app (2).
   --prefix DIR               Install Rook checkout into DIR (default: $DEFAULT_PREFIX).
   --source PATH|URL          Git repository to clone Rook from (default: this checkout).
@@ -500,14 +500,14 @@ if [ "$IS_MAC" -eq 1 ]; then
     read -r saved_host saved_tier saved_pin < <(python3 - "$MANIFEST_PATH" <<'PY'
 import json, sys
 saved = json.load(open(sys.argv[1]))
-print(saved.get("mac_host", "helper"), saved.get("mac_tier", 1), saved.get("mac_python", ""))
+print(saved.get("mac_host", "python"), saved.get("mac_tier", 1), saved.get("mac_python", ""))
 PY
     ) || die "Could not read the Mac host settings." "Check $MANIFEST_PATH."
     MAC_HOST="${MAC_HOST:-$saved_host}"
     MAC_TIER="${MAC_TIER:-$saved_tier}"
     if [ "$MAC_HOST" = python ] && [[ "$saved_pin" =~ ^3\.12\.[0-9]+$ ]]; then PYTHON_PIN="$saved_pin"; fi
   fi
-  MAC_HOST="${MAC_HOST:-helper}"
+  MAC_HOST="${MAC_HOST:-python}"
   MAC_TIER="${MAC_TIER:-1}"
   case "$MAC_HOST" in helper|python) ;; *) die "Invalid Mac host." "Use --mac-host helper or --mac-host python." ;; esac
   case "$MAC_TIER" in 1|2) ;; *) die "Invalid Mac tier." "Use --mac-tier 1 or --mac-tier 2." ;; esac
@@ -3272,6 +3272,10 @@ elif [ "$INSTALL_SERVICE" -eq 1 ]; then
   say "Watch logs with: journalctl --user -u rook.service -o cat --since -60s"
 else
   host_env=""
-  if [ "$MAC_HOST" = python ]; then host_env="ROOK_MAC_HOST=python "; fi
+  if [ "$MAC_HOST" = helper ]; then
+    host_env="ROOK_MAC_HOST=helper "
+  elif [ "$MAC_HOST" = python ]; then
+    host_env="ROOK_MAC_HOST=python "
+  fi
   say "Start Rook manually with: $host_env$(printf '%q' "$ROOK_VENV/bin/python") $(printf '%q' "$PREFIX/desktop/rook.py") --workspace \"$HOME\""
 fi

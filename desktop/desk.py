@@ -1178,7 +1178,7 @@ MAC_HOST = Path(__file__).resolve().with_name("mac_host.py")
 def mac_host_mode():
     if os.environ.get("ROOK_HELPER") or os.environ.get("ROOK_MAC_HELPER"):
         return "helper"
-    return "python" if os.environ.get("ROOK_MAC_HOST") == "python" else "helper"
+    return "helper" if os.environ.get("ROOK_MAC_HOST") == "helper" else "python"
 
 
 def mac_install():
@@ -1550,7 +1550,8 @@ class _Mac(_HelperDesktop):
         deadline = time.monotonic() + timeout
         if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
             return False, "Media control is off."
-        if not (os.environ.get("ROOK_MAC_HELPER") or os.environ.get("ROOK_HELPER") or mac_host_mode() == "python"):
+        if not (os.environ.get("ROOK_MAC_HELPER") or os.environ.get("ROOK_HELPER")
+                or os.environ.get("ROOK_MAC_HOST") == "python"):
             return False, "The play/pause key needs Rook.app's helper."
         heard = self._mac_other_output(timeout)
         apps = self._mac_apps(heard)
@@ -1683,7 +1684,8 @@ class _Mac(_HelperDesktop):
         """Read permissions from a child of the running Mac host without prompting."""
         import json
         import subprocess
-        if not (os.environ.get("ROOK_MAC_HELPER") or os.environ.get("ROOK_HELPER") or mac_host_mode() == "python"):
+        if not (os.environ.get("ROOK_MAC_HELPER") or os.environ.get("ROOK_HELPER")
+                or os.environ.get("ROOK_MAC_HOST") == "python"):
             return None
         try:
             done = subprocess.run(self.helper_command("--check-access"), stdin=subprocess.DEVNULL, capture_output=True,
@@ -3222,11 +3224,11 @@ def _check_portability():
         assert uses_helper() and mac._helper_command("--smoke") == [sys.executable, str(MAC_HOST), "--smoke"]
         del os.environ["ROOK_MAC_HOST"]
         with patch.object(Path, "is_file", lambda path: path == MAC_HOST):
-            assert mac_host_mode() == "helper"
+            assert mac_host_mode() == "python"
         with patch.object(Path, "is_file", return_value=True):
-            assert mac_host_mode() == "helper"
+            assert mac_host_mode() == "python"
         os.environ["ROOK_MAC_HOST"] = "helper"
-        assert mac.helper_command() == [str(mac_app() / "Contents/MacOS/RookHelper")]
+        assert mac_host_mode() == "helper" and mac.helper_command() == [str(mac_app() / "Contents/MacOS/RookHelper")]
         os.environ["ROOK_MAC_HOST"] = "python"
         os.environ["ROOK_MAC_HELPER"] = "/test/helper"
         assert mac_host_mode() == "helper" and mac.helper_command("--smoke") == ["/test/helper", "--smoke"]

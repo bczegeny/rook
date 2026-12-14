@@ -26,13 +26,13 @@ dry_run() {
 }
 
 source="https://example.invalid/rook.git"
-out="$(dry_run --build-particles)"
+out="$(dry_run --mac-host helper --build-particles)"
 [[ "$out" == *"librook_particles.a"* && "$out" == *"Would build"* && "$out" == *"skipping prebuilt download"* ]]
 stub xcode-select 'exit 97'
-out="$(dry_run --mac-host python)"
+out="$(dry_run)"
 [[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"UV_PYTHON_INSTALL_DIR="* && "$out" != *"build and sign"* ]]
-out="$(dry_run --mac-host=python --mac-tier=2 --build-particles)"
-[[ "$out" == *"Would build"* && "$out" == *"Python shim"* ]]
+out="$(dry_run --mac-tier=2 --build-particles)"
+[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"Would build"* && "$out" == *"Python shim"* ]]
 stub xcode-select 'exit 0'
 out="$(ROOK_BUILD_PARTICLES=1 dry_run --no-particles)"
 [[ "$out" == *"Skipped native particles"* && "$out" != *"Would build"* ]]
@@ -63,7 +63,15 @@ model="$cache/custom models/example"
 settings="$XDG_CONFIG_HOME/rook/settings.json"
 mkdir -p "$data/live/desktop" "$data/venv/bin" "$data/voice-phonon/bin" "$legacy"
 touch "$data/live/desktop/rook.py"
-stub uv 'exit 0'
+stub uv 'case "$1:$2" in
+  python:list) echo "cpython-3.12.14-macos-aarch64-none" ;;
+  python:install)
+    [ "$3" = 3.12.14 ] && [ "$UV_PYTHON_INSTALL_DIR" = "$XDG_DATA_HOME/rook/python" ] || exit 97
+    dest="$UV_PYTHON_INSTALL_DIR/cpython-$3-macos-aarch64-none/bin"
+    mkdir -p "$dest"
+    ln -sf /usr/bin/python3 "$dest/python3.12" || exit 97 ;;
+  *) exit 0 ;;
+esac'
 # Stand in for package imports, Phonon and AirType. Run the real settings writer.
 cat >"$data/venv/bin/python" <<'SH'
 #!/bin/sh
@@ -178,7 +186,15 @@ with (out / "SHA256SUMS.txt").open("a") as sums:
 PY
 done
 
-stub uv 'case "$1" in python) echo "cpython-3.12.14-macos-aarch64-none";; esac; exit 0'
+stub uv 'case "$1:$2" in
+  python:list) echo "cpython-3.12.14-macos-aarch64-none" ;;
+  python:install)
+    [ "$3" = 3.12.14 ] && [ "$UV_PYTHON_INSTALL_DIR" = "$XDG_DATA_HOME/rook/python" ] || exit 97
+    dest="$UV_PYTHON_INSTALL_DIR/cpython-$3-macos-aarch64-none/bin"
+    mkdir -p "$dest"
+    ln -sf /usr/bin/python3 "$dest/python3.12" || exit 97 ;;
+  *) exit 0 ;;
+esac'
 stub cargo 'echo "cargo should not be invoked" >&2; exit 97'
 stub rustup 'echo "rustup must never be invoked" >&2; exit 97'
 cat >"$bin/curl" <<SH
@@ -213,15 +229,15 @@ cp "$bin/curl" "$cache/prebuilt-curl"
 
 # Point HOME to scratch so ~/.cargo/bin on the host never leaks into the test.
 out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex)"
-[[ "$out" == *"Native Rust particle library at $data/native/librook_particles.a (prebuilt (native-main))"* ]]
-[[ "$(cat "$data/native/librook_particles.a")" == *"fake-metal-staticlib"* ]]
+[[ "$out" == *"Native Rust particle library at $data/native/librook_particles_v2.dylib (prebuilt (native-main))"* ]]
+[[ "$(cat "$data/native/librook_particles_v2.dylib")" == *"fake-metal-staticlib"* ]]
 
 # Tampered archive must be rejected loudly and never staged — AND must never implicitly invoke cargo!
-rm -f "$data/native/librook_particles.a"
+rm -f "$data/native/librook_particles_v2.dylib"
 stub cargo 'echo "implicit cargo must not run on download failure" >&2; exit 97'
-printf 'corrupt' >"$release_dir/rook-particles-main-aarch64-apple-darwin.tar.gz"
+printf 'corrupt' >"$release_dir/rook-particles-dylib-main-aarch64-apple-darwin.tar.gz"
 out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
-[[ ! -e "$data/native/librook_particles.a" && "$out" == *"WARNING: Could not fetch verified prebuilt native Rust particles"* && "$out" == *"--build-particles"* ]]
+[[ ! -e "$data/native/librook_particles_v2.dylib" && "$out" == *"WARNING: Could not fetch verified prebuilt native Rust particles"* && "$out" == *"--build-particles"* ]]
 
 # --build-particles skips curl completely, runs local build, persists mode="local", and skips rebuild when unchanged!
 stub curl 'echo "curl must not run in local build mode" >&2; exit 97'
@@ -250,7 +266,7 @@ chmod +x "$data/live/scripts/package-particles.sh"
 build_log="$cache/local-builds.log"
 rm -f "$build_log"
 out="$(ROOK_TEST_BUILD_LOG="$build_log" HOME="$cache/empty-home" bash "$root/install/install.sh" --build-particles --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
-[[ "$out" == *"Native Rust particle library at $data/native/librook_particles.a (local Cargo build)"* ]]
+[[ "$out" == *"Native Rust particle library at $data/native/librook_particles_v2.dylib (local Cargo build)"* ]]
 [[ "$(wc -l < "$build_log")" -eq 1 ]]
 python3 -c 'import json, sys
 m = json.load(open(sys.argv[1]))
@@ -260,7 +276,7 @@ assert pe["mode"] == "local" and pe["source_fingerprint"] == "1" * 64, pe' "$dat
 
 # Rerun without flags honors persisted local mode AND skips recompiling when source fingerprint is unchanged!
 out="$(ROOK_TEST_BUILD_LOG="$build_log" HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
-[[ "$out" == *"already up to date at $data/native/librook_particles.a (local Cargo build)"* ]]
+[[ "$out" == *"already up to date at $data/native/librook_particles_v2.dylib (local Cargo build)"* ]]
 [[ "$(wc -l < "$build_log")" -eq 1 ]]
 
 # --no-particles preserves stored local mode.
@@ -275,29 +291,38 @@ out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --prebuilt-parti
 python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["particles_mode"] == "local"' "$data/install-manifest.json"
 
 # Local mode without cargo stops cleanly with an actionable error when a rebuild is needed.
-rm -f "$bin/cargo" "$data/native/librook_particles.a"
+rm -f "$bin/cargo" "$data/native/librook_particles_v2.dylib"
 rc=0
 out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)" || rc=$?
 [[ "$rc" -ne 0 && "$out" == *"Cargo is not installed"* && "$out" == *"--prebuilt-particles"* ]]
 
-# The Python login service has no compiler or helper source. Each rerun must reuse the private Python.
+# Restore uncorrupted dylib archive and verify default Python login service without --mac-host or compiler.
+cp "$release_dir/rook-particles-main-aarch64-apple-darwin.tar.gz" "$release_dir/.keep"
+python3 - "$release_dir" <<'PY'
+import gzip, hashlib, io, json, sys, tarfile
+from pathlib import Path
+out = Path(sys.argv[1])
+lib_name = "librook_particles.dylib"
+lib_bytes = b"!<arch>\nfake-metal-staticlib"
+lib_sha = hashlib.sha256(lib_bytes).hexdigest()
+manifest = dict(version="main", abi_version=2, target="aarch64-apple-darwin", filename=lib_name,
+                sha256=lib_sha, raw_bytes=len(lib_bytes), commit="a" * 40)
+tar_buf = io.BytesIO()
+with tarfile.open(fileobj=tar_buf, mode="w") as tar:
+    for fname, payload in [(lib_name, lib_bytes), ("SHA256SUMS.txt", f"{lib_sha}  {lib_name}\n".encode()),
+                           ("particles-manifest.json", json.dumps(manifest).encode())]:
+        info = tarfile.TarInfo(fname); info.size = len(payload); tar.addfile(info, io.BytesIO(payload))
+(out / "rook-particles-dylib-main-aarch64-apple-darwin.tar.gz").write_bytes(gzip.compress(tar_buf.getvalue(), 9, mtime=0))
+PY
 cp "$cache/prebuilt-curl" "$bin/curl"
 stub xcode-select 'exit 97'
-stub uv 'case "$1:$2" in
-  python:list) echo "cpython-3.12.14-macos-aarch64-none" ;;
-  python:install)
-    [ "$3" = 3.12.14 ] && [ "$UV_PYTHON_INSTALL_DIR" = "$XDG_DATA_HOME/rook/python" ] || exit 97
-    dest="$UV_PYTHON_INSTALL_DIR/cpython-$3-macos-aarch64-none/bin"
-    mkdir -p "$dest"
-    ln -s /usr/bin/python3 "$dest/python3.12" || exit 97 ;;
-esac'
 mkdir -p "$data/live/launchd"
 cp "$root/launchd/install.sh" "$data/live/launchd/"
 install_python_host() {
   HOME="$cache/empty-home" ROOK_SYSTEM_APPS="$cache/no-apps" bash "$root/install/install.sh" \
     --use-existing-env --voice-model no --recogniser no --service yes --agent codex "$@"
 }
-out="$(install_python_host --mac-host python --prebuilt-particles)"
+out="$(install_python_host --prebuilt-particles)"
 [[ "$out" == *"librook_particles_v2.dylib (prebuilt (native-main))"* && -s "$data/native/librook_particles_v2.dylib" ]]
 plist="$cache/empty-home/Library/LaunchAgents/com.rook.companion.plist"
 python3 - "$data" "$plist" <<'PY'
@@ -313,7 +338,7 @@ assert env["ROOK_MAC_HOST"] == "python" and ".cargo/bin" in env["PATH"]
 PY
 stub cargo 'exit 0'
 stub curl 'exit 97'
-out="$(install_python_host --mac-host python --build-particles)"
+out="$(install_python_host --build-particles)"
 [[ "$(cat "$data/native/librook_particles_v2.dylib")" == local-built-dylib ]]
 out="$(install_python_host)"
 [[ "$out" == *"already up to date at $data/native/librook_particles_v2.dylib"* ]]

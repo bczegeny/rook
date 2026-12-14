@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install or print Rook's macOS user LaunchAgent (~/Library/LaunchAgents/com.rook.companion.plist).
-# The default signed helper launches Python. The Python host runs directly or through the Tier 2 app.
-# Usage: launchd/install.sh [--print] [--daily] [--host helper|python] [--tier 1|2] [--reload] [--app PATH] [--python PATH] [--workspace PATH]
+# The default Python host runs directly or through the Tier 2 app. The legacy signed helper is available via --host helper.
+# Usage: launchd/install.sh [--print] [--daily] [--host python|helper] [--tier 1|2] [--reload] [--app PATH] [--python PATH] [--workspace PATH]
 # With --print, prints the plist to stdout and changes nothing on disk.
 # With --daily, the plist is <label>.daily instead: relay.py daily-restart at 04:30, as the Linux rook-daily.timer.
 set -eu
@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 print_only=0
 daily=0
 reload=0
-host="${ROOK_MAC_HOST:-helper}"
+host="${ROOK_MAC_HOST:-python}"
 tier="${ROOK_MAC_TIER:-1}"
 app="${ROOK_APP:-$HOME/Applications/Rook.app}"
 python_bin="${ROOK_PYTHON:-$here/.venv/bin/python}"

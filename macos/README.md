@@ -8,23 +8,23 @@
 
 **To retry one permission**, use `relay.py mac-access ask <grant>`. Choose `microphone`, `input`, `screen` or `accessibility`.
 
-## Python host
+## Python host (default)
 
-**The Python host is optional.** From a Rook checkout, run the command below. Follow the installer's instructions to start the login service.
+**The helper-free Python host is the default on macOS.** From a Rook checkout, run the command below. Follow the installer's instructions to start the login service.
 
 ```sh
-bash install/install.sh --mac-host python --service yes
+bash install/install.sh --service yes
 ```
 
-**Tier 1** runs Rook's virtual environment with private Python 3.12.14 under `~/.local/share/rook/python`. The permission entry is `python3.12`. Add `--mac-tier 2` to copy the interpreter into `Rook.app` and use the name `Rook`. Both tiers use PyObjC and skip the helper build and signing steps.
+**Tier 1 (default)** runs Rook's virtual environment with private Python 3.12.14 under `~/.local/share/rook/python`. The permission entry is `python3.12`. Add `--mac-tier 2` to copy the interpreter into `Rook.app` and use the name `Rook`. Both tiers use PyObjC and skip the helper build and signing steps.
 
 **Check the permission name** with `relay.py mac-access check`. The command asks the running login service for its permissions. When Rook is stopped, launchd runs a temporary check. Use the setup command above to request missing permissions.
 
-**Updates keep your choices.** The installer records the host, tier and Python version. The Python host loads `librook_particles_v2.dylib`. To return to the signed helper, run `bash install/install.sh --mac-host helper --service yes`.
+**Updates keep your choices.** The installer records the host, tier and Python version. The Python host loads `librook_particles_v2.dylib`. To use the legacy signed helper instead, run `bash install/install.sh --mac-host helper --service yes`.
 
-## Default signed helper
+## Legacy signed helper
 
-**The signed app** gives macOS a stable identity for its privacy permissions (TCC). The login agent starts `Rook.app`, which launches Python and its tools. macOS associates Microphone, Input Monitoring, Screen Recording, Accessibility and Automation with `com.rook.helper`.
+**The optional signed app** (`--mac-host helper`) gives macOS a stable identity for its privacy permissions (TCC). The login agent starts `Rook.app`, which launches Python and its tools. macOS associates Microphone, Input Monitoring, Screen Recording, Accessibility and Automation with `com.rook.helper`.
 
 **The app bundle** includes the microphone and Apple Events usage descriptions in `Info.plist`. The hardened runtime uses `Rook.entitlements` for microphone access and Apple Events. The native helper hosts the presence panel, renders particles with Metal when available and captures windows with ScreenCaptureKit.
 
@@ -43,11 +43,11 @@ bash install/install.sh --mac-host python --service yes
 **The default install** downloads the verified particle library from `native-main`. If your company requires a local build, install Cargo and the Mac linker. Choose one of these commands.
 
 ```sh
-# Python host
-bash install/install.sh --mac-host python --build-particles --service yes
+# Default Python host
+bash install/install.sh --build-particles --service yes
 
-# Signed helper
-bash install/install.sh --build-particles
+# Legacy signed helper
+bash install/install.sh --mac-host helper --build-particles --service yes
 
 # Switch or repair an existing install (persists across future relay.py update runs):
 ~/.local/share/rook/venv/bin/python ~/.local/share/rook/live/desktop/relay.py update --build-particles

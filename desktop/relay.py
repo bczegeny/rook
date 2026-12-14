@@ -4079,7 +4079,7 @@ def update_command(argv):
     # same identity, so the permission grants survive. It leaves a Rook.app it did not make as it is. An install made
     # with --service no has neither Rook.app nor its launchd agent in the manifest, and the update keeps that choice.
     service = any(isinstance(e, dict) and e.get("role") in ("mac_app", "launchd_plist") for e in entries)
-    native_app = desk.IS_MAC and service and manifest.get("mac_host") != "python"
+    native_app = desk.IS_MAC and service and manifest.get("mac_host") == "helper"
     helper = native_app and (
         git("diff", "--name-only", old, new, "--", "macos/RookHelper").stdout.split() if new != old else [])
     particles = (not desk.IS_WINDOWS) and (

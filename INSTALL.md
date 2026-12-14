@@ -115,25 +115,25 @@ On Linux and macOS, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook
 
 ## Python host on macOS
 
-**The signed helper remains the default.** To use the Python host, run this command from a Rook checkout. The installer needs Git, Python 3, uv and ffmpeg.
+**The helper-free Python host is the default on macOS.** From a Rook checkout, run this command. The installer needs Git, Python 3, uv and ffmpeg — no Xcode Command Line Tools or helper signing required.
 
 ```sh
-bash install/install.sh --mac-host python --service yes
+bash install/install.sh --service yes
 ```
 
-**Tier 1** uses Rook's private Python 3.12.14. Select `python3.12` in System Settings. Add `--mac-tier 2` to give the same interpreter a `Rook.app` folder and the name `Rook`. Neither tier compiles or signs a helper. Updates keep the selected host, tier and Python version.
+**Tier 1 (default)** uses Rook's private Python 3.12.14. Select `python3.12` in System Settings. Add `--mac-tier 2` to give the same interpreter a zero-compile `Rook.app` folder and the name `Rook`. Neither tier compiles or signs a helper. Updates keep the selected host, tier and Python version. (To use the legacy signed Objective-C helper instead, pass `--mac-host helper`.)
 
 **On corporate Macs**, use this command if policy requires a local particle build. Cargo needs the Mac linker.
 
 ```sh
-bash install/install.sh --mac-host python --build-particles --service yes
+bash install/install.sh --build-particles --service yes
 ```
 
 **Start the login service** with the command the installer prints. Then follow [the Mac permission steps](macos/README.md).
 
 ## Native particles
 
-**The standard install** verifies the SHA-256 hash of the particle library from the `native-main` GitHub release. Linux loads `librook_particles_v2.so`. The signed Mac helper links `librook_particles.a`. The Python host loads `librook_particles_v2.dylib` from Rook's native directory. Use `--no-particles` to preserve existing files and your saved mode.
+**The standard install** verifies the SHA-256 hash of the particle library from the `native-main` GitHub release. Linux loads `librook_particles_v2.so`. macOS loads `librook_particles_v2.dylib` from Rook's native directory (the legacy signed Mac helper links `librook_particles.a`). Use `--no-particles` to preserve existing files and your saved mode.
 
 **Corporate Macs and local builds (`--build-particles`):** If your company security policy blocks downloaded unsigned binaries, or you prefer building the Rust particle engine yourself with local Cargo, install with:
 
