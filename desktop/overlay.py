@@ -16465,12 +16465,12 @@ class Overlay(Gtk.Application):
         if self.rail_open or self.answer_open:
             win = self.rail_win if self.rail_open else self.answer_win
             # Transfer focus to the existing editor, then let the next click leave its surface.
-            self._clear_quick_focus()
+            Overlay._clear_quick_focus(self)
             if not self._quick and not win.is_active():
                 def entered(window, _prop):
                     if not window.is_active():
                         return
-                    self._clear_quick_focus()
+                    Overlay._clear_quick_focus(self)
                     if (not self._quick and not (self.wow and self.in_game)
                             and ((window is getattr(self, "rail_win", None) and self.rail_open)
                                  or (window is self.answer_win and self.answer_open))):
@@ -16936,7 +16936,7 @@ class Overlay(Gtk.Application):
 
     def _close_answer(self, at_once=False):
         """Close the floating answer or the stage panel and return the keyboard."""
-        self._clear_quick_focus()
+        Overlay._clear_quick_focus(self)
         quick = getattr(self, "_quick", False)
         if (self.answer_open and not quick) or self._stage_panel:  # Rook pins the answer it closed on for Shift+left-click.
             self._emit({"event": "answer_closed", "answer": self.answer,
