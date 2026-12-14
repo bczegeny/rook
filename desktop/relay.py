@@ -278,14 +278,14 @@ relay.py update --check     Print the installed version and the newest one on Gi
 relay.py update [TAG|COMMIT]
                             Update an installed Rook: fetch its source, move the checkout to the newest
                             commit or to TAG or COMMIT, run the installer again when the requirements
-                            changed (on a Mac, also when the helper changed, to rebuild Rook.app), then
+                            changed or a signed Mac helper needs a rebuild, then
                             restart Rook at a quiet moment. Run it yourself in a terminal, since Rook never
                             updates itself: ~/.local/share/rook/venv/bin/python
                             ~/.local/share/rook/live/desktop/relay.py update
 relay.py restart --status   Say whether a restart or overlay reload waits, who asked, why, since when, and what blocks it.
 relay.py restart --cancel   Withdraw a waiting restart or overlay reload so its caller exits without restarting.
-relay.py mac-access [setup|ask|open|wait|restart GRANT|done]
-                            On a Mac: say which permissions Rook.app has, show Apple's prompt for one, or open
+relay.py mac-access [check|setup|ask|open|wait|restart GRANT|done]
+                            On a Mac: say which permissions Rook has, show Apple's prompt for one, or open
                             its System Settings list. setup walks through all four permissions and restarts once.
                             restart saves the onboarding step and restarts Rook through
                             launchd after this turn. done forgets the step. GRANT is microphone, input, screen,
@@ -2987,6 +2987,13 @@ def media_command(argv):
             target = " ".join(rest).strip() or None
         else:
             sys.exit(usage)
+    if action != "status" and desk.IS_MAC and desk.mac_install()[0] == "python":
+        answer = ask_rook(f"mac-media {action}", target or "", wait=10)
+        if answer is not None:  # A lost reply could mean a toggle already reached the player.
+            if not answer.get("ok"):
+                sys.exit(answer.get("error") or "Rook could not confirm the media command.")
+            print(answer["output"])
+            return
     ok, output = media.control(action, target)
     if not ok:
         sys.exit(output)
@@ -3813,7 +3820,7 @@ MAC_ACCESS_GRANTS = ("microphone", "input", "screen", "accessibility")
 
 
 def mac_access(ask=None):
-    """LaunchServices gives an outside caller Rook.app's permission identity. open exits before the app replies."""
+    """Check the login agent's permissions, even when called from Terminal."""
     import tempfile
     flags = ["--request-access", ask] if ask else ["--check-access"]
     timeout = 150 if ask else 10
@@ -3830,8 +3837,15 @@ def mac_access(ask=None):
                 return state
         return None
 
+    host, identity = desk.mac_install()
     try:
-        if helper := os.environ.get("ROOK_MAC_HELPER"):
+        if host == "python":
+            answer = ask_rook("mac-access" + (f" {ask}" if ask else ""), wait=timeout + 2)
+            if answer is not None:
+                if answer.get("ok") and isinstance(answer.get("access"), dict):
+                    return answer["access"]
+                sys.exit(answer.get("error") or "Rook could not read the Mac permissions.")
+        if helper := os.environ.get("ROOK_HELPER") or os.environ.get("ROOK_MAC_HELPER"):
             done = subprocess.run([helper, *flags], capture_output=True, text=True, timeout=timeout, check=True)
             if state := report(done.stdout):
                 return state
@@ -3839,16 +3853,28 @@ def mac_access(ask=None):
             with tempfile.TemporaryDirectory(prefix="rook-access-") as folder:
                 output = Path(folder) / "access.jsonl"
                 output.touch(mode=0o600)
-                subprocess.run(["/usr/bin/open", "-n", "-g", "--stdout", str(output), str(desk.mac_app()),
-                                "--args", *flags], capture_output=True, text=True, timeout=10, check=True)
-                end = time.monotonic() + timeout
-                while time.monotonic() < end:
-                    if state := report(output.read_text()):
-                        return state
-                    time.sleep(0.1)
+                if host == "python":
+                    python = (desk.mac_app() / "Contents/MacOS/Rook" if identity == "Rook" else
+                              desk.data_dir() / "rook/venv/bin/python")
+                    label = f"com.rook.access.{Path(folder).name}"
+                    command = ["launchctl", "submit", "-l", label, "-o", str(output), "--",
+                               str(python) if python.is_file() else sys.executable, str(desk.MAC_HOST), *flags]
+                else:
+                    command = ["/usr/bin/open", "-n", "-g", "--stdout", str(output), str(desk.mac_app()),
+                               "--args", *flags]
+                subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+                try:
+                    end = time.monotonic() + timeout
+                    while time.monotonic() < end:
+                        if state := report(output.read_text()):
+                            return state
+                        time.sleep(0.1)
+                finally:
+                    if host == "python":
+                        subprocess.run(["launchctl", "remove", label], capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError) as error:
-        sys.exit(f"Rook.app could not check the permissions: {error}")
-    sys.exit("Rook.app returned no complete access report. Check the app path and try again.")
+        sys.exit(f"{identity} could not check the permissions: {error}")
+    sys.exit(f"{identity} returned no complete access report. Restart Rook and try again.")
 
 
 def mac_allowed(state, name):
@@ -3874,9 +3900,9 @@ def mac_access_command(argv):
         sys.exit("relay.py mac-access works only on a Mac.")
     saved = desk.state_dir() / "rook/mac-permissions.json"
     verb, grant = (list(argv) + [None, None])[:2]
-    if argv and not (len(argv) == 1 and verb in ("setup", "done") or
+    if argv and not (len(argv) == 1 and verb in ("check", "setup", "done") or
                      len(argv) == 2 and verb in ("ask", "open", "wait", "restart", "kick") and grant in MAC_GRANTS):
-        sys.exit(f"Usage: relay.py mac-access [setup|ask|open|wait|restart {'|'.join(MAC_GRANTS)}|done]")
+        sys.exit(f"Usage: relay.py mac-access [check|setup|ask|open|wait|restart {'|'.join(MAC_GRANTS)}|done]")
     if verb == "open":
         try:
             done = subprocess.run(["/usr/bin/open", f"x-apple.systempreferences:com.apple.preference.security?"
@@ -3917,6 +3943,9 @@ def mac_access_command(argv):
         if mac_wait(grant) and grant in ("input", "screen"):
             restart(grant)
         return
+    if verb == "check":
+        verb = None
+    host, identity = desk.mac_install()
     state = mac_access(grant if verb == "ask" else None)
     if verb == "setup":
         # A person can grant the last permission after a timeout. Resume the pending restart in that case.
@@ -3929,7 +3958,7 @@ def mac_access_command(argv):
                 continue
             desk.ensure_dir(saved.parent)
             atomic_write_text(saved, json.dumps({"step": name, "pending": name, "at": round(time.time())}))
-            print(f"Allow {name} for Rook.app.", flush=True)
+            print(f"Allow {name} for {identity}.", flush=True)
             state = mac_access(name)
             if not mac_allowed(state, name):
                 mac_access_command(["open", name])
@@ -3940,10 +3969,11 @@ def mac_access_command(argv):
         if changed in MAC_ACCESS_GRANTS:
             restart(changed)
         else:
-            print("Rook.app already has all four permissions.")
+            print(f"{identity} already has all four permissions.")
         return
     if not verb:
-        print(f"Rook.app's permissions ({desk.mac_app()}):")
+        path = f" ({desk.mac_app()})" if host == "helper" else ""
+        print(f"{identity}'s permissions{path}:")
     for name in (grant,) if verb else MAC_ACCESS_GRANTS:
         value = state.get(name)
         print(f"{name}: {value if isinstance(value, str) else 'allowed' if mac_allowed(state, name) else 'not allowed'}")
@@ -4049,13 +4079,14 @@ def update_command(argv):
     # same identity, so the permission grants survive. It leaves a Rook.app it did not make as it is. An install made
     # with --service no has neither Rook.app nor its launchd agent in the manifest, and the update keeps that choice.
     service = any(isinstance(e, dict) and e.get("role") in ("mac_app", "launchd_plist") for e in entries)
-    helper = desk.IS_MAC and service and (
+    native_app = desk.IS_MAC and service and manifest.get("mac_host") != "python"
+    helper = native_app and (
         git("diff", "--name-only", old, new, "--", "macos/RookHelper").stdout.split() if new != old else [])
     particles = (not desk.IS_WINDOWS) and (
         bool(particle_flag)
         or bool(git("diff", "--name-only", old, new, "--",
                     "scripts/particles", "scripts/package-particles.sh", "themes/devs/manifest.json").stdout.split()))
-    rebuild_app = bool(desk.IS_MAC and service and (helper or particles))
+    rebuild_app = bool(native_app and (helper or particles))
     note = settings.render(f"{OWNER_START} asked you to install the update, so Rook moved from {old[:7]} to {new[:7]}. "
                            f"Tell {OWNER} in one short sentence that the update is in, and name {new[:7]}.")
 

@@ -896,8 +896,14 @@ def onboard_scan(as_tool=None):
     # Window capture needs the platform's support and Hyprland's window list. Rook's agent may have started before the
     # session's variables reached Rook, so the scan looks for the session itself.
     desk.find_session()
-    # On a Mac, Rook.app's helper captures once the Mac user allows Screen Recording, read from inside Rook.
-    access = desk.PLATFORM.helper_access() if desk.IS_MAC else None  # None: it cannot read the grant here.
+    # On a Mac, the grant belongs to the login service. Terminal may have different permissions.
+    access, identity = None, "Rook"
+    if desk.IS_MAC:
+        host, identity = desk.mac_install()
+        if host == "python":
+            access = (relay.ask_rook("mac-access", wait=12) or {}).get("access")
+        else:
+            access = desk.PLATFORM.helper_access()
     capture = (access is not None and access.get("screen") is True if desk.IS_MAC else
                Path(desk.helper_exe()).is_file() if desk.IS_WINDOWS else
                desk.PLATFORM.supports_capture and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))
@@ -914,7 +920,7 @@ def onboard_scan(as_tool=None):
         "Rook cannot read its Screen Recording permission from here, so this scan cannot tell whether screenshots "
         "work. Run relay.py mac-access to read it." if desk.IS_MAC and access is None else
         "Rook needs macOS's Screen Recording permission for screenshots, and it is not on. Run relay.py mac-access ask "
-        "screen, then relay.py mac-access open screen, and tell the person: \"Turn on Rook in Screen & System Audio "
+        f"screen, then relay.py mac-access open screen, and tell the person: \"Turn on {identity} in Screen & System Audio "
         "Recording, and click Later if macOS offers to quit it.\" Then run relay.py mac-access wait screen, which "
         f"restarts Rook. Say: \"{monthly.strip()}\"" if desk.IS_MAC else
         "Rook cannot take screenshots on this system yet. Say: \"On this computer I can't see your screen yet, so I "
@@ -1621,6 +1627,10 @@ def runtime_failure(detail):
 
 def row_desktop(ctx):
     probe = ctx["desktop"]
+    if desk.IS_MAC and desk.mac_install()[0] == "python":
+        if probe.get("panel"):
+            return True, "Rook's Python desktop host is running.", None
+        return runtime_failure("Rook's Python desktop host is not running.")
     if desk.uses_helper():
         if probe.get("panel"):
             return True, "Rook's panel runs, at the top centre of the screen.", None
@@ -1652,6 +1662,13 @@ def row_particles(_ctx):
             return True, f"Native Rust particle helper is installed at {helper}.", None
         return False, f"Native Rust particle helper is missing at {helper}.", install_again()
     if desk.IS_MAC:
+        if desk.mac_install()[0] == "python":
+            dylib = native_dir / "librook_particles_v2.dylib"
+            if override and os.path.isabs(override) and Path(override).is_file():
+                dylib = Path(override)
+            if dylib.is_file() and dylib.stat().st_size > 0:
+                return True, f"Rook's Metal particle library is installed at {dylib}.", None
+            return False, f"Rook's Metal particle library is missing at {dylib}.", install_again()
         static_lib = native_dir / "librook_particles.a"
         app_bin = mac_app() / "Contents/MacOS/RookHelper"
         metal_linked = None
@@ -1738,7 +1755,7 @@ def row_mic_mac(ctx):
     if not access:
         return False, "Rook may not use the microphone.", (
             "Run relay.py mac-access ask microphone, and have the person click Allow. If no "
-            "dialog appears, they turn on Rook in System Settings, Privacy & Security, Microphone.")
+            f"dialog appears, they turn on {desk.mac_install()[1]} in System Settings, Privacy & Security, Microphone.")
     return True, "Rook may use the microphone.", None
 
 
@@ -1750,6 +1767,10 @@ def row_keys_mac(ctx):
     if access is None:
         return runtime_failure("Rook did not report Input Monitoring access.")
     if not access:
+        host, identity = desk.mac_install()
+        if host == "python":
+            return False, f"Input Monitoring is off for {identity}.", (
+                f"Run relay.py mac-access setup. Enable {identity} in System Settings under Input Monitoring.")
         return False, "Input Monitoring is not on for this Rook, so it cannot hear its talk key.", (
             f"Run relay.py mac-access setup. If needed, run open -R {mac_app()} and tell the person: \"Turn on Rook in "
             "Input Monitoring. If Rook is not in the list, drag it in from the Finder window I opened, or click + "
@@ -2172,7 +2193,8 @@ def check_verify():
             (alt_native / "use-gl").unlink()
             # macOS uses mac_app() (e.g. /Applications/Rook.app) and inspects otool -L when RookHelper exists.
             custom_app = base / "Applications/Rook.app"
-            with patch.object(desk, "IS_MAC", True), patch.object(desk, "mac_app", return_value=custom_app):
+            with patch.object(desk, "IS_MAC", True), patch.object(desk, "mac_app", return_value=custom_app), \
+                    patch.dict(os.environ, ROOK_MAC_HOST="helper"):
                 got_p = by_id(verify(["particles"], say=said.append, settle=0))
                 assert got_p["particles"]["ok"] is False and "WebKit fallback" in got_p["particles"]["detail"], got_p
                 (data / "native/librook_particles.a").write_bytes(b"ar")
@@ -2189,6 +2211,12 @@ def check_verify():
                 otool_out.write_text("\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal\n")
                 got_p = by_id(verify(["particles"], say=said.append, settle=0))
                 assert got_p["particles"]["ok"] is True and str(helper_bin) in got_p["particles"]["detail"], got_p
+                with patch.dict(os.environ, ROOK_MAC_HOST="python"):
+                    assert not row_particles({})[0]
+                    dylib = data / "native/librook_particles_v2.dylib"
+                    dylib.write_bytes(b"metal")
+                    assert row_particles({})[0] and str(dylib) in row_particles({})[1]
+                    dylib.unlink()
                 (data / "native/librook_particles.a").unlink()
                 (bin_dir / "otool").unlink()
             assert {"probe agent", "probe keys", "probe mic", "probe desktop", "probe python"} <= set(asked), asked

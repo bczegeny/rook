@@ -1635,7 +1635,8 @@ esac
         output.write_text('{"type":"other"}\n' + json.dumps(state) + "\n")
         return subprocess.CompletedProcess(args, 0)
 
-    with patch.object(desk, "IS_MAC", True), patch.object(subprocess, "run", side_effect=launch), \
+    with patch.object(desk, "IS_MAC", True), patch.dict(os.environ, ROOK_MAC_HOST="helper"), \
+            patch.object(subprocess, "run", side_effect=launch), \
             patch.object(subprocess, "Popen") as restart, patch.object(ob.relay, "write_note"), \
             contextlib.redirect_stdout(io.StringIO()) as out:
         mac_access_command(["ask", "accessibility"])
@@ -1663,6 +1664,32 @@ esac
                 assert "no complete access report" in str(stop)
             else:
                 raise AssertionError("The permission check accepted a missing report.")
+    # A Terminal session reads the installed host choice. Only a stopped daemon needs a launchd job.
+    with tempfile.TemporaryDirectory() as directory, patch.object(desk, "IS_MAC", True), \
+            patch.object(desk, "data_dir", return_value=Path(directory)), patch.object(subprocess, "run") as run, \
+            patch.object(ob.relay, "ask_rook", return_value={"ok": True, "access": state}) as ask, \
+            contextlib.redirect_stdout(io.StringIO()) as out:
+        data = Path(directory) / "rook"
+        data.mkdir()
+        (data / "install-manifest.json").write_text('{"mac_host":"python","mac_tier":2}')
+        mac_access_command(["check"])
+        assert "Rook's permissions" in out.getvalue() and "Rook.app" not in out.getvalue()
+        ask.assert_called_once_with("mac-access", wait=12)
+        mac_access_command(["ask", "screen"])
+        ask.assert_called_with("mac-access screen", wait=152)
+        assert not run.called
+
+        def once(args, **kwargs):
+            if args[:2] == ["launchctl", "submit"]:
+                assert args[-2:] == [str(desk.MAC_HOST), "--check-access"]
+                Path(args[args.index("-o") + 1]).write_text(json.dumps(state) + "\n")
+            else:
+                assert args[:2] == ["launchctl", "remove"]
+
+        ask.return_value, run.side_effect = None, once
+        with patch.dict(os.environ, ROOK_MAC_HOST="python", ROOK_MAC_TIER="1"):
+            mac_access_command([])
+            assert "python3.12's permissions" in out.getvalue() and run.call_count == 2
     # Codex may finish OAuth during registration. No second login or clipboard change is needed then.
     url = "http://127.0.0.1:3773/mcp"
     signed = [{"name": "t3", "transport": {"url": url}, "enabled": True, "auth_status": "o_auth"}]
@@ -3686,6 +3713,7 @@ def check_deploy():
     change needs a note, one that restarts and answers ready, and one that never does, which the real recovery tool
     rolls back once. The probe of a real tree, schema check included, is rook-start's."""
     from dataclasses import replace
+    from unittest.mock import patch
     import deploy
     import fcntl
     import tempfile
@@ -3895,6 +3923,18 @@ exit 1
             assert not any(e.get("role") == "particles" for e in rolled["entries"])
             assert any(e.get("role") == "rook_venv" for e in rolled["entries"])
             assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+            # Even with a login service, a Python host updates particles without rebuilding the app.
+            rolled["mac_host"] = "python"
+            rolled["entries"].append({"role": "launchd_plist", "created": True})
+            manifest_path.write_text(json.dumps(rolled))
+            inst.write_text(f'printf "%s\\n" "$*" > "{inst_log}"\nexit 1\n')
+            with patch.dict(globals(), ROOT=repo), patch.dict(os.environ, XDG_DATA_HOME=str(data_root)), \
+                    patch.object(desk, "IS_MAC", True):
+                try:
+                    update_command(["--build-particles"])
+                except SystemExit as exc:
+                    assert "kept the previous native particles" in str(exc), exc
+                assert "--service no" in inst_log.read_text()
     print("Relay deploy: all checks passed.")
 
 

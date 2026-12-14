@@ -42,6 +42,8 @@
       "desktop/desk.py"
     ],
     "presence": [
+      "desktop/mac_host.py",
+      "desktop/mac_host_metal.py",
       "desktop/overlay.py",
       "desktop/panel_feed.py",
       "desktop/panel_prs.py",

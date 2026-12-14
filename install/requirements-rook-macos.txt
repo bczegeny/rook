@@ -1,6 +1,6 @@
 # Pinned Python dependencies with SHA256 hashes for Rook and its AirType speech recogniser on macOS arm64 (Python 3.12).
 # Same versions as requirements-rook.txt, without the Linux-only evdev. pynput is left out: Rook never uses AirType's
-# paste or hotkey code, the only code that imports it, and on macOS it would pull in pyobjc.
+# paste or hotkey code. The Python Mac host uses the PyObjC wheels below.
 # Input: numpy==2.5.5 platformdirs==4.13.0 pyperclip==1.11.0 sherpa-onnx==1.13.8 sounddevice==0.5.6 soundfile==0.14.0
 # Generated with: uv pip compile --no-header --no-annotate --generate-hashes --python-version 3.12 --python-platform aarch64-apple-darwin
 cffi==2.1.1 \
@@ -281,3 +281,22 @@ soundfile==0.14.0 \
 typing-extensions==4.16.0 \
     --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8 \
     --hash=sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5
+# PyObjC 13.1 universal2 wheels for CPython 3.12.
+pyobjc-core==13.1 \
+    --hash=sha256:0882594c79adee620a30dcb9ef370dcc2d40c43d5039aa44432b2d36b5af00ff
+pyobjc-framework-Cocoa==13.1 \
+    --hash=sha256:97c0be3d7142597a7d895fe5e79721e9d2500a472136c017f0cbf27b18d3dda1
+pyobjc-framework-Quartz==13.1 \
+    --hash=sha256:c7806ed9f79778b2668c79ce8dc1bc540bfc1de0f77a143eea289dcc078ffb77
+pyobjc-framework-WebKit==13.1 \
+    --hash=sha256:8e3b7ad228dfe609b8d608d7c26512f1fd06333b3ce4e93453fd1d4b9c038b7a
+pyobjc-framework-Metal==13.1 \
+    --hash=sha256:0fa1f98c89d6aecaa4652105ead2cc47df6f11248b661339a18e6004f47f31ba
+pyobjc-framework-AVFoundation==13.1 \
+    --hash=sha256:788402cd9b263f119d696466c9776530447c709b4e682eecc64fbbafa6b78874
+pyobjc-framework-ScreenCaptureKit==13.1 \
+    --hash=sha256:f8ac6398261198f793998dfe059740a33d444d4410a2ad1b4734af578f42857e
+pyobjc-framework-CoreAudio==13.1 \
+    --hash=sha256:ba7738d35e484d95713e4ade20730a72db8855fe246a84f192d4942643723053
+pyobjc-framework-CoreMedia==13.1 \
+    --hash=sha256:a1030ef92817a6ee8ded1e36db23ad342f0115beb736c6af88c44cf3400117d6

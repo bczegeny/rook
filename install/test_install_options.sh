@@ -28,6 +28,12 @@ dry_run() {
 source="https://example.invalid/rook.git"
 out="$(dry_run --build-particles)"
 [[ "$out" == *"librook_particles.a"* && "$out" == *"Would build"* && "$out" == *"skipping prebuilt download"* ]]
+stub xcode-select 'exit 97'
+out="$(dry_run --mac-host python)"
+[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"UV_PYTHON_INSTALL_DIR="* && "$out" != *"build and sign"* ]]
+out="$(dry_run --mac-host=python --mac-tier=2 --build-particles)"
+[[ "$out" == *"Would build"* && "$out" == *"Python shim"* ]]
+stub xcode-select 'exit 0'
 out="$(ROOK_BUILD_PARTICLES=1 dry_run --no-particles)"
 [[ "$out" == *"Skipped native particles"* && "$out" != *"Would build"* ]]
 expected="$(dry_run --source "$source" --from-cache "$cache" --voice small)"
@@ -71,7 +77,7 @@ case "$1:$2" in
     dir="$XDG_CACHE_HOME/custom models/example"
     printf "%s\n" "$2" example 1KB example.invalid "$dir"
     if [ -f "$dir/tokens.txt" ]; then echo 1; else echo 0; fi ;;
-  -:*/settings.json|*/desktop/relay.py:verify) exec /usr/bin/python3 "$@" ;;
+  -:*/settings.json|*/desktop/relay.py:verify|*/desktop/mac_host.py:--make-tier2-shim) exec /usr/bin/python3 "$@" ;;
   *) exit 97 ;;
 esac
 SH
@@ -145,12 +151,13 @@ rm -f "$model"
 mv "$model.saved" "$model"
 release_dir="$cache/release"
 mkdir -p "$release_dir"
-python3 - "$release_dir" <<'PY'
+for format in a dylib; do
+python3 - "$release_dir" "$format" <<'PY'
 import gzip, hashlib, io, json, sys, tarfile
 from pathlib import Path
 
 out = Path(sys.argv[1])
-lib_name = "librook_particles.a"
+lib_name = "librook_particles." + sys.argv[2]
 lib_bytes = b"!<arch>\nfake-metal-staticlib"
 lib_sha = hashlib.sha256(lib_bytes).hexdigest()
 manifest = dict(version="main", abi_version=2, target="aarch64-apple-darwin", filename=lib_name,
@@ -162,11 +169,14 @@ with tarfile.open(fileobj=tar_buf, mode="w") as tar:
         info = tarfile.TarInfo(fname)
         info.size = len(payload)
         tar.addfile(info, io.BytesIO(payload))
-archive_name = "rook-particles-main-aarch64-apple-darwin.tar.gz"
+prefix = "rook-particles-dylib" if sys.argv[2] == "dylib" else "rook-particles"
+archive_name = f"{prefix}-main-aarch64-apple-darwin.tar.gz"
 archive_bytes = gzip.compress(tar_buf.getvalue(), 9, mtime=0)
 (out / archive_name).write_bytes(archive_bytes)
-(out / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(archive_bytes).hexdigest()}  {archive_name}\n")
+with (out / "SHA256SUMS.txt").open("a") as sums:
+    sums.write(f"{hashlib.sha256(archive_bytes).hexdigest()}  {archive_name}\n")
 PY
+done
 
 stub uv 'case "$1" in python) echo "cpython-3.12.14-macos-aarch64-none";; esac; exit 0'
 stub cargo 'echo "cargo should not be invoked" >&2; exit 97'
@@ -193,10 +203,13 @@ case "\$url" in
     cp "$release_dir/SHA256SUMS.txt" "\$out" ;;
   https://github.com/topmass/rook/releases/download/native-main/rook-particles-main-aarch64-apple-darwin.tar.gz)
     cp "$release_dir/rook-particles-main-aarch64-apple-darwin.tar.gz" "\$out" ;;
+  https://github.com/topmass/rook/releases/download/native-main/rook-particles-dylib-main-aarch64-apple-darwin.tar.gz)
+    cp "$release_dir/rook-particles-dylib-main-aarch64-apple-darwin.tar.gz" "\$out" ;;
   *) exit 92 ;;
 esac
 SH
 chmod +x "$bin/curl"
+cp "$bin/curl" "$cache/prebuilt-curl"
 
 # Point HOME to scratch so ~/.cargo/bin on the host never leaks into the test.
 out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex)"
@@ -222,13 +235,15 @@ if [ "${1:-}" = "--fingerprint" ]; then
   exit 0
 fi
 out=""
+format=a
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --out) out="$2"; shift 2 ;;
+    --format) format="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
-printf 'local-built-staticlib' >"$out/librook_particles.a"
+printf 'local-built-%s' "$format" >"$out/librook_particles.$format"
 if [ -n "${ROOK_TEST_BUILD_LOG:-}" ]; then echo built >>"$ROOK_TEST_BUILD_LOG"; fi
 SH
 chmod +x "$data/live/scripts/package-particles.sh"
@@ -264,4 +279,65 @@ rm -f "$bin/cargo" "$data/native/librook_particles.a"
 rc=0
 out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)" || rc=$?
 [[ "$rc" -ne 0 && "$out" == *"Cargo is not installed"* && "$out" == *"--prebuilt-particles"* ]]
+
+# The Python login service has no compiler or helper source. Each rerun must reuse the private Python.
+cp "$cache/prebuilt-curl" "$bin/curl"
+stub xcode-select 'exit 97'
+stub uv 'case "$1:$2" in
+  python:list) echo "cpython-3.12.14-macos-aarch64-none" ;;
+  python:install)
+    [ "$3" = 3.12.14 ] && [ "$UV_PYTHON_INSTALL_DIR" = "$XDG_DATA_HOME/rook/python" ] || exit 97
+    dest="$UV_PYTHON_INSTALL_DIR/cpython-$3-macos-aarch64-none/bin"
+    mkdir -p "$dest"
+    ln -s /usr/bin/python3 "$dest/python3.12" || exit 97 ;;
+esac'
+mkdir -p "$data/live/launchd"
+cp "$root/launchd/install.sh" "$data/live/launchd/"
+install_python_host() {
+  HOME="$cache/empty-home" ROOK_SYSTEM_APPS="$cache/no-apps" bash "$root/install/install.sh" \
+    --use-existing-env --voice-model no --recogniser no --service yes --agent codex "$@"
+}
+out="$(install_python_host --mac-host python --prebuilt-particles)"
+[[ "$out" == *"librook_particles_v2.dylib (prebuilt (native-main))"* && -s "$data/native/librook_particles_v2.dylib" ]]
+plist="$cache/empty-home/Library/LaunchAgents/com.rook.companion.plist"
+python3 - "$data" "$plist" <<'PY'
+import json, plistlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+manifest = json.loads((root / "install-manifest.json").read_text())
+assert (manifest["mac_host"], manifest["mac_tier"], manifest["mac_python"]) == ("python", 1, "3.12.14")
+agent = plistlib.loads(Path(sys.argv[2]).read_bytes())
+assert agent["ProgramArguments"][:2] == [str(root / "venv/bin/python"), str(root / "live/desktop/rook.py")]
+env = agent["EnvironmentVariables"]
+assert env["ROOK_MAC_HOST"] == "python" and ".cargo/bin" in env["PATH"]
+PY
+stub cargo 'exit 0'
+stub curl 'exit 97'
+out="$(install_python_host --mac-host python --build-particles)"
+[[ "$(cat "$data/native/librook_particles_v2.dylib")" == local-built-dylib ]]
+out="$(install_python_host)"
+[[ "$out" == *"already up to date at $data/native/librook_particles_v2.dylib"* ]]
+
+# Switch a loaded Tier 1 agent to the real Tier 2 shim without building or signing a helper.
+mkdir -p "$data/venv/lib/python3.12/site-packages"
+cp "$root/desktop/mac_host.py" "$root/desktop/mac_host_metal.py" "$data/live/desktop/"
+stub launchctl 'echo "$*" >>"$HOME/reload.log"'
+out="$(install_python_host --mac-tier 2)"
+domain="gui/$(id -u)"
+job="$domain/com.rook.companion"
+diff -u "$cache/empty-home/reload.log" - <<EOF
+print $job
+bootout $job
+bootstrap $domain $plist
+bootout $job.daily
+bootstrap $domain $cache/empty-home/Library/LaunchAgents/com.rook.companion.daily.plist
+EOF
+python3 - "$plist" <<'PY'
+import plistlib, sys
+from pathlib import Path
+agent = plistlib.loads(Path(sys.argv[1]).read_bytes())
+program, script = agent["ProgramArguments"][:2]
+assert program.endswith("/Rook.app/Contents/MacOS/Rook") and Path(program).is_file()
+assert script.endswith("/desktop/rook.py") and agent["EnvironmentVariables"]["ROOK_MAC_TIER"] == "2"
+PY
 printf 'Installer options passed.\n'

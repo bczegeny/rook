@@ -1,0 +1,1823 @@
+#!/usr/bin/env python3
+"""Rook's macOS presence window, talk keys and desktop services."""
+import argparse
+import ctypes as C
+import json
+import math
+import os
+import plistlib
+import queue
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+if __package__:
+    from . import mac_host_metal as metal
+else:
+    import mac_host_metal as metal
+
+
+def load_frameworks():
+    global A, NS, Q, objc, AppHelper
+    import AppKit as A
+    import Foundation as NS
+    import Quartz as Q
+    import objc
+    from PyObjCTools import AppHelper
+
+
+def number(n):
+    return type(n) in (int, float) and math.isfinite(n)
+
+
+def messages():
+    # A daemon can exit with stdin still open. Avoid a buffered reader lock during Python shutdown.
+    with os.fdopen(os.dup(0), "rb") as stream:
+        for line in stream:
+            try:
+                body = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(body, dict):
+                yield body
+
+
+stdout_lock = threading.Lock()
+
+
+def write_json(payload):
+    with stdout_lock:
+        print(json.dumps(payload, separators=(",", ":"), allow_nan=False), flush=True)
+
+
+def write_output(output):
+    try:
+        for payload in iter(output.get, None):
+            write_json(payload)
+    except BrokenPipeError:
+        AppHelper.callAfter(stop_app)
+
+
+SETTLE = 0.15
+MODIFIERS = {"Shift": 1 << 17, "Control": 1 << 18, "Option": 1 << 19, "Command": 1 << 20}
+MOD_MASK = sum(MODIFIERS.values())
+FUNCTION_KEYS = (122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90)
+TALK_KEYS = {
+    "RightAlt": (61, 58, MODIFIERS["Option"]), "RightMeta": (54, 55, MODIFIERS["Command"]),
+    "RightCtrl": (62, 59, MODIFIERS["Control"]), "RightShift": (60, 56, MODIFIERS["Shift"]),
+    **{f"F{i}": (code, -1, 0) for i, code in enumerate(FUNCTION_KEYS, 1) if i >= 13},
+}
+
+
+class TalkKeyMachine:
+    def __init__(self, name="RightAlt"):
+        self.name = name
+        self.code, self.left_code, self.flag = TALK_KEYS[name]
+        self.held = self.left_held = self.pending = self.chorded = False
+        self.down_at = 0.0
+
+    def event(self, action, ts, **fields):
+        return {"type": "talk_key", "action": action, "key": self.name, "ts": ts, **fields}
+
+    def chord(self, ts):
+        if not self.held or self.chorded:
+            return []
+        self.chorded = True
+        if self.pending:
+            self.pending = False
+            return []
+        return [self.event("chord_cancel", ts)]
+
+    def resync(self, down, ts):
+        self.left_held = self.left_code >= 0 and down(self.left_code)
+        if not self.held or down(self.code):
+            return []
+        out = self.chord(ts)
+        self.held = self.chorded = self.pending = False
+        return out
+
+    def handle(self, kind, code, flags, repeat, ts):
+        if kind == "flags":
+            if code == self.left_code:
+                self.left_held = not self.left_held
+            if not flags & self.flag:
+                self.left_held = False
+        if code != self.code:
+            return self.chord(ts) if kind in ("flags", "keyDown") else []
+        if self.flag:
+            if kind != "flags":
+                return []
+            # The left twin can keep the shared modifier flag set during a release.
+            kind = "keyUp" if self.held else "keyDown" if flags & self.flag else ""
+        if kind == "keyDown" and not repeat and not self.held:
+            if flags & MOD_MASK & ~self.flag or self.left_held:
+                return []
+            self.held, self.pending, self.chorded, self.down_at = True, bool(self.flag), False, ts
+            return [] if self.pending else [self.event("down", ts)]
+        if kind == "keyUp" and self.held:
+            out = [self.event("down", self.down_at)] if self.pending else []
+            if not self.chorded:
+                out.append(self.event("up", ts, held=max(0.0, ts - self.down_at)))
+            self.held = self.pending = self.chorded = False
+            return out
+        return []
+
+    def tick(self, ts):
+        if self.held and self.pending and ts - self.down_at >= SETTLE - 0.01:
+            self.pending = False
+            return [self.event("down", self.down_at)]
+        return []
+
+
+def real_down(code):
+    return Q.CGEventSourceKeyState(Q.kCGEventSourceStateCombinedSessionState, code)
+
+
+def uptime():
+    return NS.NSProcessInfo.processInfo().systemUptime()
+
+
+class EventTapHost:
+    def __init__(self, emit, keys=None):
+        self.emit = emit
+        self.machines = {"RightAlt": TalkKeyMachine()}
+        self.tap = self.source = None
+        if keys is not None:
+            self.arm([k.strip() for k in keys.split(",") if k.strip()], 0)
+
+    def arm(self, keys, ts, down=None):
+        why = None
+        if not isinstance(keys, list) or not keys:
+            why = "No talk keys were given."
+        else:
+            for name in keys:
+                if not isinstance(name, str) or name not in TALK_KEYS:
+                    why = f"{'<null>' if name is None else name} is not a talk key on a Mac."
+                    break
+        if why:
+            self.emit({"type": "talk_keys_refused", "keys": list(self.machines),
+                       "reason": f"{why} The talk keys stay {', '.join(self.machines)}."})
+            return
+        armed = {}
+        for name in dict.fromkeys(keys):
+            machine = self.machines.get(name)
+            if not machine:
+                machine = TalkKeyMachine(name)
+                if down or self.tap:
+                    machine.resync(down or real_down, ts)
+            armed[name] = machine
+        for name, machine in self.machines.items():
+            if name not in armed:
+                for item in machine.chord(ts):
+                    self.emit(item)
+        self.machines = armed
+        self.emit({"type": "talk_keys_armed", "keys": list(armed)})
+
+    def dispatch(self, method, *args):
+        for machine in self.machines.values():
+            for item in method(machine, *args):
+                self.emit(item)
+
+    def simulate(self, line):
+        kind = line.get("event")
+        try:
+            ts = float(line.get("ts", 0))
+        except (ValueError, TypeError):
+            ts = 0.0
+        keys = line.get("keysDown")
+        down = (keys if isinstance(keys, list) else []).__contains__
+        if kind == "talk_keys":
+            self.arm(line.get("keys"), ts, down)
+        elif kind == "reenabled":
+            self.dispatch(TalkKeyMachine.resync, down, ts)
+        elif kind == "tick":
+            self.dispatch(TalkKeyMachine.tick, ts)
+        elif kind in ("flags", "keyDown", "keyUp"):
+            try:
+                code = int(line.get("keyCode", 0))
+            except (ValueError, TypeError):
+                code = 0
+            names = line.get("down")
+            flags = sum(flag for name, flag in MODIFIERS.items() if isinstance(names, list) and name in names)
+            repeat = line.get("autorepeat")
+            if isinstance(repeat, str):
+                repeat = repeat.strip().lower().startswith(("y", "t", "1"))
+            self.dispatch(TalkKeyMachine.handle, kind, code, flags, kind == "keyDown" and bool(repeat), ts)
+
+    def callback(self, proxy, kind, event, context):
+        if kind in (Q.kCGEventTapDisabledByTimeout, Q.kCGEventTapDisabledByUserInput):
+            Q.CGEventTapEnable(self.tap, True)
+            self.dispatch(TalkKeyMachine.resync, real_down, uptime())
+        elif kind in self.kinds:
+            code = Q.CGEventGetIntegerValueField(event, Q.kCGKeyboardEventKeycode)
+            repeat = kind == Q.kCGEventKeyDown and Q.CGEventGetIntegerValueField(event, Q.kCGKeyboardEventAutorepeat)
+            self.dispatch(TalkKeyMachine.handle, self.kinds[kind], code, Q.CGEventGetFlags(event), repeat, uptime())
+            if kind == Q.kCGEventFlagsChanged and any(m.pending and m.code == code for m in self.machines.values()):
+                AppHelper.callLater(SETTLE, lambda: self.dispatch(TalkKeyMachine.tick, uptime()))
+        return event
+
+    def start(self):
+        if not Q.CGPreflightListenEventAccess():
+            self.emit({"type": "keys_unavailable", "reason": f"Input Monitoring permission is not granted for {tcc_name()}."})
+            return
+        self.kinds = {Q.kCGEventFlagsChanged: "flags", Q.kCGEventKeyDown: "keyDown", Q.kCGEventKeyUp: "keyUp"}
+        self.tap = Q.CGEventTapCreate(Q.kCGSessionEventTap, Q.kCGHeadInsertEventTap, Q.kCGEventTapOptionListenOnly,
+                                      sum(1 << k for k in self.kinds), self.callback, None)
+        if not self.tap:
+            self.emit({"type": "keys_unavailable", "reason": "Could not create listen-only event tap."})
+            return
+        import CoreFoundation as CF
+        self.source = CF.CFMachPortCreateRunLoopSource(None, self.tap, 0)
+        CF.CFRunLoopAddSource(CF.CFRunLoopGetMain(), self.source, CF.kCFRunLoopCommonModes)
+        Q.CGEventTapEnable(self.tap, True)
+        self.dispatch(TalkKeyMachine.resync, real_down, uptime())
+        self.emit({"type": "keys_ready", "keys": list(self.machines)})
+
+    def stop(self):
+        if self.tap:
+            import CoreFoundation as CF
+            Q.CGEventTapEnable(self.tap, False)
+            CF.CFRunLoopRemoveSource(CF.CFRunLoopGetMain(), self.source, CF.kCFRunLoopCommonModes)
+            CF.CFMachPortInvalidate(self.tap)
+            self.tap = self.source = None
+
+
+QUICK_MODS = {"Ctrl": 4096, "Alt": 2048, "Shift": 512, "Meta": 256}
+QUICK_KEYS = {"Space": 49, "Return": 36, "Tab": 48, "BackSpace": 51, "Escape": 53,
+              **{f"F{i}": key for i, key in enumerate(FUNCTION_KEYS, 1)}}
+ANSI = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-=[];',./`",
+                (0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13,
+                 7, 16, 6, 29, 18, 19, 20, 21, 23, 22, 26, 28, 25, 27, 24, 33, 30, 41, 39, 43, 47, 44, 50)))
+
+
+def quick_chord(chord, translate=None):
+    *parts, key = chord.split("+")
+    mods = 0
+    for part in parts:
+        flag = QUICK_MODS.get(part)
+        if not flag or mods & flag:
+            return None
+        mods |= flag
+    if not mods or mods == QUICK_MODS["Shift"] or len(parts) > 3:
+        return None
+    if key in QUICK_KEYS:
+        return QUICK_KEYS[key], mods
+    if key in ANSI:
+        return (translate(key) if translate else ANSI[key]), mods
+    return None
+
+
+# ctypes requires the ms layout for the two-byte packing in Carbon headers.
+class EventHotKeyID(C.Structure):
+    _layout_ = "ms"
+    _pack_ = 2
+    _fields_ = [("signature", C.c_uint32), ("id", C.c_uint32)]
+
+
+class EventTypeSpec(C.Structure):
+    _layout_ = "ms"
+    _pack_ = 2
+    _fields_ = [("eventClass", C.c_uint32), ("eventKind", C.c_uint32)]
+
+
+class QuickKey:
+    signature = int.from_bytes(b"Rook", "big")
+
+    def __init__(self, host):
+        self.host = host
+        self.hot_key = self.chord = self.current = None
+        self.held = False
+        self.serial = 0
+        self.handler = C.c_void_p()
+        lib = self.lib = C.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+        p, i, u, s = C.c_void_p, C.c_int32, C.c_uint32, C.c_uint16
+        callback = C.CFUNCTYPE(i, p, p, p)
+        for name, result, args in (
+            ("GetApplicationEventTarget", p, []),
+            ("InstallEventHandler", i, [p, callback, u, C.POINTER(EventTypeSpec), p, C.POINTER(p)]),
+            ("RemoveEventHandler", i, [p]), ("GetEventKind", u, [p]),
+            ("GetEventParameter", i, [p, u, u, p, u, p, C.POINTER(EventHotKeyID)]),
+            ("RegisterEventHotKey", i, [u, u, EventHotKeyID, p, u, C.POINTER(p)]),
+            ("UnregisterEventHotKey", i, [p]), ("CopySymbolicHotKeys", i, [C.POINTER(p)]),
+            ("TISCopyCurrentKeyboardLayoutInputSource", p, []), ("TISGetInputSourceProperty", p, [p, p]),
+            ("CFRelease", None, [p]), ("CFDataGetBytePtr", p, [p]), ("LMGetKbdType", C.c_uint8, []),
+            ("UCKeyTranslate", i, [p, s, s, u, u, u, C.POINTER(u), u, C.POINTER(u), C.POINTER(s)]),
+        ):
+            fn = getattr(lib, name)
+            fn.restype, fn.argtypes = result, args
+        self.callback = callback(self.key_event)
+        keyboard = int.from_bytes(b"keyb", "big")
+        events = (EventTypeSpec * 2)((keyboard, 5), (keyboard, 6))
+        self.target = lib.GetApplicationEventTarget()
+        lib.InstallEventHandler(self.target, self.callback, 2, events, None, C.byref(self.handler))
+
+    def key_event(self, next_handler, event, context):
+        key = EventHotKeyID()
+        status = self.lib.GetEventParameter(event, int.from_bytes(b"----", "big"), int.from_bytes(b"hkid", "big"),
+                                            None, C.sizeof(key), None, C.byref(key))
+        if status or key.signature != self.signature or key.id != self.serial or not self.hot_key:
+            return -9874  # eventNotHandledErr
+        if self.lib.GetEventKind(event) == 6:
+            self.held = False
+        elif not self.held:
+            self.held = True
+            self.host.page("toggleQuickType", "toggle")
+            if self.host.tap:
+                self.host.tap.dispatch(TalkKeyMachine.chord, uptime())
+            self.host.emit({"event": "quick_key"})
+        return 0
+
+    def translate(self, key):
+        lib = self.lib
+        source = lib.TISCopyCurrentKeyboardLayoutInputSource()
+        if source:
+            try:
+                data = lib.TISGetInputSourceProperty(source, C.c_void_p.in_dll(lib, "kTISPropertyUnicodeKeyLayoutData"))
+                if data:
+                    layout = lib.CFDataGetBytePtr(data)
+                    keyboard = lib.LMGetKbdType()
+                    for code in range(51):
+                        dead, count, char = C.c_uint32(), C.c_uint32(), C.c_uint16()
+                        status = lib.UCKeyTranslate(layout, code, 3, 0, keyboard, 1, C.byref(dead), 1,
+                                                    C.byref(count), C.byref(char))
+                        if not status and count.value == 1 and chr(char.value).upper() == key:
+                            return code
+            finally:
+                lib.CFRelease(source)
+        return ANSI[key]
+
+    def symbolic_owner(self, code, mods):
+        keys = C.c_void_p()
+        if self.lib.CopySymbolicHotKeys(C.byref(keys)) or not keys:
+            return None
+        try:
+            for entry in objc.objc_object(c_void_p=keys.value):
+                if (entry.get("kHISymbolicHotKeyEnabled") and entry.get("kHISymbolicHotKeyCode") == code
+                        and entry.get("kHISymbolicHotKeyModifiers") == mods):
+                    return "Spotlight" if (code, mods) == (49, 256) else "macOS"
+        finally:
+            self.lib.CFRelease(keys)
+        return None
+
+    def unregister(self):
+        if self.hot_key:
+            self.lib.UnregisterEventHotKey(self.hot_key)
+        self.hot_key = self.current = None
+        self.held = False
+
+    def arm(self, chord, request=None):
+        reason = owner = None
+        if chord in (None, "off"):
+            self.unregister()
+            chord = None
+        elif not (parsed := quick_chord(chord, self.translate)):
+            reason = "Rook cannot use this shortcut. Choose a different key combination."
+        elif parsed != self.current:
+            owner = self.symbolic_owner(*parsed)
+            key, replacement = EventHotKeyID(self.signature, self.serial + 1), C.c_void_p()
+            status = (self.lib.RegisterEventHotKey(*parsed, key, self.target, 1, C.byref(replacement))
+                      if self.handler else -9874)
+            if not status:
+                self.unregister()
+                self.hot_key, self.serial, self.current = replacement, key.id, parsed
+            elif owner == "Spotlight":
+                reason = "Spotlight uses Command+Space. Disable its shortcut in System Settings or choose another shortcut."
+            elif owner:
+                reason = "macOS uses this shortcut. Change it in System Settings or choose another shortcut."
+            elif status == -9878:
+                owner = "another app"
+                reason = "Another app uses this shortcut. Choose another shortcut or change the other app's shortcut."
+            else:
+                reason = "macOS could not register this shortcut. Choose a different key combination."
+        if not reason:
+            self.chord = chord
+        if request is not None:
+            response = {"event": "quick_key_armed", "request_id": request, "key": chord}
+            if reason:
+                response.update(event="quick_key_refused", reason=reason, owner=owner or "macOS")
+            self.host.emit(response)
+
+    def stop(self):
+        self.unregister()
+        if self.handler:
+            self.lib.RemoveEventHandler(self.handler)
+
+
+def accessibility(prompt=False):
+    lib = C.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+    if not prompt:
+        lib.AXIsProcessTrusted.argtypes = []
+        lib.AXIsProcessTrusted.restype = C.c_bool
+        return lib.AXIsProcessTrusted()
+    lib.AXIsProcessTrustedWithOptions.argtypes = [C.c_void_p]
+    lib.AXIsProcessTrustedWithOptions.restype = C.c_bool
+    key = objc.objc_object(c_void_p=C.c_void_p.in_dll(lib, "kAXTrustedCheckOptionPrompt").value)
+    options = NS.NSDictionary.dictionaryWithObject_forKey_(True, key)
+    return lib.AXIsProcessTrustedWithOptions(objc.pyobjc_id(options))
+
+
+def check_access():
+    import AVFoundation as AV
+    status = AV.AVCaptureDevice.authorizationStatusForMediaType_(AV.AVMediaTypeAudio)
+    return {"type": "access", "microphone": {1: "restricted", 2: "denied", 3: "allowed"}.get(status, "not asked"),
+            "input": bool(Q.CGPreflightListenEventAccess()), "screen": bool(Q.CGPreflightScreenCaptureAccess()),
+            "accessibility": accessibility()}
+
+
+GRANTS = ("microphone", "input", "screen", "accessibility")
+
+
+def request_access(grant, done):
+    if grant == "microphone":
+        import AVFoundation as AV
+        timer = NS.NSTimer.scheduledTimerWithTimeInterval_repeats_block_(120, False, lambda _: done(check_access()))
+
+        def answered():
+            if timer.isValid():
+                timer.invalidate()
+                done(check_access())
+
+        AV.AVCaptureDevice.requestAccessForMediaType_completionHandler_(
+            AV.AVMediaTypeAudio, lambda granted: AppHelper.callAfter(answered))
+        return
+    if grant == "input":
+        Q.CGRequestListenEventAccess()
+    elif grant == "screen":
+        Q.CGRequestScreenCaptureAccess()
+    elif grant == "accessibility":
+        accessibility(True)
+    else:
+        raise ValueError("Usage: RookHelper --request-access microphone|input|screen|accessibility")
+    AppHelper.callLater(0.5, lambda: done(check_access()))
+
+
+def tcc_name():
+    exe = Path(sys.executable)
+    if os.environ.get("ROOK_MAC_TIER") == "2" or exe.parent.name == "MacOS":
+        return "Rook"
+    return exe.name or "python3.12"
+
+
+MEDIA_KEYS = {"play": 16, "play-pause": 16, "next": 17, "previous": 18}
+MEDIA_USAGE = "Usage: RookHelper --media-key play"
+CAPTURE_USAGE = "Usage: RookHelper --capture-focused --max-width PIXELS"
+
+
+def media_key(action):
+    if action not in MEDIA_KEYS:
+        return {"error": MEDIA_USAGE}
+    if not accessibility():
+        return {"error": f"Accessibility is not allowed for {tcc_name()}."}
+    make = A.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_
+    events = [make(A.NSEventTypeSystemDefined, (0, 0), state << 8, 0, 0, None, 8,
+                   (MEDIA_KEYS[action] << 16) | (state << 8), -1) for state in (10, 11)]
+    pair = [event and event.CGEvent() for event in events]
+    if not all(pair):
+        return {"error": "The play/pause key event could not be made."}
+    for event in pair:
+        Q.CGEventPost(Q.kCGHIDEventTap, event)
+    return {"ok": True}
+
+
+def app_windows(pid):
+    flags = Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements
+    for info in Q.CGWindowListCopyWindowInfo(flags, Q.kCGNullWindowID) or ():
+        if (info.get(Q.kCGWindowOwnerPID) != pid or info.get(Q.kCGWindowLayer) != 0
+                or info.get(Q.kCGWindowAlpha, 0) <= 0):
+            continue
+        bounds = info.get(Q.kCGWindowBounds)
+        if bounds and bounds.get("Width", 0) > 1 and bounds.get("Height", 0) > 1:
+            yield info
+
+
+def worker(function, done):
+    def run():
+        with objc.autorelease_pool():
+            try:
+                function()
+            except Exception as error:
+                done({"error": str(error)})
+    threading.Thread(target=run, daemon=True).start()
+
+
+def capture_focused(max_width, done):
+    if not number(max_width) or max_width <= 0:
+        done({"error": CAPTURE_USAGE})
+        return
+    front = A.NSWorkspace.sharedWorkspace().frontmostApplication()
+    bundle = NS.NSBundle.mainBundle().bundleIdentifier()
+    pid = front.processIdentifier() if front else None
+    own = not front or pid == os.getpid() or (bundle and front.bundleIdentifier() == bundle)
+    excluded = {window.windowNumber() for window in A.NSApplication.sharedApplication().windows()}
+    app = str(front.localizedName() or "") if front else ""
+
+    def begin():
+        if not Q.CGPreflightScreenCaptureAccess():
+            done({"error": f"Screen Recording is not allowed for {tcc_name()}."})
+            return
+        if own:
+            done({"error": "No other app is in front."})
+            return
+        ids = [info[Q.kCGWindowNumber] for info in app_windows(pid)
+               if info.get(Q.kCGWindowNumber) is not None and info[Q.kCGWindowNumber] not in excluded]
+        if not ids:
+            done({"error": "The front app has no window on screen."})
+            return
+        import ScreenCaptureKit as SC
+
+        def content_ready(content, error):
+            try:
+                windows = {w.windowID(): w for w in content.windows() if w.owningApplication()
+                           and w.owningApplication().processID() == pid} if content else {}
+                window = next((windows[i] for i in ids if i in windows), None)
+                if not window:
+                    done({"error": error.localizedDescription() if error else
+                          "ScreenCaptureKit does not list the front window."})
+                    return
+                capture(window)
+            except Exception as exc:
+                done({"error": str(exc)})
+
+        def capture(window):
+            filt = SC.SCContentFilter.alloc().initWithDesktopIndependentWindow_(window)
+            scale = filt.pointPixelScale() if filt.pointPixelScale() > 0 else 1.0
+            size = filt.contentRect().size
+            w, h = size.width * scale, size.height * scale
+            if not (w >= 1 and h >= 1):
+                done({"error": "The front window has no size."})
+                return
+            shrink = min(1.0, max_width / w)
+            config = SC.SCStreamConfiguration.new()
+            config.setWidth_(max(1, math.floor(w * shrink + 0.5)))
+            config.setHeight_(max(1, math.floor(h * shrink + 0.5)))
+            config.setScalesToFit_(True)
+            config.setShowsCursor_(False)
+            config.setIgnoreShadowsSingleWindow_(True)
+            title = str(window.title() or "")
+
+            def captured(image, error):
+                if not image:
+                    done({"error": error.localizedDescription() if error else "The capture returned no image."})
+                    return
+
+                def encode():
+                    rep = A.NSBitmapImageRep.alloc().initWithCGImage_(image)
+                    jpeg = rep.representationUsingType_properties_(A.NSBitmapImageFileTypeJPEG,
+                                                                   {A.NSImageCompressionFactor: 0.8})
+                    if not jpeg:
+                        done({"error": "The window could not be encoded as JPEG."})
+                        return
+                    done({"app": app, "title": title, "width": Q.CGImageGetWidth(image),
+                          "height": Q.CGImageGetHeight(image), "jpeg": str(jpeg.base64EncodedStringWithOptions_(0))})
+
+                # The PyObjC proxy retains the image through encoding, even for a main-queue completion.
+                worker(encode, done)
+
+            SC.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_(filt, config, captured)
+
+        SC.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
+            True, True, content_ready)
+
+    worker(begin, done)
+
+
+def service(method, params, done):
+    try:
+        if method == "capture_focused":
+            capture_focused(params.get("max_width", 2000), done)
+        elif method == "check_access":
+            done(check_access())
+        elif method == "request_access":
+            request_access(params.get("grant"), done)
+        elif method == "media_key":
+            done(media_key(params.get("action", params.get("key"))))
+        else:
+            done({"error": "Unknown Mac host method."})
+    except Exception as error:
+        done({"error": str(error)})
+
+
+def rpc(message, emit):
+    def respond(result):
+        error = result.get("error")
+        emit({"type": "rpc_result", "id": message.get("id"), "ok": error is None,
+              "result": result if error is None else None, "error": error})
+
+    service(message.get("method"), message.get("params") or {}, respond)
+
+
+def one_shot(method, params):
+    load_frameworks()
+    app = A.NSApplication.sharedApplication()
+    app.setActivationPolicy_(A.NSApplicationActivationPolicyAccessory)
+    if method == "request_access":
+        app.finishLaunching()
+    result = queue.SimpleQueue()
+    service(method, params, result.put)
+    deadline = time.monotonic() + (121 if method == "request_access" else 30)
+    while result.empty() and time.monotonic() < deadline:
+        NS.NSRunLoop.mainRunLoop().runUntilDate_(NS.NSDate.dateWithTimeIntervalSinceNow_(0.05))
+    payload = result.get() if not result.empty() else {"error": "The capture ended with no answer."}
+    write_json(payload)
+    return int("error" in payload)
+
+
+def viewer_event(body):
+    action = body.get("action")
+    event = {"event": action}
+    if action == "rendered":
+        if not isinstance(body.get("id"), str) or not body["id"] or type(body.get("ok")) is not bool:
+            return None
+        event.update(id=body["id"], ok=body["ok"])
+        for key in ("said", "error"):
+            if key in body:
+                if not isinstance(body[key], str):
+                    return None
+                event[key] = body[key]
+        if "errors" in body:
+            if not isinstance(body["errors"], list) or not all(isinstance(e, str) for e in body["errors"]):
+                return None
+            event["errors"] = body["errors"]
+    elif action in ("shown", "closed", "show_error", "open_media"):
+        key = "media_id" if "media_id" in body else "path"
+        value = body.get(key)
+        if not isinstance(value, str) or not value:
+            return None
+        if key == "media_id" and not re.fullmatch(r"[A-Za-z0-9_-]{24}", value):
+            return None
+        event[key] = value
+        if action == "shown":
+            if body.get("kind") not in ("image", "animation", "video"):
+                return None
+            event["kind"] = body["kind"]
+            for key in ("width", "height"):
+                n = body.get(key)
+                if not number(n) or not 1 <= n <= 0xffffffff or int(n) != n:
+                    return None
+                event[key] = n
+        elif action != "open_media":
+            key = "why" if action == "closed" else "error"
+            if not isinstance(body.get(key), str):
+                return None
+            event[key] = body[key]
+    else:
+        return None
+    return event if len(body) == len(event) else None
+
+
+def panel_event(body):
+    action = body.get("action")
+    if action == "close" and body.get("event") == "panel_request" and isinstance(body.get("request_id"), str):
+        return {"event": "panel_request", "action": "close", "request_id": body["request_id"]}
+    if action == "typed":
+        text = body["text"] if isinstance(body.get("text"), str) else ""
+        images = body["images"] if isinstance(body.get("images"), list) else []
+        if text or images:
+            return {"type": "typed", "text": text, "images": images}
+    if action == "permission":
+        card, allow, answers = body.get("card"), body.get("allow"), body.get("answers")
+        if (isinstance(card, str) and card and type(allow) is bool and isinstance(answers, dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in answers.items())):
+            return {"event": action, "allow": allow, "card": card, "answers": answers}
+    if action in ("interrupt", "panel_close"):
+        return {"event": action}
+    if action == "debug_replay" and body.get("shift", True) is True:
+        return {"event": action, "shift": True}
+    if action == "loop_click" and type(body.get("shift")) is bool:
+        return {"event": action, "shift": body["shift"]}
+    if action == "answer_closed" and isinstance(body.get("answer"), str) and type(body.get("newest")) is bool:
+        return {"event": action, "answer": body["answer"], "newest": body["newest"]}
+    return viewer_event(body)
+
+
+def monitor_id(screen):
+    return str(screen.deviceDescription().get("NSScreenNumber") or screen.localizedName() or "") if screen else ""
+
+
+def screen_named(name):
+    if not name:
+        return None
+    screens = A.NSScreen.screens()
+    return (next((s for s in screens if monitor_id(s) == name), None)
+            or next((s for s in screens if s.localizedName() == name), None))
+
+
+def screen_point(event):
+    point = event.locationInWindow()
+    return event.window().convertPointToScreen_(point) if event.window() else point
+
+
+def logical_rect(frame, top):
+    return {"x": frame.origin.x, "y": top - A.NSMaxY(frame), "w": frame.size.width, "h": frame.size.height}
+
+
+def dock_width(command, width):
+    value = command.get("width")
+    return max(1, min(max(280, min(480, int(value) if number(value) else 360)), int(width * 0.30)))
+
+
+def park_point(rx, ry, w, h):
+    px, py = min(100, w / 2), min(44, h / 2)
+    return max(px, min(rx * w, w - px)), max(py, min(ry * h, h - py))
+
+
+def active_screen():
+    front = A.NSWorkspace.sharedWorkspace().frontmostApplication()
+    screens = A.NSScreen.screens()
+    if not screens or not front or front.processIdentifier() == os.getpid():
+        return None
+    info = next(app_windows(front.processIdentifier()), None)
+    if not info:
+        return None
+    b = info[Q.kCGWindowBounds]
+    window = A.NSMakeRect(b["X"], A.NSMaxY(screens[0].frame()) - b["Y"] - b["Height"], b["Width"], b["Height"])
+    best, most = None, 0
+    for screen in screens:
+        size = A.NSIntersectionRect(window, screen.frame()).size
+        if size.width * size.height > most:
+            best, most = screen, size.width * size.height
+    return best
+
+
+def timer(seconds, callback, repeat=True):
+    clock = NS.NSTimer.timerWithTimeInterval_repeats_block_(seconds, repeat, callback)
+    NS.NSRunLoop.mainRunLoop().addTimer_forMode_(clock, NS.NSRunLoopCommonModes)
+    return clock
+
+
+def dictionary(value):
+    # Keep CFBoolean distinct from integer zero and convert nested NSNull and NSArray proxies.
+    if isinstance(value, NS.NSDictionary):
+        data, error = NS.NSJSONSerialization.dataWithJSONObject_options_error_(value, 0, None)
+        if data and not error:
+            return json.loads(bytes(data))
+    return None
+
+
+class SpatialDrag:
+    def __init__(self, host):
+        self.host = host
+        self.generation = self.seq = 0
+        self.token = self.request = self.origin = self.pending = self.pending_gen = None
+        self.in_flight = self.finishing = self.settling = False
+        self.timer = self.local = self.global_monitor = None
+
+    def start(self, body):
+        h = self.host
+        request = body.get("request")
+        if not number(request):
+            return
+        if h.companion or body.get("revision") != h.revision:
+            h.page("spatialCancel", {"request": request})
+            return
+        if self.token and not self.settling:
+            return
+        self.stop_input()
+        h.cancel_motion()
+        screen = (screen_named(h.dock.get("monitor")) if h.docked else h.panel.screen()) or A.NSScreen.mainScreen()
+        if not screen:
+            h.page("spatialCancel", None)
+            return
+        press = h.panel.down_point
+        self.origin = {"mode": "panel" if h.docked else "peek" if h.peek_visible else "overlay",
+                       "revision": h.revision, "displayId": monitor_id(screen), "side": h.dock.get("side", "right"),
+                       "width": dock_width(h.dock, screen.visibleFrame().size.width), "demo": h.dock.get("demo", "live"),
+                       "spot": [h.rx, h.ry], "hold": h.hold or {},
+                       "press": {"x": press.x, "y": A.NSMaxY(A.NSScreen.screens()[0].frame()) - press.y}}
+        h.hold = self.pending_gen = None
+        self.request = request
+        token = self.token = str(uuid.uuid4()).upper()
+        self.generation += 1
+        self.seq = 0
+        self.finishing = self.settling = False
+        if h.dust:
+            h.dust.set_dragging(True)
+        h.frame(screen.visibleFrame())
+
+        def observe(event):
+            if token != self.token:
+                return event
+            if event.type() == A.NSEventTypeLeftMouseUp:
+                self.track(event)
+            elif (event.type() == A.NSEventTypeRightMouseDown
+                  or (event.type() == A.NSEventTypeKeyDown and event.keyCode() == 53)):
+                self.cancel()
+                return None
+            return event
+
+        def global_event(event):
+            observe(event)
+
+        def sample(clock):
+            if token == self.token:
+                self.track()
+
+        mask = A.NSEventMaskLeftMouseUp | A.NSEventMaskRightMouseDown | A.NSEventMaskKeyDown
+        self.local = A.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask, observe)
+        self.global_monitor = A.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, global_event)
+        self.timer = timer(1 / 60, sample)
+        self.track()
+
+    def stop_input(self):
+        if self.timer:
+            self.timer.invalidate()
+        for monitor in (self.local, self.global_monitor):
+            if monitor:
+                A.NSEvent.removeMonitor_(monitor)
+        self.timer = self.local = self.global_monitor = self.pending = None
+
+    def clear(self):
+        self.stop_input()
+        self.finishing = self.settling = False
+        self.token = self.origin = None
+        h = self.host
+        if h.dust:
+            h.dust.set_dragging(False)
+            h.dust.set_peek(h.peek_visible)
+        if not h.panel.takes_keys and h.panel.isKeyWindow():
+            h.hand_back()
+
+    def cancel(self):
+        if not self.token:
+            return
+        h = self.host
+        h.page("spatialCancel", {"dragToken": self.token, "request": self.request})
+        if self.origin:
+            h.hold = self.origin.get("hold") or None
+        self.settled()
+
+    def settled(self):
+        monitor = (self.origin or {}).get("displayId") or self.host.dock.get("monitor")
+        self.clear()
+        self.host.restore(monitor)
+
+    def track(self, release=None):
+        if not self.token:
+            return
+        buttons = A.NSEvent.pressedMouseButtons()
+        if real_down(53) or buttons & 2:
+            self.cancel()
+            return
+        if self.finishing:
+            return
+        h = self.host
+        self.finishing = release is not None or not buttons & 1
+        mouse, ts = (screen_point(release), release.timestamp()) if release else (A.NSEvent.mouseLocation(), uptime())
+        if self.finishing and not release and h.panel.up_time > 0:
+            mouse, ts = h.panel.up_point, h.panel.up_time
+        screens = list(A.NSScreen.screens())
+        screen = next((s for s in screens if A.NSPointInRect(mouse, s.frame())), None)
+        if not screen and screens:
+            screen = h.panel.screen() if h.panel.screen() in screens else screens[0]
+        if not screen or A.NSIsEmptyRect(screen.visibleFrame()):
+            self.cancel()
+            return
+        top = A.NSMaxY(screens[0].frame())
+        home = h.panel_frame(screen)
+        area = screen.visibleFrame()
+        destination = {"monitor": monitor_id(screen), "monitor_name": screen.localizedName() or "",
+                       "area": logical_rect(area, top), "width": dock_width(h.dock, area.size.width),
+                       "home": {"x": A.NSMidX(home), "y": top - A.NSMaxY(home) + 110}}
+        self.seq += 1
+        self.pending = {"dragToken": self.token, "sampleSeq": self.seq, "gen": self.generation,
+                        "request": self.request, "origin": self.origin, "revision": self.origin["revision"],
+                        "session": h.session, "press": self.origin["press"], "time": ts,
+                        "pointer": {"x": mouse.x, "y": top - mouse.y}, "screen": destination,
+                        "frames": [logical_rect(s.frame(), top) for s in screens], "index": screens.index(screen)}
+        self.send()
+
+    def send(self):
+        if self.in_flight or not self.pending:
+            return
+        import WebKit as W
+        sample, terminal = self.pending, self.finishing
+        self.pending, self.in_flight = None, True
+        method = "spatialDrop" if terminal else "spatialTick"
+
+        def completed(value, error):
+            # A cancelled call owns the slot until WebKit releases it.
+            self.in_flight = False
+            if self.token == sample["dragToken"] and terminal == self.finishing:
+                result = dictionary(value)
+                screen = screen_named(sample["screen"]["monitor"])
+                if (error or not result or result.get("dragToken") != self.token or not screen
+                        or result.get("sampleSeq") != sample["sampleSeq"] or real_down(53)):
+                    self.cancel()
+                else:
+                    self.host.frame(screen.visibleFrame())
+                    self.host.stage(result)
+                    if terminal:
+                        self.finish(result, sample)
+            self.send()
+
+        self.host.web.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler_(
+            f"return window.rookPresenceHost.{method}(sample)", {"sample": sample}, None,
+            W.WKContentWorld.pageWorld(), completed)
+
+    def valid(self, commit, monitor):
+        if not isinstance(commit, dict) or not self.origin or self.host.companion:
+            return False
+        mode = commit.get("mode")
+        parked = mode == self.origin["mode"] == "peek"
+        return (commit.get("session") == self.host.session and commit.get("gen") == self.generation
+                and commit.get("revision") == self.origin["revision"] and commit.get("monitor") == monitor
+                and commit.get("origin") == self.origin["mode"] and mode in ("overlay", "panel", "peek")
+                and commit.get("event") == ("peek_parked" if parked else "mode_commit")
+                and commit.get("side") in ("left", "right")
+                and (mode != "peek" or (number(commit.get("rx")) and number(commit.get("ry")))))
+
+    def finish(self, result, sample):
+        h = self.host
+        self.settling = True
+        commit = result.get("commit")
+        if "commit" in result:
+            self.stop_input()
+            screen = sample["screen"]
+            monitor = screen["monitor"]
+            if not self.valid(commit, monitor):
+                self.cancel()
+                return
+            self.pending_gen = None if commit["event"] == "peek_parked" else self.generation
+            h.docked = commit["mode"] == "panel"
+            h.dock = {"open": h.docked, "revision": h.revision, "monitor": monitor, "width": screen["width"],
+                      "side": commit["side"], "demo": self.origin["demo"] if h.docked else "live"}
+            if not h.docked:
+                h.peek = commit["mode"] == "peek"
+                if h.peek:
+                    h.desired = h.current = monitor
+                    h.rx, h.ry = commit["rx"], commit["ry"]
+                else:
+                    h.hold = {"monitor": monitor, "focus": monitor_id(active_screen())}
+            self.origin = None
+            h.emit(commit)
+        h.page("spatialFinish", self.token)
+        if commit and not h.docked:
+            self.clear()
+            h.restore(commit["monitor"])
+
+
+class Host:
+    def __init__(self, args, emit):
+        self.args, self.emit = args, emit
+        self.session = str(uuid.uuid4()).upper()
+        self.revision = self.rx = self.ry = self.min_width = self.min_height = 0
+        self.desired = self.current = self.companion_name = ""
+        self.companion = self.hold = self.motion = self.follow = self.outside = None
+        self.dust = self.tap = self.quick = self.panel = self.web = None
+        self.loaded = self.peek = self.docked = self.panel_open = self.quick_open = False
+        self.at_rest = True
+        self.dock, self.hits, self.monitors, self.timers = {}, [], [], []
+        self.drag = SpatialDrag(self)
+        self.smoke = args.smoke_seconds is not None
+
+    @property
+    def peek_visible(self):
+        return self.peek and not self.docked and not self.companion
+
+    def js(self, script, callback=None):
+        self.web.evaluateJavaScript_completionHandler_(script, callback)
+
+    def page(self, method, value):
+        self.js(f"window.rookPresenceHost?.{method}({json.dumps(value, allow_nan=False)})")
+
+    def frame(self, frame):
+        if self.panel.frame() != frame:
+            self.panel.setFrame_display_(frame, True)
+
+    def panel_frame(self, screen):
+        visible = screen.visibleFrame() if screen else A.NSMakeRect(0, 0, 1280, 800)
+        full = screen.frame() if screen else visible
+        width, height = visible.size
+        w, h = self.args.width, self.args.height
+        if self.panel_open:
+            w = max(w, min(932, width))
+            cap = min(0.7 * height, height - 32)
+            h = max(h, min(228 + cap + 16, height - 24))
+        w = min(width, max(w, min(self.min_width, width)))
+        h = min(height, max(h, min(self.min_height, height - 24)))
+        x = max(visible.origin.x, min(metal.rounded(A.NSMidX(full) - w / 2), A.NSMaxX(visible) - w))
+        y = max(visible.origin.y, metal.rounded(A.NSMaxY(visible) - h - 24))
+        return A.NSMakeRect(x, y, w, h)
+
+    def cancel_motion(self):
+        for clock in (self.follow, self.motion):
+            if clock:
+                clock.invalidate()
+        self.follow = self.motion = None
+
+    def move(self, screen, target, seconds):
+        start = self.panel.frame()
+        if seconds <= 0 or A.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion() or start == target:
+            self.frame(target)
+            return
+        began = uptime()
+
+        def step(clock):
+            t = (uptime() - began) / seconds
+            end = target if self.docked else self.panel_frame(screen)
+            if t >= 1:
+                clock.invalidate()
+                self.motion = None
+                self.frame(end)
+                return
+            mix = t * t * (3 - 2 * t)
+            values = [a + mix * (b - a) for a, b in zip((*start.origin, *start.size), (*end.origin, *end.size))]
+            self.frame(A.NSIntegralRect(A.NSMakeRect(*values)))
+
+        self.motion = timer(1 / 60, step)
+
+    def follow_active(self, note=None):
+        if self.peek or self.companion or self.docked or self.drag.token or self.motion:
+            return
+        target = active_screen() if len(A.NSScreen.screens()) > 1 else None
+        if not target:
+            return
+        if self.hold:
+            if not self.hold["focus"]:
+                self.hold["focus"] = monitor_id(target)
+                return
+            if self.hold["focus"] == monitor_id(target):
+                return
+            self.hold = None
+        if self.panel.screen() and target.frame() == self.panel.screen().frame():
+            self.cancel_motion()
+            return
+        if self.follow and self.follow_target.frame() == target.frame():
+            return
+        self.cancel_motion()
+        self.follow_target = target
+
+        def settled(clock):
+            self.follow = None
+            current = active_screen()
+            if current and current.frame() == target.frame():
+                self.frame(self.panel_frame(current))
+
+        self.follow = timer(2.5 if self.at_rest else 0.6, settled, False)
+
+    def restore(self, monitor):
+        screen = screen_named(monitor) or A.NSScreen.mainScreen()
+        if self.docked:
+            self.apply_dock(self.dock, screen, 0, False)
+        elif self.peek_visible:
+            self.apply_peek(False)
+        elif screen:
+            self.frame(self.panel_frame(screen))
+
+    def apply_peek(self, notify):
+        screen = screen_named(self.desired) or screen_named(self.current) or A.NSScreen.mainScreen()
+        if not screen or A.NSIsEmptyRect(screen.visibleFrame()):
+            return
+        area = screen.visibleFrame()
+        w, h = area.size
+        x, y = park_point(self.rx, self.ry, w, h)
+        if self.dust:
+            self.dust.set_peek(self.peek_visible)
+        if self.peek_visible:
+            self.cancel_motion()
+            self.frame(area)
+            self.current = monitor_id(screen)
+            self.page("setPeek", {"on": True, "revision": self.revision, "cx": x, "cy": y,
+                                  "area": {"x": 0, "y": 0, "w": w, "h": h}, "monitor": self.current,
+                                  "monitorName": screen.localizedName() or self.current})
+        else:
+            self.page("setPeek", {"on": False, "revision": self.revision})
+            if not self.docked and not self.companion:
+                home = screen_named((self.hold or {}).get("monitor")) or self.panel.screen() or A.NSScreen.mainScreen()
+                self.frame(self.panel_frame(home))
+        if notify:
+            self.emit({"event": "peek_applied", "companion_connected": bool(self.companion),
+                       "revision": self.revision, "on": self.peek_visible, "monitor": monitor_id(screen),
+                       "rx": x / w, "ry": y / h})
+
+    def apply_dock(self, command, screen, seconds, notify):
+        self.cancel_motion()
+        screen = screen_named(command.get("monitor")) or screen or A.NSScreen.mainScreen()
+        self.docked = bool(command.get("open") and screen and not self.companion)
+        if self.docked:
+            self.hold = None
+        self.watch_outside((self.panel_open or self.quick_open) and not self.docked)
+        active = self.companion or screen
+        area = active.visibleFrame() if active else A.NSZeroRect
+        width = dock_width(command, area.size.width)
+        left = command.get("side") == "left"
+        target = (A.NSMakeRect(area.origin.x if left else A.NSMaxX(area) - width, area.origin.y, width, area.size.height)
+                  if self.docked else self.panel_frame(active))
+        if self.peek:
+            self.apply_peek(False)
+        if self.companion:
+            self.frame(area)
+        elif not self.peek_visible:
+            self.move(active, target, seconds)
+        self.dock = {"event": "panel_applied", "revision": self.revision, "open": self.docked, "width": width,
+                     "side": "left" if left else "right", "monitor": monitor_id(active),
+                     "monitor_name": active.localizedName() or "" if active else "",
+                     "demo": command.get("demo", "live") if self.docked else "live",
+                     "companion_connected": bool(self.companion)}
+        self.page("setPanelDock", self.dock)
+        if notify:
+            self.emit(self.dock)
+
+    def refresh_companion(self, notify):
+        screen = screen_named(self.companion_name)
+        if not screen and self.companion_name:
+            screen = next((s for s in A.NSScreen.screens()
+                           if self.companion_name.casefold() in (s.localizedName() or "").casefold()), None)
+        changed = bool(screen) != bool(self.companion)
+        if changed:
+            self.drag.cancel()
+        self.companion = screen
+        if screen:
+            self.hold = None
+            if self.docked:
+                self.apply_dock({**self.dock, "open": False, "demo": "live"}, screen, 0, True)
+        if changed:
+            self.emit({"event": "companion_changed", "session": self.session, "connected": bool(screen),
+                       "companion_connected": bool(screen), "monitor": monitor_id(screen),
+                       "monitor_name": screen.localizedName() or "" if screen else "",
+                       "side": self.dock.get("side", "right")})
+            if notify:
+                self.page("companionChanged", self.companion_name if screen else None)
+        if self.drag.token or self.docked:
+            return
+        if screen:
+            self.cancel_motion()
+            self.frame(screen.visibleFrame())
+        if self.peek:
+            self.apply_peek(True)
+        elif changed and not screen:
+            self.frame(self.panel_frame(self.panel.screen() or A.NSScreen.mainScreen()))
+
+    def screens_changed(self):
+        pinned = self.dock.get("monitor")
+        self.drag.cancel()
+        self.hold = None
+        self.refresh_companion(True)
+        if self.docked:
+            screen = screen_named(pinned)
+            self.apply_dock(self.dock if screen else {**self.dock, "open": False, "demo": "live"}, screen, 0, True)
+        elif not self.peek and not self.companion:
+            self.cancel_motion()
+            screen = self.panel.screen()
+            self.frame(self.panel_frame(screen if screen in A.NSScreen.screens() else A.NSScreen.mainScreen()))
+
+    def stage(self, body):
+        if self.dust:
+            self.dust.apply_stage(body.get("stage"), body.get("surface"))
+
+    def watch_outside(self, watch):
+        if not watch and self.outside:
+            A.NSEvent.removeMonitor_(self.outside)
+            self.outside = None
+        elif watch and not self.outside:
+            def clicked(event):
+                if not self.drag.token:
+                    self.js("window.rookPresenceHost?.closeAnswer()")
+            mask = A.NSEventMaskLeftMouseDown | A.NSEventMaskRightMouseDown
+            self.outside = A.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, clicked)
+
+    def mouse_move(self, point, flags, ts):
+        make = A.NSEvent.mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_
+        event = make(A.NSEventTypeMouseMoved, point, flags, ts, self.panel.windowNumber(), None, 0, 0, 0)
+        if event:
+            self.web.mouseMoved_(event)
+
+    def planet_hit(self, point):
+        return A.NSPointInRect(point, self.panel.contentView().bounds()) and self.dust.planet_at(point)
+
+    def update_planet(self, event):
+        point = self.panel.convertPointFromScreen_(screen_point(event))
+        hit = self.planet_hit(point)
+        if hit == self.dust.planet_hit:
+            return
+        self.dust.planet_hit = hit
+        entering = hit and self.panel.ignoresMouseEvents()
+        self.update_mouse()
+        if entering and not self.panel.ignoresMouseEvents():
+            self.mouse_move(point, event.modifierFlags(), event.timestamp())
+
+    def update_mouse(self, clock=None):
+        take = False
+        interactive = not self.panel.ignoresMouseEvents()
+        if not self.smoke:
+            at, frame = A.NSEvent.mouseLocation(), self.panel.frame()
+            page = (at.x - frame.origin.x, A.NSMaxY(frame) - at.y)
+            if self.dust:
+                take = self.dust.planet_hit = self.planet_hit(self.panel.convertPointFromScreen_(at))
+            take = take or any(A.NSPointInRect(page, rect) for rect in self.hits)
+            if interactive and A.NSEvent.pressedMouseButtons():
+                take = True
+        if take != interactive:
+            if not take:
+                self.mouse_move((-1, -1), 0, uptime())
+            self.panel.setIgnoresMouseEvents_(not take)
+            if not take:
+                self.js("window.rookPresenceHost?.clearHover()")
+
+    def hand_back(self):
+        self.panel.orderOut_(None)
+        self.panel.orderFrontRegardless()
+
+    def panel_state(self, body):
+        if isinstance(body.get("dragToken"), str) and body["dragToken"] != self.drag.token:
+            return
+        hits = body.get("hits")
+        self.hits = [A.NSMakeRect(*hit) for hit in hits if metal.numbers(hit, 4)] if isinstance(hits, list) else []
+
+        def size(value):
+            return metal.rounded(min(value, 10000)) if number(value) and value > 0 else 0
+
+        width, height = size(body.get("minWidth")), size(body.get("minHeight"))
+        opened = bool(body.get("open"))
+        resize = (width, height, opened) != (self.min_width, self.min_height, self.panel_open)
+        self.min_width, self.min_height, self.panel_open = width, height, opened
+        keys = bool(body.get("keys", opened))
+        become = False
+        if keys != self.panel.takes_keys:
+            self.panel.takes_keys = keys
+            if keys and not self.smoke:
+                become = True
+            elif not keys and self.panel.isKeyWindow():
+                if self.drag.token:
+                    self.panel.makeFirstResponder_(None)
+                else:
+                    self.hand_back()
+        self.quick_open = body.get("quick") is True
+        self.watch_outside((opened or self.quick_open) and not self.docked and not body.get("docked"))
+        if resize and not (self.drag.token or self.docked or self.peek or self.companion or self.motion):
+            self.frame(self.panel_frame(self.panel.screen() or A.NSScreen.mainScreen()))
+        if become:
+            self.panel.makeKeyAndOrderFront_(None)
+            if self.panel.firstResponder() != self.web:
+                self.panel.makeFirstResponder_(self.web)
+        if not self.drag.token or self.drag.settling:
+            self.stage(body)
+        self.update_mouse()
+
+    def panel_message(self, body):
+        action = body.get("action")
+        if action == "panel_state":
+            self.panel_state(body)
+        elif action == "spatial_start":
+            self.drag.start(body)
+        elif action == "spatial_cancel" and body.get("request") == self.drag.request:
+            self.drag.cancel()
+        elif action == "spatial_settled" and self.drag.settling and body.get("dragToken") == self.drag.token:
+            self.drag.settled()
+        elif action == "open_url" and isinstance(body.get("url"), str):
+            url = NS.NSURL.URLWithString_(body["url"])
+            if url and (url.scheme() or "").lower() in ("http", "https"):
+                A.NSWorkspace.sharedWorkspace().openURL_(url)
+        elif action == "copy_text" and isinstance(body.get("text"), str) and body["text"]:
+            pasteboard = A.NSPasteboard.generalPasteboard()
+            pasteboard.clearContents()
+            pasteboard.setString_forType_(body["text"], A.NSPasteboardTypeString)
+        elif event := panel_event(body):
+            self.emit(event)
+
+    def mode_result(self, message):
+        revision = message.get("revision")
+        if (message.get("session") != self.session or not number(revision)
+                or type(message.get("accepted")) is not bool):
+            return
+        stale = revision < self.revision
+        self.revision = max(revision, self.revision)
+        self.page("modeResult", message)
+        if self.drag.pending_gen is None or self.drag.pending_gen != message.get("gen"):
+            return
+        self.drag.pending_gen = None
+        if stale or message["accepted"]:
+            return
+        snapshot = message.get("snapshot")
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("peek"), dict):
+            return
+        base = snapshot["peek"]
+        self.drag.clear()
+        self.peek = bool(base.get("on"))
+        self.desired = base.get("monitor")
+        self.rx, self.ry = base.get("rx", 0), base.get("ry", 0)
+        monitor = snapshot.get("monitor")
+        screen = screen_named(monitor) or active_screen() or A.NSScreen.mainScreen()
+        self.hold = ({"monitor": monitor_id(screen), "focus": monitor_id(active_screen())}
+                     if not self.peek and monitor and not self.companion else None)
+        self.apply_dock({**snapshot, "open": snapshot.get("panel")}, screen, 0, False)
+        if not self.peek:
+            self.apply_peek(False)
+
+    def apply_mode(self, kind, message):
+        revision = message.get("revision")
+        monitor = message.get("monitor")
+        if (not number(revision) or revision < self.revision or revision != int(revision)
+                or not isinstance(monitor, str)):
+            return
+        if kind == "peek":
+            if (type(message.get("on")) is not bool or not number(message.get("rx"))
+                    or not number(message.get("ry"))):
+                return
+        elif (type(message.get("open")) is not bool or not isinstance(message.get("demo"), str)
+              or message.get("side") not in ("left", "right")):
+            return
+        self.drag.cancel()
+        self.drag.pending_gen = None
+        self.revision = revision
+        if kind == "peek":
+            self.hold = None
+            self.cancel_motion()
+            self.peek, self.desired = message["on"], monitor
+            self.rx, self.ry = message["rx"], message["ry"]
+            self.apply_peek(True)
+        else:
+            screen = screen_named(monitor) or active_screen() or A.NSScreen.mainScreen()
+            self.apply_dock(message, screen, 0.8 if message["open"] else 0.7 if self.docked else 0, True)
+
+    def receive(self, message):
+        kind = message["event"] if isinstance(message.get("event"), str) else "state"
+        if kind == "rpc":
+            rpc(message, self.emit)
+        elif kind == "drag_cancel":
+            self.drag.cancel()
+        elif kind == "mode_result":
+            self.mode_result(message)
+        elif kind in ("peek", "panel"):
+            self.apply_mode(kind, message)
+        elif kind == "talk_keys":
+            if self.tap:
+                self.tap.arm(message.get("keys"), uptime())
+        elif kind == "quick_key":
+            request, key = message.get("request_id"), message.get("key")
+            if ((isinstance(request, str) or number(request)) and "key" in message
+                    and (key is None or isinstance(key, str))):
+                self.quick.arm(key, request)
+        elif kind == "quick_type":
+            if message.get("action") in ("toggle", "open", "close"):
+                self.page("toggleQuickType", message["action"])
+        else:
+            if kind == "panel_result" and number(message.get("revision")):
+                self.revision = max(self.revision, message["revision"])
+            if kind == "overlay" and isinstance(message.get("overlay"), dict):
+                overlay = message["overlay"]
+                if "companion_screen" in overlay:
+                    name = overlay["companion_screen"]
+                    self.companion_name = name if isinstance(name, str) and name != "off" else ""
+                    self.refresh_companion(False)
+                    if not self.companion:
+                        overlay["companion_screen"] = None
+                state = overlay.get("state")
+                if isinstance(state, str):
+                    self.at_rest = (state in ("ready", "hidden", "result", "error")
+                                    or (state == "thinking" and overlay.get("quiet") is True))
+            self.js(f"window.rookPresenceHost?.apply({json.dumps(kind)}, {json.dumps(message, allow_nan=False)})")
+
+    def read_input(self):
+        for message in messages():
+            if message.get("quit"):
+                AppHelper.callAfter(stop_app)
+                return
+            AppHelper.callAfter(self.receive, message)
+        if not self.smoke:
+            AppHelper.callAfter(stop_app)
+
+    def allowed(self, url):
+        return bool(url and url.path() == "/presence" and (url.scheme() or "").lower() == self.scheme
+                    and (url.host() or "").lower() == self.hostname and url.port() == self.port)
+
+    def read_message(self, message, name):
+        frame = message.frameInfo()
+        if (frame.isMainFrame() and message.name() == name and self.allowed(frame.request().URL())
+                and self.allowed(self.web.URL())):
+            return dictionary(message.body())
+        return None
+
+    def panel_info(self):
+        return {"active": bool(A.NSApplication.sharedApplication().isActive()),
+                "ignoresMouseEvents": bool(self.panel.ignoresMouseEvents()), "isOpaque": bool(self.panel.isOpaque())}
+
+    def ready(self):
+        url = self.web.URL()
+        if not self.allowed(url):
+            self.emit({"type": "blocked_navigation", "url": url.absoluteString() if url else ""})
+            return
+        self.loaded = True
+        screen = self.panel.screen()
+        self.emit({"type": "ready", "session": self.session, "companion_connected": bool(self.companion),
+                   "monitor": monitor_id(screen), "monitor_name": screen.localizedName() or "" if screen else "",
+                   "side": self.dock.get("side", "right"), "url": url.absoluteString(), **self.panel_info()})
+
+    def smoke_exit(self):
+        info = self.panel_info()
+
+        def finish(result, error):
+            host = dictionary(result) or {}
+            if self.dust:
+                if host.get("metal"):
+                    host["frames"] = self.dust.frames
+                if self.dust.callbacks:
+                    self.emit({"type": "metal_callbacks", "seconds": self.dust.callbacks.copy()})
+                if self.dust.samples:
+                    self.emit({"type": "metal_presented", "seconds": self.dust.samples.copy()})
+            self.emit({"type": "smoke", "loaded": self.loaded, **info, "host": host})
+            stop_app()
+
+        self.js("window.rookPresenceHost ? window.rookPresenceHost.info() : {}", finish)
+
+    def start(self):
+        import WebKit as W
+        url = NS.NSURL.URLWithString_(self.args.url)
+        self.scheme = (url.scheme() or "").lower() if url else ""
+        self.hostname = (url.host() or "").lower() if url else ""
+        self.port = url.port() if url else None
+        if (self.scheme not in ("http", "https") or self.hostname not in ("127.0.0.1", "localhost")
+                or not self.allowed(url)):
+            self.emit({"type": "error", "error": f"Refusing non-loopback URL: {self.args.url}"})
+            return False
+        self.quick = QuickKey(self)
+        self.activity = NS.NSProcessInfo.processInfo().beginActivityWithOptions_reason_(
+            NS.NSActivityUserInitiatedAllowingIdleSystemSleep | NS.NSActivityLatencyCritical,
+            "Keep Rook presence rendering at display refresh rate")
+        PresencePanel, PresenceWebView, FirstMouseView, Delegate = app_classes(self)
+        self.delegate = Delegate.new()
+        frame = self.panel_frame(A.NSScreen.mainScreen())
+        style = A.NSWindowStyleMaskBorderless | A.NSWindowStyleMaskNonactivatingPanel
+        panel = self.panel = PresencePanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            frame, style, A.NSBackingStoreBuffered, False)
+        panel.setLevel_(A.NSFloatingWindowLevel)
+        panel.setOpaque_(False)
+        panel.setBackgroundColor_(A.NSColor.clearColor())
+        panel.setHasShadow_(False)
+        panel.setAnimationBehavior_(A.NSWindowAnimationBehaviorNone)
+        panel.setIgnoresMouseEvents_(True)
+        panel.setAcceptsMouseMovedEvents_(True)
+        panel.setHidesOnDeactivate_(False)
+        panel.setCollectionBehavior_(A.NSWindowCollectionBehaviorCanJoinAllSpaces
+                                     | A.NSWindowCollectionBehaviorFullScreenAuxiliary
+                                     | A.NSWindowCollectionBehaviorStationary | A.NSWindowCollectionBehaviorIgnoresCycle)
+        config = W.WKWebViewConfiguration.new()
+        config.setWebsiteDataStore_(W.WKWebsiteDataStore.nonPersistentDataStore())
+        controller = self.controller = config.userContentController()
+        controller.addUserScript_(W.WKUserScript.alloc().initWithSource_injectionTime_forMainFrameOnly_(
+            "window.rookSpatial = true;", W.WKUserScriptInjectionTimeAtDocumentStart, True))
+        controller.addScriptMessageHandler_name_(self.delegate, "rookPanel")
+        self.dust = metal.make_metal(controller, self.read_message, self.smoke)
+        web = self.web = PresenceWebView.alloc().initWithFrame_configuration_(((0, 0), frame.size), config)
+        tracking = (A.NSTrackingActiveAlways | A.NSTrackingMouseMoved | A.NSTrackingMouseEnteredAndExited
+                    | A.NSTrackingInVisibleRect)
+        web.addTrackingArea_(A.NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(A.NSZeroRect, tracking,
+                                                                                           web, None))
+        web.setAutoresizingMask_(A.NSViewWidthSizable | A.NSViewHeightSizable)
+        web.setNavigationDelegate_(self.delegate)
+        web.setValue_forKey_(False, "drawsBackground")
+        if self.dust:
+            self.dust.web = web
+            stack = FirstMouseView.alloc().initWithFrame_(web.frame())
+            stack.setWantsLayer_(True)
+            stack.addSubview_(self.dust.view)
+            stack.addSubview_(web)
+            panel.setContentView_(stack)
+        else:
+            panel.setContentView_(web)
+        panel.orderFrontRegardless()
+        NS.NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+            self.delegate, "screensChanged:", A.NSApplicationDidChangeScreenParametersNotification, None)
+        NS.NSDistributedNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+            self.delegate, "keyboardLayoutChanged:", "com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged", None)
+        self.workspace = A.NSWorkspace.sharedWorkspace().notificationCenter()
+        self.activation = self.workspace.addObserverForName_object_queue_usingBlock_(
+            A.NSWorkspaceDidActivateApplicationNotification, None, NS.NSOperationQueue.mainQueue(), self.follow_active)
+        request = NS.NSMutableURLRequest.requestWithURL_(url)
+        if token := os.environ.get("ROOK_PRESENCE_TOKEN"):
+            request.setValue_forHTTPHeaderField_(token, "X-Rook-Presence-Token")
+        web.loadRequest_(request)
+        self.timers = [timer(1, self.follow_active), timer(0.03, self.update_mouse)]
+        if self.dust:
+            def local(event):
+                self.update_planet(event)
+                return event
+            mask = A.NSEventMaskMouseMoved | A.NSEventMaskLeftMouseDown
+            self.monitors = [A.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, self.update_planet),
+                             A.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask, local)]
+        if self.args.enable_keys:
+            self.tap = EventTapHost(self.emit, self.args.talk_keys)
+            self.tap.start()
+        threading.Thread(target=self.read_input, daemon=True).start()
+        if self.smoke:
+            AppHelper.callLater(self.args.smoke_seconds, self.smoke_exit)
+        return True
+
+    def stop(self):
+        import WebKit as W
+        for clock in self.timers:
+            clock.invalidate()
+        for monitor in self.monitors:
+            if monitor:
+                A.NSEvent.removeMonitor_(monitor)
+        self.watch_outside(False)
+        self.drag.clear()
+        self.cancel_motion()
+        if self.tap:
+            self.tap.stop()
+        self.quick.stop()
+        NS.NSNotificationCenter.defaultCenter().removeObserver_(self.delegate)
+        NS.NSDistributedNotificationCenter.defaultCenter().removeObserver_(self.delegate)
+        self.workspace.removeObserver_(self.activation)
+        self.web.setNavigationDelegate_(None)
+        self.controller.removeScriptMessageHandlerForName_("rookPanel")
+        if self.dust:
+            self.dust.stop()
+            self.controller.removeScriptMessageHandlerForName_contentWorld_("rookMetalEngine", W.WKContentWorld.pageWorld())
+        self.panel.orderOut_(None)
+        NS.NSProcessInfo.processInfo().endActivity_(self.activity)
+
+
+def app_classes(host):
+    import WebKit as W
+
+    class FirstMouseView(A.NSView):
+        def acceptsFirstMouse_(self, event):
+            return True
+
+    class PresenceWebView(W.WKWebView):
+        def acceptsFirstMouse_(self, event):
+            return True
+
+        def mouseDownCanMoveWindow(self):
+            return False
+
+    class PresencePanel(A.NSPanel):
+        takes_keys = False
+        up_time = 0
+        down_point = A.NSZeroPoint
+
+        def canBecomeKeyWindow(self):
+            return self.takes_keys
+
+        def canBecomeMainWindow(self):
+            return False
+
+        def sendEvent_(self, event):
+            kind = event.type()
+            if kind == A.NSEventTypeLeftMouseDown:
+                self.down_point, self.up_time = screen_point(event), 0
+            elif kind == A.NSEventTypeLeftMouseUp:
+                self.up_point, self.up_time = screen_point(event), event.timestamp()
+            if (self.takes_keys and not self.isKeyWindow()
+                    and kind in (A.NSEventTypeLeftMouseDown, A.NSEventTypeRightMouseDown)):
+                self.makeKeyWindow()
+                if self.firstResponder() != host.web:
+                    self.makeFirstResponder_(host.web)
+            objc.super(PresencePanel, self).sendEvent_(event)
+
+        def performKeyEquivalent_(self, event):
+            mods = event.modifierFlags() & MOD_MASK
+            key = (event.charactersIgnoringModifiers() or "").lower()
+            action = None
+            if mods == A.NSEventModifierFlagCommand:
+                action = {"x": "cut:", "v": "paste:", "z": "undo:"}.get(key)
+            elif mods == (A.NSEventModifierFlagCommand | A.NSEventModifierFlagShift) and key == "z":
+                action = "redo:"
+            if self.takes_keys and action and A.NSApplication.sharedApplication().sendAction_to_from_(action, None, self):
+                return True
+            return objc.super(PresencePanel, self).performKeyEquivalent_(event)
+
+    # PyObjC 13 needs the inherited WebKit block metadata for the navigation decision.
+    class RookHostDelegate(NS.NSObject):
+        def keyboardLayoutChanged_(self, note):
+            if host.quick.chord:
+                host.quick.arm(host.quick.chord)
+
+        def screensChanged_(self, note):
+            host.screens_changed()
+
+        def userContentController_didReceiveScriptMessage_(self, controller, message):
+            body = host.read_message(message, "rookPanel")
+            if body:
+                host.panel_message(body)
+
+        def webView_decidePolicyForNavigationAction_decisionHandler_(self, web, action, decision):
+            target = action.request().URL()
+            allowed = host.allowed(target)
+            if not allowed:
+                host.emit({"type": "blocked_navigation", "url": target.absoluteString() if target else ""})
+            decision(W.WKNavigationActionPolicyAllow if allowed else W.WKNavigationActionPolicyCancel)
+
+        def webView_didCommitNavigation_(self, web, navigation):
+            host.loaded = False
+            host.drag.cancel()
+            if host.dust:
+                host.dust.stop()
+
+        def webView_didFinishNavigation_(self, web, navigation):
+            host.ready()
+
+        def webView_didFailNavigation_withError_(self, web, navigation, error):
+            host.emit({"type": "error", "error": error.localizedDescription() or "Navigation failed"})
+
+        def webView_didFailProvisionalNavigation_withError_(self, web, navigation, error):
+            host.emit({"type": "error", "error": error.localizedDescription() or "Provisional navigation failed"})
+
+        def webViewWebContentProcessDidTerminate_(self, web):
+            if host.dust:
+                host.dust.stop()
+            stop_app()
+
+    return PresencePanel, PresenceWebView, FirstMouseView, RookHostDelegate
+
+
+def stop_app():
+    app = A.NSApplication.sharedApplication()
+    app.stop_(None)
+    make = A.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_
+    app.postEvent_atStart_(make(A.NSEventTypeApplicationDefined, (0, 0), 0, 0, 0, None, 0, 0, 0), True)
+
+
+def daemon(args):
+    load_frameworks()
+    app = A.NSApplication.sharedApplication()
+    app.setActivationPolicy_(A.NSApplicationActivationPolicyAccessory)
+    output = queue.SimpleQueue()
+    writer = threading.Thread(target=write_output, args=(output,), daemon=True)
+    writer.start()
+    host = Host(args, output.put)
+    try:
+        if host.start():
+            try:
+                app.run()
+            finally:
+                host.stop()
+    finally:
+        output.put(None)
+        writer.join()
+    return 0
+
+
+def make_tier2_shim(private_python, site_packages, out_app, bundle_id="com.rook.python", bundle_name="Rook"):
+    source, packages = private_python.resolve(), site_packages.resolve()
+    if not source.is_file() or not packages.is_dir():
+        raise FileNotFoundError("The private Python binary and site-packages directory must exist.")
+    if not bundle_name or Path(bundle_name).name != bundle_name or bundle_name in (".", ".."):
+        raise ValueError("The bundle name must be a single file name.")
+    contents = out_app / "Contents"
+    executable = contents / "MacOS" / bundle_name
+    version = site_packages.parent.name
+    if not re.fullmatch(r"python[0-9]+\.[0-9]+", version):
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    link = contents / "lib" / version / "site-packages"
+    # The installer stages a fresh app and owns replacement of an existing installation.
+    contents.mkdir(parents=True)
+    executable.parent.mkdir()
+    link.parent.mkdir(parents=True)
+    shutil.copy2(source, executable)
+    executable.chmod(0o755)
+    info = {"CFBundleDevelopmentRegion": "en", "CFBundleExecutable": bundle_name, "CFBundleIdentifier": bundle_id,
+            "CFBundleInfoDictionaryVersion": "6.0", "CFBundleName": bundle_name, "CFBundleDisplayName": bundle_name,
+            "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "0.3.0", "CFBundleVersion": "3",
+            "LSMinimumSystemVersion": "14.0", "LSUIElement": True,
+            "NSMicrophoneUsageDescription": "Rook listens for your voice when you press the talk key.",
+            "NSAppleEventsUsageDescription": "Rook controls apps like Music when you ask it to."}
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    (contents / "pyvenv.cfg").write_text(f"home = {source.parent}\ninclude-system-site-packages = false\n",
+                                         encoding="utf-8")
+    link.symlink_to(packages, target_is_directory=True)
+    return executable
+
+
+def self_check():
+    header = Path(__file__).resolve().parents[1] / "scripts/particles/rook_particles.h"
+    types = {"MetalEngine*": C.c_void_p, "void*": C.c_void_p, "constuint8_t*": C.c_void_p, "uint8_t*": C.c_void_p,
+             "size_t": C.c_size_t, "size_t*": C.POINTER(C.c_size_t), "bool": C.c_bool, "void": None,
+             "int32_t": C.c_int32, "uint32_t": C.c_uint32, "float": C.c_float}
+    signatures = {}
+    for result, name, parameters in re.findall(r"^(\w+\s*\*?)\s*(rook_metal_engine_\w+)\(([^)]*)\);",
+                                                header.read_text(), re.MULTILINE):
+        args = [types["".join(re.sub(r"\w+$", "", arg).split())] for arg in parameters.split(",")]
+        signatures[name] = (args, types[result.replace(" ", "")])
+    assert signatures == metal.ABI_SIGNATURES, signatures
+    assert C.sizeof(EventHotKeyID) == 8 and C.alignment(EventHotKeyID) == 2
+    out = []
+    tap = EventTapHost(out.append)
+    for event, code, down, ts in (
+        ("flags", 61, ["Option"], 0), ("keyDown", 14, ["Option"], 0.05), ("flags", 61, [], 0.1),
+        ("flags", 58, ["Option"], 1), ("flags", 61, ["Option"], 1.1), ("flags", 61, ["Option"], 1.2),
+        ("flags", 58, [], 1.3), ("flags", 61, ["Option"], 2), ("tick", 0, [], 2.1),
+    ):
+        tap.simulate({"event": event, "keyCode": code, "down": down, "ts": ts})
+    assert not out
+    tap.simulate({"event": "tick", "ts": 2.15})
+    tap.simulate({"event": "reenabled", "keysDown": [61], "ts": 2.2})
+    tap.simulate({"event": "reenabled", "keysDown": [], "ts": 2.5})
+    tap.simulate({"event": "flags", "keyCode": 61, "down": ["Option"], "ts": 3})
+    tap.simulate({"event": "flags", "keyCode": 61, "ts": 3.125})
+    assert out == [{"type": "talk_key", "action": "down", "key": "RightAlt", "ts": 2},
+                   {"type": "talk_key", "action": "chord_cancel", "key": "RightAlt", "ts": 2.5},
+                   {"type": "talk_key", "action": "down", "key": "RightAlt", "ts": 3},
+                   {"type": "talk_key", "action": "up", "key": "RightAlt", "ts": 3.125, "held": 0.125}]
+    out.clear()
+    tap.arm(["F13", "F13"], 4)
+    tap.simulate({"event": "keyDown", "keyCode": 105, "ts": 4, "autorepeat": True})
+    tap.simulate({"event": "keyDown", "keyCode": 105, "ts": 5})
+    tap.arm(["RightCtrl"], 6)
+    assert out == [{"type": "talk_keys_armed", "keys": ["F13"]},
+                   {"type": "talk_key", "action": "down", "key": "F13", "ts": 5},
+                   {"type": "talk_key", "action": "chord_cancel", "key": "F13", "ts": 6},
+                   {"type": "talk_keys_armed", "keys": ["RightCtrl"]}]
+    assert quick_chord("Alt+Shift+Space") == (49, 2560) and quick_chord("Ctrl+A") == (0, 4096)
+    assert not any(quick_chord(s) for s in ("Shift+A", "Ctrl+Ctrl+A", "Ctrl+F21", "Meta+Alt+Ctrl+Shift+A"))
+    shown = {"action": "shown", "media_id": "x" * 24, "width": 100, "height": 50, "kind": "image"}
+    assert viewer_event(shown)["event"] == "shown"
+    assert not viewer_event(dict(shown, width=True)) and not viewer_event(dict(shown, path="extra"))
+    assert not panel_event({"action": "permission", "allow": 1, "card": "a", "answers": {}})
+    assert park_point(-1, 2, 800, 600) == (100, 556) and dock_width({"width": 520}, 1000) == 300
+    host = Host(argparse.Namespace(smoke_seconds=None), out.append)
+    host.drag.origin = {"mode": "peek", "revision": 3}
+    commit = {"session": host.session, "gen": 0, "revision": 3, "mode": "peek", "origin": "peek",
+              "side": "left", "event": "peek_parked", "monitor": "4", "rx": 0.2, "ry": 0.8}
+    assert host.drag.valid(commit, "4") and not host.drag.valid(dict(commit, gen=1), "4")
+    host.companion = True
+    assert not host.drag.valid(commit, "4")
+    with tempfile.TemporaryDirectory(prefix="rook-mac-host-") as directory:
+        base = Path(directory)
+        python, packages, app = base / "python", base / "packages", base / "Rook.app"
+        python.write_bytes(b"interpreter")
+        packages.mkdir()
+        exe = make_tier2_shim(python, packages, app)
+        contents = app / "Contents"
+        info = plistlib.loads((contents / "Info.plist").read_bytes())
+        assert exe == contents / "MacOS/Rook" and exe.read_bytes() == python.read_bytes() and exe.stat().st_mode & 0o111
+        assert info["CFBundleExecutable"] == exe.name and info["LSUIElement"] and info["NSMicrophoneUsageDescription"]
+        assert f"home = {python.resolve().parent}\n" in (contents / "pyvenv.cfg").read_text()
+        link = contents / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        assert link.is_symlink() and link.resolve() == packages.resolve()
+    print("mac_host self-check: passed.")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-check", action="store_true")
+    parser.add_argument("--make-tier2-shim", action="store_true")
+    parser.add_argument("--python", type=Path)
+    parser.add_argument("--site-packages", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--bundle-id", default="com.rook.python")
+    parser.add_argument("--bundle-name", default="Rook")
+    parser.add_argument("--test-keys", action="store_true")
+    parser.add_argument("--check-access", action="store_true")
+    parser.add_argument("--request-access", nargs="?", const="")
+    parser.add_argument("--capture-focused", action="store_true")
+    parser.add_argument("--max-width", nargs="?", const="", default="2000")
+    parser.add_argument("--media-key", nargs="?", const="")
+    parser.add_argument("--url", default="http://127.0.0.1:47326/presence")
+    parser.add_argument("--width", type=float, default=220)
+    parser.add_argument("--height", type=float, default=220)
+    parser.add_argument("--enable-keys", action="store_true")
+    parser.add_argument("--talk-keys")
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--smoke-seconds", type=float)
+    parser.add_argument("--smoke-ms", type=float)
+    args = parser.parse_args()
+    if args.self_check:
+        return self_check()
+    if args.make_tier2_shim:
+        if not (args.python and args.site_packages and args.out):
+            parser.error("--make-tier2-shim requires --python, --site-packages, and --out")
+        print(make_tier2_shim(args.python, args.site_packages, args.out, args.bundle_id, args.bundle_name))
+        return 0
+    if args.test_keys:
+        tap = EventTapHost(write_json, args.talk_keys)
+        for line in messages():
+            tap.simulate(line)
+        return 0
+    if args.check_access:
+        return one_shot("check_access", {})
+    if args.request_access is not None:
+        if args.request_access not in GRANTS:
+            print("Usage: RookHelper --request-access microphone|input|screen|accessibility", file=sys.stderr)
+            return 2
+        return one_shot("request_access", {"grant": args.request_access})
+    if args.capture_focused:
+        try:
+            width = float(args.max_width)
+        except ValueError:
+            width = 0
+        if not number(width) or width <= 0:
+            write_json({"error": CAPTURE_USAGE})
+            return 2
+        return one_shot("capture_focused", {"max_width": width})
+    if args.media_key is not None:
+        if args.media_key not in MEDIA_KEYS:
+            write_json({"error": MEDIA_USAGE})
+            return 2
+        return one_shot("media_key", {"action": args.media_key})
+    if args.smoke_ms is not None:
+        args.smoke_seconds = args.smoke_ms / 1000
+    elif args.smoke and args.smoke_seconds is None:
+        args.smoke_seconds = 2.0
+    return daemon(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

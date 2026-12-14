@@ -1172,6 +1172,37 @@ def uses_helper():
     return IS_MAC or IS_WINDOWS
 
 
+MAC_HOST = Path(__file__).resolve().with_name("mac_host.py")
+
+
+def mac_host_mode():
+    if os.environ.get("ROOK_HELPER") or os.environ.get("ROOK_MAC_HELPER"):
+        return "helper"
+    if (mode := os.environ.get("ROOK_MAC_HOST")) in ("python", "helper"):
+        return mode
+    if IS_MAC and not Path(helper_exe()).is_file() and MAC_HOST.is_file():
+        return "python"
+    return "helper"
+
+
+def mac_install():
+    """The login agent's host and permission name, also available from a separate Terminal."""
+    import json
+    try:
+        saved = json.loads((data_dir() / "rook/install-manifest.json").read_text())
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    mode = mac_host_mode()
+    if not any(os.environ.get(k) for k in ("ROOK_HELPER", "ROOK_MAC_HELPER", "ROOK_MAC_HOST")):
+        mode = saved.get("mac_host", mode)
+    if mode != "python":
+        return "helper", "Rook.app"
+    tier = os.environ.get("ROOK_MAC_TIER") or saved.get("mac_tier", 1)
+    return "python", "Rook" if str(tier) == "2" else "python3.12"
+
+
 def helper_exe():
     if path := os.environ.get("ROOK_HELPER") or os.environ.get("ROOK_MAC_HELPER"):
         return path
@@ -1183,13 +1214,15 @@ def helper_exe():
 
 
 class _HelperDesktop(_Linux):
-    def _helper_command(self, *args):
+    def helper_command(self, *args):
         return [helper_exe(), *args]
+
+    def _helper_command(self, *args):
+        return self.helper_command(*args)
 
     async def capture_focused(self, max_width, timeout):
         """Return the focused window's name and JPEG, or None. Reap the helper on timeout or cancellation."""
         import asyncio
-        import base64
         import contextlib
         import json
         try:
@@ -1211,12 +1244,20 @@ class _HelperDesktop(_Linux):
             raise
         try:
             item = json.loads(out.decode().strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return None
+        return self.focused_image(item) if proc.returncode == 0 else None
+
+    @staticmethod
+    def focused_image(item):
+        import base64
+        try:
             jpeg = base64.b64decode(item["jpeg"], validate=True)
-        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError):
             return None
         app, title = item.get("app"), item.get("title")
         named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
-        return (named, jpeg) if proc.returncode == 0 and jpeg else None
+        return (named, jpeg) if jpeg else None
 
     @staticmethod
     def scale_pcm(data, volume):
@@ -1306,6 +1347,13 @@ class _HelperDesktop(_Linux):
 
 
 class _Mac(_HelperDesktop):
+    media_key_rpc = None
+
+    def helper_command(self, *args):
+        if mac_host_mode() == "python":
+            return [sys.executable, str(MAC_HOST), *args]
+        return super().helper_command(*args)
+
     supports_overlay = False
     supports_capture = False
     supports_hyprland = False
@@ -1496,7 +1544,7 @@ class _Mac(_HelperDesktop):
         return "Paused" if running and any(self._key_name(b) == name for _, _, b in running) else None
 
     def _media_key(self, name, method, timeout):
-        """Press the system play/pause key for one browser or video player, through Rook.app's helper. The key is a
+        """Press the system play/pause key for one browser or video player, through the Mac host. The key is a
         toggle that macOS sends to its own Now Playing app, which may be another app, so it goes only when the result
         is clear: Pause when this app alone plays sound, Play when no app plays and this one still runs. Spotify or
         Music playing counts as another app. A refused Accessibility grant is the helper's error, for this call only."""
@@ -1504,10 +1552,9 @@ class _Mac(_HelperDesktop):
         import subprocess
         import time
         deadline = time.monotonic() + timeout
-        helper = os.environ.get("ROOK_MAC_HELPER")
         if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
             return False, "Media control is off."
-        if not helper:
+        if not (os.environ.get("ROOK_MAC_HELPER") or os.environ.get("ROOK_HELPER") or mac_host_mode() == "python"):
             return False, "The play/pause key needs Rook.app's helper."
         heard = self._mac_other_output(timeout)
         apps = self._mac_apps(heard)
@@ -1523,15 +1570,18 @@ class _Mac(_HelperDesktop):
         if left <= 0:  # A helper killed as it runs out could still press the key.
             return False, "Timed out before pressing the play/pause key."
         try:
-            done = subprocess.run([helper, "--media-key", "play"], stdin=subprocess.DEVNULL, capture_output=True,
-                                  text=True, timeout=left)
+            if rpc := self.media_key_rpc:
+                answer = rpc(left)
+                return (True, None) if answer and answer.get("ok") else (False, "The media key failed.")
+            done = subprocess.run(self.helper_command("--media-key", "play"), stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=left)
             answer = json.loads(done.stdout.strip().splitlines()[-1])
-        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
-            return False, f"Could not run RookHelper: {error}"
+        except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
+            return False, f"Could not run the Mac host: {error}"
         if done.returncode == 0 and isinstance(answer, dict) and answer.get("ok") is True:
             return True, None
         error = answer.get("error") if isinstance(answer, dict) else None
-        return False, error if isinstance(error, str) and error else f"RookHelper exited with code {done.returncode}."
+        return False, error if isinstance(error, str) and error else f"The Mac host exited with code {done.returncode}."
 
     def mpris_list(self, timeout=0.5):
         import time
@@ -1634,18 +1684,14 @@ class _Mac(_HelperDesktop):
         return {"active": self.service_state("rook.service") == "active", "restarts": None}
 
     def helper_access(self, timeout=10.0):
-        """Rook.app's own permissions, from RookHelper --check-access, as a dict, or None when it cannot tell. It is
-        true only inside Rook, whose process belongs to Rook.app (the launcher sets ROOK_MAC_HELPER): from another
-        terminal, macOS would answer for that terminal. The check never prompts. It does list Rook, switched off,
-        under Accessibility (AXIsProcessTrusted), which is harmless and expected."""
+        """Read permissions from a child of the running Mac host without prompting."""
         import json
         import subprocess
-        helper = os.environ.get("ROOK_MAC_HELPER")
-        if not helper:
+        if not (os.environ.get("ROOK_MAC_HELPER") or os.environ.get("ROOK_HELPER") or mac_host_mode() == "python"):
             return None
         try:
-            done = subprocess.run([helper, "--check-access"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  timeout=timeout)
+            done = subprocess.run(self.helper_command("--check-access"), stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, timeout=timeout)
             state = json.loads(done.stdout.strip().splitlines()[-1])
         except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
             return None
@@ -3089,16 +3135,14 @@ def remote_size_command(path):
 
 
 def mac_app():
-    """Rook.app as Rook's launchd agent runs it: ProgramArguments[0] of its plist names the app's RookHelper, wherever
-    the installer put the app (/Applications or ~/Applications). Without that plist, ~/Applications/Rook.app."""
+    """Find the signed helper or Python shim in the launch agent's program path."""
     import plistlib
     label = os.environ.get("ROOK_LAUNCHD_LABEL") or "com.rook.companion"
-    helper_tail = "/Contents/MacOS/RookHelper"
     try:
         with open(Path.home() / "Library/LaunchAgents" / f"{label}.plist", "rb") as plist:
             program = plistlib.load(plist)["ProgramArguments"][0]
-        if isinstance(program, str) and program.endswith(helper_tail):
-            return Path(program[:-len(helper_tail)])
+        if isinstance(program, str) and program.endswith(("/Contents/MacOS/RookHelper", "/Contents/MacOS/Rook")):
+            return Path(program).parents[2]
     except (OSError, ValueError, KeyError, IndexError, TypeError, plistlib.InvalidFileException):
         pass
     return Path.home() / "Applications/Rook.app"
@@ -3174,6 +3218,24 @@ def _check_portability():
     import time
     from unittest.mock import Mock, patch
     import relay
+
+    with patch.dict(globals(), IS_MAC=True), patch.dict(os.environ, {"ROOK_MAC_HOST": "python"}):
+        os.environ.pop("ROOK_MAC_HELPER", None)
+        os.environ.pop("ROOK_HELPER", None)
+        mac = _Mac()
+        assert uses_helper() and mac._helper_command("--smoke") == [sys.executable, str(MAC_HOST), "--smoke"]
+        del os.environ["ROOK_MAC_HOST"]
+        with patch.object(Path, "is_file", lambda path: path == MAC_HOST):
+            assert mac_host_mode() == "python"
+        with patch.object(Path, "is_file", return_value=True):
+            assert mac_host_mode() == "helper"
+        os.environ["ROOK_MAC_HOST"] = "helper"
+        assert mac.helper_command() == [str(mac_app() / "Contents/MacOS/RookHelper")]
+        os.environ["ROOK_MAC_HOST"] = "python"
+        os.environ["ROOK_MAC_HELPER"] = "/test/helper"
+        assert mac_host_mode() == "helper" and mac.helper_command("--smoke") == ["/test/helper", "--smoke"]
+        os.environ["ROOK_HELPER"] = "/test/override"
+        assert mac.helper_command() == ["/test/override"]
 
     windows = _Windows()
     base = {"XDG_CONFIG_HOME": "caller", "OTHER": "kept"}

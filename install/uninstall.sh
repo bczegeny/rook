@@ -597,8 +597,10 @@ for raw_entry in manifest.get("entries") or []:
                 owned_units_to_remove.add(base)
                 to_remove.append((norm, "unit", "systemd user unit"))
     elif kind == "dir" and role == "mac_app":
-        if is_link or not is_dir or real_target not in MAC_APP_PLACES or not os.path.isfile(
-                os.path.join(norm, "Contents", "MacOS", "RookHelper")):
+        has_helper = os.path.isfile(os.path.join(norm, "Contents", "MacOS", "RookHelper"))
+        has_py_shim = (os.path.isfile(os.path.join(norm, "Contents", "MacOS", "Rook"))
+                       and os.path.isfile(os.path.join(norm, "Contents", "pyvenv.cfg")))
+        if is_link or not is_dir or real_target not in MAC_APP_PLACES or not (has_helper or has_py_shim):
             skipped_bad.append((raw_path, "Rook.app entry is not an app the installer builds, in "
                                           + " or ".join(sorted(MAC_APP_PLACES))))
             remaining_entries.append(raw_entry)
@@ -786,7 +788,8 @@ LEFTOVERS += [(os.path.join(cache_arg, "airtype/models", name), None) for name i
               (sorted(os.listdir(os.path.join(cache_arg, "airtype/models")))
                if os.path.isdir(os.path.join(cache_arg, "airtype/models")) else [])]
 LEFTOVERS += [(os.path.join(cache_arg, "uv"), "uv cache clean  (other uv projects share it)"),
-              (os.path.join(os.path.dirname(data_arg), "uv/python"), "uv python uninstall 3.12.14  (if nothing else uses it)")]
+              (os.path.join(os.path.dirname(data_arg), "uv/python"), "uv python uninstall 3.12.14  (if nothing else uses it)"),
+              (os.path.join(data_arg, "python"), None)]
 shown = [(path, how) for path, how in LEFTOVERS if os.path.isdir(path) and not os.path.islink(path)]
 if shown:
     print("  Left in place, since other programs may share them:")

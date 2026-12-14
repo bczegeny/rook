@@ -48,6 +48,8 @@ PARTICLES=auto
 PARTICLES_RELEASE="${ROOK_PARTICLES_RELEASE:-native-main}"
 PARTICLES_VERSION="main"
 PARTICLES_STATIC=""
+MAC_HOST="${ROOK_MAC_HOST:-}"
+MAC_TIER="${ROOK_MAC_TIER:-}"
 ASSUME_YES=0
 USE_EXISTING_ENV=0
 REPLACE_UNITS=0
@@ -139,8 +141,10 @@ Options:
   --recogniser yes|no        Whether to download the speech recogniser model (about 480 MB, 490 MB for multi).
   --recogniser-model en|multi  Speech recogniser: en, Parakeet English (default), or multi, Parakeet in
                              25 European languages.
-  --service yes|no           Whether to install and enable systemd user units (on a Mac: Rook.app and its launchd agent).
+  --service yes|no           Install the systemd user units or the Mac login agent.
   --no-service               Alias for --service no.
+  --mac-host helper|python   Use the signed helper (default) or the Python host. Updates keep this choice.
+  --mac-tier 1|2             Run private Python directly (1, default) or as Rook.app (2).
   --prefix DIR               Install Rook checkout into DIR (default: $DEFAULT_PREFIX).
   --source PATH|URL          Git repository to clone Rook from (default: this checkout).
   --from PATH|URL            Alias for --source.
@@ -347,6 +351,12 @@ while [ "$#" -gt 0 ]; do
       PREFIX="${1#*=}"; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
+    --mac-host|--mac-tier)
+      [ "$#" -ge 2 ] || die "$1 needs a value." "Use --mac-host helper|python or --mac-tier 1|2."
+      if [ "$1" = --mac-host ]; then MAC_HOST="$2"; else MAC_TIER="$2"; fi
+      shift 2 ;;
+    --mac-host=*) MAC_HOST="${1#*=}"; shift ;;
+    --mac-tier=*) MAC_TIER="${1#*=}"; shift ;;
     --no-particles)
       PARTICLES=skip; shift ;;
     --build-particles)
@@ -485,6 +495,31 @@ fi
 ROOK_VENV="$DATA_DIR/venv"
 VOICE_VENV="$DATA_DIR/voice-phonon"
 MANIFEST_PATH="$DATA_DIR/install-manifest.json"
+if [ "$IS_MAC" -eq 1 ]; then
+  if [ -f "$MANIFEST_PATH" ] && [ ! -L "$MANIFEST_PATH" ]; then
+    read -r saved_host saved_tier saved_pin < <(python3 - "$MANIFEST_PATH" <<'PY'
+import json, sys
+saved = json.load(open(sys.argv[1]))
+print(saved.get("mac_host", "helper"), saved.get("mac_tier", 1), saved.get("mac_python", ""))
+PY
+    ) || die "Could not read the Mac host settings." "Check $MANIFEST_PATH."
+    MAC_HOST="${MAC_HOST:-$saved_host}"
+    MAC_TIER="${MAC_TIER:-$saved_tier}"
+    if [ "$MAC_HOST" = python ] && [[ "$saved_pin" =~ ^3\.12\.[0-9]+$ ]]; then PYTHON_PIN="$saved_pin"; fi
+  fi
+  MAC_HOST="${MAC_HOST:-helper}"
+  MAC_TIER="${MAC_TIER:-1}"
+  case "$MAC_HOST" in helper|python) ;; *) die "Invalid Mac host." "Use --mac-host helper or --mac-host python." ;; esac
+  case "$MAC_TIER" in 1|2) ;; *) die "Invalid Mac tier." "Use --mac-tier 1 or --mac-tier 2." ;; esac
+else
+  MAC_HOST=""
+fi
+VENV_PYTHON="$PYTHON_PIN"
+if [ "$MAC_HOST" = python ]; then
+  MAC_ARCH="$(uname -m)"
+  [ "$MAC_ARCH" = arm64 ] && MAC_ARCH="aarch64"
+  VENV_PYTHON="$DATA_DIR/python/cpython-$PYTHON_PIN-macos-$MAC_ARCH-none/bin/python3.12"
+fi
 MEDIUM_DIR="$DATA_DIR/medium-voice"
 MEDIUM_URL="http://127.0.0.1:8090"
 SYSTEMD_USER_DIR="$XDG_CONFIG_HOME/systemd/user"
@@ -609,6 +644,9 @@ payload = {
     "entries": existing.get("entries") if isinstance(existing.get("entries"), list) else [],
     "kept": existing.get("kept") if isinstance(existing.get("kept"), list) else [],
 }
+for key in ("mac_host", "mac_tier", "mac_python"):
+    if key in existing:
+        payload[key] = existing[key]
 if existing.get("particles_mode") in ("prebuilt", "local"):
     payload["particles_mode"] = existing["particles_mode"]
 fd, tmp_name = tempfile.mkstemp(prefix=".install-manifest-", suffix=".tmp", dir=manifest_path.parent)
@@ -1080,7 +1118,7 @@ compute_venv_spec_hash() {
   local role="$1"
   local req_file="$2"
   local extra_spec="${3:-}"
-  python3 - "$PYTHON_PIN" "$role" "$req_file" "$extra_spec" <<'PY'
+  python3 - "$VENV_PYTHON" "$role" "$req_file" "$extra_spec" <<'PY'
 import hashlib, subprocess, sys
 from pathlib import Path
 
@@ -1192,6 +1230,7 @@ dated_replaced_unit_path() {
 
 if [ "$IS_MAC" -eq 1 ]; then
   say "Rook macOS installer"
+  say "  Mac host:   $MAC_HOST (tier $MAC_TIER)"
 else
   say "Rook Linux installer"
 fi
@@ -1251,7 +1290,9 @@ if [ "$IS_MAC" -eq 1 ]; then
   else
     SYS_MISSING+=("An Apple Silicon Mac with macOS 14 or later (found macOS $MAC_VERSION on $(uname -m)).")
   fi
-  if xcode-select -p >/dev/null 2>&1; then
+  if [ "$MAC_HOST" = python ]; then
+    say "  Rook uses private Python $PYTHON_PIN without building the signed helper."
+  elif xcode-select -p >/dev/null 2>&1; then
     say "  OK: Xcode Command Line Tools are installed (clang, codesign, git, python3)."
   else
     SYS_MISSING+=("Xcode Command Line Tools. Run: xcode-select --install")
@@ -1539,13 +1580,15 @@ fi
 
 stage_prebuilt_particles() {
   local target="$1" lib="$2" sha="$3" archive url sums base_url expected_version
-  local name="rook-particles-$PARTICLES_VERSION-$target.tar.gz"
+  local prefix="rook-particles"
+  if [ "$lib" = librook_particles.dylib ]; then prefix="rook-particles-dylib"; fi
+  local name="$prefix-$PARTICLES_VERSION-$target.tar.gz"
   expected_version="$PARTICLES_VERSION"
   archive="${ROOK_PARTICLES_TARBALL:-}"
   if [ -z "$archive" ] && [ -n "$FROM_CACHE" ]; then
     archive="$FROM_CACHE/particles/$name"
     [ -f "$archive" ] || archive="${archive%.gz}.zst"
-    if [ ! -f "$archive" ] && [ "$PARTICLES_VERSION" = "main" ]; then
+    if [ ! -f "$archive" ] && [ "$PARTICLES_VERSION" = "main" ] && [ "$prefix" = rook-particles ]; then
       archive="$FROM_CACHE/particles/rook-particles-0.1.0-$target.tar.gz"
       [ -f "$archive" ] || archive="${archive%.gz}.zst"
     fi
@@ -1554,7 +1597,7 @@ stage_prebuilt_particles() {
     [ -f "$archive" ] || return 1
     local base_name
     base_name="$(basename "$archive")"
-    if [[ "$base_name" =~ ^rook-particles-([A-Za-z0-9.+-]+)-${target}\.tar\.(gz|zst)$ ]]; then
+    if [[ "$base_name" =~ ^${prefix}-([A-Za-z0-9.+-]+)-${target}\.tar\.(gz|zst)$ ]]; then
       expected_version="${BASH_REMATCH[1]}"
     fi
     sums="$(dirname "$archive")/SHA256SUMS.txt"
@@ -1584,7 +1627,7 @@ PY
       url_base="$(basename "${ROOK_PARTICLES_URL%%\?*}")"
       if [ -n "$url_base" ]; then
         lookup_name="$url_base"
-        if [[ "$url_base" =~ ^rook-particles-([A-Za-z0-9.+-]+)-${target}\.tar\.(gz|zst)$ ]]; then
+        if [[ "$url_base" =~ ^${prefix}-([A-Za-z0-9.+-]+)-${target}\.tar\.(gz|zst)$ ]]; then
           expected_version="${BASH_REMATCH[1]}"
         fi
       fi
@@ -1662,17 +1705,22 @@ except (OSError, ValueError, AttributeError):
 PY
 }
 
-manifest_set_particles_mode() {
+manifest_save_modes() {
   local mode="$1"
   [ "$DRY_RUN" -eq 0 ] || return 0
-  python3 - "$MANIFEST_PATH" "$mode" <<'PY'
+  python3 - "$MANIFEST_PATH" "$mode" "$MAC_HOST" "$MAC_TIER" "$PYTHON_PIN" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
 
 manifest_path = Path(sys.argv[1])
 mode = sys.argv[2]
 data = json.loads(manifest_path.read_text())
-data["particles_mode"] = mode
+if mode:
+    data["particles_mode"] = mode
+else:
+    data.update(mac_host=sys.argv[3], mac_tier=int(sys.argv[4]))
+    if sys.argv[3] == "python":
+        data["mac_python"] = sys.argv[5]
 fd, tmp_name = tempfile.mkstemp(prefix=".install-manifest-", suffix=".tmp", dir=manifest_path.parent)
 tmp = Path(tmp_name)
 try:
@@ -1724,7 +1772,12 @@ install_particles() {
   esac
   lib=librook_particles.so
   destination="$native/librook_particles_v2.so"
-  if [ "$IS_MAC" -eq 1 ]; then
+  local format=()
+  if [ "$MAC_HOST" = python ]; then
+    lib=librook_particles.dylib
+    destination="$native/librook_particles_v2.dylib"
+    format=(--format dylib)
+  elif [ "$IS_MAC" -eq 1 ]; then
     lib=librook_particles.a
     destination="$native/$lib"
   fi
@@ -1760,7 +1813,7 @@ install_particles() {
   if [ "$effective_mode" = local ]; then
     if particles_entry_matches_local "$destination" "$fingerprint"; then
       if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
-      manifest_set_particles_mode local
+      manifest_save_modes local
       say "  OK: Native Rust particle library is already up to date at $destination (local Cargo build)."
       return
     fi
@@ -1774,7 +1827,7 @@ install_particles() {
     if (
       if [ -n "$FROM_CACHE" ]; then export CARGO_NET_OFFLINE=true; fi
       CARGO_TARGET_DIR="$DL_TMP/target" CARGO_BUILD_BUILD_DIR="$DL_TMP/target" \
-        sh "$PREFIX/scripts/package-particles.sh" --lib-only --out "$DL_TMP"
+        sh "$PREFIX/scripts/package-particles.sh" --lib-only "${format[@]}" --out "$DL_TMP"
     ); then
       staged_source="local Cargo build"
     else
@@ -1820,7 +1873,7 @@ print(json.dumps(meta))
 PY
   manifest_record_entry "$destination" file particles "$DL_TMP/particle-meta.json"
   copy_file_atomic "$DL_TMP/$lib" "$destination"
-  manifest_set_particles_mode "$effective_mode"
+  manifest_save_modes "$effective_mode"
   if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
   say "  OK: Native Rust particle library at $destination ($staged_source)."
 }
@@ -1848,7 +1901,7 @@ UV_FIX="sudo pacman -S --needed uv"
 [ -n "$UV_BIN" ] || [ "$DRY_RUN" -eq 1 ] || die "uv is not on PATH." "Install uv with: $UV_FIX"
 # An old uv cannot fetch the pinned Python, and would stop at the first environment with a message about interpreters.
 # A check that hangs proves nothing, so the environment step goes on and shows uv's own error if there is one.
-if [ -n "$UV_BIN" ] && [ "$DRY_RUN" -eq 0 ] && [ -z "$FROM_CACHE" ]; then
+if [ -n "$UV_BIN" ] && [ "$DRY_RUN" -eq 0 ] && [ -z "$FROM_CACHE" ] && [ ! -x "$VENV_PYTHON" ]; then
   UV_RC=0
   UV_PYTHONS="$(bounded_out 30 "$UV_BIN" python list "$PYTHON_PIN")" || UV_RC=$?
   if [ "$UV_RC" -ne 124 ]; then
@@ -1875,7 +1928,7 @@ if [ -n "$FROM_CACHE" ]; then
     UV_ENV_VARS+=("UV_CACHE_DIR=$FROM_CACHE/uv")
     UV_COMMON_ARGS+=(--offline)
   fi
-  if [ -d "$FROM_CACHE/uv-python" ]; then
+  if [ "$MAC_HOST" != python ] && [ -d "$FROM_CACHE/uv-python" ]; then
     UV_ENV_VARS+=("UV_PYTHON_INSTALL_DIR=$FROM_CACHE/uv-python")
     UV_VENV_ARGS+=(--no-python-downloads)
   fi
@@ -1888,6 +1941,16 @@ run_uv() {
     run_cmd "$UV_BIN" "$@"
   fi
 }
+
+if [ "$MAC_HOST" = python ]; then
+  [ ! -L "$DATA_DIR/python" ] || die "Rook's private Python folder is a symlink." "Check $DATA_DIR/python."
+  UV_ENV_VARS+=("UV_PYTHON_INSTALL_DIR=$DATA_DIR/python")
+  if [ ! -x "$VENV_PYTHON" ]; then
+    run_uv python install "$PYTHON_PIN" --no-bin
+  fi
+  [ "$DRY_RUN" -eq 1 ] || [ -x "$VENV_PYTHON" ] || die "uv did not install $VENV_PYTHON." "Check your uv installation."
+  EVDEV_IMPORT="objc, AppKit, Quartz, WebKit, Metal, AVFoundation, ScreenCaptureKit, CoreAudio, CoreMedia, "
+fi
 
 install_or_update_venv() {
   local venv_path="$1"
@@ -1938,7 +2001,7 @@ install_or_update_venv() {
       say "  Existing installer-managed environment at $venv_path needs update. Building replacement in a fresh stage folder."
       STAGE_TMP="$(make_stage_dir "$DATA_DIR" "$stage_prefix")"
       local staged_venv="$STAGE_TMP/venv"
-      run_uv venv --relocatable --python "$PYTHON_PIN" "${UV_VENV_ARGS[@]}" "$staged_venv"
+      run_uv venv --relocatable --python "$VENV_PYTHON" "${UV_VENV_ARGS[@]}" "$staged_venv"
       run_uv pip install "${UV_COMMON_ARGS[@]}" --require-hashes --python "$staged_venv/bin/python" -r "$req_file"
       if [ -n "$extra_spec" ]; then
         run_uv pip install "${UV_COMMON_ARGS[@]}" --python "$staged_venv/bin/python" --no-deps "$extra_spec"
@@ -1984,7 +2047,7 @@ install_or_update_venv() {
   # Fresh creation: stage, verify, snapshot stage to file, record ownership BEFORE rename, then rename.
   if [ "$DRY_RUN" -eq 1 ]; then
     run_cmd mkdir -p "$DATA_DIR"
-    run_uv venv --relocatable --python "$PYTHON_PIN" "${UV_VENV_ARGS[@]}" "$venv_path"
+    run_uv venv --relocatable --python "$VENV_PYTHON" "${UV_VENV_ARGS[@]}" "$venv_path"
     run_uv pip install "${UV_COMMON_ARGS[@]}" --require-hashes --python "$venv_path/bin/python" -r "$req_file"
     if [ -n "$extra_spec" ]; then
       run_uv pip install "${UV_COMMON_ARGS[@]}" --python "$venv_path/bin/python" --no-deps "$extra_spec"
@@ -1992,7 +2055,7 @@ install_or_update_venv() {
   else
     STAGE_TMP="$(make_stage_dir "$DATA_DIR" "$stage_prefix")"
     local staged_venv="$STAGE_TMP/venv"
-    run_uv venv --relocatable --python "$PYTHON_PIN" "${UV_VENV_ARGS[@]}" "$staged_venv"
+    run_uv venv --relocatable --python "$VENV_PYTHON" "${UV_VENV_ARGS[@]}" "$staged_venv"
     run_uv pip install "${UV_COMMON_ARGS[@]}" --require-hashes --python "$staged_venv/bin/python" -r "$req_file"
     if [ -n "$extra_spec" ]; then
       run_uv pip install "${UV_COMMON_ARGS[@]}" --python "$staged_venv/bin/python" --no-deps "$extra_spec"
@@ -2628,7 +2691,7 @@ fi
 # Step 7: Systemd user service units (ask first, never overwrite foreign units, systemd quoting)
 # ---------------------------------------------------------------------------
 if [ "$IS_MAC" -eq 1 ]; then
-  step "[$STEPS/$STEPS] Installing Rook.app and its launchd agent"
+  step "[$STEPS/$STEPS] Installing Rook's Mac login service"
 else
   step "[$STEPS/$STEPS] Installing systemd user service units"
 fi
@@ -2818,7 +2881,7 @@ DISABLED_OWNED_UNITS=()
 TIMER_IS_USERS=0
 KEPT_DAILY_FOR_USER_TIMER=0
 
-# On a Mac, launchd runs the signed Rook.app, which runs Rook's Python, so every macOS permission belongs to the app.
+# The signed helper and the Tier 2 Python host each use an app bundle.
 # It goes where an earlier run recorded it, so a rerun or an update never moves its identity; else to /Applications
 # when this user can write there and no other Rook.app is there; else to ~/Applications. ROOK_APP names it outright.
 MAC_APP="${ROOK_APP:-$HOME/Applications/Rook.app}"
@@ -2847,19 +2910,34 @@ MAC_DAILY_PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.daily.plist"
 
 if [ "$IS_MAC" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
-    say "  Would check --service (${SERVICE_CHOICE:-ask}), build and sign $MAC_APP, and write $MAC_PLIST."
-  elif decide_yes_no "--service" "$SERVICE_CHOICE" "  Install Rook.app and its launchd agent, so Rook starts at login?"; then
+    if [ "$MAC_HOST" = python ]; then
+      say "  Would check --service (${SERVICE_CHOICE:-ask}) and write $MAC_PLIST for Python tier $MAC_TIER."
+      if [ "$MAC_TIER" = 2 ]; then say "  Would create the Python shim at $MAC_APP."; fi
+    else
+      say "  Would check --service (${SERVICE_CHOICE:-ask}), build and sign $MAC_APP, and write $MAC_PLIST."
+    fi
+  elif decide_yes_no "--service" "$SERVICE_CHOICE" "  Install Rook's launchd agent so Rook starts at login?"; then
     require_abs_path "ROOK_APP" "$MAC_APP"
-    if [ -L "$MAC_APP" ] || { [ -e "$MAC_APP" ] && ! prior_manifest_created "$MAC_APP"; }; then
+    if [ "$MAC_HOST" = python ] && [ "$MAC_TIER" = 1 ]; then
+      say "  Tier 1 runs the private Python interpreter through Rook's virtual environment."
+    elif [ -L "$MAC_APP" ] || { [ -e "$MAC_APP" ] && ! prior_manifest_created "$MAC_APP"; }; then
+      if [ "$MAC_HOST" = python ] && [ ! -x "$MAC_APP/Contents/MacOS/Rook" ]; then
+        die "The existing $MAC_APP has no Python shim." "Choose --mac-tier 1 or a different ROOK_APP path."
+      fi
       manifest_record_kept "$MAC_APP" "mac_app" "pre-existing Rook.app kept untouched"
       say "  Kept $MAC_APP as it is (not created by this installer). The launchd agent runs it."
       say "  That app is not rebuilt, so it may be older than this Rook. To have the installer build it, move it to the Trash and run the install again."
     else
-      # Rebuilt on every run from the installed checkout. The signing certificate stays the same, so grants survive.
       mkdir -p "$(dirname "$MAC_APP")"
       STAGE_TMP="$(make_stage_dir "$(dirname "$MAC_APP")" ".rook-stage-app")"
-      ROOK_PARTICLES_STATIC="$PARTICLES_STATIC" sh "$PREFIX/macos/RookHelper/build.sh" "$STAGE_TMP/Rook.app" \
-        || die "Could not build and sign Rook.app." "Check the clang and codesign output above."
+      if [ "$MAC_HOST" = python ]; then
+        "$ROOK_VENV/bin/python" "$PREFIX/desktop/mac_host.py" --make-tier2-shim --python "$VENV_PYTHON" \
+          --site-packages "$ROOK_VENV/lib/python3.12/site-packages" --out "$STAGE_TMP/Rook.app" \
+          || die "Could not create Rook.app." "Check the Python shim output above."
+      else
+        ROOK_PARTICLES_STATIC="$PARTICLES_STATIC" sh "$PREFIX/macos/RookHelper/build.sh" "$STAGE_TMP/Rook.app" \
+          || die "Could not build and sign Rook.app." "Check the clang and codesign output above."
+      fi
       printf '{}\n' >"$STAGE_TMP/meta.json"
       manifest_record_entry "$MAC_APP" "dir" "mac_app" "$STAGE_TMP/meta.json"
       if [ -e "$MAC_APP" ]; then
@@ -2868,16 +2946,20 @@ if [ "$IS_MAC" -eq 1 ]; then
       mv "$STAGE_TMP/Rook.app" "$MAC_APP"
       rm -rf -- "$STAGE_TMP"
       STAGE_TMP=""
-      say "  OK: Built and signed $MAC_APP."
+      say "  OK: Installed $MAC_APP."
     fi
     mkdir -p "$(dirname "$MAC_PLIST")" "$HOME/Library/Logs"
-    ROOK_LAUNCHD_LABEL="$LAUNCHD_LABEL" sh "$PREFIX/launchd/install.sh" --print --app "$MAC_APP" \
+    ROOK_LAUNCHD_LABEL="$LAUNCHD_LABEL" sh "$PREFIX/launchd/install.sh" --host "$MAC_HOST" --tier "$MAC_TIER" --print --app "$MAC_APP" \
       --python "$ROOK_VENV/bin/python" --workspace "$HOME" >"$DL_TMP/launchd.plist"
     if install_unit_file "$MAC_PLIST" "$LAUNCHD_LABEL.plist" "launchd_plist" <"$DL_TMP/launchd.plist"; then
       INSTALL_SERVICE=1
+      if [ "$UNIT_WRITTEN" -eq 1 ] && launchctl print "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1; then
+        run_cmd launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL"
+        run_cmd launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST"
+      fi
       say "  OK: launchd agent ready at $MAC_PLIST. It starts Rook at each login."
       # The daily restart, as rook-daily.timer on Linux, only while this installer owns Rook's own agent.
-      ROOK_LAUNCHD_LABEL="$LAUNCHD_LABEL" sh "$PREFIX/launchd/install.sh" --print --daily \
+      ROOK_LAUNCHD_LABEL="$LAUNCHD_LABEL" sh "$PREFIX/launchd/install.sh" --host "$MAC_HOST" --tier "$MAC_TIER" --print --daily \
         --python "$ROOK_VENV/bin/python" >"$DL_TMP/launchd-daily.plist"
       if install_unit_file "$MAC_DAILY_PLIST" "$LAUNCHD_LABEL.daily.plist" "launchd_plist" <"$DL_TMP/launchd-daily.plist"; then
         if [ "$UNIT_WRITTEN" -eq 1 ]; then
@@ -2891,7 +2973,7 @@ if [ "$IS_MAC" -eq 1 ]; then
       LEFT_USER_UNITS+=("$LAUNCHD_LABEL.plist")
     fi
   else
-    say "  Skipped Rook.app and the launchd agent."
+    say "  Skipped the Mac login service."
   fi
 elif [ "$DRY_RUN" -eq 1 ]; then
   if [ "$SERVICE_CHOICE" = "no" ]; then
@@ -3174,6 +3256,7 @@ if [ "${#INCOMPLETE_REASONS[@]}" -gt 0 ]; then
   exit 2
 fi
 
+if [ "$IS_MAC" -eq 1 ]; then manifest_save_modes ""; fi
 say "Rook install complete."
 if [ "$INSTALL_SERVICE" -eq 1 ] && [ "$IS_MAC" -eq 1 ]; then
   # install/get.sh starts Rook itself right after this. kickstart restarts a loaded job; bootstrap loads and starts one.
@@ -3183,5 +3266,7 @@ elif [ "$INSTALL_SERVICE" -eq 1 ]; then
   say "Start Rook with: systemctl --user start rook.service"
   say "Watch logs with: journalctl --user -u rook.service -o cat --since -60s"
 else
-  say "Start Rook manually with: $(printf '%q' "$ROOK_VENV/bin/python") $(printf '%q' "$PREFIX/desktop/rook.py") --workspace \"$HOME\""
+  host_env=""
+  if [ "$MAC_HOST" = python ]; then host_env="ROOK_MAC_HOST=python "; fi
+  say "Start Rook manually with: $host_env$(printf '%q' "$ROOK_VENV/bin/python") $(printf '%q' "$PREFIX/desktop/rook.py") --workspace \"$HOME\""
 fi
