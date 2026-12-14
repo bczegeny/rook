@@ -369,13 +369,13 @@ class PhoneSessionProximityTests(unittest.TestCase):
         phone_session.server = types.SimpleNamespace(
             _streams_by_device={"dev-iphone": {open_stream}}
         )
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
+        with mock.patch.object(self.session.desk.PLATFORM, "screen_locked", return_value=False), \
              mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=15.0):
             self.assertFalse(phone_session.is_away_routed())
 
         # BLE near + 15s idle + connected client -> False.
         phone_session.proximity.observe(-55, now=now)
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
+        with mock.patch.object(self.session.desk.PLATFORM, "screen_locked", return_value=False), \
              mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=15.0):
             self.assertFalse(phone_session.is_away_routed())
 
