@@ -59,16 +59,23 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || "/?autoplay=1";
+  const data = event.notification.data || {};
+  const turn = data.turn ? String(data.turn) : null;
+  const target = data.url || (turn ? `/?turn=${encodeURIComponent(turn)}&autoplay=1` : "/?autoplay=1");
   event.waitUntil((async () => {
     const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     for (const client of all) {
       if ("focus" in client) {
         await client.focus();
-        if ("navigate" in client) {
-          try { await client.navigate(target); } catch {}
+        try {
+          client.postMessage({ type: "rook-notification-tap", turn, url: target });
+          return;
+        } catch {
+          if ("navigate" in client) {
+            try { await client.navigate(target); } catch {}
+          }
+          return;
         }
-        return;
       }
     }
     if (self.clients.openWindow) {

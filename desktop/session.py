@@ -374,8 +374,40 @@ class PhoneSession:
         self._turn_speech = {}  # turn_id: speech_id
         self._turn_text = {}  # turn_id: spoken text for lazy re-render after SpeechStore TTL expires.
         self._turn_origin = {}  # turn_id: {"client": ..., "source": ...} for smart push gating.
+        self._event_routes = {}  # seq: "phone" | "desktop" remembered for SSE reconnect replay.
 
     # Events.
+    @staticmethod
+    def _should_tag_route(kind, data):
+        return isinstance(data, dict) and (
+            (kind == "request" and data.get("state") in ("answered", "closed")) or kind == "notice"
+        )
+
+    def _event_route(self, turn, kind="request", data=None, origins=None):
+        """Return 'phone' when thin clients should auto-play/notify for this event, else 'desktop'."""
+        origin = None
+        if turn:
+            if origins and turn in origins:
+                origin = origins[turn]
+            elif turn in self._turn_origin:
+                origin = self._turn_origin[turn]
+        if origin is None and isinstance(data, dict) and (data.get("client") or data.get("source")):
+            origin = {
+                "client": str(data.get("client") or ""),
+                "source": str(data.get("source") or ""),
+            }
+        if origin:
+            client = origin.get("client") or ""
+            source = origin.get("source") or ""
+            # Turns spoken/typed at the desktop already played on desktop speakers: never echo on phone.
+            if client == "desktop" and source in ("spoken", "typed"):
+                return "desktop"
+            # Turns originated from a paired phone/watch always route back to the phone.
+            if client and client != "desktop":
+                return "phone"
+        # Proactive watcher / timer / notice turns route to phone only when desktop is away (lock/idle).
+        return "phone" if self._desktop_away() else "desktop"
+
     def publish(self, event):
         with self.lock:
             subscribers = list(self.subscribers)
@@ -384,6 +416,13 @@ class PhoneSession:
 
     def stored(self, seq, kind, data):
         """The record's hook: an event committed, on the record's worker, in commit order."""
+        route = None
+        if self._should_tag_route(kind, data):
+            route = self._event_route(data.get("turn"), kind, data=data)
+            self._event_routes[seq] = route
+            if len(self._event_routes) > 256:
+                self._event_routes.pop(next(iter(self._event_routes)))
+        push_always = os.environ.get("ROOK_PUSH_ALWAYS", "").strip() == "1"
         if isinstance(data, dict):
             turn = data.get("turn")
             if kind == "speech" and turn and data.get("id"):
@@ -404,11 +443,12 @@ class PhoneSession:
                     self._turn_text[turn] = spoken
                     if len(self._turn_text) > 32:
                         self._turn_text.pop(next(iter(self._turn_text)))
-                    self.latest_turn_info = {
-                        "turn": turn,
-                        "preview": spoken[:240],
-                        "speech_id": self._turn_speech.get(turn),
-                    }
+                    if route == "phone" or push_always:
+                        self.latest_turn_info = {
+                            "turn": turn,
+                            "preview": spoken[:240],
+                            "speech_id": self._turn_speech.get(turn),
+                        }
                     self._maybe_send_web_push(turn=turn, kind="request")
             elif kind in ("answer", "reply", "done") and turn:
                 text = (data.get("spoken") or data.get("answer") or data.get("text") or "").strip()
@@ -417,23 +457,30 @@ class PhoneSession:
                     self._turn_text[turn] = spoken
                     if len(self._turn_text) > 32:
                         self._turn_text.pop(next(iter(self._turn_text)))
-                    self.latest_turn_info = {
-                        "turn": turn,
-                        "preview": spoken[:240],
-                        "speech_id": self._turn_speech.get(turn),
-                    }
+                    if self._event_route(turn, kind, data=data) == "phone" or push_always:
+                        self.latest_turn_info = {
+                            "turn": turn,
+                            "preview": spoken[:240],
+                            "speech_id": self._turn_speech.get(turn),
+                        }
                     self._maybe_send_web_push(turn=turn, kind=kind)
             elif kind == "notice":
                 text = (data.get("text") or data.get("summary") or "").strip()
                 if text:
-                    self.latest_turn_info = {
-                        "turn": turn or self.latest_turn_info.get("turn"),
-                        "preview": text[:240],
-                        "speech_id": self._turn_speech.get(turn) if turn else None,
-                    }
+                    if turn:
+                        self._turn_text.setdefault(turn, text)
+                        if len(self._turn_text) > 32:
+                            self._turn_text.pop(next(iter(self._turn_text)))
+                    if route == "phone" or push_always:
+                        self.latest_turn_info = {
+                            "turn": turn or self.latest_turn_info.get("turn"),
+                            "preview": text[:240],
+                            "speech_id": self._turn_speech.get(turn) if turn else None,
+                        }
                     self._maybe_send_web_push(turn=turn, kind="notice")
+        out_data = {**data, "route": route} if route is not None else data
         if self.subscribers:
-            self.publish(server.Event(kind, data, seq))
+            self.publish(server.Event(kind, out_data, seq))
 
     def _desktop_idle_seconds(self):
         """Return seconds since desktop input, preferring OS-wide HID idle time when available."""
@@ -716,7 +763,24 @@ class PhoneSession:
 
     async def events_after(self, cursor, upto):
         rows = await asyncio.to_thread(journal.read_events, self.c.journal.file, cursor, upto)
-        return None if rows is None else [server.Event(kind, data, seq) for seq, kind, data in rows]
+        if rows is None:
+            return None
+        batch_origins = {}
+        events = []
+        for seq, kind, data in rows:
+            if isinstance(data, dict) and kind == "request" and data.get("state") == "accepted" and data.get("turn"):
+                batch_origins[data["turn"]] = {
+                    "client": str(data.get("client") or ""),
+                    "source": str(data.get("source") or ""),
+                }
+            out_data = data
+            if self._should_tag_route(kind, data) and "route" not in data:
+                route = self._event_routes.get(seq) or self._event_route(
+                    data.get("turn"), kind, data=data, origins=batch_origins
+                )
+                out_data = {**data, "route": route}
+            events.append(server.Event(kind, out_data, seq))
+        return events
 
     async def watch_lists(self):
         """While a client is attached, note when the work list or the mailbox changed, as a stored event, so a

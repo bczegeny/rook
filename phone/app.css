@@ -996,6 +996,9 @@ p, h1, h2, h3, ul, ol { margin: 0; }
   top: calc(env(safe-area-inset-top, 0px) + clamp(8px, 1.2dvh, 14px));
   right: max(12px, calc(env(safe-area-inset-right, 0px) + 12px));
   z-index: 95;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   border-radius: 999px;
   padding: 6px 12px;
@@ -1006,9 +1009,20 @@ p, h1, h2, h3, ul, ol { margin: 0; }
   font-weight: 600;
   cursor: pointer;
 }
+.rook-pwa-alerts-btn::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.35);
+  flex: none;
+}
 .rook-pwa-alerts-btn[data-subscribed="1"] {
   border-color: rgba(63, 185, 80, 0.65);
   color: #7ee787;
+}
+.rook-pwa-alerts-btn[data-subscribed="1"]::before {
+  background: #3fb950;
 }
 
 /* Folded internal/system/watcher prompts in the phone transcript. */

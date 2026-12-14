@@ -753,6 +753,14 @@ function hearSpeech(d) {
   const me = store.get("rook.device")?.id;
   if (!d.turn || !d.id || !me || d.device !== me || voice.muted.has(d.turn) || voice.failedTurn === d.turn
       || isOlderTurn(d.turn)) return;
+  const walkaway = window.RookWalkaway;
+  if (walkaway && !walkaway.shouldAcceptSpeechChunk(d.turn)) return;
+  if (walkaway) {
+    walkaway.markSpeechStreamTurn(d.turn);
+    if (document.visibilityState !== "visible" && walkaway.isEnabled() && d.text) {
+      walkaway.postLocalUpdate(d.turn, d.text, { silent: true });
+    }
+  }
   if (!voice.queue || voice.queue.turn !== d.turn) {
     if (voice.queue) voice.old.add(voice.queue.turn);
     stopSpeech(false);
@@ -902,6 +910,57 @@ function setupVoice() {
     store.set("rook.aloud", aloud());
     if (aloud()) unlockAudio();
   });
+}
+
+async function playTurnAudio(turnId) {
+  const walkaway = window.RookWalkaway;
+  if (!turnId || !walkaway || !walkaway.beginTurnAudio(turnId)) return false;
+  const url = `/speech/turn/${encodeURIComponent(turnId)}${PREFER_M4A ? "?format=m4a" : ""}`;
+  let played = false;
+  try {
+    stopSpeech(false);
+    voice.queue = { turn: turnId, next: 0, pieces: new Map() };
+    const el = voice.els[voice.cur];
+    if (!el) return false;
+    el.src = url;
+    el.dataset.piece = `turn:${turnId}`;
+    voice.playing = true;
+    await el.play();
+    played = true;
+    speaking(true);
+    if (typeof RookPresence !== "undefined") speechLevels(el);
+    return true;
+  } catch (err) {
+    voice.playing = false;
+    voice.queue = null;
+    speaking(false);
+    const el = voice.els[voice.cur];
+    if (el) {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+      delete el.dataset.piece;
+    }
+    if (err && err.name === "NotAllowedError") {
+      walkaway.showPlayAudioBanner(turnId, url);
+    }
+    return false;
+  } finally {
+    walkaway.finishTurnAudio(turnId, { played });
+  }
+}
+
+function deliverWalkawayUpdate(turnId, preview) {
+  const walkaway = window.RookWalkaway;
+  if (!walkaway || !turnId) return;
+  const isActive = document.visibilityState === "visible";
+  const aloud = $("ask-voice")?.getAttribute("aria-pressed") === "true";
+  const willPlayAudio = walkaway.isEnabled() || (isActive && aloud);
+  if (!isActive && walkaway.isEnabled() && preview) {
+    walkaway.postLocalUpdate(turnId, preview, { silent: willPlayAudio });
+  }
+  if (!willPlayAudio || !walkaway.canStartTurnAudio(turnId)) return;
+  playTurnAudio(turnId);
 }
 
 // Stop: while a turn runs and the field is empty, the send control's place offers Stop for that turn.
@@ -1451,6 +1510,25 @@ const APPLY = {
     if (d.answer !== undefined) x.answer = d.answer;
     if (x.answer || !IN_FLIGHT.has(x.state)) app.drafts.delete(d.turn);
     if (d.answer) captionFresh();
+    if (d.state === "answered" || d.state === "closed") {
+      const walkaway = window.RookWalkaway;
+      if (walkaway && walkaway.shouldAutoDeliverRequest(x, d.route)) {
+        const preview = walkaway.spokenPreview(x.answer);
+        if (preview) deliverWalkawayUpdate(d.turn, preview);
+      }
+    }
+  },
+  notice(d) {
+    const walkaway = window.RookWalkaway;
+    if (walkaway && !walkaway.shouldAutoDeliverNotice(d.route)) return;
+    const body = String(d.text || d.summary || "").trim();
+    if (!body) return;
+    note(body, 10);
+    if (d.turn) {
+      deliverWalkawayUpdate(d.turn, body);
+    } else if (walkaway && document.visibilityState !== "visible" && walkaway.isEnabled()) {
+      walkaway.postLocalUpdate(null, body, { silent: false });
+    }
   },
   activity(d) {
     if (!d.turn) return;
@@ -1646,6 +1724,7 @@ function showPairing() {
   app.stream?.close();
   $("shell").hidden = true;
   $("pair").hidden = false;
+  window.RookWalkaway?.syncVisibility?.();
   const name = $("pair-name");
   if (!name.value) {
     const ua = navigator.userAgent;
@@ -1659,6 +1738,7 @@ function showShell() {
   $("pair").hidden = true;
   $("pair-code").value = "";  // A code from an old link never comes back on a later pairing screen.
   $("shell").hidden = false;
+  window.RookWalkaway?.syncVisibility?.();
 }
 
 async function pair(event) {
@@ -1732,6 +1812,20 @@ function start() {
   });
   $("ask-stop").addEventListener("click", stopTurn);
   setupVoice();
+  window.RookWalkaway?.registerAppHooks({
+    unlockAudio,
+    playTurn: playTurnAudio,
+    isPlaying: () => voice.playing,
+    refreshSnapshot: async () => {
+      try {
+        const { status, data } = await api("/snapshot");
+        if (status === 200) {
+          applySnapshot(data);
+          render();
+        }
+      } catch {}
+    },
+  });
   setupPhotos();
   setupCollapse();
   if (typeof RookPresence !== "undefined") RookPresence.load($("dust")).then(renderPresence).catch(() => {});
