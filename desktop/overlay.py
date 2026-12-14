@@ -17342,12 +17342,15 @@ class Overlay(Gtk.Application):
         if self.card.get_visible() and (card := origin(self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
+        caption_hit = bool(scene.captions and scene.caption_box and self.details.strip() and self.answer
+                           and not self.answer_open)
+        guide_hit = bool(scene.guide_shown and not scene.guide_shown[2])
         if (stage is None and not self._rail_pinned() and not self._viewer_drawing()
-                and (captions := origin(self.caption_area))):
-            if scene.captions and scene.caption_box and self.details.strip() and self.answer and not self.answer_open:
+                and (caption_hit or guide_hit) and (captions := origin(self.caption_area))):
+            if caption_hit:
                 bx, by, bw, bh = scene.caption_box
                 rects.append((captions[0] + bx - 12, captions[1] + by - 8, bw + 24, bh + 40))
-            if scene.guide_shown and not scene.guide_shown[2] and (
+            if guide_hit and (
                     guide_box := scene.guide_rect(captions[0] + captions[2] / 2, captions[1] + scene.guide_y)):
                 rects.append(guide_box)
         return [tuple(int(round(v)) for v in rect) for rect in rects]

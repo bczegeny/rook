@@ -1675,7 +1675,7 @@
         e.preventDefault();
         return;
       }
-      if (e.key === "Escape" && !panelOpen && !(docked && e.target === compose) && guide && !banner.hidden) {
+      if (e.key === "Escape" && !panelOpen && !(docked && e.target === compose) && guide && guide.until !== "listening" && !banner.hidden) {
         dismissGuide();
         e.preventDefault();
         return;
