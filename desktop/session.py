@@ -24,6 +24,7 @@ import time
 from uuid import uuid4
 
 import ble_proximity
+import bonjour
 import desk
 import journal
 import local_tls
@@ -384,6 +385,7 @@ class PhoneSession:
         self._desktop_spoken_turns = deque(maxlen=64)  # Turns already spoken on Mac speakers: never replay on phone.
         self.proximity = ble_proximity.ProximityTracker()
         self.ble_scanner = None
+        self.bonjour_advertiser = None
 
     # Events.
     def publish(self, event):
@@ -1427,6 +1429,18 @@ class PhoneSession:
             scanner = ble_proximity.MacBleScanner(self.proximity)
             if scanner.start():
                 self.ble_scanner = scanner
+        if self.server:
+            adv_port, adv_scheme = None, "http"
+            if tls_extra and tls_extra.get("tls_bundle"):
+                adv_port = self.server.tls_port or tls_extra.get("tls_port")
+                adv_scheme = "https"
+            elif lan:
+                adv_port = self.server.lan_port or self.server.port
+                adv_scheme = "http"
+            if adv_port:
+                advertiser = bonjour.BonjourAdvertiser(adv_port, scheme=adv_scheme)
+                if advertiser.start():
+                    self.bonjour_advertiser = advertiser
         return self.server
 
     async def read_name(self):
@@ -1444,6 +1458,9 @@ class PhoneSession:
             self.c.loop.create_task(self.read_name())
 
     async def stop(self):
+        if self.bonjour_advertiser:
+            advertiser, self.bonjour_advertiser = self.bonjour_advertiser, None
+            advertiser.stop()
         if self.ble_scanner:
             scanner, self.ble_scanner = self.ble_scanner, None
             scanner.stop()

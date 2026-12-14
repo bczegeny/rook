@@ -20,6 +20,17 @@
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.rook.companion.share</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>rook</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSAppTransportSecurity</key>
@@ -29,8 +40,16 @@
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Optional proximity beacon lets your desk Rook notice when your phone is nearby.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_rook._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Rook discovers your computer on home Wi-Fi automatically so you never have to retype its IP address.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Rook uses your microphone to record push-to-talk voice prompts.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

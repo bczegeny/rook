@@ -7,10 +7,11 @@ This project is designed for **direct personal-device sideloading from Xcode onl
 
 ## Structure
 
-- `RookCore/` — Shared Swift Package (`Models`, `SSEParser`, `RookClient`, Keychain token store, and unit tests).
-- `RookiOS/` — iOS SwiftUI app (pairing, signature gold-dust presence orb with tap-to-talk, live SSE transcript, 16 kHz mono AAC push-to-talk, Background updates — *"Keeps Rook ready to speak while locked; pauses automatically during calls or other audio."* — WatchConnectivity proxy, opt-in BLE proximity beacon).
+- `RookCore/` — Shared Swift Package (`Models`, `SSEParser`, `RookClient`, `RookLiveActivityAttributes`, Keychain token store, and unit tests).
+- `RookiOS/` — iOS SwiftUI app (pairing, Bonjour `_rook._tcp` home Wi-Fi auto-discovery, signature gold-dust presence orb with tap-to-talk, live SSE transcript, approval card actions, photo/screenshot attachments + `ShareToRookIntent` Shortcuts Share Sheet action, 16 kHz mono AAC push-to-talk, Background updates — *"Keeps Rook ready to speak while locked; pauses automatically during calls or other audio."* — Live Activity / Dynamic Island controller, WatchConnectivity proxy, opt-in BLE proximity beacon).
+- `RookLiveActivity/` — WidgetKit Live Activity & Dynamic Island extension showing live Rook thinking, speaking, and approval-card state on supported iPhones (zero paid entitlements).
 - `RookWatch/` — watchOS SwiftUI companion (one-tap Talk button, latest reply & Play Reply audio, dictation quick-ask, direct home LAN with automatic iPhone proxy fallback, `TalkToRookIntent` for Apple Watch Ultra Action Button / Smart Stack).
-- `RookCompanion.xcodeproj/` — Xcode project linking `RookiOS` and `RookWatch` against `RookCore` (no hardcoded signing team).
+- `RookCompanion.xcodeproj/` — Xcode project linking `RookiOS`, `RookLiveActivity`, and `RookWatch` against `RookCore` (no hardcoded signing team).
 
 ## 2-Minute Sideload Guide
 
@@ -23,7 +24,7 @@ This project is designed for **direct personal-device sideloading from Xcode onl
    ```
 3. **Select your personal signing team:**
    - Select the **RookCompanion** project in the navigator.
-   - For both the **RookiOS** and **RookWatch** targets, open **Signing & Capabilities** and choose your personal **Apple Development** team under **Team** (leave bundle IDs unique if Xcode prompts you to adjust them, e.g. `com.<your-handle>.rook.companion` and `com.<your-handle>.rook.companion.watchkitapp`, updating `WKCompanionAppBundleIdentifier` in `RookWatch/Info.plist` to match).
+   - For the **RookiOS**, **RookLiveActivity**, and **RookWatch** targets, open **Signing & Capabilities** and choose your personal **Apple Development** team under **Team** (leave bundle IDs unique if Xcode prompts you to adjust them, e.g. `com.<your-handle>.rook.companion`, `com.<your-handle>.rook.companion.liveactivity`, and `com.<your-handle>.rook.companion.watchkitapp`, updating `WKCompanionAppBundleIdentifier` in `RookWatch/Info.plist` to match).
    - Never archive for TestFlight or App Store — direct USB/Wi-Fi run only.
 4. **Build and run:**
    - Select your iPhone as the run destination with the **RookiOS** scheme and press **Cmd+R**.
@@ -43,6 +44,15 @@ This project is designed for **direct personal-device sideloading from Xcode onl
 ### Apple Watch Action Button (Ultra)
 
 Open **Settings → Action Button → Action → Shortcut** on Apple Watch Ultra (or the Watch app on iPhone) and pick **Talk to Rook** (`TalkToRookIntent`) for instant one-press push-to-talk.
+
+### Share to Rook (Photos, Screenshots & Share Sheet)
+
+- **In-app:** Tap the photo button in the Rook composer bar to attach up to 4 photos or screenshots (automatically converted to JPEG ≤ 4 MB and sent via `POST /image` + `POST /command`).
+- **System Share Sheet (free personal Apple ID compatible):** Rook ships a **Share to Rook** `AppIntent` (`ShareToRookIntent`) that runs inside the main app process so it needs **no App Groups entitlement** (which free personal Apple IDs block for separate Share Extensions). Create a 1-step Shortcut containing **Share to Rook** with **Show in Share Sheet** enabled to share photos or text from Photos, Safari, or Screenshots straight to Rook.
+
+### Bonjour Auto-Discovery (`_rook._tcp`)
+
+When Rook runs with local HTTPS or LAN HTTP enabled, it advertises `_rook._tcp` on your home Wi-Fi (`ROOK_BONJOUR=0` disables it). **Rook** on iOS automatically surfaces nearby servers during pairing and in Settings, and refreshes your LAN address if your Mac's IP changes.
 
 ## Local Build & Test Verification
 

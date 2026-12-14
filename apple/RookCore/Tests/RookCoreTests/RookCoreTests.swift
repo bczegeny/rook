@@ -495,6 +495,145 @@ final class RookCoreTests: XCTestCase {
         XCTAssertFalse(unknownReplay.shouldAutoDeliverOnPhone(route: nil))
         XCTAssertTrue(unknownReplay.shouldAutoDeliverOnPhone(route: "phone"))
     }
+
+    func testSnapshotDecodesCardAndActivityLines() throws {
+        let json = """
+        {
+          "protocol": 4,
+          "cursor": 42,
+          "state": "permission",
+          "dark": false,
+          "requests": [],
+          "notices": [],
+          "card": {
+            "id": "card-9",
+            "turn": "t-9",
+            "tool": "Bash",
+            "question": "Allow running git push?",
+            "options": [],
+            "desk": false,
+            "count": 2
+          },
+          "activity": [
+            {"turn": "t-9", "kind": "waiting", "label": "Waiting for approval.", "icon": "waiting"}
+          ]
+        }
+        """
+        let snapshot = try JSONDecoder().decode(RookSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.card?.id, "card-9")
+        XCTAssertEqual(snapshot.card?.tool, "Bash")
+        XCTAssertEqual(snapshot.card?.count, 2)
+        XCTAssertEqual(snapshot.card?.desk, false)
+        XCTAssertEqual(snapshot.activity.count, 1)
+        XCTAssertEqual(snapshot.activity.first?.label, "Waiting for approval.")
+    }
+
+    func testLiveActivityStateDerivationPrioritizesCardOverThinking() {
+        let card = RookCard(id: "c1", turn: "t1", tool: "Bash", question: "Run deploy script?", desk: false, count: 1)
+        let cardState = RookLiveActivityState.from(rookState: "thinking", activityLabel: "Reading file", card: card)
+        XCTAssertEqual(cardState.phase, .waitingCard)
+        XCTAssertEqual(cardState.statusTitle, "Approval Needed")
+        XCTAssertEqual(cardState.detailText, "Run deploy script?")
+        XCTAssertEqual(cardState.toolName, "Bash")
+        XCTAssertTrue(cardState.isActive)
+
+        let thinking = RookLiveActivityState.from(rookState: "thinking", activityLabel: "Reading a file.")
+        XCTAssertEqual(thinking.phase, .thinking)
+        XCTAssertEqual(thinking.detailText, "Reading a file.")
+
+        let ready = RookLiveActivityState.from(rookState: "ready")
+        XCTAssertEqual(ready.phase, .ready)
+        XCTAssertFalse(ready.isActive)
+    }
+
+    func testBonjourServiceNormalizesHostAndDefaultPorts() {
+        let tls = RookBonjourService(name: "Rook (Studio)", host: "studio.local.", port: 47327, scheme: "https")
+        XCTAssertEqual(tls.host, "studio.local")
+        XCTAssertEqual(tls.baseURLString, "https://studio.local:47327")
+
+        let defaultHTTPS = RookBonjourService(name: "Rook", host: "rook.local.", port: 443, scheme: "https")
+        XCTAssertEqual(defaultHTTPS.baseURLString, "https://rook.local")
+    }
+
+    func testShareToRookUploadsImagesAndRetriesOnceOn409ImageMismatch() async throws {
+        var imageUploads = 0
+        var askAttempts = 0
+        var seenCommandIDs: Set<String> = []
+        var seenLabels: [String?] = []
+
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            if url.path == "/image" {
+                imageUploads += 1
+                seenCommandIDs.insert(request.value(forHTTPHeaderField: "X-Rook-Command") ?? "")
+                seenLabels.append(request.value(forHTTPHeaderField: "X-Rook-Image-Label"))
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data("{\"ok\":true,\"image\":\"img-\(imageUploads)\"}".utf8))
+            }
+            if url.path == "/command" {
+                askAttempts += 1
+                if askAttempts == 1 {
+                    let resp = HTTPURLResponse(url: url, statusCode: 409, httpVersion: nil, headerFields: nil)!
+                    return (resp, Data("{\"error\":\"images\"}".utf8))
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data("{\"ok\":true,\"turn\":\"t-share\"}".utf8))
+            }
+            XCTFail("Unexpected path \(url.path)")
+            throw URLError(.badURL)
+        }
+
+        let client = makeMockClient()
+        let attachment = RookImageAttachment(data: Data([0xFF, 0xD8, 0xFF, 0xE0]), contentType: "image/jpeg", label: "a photo")
+        let response = try await client.shareToRook(images: [attachment], caption: "", commandID: "cmd-share-1")
+
+        XCTAssertTrue(response.ok)
+        XCTAssertEqual(response.turn, "t-share")
+        XCTAssertEqual(imageUploads, 2)
+        XCTAssertEqual(askAttempts, 2)
+        XCTAssertEqual(seenCommandIDs, ["cmd-share-1"])
+        XCTAssertEqual(seenLabels, ["a photo", "a photo"])
+    }
+
+    func testAnswerCardPostsKindCardCommand() async throws {
+        var capturedPayload: [String: Any]?
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            let rawBody: Data? = {
+                if let body = request.httpBody { return body }
+                guard let stream = request.httpBodyStream else { return nil }
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buffer = [UInt8](repeating: 0, count: 1024)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count > 0 { data.append(buffer, count: count) } else { break }
+                }
+                return data
+            }()
+            if let rawBody {
+                capturedPayload = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any]
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("{\"ok\":true}".utf8))
+        }
+
+        let client = makeMockClient()
+        let res = try await client.answerCard(cardID: "card-7", allow: true, commandID: "cmd-card-7")
+        XCTAssertTrue(res.ok)
+        XCTAssertEqual(capturedPayload?["kind"] as? String, "card")
+        XCTAssertEqual(capturedPayload?["card"] as? String, "card-7")
+        XCTAssertEqual(capturedPayload?["allow"] as? Bool, true)
+    }
+
+    private func makeMockClient() -> RookClient {
+        let config = RookEndpointConfig(lanBaseURLString: "http://192.168.1.10:47326")
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+        return RookClient(config: config, deviceToken: "test_token_12345678", session: session)
+    }
 }
 
 private final class MockURLProtocol: URLProtocol, @unchecked Sendable {

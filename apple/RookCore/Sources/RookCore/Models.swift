@@ -347,6 +347,149 @@ public struct RookFocus: Codable, Equatable, Sendable {
     }
 }
 
+public struct RookCard: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let turn: String?
+    public let tool: String?
+    public let question: String?
+    public let options: [String]
+    public let desk: Bool
+    public let count: Int
+
+    public init(
+        id: String,
+        turn: String? = nil,
+        tool: String? = nil,
+        question: String? = nil,
+        options: [String] = [],
+        desk: Bool = false,
+        count: Int = 1
+    ) {
+        self.id = id
+        self.turn = turn
+        self.tool = tool
+        self.question = question
+        self.options = options
+        self.desk = desk
+        self.count = count
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.turn = try container.decodeIfPresent(String.self, forKey: .turn)
+        self.tool = try container.decodeIfPresent(String.self, forKey: .tool)
+        self.question = try container.decodeIfPresent(String.self, forKey: .question)
+        self.options = try container.decodeIfPresent([String].self, forKey: .options) ?? []
+        self.desk = try container.decodeIfPresent(Bool.self, forKey: .desk) ?? false
+        self.count = try container.decodeIfPresent(Int.self, forKey: .count) ?? 1
+    }
+
+    public var displayQuestion: String {
+        let trimmed = (question ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let tool, !tool.isEmpty { return "Approve \(tool)?" }
+        return "Waiting for your approval."
+    }
+}
+
+public struct RookCardEventPayload: Codable, Equatable, Sendable {
+    public let id: String?
+    public let state: String?
+    public let turn: String?
+    public let tool: String?
+    public let question: String?
+    public let options: [String]?
+    public let desk: Bool?
+    public let count: Int?
+
+    public var asCard: RookCard? {
+        guard state != "resolved", let id, !id.isEmpty else { return nil }
+        return RookCard(
+            id: id,
+            turn: turn,
+            tool: tool,
+            question: question,
+            options: options ?? [],
+            desk: desk ?? false,
+            count: count ?? 1
+        )
+    }
+}
+
+public struct RookActivityLine: Codable, Equatable, Sendable {
+    public let turn: String?
+    public let kind: String
+    public let label: String
+    public let icon: String?
+
+    public init(turn: String? = nil, kind: String, label: String, icon: String? = nil) {
+        self.turn = turn
+        self.kind = kind
+        self.label = label
+        self.icon = icon
+    }
+}
+
+public struct RookImageUploadResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let image: String?
+    public let error: String?
+
+    public init(ok: Bool, image: String? = nil, error: String? = nil) {
+        self.ok = ok
+        self.image = image
+        self.error = error
+    }
+}
+
+public struct RookImageAttachment: Equatable, Sendable {
+    public let data: Data
+    public let contentType: String
+    public let label: String?
+
+    public init(data: Data, contentType: String = "image/jpeg", label: String? = nil) {
+        self.data = data
+        self.contentType = contentType
+        self.label = label
+    }
+}
+
+/// Discovered `_rook._tcp` Bonjour/mDNS service on the home LAN.
+public struct RookBonjourService: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let host: String
+    public let port: Int
+    public let scheme: String
+
+    public init(name: String, host: String, port: Int, scheme: String = "https") {
+        let cleanedHost = Self.cleanHost(host)
+        let cleanedScheme = scheme.lowercased() == "http" ? "http" : "https"
+        self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.host = cleanedHost
+        self.port = port
+        self.scheme = cleanedScheme
+        self.id = "\(cleanedScheme)://\(cleanedHost):\(port)"
+    }
+
+    public var baseURLString: String {
+        let isDefaultPort = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+        if isDefaultPort {
+            return "\(scheme)://\(host)"
+        }
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    public static func cleanHost(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix(".") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+}
+
 public struct RookSnapshot: Codable, Equatable, Sendable {
     public let protocolVersion: Int
     public let cursor: Int
@@ -355,6 +498,8 @@ public struct RookSnapshot: Codable, Equatable, Sendable {
     public let requests: [RookExchange]
     public let notices: [RookNotice]
     public let focus: RookFocus?
+    public let card: RookCard?
+    public let activity: [RookActivityLine]
 
     public init(
         protocolVersion: Int = 4,
@@ -363,7 +508,9 @@ public struct RookSnapshot: Codable, Equatable, Sendable {
         dark: Bool = false,
         requests: [RookExchange] = [],
         notices: [RookNotice] = [],
-        focus: RookFocus? = nil
+        focus: RookFocus? = nil,
+        card: RookCard? = nil,
+        activity: [RookActivityLine] = []
     ) {
         self.protocolVersion = protocolVersion
         self.cursor = cursor
@@ -372,6 +519,8 @@ public struct RookSnapshot: Codable, Equatable, Sendable {
         self.requests = requests
         self.notices = notices
         self.focus = focus
+        self.card = card
+        self.activity = activity
     }
 
     public var latestExchange: RookExchange? {
@@ -390,6 +539,8 @@ public struct RookSnapshot: Codable, Equatable, Sendable {
         case requests
         case notices
         case focus
+        case card
+        case activity
     }
 
     public init(from decoder: Decoder) throws {
@@ -401,6 +552,8 @@ public struct RookSnapshot: Codable, Equatable, Sendable {
         self.requests = try container.decodeIfPresent([RookExchange].self, forKey: .requests) ?? []
         self.notices = try container.decodeIfPresent([RookNotice].self, forKey: .notices) ?? []
         self.focus = try container.decodeIfPresent(RookFocus.self, forKey: .focus)
+        self.card = try container.decodeIfPresent(RookCard.self, forKey: .card)
+        self.activity = try container.decodeIfPresent([RookActivityLine].self, forKey: .activity) ?? []
     }
 }
 

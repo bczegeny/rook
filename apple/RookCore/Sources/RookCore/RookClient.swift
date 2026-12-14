@@ -212,14 +212,113 @@ public actor RookClient {
     public func sendAsk(
         text: String,
         commandID: String = RookClient.makeCommandID(),
-        voice: Bool = true
+        voice: Bool = true,
+        imageCount: Int = 0
     ) async throws -> RookCommandResponse {
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "id": commandID,
             "kind": "ask",
             "text": text,
             "mode": "queue",
             "voice": voice,
+        ]
+        if imageCount > 0 {
+            payload["images"] = imageCount
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, _, _) = try await executeWithFailover(
+            path: "/command",
+            method: "POST",
+            requiresAuth: true,
+            includeOrigin: true,
+            contentType: "application/json",
+            body: body
+        )
+        do {
+            return try JSONDecoder().decode(RookCommandResponse.self, from: data)
+        } catch {
+            throw RookClientError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    public func uploadImage(
+        data imageData: Data,
+        contentType: String = "image/jpeg",
+        label: String? = nil,
+        commandID: String
+    ) async throws -> RookImageUploadResponse {
+        var headers: [String: String] = ["X-Rook-Command": commandID]
+        if let label {
+            let cleanLabel = label.split(whereSeparator: { $0.isNewline || $0.isWhitespace }).joined(separator: " ")
+            if !cleanLabel.isEmpty {
+                headers["X-Rook-Image-Label"] = cleanLabel
+            }
+        }
+        let (data, _, _) = try await executeWithFailover(
+            path: "/image",
+            method: "POST",
+            requiresAuth: true,
+            includeOrigin: true,
+            contentType: contentType,
+            extraHeaders: headers,
+            body: imageData
+        )
+        do {
+            return try JSONDecoder().decode(RookImageUploadResponse.self, from: data)
+        } catch {
+            throw RookClientError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    /// Uploads attached images via `POST /image`, then submits `POST /command` (`kind: "ask"`).
+    /// Automatically re-uploads all images once if Rook answers `409` (`images` cleared/missing), per docs/thin-clients.md.
+    public func shareToRook(
+        images: [RookImageAttachment],
+        caption: String,
+        voice: Bool = true,
+        commandID: String = RookClient.makeCommandID()
+    ) async throws -> RookCommandResponse {
+        let trimmedCaption = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = trimmedCaption.isEmpty
+            ? (images.isEmpty ? "Shared from iPhone." : "Look at what I shared from iPhone.")
+            : trimmedCaption
+
+        guard !images.isEmpty else {
+            return try await sendAsk(text: prompt, commandID: commandID, voice: voice)
+        }
+
+        func uploadAll() async throws {
+            for attachment in images {
+                _ = try await uploadImage(
+                    data: attachment.data,
+                    contentType: attachment.contentType,
+                    label: attachment.label,
+                    commandID: commandID
+                )
+            }
+        }
+
+        try await uploadAll()
+        do {
+            return try await sendAsk(text: prompt, commandID: commandID, voice: voice, imageCount: images.count)
+        } catch let RookClientError.serverError(statusCode, message)
+            where statusCode == 409 && message.lowercased().contains("image") {
+            try await uploadAll()
+            return try await sendAsk(text: prompt, commandID: commandID, voice: voice, imageCount: images.count)
+        }
+    }
+
+    public func answerCard(
+        cardID: String,
+        allow: Bool,
+        commandID: String = RookClient.makeCommandID()
+    ) async throws -> RookCommandResponse {
+        let payload: [String: Any] = [
+            "id": commandID,
+            "kind": "card",
+            "card": cardID,
+            "allow": allow,
         ]
         let body = try JSONSerialization.data(withJSONObject: payload)
 

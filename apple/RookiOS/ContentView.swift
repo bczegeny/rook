@@ -1,4 +1,5 @@
 import Combine
+import PhotosUI
 import RookCore
 import SwiftUI
 import UIKit
@@ -43,6 +44,9 @@ final class RookCompanionViewModel: ObservableObject {
     @Published private(set) var exchanges: [RookExchange] = []
     @Published private(set) var liveDraftText: String?
     @Published private(set) var liveDraftTurn: String?
+    @Published private(set) var activeCard: RookCard?
+    @Published private(set) var latestActivityLabel: String?
+    @Published private(set) var pendingImages: [RookImageAttachment] = []
     @Published private(set) var unreachableBanner: String?
     @Published private(set) var statusBanner: String?
     @Published var showSettingsSheet = false
@@ -52,6 +56,8 @@ final class RookCompanionViewModel: ObservableObject {
     let proximityBeacon: ProximityBeacon
     let watchBridge: WatchBridge
     let notificationHelper: NotificationHelper
+    let liveActivityManager: LiveActivityManager
+    let bonjourBrowser: BonjourBrowser
 
     private let tokenStore: RookTokenStore
     private let client: RookClient
@@ -99,7 +105,14 @@ final class RookCompanionViewModel: ObservableObject {
         self.proximityBeacon = ProximityBeacon()
         self.watchBridge = WatchBridge()
         self.notificationHelper = NotificationHelper()
+        self.liveActivityManager = LiveActivityManager()
+        self.bonjourBrowser = BonjourBrowser()
         self.isPaired = (savedToken?.isEmpty == false) && !config.candidateBaseURLs().isEmpty
+
+        bonjourBrowser.onServicesChanged = { [weak self] services in
+            self?.handleBonjourServicesUpdated(services)
+        }
+        bonjourBrowser.start()
 
         notificationHelper.onOpenTurn = { [weak self] turnId in
             Task { @MainActor in
@@ -127,6 +140,14 @@ final class RookCompanionViewModel: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         notificationHelper.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        liveActivityManager.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        bonjourBrowser.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -256,6 +277,10 @@ final class RookCompanionViewModel: ObservableObject {
         inFlightSpeechTurns.removeAll()
         playedSpeechIDs.removeAll()
         notifiedTurns.removeAll()
+        activeCard = nil
+        latestActivityLabel = nil
+        pendingImages.removeAll()
+        liveActivityManager.endImmediately()
         activeRoute = nil
         unreachableBanner = nil
         statusBanner = "Unpaired from Rook."
@@ -282,23 +307,121 @@ final class RookCompanionViewModel: ObservableObject {
 
     func sendTextPrompt() async {
         let prompt = textDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
+        let imagesToSend = pendingImages
+        guard !prompt.isEmpty || !imagesToSend.isEmpty else { return }
         textDraft = ""
+        pendingImages = []
         isSending = true
         defer { isSending = false }
 
         do {
             let wantVoice = audioController.backgroundUpdatesEnabled || voiceRepliesEnabled
-            _ = try await client.sendAsk(text: prompt, voice: wantVoice)
+            if imagesToSend.isEmpty {
+                _ = try await client.sendAsk(text: prompt, voice: wantVoice)
+            } else {
+                _ = try await client.shareToRook(images: imagesToSend, caption: prompt, voice: wantVoice)
+            }
             unreachableBanner = nil
+            statusBanner = nil
             await refreshSnapshot()
         } catch let error as RookClientError {
             textDraft = prompt
+            pendingImages = imagesToSend
             handleClientError(error)
         } catch {
             textDraft = prompt
+            pendingImages = imagesToSend
             statusBanner = error.localizedDescription
         }
+    }
+
+    func addPickedPhotos(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { return }
+        for item in items {
+            if pendingImages.count >= 4 {
+                statusBanner = "Up to 4 images per message."
+                break
+            }
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let attachment = ShareToRookIntent.prepareImageAttachment(data: data, filename: "a photo") {
+                pendingImages.append(attachment)
+            }
+        }
+    }
+
+    func removePendingImage(at index: Int) {
+        guard pendingImages.indices.contains(index) else { return }
+        pendingImages.remove(at: index)
+    }
+
+    func answerActiveCard(allow: Bool) async {
+        guard let card = activeCard, !card.desk else { return }
+        do {
+            _ = try await client.answerCard(cardID: card.id, allow: allow)
+            activeCard = nil
+            syncLiveActivity()
+            await refreshSnapshot()
+        } catch let error as RookClientError {
+            if case .serverError(let code, _) = error, code == 409 {
+                activeCard = nil
+                syncLiveActivity()
+                statusBanner = "That approval card was already resolved."
+            } else {
+                handleClientError(error)
+            }
+        } catch {
+            statusBanner = error.localizedDescription
+        }
+    }
+
+    func applyDiscoveredService(_ service: RookBonjourService) {
+        lanURLInput = service.baseURLString
+        if isPaired {
+            Task {
+                await saveEndpointsAndReconnect()
+                statusBanner = "Connected to \(service.name) over local Wi-Fi."
+            }
+        }
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "rook" else { return }
+        if url.host?.lowercased() == "share",
+           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let sharedText = components.queryItems?.first(where: { $0.name == "text" })?.value?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !sharedText.isEmpty {
+            textDraft = sharedText
+            statusBanner = "Ready to send shared text to Rook."
+        }
+    }
+
+    private func handleBonjourServicesUpdated(_ services: [RookBonjourService]) {
+        guard let first = services.first else { return }
+        if !isPaired {
+            if lanURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lanURLInput = first.baseURLString
+            }
+            return
+        }
+        // If paired and currently unreachable on home Wi-Fi, automatically refresh the LAN endpoint.
+        let currentLAN = lanURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if unreachableBanner != nil && currentLAN != first.baseURLString {
+            lanURLInput = first.baseURLString
+            Task {
+                await saveEndpointsAndReconnect()
+                statusBanner = "Updated local Rook address via Bonjour (\(first.host))."
+            }
+        }
+    }
+
+    private func syncLiveActivity() {
+        liveActivityManager.sync(
+            rookState: rookState,
+            activityLabel: latestActivityLabel,
+            card: activeCard,
+            draftText: liveDraftText
+        )
     }
 
     func togglePushToTalk() async {
@@ -448,12 +571,29 @@ final class RookCompanionViewModel: ObservableObject {
         case "state":
             if let payload = event.decodePayload(RookStateEventPayload.self) {
                 rookState = payload.state
+                if payload.state == "ready" || payload.state == "hidden" || payload.state == "dark" {
+                    latestActivityLabel = nil
+                }
+                syncLiveActivity()
+            }
+
+        case "activity":
+            if let payload = event.decodePayload(RookActivityLine.self) {
+                latestActivityLabel = payload.label
+                syncLiveActivity()
+            }
+
+        case "card":
+            if let payload = event.decodePayload(RookCardEventPayload.self) {
+                activeCard = payload.asCard
+                syncLiveActivity()
             }
 
         case "draft":
             if let payload = event.decodePayload(RookDraftEventPayload.self) {
                 liveDraftTurn = payload.turn
                 liveDraftText = payload.text
+                syncLiveActivity()
             }
 
         case "request":
@@ -587,6 +727,9 @@ final class RookCompanionViewModel: ObservableObject {
         lastCursor = max(lastCursor, snapshot.cursor)
         rookState = snapshot.state
         exchanges = snapshot.requests
+        activeCard = snapshot.card
+        latestActivityLabel = snapshot.activity.last?.label
+        syncLiveActivity()
 
         if !seededInitialSnapshot {
             seededInitialSnapshot = true
@@ -655,6 +798,7 @@ final class RookCompanionViewModel: ObservableObject {
 struct ContentView: View {
     @ObservedObject var model: RookCompanionViewModel
     @Environment(\.scenePhase) private var scenePhase
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
 
     var body: some View {
         Group {
@@ -717,6 +861,41 @@ struct ContentView: View {
                     .padding(.top, 20)
 
                     VStack(alignment: .leading, spacing: 16) {
+                        if !model.bonjourBrowser.discoveredServices.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("DISCOVERED ON WI-FI")
+                                    .font(.system(size: 11, weight: .bold, design: .serif))
+                                    .tracking(1.6)
+                                    .foregroundStyle(RookPalette.emerald)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(model.bonjourBrowser.discoveredServices) { service in
+                                            Button {
+                                                model.applyDiscoveredService(service)
+                                            } label: {
+                                                HStack(spacing: 6) {
+                                                    Image(systemName: "bonjour")
+                                                        .font(.caption)
+                                                    Text(service.name)
+                                                        .font(.caption.weight(.semibold))
+                                                }
+                                                .foregroundStyle(RookPalette.paleGold)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 7)
+                                                .background(RookPalette.amber.opacity(0.14), in: Capsule())
+                                                .overlay(
+                                                    Capsule()
+                                                        .strokeBorder(RookPalette.amber.opacity(0.5), lineWidth: 1)
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         pairingField(
                             label: "LOCAL SERVER",
                             placeholder: "https://my-mac.local:47327",
@@ -860,6 +1039,10 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.top, 2)
                 .padding(.bottom, 6)
+
+                if let card = model.activeCard {
+                    activeCardBanner(card: card)
+                }
 
                 transcriptList
 
@@ -1007,75 +1190,209 @@ struct ContentView: View {
         }
     }
 
-    private var pillComposerBar: some View {
-        let canSend = !model.textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.isSending
-
-        return HStack(alignment: .bottom, spacing: 8) {
-            TextField(
-                "",
-                text: $model.textDraft,
-                prompt: Text("Type to Rook").foregroundStyle(RookPalette.dim),
-                axis: .vertical
-            )
-            .lineLimit(1...4)
-            .font(.system(.body, design: .monospaced))
-            .foregroundStyle(RookPalette.paleGold)
-            .tint(RookPalette.amber)
-            .submitLabel(.send)
-            .onSubmit {
-                Task { await model.sendTextPrompt() }
-            }
-            .padding(.leading, 14)
-            .padding(.vertical, 10)
-
-            Button {
-                Task { await model.togglePushToTalk() }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: model.audioController.isRecording ? "stop.fill" : "mic.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                    if model.audioController.isRecording {
-                        Text(String(format: "%.0fs", model.audioController.recordingElapsed))
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    }
+    private func activeCardBanner(card: RookCard) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .foregroundStyle(RookPalette.amber)
+                Text(card.desk ? "QUESTION AT DESK" : "APPROVAL NEEDED")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .tracking(1.0)
+                    .foregroundStyle(RookPalette.amber)
+                if let tool = card.tool, !tool.isEmpty {
+                    Text("· \(tool)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(RookPalette.dim)
                 }
-                .foregroundStyle(model.audioController.isRecording ? RookPalette.obsidian : RookPalette.mutedGold)
-                .frame(minWidth: 36, minHeight: 36)
-                .padding(.horizontal, model.audioController.isRecording ? 10 : 0)
-                .background(
-                    model.audioController.isRecording
-                        ? RookPalette.garnet
-                        : Color.clear,
-                    in: Capsule()
-                )
+                Spacer()
+                if card.count > 1 {
+                    Text("\(card.count) waiting")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(RookPalette.paleGold)
+                }
             }
-            .accessibilityLabel(model.audioController.isRecording ? "Stop recording and send" : "Push to talk")
 
-            Button {
-                Task { await model.sendTextPrompt() }
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(canSend ? RookPalette.obsidian : RookPalette.amber.opacity(0.45))
-                    .frame(width: 36, height: 36)
-                    .background(
-                        canSend ? RookPalette.amber : RookPalette.amber.opacity(0.10),
-                        in: Circle()
-                    )
+            Text(card.displayQuestion)
+                .font(.system(size: 14, weight: .medium, design: .serif))
+                .foregroundStyle(RookPalette.ivory)
+                .lineLimit(3)
+
+            if card.desk {
+                Text("Answer this question card at your desk.")
+                    .font(.caption)
+                    .foregroundStyle(RookPalette.dim)
+            } else {
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await model.answerActiveCard(allow: true) }
+                    } label: {
+                        Text("Approve")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(RookPalette.obsidian)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(RookPalette.amber, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await model.answerActiveCard(allow: false) }
+                    } label: {
+                        Text("Decline")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(RookPalette.paleGold)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(RookPalette.surface, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(RookPalette.edge, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+                }
             }
-            .disabled(!canSend)
-            .accessibilityLabel("Send message")
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(RookPalette.composerFill, in: RoundedRectangle(cornerRadius: 24))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(RookPalette.surface, in: RoundedRectangle(cornerRadius: 14))
         .overlay(
-            RoundedRectangle(cornerRadius: 24)
-                .strokeBorder(RookPalette.edge, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(RookPalette.amber.opacity(0.5), lineWidth: 1)
         )
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 6)
+    }
+
+    private var pillComposerBar: some View {
+        let canSend = (!model.textDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !model.pendingImages.isEmpty) && !model.isSending
+
+        return VStack(spacing: 6) {
+            if !model.pendingImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(model.pendingImages.enumerated()), id: \.offset) { idx, item in
+                            ZStack(alignment: .topTrailing) {
+                                if let uiImage = UIImage(data: item.data) {
+                                    Image(uiImage: uiImage)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 52, height: 52)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .fill(RookPalette.surface)
+                                        .frame(width: 52, height: 52)
+                                }
+
+                                Button {
+                                    model.removePendingImage(at: idx)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(RookPalette.ivory, RookPalette.obsidian)
+                                }
+                                .offset(x: 5, y: -5)
+                                .accessibilityLabel("Remove attached image")
+                            }
+                            .padding(.top, 5)
+                            .padding(.trailing, 5)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                PhotosPicker(
+                    selection: $selectedPhotoItems,
+                    maxSelectionCount: 4,
+                    matching: .images
+                ) {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(RookPalette.mutedGold)
+                        .frame(width: 34, height: 36)
+                }
+                .padding(.leading, 4)
+                .accessibilityLabel("Attach photo or screenshot")
+                .onChange(of: selectedPhotoItems) { _, newItems in
+                    guard !newItems.isEmpty else { return }
+                    let picked = newItems
+                    selectedPhotoItems = []
+                    Task { await model.addPickedPhotos(picked) }
+                }
+
+                TextField(
+                    "",
+                    text: $model.textDraft,
+                    prompt: Text(model.pendingImages.isEmpty ? "Type to Rook" : "Add a caption (optional)")
+                        .foregroundStyle(RookPalette.dim),
+                    axis: .vertical
+                )
+                .lineLimit(1...4)
+                .font(.system(.body, design: .monospaced))
+                .foregroundStyle(RookPalette.paleGold)
+                .tint(RookPalette.amber)
+                .submitLabel(.send)
+                .onSubmit {
+                    Task { await model.sendTextPrompt() }
+                }
+                .padding(.leading, 4)
+                .padding(.vertical, 10)
+
+                Button {
+                    Task { await model.togglePushToTalk() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: model.audioController.isRecording ? "stop.fill" : "mic.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                        if model.audioController.isRecording {
+                            Text(String(format: "%.0fs", model.audioController.recordingElapsed))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        }
+                    }
+                    .foregroundStyle(model.audioController.isRecording ? RookPalette.obsidian : RookPalette.mutedGold)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .padding(.horizontal, model.audioController.isRecording ? 10 : 0)
+                    .background(
+                        model.audioController.isRecording
+                            ? RookPalette.garnet
+                            : Color.clear,
+                        in: Capsule()
+                    )
+                }
+                .accessibilityLabel(model.audioController.isRecording ? "Stop recording and send" : "Push to talk")
+
+                Button {
+                    Task { await model.sendTextPrompt() }
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(canSend ? RookPalette.obsidian : RookPalette.amber.opacity(0.45))
+                        .frame(width: 36, height: 36)
+                        .background(
+                            canSend ? RookPalette.amber : RookPalette.amber.opacity(0.10),
+                            in: Circle()
+                        )
+                }
+                .disabled(!canSend)
+                .accessibilityLabel("Send message")
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(RookPalette.composerFill, in: RoundedRectangle(cornerRadius: 24))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24)
+                    .strokeBorder(RookPalette.edge, lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 12)
+        }
     }
 }
 
@@ -1300,6 +1617,7 @@ private struct SettingsSheet: View {
                                 .foregroundStyle(RookPalette.dim)
                         }
                     }
+                    LabeledContent("Live Activities", value: model.liveActivityManager.isSupported ? "Enabled" : "Off / Unsupported")
                 }
 
                 Section("Desk Proximity") {
@@ -1331,10 +1649,27 @@ private struct SettingsSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                    if !model.bonjourBrowser.discoveredServices.isEmpty {
+                        ForEach(model.bonjourBrowser.discoveredServices) { service in
+                            Button {
+                                model.applyDiscoveredService(service)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Label(service.name, systemImage: "bonjour")
+                                        .foregroundStyle(RookPalette.paleGold)
+                                    Spacer()
+                                    Text(service.baseURLString)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(RookPalette.dim)
+                                }
+                            }
+                        }
+                    }
                 } header: {
                     Text("Server Endpoints")
                 } footer: {
-                    Text("Port :47327 is Rook's local HTTPS port (plain HTTP uses :47326).")
+                    Text("Port :47327 is Rook's local HTTPS port (plain HTTP uses :47326). Bonjour (_rook._tcp) auto-discovers home LAN changes.")
                 }
 
                 Section("Apple Watch") {
