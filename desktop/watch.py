@@ -2086,6 +2086,74 @@ def format_pending_requests(requests):
     return "\n\n".join(blocks), kind, full_questions, full_permissions
 
 
+# Remote read of one machine's non-secret T3 model metadata (server-runtime, model-manifest, settings), strictly read-only.
+T3_MODELS_SCRIPT = r"""
+import json, os, pathlib
+home = os.environ.get("T3CODE_HOME")
+base = (pathlib.Path(home) if home else pathlib.Path.home() / ".t3") / "userdata"
+def load(name):
+    try:
+        d = json.loads((base / name).read_text(errors="replace"))
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+rt, mm, st = load("server-runtime.json"), load("model-manifest.json"), load("settings.json")
+if rt is None and mm is None and st is None:
+    print("null")
+    raise SystemExit(0)
+manifest = mm.get("manifest") if isinstance((mm or {}).get("manifest"), dict) else {}
+providers = {}
+def slot(pid):
+    return providers.setdefault(pid, {"enabled": None, "models": [], "options": {}})
+inst = (st or {}).get("providerInstances")
+if isinstance(inst, dict):
+    for pid, row in inst.items():
+        if isinstance(pid, str) and isinstance(row, dict) and isinstance(row.get("enabled"), bool):
+            slot(pid)["enabled"] = row["enabled"]
+for fav in (st or {}).get("favorites") or ():
+    if isinstance(fav, dict) and isinstance(fav.get("provider"), str) and isinstance(fav.get("model"), str):
+        slot(fav["provider"])["models"].append(fav["model"])
+cur = manifest.get("currentModels")
+if isinstance(cur, dict):
+    for pid, slugs in cur.items():
+        if isinstance(pid, str) and isinstance(slugs, list):
+            slot(pid)["models"].extend(s for s in slugs if isinstance(s, str))
+for pid, pinfo in (manifest.get("providers") or {}).items() if isinstance(manifest.get("providers"), dict) else ():
+    if isinstance(pid, str) and isinstance(pinfo, dict):
+        for mrow in pinfo.get("models") or ():
+            if isinstance(mrow, dict) and isinstance(mrow.get("slug"), str) and mrow.get("status") == "current":
+                slot(pid)["models"].append(mrow["slug"])
+for row in providers.values():
+    seen, dedup = set(), []
+    for m in row["models"]:
+        if m and m not in seen:
+            seen.add(m); dedup.append(m)
+    row["models"] = dedup
+print(json.dumps({
+    "source": "t3-disk",
+    "server_version": rt.get("serverVersion") if isinstance(rt, dict) else None,
+    "started_at": rt.get("startedAt") if isinstance(rt, dict) else None,
+    "manifest_updated": manifest.get("updatedAt") if isinstance(manifest, dict) else None,
+    "providers": providers,
+}))
+"""
+
+
+async def read_remote_t3_models(machine, timeout=10):
+    """Read non-secret live T3 model metadata from a linked machine over SSH, or None if unreachable."""
+    entry = machines().get(machine)
+    if not entry or not (entry.get("run") or []):
+        return None
+    output, error = await output_of(on_quietly(machine, "python3", "-c", T3_MODELS_SCRIPT), timeout)
+    if error or not output:
+        return None
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("providers"), dict) else None
+
+
 # Remote read of one thread's open T3 pending requests from statev2.sqlite, strictly read-only.
 PENDING_SCRIPT = r"""
 import json, os, pathlib, sqlite3, sys

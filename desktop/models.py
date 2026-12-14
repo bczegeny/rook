@@ -1,10 +1,12 @@
 """Rook's model routing: the catalog shipped in models.toml, the owner's sparse overrides in ~/.config/rook/models.toml,
-and each role's pick among the providers installed here. Commands look it up on demand; no turn carries it."""
+live T3 Code model reconciliation, and each role's pick among the providers installed here."""
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import time
 import tomllib
 
 import desk
@@ -13,32 +15,532 @@ from settings import CONFIG, atomic_write_text
 
 SHIPPED = Path(__file__).resolve().with_name("models.toml")  # Rook's defaults, updated by releases. Never written.
 OWN = desk.LazyPath(lambda: CONFIG.with_name("models.toml"))  # The owner's overrides, key by key.
+T3_USERDATA = desk.LazyPath(lambda: Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata")
+LIVE_CACHE = desk.LazyPath(lambda: desk.state_dir() / "rook/t3-models.json")
 RELAY = Path(__file__).resolve().with_name("relay.py")
 ACP = desk.LazyPath(lambda: Path.home() / ".t3/tools/antigravity-acp")  # T3 Code's own Antigravity bridge, which runs without agy on PATH.
 # The roles whose pick must differ from the family of the role that did the work, when another family is here.
 DIFFERS = {"checker": "build", "pr_review": "build", "plan_review": "plan_lead"}
 EXTRA_EFFORTS = {"claudeAgent": ("ultrathink",), "codex": ("ultra",)}  # Above max, as models.md's voice rules name them.
+EFFORT_OPTIONS = ("effort", "reasoningEffort", "thought_level")
+LIVE_MODEL_CAP = 12  # Max live T3 model slugs printed per provider in the injected prompt block.
 USAGE = ("Usage: relay.py models | models pick ROLE|FAMILY[:EFFORT] [--for t3|herdr] | models brief | "
-         "models set ROLE \"FAMILY:EFFORT,...\"")
+         "models table | models set ROLE \"FAMILY:EFFORT,...\"")
 
 
-def load(own=None):
-    """The shipped catalog with the owner's file merged over it, key by key: a table row the owner gives merges into
-    Rook's row, and a role's list replaces Rook's. An unreadable owner file stops the command with its reason."""
+def load_with_overrides(own=None):
+    """Load the merged catalog plus (pinned_families, explicit_providers) set by the owner's models.toml."""
     data = tomllib.loads(SHIPPED.read_text())
     path = OWN if own is None else own
     try:
         mine = tomllib.loads(path.read_text())
     except FileNotFoundError:
-        return data
+        return data, set(), {}
     except (OSError, ValueError) as error:
         sys.exit(f"{path} is not readable TOML ({error}). Fix it, or remove it to use Rook's defaults.")
+    pinned_families = {k for k, v in (mine.get("families") or {}).items() if isinstance(v, dict) and "id" in v}
+    explicit_providers = {k: bool(v["available"]) for k, v in (mine.get("providers") or {}).items()
+                          if isinstance(v, dict) and "available" in v}
     for table, rows in mine.items():
         if isinstance(rows, dict) and isinstance(data.get(table), dict):
             for key, value in rows.items():
                 old = data[table].get(key)
                 data[table][key] = {**old, **value} if isinstance(old, dict) and isinstance(value, dict) else value
-    return data
+    return data, pinned_families, explicit_providers
+
+
+def load(own=None):
+    """The shipped catalog with the owner's file merged over it, key by key: a table row the owner gives merges into
+    Rook's row, and a role's list replaces Rook's. An unreadable owner file stops the command with its reason."""
+    return load_with_overrides(own)[0]
+
+
+def _safe_json(path):
+    try:
+        data = json.loads(Path(path).read_text(errors="replace"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _file_stat(path):
+    try:
+        st = Path(path).stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def stat_stamp(own=None, userdata=None, cache=None):
+    """Light stat stamp across models.toml, T3 userdata files, and the live cache; zero file reads when unchanged."""
+    own_path = OWN if own is None else Path(own)
+    t3_dir = T3_USERDATA if userdata is None else Path(userdata)
+    cache_path = LIVE_CACHE if cache is None else Path(cache)
+    return (
+        _file_stat(own_path),
+        _file_stat(t3_dir / "server-runtime.json"),
+        _file_stat(t3_dir / "model-manifest.json"),
+        _file_stat(t3_dir / "settings.json"),
+        _file_stat(cache_path),
+    )
+
+
+def _dedupe(items):
+    seen, out = set(), []
+    for item in items:
+        if isinstance(item, str) and item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def read_t3_userdata(userdata=None):
+    """Read live non-secret model metadata from T3 Code's local userdata directory, or None when absent."""
+    base = T3_USERDATA if userdata is None else Path(userdata)
+    runtime = _safe_json(base / "server-runtime.json")
+    manifest_doc = _safe_json(base / "model-manifest.json")
+    t3_settings = _safe_json(base / "settings.json")
+    if runtime is None and manifest_doc is None and t3_settings is None:
+        return None
+    manifest = manifest_doc.get("manifest") if isinstance((manifest_doc or {}).get("manifest"), dict) else {}
+    providers = {}
+
+    def slot(pid):
+        return providers.setdefault(pid, {"enabled": None, "models": [], "options": {}})
+
+    # 1. Explicit providerInstances enabled/disabled flags from settings.json.
+    instances = (t3_settings or {}).get("providerInstances")
+    if isinstance(instances, dict):
+        for pid, row in instances.items():
+            if isinstance(pid, str) and isinstance(row, dict) and isinstance(row.get("enabled"), bool):
+                slot(pid)["enabled"] = row["enabled"]
+    # 2. Favorites from settings.json often include newly probed models (e.g. gpt-6.2-sol, gemini-4-neon).
+    for fav in (t3_settings or {}).get("favorites") or ():
+        if isinstance(fav, dict) and isinstance(fav.get("provider"), str) and isinstance(fav.get("model"), str):
+            slot(fav["provider"])["models"].append(fav["model"])
+    # 3. Current models from model-manifest.json.
+    current_map = manifest.get("currentModels")
+    if isinstance(current_map, dict):
+        for pid, slugs in current_map.items():
+            if isinstance(pid, str) and isinstance(slugs, list):
+                slot(pid)["models"].extend(s for s in slugs if isinstance(s, str))
+    m_providers = manifest.get("providers")
+    if isinstance(m_providers, dict):
+        for pid, pinfo in m_providers.items():
+            if not isinstance(pid, str) or not isinstance(pinfo, dict):
+                continue
+            profiles = pinfo.get("profiles") if isinstance(pinfo.get("profiles"), dict) else {}
+            for mrow in pinfo.get("models") or ():
+                if not isinstance(mrow, dict) or not isinstance(mrow.get("slug"), str):
+                    continue
+                if mrow.get("status") == "current":
+                    slot(pid)["models"].append(mrow["slug"])
+                prof = profiles.get(mrow.get("profile")) if isinstance(mrow.get("profile"), str) else None
+                descs = ((prof or {}).get("capabilities") or {}).get("optionDescriptors") if isinstance(prof, dict) else None
+                if isinstance(descs, list):
+                    for desc in descs:
+                        if isinstance(desc, dict) and desc.get("id") in EFFORT_OPTIONS:
+                            vals = [o["id"] for o in desc.get("options") or ()
+                                    if isinstance(o, dict) and isinstance(o.get("id"), str)]
+                            if vals:
+                                slot(pid)["options"][mrow["slug"]] = {"id": desc["id"], "values": vals}
+    for row in providers.values():
+        row["models"] = _dedupe(row["models"])
+    return {
+        "source": "t3-disk",
+        "server_version": runtime.get("serverVersion") if isinstance(runtime, dict) else None,
+        "started_at": runtime.get("startedAt") if isinstance(runtime, dict) else None,
+        "manifest_updated": manifest.get("updatedAt") if isinstance(manifest, dict) else None,
+        "providers": providers,
+    }
+
+
+def parse_capabilities(payload):
+    """Parse an orchestrator_capabilities MCP tool result (dict, JSON string, or MCP content blocks) into a live snapshot."""
+    data = payload
+    if isinstance(data, list):
+        parts = [b.get("text", "") for b in data if isinstance(b, dict) and b.get("type") == "text"]
+        data = "\n".join(parts)
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return None
+    if not isinstance(data, dict) or not isinstance(data.get("providers"), list):
+        return None
+    providers = {}
+    for prow in data["providers"]:
+        if not isinstance(prow, dict):
+            continue
+        pid = prow.get("providerInstanceId") or prow.get("driverKind")
+        if not isinstance(pid, str) or not pid:
+            continue
+        constraints = [str(c).lower() for c in (prow.get("constraints") or ())]
+        disabled = any("disabled" in c for c in constraints) or (
+            prow.get("canRunChildTask") is False and not prow.get("models"))
+        models_out, options_out = [], {}
+        for mrow in prow.get("models") or ():
+            if not isinstance(mrow, dict) or not isinstance(mrow.get("id"), str):
+                continue
+            mid = mrow["id"]
+            models_out.append(mid)
+            for opt in mrow.get("options") or ():
+                if isinstance(opt, dict) and opt.get("id") in EFFORT_OPTIONS and isinstance(opt.get("values"), list):
+                    vals = [str(v) for v in opt["values"] if isinstance(v, str)]
+                    if vals:
+                        options_out[mid] = {"id": opt["id"], "values": vals}
+        providers[pid] = {
+            "enabled": not disabled,
+            "models": _dedupe(models_out),
+            "options": options_out,
+        }
+    return {"source": "t3-mcp", "providers": providers} if providers else None
+
+
+def load_live_cache(path=None):
+    """Load the persisted live T3 models cache, returning {'machines': {...}}."""
+    doc = _safe_json(LIVE_CACHE if path is None else path)
+    if not doc or not isinstance(doc.get("machines"), dict):
+        return {"machines": {}}
+    return doc
+
+
+def save_live_cache(cache, path=None):
+    """Atomically write the live T3 models cache with 0600 permissions."""
+    target = LIVE_CACHE if path is None else Path(path)
+    atomic_write_text(target, json.dumps(cache, indent=2, sort_keys=True) + "\n")
+
+
+def merge_t3_snapshots(disk_snap, mcp_snap):
+    """Merge an on-disk T3 userdata snapshot with a live orchestrator_capabilities MCP snapshot (MCP wins when fresh)."""
+    if not disk_snap and not mcp_snap:
+        return None
+    if not mcp_snap:
+        return disk_snap
+    if not disk_snap:
+        return mcp_snap
+    # If T3's server version changed since the MCP snapshot was captured, prefer fresh disk metadata for new models
+    # while keeping MCP's probed models until the next orchestrator_capabilities call.
+    disk_ver = disk_snap.get("server_version")
+    mcp_ver = mcp_snap.get("server_version")
+    stale_mcp = bool(disk_ver and mcp_ver and disk_ver != mcp_ver)
+    providers = {}
+    all_pids = _dedupe([*(mcp_snap.get("providers") or ()), *(disk_snap.get("providers") or ())])
+    for pid in all_pids:
+        m = (mcp_snap.get("providers") or {}).get(pid) or {}
+        d = (disk_snap.get("providers") or {}).get(pid) or {}
+        if stale_mcp:
+            enabled = d.get("enabled") if d.get("enabled") is not None else m.get("enabled")
+            models_list = _dedupe([*(d.get("models") or ()), *(m.get("models") or ())])
+        else:
+            enabled = m.get("enabled") if m.get("enabled") is not None else d.get("enabled")
+            models_list = _dedupe([*(m.get("models") or ()), *(d.get("models") or ())])
+        options = {**(d.get("options") or {}), **(m.get("options") or {})}
+        providers[pid] = {"enabled": enabled, "models": models_list, "options": options}
+    return {
+        "source": "t3-mcp+disk",
+        "server_version": disk_ver or mcp_ver,
+        "started_at": disk_snap.get("started_at") or mcp_snap.get("started_at"),
+        "manifest_updated": disk_snap.get("manifest_updated"),
+        "providers": providers,
+    }
+
+
+def _family_prefix(slug, family):
+    """Extract the leading vendor prefix (e.g. 'claude', 'gpt', 'gemini') from a family's catalog slug."""
+    m = re.match(rf"^([a-z]+)-(?:{re.escape(family)}-\d|\d)", slug.lower())
+    return m.group(1) if m else slug.lower().split("-", 1)[0]
+
+
+def _family_version(slug, family, prefix):
+    """Return numeric version tuple (major, minor) if slug cleanly names <prefix>-<ver>-<family> or <prefix>-<family>-<ver>."""
+    low = slug.lower()
+    fam = re.escape(family.lower())
+    pre = re.escape(prefix.lower())
+    # Style A: gpt-6.3-astra, gpt-6-luna, gemini-4-neon, gemini-4.5-neon
+    m = re.fullmatch(rf"{pre}-(\d+)(?:[.-](\d+))?-{fam}", low)
+    if m:
+        return (int(m.group(1)), int(m.group(2) or 0))
+    # Style B: claude-opus-5-5, claude-fable-5-2, claude-opus-5
+    m = re.fullmatch(rf"{pre}-{fam}-(\d+)(?:[.-](\d+))?", low)
+    if m:
+        return (int(m.group(1)), int(m.group(2) or 0))
+    return None
+
+
+def _spoken_version(family, ver):
+    """Format an auto-upgraded spoken label such as 'Astra 6.4' or 'Opus 5.6'."""
+    name = family[0].upper() + family[1:]
+    return f"{name} {ver[0]}.{ver[1]}" if ver[1] else f"{name} {ver[0]}"
+
+
+def reconcile(data, live_by_machine=None, pinned_families=(), explicit_providers=None, which=shutil.which, acp=None):
+    """Reconcile models.toml against live T3 provider/model snapshots across local and linked machines.
+    Returns (reconciled_data, available_providers, meta)."""
+    explicit_providers = explicit_providers or {}
+    rec = {
+        "families": {k: dict(v) for k, v in data["families"].items()},
+        "providers": {k: dict(v) for k, v in data["providers"].items()},
+        "roles": {k: list(v) for k, v in data["roles"].items()},
+    }
+    have = set(available(rec, which=which, acp=acp))
+    snaps = {m: s for m, s in (live_by_machine or {}).items() if isinstance(s, dict) and s.get("providers")}
+    t3_live = bool(snaps)
+    # Aggregate live providers and models across all reporting T3 machines.
+    live_models = {}
+    live_options = {}
+    enabled_seen = {}  # pid -> set of bools across machines
+    per_machine_models = {}
+    versions = {}
+    for machine, snap in snaps.items():
+        if ver := snap.get("server_version"):
+            versions[machine] = ver
+        pm = {}
+        for pid, prow in (snap.get("providers") or {}).items():
+            if not isinstance(prow, dict):
+                continue
+            en = prow.get("enabled")
+            if en is not None:
+                enabled_seen.setdefault(pid, set()).add(bool(en))
+            if en is False:
+                continue
+            ms = _dedupe(prow.get("models") or ())
+            if ms:
+                pm[pid] = ms
+                live_models[pid] = _dedupe([*live_models.get(pid, ()), *ms])
+            for mid, opt in (prow.get("options") or {}).items():
+                if isinstance(opt, dict) and opt.get("id") and opt.get("values"):
+                    live_options.setdefault(pid, {})[mid] = opt
+        per_machine_models[machine] = pm
+    # Reconcile provider availability: live T3 enabled/disabled wins unless the owner explicitly pinned available in models.toml.
+    for pid in rec["providers"]:
+        if pid in explicit_providers:
+            continue
+        flags = enabled_seen.get(pid, set())
+        if True in flags or live_models.get(pid):
+            have.add(pid)
+        elif flags == {False}:
+            have.discard(pid)
+    # Auto-upgrade unpinned family slugs when live T3 exposes a strictly newer version of the same family.
+    upgraded = {}
+    for fam, row in rec["families"].items():
+        if fam in pinned_families:
+            continue
+        pid = row["provider"]
+        prefix = _family_prefix(row["id"], fam)
+        cur_ver = _family_version(row["id"], fam, prefix)
+        if cur_ver is None:
+            continue
+        best_ver, best_slug = cur_ver, row["id"]
+        for slug in live_models.get(pid, ()):
+            ver = _family_version(slug, fam, prefix)
+            if ver is not None and ver > best_ver:
+                best_ver, best_slug = ver, slug
+        if best_slug != row["id"]:
+            upgraded[fam] = (row["id"], best_slug)
+            row["id"] = best_slug
+            row["spoken"] = _spoken_version(fam, best_ver)
+    # Detect meaningful per-machine model differences only when 2+ machines report.
+    machine_diffs = {}
+    if len(per_machine_models) >= 2:
+        union_by_pid = {pid: set(ms) for pid, ms in live_models.items()}
+        for machine, pm in per_machine_models.items():
+            missing = []
+            for pid, all_ms in union_by_pid.items():
+                if pid not in rec["providers"]:
+                    continue
+                have_m = set(pm.get(pid, ()))
+                diff = [m for m in live_models[pid] if m not in have_m and m in {r["id"] for r in rec["families"].values()}]
+                if diff:
+                    missing.extend(diff)
+            if missing:
+                machine_diffs[machine] = missing
+    meta = {
+        "t3_live": t3_live,
+        "machines": list(snaps),
+        "versions": versions,
+        "live_models": live_models,
+        "live_options": live_options,
+        "upgraded": upgraded,
+        "machine_diffs": machine_diffs,
+    }
+    return rec, have, meta
+
+
+def canonical_snapshot(data, have, meta):
+    """Canonical JSON-safe snapshot used to detect real model/role/T3 catalog changes between turns."""
+    roles = {}
+    for role in data["roles"]:
+        chosen = resolve(data, role, have)
+        roles[role] = ([chosen["provider"], chosen["id"], chosen["effort"], chosen["fresh_context"]]
+                       if chosen else None)
+    families = {fam: [row["provider"], row["id"], row["spoken"]] for fam, row in data["families"].items()}
+    live = {pid: list(ms[:LIVE_MODEL_CAP]) for pid, ms in sorted((meta.get("live_models") or {}).items())}
+    return {
+        "t3_live": bool(meta.get("t3_live")),
+        "versions": dict(sorted((meta.get("versions") or {}).items())),
+        "roles": roles,
+        "families": families,
+        "live_models": live,
+    }
+
+
+def render_prompt_table(data=None, live_by_machine=None, own=None, updated=False, which=shutil.which, acp=None):
+    """Render the compact zero-lookup model table block for Rook's prompt. Returns (snapshot, block_text)."""
+    if data is None:
+        raw, pinned, explicit = load_with_overrides(own)
+    else:
+        raw, pinned, explicit = data, set(), {}
+    rec, have, meta = reconcile(raw, live_by_machine, pinned, explicit, which=which, acp=acp)
+    snap = canonical_snapshot(rec, have, meta)
+    vers = _dedupe(meta["versions"].values())
+    if meta["t3_live"]:
+        ver_note = f"T3 {', '.join(f'v{v}' for v in vers)} + models.toml" if vers else "live T3 + models.toml"
+        header = (f"Live T3 model table ({ver_note}; use directly for t3_thread_launch with zero lookup calls — "
+                  "skip read_file models.md and relay.py models pick unless a requested model/version is missing):")
+    else:
+        header = ("Model table (T3 unreachable; using models.toml defaults — use directly for t3_thread_launch with "
+                  "zero lookup calls unless a requested model/version is missing):")
+    if updated:
+        header = "Updated " + header[0].lower() + header[1:]
+
+    # Group roles with identical resolved picks to keep the table super compact.
+    groups = []
+    group_map = {}
+    for role in rec["roles"]:
+        chosen = resolve(rec, role, have)
+        if chosen is None:
+            key = ("none", None, None, None, None, None)
+        else:
+            sel_json = json.dumps(selection(chosen), separators=(",", ":"))
+            next_txt = said(chosen["next"]) if chosen["next"] else ""
+            diff_tag = f"differs from {DIFFERS[role]}" if role in DIFFERS else ""
+            key = (sel_json, said(chosen), chosen["fresh_context"], next_txt, chosen.get("note") or "", diff_tag)
+        if key not in group_map:
+            group_map[key] = [role]
+            groups.append((key, group_map[key]))
+        else:
+            group_map[key].append(role)
+
+    lines = [header, "--- Live model table ---", "Roles (copy modelSelection JSON into t3_thread_launch):"]
+    for key, roles in groups:
+        role_names = ", ".join(roles)
+        if key[0] == "none":
+            lines.append(f"- {role_names}: unavailable (no enabled provider)")
+            continue
+        sel_json, spoken_eff, fresh, next_txt, note, diff_tag = key
+        extras = []
+        if diff_tag:
+            extras.append(diff_tag)
+        if fresh:
+            extras.append("fresh context")
+        if note:
+            extras.append(note.split(";", 1)[0].strip())
+        if next_txt:
+            extras.append(f"next: {next_txt}")
+        suffix = f" ({'; '.join(extras)})" if extras else ""
+        lines.append(f"- {role_names}: {spoken_eff} -> {sel_json}{suffix}")
+
+    lines.append("Families (swap effort value for low/medium/high/xhigh/max; voice defaults: none=high, quick/small=medium):")
+    for pid, prow in rec["providers"].items():
+        if pid not in have:
+            continue
+        fams = []
+        for fam, frow in rec["families"].items():
+            if frow["provider"] != pid:
+                continue
+            cap = f" [max:{frow['max_effort']}]" if frow.get("max_effort") else ""
+            fams.append(f"{fam}={frow['id']}{cap}")
+        if fams:
+            all_lvls = [*settings.EFFORTS, *EXTRA_EFFORTS.get(pid, ())]
+            max_idx = max(all_lvls.index(efforts(rec, fam)[-1]) for fam, frow in rec["families"].items()
+                          if frow["provider"] == pid)
+            lines.append(f"- {pid} ({prow['option']}: {all_lvls[0]}..{all_lvls[max_idx]}): {', '.join(fams)}")
+
+    if meta["live_models"]:
+        parts = []
+        for pid in (*rec["providers"], *(p for p in meta["live_models"] if p not in rec["providers"])):
+            ms = meta["live_models"].get(pid)
+            if not ms:
+                continue
+            shown = ms[:LIVE_MODEL_CAP]
+            more = f" +{len(ms) - len(shown)} more" if len(ms) > len(shown) else ""
+            parts.append(f"{pid}=[{', '.join(shown)}{more}]")
+        if parts:
+            where = f" ({', '.join(meta['machines'])})" if meta["machines"] else ""
+            lines.append(f"Live T3 models{where}: {'; '.join(parts)}")
+    if meta["machine_diffs"]:
+        diffs = "; ".join(f"{m} lacks {', '.join(ms)}" for m, ms in sorted(meta["machine_diffs"].items()))
+        lines.append(f"Per-machine notes: {diffs}")
+    lines.append("Voice aliases: Codex/GPT=sol, Claude=opus; Pi=provider \"pi\" only when named.")
+    lines.append("--- End of live model table ---")
+    return snap, "\n".join(lines)
+
+
+def render_table_delta(before, after, table_text):
+    """Return a compact turn change-note when the live model snapshot changed mid-session, else ''."""
+    if before == after:
+        return ""
+    changes = []
+    if before and before.get("versions") != after.get("versions") and after.get("versions"):
+        vers = ", ".join(f"{m}=v{v}" for m, v in sorted(after["versions"].items()))
+        changes.append(f"T3 version {vers}")
+    if before:
+        for fam, row in after.get("families", {}).items():
+            old = before.get("families", {}).get(fam)
+            if old and old[1] != row[1]:
+                changes.append(f"upgraded {fam} {old[1]} -> {row[1]}")
+        added, removed = [], []
+        all_pids = sorted(set(before.get("live_models", {})) | set(after.get("live_models", {})))
+        for pid in all_pids:
+            old_m = set(before.get("live_models", {}).get(pid, ()))
+            new_m = set(after.get("live_models", {}).get(pid, ()))
+            if inc := sorted(new_m - old_m):
+                added.append(f"{pid}: {', '.join(inc[:4])}" + (f" (+{len(inc) - 4})" if len(inc) > 4 else ""))
+            if dec := sorted(old_m - new_m):
+                removed.append(f"{pid}: {', '.join(dec[:4])}" + (f" (+{len(dec) - 4})" if len(dec) > 4 else ""))
+        if added:
+            changes.append("added " + "; ".join(added))
+        if removed:
+            changes.append("removed " + "; ".join(removed))
+        role_diff = [r for r in after.get("roles", {}) if before.get("roles", {}).get(r) != after["roles"][r]]
+        if role_diff and not any(c.startswith("upgraded ") for c in changes):
+            changes.append("roles changed: " + ", ".join(role_diff[:5]))
+    summary_line = ("Live T3 model table changed (" + "; ".join(changes) + "). Use this updated table from now on."
+                    if changes else "Live T3 model table updated. Use this updated table from now on.")
+    return f"{summary_line}\n{table_text}"
+
+
+def collect_local_live(userdata=None, cache_path=None, local_name="local"):
+    """Build {machine: merged_snapshot} from local T3 userdata and the persisted live cache."""
+    cache = load_live_cache(cache_path)
+    out = {}
+    for machine, entry in (cache.get("machines") or {}).items():
+        if isinstance(entry, dict) and entry.get("providers"):
+            out[machine] = entry
+    disk = read_t3_userdata(userdata)
+    if disk is not None:
+        out[local_name] = merge_t3_snapshots(disk, out.get(local_name))
+    return out
+
+
+def record_capabilities(payload, machine="local", environment_id="", server_version=None, cache_path=None):
+    """Parse an orchestrator_capabilities payload and persist it into the live T3 cache. Returns True if cached."""
+    parsed = parse_capabilities(payload)
+    if not parsed:
+        return False
+    cache = load_live_cache(cache_path)
+    existing = cache["machines"].get(machine) if isinstance(cache["machines"].get(machine), dict) else {}
+    cache["machines"][machine] = {
+        **existing,
+        "environment_id": environment_id or existing.get("environment_id", ""),
+        "server_version": server_version or existing.get("server_version"),
+        "updated_at": round(time.time(), 1),
+        "source": "t3-mcp",
+        "providers": parsed["providers"],
+    }
+    save_live_cache(cache, cache_path)
+    return True
 
 
 def available(data, which=shutil.which, acp=None):
@@ -252,6 +754,9 @@ def command(argv):
         print(summary(data, have))
     elif argv == ["brief"]:
         print(render_brief_block(data, have))
+    elif argv == ["table"]:
+        _, block = render_prompt_table(live_by_machine=collect_local_live())
+        print(block)
     elif argv[:1] == ["pick"]:
         args, where = argv[1:], None
         if "--for" in args:
@@ -414,6 +919,81 @@ def check():
             raise AssertionError("broken file")
         except SystemExit as error:
             assert "is not readable TOML" in str(error), error
+        # Live T3 reconciliation, prompt table rendering, auto-upgrades, pins, MCP capture, and deltas.
+        own.unlink()
+        t3_dir = base / "t3-userdata"
+        t3_dir.mkdir()
+        cache_file = base / "t3-models.json"
+        # Graceful offline fallback when T3 userdata and cache are absent.
+        off_snap, off_block = render_prompt_table(
+            own=own, live_by_machine={}, which=lambda cli: f"/bin/{cli}", acp=base / "none")
+        assert not off_snap["t3_live"] and "T3 unreachable" in off_block and "claude-opus-5-5" in off_block, off_block
+        assert len(off_block) < 3500, len(off_block)
+        # On-disk T3 userdata reader (runtime + manifest + settings).
+        (t3_dir / "server-runtime.json").write_text(json.dumps({"serverVersion": "0.1.18", "startedAt": "2026-12-14T10:00:00Z"}))
+        (t3_dir / "settings.json").write_text(json.dumps({
+            "providerInstances": {"antigravity": {"enabled": True}, "cursor": {"enabled": False}},
+            "favorites": [{"provider": "codex", "model": "gpt-6.4-astra"}, {"provider": "antigravity", "model": "gemini-4-neon"}],
+        }))
+        (t3_dir / "model-manifest.json").write_text(json.dumps({
+            "manifest": {
+                "updatedAt": "2026-12-14T09:00:00Z",
+                "currentModels": {
+                    "codex": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
+                    "claudeAgent": ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"],
+                    "antigravity": ["gemini-4-carbon", "gemini-4-hydrogen"],
+                },
+            }
+        }))
+        disk = read_t3_userdata(t3_dir)
+        assert disk["server_version"] == "0.1.18" and "gpt-6.4-astra" in disk["providers"]["codex"]["models"]
+        assert disk["providers"]["cursor"]["enabled"] is False
+        # MCP orchestrator_capabilities capture & persistence.
+        mcp_payload = [{"type": "text", "text": json.dumps({
+            "providers": [
+                {"providerInstanceId": "codex", "canRunChildTask": True, "constraints": [],
+                 "models": [{"id": "gpt-6.4-astra", "options": [{"id": "reasoningEffort", "values": ["low", "high", "ultra"]}]},
+                            {"id": "gpt-6.2-sol"}, {"id": "gpt-6.1-terra"}, {"id": "gpt-6-luna"}]},
+                {"providerInstanceId": "claudeAgent", "canRunChildTask": True, "constraints": [],
+                 "models": [{"id": "claude-opus-5-6"}, {"id": "claude-fable-5-2"}, {"id": "claude-sonnet-5-5"}]},
+                {"providerInstanceId": "antigravity", "canRunChildTask": True, "constraints": [],
+                 "models": [{"id": "gemini-4-neon"}, {"id": "gemini-pro-orchestrator-neon"}, {"id": "gemini-4-hydrogen"}]},
+                {"providerInstanceId": "cursor", "canRunChildTask": False, "models": [],
+                 "constraints": ["Provider instance is disabled."]},
+            ]
+        })}]
+        assert record_capabilities(mcp_payload, machine="host-a", environment_id="env-a",
+                                   server_version="0.1.18", cache_path=cache_file)
+        assert cache_file.stat().st_mode & 0o777 == 0o600
+        live = collect_local_live(userdata=t3_dir, cache_path=cache_file, local_name="host-a")
+        snap1, block1 = render_prompt_table(
+            own=own, live_by_machine=live, which=lambda _: None, acp=base / "none")
+        assert snap1["t3_live"] and snap1["versions"] == {"host-a": "0.1.18"}
+        # Auto-upgrades astra -> gpt-6.4-astra and opus -> claude-opus-5-6, while ignoring gemini-pro-orchestrator-neon!
+        assert snap1["families"]["astra"][1] == "gpt-6.4-astra", snap1["families"]["astra"]
+        assert snap1["families"]["opus"][1] == "claude-opus-5-6", snap1["families"]["opus"]
+        assert snap1["families"]["neon"][1] == "gemini-4-neon", snap1["families"]["neon"]
+        assert '"model":"claude-opus-5-6"' in block1 and "gemini-4-hydrogen" in block1
+        assert len(block1) < 3500, len(block1)
+        # Every embedded modelSelection JSON in the table parses cleanly.
+        for found in re.findall(r'-> (\{[^\n]+\})', block1):
+            parsed = json.loads(found)
+            assert set(parsed) == {"instanceId", "model", "options"} and parsed["options"][0]["id"] in EFFORT_OPTIONS
+        # Owner explicit family pin and provider disable are respected over live T3.
+        own.write_text('[families.opus]\nid = "claude-opus-5-5"\n[providers.codex]\navailable = false\n')
+        snap_pin, block_pin = render_prompt_table(
+            own=own, live_by_machine=live, which=lambda _: None, acp=base / "none")
+        assert snap_pin["families"]["opus"][1] == "claude-opus-5-5" and snap_pin["roles"]["backend"][0] != "codex"
+        own.unlink()
+        # Delta detection: identical snapshot emits "", added/upgraded model emits a concise change-note.
+        assert render_table_delta(snap1, snap1, block1) == ""
+        delta = render_table_delta(off_snap, snap1, block1)
+        assert "upgraded opus claude-opus-5-5 -> claude-opus-5-6" in delta and "--- Live model table ---" in delta, delta
+        # stat_stamp changes when a watched file changes.
+        st1 = stat_stamp(own=own, userdata=t3_dir, cache=cache_file)
+        (t3_dir / "server-runtime.json").write_text(json.dumps({"serverVersion": "0.1.19"}))
+        st2 = stat_stamp(own=own, userdata=t3_dir, cache=cache_file)
+        assert st1 != st2
     print("Models: all checks passed.")
 
 

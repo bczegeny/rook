@@ -131,6 +131,7 @@ import machine  # Explicit state machines: strict in checks, logged in life.
 import mailbox  # What needs the owner, kept until it is settled. Local module: it shadows Python's own mailbox.
 import media  # Desktop media attention, MPRIS playback control, and music ducking with restore guard.
 import memory  # Rook's own self-contained memory when the owner's shared hook is absent.
+import models  # Live T3 model table reconciliation and role/family selection.
 import plugin_loader  # Which plugins are active, published once per agent launch for relay.py and the harnesses.
 import session  # The session for clients that attach over HTTP, such as the owner's phone.
 import relay  # The settings Rook may change itself, and their rules, shared with relay.py set.
@@ -2952,6 +2953,23 @@ def read_preferences(path=None, updated=False):
     return stamp, f"{lead}\n--- Model preferences ---\n{content}\n--- End of model preferences ---{tail}"
 
 
+MODELS_REFRESH_SECONDS = 300.0  # Re-probe linked machines' T3 model metadata at most once every 5 minutes.
+
+
+def read_model_table(updated=False, before=None):
+    """Build the compact zero-lookup live T3 model table. Returns (stat_stamp, canonical_snapshot, prompt_text)."""
+    stamp = models.stat_stamp()
+    try:
+        local_name = watch.local_machine()
+        live = models.collect_local_live(local_name=local_name)
+        snap, block = models.render_prompt_table(live_by_machine=live, updated=updated)
+    except (OSError, ValueError, KeyError, TypeError, SystemExit):
+        return stamp, before, ""
+    if updated and before is not None:
+        return stamp, snap, models.render_table_delta(before, snap, block)
+    return stamp, snap, block
+
+
 def _join_names(names, conj):
     if len(names) == 1:
         return names[0]
@@ -3072,6 +3090,10 @@ class Companion:
     shows_held = ()  # (time, item) of threads' shows a focus held. Their kept entries stay in inbox.json.
     recap = None  # The startup refresh of the mailbox, started at once by run().
     prefs_stamp = None  # Last stat stamp of MODEL_PREFERENCES sent in this agent session, or None before launch.
+    models_stamp = None  # Last stat stamp of models.toml / T3 userdata / live cache sent in this agent session.
+    models_snapshot = None  # Canonical live model snapshot last delivered to this agent session.
+    _models_refresh_at = 0.0  # Monotonic timestamp of last background linked-machine T3 models refresh.
+    _models_refreshing = False  # Prevents overlapping background linked-machine model probes.
     stream_prefix = None  # The first sentence already queued from the open text block.
     stream_ended = None  # The end report of that first sentence if it finished before the paragraph closed.
     journal = None  # The request record, or None when it cannot be opened: the turns then go on as before.
@@ -3967,6 +3989,8 @@ class Companion:
                 "--- Personality notes ---\n" + personality + "\n--- End of personality notes ---\n\n")
         personality = self.name_skills(style).replace("## The voice\n\n", "## The voice\n\n" + personality_block, 1) + "\n\n"
         self.prefs_stamp, preferences = await asyncio.to_thread(read_preferences)
+        self.models_stamp, self.models_snapshot, model_table = await asyncio.to_thread(read_model_table)
+        self.schedule_models_refresh(force=True)
         try:  # Resolve the plugins and write the snapshot. It must never delay or stop the agent's start.
             await asyncio.wait_for(asyncio.to_thread(plugin_loader.publish), PLUGIN_SECONDS)
         except Exception as exc:
@@ -3996,7 +4020,7 @@ class Companion:
                   "You are not a pet or a toy."
                   + ("" if me == relay.settings.ASSISTANT else f" {OWNER_START} named you {me}, so call yourself {me}. "
                      "Your software is still Rook, so skills, commands and files say Rook.") + "\n\n")
-                  + personality + preferences + render("\n\n" +
+                  + personality + preferences + ("\n\n" + model_table if model_table else "") + render("\n\n" +
                   f"Each request starts with a line that names any images attached directly (such as photos {OWNER} "
                   f"pasted or sent) and, when available, the focused window when {OWNER} spoke and the path to an "
                   "ephemeral screenshot of it. That window screenshot is not attached automatically: inspect it with "
@@ -4217,7 +4241,8 @@ class Companion:
         if own:
             own = render(f"\n\n{OWNER_START}'s own instructions for you follow, from {ROOK_AGENTS_MD}.\n\n") + own
         standing = prompt
-        for piece in (personality_block, preferences, senses, own_memory, *(render(p) for p in slotted if p)):
+        for piece in (personality_block, preferences, "\n\n" + model_table if model_table else "", senses, own_memory,
+                      *(render(p) for p in slotted if p)):
             standing = standing.replace(piece, "", 1) if piece else standing
         uv = shutil.which("uv")
         servers = {}
@@ -5078,7 +5103,7 @@ class Companion:
         The owner's phone, whose command already chose the turn: its answer is not spoken here, and it is not presence
         at the desk. A device's request returns False, unsent, when a turn started while it waited here: it never
         joins another turn."""
-        report, mail, release, carried, checkin_ids, lines, prefs_update = None, None, False, [], [], "", ""
+        report, mail, release, carried, checkin_ids, lines, prefs_update, models_update = None, None, False, [], [], "", "", ""
         given = text  # As it came, for the watchdog to give again: the held report and fresh lines are added anew.
         spend = []  # What the mailbox lines use up, such as a check-in: it runs only once the turn really goes.
         self.end_listen_after()  # A new turn closes a listen window at once.
@@ -5129,6 +5154,12 @@ class Companion:
             # Read before the turn is registered, so nothing can come between registration and send.
             self.prefs_stamp = stamp
             self.prefs_stamp, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
+        models_before = (self.models_stamp, self.models_snapshot)
+        if self.models_stamp is not None and (mstamp := models.stat_stamp()) != self.models_stamp:
+            self.models_stamp = mstamp
+            self.models_stamp, self.models_snapshot, models_update = await asyncio.to_thread(
+                read_model_table, updated=True, before=self.models_snapshot)
+        self.schedule_models_refresh()
         # The list of what waits on the owner: the owner's own turn reads it here, among its other reads before the
         # take. Every other turn's caller read it before its checks of delivery and passed it as listed, so an unprompted
         # turn waits here no more than it did before the list.
@@ -5145,6 +5176,8 @@ class Companion:
             await self.wait_agent_ready()
         if self.cut_at > asked and source in ("spoken", "typed") and not client:  # A stop came while it waited.
             self.prefs_stamp = prefs_before if prefs_update else self.prefs_stamp
+            if models_update:
+                self.models_stamp, self.models_snapshot = models_before
             self.log("stop_dropped", source=source)
             return "stopped"
         for act in spend:
@@ -5192,6 +5225,8 @@ class Companion:
         if client and self.pending_turns:  # A spoken turn or an event started in an await above.
             if prefs_update:  # The next turn carries the preferences update instead.
                 self.prefs_stamp = prefs_before
+            if models_update:
+                self.models_stamp, self.models_snapshot = models_before
             return False  # Nothing registered: its row stays queued, and its sender waits for idle again.
         if joined and self.turn_source and self.turn_source not in (*BATCHED, "batch") and not self.turn_spoken:
             line = (f"This request joined your turn for the {self.turn_source}, which was still running. That turn's "
@@ -5405,6 +5440,8 @@ class Companion:
             now += "\n" + lines
         if prefs_update:
             now += "\n" + prefs_update
+        if models_update:
+            now += "\n" + models_update
         # Every part passes as it is: whoever made it filled the owner tokens in Rook's own words, and the data inside,
         # such as a thread's message, a mailbox line, the preferences file, a window title or game data, is never rendered.
         sent_label, sent_shots = label, shots
@@ -5425,6 +5462,8 @@ class Companion:
             self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
                               steer)
         except BaseException:  # The turn never reached the agent, so what it took along goes back.
+            if models_update:
+                self.models_stamp, self.models_snapshot = models_before
             self.unheard({"turn": self.latest_turn, "along": [*riding, *noted]}, remember=False)
             raise
         if cut:  # The note reached the agent: it goes once.
@@ -5492,6 +5531,66 @@ class Companion:
                     down[machine, thread] = since
         return down
 
+    def schedule_models_refresh(self, force=False):
+        """Kick off a non-blocking refresh of live T3 models across local and linked machines."""
+        now = time.monotonic()
+        if getattr(self, "_models_refreshing", False):
+            return
+        if not force and now - getattr(self, "_models_refresh_at", 0.0) < MODELS_REFRESH_SECONDS:
+            return
+        loop = getattr(self, "loop", None)
+        if loop is None or loop.is_closed():
+            return
+        self._models_refreshing = True
+        self._models_refresh_at = now
+        loop.create_task(self.refresh_live_models())
+
+    async def refresh_live_models(self):
+        """Probe local and linked T3 machines' non-secret model metadata and update the live cache if changed."""
+        try:
+            cache = await asyncio.to_thread(models.load_live_cache)
+            before_machines = {m: {k: v for k, v in e.items() if k != "updated_at"}
+                               for m, e in (cache.get("machines") or {}).items() if isinstance(e, dict)}
+            updated_machines = dict(cache.get("machines") or {})
+            local_name = watch.local_machine()
+            local_disk = await asyncio.to_thread(models.read_t3_userdata)
+            if local_disk is not None:
+                prev = updated_machines.get(local_name) if isinstance(updated_machines.get(local_name), dict) else None
+                prev_mcp = prev if prev and "t3-mcp" in str(prev.get("source") or "") else None
+                merged = models.merge_t3_snapshots(local_disk, prev_mcp)
+                if merged:
+                    updated_machines[local_name] = {**merged, "environment_id": (watch.machines().get(local_name) or {}).get("environmentId", ""),
+                                                    "updated_at": round(time.time(), 1)}
+            for name, entry in watch.machines().items():
+                if not entry.get("run"):
+                    continue
+                remote = await watch.read_remote_t3_models(name, timeout=10)
+                if remote is None:
+                    continue
+                prev = updated_machines.get(name) if isinstance(updated_machines.get(name), dict) else None
+                prev_mcp = prev if prev and "t3-mcp" in str(prev.get("source") or "") else None
+                merged = models.merge_t3_snapshots(remote, prev_mcp)
+                if merged:
+                    updated_machines[name] = {**merged, "environment_id": entry.get("environmentId", ""),
+                                              "updated_at": round(time.time(), 1)}
+            after_machines = {m: {k: v for k, v in e.items() if k != "updated_at"}
+                              for m, e in updated_machines.items() if isinstance(e, dict)}
+            if after_machines != before_machines:
+                await asyncio.to_thread(models.save_live_cache, {"machines": updated_machines})
+                self.log("live_models_refreshed", machines=sorted(updated_machines))
+        except Exception as exc:
+            self.log("live_models_refresh_failed", error=type(exc).__name__)
+        finally:
+            self._models_refreshing = False
+
+    def _record_t3_capabilities(self, content, machine_name, env_id):
+        try:
+            ver = (models.read_t3_userdata() or {}).get("server_version") if machine_name == watch.local_machine() else None
+            if models.record_capabilities(content, machine=machine_name, environment_id=env_id, server_version=ver):
+                self.log("live_models_captured", machine=machine_name)
+        except Exception as exc:
+            self.log("live_models_capture_failed", error=type(exc).__name__)
+
     def roster_lines(self):
         """The thread directory for this turn: whole on a conversation's first turn, then only its changes, each once.
         It goes in the turn's own lines, never the system prompt, so the prompt cache stays whole."""
@@ -5531,6 +5630,8 @@ class Companion:
                     self.t3_status = next((server.get("status") for server in message.get("mcp_servers") or ()
                                            if server.get("name") == "t3"), None)
                 self.log("t3_tools", status=self.t3_status)
+                if self.t3_status == "connected":
+                    self.schedule_models_refresh(force=True)
             elif kind == "system" and message.get("subtype") == "compact_boundary":  # Older history, images too, is gone.
                 self.frame_sent = None
             elif kind == "result":
@@ -5876,6 +5977,9 @@ class Companion:
                             self.unheard(self.stamp)
                             self.stamp = {"turn": self.latest_turn, "ask": None}
                         self.stamp["release"] = True
+                    if (block.get("type") == "tool_use"
+                            and block.get("name") == "mcp__t3__orchestrator_capabilities" and block.get("id")):
+                        self.__dict__.setdefault("cap_calls", {})[block["id"]] = block.get("input") or {}
                     if block.get("type") == "tool_use" and (
                             block.get("name") in ("mcp__t3__t3_thread_send", "mcp__t3__t3_thread_launch",
                                                   "mcp__t3__t3_pending_request", *ROSTER_TOOLS)
@@ -5915,6 +6019,14 @@ class Companion:
                             and getattr(self, "ids_seen", {}).get(block.get("tool_use_id"), ()) is None):
                         # A call that ran past its turn is over now. A shared id stays: another call may still run.
                         del self.ids_seen[block["tool_use_id"]]
+                    if (block.get("type") == "tool_result"
+                            and (cap_in := self.__dict__.get("cap_calls", {}).pop(block.get("tool_use_id"), None)) is not None
+                            and not block.get("is_error")):
+                        env_id = cap_in.get("environmentId") if isinstance(cap_in, dict) else ""
+                        machine_name = watch.machine_for(env_id) or watch.local_machine()
+                        if (loop := getattr(self, "loop", None)) is not None and not loop.is_closed():
+                            loop.create_task(asyncio.to_thread(
+                                self._record_t3_capabilities, block.get("content"), machine_name, env_id or ""))
                     if block.get("type") == "tool_result" and (record := self.delegating.pop(block.get("tool_use_id"),
                                                                                               None)):
                         call, named = record[:2], record[2] if len(record) > 2 else None
