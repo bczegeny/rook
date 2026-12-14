@@ -11981,7 +11981,7 @@ class _ParticleEngine:
         self.set_label = optional("rook_engine_set_label", [ptr, ptr, size, ptr, size, u, u, f])
         self.clear_label = optional("rook_engine_clear_label", [ptr, ptr, size])
         self.label_cache, self.label_key, self.gpu_labels = {}, None, False
-        self.present_path, self.last_texture = "sync-rgba", None
+        self.present_path, self.last_texture, self.last_stride = "sync-rgba", None, 0
         self.inflight, self.destroy_callbacks = [], {}
         lib.rook_engine_layout.argtypes = [ptr, *layout]
         lib.rook_engine_layout.restype = ctypes.c_bool
@@ -12332,7 +12332,7 @@ class _ParticleEngine:
         if not ok:
             raise RuntimeError("Rust could not render the particle frame")
 
-    def _dmabuf_texture(self, frame, *args):
+    def _dmabuf_texture(self, frame, ticked, dt, visible, height, scale, cx, cy):
         handle, owner, token = self.handle, threading.get_ident(), object()
 
         def release():
@@ -12353,7 +12353,21 @@ class _ParticleEngine:
 
         self.destroy_callbacks[token] = destroy
         try:
-            self._render(self.dmabuf, *args, ctypes.byref(frame))
+            self.length.value = 0
+            ok = self.dmabuf(self.handle, dt, visible, height, scale, cx, cy, ctypes.byref(frame),
+                             self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
+            if not ok and self.length.value > len(self.layout_buf):
+                ticked[0] = True
+                self.layout_buf = ctypes.create_string_buffer(self.length.value)
+                self.length.value = 0
+                ok = self.dmabuf(self.handle, 0.0, visible, height, scale, cx, cy, ctypes.byref(frame),
+                                 self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
+            if not ok:
+                if self.length.value > 0:
+                    ticked[0] = True
+                raise RuntimeError("Rust could not render the DMA-BUF frame")
+            if frame.fd < 0 or frame.width == 0 or frame.height == 0:
+                raise RuntimeError("Rust returned an invalid DMA-BUF frame")
             builder = Gdk.DmabufTextureBuilder.new()
             builder.set_display(self.display)
             builder.set_width(frame.width)
@@ -12378,25 +12392,24 @@ class _ParticleEngine:
         cx, cy = centre[0] * scale - x, centre[1] * scale - y
         if (self.display is not None and self.dmabuf and self.release and self.supports("dmabuf_v3")
                 and hasattr(Gdk, "DmabufTextureBuilder")):
-            frame = RookDmabufFrame(fd=-1)
+            frame, ticked = RookDmabufFrame(fd=-1), [False]
             try:
-                texture = self._dmabuf_texture(frame, dt, visible, height, scale, cx, cy)
+                texture = self._dmabuf_texture(frame, ticked, dt, visible, height, scale, cx, cy)
                 self.present_path, self.origin = "dmabuf", (x, y)
                 return texture
             except Exception as error:
                 self.unsupported.add("dmabuf_v3")
                 print(f"Rook disabled DMA-BUF: {error}", file=sys.stderr, flush=True)
-                if frame.fd >= 0:
-                    dt = 0.0  # Rust already advanced the simulation before GDK rejected the export.
+                if frame.fd >= 0 or ticked[0]:
+                    dt = 0.0  # Rust already advanced the simulation before DMA-BUF export/import failed.
 
         # Pad only the readback when the window itself is narrower than an aligned crop.
         width = (visible + 63) // 64 * 64
         ring = self.async_rgba and self.supports("async_ring_v3")
         if ring:
-            # Rust can retire both slots and return only the newer one. Give different origins
-            # distinct dimensions while both are pending, without changing the visible rectangle.
-            while width < 8192 and any(c[:2] == (width, height) and c[2:] != (visible, (x, y))
-                                       for c in self.inflight):
+            # Rust can retire both slots and return only the newer one. Give every pending
+            # crop a distinct width while in flight so retiring one vs both is unambiguous.
+            while width < 8192 and any(c[:2] == (width, height) for c in self.inflight):
                 width += 4
         size = width * height * 4
         args = dt, width, height, scale, cx, cy
@@ -12427,6 +12440,7 @@ class _ParticleEngine:
                 self.pixels = ctypes.create_string_buffer(size)
             self._render(self.lib.rook_engine_step_render_rgba, *args, self.pixels, size)
         # GSK can retain this frame after the next tick reuses the buffer.
+        self.last_stride = width
         self.last_texture = Gdk.MemoryTexture.new(visible, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
                                                   GLib.Bytes.new(self.pixels[:size]), width * 4)
         return self.last_texture
@@ -22478,6 +22492,94 @@ def _check_particle_presentation():
         lib.rook_engine_step_render_rgba.assert_not_called()
         engine.close()
 
+        # Steady-state identical crops: two identical frames both retire before a crop change.
+        steady_lib = Mock()
+        steady_engine = _ParticleEngine(steady_lib, display=None)
+        steady_engine.handle, steady_engine.layout = 555, {"capabilities": ["async_ring_v3"]}
+        submitted = []
+
+        def submit_only(*a):
+            submitted.append((a[2], a[3]))
+            a[11]._obj.value = False
+            return True
+
+        def retire_both(*a):
+            latest = submitted[-1]
+            submitted[:] = [(a[2], a[3])]
+            a[9]._obj.value, a[10]._obj.value, a[11]._obj.value = latest[0], latest[1], True
+            return True
+
+        steady_engine.async_rgba.side_effect = submit_only
+        assert steady_engine._present(*args) is None  # slot 0: width 64
+        assert steady_engine._present(*args) is None  # slot 1: width 68 (distinct from slot 0!)
+        assert submitted[0][0] != submitted[1][0]
+        steady_engine.async_rgba.side_effect = retire_both
+        tex = steady_engine._present(*args)  # retires both -> returns slot 1 (68), queues 64
+        assert tex.get_width() == 61 and len(steady_engine.inflight) == 1
+        steady_engine.async_rgba.side_effect = submit_only
+        assert steady_engine._present(1 / 60, 120, 16, 1, (60, 20), 0, 0) is tex  # queues (128, 16)
+        assert len(steady_engine.inflight) == 2
+        steady_engine.async_rgba.side_effect = retire_both
+        tex2 = steady_engine._present(1 / 60, 192, 32, 1, (60, 20), 0, 0)  # returns (128, 16)
+        assert (tex2.get_width(), tex2.get_height(), steady_engine.origin) == (120, 16, (0, 0))
+        steady_engine.close()
+
+        # Short layout_buf recovery on DMA-BUF: retries with dt=0.0, exports cleanly, keeps DMA-BUF on.
+        grow_lib = Mock()
+        dmabuf_dts = []
+
+        def dmabuf_grow(*a):
+            dmabuf_dts.append(a[1])
+            buf, cap, length = a[8], a[9], a[10]._obj
+            payload = b'{"capabilities":["dmabuf_v3"],"open":0,"form":"loop","planets":[]}'
+            length.value = len(payload)
+            if cap < len(payload):
+                return False
+            buf.value = payload
+            return export(*a)
+
+        grow_lib.rook_engine_step_render_dmabuf.side_effect = dmabuf_grow
+        grow_engine = _ParticleEngine(grow_lib, display)
+        grow_engine.handle, grow_engine.layout = 666, {"capabilities": ["dmabuf_v3", "async_ring_v3"]}
+        grow_engine.layout_buf = ctypes.create_string_buffer(8)
+        builder.build.side_effect = None
+        assert grow_engine._present(*args) is builder.build.return_value
+        assert dmabuf_dts == [args[0], 0.0] and grow_engine.supports("dmabuf_v3")
+        assert len(grow_engine.layout_buf) >= grow_engine.length.value
+        destroy_grow, _ = builder.build.call_args.args
+        destroy_grow(None)
+        grow_engine.close()
+
+        # Short layout_buf recovery on async-ring: grows buffer, fetches frame layout, keeps inflight synced.
+        async_grow_lib = Mock()
+        async_payload = b'{"capabilities":["async_ring_v3"],"open":0,"form":"loop","planets":[]}'
+
+        def async_ready_short(*a):
+            buf, cap, length = a[12], a[13], a[14]._obj
+            a[9]._obj.value, a[10]._obj.value, a[11]._obj.value = a[2], a[3], True
+            length.value = len(async_payload)
+            if cap < len(async_payload):
+                return False
+            buf.value = async_payload
+            return True
+
+        def layout_recover(*a):
+            buf, cap, length = a[1], a[2], a[3]._obj
+            length.value = len(async_payload)
+            assert cap >= len(async_payload)
+            buf.value = async_payload
+            return True
+
+        async_grow_lib.rook_engine_step_render_async_rgba.side_effect = async_ready_short
+        async_grow_lib.rook_engine_layout.side_effect = layout_recover
+        async_grow_engine = _ParticleEngine(async_grow_lib, display=None)
+        async_grow_engine.handle, async_grow_engine.layout = 777, {"capabilities": ["async_ring_v3"]}
+        async_grow_engine.layout_buf = ctypes.create_string_buffer(8)
+        tex_grow = async_grow_engine._present(*args)
+        assert tex_grow.get_width() == 61 and async_grow_engine.inflight == []
+        assert async_grow_engine.layout_buf[:async_grow_engine.length.value] == async_payload
+        async_grow_engine.close()
+
     legacy = Mock(spec=["rook_engine_" + name for name in
                         ("new", "free", "command", "layout", "hit_test", "step_render_rgba")])
     engine = _ParticleEngine(legacy, display)
@@ -22669,8 +22771,8 @@ def _check_rust_engine():
     times = []
 
     def centroid(texture):
-        alpha = engine.pixels.raw[3::4]
-        stride = len(alpha) // texture.get_height()
+        stride = engine.last_stride
+        alpha = engine.pixels.raw[:stride * texture.get_height() * 4][3::4]
         rows = [sum(alpha[i:i + texture.get_width()]) for i in range(0, len(alpha), stride)]
         return engine.origin[1] + sum(y * a for y, a in enumerate(rows)) / sum(rows)
 

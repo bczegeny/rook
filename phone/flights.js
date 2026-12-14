@@ -294,20 +294,23 @@ const RookFlights = (() => {
       }
       syncMetal(now);
       labels.length = metalBoxes.length = 0;
-      if (RookPresence.stats.gpuLabels || metalContext?.mode === "panel" || metalContext?.peek && !fl.drawable) return;
+      if (metalContext?.mode === "panel" || metalContext?.peek && !fl.drawable) return;
+      const gpuLabels = RookPresence.stats.gpuLabels;
       for (const p of layout.planets) {
         const b = bodies.get(p.id);
         if (!b) continue;
-        const x = (p.label_left + p.label_right) / 2, y = p.label_top, a = p.label_alpha;
-        if (a > 0 && p.label_right > p.label_left) {
-          labels.push({ id: b.id, kind: "name", text: b.name, x, y, a, width: p.label_right - p.label_left,
-                        hue: fl.planetColors ? b.hue : 0 });
+        if (p.label_left !== undefined && p.label_right !== undefined && p.label_top !== undefined) {
+          const x = (p.label_left + p.label_right) / 2, y = p.label_top, a = p.label_alpha ?? 0;
+          if (!gpuLabels && a > 0 && p.label_right > p.label_left) {
+            labels.push({ id: b.id, kind: "name", text: b.name, x, y, a, width: p.label_right - p.label_left,
+                          hue: fl.planetColors ? b.hue : 0 });
+          }
+          if (layout.hover === p.index && a > 0) {
+            const text = [b.model, flightAge(now - b.since), b.doing].filter(Boolean).join(" · ");
+            if (text) labels.push({ id: b.id, kind: "detail", text, x, y: y + (layout.orbit_flip ? -18 : 18), a });
+          }
         }
-        if (layout.hover === p.index) {
-          const text = [b.model, flightAge(now - b.since), b.doing].filter(Boolean).join(" · ");
-          labels.push({ id: b.id, kind: "detail", text, x, y: y + (layout.orbit_flip ? -18 : 18), a });
-        }
-        if (layout.open === 1 && !layout.closing && !fl.fan) {
+        if (!gpuLabels && layout.open === 1 && !layout.closing && !fl.fan) {
           const r = BARE * p.radius;
           metalBoxes.push([b.id, p.x - r, p.y - r, 2 * r, 2 * r]);
         }

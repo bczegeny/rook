@@ -293,9 +293,9 @@
 
   function drawFlightLabels(drop, toolDrop = drop) {
     const layer = document.getElementById("flights");
-    layer.hidden = Boolean(presence.stats?.gpuLabels);
-    if (layer.hidden && layer.childElementCount) layer.replaceChildren();
     const list = flights.labels;
+    layer.hidden = Boolean(presence.stats?.gpuLabels) && !list.length;
+    if (layer.hidden && layer.childElementCount) layer.replaceChildren();
     while (layer.children.length < list.length) layer.append(node("div"));
     for (let i = 0; i < layer.children.length; i++) {
       const el = layer.children[i];
@@ -329,6 +329,7 @@
     if (!presence?.stats?.gpuLabels || !flights.canHit()) return;
     const request = ++hitRequest;
     const bounds = form.getBoundingClientRect();
+    if (!(form.offsetWidth > 0)) return;
     const zoom = bounds.width / form.offsetWidth;
     const cx = peekLayout ? peekLayout.cx - peekLayout.area.x : innerWidth / 2;
     const cy = peekLayout ? peekLayout.cy - peekLayout.area.y : ANCHOR_TOP;

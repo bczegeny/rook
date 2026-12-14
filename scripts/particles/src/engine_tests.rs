@@ -1841,6 +1841,64 @@ fn dmabuf_and_async_ring_export() {
             .chunks_exact(4)
             .any(|p| p[2] > 0 && p[3] > 0)
     );
+    assert!(!unsafe {
+        rook_engine_step_render_async_rgba(
+            h,
+            DT,
+            192,
+            128,
+            1.,
+            96.,
+            64.,
+            pixels.as_mut_ptr(),
+            192 * 128 * 4 - 1,
+            &mut w,
+            &mut height,
+            &mut ready,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    });
+    // Short layout buffer on an async ready frame still sets out_ready/dims and serves the exact frame layout.
+    handle.command(br#"{"cmd":"offset_y","value":7}"#).unwrap();
+    let mut short = [0u8; 8];
+    let mut need = 0usize;
+    let start_short = Instant::now();
+    loop {
+        let ok = unsafe {
+            rook_engine_step_render_async_rgba(
+                h,
+                DT,
+                256,
+                128,
+                1.,
+                96.,
+                64.,
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                &mut w,
+                &mut height,
+                &mut ready,
+                short.as_mut_ptr(),
+                short.len(),
+                &mut need,
+            )
+        };
+        assert!(!ok && need > short.len());
+        if ready {
+            assert_eq!(height, 128);
+            let mut full = vec![0u8; need];
+            let mut got = 0usize;
+            assert!(unsafe { rook_engine_layout(h, full.as_mut_ptr(), full.len(), &mut got) });
+            assert_eq!(got, need);
+            let recovered = Json::parse(&full[..got]).unwrap();
+            assert!(recovered["offset_y"].number().is_some());
+            break;
+        }
+        assert!(start_short.elapsed() < Duration::from_secs(2));
+        std::thread::yield_now();
+    }
     let data = Json::parse(&layout[..len]).unwrap();
     assert_eq!(data["offset_y"].number(), Some(if w == 191 { 0. } else { 3. }));
     assert_eq!(handle.output_allocations(), 3);
@@ -1937,6 +1995,56 @@ fn dmabuf_and_async_ring_export() {
     unsafe {
         rook_engine_dmabuf_release(h, 0);
     }
+    let allocs_before = handle.output_allocations();
+    let mut bad_frame = RookDmabufFrame::default();
+    assert!(!unsafe {
+        rook_engine_step_render_dmabuf(
+            h,
+            -1.,
+            2048,
+            128,
+            1.,
+            96.,
+            64.,
+            &mut bad_frame,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    });
+    assert!(!unsafe {
+        rook_engine_step_render_dmabuf(
+            h,
+            DT,
+            2048,
+            128,
+            0.,
+            96.,
+            64.,
+            &mut bad_frame,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    });
+    assert_eq!(handle.output_allocations(), allocs_before);
+    let saved_max = handle.dmabuf.as_ref().unwrap().max_extent();
+    handle
+        .dmabuf
+        .as_mut()
+        .unwrap()
+        .set_max_extent_for_test([1536, 1536]);
+    assert!(export(2048).is_none());
+    // Must not poison pool.size — normal frames still export cleanly.
+    assert_eq!(export(192), Some(0));
+    unsafe {
+        rook_engine_dmabuf_release(h, 0);
+    }
+    handle
+        .dmabuf
+        .as_mut()
+        .unwrap()
+        .set_max_extent_for_test(saved_max);
 }
 
 #[test]

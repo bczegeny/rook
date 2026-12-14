@@ -729,7 +729,7 @@ impl Engine {
                 let fold_y = if p.name == "loop" {
                     self.rest_y
                 } else {
-                    self.form_y
+                    p.form_y
                 };
                 label_count = self.atlas.prepare(&self.queue, &self.time, &bodies, fold_y);
             }

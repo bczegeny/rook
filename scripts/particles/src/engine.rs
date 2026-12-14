@@ -404,6 +404,7 @@ pub(crate) struct EngineHandle {
     turns: HashMap<String, usize>,
     mapped: Option<(String, usize)>,
     output: Output,
+    pending_layout: Option<String>,
     #[cfg(target_os = "linux")]
     dmabuf: Option<crate::dmabuf::Pool>,
 }
@@ -448,6 +449,7 @@ impl EngineHandle {
             turns: HashMap::new(),
             mapped: None,
             output: Output::default(),
+            pending_layout: None,
         })
     }
 
@@ -905,6 +907,7 @@ impl EngineHandle {
         cy: f32,
         offscreen: Option<([u32; 2], Option<&Buffer>)>,
     ) -> bool {
+        self.pending_layout = None;
         if !(0.0..=60.).contains(&dt) || (out.is_some() && !valid_view(scale, cx, cy)) {
             return false;
         }
@@ -1136,7 +1139,17 @@ unsafe extern "C" fn rook_engine_layout(
     len: *mut usize,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| unsafe {
-        h.as_ref().is_some_and(|h| h.write_layout(out, cap, len))
+        let Some(h) = h.as_mut() else {
+            return false;
+        };
+        if let Some(ref saved) = h.pending_layout {
+            let ok = EngineHandle::copy_layout(saved, out, cap, len);
+            if ok {
+                h.pending_layout = None;
+            }
+            return ok;
+        }
+        h.write_layout(out, cap, len)
     }))
     .unwrap_or(false)
 }
@@ -1254,18 +1267,22 @@ unsafe extern "C" fn rook_engine_step_render_async_rgba(
         let Some(h) = h.as_mut() else {
             return false;
         };
+        let needed = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
         if out_width.is_null()
             || out_height.is_null()
             || out_ready.is_null()
             || pixels.is_null()
             || !(1..=8192).contains(&width)
             || !(1..=8192).contains(&height)
-            || size == 0
+            || size < needed
             || !(0.0..=60.).contains(&dt)
             || !valid_view(scale, cx, cy)
         {
             return false;
         }
+        h.pending_layout = None;
         out_ready.write(false);
         out_width.write_unaligned(0);
         out_height.write_unaligned(0);
@@ -1273,12 +1290,13 @@ unsafe extern "C" fn rook_engine_step_render_async_rgba(
             None => false,
             Some(None) => h.write_layout(layout, cap, len),
             Some(Some(frame)) => {
-                if !EngineHandle::copy_layout(&frame.layout, layout, cap, len) {
-                    return false;
-                }
                 out_width.write_unaligned(frame.width);
                 out_height.write_unaligned(frame.height);
                 out_ready.write(true);
+                if !EngineHandle::copy_layout(&frame.layout, layout, cap, len) {
+                    h.pending_layout = Some(frame.layout);
+                    return false;
+                }
                 true
             }
         }
@@ -1303,7 +1321,12 @@ unsafe extern "C" fn rook_engine_step_render_dmabuf(
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let h = h.as_mut()?;
-        if frame.is_null() || !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        if frame.is_null()
+            || !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
+            || !(0.0..=60.).contains(&dt)
+            || !valid_view(scale, cx, cy)
+        {
             return None;
         }
         let index = h.dmabuf.as_mut()?.available(width, height)?;

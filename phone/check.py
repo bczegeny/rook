@@ -1101,6 +1101,21 @@ def check_presence(phone, scratch):
         phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=550, y=175)
         phone.wait('hovered() === "g"')
         assert phone.js("probes()") == [{"cmd": "hit_test", "x": 180, "y": 65}]
+        # Hovering a planet under gpu_labels_v3 still renders its detail tooltip while keeping names on GPU.
+        phone.js("""
+          overlay({flights:[renamed, {...second, model:"Astra", doing:"Testing"}]});
+          RookPresence._onMetalLayout({
+            capabilities:["scene_snapshot_v3", "gpu_labels_v3", "pooled_targets_v3"],
+            form:"loop", open:1, closing:false, hover:1, offset_y:0, orbit_flip:false,
+            planets:[{id:"f"}, {id:"g", index:1, label_left:150, label_right:210, label_top:90, label_alpha:1}]
+          });
+        """)
+        assert phone.js("""!el("flights").hidden && el("flights").children.length === 1 &&
+            el("flights").firstChild.className === "detail" &&
+            el("flights").firstChild.textContent.includes("Astra") &&
+            el("flights").firstChild.textContent.includes("Testing")""")
+        phone.js("gpu()")
+        assert phone.js('el("flights").hidden && !el("flights").childElementCount')
         pointer("mousePressed", 560, 175)
         pointer("mouseReleased", 560, 175)
         phone.wait("hovered() === null && probes().length === 2")

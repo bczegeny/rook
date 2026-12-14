@@ -1446,7 +1446,11 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
         NSPoint at = NSEvent.mouseLocation;
         NSPoint page = NSMakePoint(at.x - NSMinX(pf), NSMaxY(pf) - at.y);  // The page measures down from its top.
 #ifdef ROOK_METAL
-        take = self.dust.planetHit;
+        if (self.dust) {
+            NSPoint local = [self.panel convertPointFromScreen:at];
+            self.dust.planetHit = NSPointInRect(local, self.panel.contentView.bounds) && [self.dust planetAtPoint:local];
+            take = self.dust.planetHit;
+        }
 #endif
         for (NSValue *rect in self.hitRects) {
             if (NSPointInRect(page, rect.rectValue)) take = YES;

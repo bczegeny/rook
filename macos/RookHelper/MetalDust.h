@@ -142,6 +142,7 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
     (void)note;
     if (!self.window) return;
     CGFloat scale = self.window.backingScaleFactor;
+    if (!(scale > 0 && scale <= 4)) scale = _scale > 0 ? _scale : 1;
     if (_engine && _backingScale != scale) {
         NSString *script = [NSString stringWithFormat:@"window.RookPresence?._onMetalScale?.(%@)", @(scale)];
         [self.webView evaluateJavaScript:script completionHandler:nil];
@@ -236,22 +237,48 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
         _gpuLabels = NO;
     }
     if (_gpuLabels) {
-        // Keep the actual transition edge in the message. Ignore changing coordinates and intermediate fractions.
+        // Keep the actual transition edge in the message. Ignore changing coordinates and intermediate fractions,
+        // except the single hovered planet's label geometry so its detail tooltip stays live.
         NSMutableDictionary *state = [NSMutableDictionary dictionary];
         for (NSString *key in @[@"form", @"wide", @"compact", @"active", @"closing", @"hover",
-                                @"offset_y", @"capabilities", @"diagram", @"labels"]) {
+                                @"offset_y", @"orbit_flip", @"capabilities", @"diagram", @"labels"]) {
             if (layout[key]) state[key] = layout[key];
         }
         double open = [layout[@"open"] doubleValue];
         _interactive = open == 1 && ![layout[@"closing"] boolValue];
         state[@"open"] = open > 0 && open < 1 ? @0.5 : layout[@"open"];
-        NSArray *ids = [layout[@"planets"] valueForKey:@"id"];
+        NSInteger hoverIndex = [layout[@"hover"] isKindOfClass:NSNumber.class] ? [layout[@"hover"] integerValue] : -1;
+        NSArray *planets = [layout[@"planets"] isKindOfClass:NSArray.class] ? layout[@"planets"] : @[];
+        NSMutableArray *ids = [NSMutableArray arrayWithCapacity:planets.count];
+        NSMutableArray *members = [NSMutableArray arrayWithCapacity:planets.count];
+        NSDictionary *hovered = nil;
+        for (NSDictionary *p in planets) {
+            if (![p isKindOfClass:NSDictionary.class] || !p[@"id"]) continue;
+            [ids addObject:p[@"id"]];
+            if (hoverIndex >= 0 && [p[@"index"] isKindOfClass:NSNumber.class] &&
+                [p[@"index"] integerValue] == hoverIndex &&
+                [p[@"label_left"] isKindOfClass:NSNumber.class] &&
+                [p[@"label_right"] isKindOfClass:NSNumber.class] &&
+                [p[@"label_top"] isKindOfClass:NSNumber.class] &&
+                [p[@"label_alpha"] isKindOfClass:NSNumber.class]) {
+                hovered = @{
+                    @"id": p[@"id"],
+                    @"index": p[@"index"],
+                    @"label_left": @(round([p[@"label_left"] doubleValue] * 2.0) / 2.0),
+                    @"label_right": @(round([p[@"label_right"] doubleValue] * 2.0) / 2.0),
+                    @"label_top": @(round([p[@"label_top"] doubleValue] * 2.0) / 2.0),
+                    @"label_alpha": @(round([p[@"label_alpha"] doubleValue] * 50.0) / 50.0),
+                };
+                [members addObject:hovered];
+            } else {
+                [members addObject:@{@"id": p[@"id"]}];
+            }
+        }
         state[@"ids"] = [NSSet setWithArray:ids];
+        if (hovered) state[@"hover_planet"] = hovered;
         if ([_discrete isEqual:state]) return YES;
         _discrete = state;
         NSMutableDictionary *message = layout.mutableCopy;
-        NSMutableArray *members = [NSMutableArray arrayWithCapacity:ids.count];
-        for (id thread in ids) [members addObject:@{@"id": thread}];
         message[@"planets"] = members;
         layout = message;
     } else _discrete = nil;
@@ -314,7 +341,9 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
     for (id n in surface) if (![n isKindOfClass:NSNumber.class] || !isfinite([n doubleValue])) return;
     NSRect rect = NSMakeRect([surface[0] doubleValue], [surface[1] doubleValue],
                              [surface[2] doubleValue], [surface[3] doubleValue]);
-    if (![self place:rect scale:self.window.backingScaleFactor top:[surface[5] doubleValue]]) return;
+    CGFloat scale = self.window.backingScaleFactor;
+    if (!(scale > 0 && scale <= 4)) scale = _scale > 0 ? _scale : 1;
+    if (![self place:rect scale:scale top:[surface[5] doubleValue]]) return;
     _surface = surface;
     _stage = nil;
 }
@@ -411,10 +440,12 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
 - (BOOL)uploadLabel:(NSDictionary *)command thread:(NSData *)thread {
     NSString *text = command[@"text"], *faces = command[@"font"];
     NSArray *color = command[@"color"];
-    CGFloat scale = [command[@"scale"] doubleValue], size = [command[@"size"] doubleValue];
+    NSNumber *scaleNum = command[@"scale"], *sizeNum = command[@"size"];
     if (![text isKindOfClass:NSString.class] || !text.length || text.length > 200 ||
         ![faces isKindOfClass:NSString.class] || ![color isKindOfClass:NSArray.class] || color.count != 3 ||
-        !(scale >= 1 && scale <= 4 && size > 0 && size <= 32)) return NO;
+        ![scaleNum isKindOfClass:NSNumber.class] || ![sizeNum isKindOfClass:NSNumber.class]) return NO;
+    CGFloat scale = [scaleNum doubleValue], size = [sizeNum doubleValue];
+    if (!(scale >= 1 && scale <= 4 && size > 0 && size <= 32)) return NO;
     for (id channel in color) {
         if (![channel isKindOfClass:NSNumber.class] || !([channel doubleValue] >= 0 && [channel doubleValue] <= 255)) return NO;
     }
@@ -433,9 +464,10 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
     NSAttributedString *name = [[NSAttributedString alloc] initWithString:text attributes:attributes];
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)name);
     if (!line) return NO;
-    CGFloat ascent, descent;
+    CGFloat ascent = 0, descent = 0;
     double width = CTLineGetTypographicBounds(line, &ascent, &descent, NULL);
-    CGFloat limit = 512 / scale - 6;
+    CGFloat limit = floor(512.0 / scale) - 6.0;
+    if (limit < 1.0) { CFRelease(line); return NO; }
     if (width > limit) {
         NSAttributedString *dots = [[NSAttributedString alloc] initWithString:@"…" attributes:attributes];
         CTLineRef token = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)dots);
@@ -446,10 +478,11 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
         line = shortLine;
         width = CTLineGetTypographicBounds(line, &ascent, &descent, NULL);
     }
-    uint32_t w = ceil((width + 6) * scale), h = ceil((ascent + descent + 6) * scale);
+    uint32_t w = MIN(512u, MAX(1u, (uint32_t)ceil((width + 6) * scale)));
+    uint32_t h = MIN(128u, MAX(1u, (uint32_t)ceil((ascent + descent + 6) * scale)));
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!space) { CFRelease(line); return NO; }
-    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 4 * w, space,
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, (size_t)4 * w, space,
                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(space);
     if (!ctx) { CFRelease(line); return NO; }
@@ -464,7 +497,7 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
     CTLineDraw(line, ctx);
     CFRelease(line);
     BOOL ok = rook_metal_engine_set_label(_engine, thread.bytes, thread.length,
-        CGBitmapContextGetData(ctx), 4 * w * h, w, h, scale);
+        CGBitmapContextGetData(ctx), (size_t)4 * w * h, w, h, scale);
     CGContextRelease(ctx);
     return ok;
 }

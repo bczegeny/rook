@@ -1,6 +1,7 @@
 //! Single-plane linear images. GTK owns a duplicate fd until import and a slot until release.
 use ash::{ext, khr, vk};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::time::Duration;
 use wgpu::{Adapter, Device, DeviceDescriptor, Queue, Texture};
 use wgpu_hal::api::Vulkan;
 
@@ -31,7 +32,10 @@ pub(crate) fn open(adapter: &Adapter, desc: &DeviceDescriptor) -> Option<(Device
     unsafe {
         let hal = adapter.as_hal::<Vulkan>()?;
         let caps = hal.physical_device_capabilities();
-        if !EXTENSIONS.iter().all(|e| caps.supports_extension(e)) {
+        if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1
+            || caps.properties().api_version < vk::API_VERSION_1_1
+            || !EXTENSIONS.iter().all(|e| caps.supports_extension(e))
+        {
             return None;
         }
         let opened = hal
@@ -267,7 +271,7 @@ impl Slot {
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
-                timeout: None,
+                timeout: Some(Duration::from_secs(2)),
             })
             .ok()?;
         self.exported = true;
@@ -278,15 +282,25 @@ impl Slot {
 pub(crate) struct Pool {
     slots: [Slot; 3],
     size: [u32; 2],
+    max_extent: [u32; 2],
 }
 
 impl Pool {
     pub fn new(device: &Device) -> Option<Self> {
-        unsafe {
+        let max_extent = unsafe {
             let hal = device.as_hal::<Vulkan>()?;
-            if !EXTENSIONS
-                .iter()
-                .all(|ext| hal.enabled_device_extensions().contains(ext))
+            let shared = hal.shared_instance();
+            if shared.instance_api_version() < vk::API_VERSION_1_1
+                || !EXTENSIONS
+                    .iter()
+                    .all(|ext| hal.enabled_device_extensions().contains(ext))
+            {
+                return None;
+            }
+            let raw_instance = shared.raw_instance();
+            let physical = hal.raw_physical_device();
+            if raw_instance.get_physical_device_properties(physical).api_version
+                < vk::API_VERSION_1_1
             {
                 return None;
             }
@@ -300,15 +314,11 @@ impl Pool {
                 .push_next(&mut input);
             let mut result = vk::ExternalImageFormatProperties::default();
             let mut props = vk::ImageFormatProperties2::default().push_next(&mut result);
-            hal.shared_instance()
-                .raw_instance()
-                .get_physical_device_image_format_properties2(
-                    hal.raw_physical_device(),
-                    &info,
-                    &mut props,
-                )
+            raw_instance
+                .get_physical_device_image_format_properties2(physical, &info, &mut props)
                 .map_err(|e| eprintln!("Rook linear DMA-BUF format unavailable: {e:?}"))
                 .ok()?;
+            let extent = props.image_format_properties.max_extent;
             if !result
                 .external_memory_properties
                 .external_memory_features
@@ -317,8 +327,12 @@ impl Pool {
                 eprintln!("Rook cannot export a linear BGRA DMA-BUF on this adapter");
                 return None;
             }
-        }
+            [extent.width, extent.height]
+        };
         let size = [1024; 2];
+        if size[0] > max_extent[0] || size[1] > max_extent[1] {
+            return None;
+        }
         let allocate = || {
             Slot::new(device, size)
                 .map_err(|e| eprintln!("Rook DMA-BUF allocation failed: {e:?}"))
@@ -327,19 +341,34 @@ impl Pool {
         Some(Self {
             slots: [allocate()?, allocate()?, allocate()?],
             size,
+            max_extent,
         })
     }
 
     pub fn available(&mut self, width: u32, height: u32) -> Option<usize> {
         let index = self.slots.iter().position(|s| !s.busy)?;
+        let size = crate::raster::grow(self.size, width, height);
+        if size[0] > self.max_extent[0] || size[1] > self.max_extent[1] {
+            return None;
+        }
         let slot = &mut self.slots[index];
-        self.size = crate::raster::grow(self.size, width, height);
-        if slot.size != self.size {
-            *slot = Slot::new(&slot.image.device, self.size)
+        if slot.size != size {
+            *slot = Slot::new(&slot.image.device, size)
                 .map_err(|e| eprintln!("Rook DMA-BUF resize failed: {e:?}"))
                 .ok()?;
         }
+        self.size = size;
         Some(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_extent_for_test(&mut self, max_extent: [u32; 2]) {
+        self.max_extent = max_extent;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_extent(&self) -> [u32; 2] {
+        self.max_extent
     }
 
     pub fn export(
