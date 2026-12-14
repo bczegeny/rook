@@ -15009,7 +15009,7 @@ class Overlay(Gtk.Application):
                 image = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(w * scale), math.ceil(h * scale))
                 image.set_device_scale(scale, scale)
                 cr = cairo.Context(image)
-                scene._label(cr, cx, cy)
+                scene._label(cr, cx, cy, grains=scene.engine is not None)  # Rust draws no reveal grains.
                 scene.draw_guide(cr, cx, cy + scene.rest_y_offset() + GUIDE_REST_DY, True)
                 if render is not None:
                     scene._render_labels(cr, cx, cy)
