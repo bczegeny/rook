@@ -4089,8 +4089,10 @@ def update_command(argv):
         native_dir = desk.data_dir() / "rook/native"
         manifest_file = desk.data_dir() / "rook/install-manifest.json"
         prior_libs = {}
-        if native_dir.is_dir():
+        prior_lib_paths = set()
+        if native_dir.is_dir() and not native_dir.is_symlink():
             for path in native_dir.glob("librook_particles*"):
+                prior_lib_paths.add(path)
                 if path.is_file() and not path.is_symlink():
                     try:
                         prior_libs[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
@@ -4127,9 +4129,10 @@ def update_command(argv):
         done = subprocess.run(cmd, env=installer_env, stdin=subprocess.DEVNULL)
         if done.returncode:
             def atomic_restore(dest_path, payload, mode):
-                fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.rollback-", dir=dest_path.parent)
-                tmp = Path(tmp_name)
+                tmp = None
                 try:
+                    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.rollback-", dir=dest_path.parent)
+                    tmp = Path(tmp_name)
                     with os.fdopen(fd, "wb") as out:
                         os.fchmod(out.fileno(), mode)
                         out.write(payload)
@@ -4137,14 +4140,15 @@ def update_command(argv):
                         os.fsync(out.fileno())
                     os.replace(tmp, dest_path)
                 except OSError:
-                    tmp.unlink(missing_ok=True)
+                    if tmp is not None:
+                        tmp.unlink(missing_ok=True)
 
             if new != old:
                 git("checkout", "-q", "--detach", old)
             # Remove any newly staged librook_particles* files not present before the run so no unowned orphan remains.
-            if native_dir.is_dir():
+            if native_dir.is_dir() and not native_dir.is_symlink():
                 for path in native_dir.glob("librook_particles*"):
-                    if path not in prior_libs and path.is_file() and not path.is_symlink():
+                    if path not in prior_lib_paths and path.is_file() and not path.is_symlink():
                         try:
                             path.unlink()
                         except OSError:

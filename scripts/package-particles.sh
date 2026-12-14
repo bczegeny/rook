@@ -132,7 +132,10 @@ case "$lib" in
         fi ;;
 esac
 size=$(wc -c < "$stage/$lib")
-[ "$size" -gt 0 ] && [ "$size" -le "$(wc -c < "$built")" ]
+case "$lib" in
+  *.dylib) [ "$size" -gt 0 ] && [ "$size" -ge "$(wc -c < "$built")" ] ;;
+  *) [ "$size" -gt 0 ] && [ "$size" -le "$(wc -c < "$built")" ] ;;
+esac
 echo "Staged $lib ($size bytes)."
 if [ "$mode" = library ]; then
   mv "$stage/$lib" "$out/$lib"
