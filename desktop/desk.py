@@ -935,6 +935,7 @@ def _mac_mic_apps(timeout=0.4):
         running_out_addr = _Addr(_mac_fourcc("piro"), _mac_fourcc("glob"), 0)
         pid_addr = _Addr(_mac_fourcc("ppid"), _mac_fourcc("glob"), 0)
         own_pid = os.getpid()
+        own_in = False
         active_in_pids = []
         active_out_pids = []
         unknown_count = 0
@@ -951,6 +952,8 @@ def _mac_mic_apps(timeout=0.4):
                     unknown_count += 1
                 continue
             if pid.value == own_pid:
+                if in_ok:
+                    own_in = True
                 continue
             if in_ok:
                 active_in_pids.append(pid.value)
@@ -967,9 +970,9 @@ def _mac_mic_apps(timeout=0.4):
         filtered = _mac_filter_mic_apps(entries, os.environ.get("ROOK_MIC_IGNORE", ""), own_pid=own_pid)
         if filtered:
             return filtered
-        # Safety net: if no process reported `piri == 1` (so no ignored mic tool was holding the mic either),
-        # check whether any CoreAudio input device is running somewhere (catches VoiceProcessingIO / aggregate capture).
-        if not active_in_pids and unknown_count == 0:
+        # Safety net: if no process (including Rook itself) reported `piri == 1`, check whether any CoreAudio
+        # input device is running somewhere (catches VoiceProcessingIO / aggregate capture).
+        if not active_in_pids and not own_in and unknown_count == 0:
             fallback = _mac_input_device_running(ca)
             if fallback:
                 return fallback
