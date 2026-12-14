@@ -721,11 +721,29 @@ PANEL_OPEN_SECONDS = 0.2
 ANSWER_HISTORY = 10  # The panel keeps this many answers; its arrows step through them.
 HISTORY_BACK, HISTORY_NEXT, HISTORY_DIM = "←", "→", 0.35  # The arrows, and how faint one is at an end of the list.
 LOOP_HIT = (148, 68)
-# The owner can drag Rook aside. A press that moves less than DRAG_START logical pixels is a click. Rook flies home
-# RETURN_SECONDS after the release.
+# The owner can drag Rook aside. A press that moves less than DRAG_START logical pixels is a click. Rook glides home
+# RETURN_SECONDS after the release over RETURN_GLIDE_MIN..RETURN_GLIDE_MAX seconds on its own GPU window at 60 fps.
 DRAG_START = 8
 RETURN_SECONDS = 4.0
+RETURN_GLIDE_MIN = 0.7
+RETURN_GLIDE_MAX = 1.1
 FLIGHT_STREAK = 0.25
+
+
+def _return_glide_seconds(start, end):
+    """Calm return-glide duration scaled gently with distance (matches macOS/Windows 0.7 s at short-to-medium range)."""
+    dist = math.hypot(end[0] - start[0], end[1] - start[1])
+    return min(RETURN_GLIDE_MAX, max(RETURN_GLIDE_MIN, dist / 800.0))
+
+
+def _return_glide_at(start, end, t0, now, seconds):
+    """Smoothstep window position at now along the straight glide from start to end."""
+    if seconds <= 0 or now >= t0 + seconds:
+        return (round(end[0]), round(end[1])), True
+    p = max(0.0, (now - t0) / seconds)
+    e = p * p * (3.0 - 2.0 * p)
+    return (round(start[0] + (end[0] - start[0]) * e),
+            round(start[1] + (end[1] - start[1]) * e)), False
 # During a turn Rook follows the focused monitor once focus has stayed there this long, so a brief pass of the pointer
 # over the other screen does not move it.
 FOLLOW_SETTLE_MS = 600
@@ -13202,6 +13220,7 @@ class Overlay(Gtk.Application):
         """Glide Rook's window from where it is to spot, (monitor, left, top, lift, rest pad), on _rail_path's arc over
         seconds with its grains streaming behind (_rail_push), then place it as usual. With no spot, no place yet, the
         companion stage, or a hidden window, place it now."""
+        self.flight = self.return_at = None
         if spot is None or self.left is None or self.companion_stage is not None or not self.win.get_visible():
             if getattr(self, "_rail_glide_id", 0):
                 GLib.source_remove(self._rail_glide_id)
@@ -13274,6 +13293,9 @@ class Overlay(Gtk.Application):
             if getattr(self, "_rail_glide", None) is not None:
                 start, end, at, seconds = self._rail_glide
                 self._rail_glide = ((start[0] + shift, start[1]), (end[0] + shift, end[1]), at, seconds)
+            if getattr(self, "flight", None) is not None:
+                start, end, at, seconds = self.flight
+                self.flight = ((start[0] + shift, start[1]), (end[0] + shift, end[1]), at, seconds)
         LayerShell.set_exclusive_zone(self.rail_win, zone)
 
     def _rail_focus(self, win, _property):
@@ -14188,8 +14210,7 @@ class Overlay(Gtk.Application):
 
     # ---- reading the gear card ----
     def _build_reader(self):
-        """A second, input-free surface for the flight to the gear card and for the flight home after a drag. It
-        shows only during a flight."""
+        """A second, input-free surface for the flight to a WoW gear card. It shows only during a gear-card reading."""
         reader = Gtk.Window(application=self)
         LayerShell.init_for_window(reader)
         LayerShell.set_namespace(reader, "rook-reading")
@@ -14214,24 +14235,21 @@ class Overlay(Gtk.Application):
             self.reader_ready = True
 
     def _sync_reader(self):
-        """Open the reading surface when a reading or a flight home starts, follow a new card, and close it when the
-        grains are home."""
+        """Open the reading surface when a gear-card reading starts, follow a new card, and close it when the reading
+        ends. Drag-back glides the GPU window directly without opening this Cairo surface."""
         if self.reader is None:
             return
         reading = self.scene.reading is not None and self.left is not None
-        if not reading and self.flight is None:
+        if not reading:
             if self.reader_box is not None:
                 self.reader.set_visible(False)
                 self.reader_box, self.reader_rect, self.reader_ready = None, None, False
             return
-        key = self.scene.read_rect if reading else self.flight
+        key = self.scene.read_rect
         if self.reader_rect != key:
-            if reading:
-                cx, cy = self._centre()
-                x, y, w, h = self.scene.read_rect
-                self.reader_box = _reader_box((cx + x, cy + y, w, h), self.left, self.top, self.scene.lift)
-            else:
-                self.reader_box = self.flight
+            cx, cy = self._centre()
+            x, y, w, h = self.scene.read_rect
+            self.reader_box = _reader_box((cx + x, cy + y, w, h), self.left, self.top, self.scene.lift)
             self.reader_rect = key
             if self.monitor is not None:
                 LayerShell.set_monitor(self.reader, self.monitor)
@@ -14246,8 +14264,7 @@ class Overlay(Gtk.Application):
     def _draw_reader(self, _area, cr, w, _h):
         if self.reader_box is not None:
             cx, cy = self._centre()
-            self.scene.draw_swarm(cr, w, time.monotonic(), centre=(cx - self.reader_box[0], cy - self.reader_box[1]),
-                                  streak=FLIGHT_STREAK if self.flight is not None else None)
+            self.scene.draw_swarm(cr, w, time.monotonic(), centre=(cx - self.reader_box[0], cy - self.reader_box[1]))
 
     def _drop_bad_scene(self, where, error, now):
         """Drop a broken scene so one bad diagram never freezes the overlay."""
@@ -16540,7 +16557,13 @@ class Overlay(Gtk.Application):
             if math.hypot(dx, dy) < DRAG_START:
                 return
             self.carry[3] = True
+            was_flight = self.flight is not None
             self.return_at = self.flight = None
+            if was_flight or (self.left, self.top) != (x0, y0):
+                self.carry[1] = (self.left, self.top)
+                x0, y0 = self.left, self.top
+                if start is not None:
+                    start = self.carry[0] = _hypr_socket("j/cursorpos") or start
             if self._centred and self._win_width != WIDTH and self.left is not None:
                 # A wide, centred window goes to the left margin as drawn: its left edge, and Rook's x in it.
                 off = (self._win_width - WIDTH) // 2
@@ -16621,32 +16644,30 @@ class Overlay(Gtk.Application):
             self._place_answer()
 
     def _step_home(self, now):
-        """The flight home: open the reading surface over the way home, then move the window home with the grains
-        kept where they are on screen, so the swarm's own springs fly them home. The surface closes once every
-        grain is back inside the window, and Rook is placed again. An open answer panel keeps Rook aside at rest, and
-        a gear-card reading keeps it aside until it ends, since the reading and the flight share the reading surface."""
+        """Smoothly glide a dragged Rook back to home_xy on its own GPU window at 60 fps instead of opening the Cairo
+        reading surface or exploding particle springs. An open answer panel keeps Rook aside at rest, and a gear-card
+        reading holds the return until it ends."""
         if (self.return_at is not None and now >= self.return_at and self.carry is None
+                and self.flight is None and getattr(self, "_rail_glide", None) is None
                 and not (self.answer_open and self.scene.home) and self.scene.reading is None):
             self.return_at = None
             if self._away():
-                (ax, ay), (hx, hy) = (self.left, self.top), self.home_xy
-                pad = int(0.15 * math.hypot(ax - hx, ay - hy))
-                x0, y0 = min(ax, hx) - pad, min(ay, hy) - pad
-                x1, y1 = max(ax, hx) + WIDTH + pad, max(ay, hy) + self.scene.lift + ORB_H + pad
-                if self.bounds:
-                    bx, by, bw, bh = self.bounds
-                    x0, y0, x1, y1 = max(x0, bx), max(y0, by), min(x1, bx + bw), min(y1, by + bh)
-                self.flight = (int(x0), int(y0), int(x1 - x0), int(y1 - y0))
+                cx = float(self._dispatch_cx) if self._dispatch_cx is not None else WIDTH / 2.0
+                start = (self.left, self.top)
+                end = (round(self.home_xy[0] - (cx - WIDTH / 2.0)), self.home_xy[1])
+                self.flight = (start, end, now, _return_glide_seconds(start, end))
         if self.flight is None:
             return
-        scene = self.scene
-        if self._away():
-            if self.reader_ready and scene.reading is None:  # A reading that came mid-flight holds the surface.
-                self._jump_home()
-                scene.prev, scene.prev_at, scene.form_at, scene.loosen = scene.form, scene.form_at, now, 1.0
+        if self.scene.reading is not None:
+            # A gear-card reading started mid-return: pause where Rook is and resume once the reading ends.
+            self.flight = None
+            self.return_at = now
             return
-        top = scene.lift + ORB / 2
-        if all(abs(scene.x[i]) < ORB_W / 2 - 6 and 6 - top < scene.y[i] < ORB_H - ORB / 2 - 6 for i in scene.idx):
+        start, end, t0, seconds = self.flight
+        (x, y), done = _return_glide_at(start, end, t0, now, seconds)
+        if (x, y) != (self.left, self.top):
+            self._move_window(x, y)
+        if done:
             self.flight = None
             self._place("Rook flew home")
 
@@ -16830,7 +16851,7 @@ class Overlay(Gtk.Application):
             return None
         if self.viewer_ready and self.viewer.get_visible() and self._vs().view is not None and self._dust_on_gpu():
             return self.viewer_area
-        if (self.scene.view is None and self.win.get_visible() and self.opacity == 1.0 and self.flight is None
+        if (self.scene.view is None and self.win.get_visible() and self.opacity == 1.0
                 and self.reader_box is None and self._should_show(time.monotonic())):
             # The dust surface's own frame callbacks while it draws the dust, so GTK's frame clock can rest.
             return self._surface if self._surface is not None and self._surface_drawing() else self.area
@@ -16845,6 +16866,8 @@ class Overlay(Gtk.Application):
             return VIEW_GL_FPS
         if (scene.pack_kind == "flipbook" and scene.flipbook is not None
                 and (scene.flipbook.changing(scene.last) or scene.dispatch_active(scene.last))):
+            return VIEW_GL_FPS
+        if self.flight is not None:
             return VIEW_GL_FPS
         if scene.idx is scene.rest_idx:
             return GAME_CLOCK_FPS if self.game_focused or self.in_game else REST_CLOCK_FPS
@@ -16889,7 +16912,7 @@ class Overlay(Gtk.Application):
             if home:
                 # A turn has ended: follow the focused monitor if it changed during the turn.
                 self._place("a turn ended")
-            elif self.carry is None and self._away():
+            elif self.carry is None and self.flight is None and self._away():
                 # A new turn sends a dragged Rook home first, so the turn shows where it always does.
                 self.return_at = now
             self._apply_state()
@@ -16903,7 +16926,7 @@ class Overlay(Gtk.Application):
         flipbook_active = (self.scene.pack_kind == "flipbook" and self.scene.flipbook is not None
                            and self.scene.form != "render" and not self.scene.dispatch_nova_standin(now))
         gl = None if flipbook_active else self._main_gl()
-        self.scene.spring_gl = gl is not None and self.reader_box is None and self.flight is None
+        self.scene.spring_gl = gl is not None and self.reader_box is None
         if not flipbook_active and self.scene.springs_on_gpu and self.scene.spring_gl:
             try:
                 gl.follow(self.scene)
@@ -19137,16 +19160,25 @@ def _check_placement():
                         assert (ov.left, ov.top) == (home[0] + 300, home[1] + 120) and ov._away(), (game, ov.left)
                         if game:  # The game window stays put on the screen while Rook moves over it.
                             assert ov.scene.game_origin == (corner[0] - 300, corner[1] - 120), ov.scene.game_origin
-                        # The release: Rook waits RETURN_SECONDS aside, then goes home.
+                        # The release: Rook waits RETURN_SECONDS aside, then glides smoothly home on its GPU window.
                         ov._carry_end(None, 300.0, 120.0)
                         back = ov.return_at
                         assert ov.carry is None and back is not None and abs(back - time.monotonic() - RETURN_SECONDS) < 0.5
                         ov._step_home(back - 0.1)
                         assert ov._away() and ov.flight is None, game
                         ov._step_home(back)
-                        assert (ov.left, ov.top) == home and not ov._away() and ov.flight is not None, (game, ov.left)
+                        ov.reader = types.SimpleNamespace(set_visible=lambda *_: None)
+                        ov.reader_box = ov.reader_rect = None
+                        ov._sync_reader()
+                        assert ov.flight is not None and ov._away() and ov.reader_box is None, (game, ov.flight)
+                        _, _, t0, dur = ov.flight
+                        assert RETURN_GLIDE_MIN <= dur <= RETURN_GLIDE_MAX, dur
+                        ov._step_home(t0 + dur / 2)
+                        assert ov._away() and home[0] < ov.left < home[0] + 300 and home[1] < ov.top < home[1] + 120, (game, ov.left, ov.top)
+                        ov._step_home(t0 + dur)
+                        assert (ov.left, ov.top) == home and not ov._away() and ov.flight is None, (game, ov.left)
                     # A gear card read while Rook is dragged aside in the game: the reading stays on the card, and Rook
-                    # flies home only once the reading is over, since both use the reading surface.
+                    # glides home only once the reading is over.
                     assert ov.in_game and not ov._away()
                     ov.scene.handle({"state": "thinking"}, 1.0)
                     ov.scene.reading, ov.scene.read_rect = time.monotonic(), (10.0, 20.0, 100.0, 50.0)
@@ -19161,22 +19193,57 @@ def _check_placement():
                     assert ov._away() and ov.flight is None and ov.return_at == back, "flew home mid-reading"
                     ov.scene.reading = None
                     ov._step_home(back + 1.0)
-                    assert not ov._away() and ov.flight is not None and ov.return_at is None
-                    # A reading that comes as the flight home starts, before the reading surface is up, holds Rook aside
-                    # until it ends.
-                    ov._carry_begin(None, 0.0, 0.0)
-                    ov._carry_update(None, 300.0, 120.0)
-                    ov._carry_end(None, 300.0, 120.0)
-                    ov.reader_ready = False
-                    ov._step_home(ov.return_at)
-                    assert ov._away() and ov.flight is not None
-                    ov.scene.reading, ov.reader_ready = time.monotonic(), True
-                    ov._step_home(time.monotonic())
-                    assert ov._away(), "jumped home mid-reading"
+                    assert ov._away() and ov.flight is not None and ov.return_at is None
+                    # A reading that arrives mid-glide pauses the return where Rook is and resumes once reading ends.
+                    t_mid = ov.flight[2] + ov.flight[3] * 0.4
+                    ov._step_home(t_mid)
+                    paused_xy = (ov.left, ov.top)
+                    ov.scene.reading = t_mid + 0.05
+                    ov._step_home(t_mid + 0.05)
+                    assert ov._away() and ov.flight is None and ov.return_at is not None and (ov.left, ov.top) == paused_xy
                     ov.scene.reading = None
-                    ov._step_home(time.monotonic())
-                    assert not ov._away() and ov.flight is not None
-                    ov.flight = None
+                    ov._step_home(t_mid + 0.2)
+                    assert ov.flight is not None and ov.return_at is None
+                    ov._step_home(ov.flight[2] + ov.flight[3])
+                    assert not ov._away() and ov.flight is None
+                    # _step_home defers while _rail_glide is active, and _rail_size shifts an active flight in lockstep
+                    # with left/home_xy when a left-docked WoW panel toggles its exclusive zone.
+                    ov.rail_body = types.SimpleNamespace(add_css_class=lambda *_: None, remove_css_class=lambda *_: None,
+                                                         set_size_request=lambda *_: None)
+                    ov.rail_win = types.SimpleNamespace(set_default_size=lambda *_: None)
+                    ov.rail_width, ov.rail_side = 360, "left"
+                    ov._rail_layer, ov._rail_reserved_left = LayerShell.Layer.TOP, 360
+                    ov._carry_begin(None, 0.0, 0.0)
+                    ov._carry_update(None, 240.0, 80.0)
+                    ov._carry_end(None, 240.0, 80.0)
+                    back = ov.return_at
+                    ov._rail_glide = ((ov.left, ov.top), ov.home_xy, back, 0.28)
+                    ov._step_home(back + 0.1)
+                    assert ov.flight is None and ov.return_at == back, "flight started during _rail_glide"
+                    ov._rail_glide = None
+                    ov._step_home(back + 0.1)
+                    assert ov.flight is not None and ov.return_at is None
+                    f0 = ov.flight
+                    saved_ls_rail = LayerShell.set_layer, LayerShell.set_exclusive_zone
+                    try:
+                        LayerShell.set_layer = lambda *_: None
+                        LayerShell.set_exclusive_zone = lambda *_: None
+                        ov.game_focused = True
+                        ov._rail_size()
+                        assert ov.flight[0] == (f0[0][0] + 360, f0[0][1]) and ov.flight[1] == (f0[1][0] + 360, f0[1][1]), (f0, ov.flight)
+                        # A new turn arriving mid-glide must not restart self.flight or schedule a second return.
+                        shifted_flight = ov.flight
+                        t_mid = shifted_flight[2] + shifted_flight[3] * 0.4
+                        ov._step_home(t_mid)
+                        ov.return_at = t_mid
+                        ov._step_home(t_mid + 0.05)
+                        assert ov.flight == shifted_flight, (shifted_flight, ov.flight)
+                        ov.return_at = None
+                        ov._step_home(ov.flight[2] + ov.flight[3])
+                        assert (ov.left, ov.top) == ov.home_xy and not ov._away() and ov.flight is None, (ov.left, ov.top, ov.home_xy)
+                    finally:
+                        LayerShell.set_layer, LayerShell.set_exclusive_zone = saved_ls_rail
+                        ov._rail_reserved_left = 0
                     # A press on Rook in the game, held as the game loses focus to a window on the same monitor: the
                     # leave wait at rest, and the press mid-turn, hold it there until the release.
                     ov.area.get_width = lambda: ORB_W
@@ -19205,7 +19272,8 @@ def _check_placement():
                             assert ov._away() and back is not None
                             assert ov._leave_game() is False and (ov.left, ov.top) == aside and ov.return_at == back
                             ov._step_home(back)
-                            ov.flight = None
+                            ov._step_home(ov.flight[2] + ov.flight[3])
+                            assert not ov._away() and ov.flight is None
                     ov.wow = ov.game_focused = False
                     ov.flight = None
                     hypr_state["clients"] = []
