@@ -13142,6 +13142,7 @@ class Overlay(Gtk.Application):
             self._watch_theme()
         _no_layer_anim("Rook started")  # Before the window first maps, so the rule holds from its first frame.
         self._place("Rook started")
+        self._companion_connected = bool(self._pinned())
         if not self.demo:
             self._emit(dict(event="mode_session", session=self._instance,
                             companion_connected=self._companion_connected))
@@ -13542,7 +13543,6 @@ class Overlay(Gtk.Application):
             return
         monitor, left, top, lift, height, self.scene.rest_pad, game, self.bounds = placed
         pinned = self._pinned()
-        self._companion_connected = bool(pinned)
         in_game = in_game and not pinned  # The companion screen wins over the game window.
         if getattr(self, "rail_open", False) and not pinned:
             self._rail_size()
@@ -17723,7 +17723,9 @@ class Overlay(Gtk.Application):
             return True
         if not c.press or not c.moving:
             if getattr(c, "interrupted_glide", False) and self.home_xy:
-                self._move_window(*self.home_xy)
+                hx, hy = self.home_xy
+                self._move_window(hx + round(WIDTH / 2 - (self._dispatch_cx or WIDTH / 2)), hy)
+                self._place("the rail glide was interrupted")
             return True
         if c.origin == "panel" and not self.rail_open:
             if self.monitor.is_valid():
@@ -17782,7 +17784,9 @@ class Overlay(Gtk.Application):
         if c.interrupted:
             self._move_window(*c.interrupted[-2:])
         elif getattr(c, "interrupted_glide", False) and self.home_xy:
-            self._move_window(*self.home_xy)
+            hx, hy = self.home_xy
+            self._move_window(hx + round(WIDTH / 2 - (self._dispatch_cx or WIDTH / 2)), hy)
+            self._place("the rail glide was interrupted")
         self._carry_click(gesture, *c.click)
 
     def _carry_click(self, gesture, x, y):
