@@ -3926,6 +3926,7 @@ def update_command(argv):
     main branch, only on a checkout that tracks production, then leaves a detached wait for the restart grant, so
     Rook restarts once this turn has ended and reports the new version. A failure exits before any restart."""
     install = argv == ["--install"]
+    particle_flag = None
     if install:
         if why := update_check.developer():
             sys.exit(f"This is a developer checkout, since {why}, so Rook installs no update here. Update it with git.")
@@ -3941,8 +3942,18 @@ def update_command(argv):
             print("This checkout's origin is not Rook's public repository, so relay.py update fetches from that origin, "
                   "and the daily check is off here.")
         return
+    if not install:
+        rest = []
+        for arg in argv:
+            if arg in ("--build-particles", "--prebuilt-particles"):
+                if particle_flag and particle_flag != arg:
+                    sys.exit("Use only one of --build-particles or --prebuilt-particles.")
+                particle_flag = arg
+            else:
+                rest.append(arg)
+        argv = rest
     if len(argv) > 1 or argv[:1] and argv[0].startswith("-"):
-        sys.exit("Usage: relay.py update [--check | TAG | COMMIT]")
+        sys.exit("Usage: relay.py update [--check | [--build-particles | --prebuilt-particles] [TAG | COMMIT]]")
     if os.environ.get("ROOK_AGENT") and not install:
         sys.exit("Rook updates itself only with relay.py update --install, when its owner asks.")
     try:
@@ -3978,21 +3989,23 @@ def update_command(argv):
     old, new = git("rev-parse", "HEAD").stdout.strip(), git("rev-parse", "FETCH_HEAD^{commit}").stdout.strip()
     if not new:
         sys.exit("Rook could not find the commit it fetched.")
-    if new == old:
+    if new == old and not particle_flag:
         print(f"Rook is already at {new[:7]}.")
         return
     requirements = ("install/requirements-rook-windows.txt", "install/requirements-voice-windows.txt") if desk.IS_WINDOWS else (
         "install/requirements-rook.txt", "install/requirements-voice.txt", "install/requirements-rook-macos.txt",
         "install/requirements-voice-macos.txt")
-    changed = git("diff", "--name-only", old, new, "--", *requirements).stdout.split()
+    changed = git("diff", "--name-only", old, new, "--", *requirements).stdout.split() if new != old else []
     # On a Mac, new helper sources need a new Rook.app. The installer's own build step rebuilds and signs it with the
     # same identity, so the permission grants survive. It leaves a Rook.app it did not make as it is. An install made
     # with --service no has neither Rook.app nor its launchd agent in the manifest, and the update keeps that choice.
     service = any(isinstance(e, dict) and e.get("role") in ("mac_app", "launchd_plist") for e in entries)
-    helper = desk.IS_MAC and service and git("diff", "--name-only", old, new, "--", "macos/RookHelper").stdout.split()
-    particles = (not desk.IS_WINDOWS) and git(
-        "diff", "--name-only", old, new, "--", "scripts/particles", "scripts/package-particles.sh"
-    ).stdout.split()
+    helper = desk.IS_MAC and service and (
+        git("diff", "--name-only", old, new, "--", "macos/RookHelper").stdout.split() if new != old else [])
+    particles = (not desk.IS_WINDOWS) and (
+        bool(particle_flag)
+        or bool(git("diff", "--name-only", old, new, "--",
+                    "scripts/particles", "scripts/package-particles.sh", "themes/devs/manifest.json").stdout.split()))
     rebuild_app = bool(desk.IS_MAC and service and (helper or particles))
     note = settings.render(f"{OWNER_START} asked you to install the update, so Rook moved from {old[:7]} to {new[:7]}. "
                            f"Tell {OWNER} in one short sentence that the update is in, and name {new[:7]}.")
@@ -4057,23 +4070,56 @@ def update_command(argv):
         sys.exit(deploy.run(new, ROOT, deploy_steps(), always_restart=True))
     # A new requirement or native particle binary must be installed between the move and the restart, which the probe
     # cannot do. A rollback cannot undo it either, so this path moves, installs and restarts as before.
-    moved = git("checkout", "-q", "--detach", new)
-    if moved.returncode:
-        sys.exit(f"Rook could not move its checkout to {new[:7]}. ({moved.stderr.strip()})")
-    print(f"Moved Rook from {old[:7]} to {new[:7]}.", flush=True)
+    if new != old:
+        moved = git("checkout", "-q", "--detach", new)
+        if moved.returncode:
+            sys.exit(f"Rook could not move its checkout to {new[:7]}. ({moved.stderr.strip()})")
+        print(f"Moved Rook from {old[:7]} to {new[:7]}.", flush=True)
     if changed or helper or particles:
         labels = [name for flag, name in ((changed, "requirements"), (helper, "Mac helper"),
                                           (particles, "native particles")) if flag]
         what = "The " + (", ".join(labels[:-1]) + " and " + labels[-1] if len(labels) > 1 else labels[0])
         print(f"{what} changed, so the installer runs again." + (" It rebuilds Rook.app." if rebuild_app else ""),
               flush=True)
+        # Back up installed native particle artifacts + manifest so a failed build/fetch rolls back cleanly.
+        native_dir = desk.data_dir() / "rook/native"
+        manifest_file = desk.data_dir() / "rook/install-manifest.json"
+        backups = {}
+        for path in [manifest_file, *(native_dir.glob("librook_particles*") if native_dir.is_dir() else [])]:
+            if path.is_file() and not path.is_symlink():
+                try:
+                    backups[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+                except OSError:
+                    pass
         # No model downloads, and no unit changes beyond Rook.app: an update only brings Rook's own parts up to date.
-        done = subprocess.run(["bash", str(ROOT / "install/install.sh"), "--prefix", str(ROOT), "--voice-model", "no",
-                               "--recogniser", "no", "--service", "yes" if rebuild_app else "no"],
-                              stdin=subprocess.DEVNULL)
+        # Ensure ~/.cargo/bin is on PATH so persisted local-build updates work even under launchd's stripped PATH.
+        installer_env = dict(os.environ)
+        cargo_bin = str(Path.home() / ".cargo/bin")
+        cur_path = installer_env.get("PATH", "")
+        if cargo_bin not in cur_path.split(os.pathsep):
+            installer_env["PATH"] = f"{cur_path}{os.pathsep}{cargo_bin}" if cur_path else cargo_bin
+        cmd = ["bash", str(ROOT / "install/install.sh"), "--prefix", str(ROOT), "--voice-model", "no",
+               "--recogniser", "no", "--service", "yes" if rebuild_app else "no"]
+        if particle_flag:
+            cmd.append(particle_flag)
+        done = subprocess.run(cmd, env=installer_env, stdin=subprocess.DEVNULL)
         if done.returncode:
-            git("checkout", "-q", "--detach", old)
-            sys.exit(f"The installer failed, so Rook moved back to {old[:7]}. Fix the problem above and run this again.")
+            if new != old:
+                git("checkout", "-q", "--detach", old)
+            for path, (data, mode) in backups.items():
+                tmp = path.with_name(f".{path.name}.rollback.{os.getpid()}")
+                try:
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                    try:
+                        os.fchmod(fd, mode)
+                        os.write(fd, data)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp, path)
+                except OSError:
+                    tmp.unlink(missing_ok=True)
+            back_msg = f", so Rook moved back to {old[:7]}" if new != old else ", so Rook kept the previous native particles"
+            sys.exit(f"The installer failed{back_msg}. Fix the problem above and run this again.")
     if not install:
         restart_command(["--reason", f"an update to {new[:7]}"])
         return
