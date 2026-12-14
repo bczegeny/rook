@@ -16451,8 +16451,10 @@ class Overlay(Gtk.Application):
         if pending is not None:
             win, handler = pending
             self._quick_focus_handler = None
-            with contextlib.suppress(Exception):
+            try:
                 win.disconnect(handler)
+            except (TypeError, ValueError, RuntimeError):
+                pass
 
     def _quick_type(self, action):
         if action == "close" or action == "toggle" and self._quick:
