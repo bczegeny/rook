@@ -14,9 +14,9 @@ from pathlib import Path
 # How long a read waits for T3's lock. Short, so a read never holds up T3's own writes.
 BUSY_SECONDS = 0.1
 # T3's own "activity" run statuses: a thread with a run in one of these is in flight. Every other status has ended.
-LIVE_RUNS = ("preparing", "starting", "running", "waiting")
+LIVE_RUNS = ("queued", "preparing", "starting", "running", "waiting")
 # A child is in flight in these statuses. idle, completed, failed, cancelled and interrupted are not.
-LIVE_CHILDREN = ("pending", "running", "waiting")
+LIVE_CHILDREN = ("queued", "pending", "running", "waiting")
 # The send fan's DISPATCH_RAW_CAP in overlay.py: the longest text the overlay lays out. The check holds them equal.
 TEXT_CAP = 200
 # Generic titles T3 uses before its title generator names a thread; planets stay unnamed until a real title arrives.
@@ -119,7 +119,7 @@ def read(path=None):
                 "FROM orchestration_v2_projection_subagents s "
                 "JOIN orchestration_v2_projection_runs r ON r.run_id = s.run_id "
                 "JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id "
-                f"WHERE s.status IN ({kids}) AND {shown} AND (r.status IN ({runs}) OR EXISTS (SELECT 1 FROM "
+                f"WHERE {shown} AND ((s.status IN ({kids}) AND r.status IN ({runs})) OR EXISTS (SELECT 1 FROM "
                 "orchestration_v2_projection_runs c JOIN orchestration_v2_projection_threads ct USING (thread_id) "
                 f"WHERE c.thread_id = s.child_thread_id AND c.status IN ({runs}) AND ct.archived_at IS NULL "
                 "AND ct.deleted_at IS NULL)) "
@@ -228,6 +228,10 @@ def check():
         child("c7", "t-wait", ended, "running", title="Still delegated")
         thread("child:c7", "delegate thread", lineage={"relationshipToParent": "subagent"})
         run("child:c7", 1, "running")
+        # A reused delegated child whose subagent row went idle between turns still keeps its parent live while queued.
+        child("c10", "t-wait", ended, "idle", title="Queued follow-up delegate")
+        thread("child:c10", "queued delegate thread", lineage={"relationshipToParent": "subagent"})
+        run("child:c10", 1, "queued")
         child("c8", "t-wait", ended, "running", "provider_native", title="Stale native")
         child("c9", "t-wait", ended, "running", title="Archived delegate")
         thread("child:c9", "archived delegate thread", lineage={"relationshipToParent": "subagent"})
@@ -246,7 +250,7 @@ def check():
         assert got is not None, problem
         by = {f["thread"]: f for f in got}
         assert set(by) == {"t-main", "t-ask", "t-hostile", "t-wait"}, sorted(by)
-        assert [c["id"] for c in by["t-wait"]["children"]] == ["c7"] and by["t-wait"]["model"] == "claude-opus-5-5"
+        assert [c["id"] for c in by["t-wait"]["children"]] == ["c10", "c7"] and by["t-wait"]["model"] == "claude-opus-5-5"
         main_flight = by["t-main"]
         assert main_flight["title"] == "Build the feed" and main_flight["model"] == "claude-fable-5-2"
         assert [c["title"] for c in main_flight["children"]] == ["Design A", "Design B", "Fetch notes"]

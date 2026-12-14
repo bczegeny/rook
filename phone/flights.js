@@ -424,7 +424,7 @@ const RookFlights = (() => {
     function throwSends(now) {
       const f = fanAtLoop(now) && visible() ? fl.fan : null;
       for (const r of f ? f.rows : []) {
-        if (r.thrown || r.launch || !r.flight || (now > f.t0 + r.begin && !r.held)) continue;
+        if (r.thrown || r.launch || !r.flight) continue;
         const b = bodies.get(r.flight);
         if (!b || !b.last || b.finishAt !== null || (b.bangAt !== null && now < b.bangAt + BANG)) continue;
         r.familiar = r.thrown = true;

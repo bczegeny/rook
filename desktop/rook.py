@@ -11934,6 +11934,26 @@ class Companion:
         return work_told(text, await asyncio.to_thread(self.unheard_work, source[0] or watch.local_machine(), source[1]),
                          given)
 
+    def _active_flights(self):
+        """Flight ids currently live in the Orrery (working, asking, or freshly launched/woken)."""
+        live = {f.get("id") for f in (getattr(self, "flights_sent", None) or ())
+                if f.get("state") in ("working", "asking")}
+        live.update(getattr(self, "launched", None) or ())
+        return live
+
+    def _spawn_launched(self, flight, row):
+        """Place a newly launched or newly woken planet into flights now, while the Big Bang gather can give it birth."""
+        planet_name = "" if row.get("unnamed") else row["name"]
+        machine = flight.split("/", 1)[0]
+        self.launched = {**(getattr(self, "launched", None) or {}), flight: (time.monotonic(), {
+            "id": flight, "name": planet_name, "agent": row.get("agent"), "model": row.get("model"),
+            "machine": machine, "state": "working", "since": int(time.time()), "finished": None,
+            "doing": planet_name, "children": []})}
+        if wake := getattr(self, "flights_wake", None):  # Its planet now, while the burst can still give it birth.
+            wake.set()
+        if machine != watch.local_machine() and (rwake := getattr(self, "remote_flights_wake", None)):
+            rwake.set()
+
     def fan_send(self, key, tool, args):
         """Add a send to this turn's dispatch fan as its intent is recorded; flush_fan shows the fan. Only a live send
         of the owner's running turn, while the overlay shows that turn's forms, as it does the old send form. The name is a
@@ -11959,17 +11979,23 @@ class Companion:
             roster and roster.title(machine, thread)) or next(
             (entry.get("title") for entry in watched.values() if entry.get("thread") == thread and entry.get("title")),
             None) or (proj_name or model_id or "New thread" if auto_title else "A thread")
-        # Only a launch starts a thread, so only a launch gets the big bang, whether or not its thread is known.
+        fid = flight_id(machine, thread) if isinstance(thread, str) and thread and machine else None
+        # Spawning a new thread or waking a dormant/landed thread both get the Big Bang; steering an active one gets the comet.
+        waking = tool == "t3_thread_send" and bool(fid) and fid not in self._active_flights()
         row = {"id": key, "name": " ".join(str(name).split())[:200], "outcome": "pending",
-               "machine": machine, "launch": tool == "t3_thread_launch"}
+               "machine": machine, "launch": tool == "t3_thread_launch" or waking}
         if auto_title:
             row["unnamed"] = True
         if proj_name:
             row["project"] = proj_name[:60]
         if tool == "t3_thread_launch" and isinstance(args.get("modelSelection"), dict):  # Its planet's kind (fan_flight).
             row["agent"], row["model"] = args["modelSelection"].get("instanceId"), args["modelSelection"].get("model")
-        if isinstance(thread, str) and thread and row["machine"]:
-            row["flight"] = flight_id(row["machine"], thread)  # Its body, if one is born, comes out of this strand.
+        elif waking:
+            prior = next((f for f in (getattr(self, "flights_sent", None) or ()) if f.get("id") == fid), None)
+            if prior:
+                row["agent"], row["model"] = prior.get("agent"), prior.get("model")
+        if fid:
+            row["flight"] = fid  # Its body, if one is born, comes out of this strand.
         self.fan["rows"].append(row)
         self.fan["new"] = True
 
@@ -12102,10 +12128,12 @@ class Companion:
                     key[1] in known or now - self.roster.touched.get(key, 0) < fresh)]
                 flights = flight_list(flights, t3, rows, known, names[1], here, now)
                 for fid, (at, flight) in list((self.launched or {}).items()):
-                    # A launch's planet appears with the burst. Keep it until a read that began after launch
-                    # says whether it still runs.
-                    read = begun if flight["machine"] == here else self.roster.flights_begun.get(flight["machine"], -math.inf)
-                    if (flights.get(fid, {}).get("state") in ("working", "asking") or read > at
+                    # A launch or wake's planet appears with the burst. Keep it until a read that began after it says
+                    # whether it still runs (with a brief grace on local SQLite WAL lag so the wake read never drops it).
+                    local = flight["machine"] == here
+                    read = begun if local else self.roster.flights_begun.get(flight["machine"], -math.inf)
+                    expired = read > (at + 1.5 if local else at)
+                    if (flights.get(fid, {}).get("state") in ("working", "asking") or expired
                             or time.monotonic() - at > fresh):
                         del self.launched[fid]
                     else:
@@ -12114,8 +12142,10 @@ class Companion:
                 if shown != self.flights_sent and self.flights_view != "off" and overlay.returncode is None:
                     self.flights_out(overlay, {"flights": shown})
                     self.flights_sent = shown
+                local_pending = any(f["machine"] == here for _, f in (self.launched or {}).values())
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self.flights_wake.wait(), FLIGHT_SECONDS)
+                    await asyncio.wait_for(self.flights_wake.wait(),
+                                           min(FLIGHT_SECONDS, 0.25) if local_pending else FLIGHT_SECONDS)
             self.flights_wake.clear()
 
     def fan_flight(self, key, flight):
@@ -12124,16 +12154,7 @@ class Companion:
         row = next((row for row in (self.fan or {}).get("rows", ()) if row["id"] == key), None)
         if row and not row.get("flight"):
             row["flight"] = flight
-            planet_name = "" if row.get("unnamed") else row["name"]
-            machine = flight.split("/", 1)[0]
-            self.launched = {**(self.launched or {}), flight: (time.monotonic(), {
-                "id": flight, "name": planet_name, "agent": row.get("agent"), "model": row.get("model"),
-                "machine": machine, "state": "working", "since": int(time.time()), "finished": None,
-                "doing": planet_name, "children": []})}
-            if wake := getattr(self, "flights_wake", None):  # Its planet now, while the burst can still give it birth.
-                wake.set()
-            if machine != watch.local_machine() and (rwake := getattr(self, "remote_flights_wake", None)):
-                rwake.set()
+            self._spawn_launched(flight, row)
             if self.flights_surface() is not None:
                 self.show(None, send=[{"id": key, "outcome": row["outcome"], "flight": flight}])
 
@@ -12143,6 +12164,9 @@ class Companion:
         row = next((row for row in (self.fan or {}).get("rows", ()) if row["id"] == key), None)
         if row and row["outcome"] != outcome:
             row["outcome"] = outcome
+            if (outcome == "landed" and row.get("launch") and (fid := row.get("flight"))
+                    and fid not in self._active_flights()):
+                self._spawn_launched(fid, row)
             if self.flights_surface() is not None:
                 self.show(None, send=[{"id": key, "outcome": outcome}])
 

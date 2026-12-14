@@ -5187,7 +5187,7 @@ class FlightsState:
                 if body and body.bang_at is None and row.get("outcome") != "not-landed":
                     self.flock.bang(body.tid, now)
             if (row.get("thrown") or row.get("launch") or row["more"] or not row.get("flight")
-                    or now > ds.t0 + row["begin"] and not row.get("held")):
+                    or now > ds.t0 + row["begin"] and not row.get("held") and not ds.orrery):
                 continue  # Thrown already, a new planet's, folded, or its strand has left for its name. A held wake
                 # has no strand: its beam waits for its planet, however late it comes.
             b = self.flock.bodies.get(row["flight"])

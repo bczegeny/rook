@@ -3935,6 +3935,42 @@ def check_agent():
                                                                  "id": "fix-login", "title": "fix-login",
                                                                  "status": "working"}], {local_m}, {}, local_m, 1000.0)
                     assert herdr_chk["herdr:fix-login"]["name"] == "fix-login", herdr_chk
+                    # Waking a dormant or landed thread with t3_thread_send acts as a launch (Big Bang + immediate
+                    # planet stub + remote wake), while steering a working thread keeps launch=False (comet path).
+                    c.warming, c.latest_turn, c.pending_turns = False, 2, {2}
+                    c.remote_flights_wake = asyncio.Event()
+                    c.flights_sent = [
+                        {"id": f"{local_m}/t-live", "name": "Live work", "agent": "claudeAgent",
+                         "model": "claude-opus-5-5", "machine": local_m, "state": "working", "children": []},
+                        {"id": "host-b/t-idle", "name": "Idle remote", "agent": "codex",
+                         "model": "gpt-6.3-astra", "machine": "host-b", "state": "landed", "children": []},
+                    ]
+                    c.launched = None
+                    c.fan = None
+                    c.fan_send("k-steer", "t3_thread_send", {"threadId": "t-live"})
+                    steer_row = c.fan["rows"][-1]
+                    assert steer_row["launch"] is False and steer_row["flight"] == f"{local_m}/t-live", steer_row
+                    c.settle_fan("k-steer", "landed")
+                    assert not c.launched, c.launched
+                    old_machine_for = watch.machine_for
+                    watch.machine_for = lambda env: "host-b" if env == "env-b" else local_m
+                    try:
+                        c.fan_send("k-wake-fail", "t3_thread_send", {"threadId": "t-miss", "environmentId": "env-b"})
+                        assert c.fan["rows"][-1]["launch"] is True
+                        c.settle_fan("k-wake-fail", "failed")
+                        assert not c.launched, c.launched
+                        c.remote_flights_wake.clear()
+                        c.fan_send("k-wake", "t3_thread_send", {"threadId": "t-idle", "environmentId": "env-b"})
+                        wake_row = c.fan["rows"][-1]
+                        assert (wake_row["launch"], wake_row["flight"], wake_row.get("agent"), wake_row.get("model")) == (
+                            True, "host-b/t-idle", "codex", "gpt-6.3-astra"), wake_row
+                        c.settle_fan("k-wake", "landed")
+                        assert "host-b/t-idle" in (c.launched or {}) and c.remote_flights_wake.is_set(), (
+                            c.launched, c.remote_flights_wake.is_set())
+                    finally:
+                        watch.machine_for = old_machine_for
+                        c.launched = None
+                        c.fan = None
                     feed["now"] = [live]
                     del c.show
                     # The setting, on send_font's path: the overlay hears it, and off stops the reads.
