@@ -460,7 +460,10 @@ def tcc_name():
     exe = Path(sys.executable)
     if os.environ.get("ROOK_MAC_TIER") == "2" or exe.parent.name == "MacOS":
         return "Rook"
-    return exe.name or "python3.12"
+    try:
+        return exe.resolve().name or "python3.12"
+    except OSError:
+        return exe.name or "python3.12"
 
 
 MEDIA_KEYS = {"play": 16, "play-pause": 16, "next": 17, "previous": 18}

@@ -41,7 +41,7 @@ def bind_metal_library(dylib_path):
 
 def numbers(values, count):
     return (isinstance(values, list) and len(values) == count
-            and all(isinstance(n, (int, float)) and math.isfinite(n) for n in values))
+            and all(type(n) in (int, float) and math.isfinite(n) for n in values))
 
 
 def rounded(n):
@@ -73,6 +73,26 @@ def discrete_layout(layout):
     return state
 
 
+_CORETEXT = None
+
+
+def _coretext():
+    global _CORETEXT
+    if _CORETEXT is None:
+        ct = C.CDLL("/System/Library/Frameworks/CoreText.framework/CoreText")
+        double = C.c_double
+        for name, result, args in (
+            ("CTLineCreateWithAttributedString", P, [P]),
+            ("CTLineCreateTruncatedLine", P, [P, double, U, P]),
+            ("CTLineGetTypographicBounds", double, [P] + [C.POINTER(double)] * 3),
+            ("CTLineDraw", None, [P, P]), ("CFRelease", None, [P]),
+        ):
+            fn = getattr(ct, name)
+            fn.restype, fn.argtypes = result, args
+        _CORETEXT = ct
+    return _CORETEXT
+
+
 def label_bitmap(command):
     import AppKit as A
     import Quartz as Q
@@ -97,16 +117,8 @@ def label_bitmap(command):
              A.NSForegroundColorAttributeName: ink, A.NSKernAttributeName: 0.15}
 
     # The Quartz wheel exposes CGContext. Bind the four CoreText functions directly.
-    ct = C.CDLL("/System/Library/Frameworks/CoreText.framework/CoreText")
+    ct = _coretext()
     double = C.c_double
-    for name, result, args in (
-        ("CTLineCreateWithAttributedString", P, [P]),
-        ("CTLineCreateTruncatedLine", P, [P, double, U, P]),
-        ("CTLineGetTypographicBounds", double, [P] + [C.POINTER(double)] * 3),
-        ("CTLineDraw", None, [P, P]), ("CFRelease", None, [P]),
-    ):
-        fn = getattr(ct, name)
-        fn.restype, fn.argtypes = result, args
 
     def line_for(value):
         string = A.NSAttributedString.alloc().initWithString_attributes_(value, attrs)
@@ -279,7 +291,10 @@ class MetalDust:
             NS.NSRunLoop.mainRunLoop().addTimer_forMode_(self.clock, NS.NSRunLoopCommonModes)
 
     def screen_changed(self):
-        scale = self.view.window().backingScaleFactor()
+        window = self.view.window()
+        if not window:
+            return
+        scale = window.backingScaleFactor()
         if not 0 < scale <= 4:
             scale = self.scale
         if self.engine and scale != self.backing:

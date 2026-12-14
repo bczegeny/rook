@@ -2953,9 +2953,14 @@ if [ "$IS_MAC" -eq 1 ]; then
       --python "$ROOK_VENV/bin/python" --workspace "$HOME" >"$DL_TMP/launchd.plist"
     if install_unit_file "$MAC_PLIST" "$LAUNCHD_LABEL.plist" "launchd_plist" <"$DL_TMP/launchd.plist"; then
       INSTALL_SERVICE=1
+      manifest_save_modes ""
       if [ "$UNIT_WRITTEN" -eq 1 ] && launchctl print "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1; then
         run_cmd launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL"
-        run_cmd launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST"
+        if ! run_cmd launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST"; then
+          sleep 1
+          run_cmd launchctl bootstrap "gui/$(id -u)" "$MAC_PLIST" \
+            || say "  Note: launchd could not reload Rook now. Start it with: launchctl bootstrap gui/$(id -u) $MAC_PLIST"
+        fi
       fi
       say "  OK: launchd agent ready at $MAC_PLIST. It starts Rook at each login."
       # The daily restart, as rook-daily.timer on Linux, only while this installer owns Rook's own agent.

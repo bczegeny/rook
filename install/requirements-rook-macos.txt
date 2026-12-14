@@ -1,7 +1,7 @@
 # Pinned Python dependencies with SHA256 hashes for Rook and its AirType speech recogniser on macOS arm64 (Python 3.12).
 # Same versions as requirements-rook.txt, without the Linux-only evdev. pynput is left out: Rook never uses AirType's
 # paste or hotkey code. The Python Mac host uses the PyObjC wheels below.
-# Input: numpy==2.5.5 platformdirs==4.13.0 pyperclip==1.11.0 sherpa-onnx==1.13.8 sounddevice==0.5.6 soundfile==0.14.0
+# Input: numpy==2.5.5 platformdirs==4.13.0 pyperclip==1.11.0 sherpa-onnx==1.13.8 sounddevice==0.5.6 soundfile==0.14.0 pyobjc-framework-AVFoundation==13.1 pyobjc-framework-Cocoa==13.1 pyobjc-framework-CoreAudio==13.1 pyobjc-framework-CoreMedia==13.1 pyobjc-framework-Metal==13.1 pyobjc-framework-Quartz==13.1 pyobjc-framework-ScreenCaptureKit==13.1 pyobjc-framework-WebKit==13.1
 # Generated with: uv pip compile --no-header --no-annotate --generate-hashes --python-version 3.12 --python-platform aarch64-apple-darwin
 cffi==2.1.1 \
     --hash=sha256:046bfc24911b37851ee1b51aab8bffe713d89c68c6a057b09484ce9fd5f69b4e \

@@ -1178,11 +1178,7 @@ MAC_HOST = Path(__file__).resolve().with_name("mac_host.py")
 def mac_host_mode():
     if os.environ.get("ROOK_HELPER") or os.environ.get("ROOK_MAC_HELPER"):
         return "helper"
-    if (mode := os.environ.get("ROOK_MAC_HOST")) in ("python", "helper"):
-        return mode
-    if IS_MAC and not Path(helper_exe()).is_file() and MAC_HOST.is_file():
-        return "python"
-    return "helper"
+    return "python" if os.environ.get("ROOK_MAC_HOST") == "python" else "helper"
 
 
 def mac_install():
@@ -3226,7 +3222,7 @@ def _check_portability():
         assert uses_helper() and mac._helper_command("--smoke") == [sys.executable, str(MAC_HOST), "--smoke"]
         del os.environ["ROOK_MAC_HOST"]
         with patch.object(Path, "is_file", lambda path: path == MAC_HOST):
-            assert mac_host_mode() == "python"
+            assert mac_host_mode() == "helper"
         with patch.object(Path, "is_file", return_value=True):
             assert mac_host_mode() == "helper"
         os.environ["ROOK_MAC_HOST"] = "helper"
