@@ -104,7 +104,7 @@
   function park() {
     const active = peek?.on && !docked && !companion;
     if (!active && !peekLayout) return;
-    peekLayout = active ? RookPeek.layout(peek.cx, peek.cy, peek.area) : null;
+    peekLayout = active ? RookPeek.layout(peek.cx, peek.cy, peek.area, peekLayout?.orbit) : null;
     const body = document.body;
     body.classList.toggle("peek", !!peekLayout);
     if (peekLayout) {
@@ -235,7 +235,7 @@
     return { resting: mood === "resting" || mood === "quiet", thinking: demo === "live" && state.rook === "thinking",
              orrery: demo === "orrery", peek: peekLayout?.orbit,
              mode: docked ? "panel" : companion ? "companion" : peekLayout ? "peek" : "overlay",
-             drawable: (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media,
+             drawable: !docked && (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media,
              form, measure: measureName };
   }
 
@@ -1232,7 +1232,7 @@
 
   function sizeStage() {
     if (docked) {
-      const wide = diagram || flightRoom.below || planetBoxes.length || demo === "orrery";
+      const wide = diagram;
       form.style.setProperty("--dock-scale", String(wide ? Math.min(1, innerWidth / 680) : 1));
       return;
     }

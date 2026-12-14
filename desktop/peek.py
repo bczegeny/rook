@@ -1,8 +1,8 @@
 """Peek geometry in logical pixels. Areas use {x, y, w, h}. Offsets start at the parked loop.
 
 Keep phone/peek.js and peek_vectors.json in sync. Renderers apply seat() before drawing
-or hit testing. Labels stay upright inside the scaled lane and use 48 unscaled pixels
-for the gap, name and hover detail. A flipped crescent puts both rows above the seat.
+or hit testing. Labels stay upright inside the lane and use 48 unscaled pixels
+for the gap, name and hover detail.
 """
 import math
 
@@ -13,10 +13,8 @@ MIN_SCALE = 0.8
 # The opening wave reaches 3r, beyond the 2.4r birth burst.
 WAVE = 66
 LABEL = 48
-RING_Y = 130
-ARC_Y = 62
-SYSTEM_Y = 42
-HUNG = 2 * ARC_Y + WAVE + SYSTEM_Y
+
+
 # Spatial drag-to-switch constants (keep EDGE = 346 untouched for orbit geometry).
 DOCK = 128
 ARM = 64
@@ -67,53 +65,76 @@ def stop_side(rooms):
     return "left" if rooms["R"] < 161 else "right"
 
 
-def orbit_fit(cx, cy, fy, area):
-    # The loop anchors both orbits. Only the working form and stack follow fy.
+# The window opens toward the clear sides: the whole ring, half of it, or a quadrant.
+# A blocked side must clear by HOLD more before it opens again, so a drag along the
+# threshold does not flicker. Window ends sit on a grid of STEP radians.
+SIDES = dict(L=-math.pi / 2, R=math.pi / 2, U=math.pi, D=0.0)
+SPANS = (math.pi, math.pi / 2, math.pi / 4, math.pi / 2, math.pi / 2)
+STEP = math.tau / 128
+NEAR, HOLD = 16, 40
+
+
+def reach(th, s, fy):
+    """Loop-relative box of a planet seated at angle th, with its system, wave and name rows."""
+    r = 21.8 * s
+    x, y = seat(math.sin(th), math.cos(th), dict(scale=s, fy=fy))
+    return x - 3 * r, y - 3 * r, x + 3 * r, y + 1.92 * r + LABEL
+
+
+_BOXES = {}  # Keyed by scale and form offset. Parks use few of each.
+
+
+def ring(s, fy):
+    """The seat boxes round the whole ring, and how far they reach on each side."""
+    if (s, fy) not in _BOXES:
+        if len(_BOXES) > 1024:
+            _BOXES.clear()
+        boxes = [reach(k * STEP, s, fy) for k in range(128)]
+        _BOXES[s, fy] = boxes, dict(L=-min(b[0] for b in boxes), U=-min(b[1] for b in boxes),
+                                R=max(b[2] for b in boxes), D=max(b[3] for b in boxes))
+    return _BOXES[s, fy]
+
+
+def orbit_fit(cx, cy, fy, area, prev=None):
+    # Rook is the sun: the ring is one round ellipse centred on the loop, tall enough to clear the loop and the form.
     r = rooms(cx, cy, area)
-    near, up, down = min(r["L"], r["R"]), r["U"], r["D"]
-    t = _clamp(min((near - 88) / 168, (up - 32) / 140, (down - 32) / 164), 0, 1)
-    target = MIN_SCALE + (1 - MIN_SCALE) * t * t * (3 - 2 * t)
-    limit = min(target, (area["w"] - 2 * MARGIN) / (2 * EDGE))
-    # At the loop's padded corner, ((78 + 66s + |ox|) / 250s)^2 + ((40 + 66s) / 130)^2 < 1.
-    # Allow 40(1-s) of horizontal shift. The sum is convex and below one at both scale limits.
-    round_scale = min(limit, (near + 40) / 386, (up - RING_Y) / WAVE, (down - RING_Y - LABEL) / SYSTEM_Y)
-    # A displaced ellipse has radius 62s, with 66s above and 42s plus both label rows below.
-    hung_scale = min(limit, (max(up, down) - 40 - LABEL) / HUNG)
-    if max(round_scale, hung_scale) < MIN_SCALE - 1e-9:
-        return dict(open=False, regime="closed", ox=0, oy=0, scale=MIN_SCALE,
-                    crescent_ox=0, crescent_oy=0, crescent_flip=False, crescent_scale=MIN_SCALE)
-
-    def tuck(s):
-        return max(0, EDGE * s - r["L"]) - max(0, EDGE * s - r["R"])
-
-    s = max(MIN_SCALE, round_scale, hung_scale)
-    if round_scale >= hung_scale:
-        ox, oy = tuck(s), 0
-        regime = "shift" if ox else "center"
-    else:
-        ox = tuck(s)
-        if down + 1e-9 >= 40 + HUNG * s + LABEL or down >= up:
-            regime, oy = "below", 40 + (ARC_Y + WAVE) * s
-        else:
-            regime, oy = "above", -(40 + (ARC_Y + SYSTEM_Y) * s + LABEL)
-
-    # A centered arc clears the loop at both padded corners. A displaced arc clears it even at its tips.
-    drop = 40 + (WAVE - 20) * s if oy else 40
-    reach = drop + (20 + ARC_Y + SYSTEM_Y) * s + LABEL
-    flip = down + 1e-9 < reach and down < up
-    return dict(open=True, regime=regime, ox=ox, oy=oy, scale=s,
-                crescent_ox=ox, crescent_oy=-drop if flip else drop, crescent_flip=flip, crescent_scale=s)
+    held = set(prev["blocked"]) if prev and prev.get("open") else set()
+    for s in (1, 0.95, 0.9, 0.85, MIN_SCALE):
+        boxes, need = ring(s, fy)
+        ok = [-b[0] <= r["L"] and -b[1] <= r["U"] and b[2] <= r["R"] and b[3] <= r["D"] for b in boxes]
+        blocked = [k for k in "LRUD" if r[k] - need[k] < (HOLD if k in held else NEAR)]
+        clear = [k for k in "LRUD" if k not in blocked]
+        x = round(sum(math.sin(SIDES[k]) for k in clear))
+        y = round(sum(math.cos(SIDES[k]) for k in clear))
+        if not x and not y:  # Only the left and right are clear: open toward the wider one. Else face down or up.
+            x, y = ((1 if r["R"] >= r["L"] else -1), 0) if clear == ["L", "R"] else (0, 1 if r["D"] >= r["U"] else -1)
+        half = SPANS[len(blocked)] if len(blocked) != 2 or x * y else math.pi / 2
+        k0, n = round(math.atan2(x, y) / STEP) if blocked else 0, round(half / STEP)
+        # Keep the longest run of seats that fit. A short side such as the bottom edge trims one end.
+        lo = best = None
+        for k in range(k0 - n, k0 + n + 1):
+            lo = (k if lo is None else lo) if ok[k % 128] else None
+            if lo is not None and (best is None or k - lo > best[1] - best[0]):
+                best = lo, k
+        if best and best[1] - best[0] >= 8:
+            regime = "full" if n == 64 else "half" if half == math.pi / 2 else "quadrant"
+            return dict(open=True, regime=regime, scale=s, fy=fy, arc=(best[0] + best[1]) / 2 * STEP,
+                        span=(best[1] - best[0]) * STEP, left=-min(EDGE * s, r["L"]), right=min(EDGE * s, r["R"]),
+                        blocked=blocked)
+    return dict(open=False, regime="closed", scale=MIN_SCALE, fy=fy, arc=0.0, span=math.tau,
+                left=-EDGE * MIN_SCALE, right=EDGE * MIN_SCALE, blocked=[])
 
 
-def seat(sine, depth, fit, crescent=False):
-    """Map a unit circle point to the fitted ellipse. Every grain uses the same radii."""
-    if crescent:
-        s = fit["crescent_scale"]
-        sign = -1 if fit["crescent_flip"] else 1
-        y = fit["crescent_oy"] + 20 * s * sign + ARC_Y * s * sign * depth
-        return fit["crescent_ox"] + 272 * s * sine, y
-    s = fit["scale"]
-    return fit["ox"] + 250 * s * sine, fit["oy"] + (ARC_Y * s if fit["oy"] else RING_Y) * depth
+def ring_ry(s, fy):
+    """Half height of the Peek ring in px. Where a planet's reach leaves the loop's 78 px side, 8 px
+    to spare, the ellipse stands clear of the loop's 40 px top and of the form at fy by 8 px too."""
+    side = (78 + WAVE * s + 8) / (250 * s)
+    return (40 + WAVE * s + abs(fy) + 8) / math.sqrt(1 - side * side)
+
+
+def seat(sine, depth, fit):
+    """The planet, waves and trails share these radii at every roster size."""
+    return 250 * fit["scale"] * sine, ring_ry(fit["scale"], fit["fy"]) * depth
 
 
 def place_box(cx, cy, fy, area, width, height, gap=None, side=None):
@@ -141,10 +162,10 @@ def surface_box(layout):
     left, right = -88, 88
     top, bottom = min(-32, fy - 88), max(32, fy + 110)
     if fit["open"]:
-        # Reserve both ends of a live spring, including a switch from above to below.
-        reach = 40 + HUNG + LABEL
-        left, right = min(-EDGE, fit["ox"] - EDGE * fit["scale"]), max(EDGE, fit["ox"] + EDGE * fit["scale"])
-        top, bottom = -reach, reach
+        # Keep the whole ring's envelope, clipped below, so planets gliding between windows stay drawn.
+        need = ring(fit["scale"], fy)[1]
+        left, right = -EDGE * fit["scale"], EDGE * fit["scale"]
+        top, bottom = min(top, -need["U"]), max(bottom, need["D"])
     a = layout["area"]
     mx, my = min(MARGIN, a["w"] / 2), min(MARGIN, a["h"] / 2)
     x, y = max(a["x"] + mx, math.floor(cx + left)), max(a["y"] + my, math.floor(cy + top))
@@ -161,14 +182,14 @@ def from_spot(rx, ry, area):
     return park_clamp(area["x"] + rx * area["w"], area["y"] + ry * area["h"], area)
 
 
-def layout(cx, cy, area):
+def layout(cx, cy, area, prev=None):
     cx, cy = park_clamp(cx, cy, area)
     r = rooms(cx, cy, area)
     fy = form_dy(r)
     side = stack_side(cx, cy, fy, area)
     args = cx, cy, fy, area
     result = dict(area=area, cx=cx, cy=cy, rooms=r, fy=fy, stack_side=side, stop_side=stop_side(r),
-                  spot=to_spot(cx, cy, area), orbit=orbit_fit(*args),
+                  spot=to_spot(cx, cy, area), orbit=orbit_fit(*args, prev),
                   caption=place_box(*args, 600, 112), guide=place_box(*args, 528, 80),
                   quick=place_box(*args, 520, 48), quick_rest=place_box(cx, cy, 0, area, 520, 48, 48, side),
                   answer=place_box(*args, min(900, max(0, area["w"] - 32)), area["h"] * 0.7, 134),
@@ -286,7 +307,7 @@ def _check():
         assert box["x"] <= left + eps and right <= box["x"] + box["width"] + eps, (box, left, right)
         assert box["y"] <= top + eps and bottom <= box["y"] + box["height"] + eps, (box, top, bottom)
 
-    def verify(p):
+    def verify(p, steps=4):
         a, f, b = p["area"], p["orbit"], p["surface"]
         cx, cy, fy = p["cx"], p["cy"], p["fy"]
         seen.add(f["regime"])
@@ -301,56 +322,36 @@ def _check():
             inside(box, cx - 88, cy + fy - 88, cx + 88, cy + fy + 110)
         assert all(abs(x - y) < eps for x, y in zip((cx, cy), from_spot(*p["spot"], a)))
         if not f["open"]:
-            r = p["rooms"]
-            assert (a["w"] - 24 < 692 * MIN_SCALE or
-                    (max(r["U"], r["D"]) < 88 + 232 * MIN_SCALE and
-                     (min(r["L"], r["R"]) < 386 * MIN_SCALE - 40 or
-                      r["U"] < 130 + 66 * MIN_SCALE or r["D"] < 178 + 42 * MIN_SCALE))), p
+            assert min(a["w"], a["h"]) < 330, p
             return
-        # Interval bounds cover every angle, including the tips between sampled seats.
-        for crescent in (False, True):
-            prefix = "crescent_" if crescent else ""
-            s, ox, oy = (f[prefix + k] for k in ("scale", "ox", "oy"))
-            assert MIN_SCALE <= s <= 1, p
-            if crescent:
-                lo, hi = abs(oy) - 46 * s, abs(oy) + 124 * s + LABEL
-                if f["crescent_flip"]:
-                    lo, hi = -hi, -lo
-                if f["oy"]:
-                    assert lo >= 40 - eps or hi <= -40 + eps
-                else:
-                    corner = (78 + WAVE * s + abs(ox)) / (272 * s)
-                    assert abs(oy) + (20 + 62 * math.sqrt(1 - corner ** 2)) * s >= 40 + WAVE * s
-            elif oy:
-                lo, hi = oy - 128 * s, oy + 104 * s + LABEL
-                assert lo >= 40 - eps or hi <= -40 + eps
-            else:
-                assert ((78 + WAVE * s + abs(ox)) / (250 * s)) ** 2 + ((40 + WAVE * s) / 130) ** 2 < 1
-                lo, hi = -130 - 66 * s, 130 + 42 * s + LABEL
+        s, half = f["scale"], f["span"] / 2
+        assert MIN_SCALE <= s <= 1 and STEP * 4 <= half <= math.pi + eps, p
+        assert (f["regime"] == "full") == (not f["blocked"]) == (half == math.pi), p
+        inside(bounds, cx + f["left"], cy, cx + f["right"], cy)
+        # Sweep the window, ends included, with the worst radius at each seat. Nothing crosses
+        # the monitor edge or the loop, and the ring stays centred on the loop.
+        r = 21.8 * s
+        for i in range(-steps, steps + 1):
+            th = f["arc"] + half * i / steps
+            depth = math.cos(th)
+            x, y = seat(math.sin(th), depth, f)
+            assert abs(x) >= 78 + 3 * r - eps or min(abs(y), abs(y - fy)) >= 40 + 3 * r - eps, (p, x, y)
             for box in (bounds, b):
-                inside(box, cx + ox - 346 * s, cy + lo, cx + ox + 346 * s, cy + hi)
+                inside(box, cx + x - 3 * r, cy + y - 3 * r, cx + x + 3 * r, cy + y + 1.92 * r + LABEL)
+        # Each coordinate is monotone between quarter turns. Check all extrema, including the two ends.
+        lo, hi = f["arc"] - half, f["arc"] + half
+        for k in range(math.ceil(lo / STEP), math.floor(hi / STEP) + 1, 1):
+            if k % 32 == 0:
+                x0, y0, x1, y1 = reach(k * STEP, s, fy)
+                inside(b, cx + x0, cy + y0, cx + x1, cy + y1)
 
     for v in vectors:
         p = layout(*v["point"], v["area"])
         assert json.loads(json.dumps(p)) == v["expected"], v["point"]
-        verify(p)
+        verify(p, 360)
         f = p["orbit"]
-        if not f["open"]:
-            continue
-        for sample in v["seats"]:
-            assert list(seat(*sample["args"], f, sample["crescent"])) == sample["xy"]
-        # Sweep both complete arcs with the worst possible radius at each seat.
-        for crescent in (False, True):
-            s = f["crescent_scale" if crescent else "scale"]
-            r = 21.8 * s
-            for i in range(-360, 361):
-                angle = i * (1.5 if crescent else math.pi) / 360
-                x, y = seat(math.sin(angle), math.cos(angle), f, crescent)
-                assert abs(x) >= 78 + 3 * r - eps or abs(y) >= 40 + 3 * r - eps, (p, x, y)
-                x, y = x + p["cx"], y + p["cy"]
-                rows = 1.92 * r + 8 + 22 + 18
-                lo, hi = (-rows, 3 * r) if crescent and f["crescent_flip"] else (-3 * r, rows)
-                inside(p["surface"], x - 3 * r, y + lo, x + 3 * r, y + hi)
+        for sample in v["seats"] if f["open"] else ():
+            assert list(seat(*sample["args"], f)) == sample["xy"]
     count = 0
     for w, h in sorted({(v["area"]["w"], v["area"]["h"]) for v in vectors}):
         a = dict(x=0, y=0, w=w, h=h)
@@ -362,7 +363,26 @@ def _check():
             for x in (0, w / 2, w):
                 verify(layout(x, y, a))
                 count += 1
-    assert seen == {"center", "shift", "below", "above", "closed"}
+    assert seen == {"full", "half", "quadrant", "closed"}
+    # The Peek ring is one round ellipse: each step along it turns the same way, and no stretch runs flat.
+    n = 720
+    for s, fy in ((1, 0), (MIN_SCALE, 0), (MIN_SCALE, 56), (1, -78)):
+        pts = [seat(math.sin(t), math.cos(t), dict(scale=s, fy=fy))
+               for t in (math.tau * k / n for k in range(n))]
+        turns = []
+        for k in range(n):
+            (ax, ay), (bx, by), (qx, qy) = pts[k - 2], pts[k - 1], pts[k]
+            u, v, w, z = bx - ax, by - ay, qx - bx, qy - by
+            turns.append(math.atan2(u * z - v * w, u * w + v * z))
+        assert min(turns) > 0.2 * math.tau / n or max(turns) < -0.2 * math.tau / n, (s, fy, min(turns), max(turns))
+    # A drag re-fits live. Across a threshold the window holds until the side clears by HOLD, so it cannot flicker.
+    area, prev, flips = dict(x=0, y=0, w=1920, h=1080), None, []
+    for x in [*range(960, 1909), *range(1908, 959, -1)]:
+        f = layout(x, 540, area, prev)["orbit"]
+        if prev and f["regime"] != prev["regime"]:
+            flips.append(x)
+        prev = f
+    assert len(flips) == 2 and flips[0] - flips[1] >= 20, flips
     # Compact boxes stay docked beside Rook whenever their own height fits on the chosen side.
     docked = layout(640, 440, dict(x=0, y=0, w=1280, h=800))
     assert all(not docked[k]["centered"] for k in ("caption", "guide", "quick", "quick_rest")), docked

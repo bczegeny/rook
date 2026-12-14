@@ -108,14 +108,14 @@ fn transition(s: Seed, b: Body, particle: Particle) -> Particle {
 
 // Emit one of the 480 grains in the wave from the loop to the orbit.
 fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
-    let a = TAU*f32(j)/480.0;
+    let a = f32(j)/480.0;
     let p = orbit(a);
     let u = clamp(age/0.75, 0.0, 1.0);
     let spread = 1.0 - 0.94 * pow(1.0-u, 1.6);
     let band = f32(j%2u);
-    let velocity = (5.0+10.0*spread)*normalize(orbit(a+0.02).xy-p.xy);
+    let velocity = (5.0+10.0*spread)*normalize(orbit_tangent(p.xy - lane.center));
     var light = 1.4*(1.0-0.4*u)*smoothstep(0.0, 0.06, age)*(1.0-smoothstep(0.71, 0.87, age));
-    light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band);
+    light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band)*window_fade(a);
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
     let xy = mix(vec2f(0,icon.form_y),p.xy,mix(spread*(1.0-0.02*band),1.0,lane.peek));
     return Particle(vec4f(xy,light,0.45*p.z),
@@ -155,7 +155,7 @@ fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lo
         let turn = swirl(progress,tail);
         let r = 1.0-peel(turn.x,0.0);
         let fold_y = select(icon.rest_y,icon.form_y,icon.mode.y > 0.0);
-        let center = orbit_center() - vec2f(0,fold_y) + delta*cos(turn.y) + t*sin(turn.y);
+        let center = orbit_center() - vec2f(0,fold_y) + delta*cos(turn.y * rotation()) + t*sin(turn.y * rotation());
         p.a0 = vec4f(vec2f(0,fold_y)+r*center+width*offset,p.a0.z*light*(1.0-0.35*release*tail),p.a0.w);
         if p.a2.z<0.0 {p.a1.z*=width; p.a0.z*=1.0-smoothstep(0.0,0.32,k);}
         rows[i]=p;

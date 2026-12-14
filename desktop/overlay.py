@@ -910,14 +910,19 @@ def _placement(display, game=False, pin=None, panel=None):
             bounds)
 
 
-def _peek_frame(p):
-    """Reserve the two-line caption, guide, permission and Stop zones once, including a hung orbit."""
+def _peek_frame(p, whole=False):
+    """Reserve the two-line caption, guide, permission and Stop zones once, including a hung orbit. For a drag,
+    whole also reserves the tallest whole ring round Rook, so a live window never meets the canvas edge."""
     cx, mid = p["cx"], p["cy"] + p["fy"]
     p["stop"] = peek.place_box(cx - 123.5 if p["stop_side"] == "left" else cx + 123.5,
                                mid - 32, 0, p["area"], 75, 64, 0, "below")
     p["guide_after"] = peek.place_box(cx, p["cy"], p["fy"], p["area"], 528, 80,
                                       230 if p["stack_side"] == "below" else 208)
     boxes = [p[k] for k in ("surface", "caption", "guide", "guide_after", "permission", "stop")]
+    if whole:
+        need = peek.ring(1, peek.form_dy(dict(U=88, D=32)))[1]  # The form's furthest move makes the tallest ring.
+        boxes.append(dict(x=cx - need["L"], y=p["cy"] - need["U"], width=need["L"] + need["R"],
+                          height=need["U"] + need["D"]))
     x = math.floor(min(b["x"] for b in boxes))
     y = math.floor(min(b["y"] for b in boxes))
     return (x, y, math.ceil(max(b["x"] + b["width"] for b in boxes)) - x,
@@ -5204,12 +5209,9 @@ class FlightsState:
     the planet to the loop, and a shimmer runs both ways round the loop from where it lands (Scene._shimmer); on any
     other form the shimmer runs through that form's grains. A send (way "out") draws nothing new.
 
-    Views: hover opens the full view (the OVERLAY stage, with names) while the pointer is on the resting loop, or the
-    answer panel is open at rest on the desktop, and closes it VIEW_HOVER_GRACE s after both end; always keeps the
-    model's relaxed ALWAYS stage out, and a hover folds it into the loop and opens the full view from there; the
-    companion stage shows its COMPANION stage always, with the landed lines. The Panel keeps its orrery open. Elsewhere flights show only while the loop rests (or
-    a send fan gives one its birth), and ease out and in around everything else. Hidden, they cost nothing per frame:
-    events still apply, at once and unseen. No GTK: the overlay, the captures and the checks drive it the same way."""
+    Hover shows names while the pointer rests on the loop or the desktop answer panel stays open.
+    Names fade after VIEW_HOVER_GRACE seconds. The always view keeps the planets visible between hovers.
+    The companion includes landed lines. The Panel shows tasks in its list and keeps the header clear."""
 
     def __init__(self, view="hover", staged=False, rail_half=None):
         self.view = view
@@ -5261,9 +5263,7 @@ class FlightsState:
             self.y_anchor += self.y_vel * h
 
     def _stage(self, hovered, away=False):
-        """The stage to show: the companion's; on the main overlay the orrery round a send's presence away from the top
-        (away), else the crescent while hovered or sending, or the always view's ring seats. Docked in the Panel: its
-        own orrery, at rest, hovered and sending alike, fitted to the rail."""
+        """Select the stage for the roster. A docked roster stays hidden around the Panel header."""
         if self.staged:
             return familiars.COMPANION
         if self.rail_half:
@@ -5549,16 +5549,25 @@ class FlightsState:
         away = fan and self._away(scene)  # whole where it has the room.
         want = self._stage(hovered or fan, away)
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
-        docked = self.rail_half is not None and scene.game_origin is None  # The Panel shows its orrery always.
-        out = (staged or hovered or fan or docked or (self.view == "always" and scene.game_origin is None)
+        docked = self.rail_half is not None and scene.game_origin is None and not staged
+        if docked:
+            self.native_open = self.native_away = False
+            self.native_hit = None
+            self.out_p = self.give_p = self.out = self.give = self.flock.open_k = 0.0
+            self.boxes, self.spots = [], []
+            self.clear_hover()
+            self.flock.closing = False
+            self.flock.expire_events(now)
+            return
+        out = (staged or hovered or fan or (self.view == "always" and scene.game_origin is None)
                ) and (scene.engine is not None or want is self.flock.stage)
         # Peek can also paint the fitted flight rows in Cairo.
         resting = scene.home and (scene.engine is not None or scene.form == "loop") and not scene.dispatch_active(now)
-        # On the companion stage and in the Panel the orbit stays through Rook's turn as it is: only the centre changes,
+        # On the companion stage the orbit stays through Rook's turn as it is: only the centre changes,
         # so the planets never blink with a state, but gives way to a diagram or a card's frame. Elsewhere flights give
         # way to every form but the resting loop and a send fan.
         give = scene._flights_can_draw() and (
-            ((self.staged or docked) and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
+            (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
             or scene._infold())  # The orrery spirals in after its send, not faded in place.
         if self.orbit_fit and not self.orbit_fit["open"]:
             out = give = False
@@ -6871,7 +6880,7 @@ class Scene:
         dt = min(0.1, max(0.0, now - self.last))
         self.last = now
         self.home = self.is_home(now, held)
-        if self.orbit_fit and engine and engine.layout and not engine.supports("orbit_fit_v2"):
+        if self.orbit_fit and engine and engine.layout and not engine.supports("orbit_fit2"):
             engine = None  # An older library can still draw the Python model's fitted rows.
         self.engine = engine if engine and self.native_points() else None
         if self.flights is not None:
@@ -8684,6 +8693,9 @@ class CompanionStage:
         scene.push = (-COMPANION_TRAIL * a * (COMPANION_LEFT - 0.5) * self.w / self.zoom, 0.0) if a and not helix \
             else (0.0, 0.0)
         goal_zoom = self.fan_zoom(scene) if sending else COMPANION_SCALE
+        if scene.flights and scene.flights.flock and scene.flights.flock.bodies:
+            # Both label rows fit below the front planet at the stage horizon.
+            goal_zoom = min(goal_zoom, (self.h - self.horizon()) / (peek.ring_ry(1, 0) + 90))
         self.zoom = goal_zoom if abs(goal_zoom - self.zoom) < 1e-3 else self.zoom + (goal_zoom - self.zoom) * _glide(
             dt, 0.2)
         self.fan(scene, now)
@@ -11838,7 +11850,7 @@ class _DustGL:
 class _ParticleEngine:
     """One GTK thread owns the v2 handle and its two reusable output buffers."""
 
-    OPTIONAL = {"orbit_fit": "orbit_fit_v2", "carry": "carry", "origin": "origin", "shimmer": "shimmer"}
+    OPTIONAL = {"orbit_fit2": "orbit_fit2", "carry": "carry", "origin": "origin", "shimmer": "shimmer"}
 
     def __init__(self, lib):
         self.lib = lib
@@ -11919,8 +11931,8 @@ class _ParticleEngine:
         elif cmd == "hover":
             index = args.get("index")
             self.snapshot["orrery"]["hovered_thread_id"] = self.ids[index] if index is not None else args.get("thread_id")
-        elif cmd in ("orbit_fit", "carry"):
-            self.snapshot[cmd] = args
+        elif cmd in ("orbit_fit2", "carry"):
+            self.snapshot["orbit_fit" if cmd == "orbit_fit2" else cmd] = args
         else:
             self.snapshot[cmd] = args["value"]
         self.dirty = True
@@ -12009,6 +12021,7 @@ class _ParticleEngine:
         v3 = self.supports("scene_snapshot_v3")
         fl = scene.flights
         flock = fl.flock if fl else None
+        panel = scene.rail_half is not None and scene.game_origin is None and not scene.flights_staged
         ids = flock.order[:16] if flock else []
         key = (v3, flock, fl.known if fl else None, ids, flock.stage if flock else None, _flight_font())
         if key != self.roster_key:
@@ -12032,8 +12045,8 @@ class _ParticleEngine:
                     planets[-1]["status"] = fl.known.get(tid, {}).get("state", "landed")
             self.change("roster", planets=planets)
             self.roster_key, self.ids = key, ids
-        opened = bool(fl and fl.native_open and (not scene.orbit_fit or self.supports("orbit_fit_v2")))
-        crescent = bool(fl and fl.flock and fl.flock.stage.base is familiars.CRESCENT)
+        opened = bool(not panel and fl and fl.native_open and (not scene.orbit_fit or self.supports("orbit_fit2")))
+        crescent = bool(fl and fl.flock and fl.flock.stage.arc)
         self.change("orrery", open=opened, crescent=crescent)
         self.change("colors", value="family" if familiars.PLANET_HUES else "gold")
         hover = flock.hovered if opened and (v3 or self.layout.get("open") == 1) else None
@@ -12042,7 +12055,7 @@ class _ParticleEngine:
         else:
             self.change("hover", index=ids.index(hover) if hover in ids else None)
         due = set()
-        if flock:
+        if flock and not panel:
             for tid in ids:
                 b = flock.bodies[tid]
                 if b.finish_at is not None and scene.last >= b.finish_at:
@@ -12070,7 +12083,7 @@ class _ParticleEngine:
         """Keep the crop on whole device pixels. The springs stay in working-centre coordinates."""
         cx, cy = centre
         orbit = scene.flights and scene.flights.visible()
-        if self.wide or orbit and scene.orbit_fit:
+        if self.wide or orbit and (scene.orbit_fit or scene.flights_staged):
             return 0, 0, width, height
         if orbit:
             w, h, y = 768, 360, cy + scene.flights_y_offset()
@@ -12108,8 +12121,8 @@ class _ParticleEngine:
         form_y = scene.dispatch_y_offset() if scene.dispatch else 0.0
         self.change("form_y", value=form_y)
         self.change("orbit_y", value=scene.flights_y_offset())
-        if scene.orbit_fit or "orbit_fit" in self.sent:
-            self.change("orbit_fit", **(scene.orbit_fit or {}))
+        if scene.orbit_fit or "orbit_fit2" in self.sent:
+            self.change("orbit_fit2", **(scene.orbit_fit or {}))
         viewport = "wide" if width >= WIDTH * scale else "compact"
         self.change("viewport", value="auto" if scene.flights_staged else viewport)
         self.flights(scene)
@@ -12872,6 +12885,7 @@ class Overlay(Gtk.Application):
     _delivery_loading = False
     _media_preview = False
     _peek = _peek_target = _peek_preview = None
+    _peek_whole = False
     _quick = _quick_game = False
     _quick_key = None
     _quick_request = None
@@ -13220,12 +13234,13 @@ class Overlay(Gtk.Application):
         monitor, area, _, _ = outputs[name]
         point = peek.from_spot(rx, ry, area)
         if (self._peek and monitor == self.monitor and self._peek["area"] == area
-                and point == (self._peek["cx"], self._peek["cy"]) and self.home_xy == (self.left, self.top)):
+                and point == (self._peek["cx"], self._peek["cy"]) and self.home_xy == (self.left, self.top)
+                and not self._peek_whole):  # A drag's grown window always goes back to the parked frame.
             return
         self._park(monitor, peek.layout(*point, area))
         self._peek_applied(name, rx, ry)
 
-    def _park(self, monitor, p):
+    def _park(self, monitor, p, whole=False):
         self._use_stage(None)
         self._cancel_game_leave()
         if self.in_game:
@@ -13234,11 +13249,12 @@ class Overlay(Gtk.Application):
         self.scene.game_origin = None
         self._peek = p
         self.scene.orbit_fit = p["orbit"]
-        if self.scene.flights is not None:
+        if self.scene.flights is not None and not whole:  # A drag keeps a hovered Orrery open as it follows Rook.
             self.scene.flights.clear_hover()
         self.bounds = (0, 0, p["area"]["w"], p["area"]["h"])
         self.scene.monitor_width = self.bounds[2]
-        self.left, self.top, w, h = _peek_frame(p)
+        self.left, self.top, w, h = _peek_frame(p, whole)
+        self._peek_whole = whole
         self.home_xy = self.left, self.top
         self._centred, self._widen_to = False, None
         self._win_width, self._dispatch_cx = w, p["cx"] - self.left
@@ -13350,6 +13366,7 @@ class Overlay(Gtk.Application):
         view.set_margin_top(round(y - hy))
 
     def _leave_peek(self):
+        self._peek_whole = False
         self._peek = self.scene.orbit_fit = None
         if self._peek_target:
             self._peek_applied(*self._peek_target)
@@ -17147,7 +17164,8 @@ class Overlay(Gtk.Application):
                 if not (x <= point["x"] < x + geo.width and y <= point["y"] < y + geo.height):
                     continue
                 gx, gy = self._peek_grab
-                self._peek_drop = monitor, peek.layout(point["x"] - gx - ox, point["y"] - gy - oy, area)
+                prev = self._peek_drop[1]["orbit"] if self._peek_drop[0] == monitor else None  # The window's hold.
+                self._peek_drop = monitor, peek.layout(point["x"] - gx - ox, point["y"] - gy - oy, area, prev)
                 break
         monitor, p = self._peek_drop
         if release:
@@ -17162,16 +17180,23 @@ class Overlay(Gtk.Application):
             self._peek_gen += 1
             self._emit(dict(event="peek_parked", revision=self._peek_revision, session=self._instance,
                             gen=self._peek_gen, monitor=name, monitor_name=monitor.get_description() or name, rx=rx, ry=ry))
+        elif not self._peek_grab:
+            return  # No pointer at the drag's start: nothing moves until the release places Rook.
         elif monitor != self.monitor:
             self._preview_park(monitor, p)
         else:
             self._preview_park()
+            if not self._peek_whole:  # Room for the whole ring before the window moves; Rook stays put on screen.
+                self._park(self.monitor, self._peek, True)
+            self.scene.orbit_fit = p["orbit"]  # The window follows Rook live; planets glide to their new seats.
             self._move_window(round(p["cx"] - self._dispatch_cx), round(p["cy"] - self.scene.rest_pad))
 
     def _carry_cancel(self, *_):
         self._snap_preview(None)
         if self._peek:
             self._preview_park()
+            if self._peek_whole or (self.carry and self.carry[3]):
+                self._park(self.monitor, self._peek)  # A drag may have grown and moved the window: it goes back too.
             if self.carry and self.carry[3]:
                 self._move_window(*self.home_xy)
             self.carry = self.return_at = None
@@ -20348,9 +20373,9 @@ def _check_rail_docking():
                 assert opacity[0] == 1.0 and ov.rail_win.shown[0] and on_monitor == [ov.monitor]
                 assert CAPTION_COLUMN == 324 and card_end[0] == 12 + 2 * round(CARD_W / 2 - 180 + 12)
                 assert real.flights._stage(True).rx <= 152.0 and real.flights._stage(False, True).rx <= 152.0
-                # ALWAYS.fitted solves cleanly for n=1..20 across every rail width (280..480) without ValueError.
+                # OVERLAY.fitted solves cleanly for n=1..20 across every rail width (280..480) without ValueError.
                 for rw in (280, 360, 480):
-                    st = familiars.ALWAYS.fitted(rw / 2.0)
+                    st = familiars.OVERLAY.fitted(rw / 2.0)
                     for count in (1, 4, 12, 20):
                         st.use(st.room_for(count))
                         assert st.seat(count - 1) is not None
@@ -20593,11 +20618,7 @@ def _check_rail_lists(ov, gtk, Fake):
 
 
 def _check_rail_orrery():
-    """The Panel's orrery, offscreen: docked, the flights open on their own (with the hover view set) on the PANEL
-    stage, a live 3D orbit with names fitted to the rail, and every grain and name stays inside the rail and the hero
-    for 1 to 16 threads at 280, 360 and 480 px. It stays out through listening, thinking, speaking, a send and a new
-    thread's birth, gives way to a diagram, the answer panel and the viewer, and once the Panel closes the desktop's
-    hover view is back."""
+    """Docking keeps the task roster and moons without opening an orbit around the header."""
     def flights(n, extra=()):
         return [{"id": f"oak/t{k}", "name": f"Thread {k} with a longer name", "agent": "codex", "model": "gpt-5",
                  "state": "asking" if k == 2 else "working", "since": 0,
@@ -20606,7 +20627,6 @@ def _check_rail_orrery():
     def run(sc, t, seconds, half, msgs=()):
         """Steps the scene, and returns how many frames drew grains, all of them inside the rail and the hero."""
         lit, script = 0, sorted(msgs, key=lambda m: m[0])
-        top, foot = -(RAIL_LIFT + ORB // 2), familiars.PANEL.box[2]
         for k in range(int(seconds * 30)):
             now = t + k / 30
             while script and script[0][0] <= now:
@@ -20619,13 +20639,7 @@ def _check_rail_orrery():
             lit += bool(grains)
             if half is None:  # On the desktop: no rail to keep inside.
                 continue
-            for x, y in grains:
-                assert -half <= x <= half and top <= y <= foot, (half, len(fl.known), sc.state, round(x), round(y))
-            spots = [s for s in fl.spots if s[3] > 0.01] if fl.out > 0.99 else []
-            named[0] += any(s[7] == "name" for s in spots)
-            for spot in spots:
-                x0, y0, x1, y1 = fl.box(spot)
-                assert -half <= x0 and x1 <= half and top <= y0 and y1 <= foot, (half, spot[0], x0, x1, y0, y1)
+            assert not rows and not fl.spots and not fl.boxes and not fl.native_open
         return lit, t + seconds
 
     for rw in (280, 360, 480):
@@ -20646,7 +20660,7 @@ def _check_rail_orrery():
                 reach = math.hypot(math.cos(roll), familiars.MOON_ASPECT * math.sin(roll))
                 assert math.hypot(dx, dy) > r * (max(familiars.MOON_ORBIT) * reach + 0.32) + 5, (rw, angle)
         for n in (1, 4, 12, 16):
-            sc, named = Scene(0.0), [0]
+            sc = Scene(0.0)
             sc.lift, sc.rest_pad = RAIL_LIFT, RAIL_LIFT + ORB // 2  # Docked (see Overlay._rail_spot).
             late = n == 4  # Flights already in flight when the Panel opens.
             if not late:
@@ -20658,29 +20672,25 @@ def _check_rail_orrery():
                 assert not fl.visible() and fl.flock.stage is familiars.CRESCENT  # The desktop's hover view: shut.
                 sc.rail_half = fl.rail_half = half  # As Overlay._rail_sync_layout does.
             lit, t = run(sc, 1.0, 3.0, half)
-            st = fl.flock.stage
-            assert fl.view == "hover" and fl.out == 1.0 and fl.give == 1.0 and lit, (rw, n, fl.out, fl.give)
-            assert st is familiars.PANEL.fitted(half) and st.base is familiars.ORRERY and not st.stands and st.names
-            assert st.box[0] <= half and st.rx <= half - 28 and st.dim == 1.0, (rw, n, st.box, st.rx)
+            assert fl.view == "hover" and not fl.out and not fl.give and not lit
+            assert len(fl.flock.bodies) == n
+            assert all(len(fl.flock.bodies[f"oak/t{k}"].young) == 2 * (k % 3 == 0) for k in range(n))
             for state in ("listening", "thinking", "speaking", "ready"):  # Through the turn as it is.
                 sc.handle({"state": state}, t)
                 lit, t = run(sc, t, 1.0, half)
-                assert fl.give == 1.0 and fl.out == 1.0 and lit, (state, fl.give, fl.out)
-            assert named[0], (rw, n, "no name showed")  # One behind the loop shows its name only when pointed at.
+                assert not fl.give and not fl.out and not lit, (state, fl.give, fl.out)
             if n == 4 and rw == 360:
-                # A send round the docked loop, and a new thread born from it: the orbit stays out, its new planet
-                # takes a seat in the rail, and a report's pulse flies in.
                 _, t = run(sc, t, 2.0, half, [
                     (t, {"state": "thinking", "activity": "t3_thread_launch"}),
                     (t + 0.2, {"send": [{"id": "s1", "name": "New work", "launch": True}]}),
                     (t + 0.6, {"send": [{"id": "s1", "outcome": "landed"}],
                                "flights": flights(n, [{"id": "oak/new", "name": "New work", "agent": "claude",
                                                        "state": "working", "since": 0, "children": []}])})])
-                assert "oak/new" in fl.flock.bodies and fl.give == 1.0 and not sc.flights_faulted
+                assert "oak/new" in fl.flock.bodies and not fl.give and not sc.flights_faulted
                 sc.handle({"flight_pulse": {"id": "oak/t0", "way": "in"}}, t)
-                assert fl.flock.beams
+                assert not fl.visible() and not fl.boxes
                 _, t = run(sc, t, 2.0, half, [(t, {"state": "ready", "send": []})])
-                assert fl.flock.bodies["oak/new"].last is not None and fl.out == 1.0
+                assert "oak/new" in fl.known and not fl.visible()
         # It gives way to a diagram or a card's frame, the answer panel and the viewer.
         for attr, value in (("form", "render"), ("flights_panel", True), ("view", object())):
             saved = getattr(sc, attr)
@@ -20689,13 +20699,13 @@ def _check_rail_orrery():
                 for k in range(90):
                     fl.step(sc, t + k / 30, False)
                 t += 3.0
-                assert fl.give == want, (attr, fl.give)
+                assert not fl.give and not fl.visible(), (attr, fl.give)
         # The Panel closes: the desktop's hover view folds the orrery away and is back on its crescent.
         sc.rail_half = fl.rail_half = None
         sc.lift, sc.rest_pad = 196, REST_PAD
         run(sc, t, 2.0, None)
         assert not fl.visible() and fl.flock.stage is familiars.CRESCENT and fl.y_anchor is not None
-    print("panel orrery (always out, fitted at 280/360/480 px for 1-16 threads, through the turn, sends, births): ok")
+    print("Panel keeps the task roster without a header orbit at 280/360/480 px: ok")
 
 
 def _check_rail_window():
@@ -21402,7 +21412,7 @@ def _check_particle_snapshots():
                     snapshot = engine.snapshot
                 assert snapshot["voice"] == {"state": "quiet"} and snapshot["theme"] == "light"
                 assert [p["id"] for p in snapshot["threads"]] == ["a"]
-                assert snapshot["orrery"]["want_open"] and snapshot["rest_y"] == scene.rest_y_offset()
+                assert not snapshot["orrery"]["want_open"] and snapshot["rest_y"] == scene.rest_y_offset()
                 assert snapshot["orbit_y"] == -64 and snapshot["loop_scale"] == familiars.panel_loop_scale(102)
                 lib.rook_engine_command.reset_mock()
                 scene.last += 1 / 60
@@ -22087,7 +22097,7 @@ def _check_render():
         sa.step(t)
         if k >= 60 and sa.dispatch_active(t):
             assert sa.form in devs_pack.SEND_FORMS, (t, sa.form, "the answer cut the fan")
-    # With the typing box open, both targets stay on the orbit in the overlay and the pinned Panel.
+    # The overlay throws both comets. The pinned Panel keeps the header clear while typing.
     for half in (None, 180.0):
         sa = Scene(0.0)
         sa.rail_half, sa.spring_gl, sa.flights_panel = half, True, True
@@ -22099,7 +22109,10 @@ def _check_render():
             sa.flights.step(sa, t, False)
             sa.flights.gl_rows(t, sa.flights_y_offset())
         assert sa.dispatch.orrery and not sa.dispatch.eval_gl_rows(1.2), half
-        assert all(row.get("thrown") for row in sa.dispatch.rows), half
+        if half is None:
+            assert all(row.get("thrown") for row in sa.dispatch.rows)
+        else:
+            assert not sa.flights.visible() and not sa.flights.boxes and not sa.flights.flock.throws
     sa = Scene(0.0)
     sa.handle({"state": "thinking", "activity": "t3_thread_read"}, 0.0)
     sa.step(0.5)

@@ -931,6 +931,11 @@ body.peek #answer-panel.quick-mode {
   #diagram-labels > .lit { color: oklch(43% 0.11 60); }
 }
 
+body.companion #dust {
+  inset-block-start: -120px;
+  block-size: 600px;
+}
+
 body.companion #presence-form {
   transform: translate(-25vw, calc(50vh - 110px)) scale(var(--stage-scale, 1));
 }

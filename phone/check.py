@@ -913,6 +913,8 @@ def check_presence(phone, scratch):
           dockPanel(2, true, "orrery"); overlay({state:"listening"});
         """)
         assert phone.js("panel().keys && !panel().open && rookPresenceHost.info().flights.bodies === 4")
+        assert phone.js("""!rookPresenceHost.info().flights.out && !document.querySelector('.planet-hit:not([hidden])') &&
+            !commands.findLast(c => c.cmd === "orrery")?.open""")
         phone.wait("el('panel-pending').textContent === '2 waiting'")
         assert phone.js("""editor === document.activeElement && editor.value === "Keep this draft" &&
             editor.selectionStart === 2 && editor.selectionEnd === 7 && !el("answer-pasted").hidden &&
@@ -951,10 +953,10 @@ def check_presence(phone, scratch):
           park(100,44); layout();
           RookPresence._onMetalLayout({capabilities:["orbit_fit"], form:"loop", open:0, planets:[]});
         """)
-        assert phone.js("""host.info().metalV2 && !commands.some(c => ["origin","orbit_fit"].includes(c.cmd) ||
+        assert phone.js("""host.info().metalV2 && !commands.some(c => ["origin","orbit_fit","orbit_fit2"].includes(c.cmd) ||
             c.cmd === "orrery" && c.open)""")
         phone.js("""
-          const capable = () => RookPresence._onMetalLayout({capabilities:["orbit_fit","orbit_fit_v2","origin"], form:"loop", open:1,
+          const capable = () => RookPresence._onMetalLayout({capabilities:["orbit_fit","orbit_fit_v2","orbit_fit2","origin"], form:"loop", open:1,
             closing:false, offset_y:host.info().peek.fy, planets:[{id:"f",index:0,x:130,y:141,radius:12}]});
           capable();
         """)
@@ -980,11 +982,11 @@ def check_presence(phone, scratch):
                 assert phone.js("""(() => {
                   const p = host.info().peek, s = p.surface, d = rect('dust');
                   const origin = commands.findLast(c => c.cmd === "origin");
-                  const fit = commands.findLast(c => c.cmd === "orbit_fit");
+                  const fit = commands.findLast(c => c.cmd === "orbit_fit2");
                   return d.width === s.width && d.height === s.height && d.width < 740 && d.height < 600 &&
                     d.left + origin.x === p.cx-area.x && d.top + origin.y === p.cy-area.y &&
                     panel().surface.every((v,i) => v === [d.left,d.top,d.width,d.height,origin.x,origin.y][i]) &&
-                    fit.ox === p.orbit.ox && fit.oy === p.orbit.oy && host.info().flights.drop === 0;
+                    fit.arc === p.orbit.arc && fit.span === p.orbit.span && fit.fy === p.fy && host.info().flights.drop === 0;
                 })()""")
                 assert phone.js("['dust','guide','caption','stop'].every(inside)")
                 assert phone.js("host.info().peek.stack_side") == ("above" if y > 1080 else "below")

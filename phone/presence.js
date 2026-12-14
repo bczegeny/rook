@@ -43,6 +43,7 @@ const RookPresence = (() => {
   let scale = 1;
   let zoom = 1;  // The presence-only view scales the canvas up; the canvas draws this much sharper to match.
   let animateAtRest = false;
+  let surfaceTop = 0;
   let anchorTop = null;  // Where the form's centre sits, in CSS px from the canvas top; null for the middle.
   let layer = null;  // Extra grains drawn with the form's own (see setLayer), and how far the presence drops.
   const forms = {};
@@ -149,12 +150,16 @@ const RookPresence = (() => {
     const box = canvas.getBoundingClientRect();
     // WebGL draws at most four pixels to a form unit: enough for the soft grains, and a bound on the cost.
     const dpr = QUIET ? 1 : Math.min(dust || metal ? 4 : 3 * zoom, (window.devicePixelRatio || 1) * zoom);
-    width = box.width;
-    height = box.height;
+    // The stage transform scales the whole canvas after layout.
+    const companion = document.body.classList.contains("companion");
+    surfaceTop = companion ? canvas.offsetTop : 0;
+    width = companion ? canvas.offsetWidth : box.width;
+    height = companion ? canvas.offsetHeight : box.height;
     if (metal) {
       const config = { cmd: "configure", width: compact ? 256 : width, height: compact ? 200 : height,
-                       scale: dpr, top: compact ? 100 : peek?.surface.origin_y ?? anchorTop ?? height / 2,
+                       scale: dpr, top: compact ? 100 : peek?.surface.origin_y ?? (anchorTop ?? height / 2) - surfaceTop,
                        compact, visible: stats.running };
+      if (companion && !compact) config.y = surfaceTop;
       if (peek) Object.assign(config, { x: box.left, y: box.top });
       const key = JSON.stringify(config);
       if (key === lastConfig) return;
@@ -617,7 +622,7 @@ const RookPresence = (() => {
       case "speech_level": scene.voice.level = args.value; break;
       case "theme": case "colors": case "rest_y": case "orbit_y": case "form_y":
       case "loop_scale": case "offset_y": case "viewport": scene[cmd] = args.value; break;
-      case "orbit_fit": scene.orbit_fit = args; break;
+      case "orbit_fit2": scene.orbit_fit = args; break;
       case "origin":
         scene.origin = args.x == null ? null : args;
         if (args.x == null && stats.sceneV3) {
@@ -680,7 +685,7 @@ const RookPresence = (() => {
     const surface = peek?.surface;
     sendCommand({ cmd: "orbit_y", value: -(peek?.fy ?? 0) });
     sendCommand(surface ? { cmd: "origin", x: surface.origin_x, y: surface.origin_y } : { cmd: "origin" });
-    sendCommand({ cmd: "orbit_fit", ...peek?.orbit });
+    sendCommand({ cmd: "orbit_fit2", ...peek?.orbit });
   }
 
   function setPeek(layout) {
@@ -704,7 +709,7 @@ const RookPresence = (() => {
       stats.sceneV3 = true;
       publish();
     }
-    const supported = layout.capabilities?.includes("orbit_fit_v2") ?? false;
+    const supported = layout.capabilities?.includes("orbit_fit2") ?? false;
     if (supported !== stats.orbitFit) {
       stats.orbitFit = supported;
       if (peek) sendPeekGeometry();
@@ -725,7 +730,7 @@ const RookPresence = (() => {
   function draw(idx = view.form === "loop" && view.extra < 0.01 ? restIdx : allIdx) {
     // The form's centre on the canvas, in CSS px from its top, dropped by the layer's offset.
     const left = peek?.surface.origin_x ?? width / 2;
-    const top = peek ? peek.surface.origin_y : (anchorTop ?? height / 2) + extra.offsetY;
+    const top = peek ? peek.surface.origin_y : (anchorTop ?? height / 2) - surfaceTop + extra.offsetY;
     const formY = peek ? (view.form === "loop" ? -REST_Y : peek.fy) : 0;
     if (dust) {
       if (data) {

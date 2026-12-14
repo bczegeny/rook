@@ -49,8 +49,7 @@ Send one UTF-8 JSON object per command. Check layout.capabilities before using n
            "drag":{"state":"tether","dx":12,"dy":4},"carry":{"x":1,"y":0}},
  "origin":{"x":346,"y":320},"viewport":"auto","offset_y":0,
  "rest_y":0,"form_y":0,"orbit_y":0,"loop_scale":1,
- "orbit_fit":{"ox":0,"oy":0,"scale":1,"crescent_ox":0,"crescent_oy":40,
-              "crescent_scale":1,"crescent_flip":false},
+ "orbit_fit":{"arc":0,"span":6.283185307179586,"scale":1,"fy":0,"left":-346,"right":346},
  "voice":{"state":"speaking","level":0.7},
  "threads":[{"id":"t1","size":1,"family":2,"rhythm":1,"lap":30,"seed":42,
              "moons":[0.21,0.18],"name_half":36,"kind":3,"status":"working"}],
@@ -120,13 +119,15 @@ Legacy commands share the same scene and simulation clock.
 {"cmd":"loop_scale","value":1}           Scale the loop from 0.1 to 2. Default 1.
 {"cmd":"form_y","value":0}               Move non-loop targets.
 {"cmd":"orbit_y","value":-380}           Set the Orrery centre.
+{"cmd":"orbit_fit2","arc":0,"span":3.141592653589793,"scale":1,"fy":0,"left":-346,"right":346}
 {"cmd":"orbit_fit","ox":0,"oy":0,"scale":1,"crescent_ox":0,"crescent_oy":40,"crescent_scale":1,"crescent_flip":false}
 {"cmd":"origin","x":346,"y":320}         Set the logical Metal surface origin. Omit both coordinates to reset.
 {"cmd":"carry","x":1,"y":0}             Apply a window movement in logical pixels.
 {"cmd":"viewport","value":"wide"}        wide, compact or auto
 
-Layout capabilities include "orbit_fit" for legacy hosts and "orbit_fit_v2" for smooth fitted ellipses.
-Use orbit_fit_v2 before sending Peek geometry. The scale range is 0.8 to 1. Omit all fit fields to reset.
+Check "orbit_fit2" before sending angular windows. The arc centre and span use radians, with zero pointing down.
+The scale range is 0.8 to 1. Omit all fit fields to reset. Older offset commands retain "orbit_fit_v2".
+Panel snapshots close the orbit immediately. The task list owns the planets in this mode.
 The engine applies a closed fit immediately and eases live changes. Check "origin" and "carry" before use.
 Unknown commands with "optional":true log a warning and succeed without changing the engine.
 A rejected command returns false. Hosts can continue using the handle.

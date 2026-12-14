@@ -2,7 +2,7 @@
 // (desktop/overlay.py) and its Familiars model (desktop/familiars.py). Each thread is a dust planet on an orbit
 // about the resting loop, each running subagent a small moon. A hover on the resting loop unfurls the CRESCENT below
 // it. During a send the presence drops and the full ORRERY opens round it: a new thread's planet is born on the
-// orbit's line in a big bang, and a send to a planet already in flight is thrown into it as a comet. The grains go to
+// ellipse in a big bang, and a send to a planet already in flight is thrown into it as a comet. The grains go to
 // RookPresence's own WebGL dust (see RookPresence.setLayer), so they glow and bloom as the loop does. Names are HTML
 // lines the host page draws from labels.
 //
@@ -21,16 +21,16 @@ const RookFlights = (() => {
   const ORRERY_SPIN = 0.09, SPIN_EASE = 0.7, INFOLD = 2.0, SWIRL = 7.0, TRAIL = 0.2;
   const ORBIT = 0.052, GLIDE = 1.8, CONDENSE = 1.6, THIN = 1.0, NAME_OUT = 0.25, NAME_GAP = 8;
   const SYSTEM = 2.67, SYSTEM_TALL = 1.92, BARE = 1.95, BARE_TALL = 1.45;
-  const EDGE_U = 0.035, HOVER_LIFT = 0.16, HOVER_DIM = 0.45, NAME_LIGHT = 0.9, NAME_MID = 0.85;
-  const TRACE = 150, TRACE_LIGHT = 0.30, TRACE_BACK = 0.55, SCREEN_GAMMA = 2.2;
-  const RIPPLE_TIME = 2.2, RIPPLE_SIGMA = 0.45, RIPPLE_LIFT = 0.6, TRACE_RIPPLE = 2.2;
+  const HOVER_LIFT = 0.16, HOVER_DIM = 0.45, NAME_LIGHT = 0.9, NAME_MID = 0.85;
+  const TRACE = 150, TRAIL_SECONDS = 2.5, TRAIL_MAX = 0.35, SCREEN_GAMMA = 2.2;
+  const RIPPLE_TIME = 2.2, RIPPLE_SIGMA = 0.45, RIPPLE_LIFT = 0.6;
   const WAVE_FROM = 0.06, WAVE_TRAVEL = 0.75, WAVE_GRAINS = 480, WAVE_LAG = 0.1, WAVE_LIGHT = 1.4, WAVE_GLOW = 0.9;
-  const SHOCK_LIFT = 5.0, SHOCK_BODY = 0.45, SHOCK_LINK = 14.0;
+  const SHOCK_BODY = 0.45, SHOCK_LINK = 14.0;
   const BANG_SEED = 0.45, BANG_OUT = 0.45, BANG_SPREAD = 0.4, BANG_IN = 0.85;
   const BANG = BANG_SEED + 0.4 * BANG_OUT + BANG_SPREAD + BANG_IN;
   const METAL_BANG_DELAY = 2.43 + 0.4;  // Rust starts the birth after the Genesis charge and wave travel.
   const BANG_REACH = [0.5, 2.4], BANG_LIGHT = 0.95, NEWBORN_NAME = 1.2;
-  const IGNITE_LIFT = 3.0, IGNITE_SIGMA = 26.0, RECEIVE_LIFT = 1.2, RECEIVE_TIME = 0.7;
+  const RECEIVE_LIFT = 1.2, RECEIVE_TIME = 0.7;
   const THROW_TIME = 0.75, THROW_HELD = THROW_TIME + 5 * RECEIVE_TIME, THROW_HEAD = 2.4, THROW_ORB = 24;
   const THROW_TRAIL = 48, THROW_TAIL = 0.2, THROW_PORT = 9, THROW_SWING = 70;
   const BEAM_TIME = 0.55, BEAM_GAP = 0.4, BEAM_HEAD = 1.6, BEAM_GRAINS = 22, BEAM_LAG = 0.011, BEAM_KNOT = 5;
@@ -44,26 +44,22 @@ const RookFlights = (() => {
   const DISPATCH_FORM = 0.30, DISPATCH_STAGGER = 0.09, DISPATCH_TRAVEL = 0.56, DISPATCH_LAND = 0.22;
   const DISPATCH_HOLD = 2.2, DISPATCH_MIN_SHOW = 1.75, DISPATCH_MAX_WAIT = 8.0, DISPATCH_OUT = 0.7;
   const REST_IN = 2.0, REST_OUT = 0.6, VIEW_HOVER_GRACE = 0.8;
-  const CRESCENT = { name: "crescent", rx: 272, ry: 62, cy: 20, size: 15, warp: 0, arc: 1.5 };
-  const ORRERY = { name: "orrery", rx: 250, ry: 66, cy: 24, size: 15, warp: -0.22, arc: 0 };
+  const ORRERY = { name: "orrery", rx: 250, ry: RookPeek.ring_ry(1, 0), size: 15, span: TAU };
+  const CRESCENT = { ...ORRERY, name: "crescent", span: PI };
   // The Mac's own numbers. The presence drops this far for a send's orrery, so its far side clears the window's top.
   // Planet grains draw at PLANET_GAIN of the desktop's light, as the Mac's dust renders a row's light a little hotter.
   // A row's streak vector is STREAK times the desktop's, in the Mac shader's px a second.
   const DROP = 96, PLANET_GAIN = 0.55, STREAK = 4;
   const POOL = 4096;  // Grains this layer draws at most (RookPresence's DustGL keeps room for as many).
 
-  const arcU = (th) => ((((th + PI) % TAU) + TAU) % TAU) / TAU;
-  const whole = (st, th) => (st.arc ? smooth(arcU(th) / EDGE_U) * smooth((1 - arcU(th)) / EDGE_U) : 1);
-  const countScale = (n) => { const k = clamp01((n - 3) / 9); return [1 - 0.3 * k, 1 + 0.16 * k]; };
+  const signed = a => atan2(sin(a), cos(a));
+  const windowFade = u => smooth(min(u, 1 - u) / 0.075);
+  const countScale = n => 1 - 0.3 * clamp01((n - 3) / 9);
 
-  // Stage.at: the orbit's place for angle th, as [x, y, z] about the loop, z 1 in front and -1 behind.
-  function at(st, th, spread, out, fit) {
-    if (st.arc) th = Math.asin((2 * arcU(th) - 1) * sin(st.arc));
-    th += st.warp * sin(2 * th);
-    out[0] = st.rx * spread * sin(th);
-    out[1] = st.cy + st.ry * (0.6 + 0.4 * spread * spread) * cos(th);
+  function at(th, out, fit) {
     out[2] = cos(th);
-    if (fit) [out[0], out[1]] = RookPeek.seat(sin(th), out[2], fit, st === CRESCENT);
+    out[0] = ORRERY.rx * (fit?.scale ?? 1) * sin(th);
+    out[1] = (fit ? RookPeek.ring_ry(fit.scale, fit.fy) : ORRERY.ry) * out[2];
     return out;
   }
 
@@ -144,7 +140,7 @@ const RookFlights = (() => {
       hoverOn: false, hoverUntil: -Infinity, hovered: null, hoverK: 0, hoverA: 0,
       outP: 0, giveP: 0, out: 0, give: 0, fanK: 0, drop: 0, dropVel: 0,
       closing: false, spin: 0, spinV: 0,  // The view closes; the orrery's pace and its rate (see stepBodies).
-      phase: 0, traceA: 0, spread: 1, quiet: 0, returnSeats: null,
+      sway: 0, quiet: 0,
       ripples: [], shocks: [], throws: [], beams: [], fan: null, drawable: false, visible: false,
       heldIds: [],  // The sends held for their planet (see send): ids are per call, so the last 64 cover a turn.
       heldLaunches: [],  // Subset of heldIds that launched a new thread (only launches get the Big Bang).
@@ -172,7 +168,7 @@ const RookFlights = (() => {
       rosterDirty = false;
       const planets = [];
       for (const b of bodies.values()) {
-        if (planets.length === 16) break;
+        if (metalContext.mode === "panel" || planets.length === 16) break;
         const moons = b.moons.filter((m) => m.gone === null).slice(0, 6).map(() => 0.21);
         planets.push({ id: b.id, seed: hashId(b.id), size: b.look.size, rhythm: b.look.rhythm,
                        family: b.hue, moons, name_half: metalContext.measure(b.name) / 2,
@@ -207,24 +203,32 @@ const RookFlights = (() => {
 
     function syncMetal(now, ctx = metalContext) {
       if (!native() || !ctx) return;
-      if (metalContext?.mode !== ctx.mode) RookPresence.sendCommand({ cmd: "mode", value: ctx.mode });
+      if (metalContext?.mode !== ctx.mode) {
+        RookPresence.sendCommand({ cmd: "mode", value: ctx.mode });
+        rosterDirty = true;
+      }
       metalContext = ctx;
-      fl.drawable = ctx.drawable && fl.view !== "off" && (!ctx.peek || ctx.peek.open && RookPresence.stats.orbitFit);
+      fl.drawable = ctx.mode !== "panel" && ctx.drawable && fl.view !== "off" && (!ctx.peek || ctx.peek.open && RookPresence.stats.orbitFit);
       if (fl.fan && !ctx.thinking && fl.fan.leftAt === null) fl.fan.leftAt = now;
       if (!ctx.thinking) fl.turnFire = null;
+      if (ctx.mode === "panel") {
+        labels.length = metalBoxes.length = 0;
+        snapshot = null;
+        returning.clear();
+      }
       if (rosterDirty) metalRoster(now);
       const fan = fanAtLoop(now);
       const hover = fl.hoverOn || now < fl.hoverUntil;
       const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
-        (fan || ctx.resting && (hover || fl.view === "always")));
-      const crescent = !!ctx.peek && !fan;
+        (fan || ctx.mode === "companion" || ctx.resting && (hover || fl.view === "always")));
+      const crescent = ctx.mode !== "companion" && ctx.mode !== "panel" && !fan;
       if (metalOpen !== open || metalCrescent !== crescent) {
         metalOpen = open;
         metalCrescent = crescent;
         layoutFresh = false;  // Wait for a fresh post-transition layout before firing throws.
         RookPresence.sendCommand({ cmd: "orrery", open, crescent });
       }
-      const drop = ctx.peek ? 0 : open ? (fan ? DROP : 0) : (snapshot?.open ? fl.drop : 0);
+      const drop = ctx.peek || ctx.mode === "panel" || ctx.mode === "companion" ? 0 : open ? (fan ? DROP : 0) : (snapshot?.open ? fl.drop : 0);
       if (fl.drop !== drop) {
         fl.drop = drop;
         if (!ctx.peek) RookPresence.sendCommand({ cmd: "offset_y", value: drop });
@@ -272,7 +276,7 @@ const RookFlights = (() => {
       }
       syncMetal(now);
       labels.length = metalBoxes.length = 0;
-      if (metalContext?.peek && !fl.drawable) return;
+      if (metalContext?.mode === "panel" || metalContext?.peek && !fl.drawable) return;
       for (const p of layout.planets) {
         const b = bodies.get(p.id);
         if (!b) continue;
@@ -434,7 +438,7 @@ const RookFlights = (() => {
         look: look(f.id, family), seat, seatFrom: seat, seatAt: -Infinity, theta: seat, born: now, origin: false,
         bangAt: null, finishAt: null, askingAt: null, answeredAt: null, phase: 0, moonT: 0, rate: 1, ask: 0, liftK: 0,
         // On the line as drawn now, at the others' size.
-        shrink: live.length ? live[0].shrink : 1, spread: fl.spread, nameA: 0, behind: 0, last: null, low: 0, moons: [],
+        shrink: live.length ? live[0].shrink : 1, nameA: 0, behind: 0, last: null, low: 0, moons: [],
       };
       for (const c of f.children) {
         b.moons.push(moon(b, c.id, now - MOON_CONDENSE));
@@ -454,7 +458,7 @@ const RookFlights = (() => {
       b.bangAt = when;
       b.born = when + BANG - CONDENSE;
       b.nameA = 0;
-      at(fl.stage, b.seat, b.spread, p3, fit);
+      at(b.angle ?? b.seat, p3, fit);
       fl.ripples.push([orbitAngle(p3[0], p3[1]), when + BANG_SEED]);
     }
 
@@ -570,7 +574,7 @@ const RookFlights = (() => {
           bodies.delete(b.id);
           gone = true;
         } else {
-          Object.assign(b, { origin: false, bangAt: null, nameA: 1, seatAt: -Infinity, theta: b.seat });
+          Object.assign(b, { origin: false, bangAt: null, nameA: 1, seatAt: -Infinity, theta: b.seat, angle: null });
         }
       }
       if (gone) {  // A flight that woke while thinning takes its seat on the new stage.
@@ -806,35 +810,32 @@ const RookFlights = (() => {
     const infoldScale = () => (fl.stage === ORRERY && fl.closing ? 1 - peel(1 - fl.out) : 1);
 
     function trace(now) {
-      const st = fl.stage, unfurl = st === CRESCENT;
-      const grow = fit || unfurl || (st === ORRERY && fl.closing) ? 1 : 0.25 + 0.75 * easeOut(fl.out);
-      const fade = unfurl || fl.closing ? 1 : smooth((fl.out - 0.3) / 0.7);  // In as the opening wave settles.
-      const drawn = 0.56 * easeOut(fl.out);
-      const hit = fl.shocks.length ? shockLift(now) : 0;
-      for (let i = 0; i < TRACE; i++) {
-        const th = TAU * i / TRACE + fl.phase;
-        at(st, th, fl.spread, p3, fit);
-        const x = p3[0] * grow, y = p3[1] * grow, z = p3[2];
-        let v = TRACE_LIGHT * (TRACE_BACK + (1 - TRACE_BACK) * (0.5 + 0.5 * z)) * fl.traceA * whole(st, th) * fade;
-        if (unfurl && fl.out < 1) {  // Unfurling: the line draws out both ways from under the loop.
-          const u = abs(arcU(th) - 0.5);
-          v *= smooth((drawn - u) / 0.05) * (1 + 2.5 * exp(-0.5 * ((drawn - u) / 0.025) ** 2));
+      const span = fit?.span ?? fl.stage.span;
+      const m = Math.floor(TRACE / bodies.size);
+      let i = 0;
+      for (const b of bodies.values()) {
+        if (!b.last) continue;  // A thread can wake after this frame's placement pass.
+        const reach = max(-TRAIL_MAX, min(TRAIL_MAX, b.spinRate * TRAIL_SECONDS));
+        let light = 0.55 * smooth(abs(reach) / 0.08) * fl.out * (fl.closing ? fl.out : 1);
+        if (fl.hovered !== b.id) light *= 1 - HOVER_DIM * fl.hoverK;
+        if (b.bangAt !== null) light *= smooth(((now - b.bangAt) / BANG - 0.48) / 0.52);
+        if (b.finishAt !== null) light *= 1 - smooth((now - b.finishAt) / 0.5);
+        const [x, y, , radius] = b.last;
+        at(b.angle + 0.01, p3, fit);
+        const speed = max(1, hypot(p3[0] - x, p3[1] - y) / 0.01);
+        for (let j = 0; j < m; j++) {
+          const f = (j + 0.5) / m;
+          const back = b.angle - Math.sign(reach) * 2.2 * radius / speed - reach * f;
+          at(back, p3, fit);
+          const [px, py, z] = p3;
+          at(back + 0.01, p3, fit);
+          const dx = p3[0] - px, dy = p3[1] - py;
+          const hash = ((j * bodies.size + i) * 0.618034 + 0.17) % 1;
+          const d = (hash - 0.5) * (2 + 5 * f) / hypot(dx, dy);
+          const fade = span < TAU ? windowFade(0.5 + signed(back - (fit?.arc ?? 0)) / span) : 1;
+          put(px - dy * d, py + dx * d, (light * (1 - f) ** 1.6 * fade) ** SCREEN_GAMMA, 0.45 * z, 0, 0);
         }
-        for (const b of bodies.values()) {  // It parts round each planet, and round its name below it.
-          if (!b.last || b.finishAt !== null) continue;
-          const [bx, by, , bs] = b.last;
-          let r = bs * (b.moons.some((m) => m.gone === null) ? SYSTEM : BARE) * 1.25;
-          if (b.bangAt !== null) r *= 1 - 0.8 * smooth(0.6 - (now - b.bangAt));  // It runs through a seat being lit.
-          v *= smooth((hypot(x - bx, y - by) - r) / (0.6 * r));
-          const ny = by + b.low + NAME_GAP + 7, half = min(90, 3.4 * b.name.length);
-          if (abs(y - ny) < 12 && abs(x - bx) < half + 10) v *= smooth((abs(x - bx) - half - 4) / 6);
-          if (b.bangAt !== null && now - b.bangAt > -0.1 && now - b.bangAt < BANG_SEED + 1) {
-            const k = now - b.bangAt, sb = smooth(k / BANG_SEED) * (1 - smooth((k - BANG_SEED) / 1));
-            v *= 1 + IGNITE_LIFT * sb * exp(-0.5 * (hypot(x - bx, y - by) / IGNITE_SIGMA) ** 2);
-          }
-        }
-        v *= (1 + rippleLift(x, y, now, TRACE_RIPPLE)) * (1 + SHOCK_LIFT * hit);
-        put(x, y, v > 0 ? v ** SCREEN_GAMMA : 0, 0.45 * z, 0, 0);
+        i++;
       }
     }
 
@@ -846,13 +847,15 @@ const RookFlights = (() => {
       if (!live.length && !opening) return;
       const ring = (s, light, band) => {
         for (let i = 0; i < WAVE_GRAINS; i++) {
-          const th = TAU * i / WAVE_GRAINS;
-          at(st, th, fl.spread, p3, fit);
+          const u = i / WAVE_GRAINS, span = fit?.span ?? st.span;
+          const a = (fit?.arc ?? 0) + span * (u - 0.5);
+          const th = span < TAU ? a : a - 0.22 * sin(2 * a);
+          at(th, p3, fit);
           const ox = p3[0], oy = p3[1], z = p3[2];
-          at(st, th + 0.02, fl.spread, p3, fit);
+          at(th + 0.02, p3, fit);
           const dx = p3[0] - ox, dy = p3[1] - oy, q = (5 + 10 * s) / (hypot(dx, dy) || 1), b = band ? i % 2 : 0;
           const k = fit ? 1 : s * (1 - 0.02 * b);
-          put(k * ox, k * oy, light * (0.55 + 0.225 * (1 + z)) * (1 - 0.4 * (i % 2)), 0.45 * z, dx * q, dy * q);
+          put(k * ox, k * oy, light * (span < TAU ? windowFade(u) : 1) * (0.55 + 0.225 * (1 + z)) * (1 - 0.4 * (i % 2)), 0.45 * z, dx * q, dy * q);
         }
       };
       if (opening) {
@@ -929,9 +932,8 @@ const RookFlights = (() => {
         const p = peel(1 - k);
         k = 1 - p;
         const release = smooth((1 - fl.out - 0.15) / 0.5), light = smooth(k / 0.59);
-        const aspect = fit ? ORRERY.rx * fit.scale / (fit.oy ? RookPeek.ARC_Y * fit.scale : RookPeek.RING_Y)
-          : ORRERY.rx * b.spread / (ORRERY.ry * (0.6 + 0.4 * b.spread ** 2));
-        const cx = fit?.ox ?? 0, cy = fit?.oy ?? ORRERY.cy;
+        const aspect = fit ? ORRERY.rx * fit.scale / RookPeek.ring_ry(fit.scale, fit.fy) : ORRERY.rx / ORRERY.ry;
+        const cx = 0, cy = 0;
         const dx = x - cx, dy = y - cy, width = k * (1 - 0.60 * release);
         // The way the seat turns: grains at the back trail and the front leads, so the planet stretches into its trail.
         const norm = hypot(dy * aspect, dx / aspect) || 1, tx = dy * aspect / norm, ty = -dx / aspect / norm;
@@ -942,7 +944,8 @@ const RookFlights = (() => {
           const i = j * 6, mix = ((j - from) * 0.618033989) % 1;  // A planet with no extent trails in grain order.
           const tail = reach > 1e-6 ? 0.75 * (0.5 - 0.5 * along[j - from] / reach) + 0.25 * mix : mix;
           const [q, angle] = swirl(1 - fl.out, tail), r = 1 - peel(q);
-          const c = cos(angle), s = sin(angle);
+          const turn = fit && fit.span < TAU ? 0 : angle;
+          const c = cos(turn), s = sin(turn);
           rows[i] = r * (cx + dx * c + dy * aspect * s) + width * (rows[i] - x);
           rows[i + 1] = loopY + r * (cy + dy * c - dx / aspect * s) + width * (rows[i + 1] - loopY - y);
           rows[i + 2] *= light * (1 - 0.35 * release * tail);
@@ -953,11 +956,11 @@ const RookFlights = (() => {
         }
         return;
       }
-      if (b.bangAt !== null && now - b.bangAt < BANG) {
+      if (fl.closing || b.bangAt !== null && now - b.bangAt < BANG) {
         for (let j = from; j < n; j++) rows[j * 6 + 2] *= k;
         return;
       }
-      const kb = fl.stage === CRESCENT ? smooth((k - 1.1 * abs(arcU(b.theta) - 0.5)) / 0.45)
+      const kb = fl.stage === CRESCENT ? smooth((k - 1.1 * abs(signed(b.angle - (fit?.arc ?? 0))) / (fit?.span ?? PI)) / 0.45)
         : smooth((k - 0.4 - 0.4 * (0.5 + 0.5 * x / fl.stage.rx)) / 0.2);
       const t = kb * CONDENSE;
       if (t <= 0) for (let j = from; j < n; j++) rows[j * 6 + 2] = 0;
@@ -980,17 +983,18 @@ const RookFlights = (() => {
         const closing = fl.closing ? 1 - fl.out : 0;
         orbit = ORRERY_SPIN * fl.spin * pace * (1 + 9 * smooth(closing / 0.14));
       }
-      fl.phase += orbit * dt;
+      const span = fit?.span ?? fl.stage.span, arc = fit?.arc ?? 0;
+      if (span < TAU) orbit = 0;
+      fl.sway += dt * pace;
+      const sway = 0.25 * sin(TAU * fl.sway / 16);
+      let slot = 0;
       const live = [...bodies.values()].filter((b) => b.finishAt === null);
-      fl.traceA = clamp01(fl.traceA + (live.length ? dt : -dt) / 0.8);
       const asking = live.some((b) => b.askingAt !== null && b.answeredAt === null);
       fl.quiet += max(-dt / 0.6, min(dt / 0.6, (asking ? 1 : 0) - fl.quiet));
-      const [shrink, spread] = countScale(live.length);
+      const shrink = countScale(live.length);
       const e = 1 - exp(-dt / 0.5);
-      fl.spread += (spread - fl.spread) * e;
       for (const b of bodies.values()) {
         b.shrink += (shrink - b.shrink) * e;
-        b.spread += (spread - b.spread) * e;
         const ask = b.askingAt === null ? 0 : b.answeredAt === null ? smooth((now - b.askingAt) / 0.6)
           : 1 - smooth((now - b.answeredAt) / 0.6);
         const fin = b.finishAt === null ? 0 : smooth((now - b.finishAt) / 1.2);
@@ -1003,9 +1007,15 @@ const RookFlights = (() => {
         b.seatFrom += orbit * dt;
         const gliding = now < b.seatAt + GLIDE;
         b.theta = b.seatFrom + (b.seat - b.seatFrom) * smoother((now - b.seatAt) / GLIDE);
-        at(fl.stage, b.theta, b.spread, p3, fit);
+        const goal = span < TAU ? arc + span * ((slot++ + 0.5 + sway) / bodies.size - 0.5)
+          : b.theta - 0.22 * sin(2 * b.theta);
+        const old = b.angle ?? goal;
+        const delta = signed(goal - old);
+        b.angle = old + delta * (span === TAU && abs(delta) < 0.03 ? 1 : 1 - exp(-4 * dt));
+        b.spinRate = dt ? signed(b.angle - old) / dt : 0;
+        at(b.angle, p3, fit);
         let size = fl.stage.size * b.shrink * (1 + 0.16 * p3[2]) * b.look.size * (1 + HOVER_LIFT * b.liftK);
-        if (fit) size *= fl.stage === CRESCENT ? fit.crescent_scale : fit.scale;
+        if (fit) size *= fit.scale;
         b.low = (b.moons.some((m) => m.gone === null) ? SYSTEM_TALL : BARE_TALL) * size;
         b.last = [p3[0], p3[1], p3[2], size];
         // Its name waits while it condenses, and while it glides to a new seat.
@@ -1038,7 +1048,7 @@ const RookFlights = (() => {
       for (const b of bodies.values()) {
         if (!b.last) continue;
         const [x, y, z, size] = b.last;
-        let light = whole(fl.stage, b.theta) * (fl.hovered && fl.hovered !== b.id ? 1 - HOVER_DIM * fl.hoverK : 1);
+        let light = (fl.hovered && fl.hovered !== b.id ? 1 - HOVER_DIM * fl.hoverK : 1);
         light *= b.ask > 0 ? 1 + b.ask * (ASK_LOW + (ASK_HIGH - ASK_LOW) * (0.5 + 0.5 * sin(TAU * (now - b.askingAt) / ASK_BREATH)) - 1)
           : 1 - (1 - QUIET) * fl.quiet;
         light *= (1 + rippleLift(x, y, now, 1) + SHOCK_BODY * shock) * (1 - 0.6 * b.behind);
@@ -1081,44 +1091,6 @@ const RookFlights = (() => {
         tint(0);
       }
       waves(now);
-      if (fl.stage === ORRERY && fl.closing) {
-        const progress = 1 - fl.out, gather = smooth((progress - 0.06) / 0.50);
-        // Freeze the closing planets' seats relative to the spinning ring, as in familiars.fold.
-        if (fl.returnSeats === null) {
-          const angles = [...bodies.values()].filter((b) => b.finishAt === null && b.last)
-            .map((b) => ((b.theta - fl.phase) % TAU + TAU) % TAU);
-          const seats = [...new Set(angles)].sort((a, b) => a - b);
-          fl.returnSeats = seats.length <= 5 ? seats
-            : Array.from({ length: 5 }, (_, i) => seats[Math.floor(i * seats.length / 5)]);
-        }
-        const seats = fl.returnSeats;
-        let arc = 0;
-        const rim = 1 - smooth((progress - 0.15) / 0.40);
-        const glow = 0.55 * gather * fl.traceA;
-        const rx = ORRERY.rx * fl.spread, ry = ORRERY.ry * (0.6 + 0.4 * fl.spread ** 2);
-        for (let j = 0; j < TRACE; j++) {
-          if (!seats.length) {
-            rows[j * 6 + 2] *= fl.out;
-            continue;
-          }
-          const a = TAU * j / TRACE;
-          while (arc < seats.length && seats[arc] < a) arc++;
-          const end = arc < seats.length ? seats[arc] : seats[0] + TAU;
-          const start = arc ? seats[arc - 1] : seats[seats.length - 1] - TAU;
-          // Only the dust just behind the planet peels away. Spread the rest across the vacated rim.
-          const span = end - start, sweep = min(TAU / 5, 0.65 * span);
-          const lag = min(1, (end - a) / sweep), u = peel(progress, lag);
-          const t = u - 1.65 * u * u * (1 - u) * lag;
-          let th = fl.phase + a + min(end - a, (a - start) * sweep / (span - sweep)) * gather;
-          th += ORRERY.warp * sin(2 * th) + swirl(progress, lag)[1];
-          let x = rx * sin(th), y = ORRERY.cy + ry * cos(th);
-          if (fit) [x, y] = RookPeek.seat(sin(th), cos(th), fit);
-          rows[j * 6] = x * (1 - t);
-          rows[j * 6 + 1] = loopY + y * (1 - t);
-          const trail = glow * smooth((1 - lag) / 0.35);
-          rows[j * 6 + 2] = ((rows[j * 6 + 2] + 0.12 * glow) * rim + trail) * smooth((1 - t) / 0.59);
-        }
-      }
       if (fl.give < 1) for (let j = 0; j < n; j++) rows[j * 6 + 2] *= fl.give;
     }
 
@@ -1142,20 +1114,19 @@ const RookFlights = (() => {
         const [x0, y, z] = b.last, x = x0 * s;
         let a = (NAME_MID - 0.15 + 0.3 * (0.5 + 0.5 * z)) * b.nameA;
         a *= NAME_LIGHT + (1 - NAME_LIGHT) * (fl.hovered === b.id ? fl.hoverA : 0);
-        a *= whole(fl.stage, b.theta) * (fl.hovered !== b.id ? 1 - HOVER_DIM * fl.hoverK : 1);
+        a *= (fl.hovered !== b.id ? 1 - HOVER_DIM * fl.hoverK : 1);
         const fresh = b.bangAt === null ? 0 : 1 - smooth((now - b.bangAt - BANG - NEWBORN_NAME) / 0.5);
         a *= max(1 - fl.fanK, fresh);
         if (fl.stage === ORRERY && fl.hovered !== b.id) a *= max(smooth((z + 0.25) / 0.4), fresh * (1 - b.behind));
         if (b.finishAt !== null) a *= 1 - smooth((now - b.finishAt) / 0.6);
-        const flip = fl.stage === CRESCENT && fit?.crescent_flip;
-        const top = (flip ? y - b.low - NAME_GAP - 18 : y + b.low + NAME_GAP) * s;
+        const top = (y + b.low + NAME_GAP) * s;
         if (a * seen > 0.004) {  // hue tints the name (see presence.css) while planet_colors is on.
           labels.push({ id: b.id, kind: "name", text: b.name, x, y: top + loopY, a: a * seen,
                         hue: fl.planetColors ? b.hue : 0 });
         }
         if (fl.hovered === b.id && fl.hoverA > 0.004) {
           const detail = [b.model, flightAge(now - b.since), b.doing].filter(Boolean).join(" · ");
-          labels.push({ id: b.id, kind: "detail", text: detail, x, y: top + (flip ? -18 : 18) + loopY,
+          labels.push({ id: b.id, kind: "detail", text: detail, x, y: top + 18 + loopY,
                         a: fl.hoverA * seen * (1 - fl.fanK) });
         }
       }
@@ -1168,6 +1139,12 @@ const RookFlights = (() => {
       loopY = fit ? 0 : -6;
       const dt = fl.last === null ? 0 : max(0, min(0.1, now - fl.last));
       fl.last = now;
+      if (ctx.mode === "panel") {
+        fl.outP = fl.out = fl.giveP = fl.give = fl.dropVel = fl.drop = n = 0;
+        fl.visible = fl.drawable = fl.closing = false;
+        labels.length = frame.count = frame.offsetY = 0;
+        return frame;
+      }
       fl.drawable = Boolean(ctx.drawable) && fl.view !== "off" && (!fit || fit.open);
       if (fl.fan && !ctx.thinking && fl.fan.leftAt === null) fl.fan.leftAt = now;
       if (!ctx.thinking) fl.turnFire = null;  // A new turn gets its own wave.
@@ -1176,9 +1153,10 @@ const RookFlights = (() => {
       // After its send the orrery spirals into the presence (see draw): the presence stays down, and the orrery
       // shows, until it has gone (Scene._infold).
       const infold = !fan && fl.stage === ORRERY && fl.visible;
-      const want = fan ? ORRERY : CRESCENT;
-      let out = (hovered || fan || fl.view === "always") && want === fl.stage;
-      let give = fl.drawable && ((ctx.resting && !fanActive(now)) || fan || infold);
+      const companion = ctx.mode === "companion";
+      const want = fan || companion ? ORRERY : CRESCENT;
+      let out = (companion || hovered || fan || fl.view === "always") && want === fl.stage;
+      let give = fl.drawable && (companion || (ctx.resting && !fanActive(now)) || fan || infold);
       if (!bodies.size) out = give = false;  // Nothing in flight: nothing opens.
       if (!give || fan) {  // A send's orbit takes no pointer.
         fl.hoverOn = false;
@@ -1192,7 +1170,6 @@ const RookFlights = (() => {
       fl.give = smooth(fl.giveP);
       // Closing, until it has closed or opened again: an orrery that opens again as it spirals in comes back out.
       fl.closing = fl.out > 0 && (!out || (fl.closing && fl.out < 1));
-      if (!fl.closing) fl.returnSeats = null;
       fl.fanK += ((fan || (fl.stage === ORRERY && fl.closing) ? 1 : 0) - fl.fanK) * (1 - exp(-dt / 0.25));
       // The presence drops for a send's orrery on the grains' own mean spring (FlightsState._ride), and rises after.
       const w = 8.75 * 1.08;
@@ -1201,7 +1178,7 @@ const RookFlights = (() => {
         fl.dropVel += (w * w * ((fan || infold ? DROP : 0) - fl.drop) - 1.18 * w * fl.dropVel) * h;
         fl.drop += fl.dropVel * h;
       }
-      if (ctx.peek || abs(fl.drop) < 0.01 && abs(fl.dropVel) < 0.01 && !fan && !infold) fl.drop = fl.dropVel = 0;
+      if (ctx.peek || companion || abs(fl.drop) < 0.01 && abs(fl.dropVel) < 0.01 && !fan && !infold) fl.drop = fl.dropVel = 0;
       wave(now);
       throwSends(now);
       if (want !== fl.stage && !visible()) rebuild(want, now);
@@ -1241,11 +1218,11 @@ const RookFlights = (() => {
 
     // The room the page needs below its top and across, past the resting window: the orrery under a dropped presence.
     function room() {
-      const orrery = fl.fan !== null && fl.drawable || (fl.stage === ORRERY && fl.visible) || fl.drop > 1 ||
+      const orrery = fl.fan !== null && fl.drawable || fl.visible || fl.drop > 1 ||
         native() && (metalOpen || snapshot?.open);
       return {
         minWidth: fl.view === "off" ? 0 : 2 * (CRESCENT.rx + 30 + 68),
-        below: orrery ? DROP + ORRERY.cy + ORRERY.ry + ORRERY.size * SYSTEM_TALL + NAME_GAP + 34 : 0,
+        below: orrery ? DROP + ORRERY.ry + 90 : 0,
       };
     }
 

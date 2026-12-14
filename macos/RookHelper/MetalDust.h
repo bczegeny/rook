@@ -161,6 +161,7 @@
         [self applySurface:_surface];
     } else {
         CGFloat x = NSMidX(self.superview.bounds) - w / 2, y = [config[@"compact"] boolValue] ? 10 : 0;
+        if (!config[@"x"] && config[@"y"]) y = [config[@"y"] doubleValue];
         if (_peek && config[@"x"] && config[@"y"]) {
             x = [config[@"x"] doubleValue];
             y = [config[@"y"] doubleValue];

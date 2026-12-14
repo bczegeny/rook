@@ -418,7 +418,13 @@ impl EngineHandle {
         self.gpu.roster(next);
     }
 
-    fn snapshot(&mut self, scene: SceneSnapshot) -> Option<()> {
+    fn snapshot(&mut self, mut scene: SceneSnapshot) -> Option<()> {
+        let panel = matches!(scene.mode, SceneMode::Panel);
+        if panel {
+            scene.want_open = false;
+            scene.crescent = false;
+            scene.threads.clear();
+        }
         // Prepare every fallible change before publishing any part of this revision.
         if let Some(voice) = scene.voice {
             let p = &self.gpu.presence;
@@ -427,6 +433,12 @@ impl EngineHandle {
             if !closing {
                 self.select(voice, !scene.want_open && p.name == "send_genesis")?;
             }
+        }
+        if panel {
+            // The Panel owns the task list. Never fold a previous orbit across its header.
+            self.gpu.time.progress = 0.;
+            self.gpu.time.closing = false;
+            self.pending.clear();
         }
         if self.threads.as_ref() != Some(&scene.threads) {
             self.replace_roster(&scene.threads);
@@ -499,7 +511,8 @@ impl EngineHandle {
         let opened = g.time.opened;
         self.pending.retain(|pending| {
             let event = &pending.event;
-            if g.time.tick - pending.queued_tick >= PENDING_TICKS
+            if g.scene_mode == SceneMode::Panel as u32
+                || g.time.tick - pending.queued_tick >= PENDING_TICKS
                 || !opened && matches!(event, EffectEvent::Send { .. })
             {
                 return false;
@@ -590,7 +603,11 @@ impl EngineHandle {
             }
             "roster" => {
                 let planets = cmd["planets"].list().or(value.list())?;
-                self.replace_roster(&ThreadSpec::parse(planets, true)?);
+                let threads = ThreadSpec::parse(planets, true)?;
+                if g.scene_mode == SceneMode::Panel as u32 {
+                    return Some(());
+                }
+                self.replace_roster(&threads);
                 self.threads = None;
                 self.fire_pending();
             }
@@ -599,13 +616,13 @@ impl EngineHandle {
                 if key == "orrery" && cmd["crescent"] != Json::Null {
                     g.time.want_crescent = cmd["crescent"].flag()?;
                 }
-                g.time.opened = open;
+                g.time.opened = open && g.scene_mode != SceneMode::Panel as u32;
                 if !open {
                     self.pending
                         .retain(|e| !matches!(e.event, EffectEvent::Send { .. }));
                 }
             }
-            "open" => g.time.opened = true,
+            "open" => g.time.opened = g.scene_mode != SceneMode::Panel as u32,
             "family" => g.time.family = value.flag()?,
             "colors" => {
                 g.time.family = match name()? {
@@ -641,7 +658,7 @@ impl EngineHandle {
             "loop_scale" => g.loop_scale = value.number().or(cmd[key].number())?.clamp(0.1, 2.),
             "form_y" => g.form_y = value.number().or(cmd[key].number())?,
             "orbit_y" => g.time.orbit.y = value.number().or(cmd[key].number())?,
-            "orbit_fit" => g.time.orbit.set_fit(&cmd, g.time.open() > 0.)?,
+            "orbit_fit" | "orbit_fit2" => g.time.orbit.set_fit(&cmd, g.time.open() > 0.)?,
             "origin" => {
                 self.origin = match (&cmd["x"], &cmd["y"]) {
                     (Json::Null, Json::Null) => None,
@@ -712,7 +729,7 @@ impl EngineHandle {
         let hover = t.hover.map_or(-1, |n| n as i32);
         let fit = t.orbit.fit();
         let mut out = format!(
-            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","origin","carry","scene_snapshot_v3","effects_v3","shimmer"],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
+            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer"],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
             p.name,
             !wide,
             p.active() || self.visible(),

@@ -285,7 +285,8 @@ fn anchored_orrery() {
         assert_eq!(layout["orbit_y"].number(), Some(anchor));
         let p = &layout["planets"].list().unwrap()[0];
         let (x, y) = (p["x"].number().unwrap(), p["y"].number().unwrap());
-        assert!((y - anchor - 24.).abs() <= 66.);
+        let ry = 114. / (1. - (152_f32 / 250.).powi(2)).sqrt();
+        assert!(((x / 250.).powi(2) + ((y - anchor) / ry).powi(2) - 1.).abs() < 0.00001);
         assert_eq!(unsafe { rook_engine_hit_test(&mut h, x, y) }, 0);
         assert_eq!(h.hit(x, y + 380.), -1);
         let pixel = (480. + y).round() as usize * 740 + (370. + x).round() as usize;
@@ -348,8 +349,8 @@ fn shared_swirl_return() {
     let bodies = g.time.orbit.bodies();
     let [start, end, ..] = bodies[SYSTEMS];
     let [x, y, ..] = bodies[0].map(f64::from);
-    let aspect = 250. / 66.;
-    let (tx, ty) = ((y - 24.) * aspect, -x / aspect);
+    let aspect = 250. / g.time.orbit.curve()[1];
+    let (tx, ty) = (y * aspect, -x / aspect);
     let norm = tx.hypot(ty);
     let rows = &rows[start as usize..end as usize];
     let along = |p: &[f32; 12]| ((p[0] as f64 - x) * tx + (p[1] as f64 - y) * ty) / norm;
@@ -384,7 +385,7 @@ fn shared_swirl_return() {
             let (s, c) = angle.sin_cos();
             let expected = [
                 r * (x * c + tx * s) + width * (p[0] as f64 - x),
-                r * (24. + (y - 24.) * c + ty * s) + width * (p[1] as f64 - y),
+                r * (y * c + ty * s) + width * (p[1] as f64 - y),
                 p[2] as f64
                     * smooth(k / 0.59)
                     * (1. - 0.35 * release * tail)
@@ -426,16 +427,17 @@ fn peek_seats_match_desktop() {
                 panic!()
             };
             let xy = sample["xy"].list().unwrap();
-            for spread in [1., 1.16] {
-                let (x, y) = orbit
-                    .fit()
-                    .seat(number(sine), number(depth), spread, crescent);
+            for n in [1, 16] {
+                let values = Json::parse(roster(n).as_bytes()).unwrap();
+                let threads = ThreadSpec::parse(values["planets"].list().unwrap(), true).unwrap();
+                orbit = orbit.roster(&threads, &[[0.5; 12]; 10], false);
+                let (x, y) = orbit.fit().seat(number(sine), number(depth));
                 assert_eq!([x, y], [number(&xy[0]), number(&xy[1])], "{sample:?}");
             }
             regimes.insert(fit["regime"].text().unwrap());
         }
     }
-    assert_eq!(regimes, ["center", "shift", "below", "above"].into());
+    assert_eq!(regimes, ["full", "half", "quadrant"].into());
 }
 
 #[test]
@@ -479,10 +481,13 @@ fn peek_render_and_hit() {
         assert!(pixels[pixel * 4 + 3] > 0);
         let bodies = h.gpu.time.orbit.bodies();
         assert!((bodies[crate::orbit::PLANETS][2] - 0.22 * 13.92).abs() < 1e-5);
-        // The first trace grain and this planet both start at angle zero.
+        // A stationary planet has no wake.
         let data = read(&h.gpu, &h.gpu.rows);
-        let trace = bytemuck::cast_slice::<_, [f32; 12]>(&data)[640];
-        assert!((trace[0] - x).abs() < 0.001 && (trace[1] - 78. - y).abs() < 0.001);
+        assert!(
+            bytemuck::cast_slice::<_, [f32; 12]>(&data)[640..790]
+                .iter()
+                .all(|p| p[2] == 0.)
+        );
     }
     h.gpu.time.progress = 0.;
     h.command(br#"{"cmd":"orbit_fit","scale":1,"crescent_oy":40}"#)
@@ -492,7 +497,10 @@ fn peek_render_and_hit() {
     assert_eq!(h.gpu.time.orbit.bodies()[0][1], 78. + 122.);
     h.gpu.time.progress = 0.;
     h.command(br#"{"cmd":"orbit_fit"}"#).unwrap();
-    assert_eq!(h.gpu.time.orbit.bodies()[0][1], 78. + 82.);
+    assert_eq!(
+        h.gpu.time.orbit.bodies()[0][1],
+        78. + h.gpu.time.orbit.curve()[1] as f32
+    );
     assert_eq!(h.gpu.time.orbit.fit().scale, 1.);
     assert_eq!(h.gpu.time.orbit.fit().peek, 0.);
 }
@@ -514,6 +522,52 @@ fn peek_vector(vectors: &Json, w: f32, h: f32, x: f32, y: f32) -> &Json {
     &v["expected"]
 }
 
+fn check_trails(
+    rows: &[[f32; 12]],
+    bodies: &[[f32; 12]],
+    n: usize,
+    rx: f32,
+    ry: f32,
+    arc: f32,
+    span: f32,
+) {
+    let point = |a: f32| (rx * a.sin(), ry * a.cos());
+    let tangent = |a: f32| {
+        let (x, y) = point(a);
+        let (nx, ny) = point(a + 0.01);
+        (nx - x, ny - y)
+    };
+    for (k, p) in rows.iter().enumerate() {
+        if n == 0 || k / n >= 150 / n {
+            assert_eq!(p[2], 0.);
+            continue;
+        }
+        let i = k % n;
+        let rec = bodies[SYSTEMS + i];
+        let (a, spin) = (rec[3], rec[8]);
+        let (dx, dy) = tangent(a);
+        let f = ((k / n) as f32 + 0.5) / (150 / n) as f32;
+        let reach = (2.5 * spin).clamp(-0.35, 0.35);
+        if reach == 0. {
+            assert_eq!(p[2], 0.);
+            continue;
+        }
+        let back = a - reach.signum() * 2.2 * bodies[i][2] / (dx.hypot(dy) / 0.01) - reach * f;
+        let (x, y) = point(back);
+        let (tx, ty) = tangent(back);
+        let d = ((k as f32 * 0.618034 + 0.17).fract() - 0.5) * (2. + 5. * f) / tx.hypot(ty);
+        assert!(
+            (p[0] - x + ty * d).hypot(p[1] - y - tx * d) < 0.01,
+            "grain {k} {p:?}"
+        );
+        if p[2] > 0. {
+            let actual = (p[0] / rx).atan2(p[1] / ry);
+            assert!((a - actual).sin() * spin > 0.);
+            assert!((back - arc).sin().atan2((back - arc).cos()).abs() <= span / 2. + 1e-5);
+        }
+    }
+}
+
 #[test]
 fn peek_opening_and_genesis_follow_the_ellipse() {
     let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
@@ -530,8 +584,12 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
         let surface = &layout["surface"];
         let fit = &layout["orbit"];
         let s = fit["scale"].number().unwrap();
-        let (cx, cy) = (fit["ox"].number().unwrap(), fit["oy"].number().unwrap());
-        let (rx, ry) = (250. * s, if cy == 0. { 130. } else { 62. * s });
+        let (arc, span) = (fit["arc"].number().unwrap(), fit["span"].number().unwrap());
+        let side = (86. + 66. * s) / (250. * s);
+        let (rx, ry) = (
+            250. * s,
+            (48. + 66. * s + fit["fy"].number().unwrap().abs()) / (1. - side * side).sqrt(),
+        );
         let width = surface["width"].number().unwrap();
         let height = surface["height"].number().unwrap();
         let left = surface["origin_x"].number().unwrap();
@@ -543,8 +601,7 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
             );
         };
         let on_curve = |p: &[f32; 12], a: f32| {
-            let th = a - 0.22 * (2. * a).sin();
-            let error = (p[0] - cx - rx * th.sin()).hypot(p[1] - cy - ry * th.cos());
+            let error = (p[0] - rx * a.sin()).hypot(p[1] - ry * a.cos());
             assert!(error < 0.01, "{error}px at {a}, {p:?}");
             assert!(p[0].abs() >= 78. + 66. * s || p[1].abs() >= 40. + 66. * s);
         };
@@ -576,16 +633,21 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
                 let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
                 let end = bodies[SYSTEMS + n - 1][1] as usize;
                 for (i, p) in bodies[..n].iter().enumerate() {
-                    on_curve(p, TAU * i as f32 / n as f32 + orbit.trace_phase());
+                    let a = TAU * i as f32 / n as f32 + orbit.trace_phase();
+                    let th = bodies[SYSTEMS + i][3];
+                    if span == TAU {
+                        on_curve(p, a - 0.22 * (2. * a).sin());
+                    } else {
+                        assert!((th - arc).sin().atan2((th - arc).cos()).abs() < span / 2.);
+                        on_curve(p, th);
+                    }
                     inside(p[0], p[1], 3. * p[2]);
                     if p[10] > 0. {
                         inside(p[8] - p[11], p[9], 0.);
                         inside(p[8] + p[11], p[9] + 40., 0.);
                     }
                 }
-                for (i, p) in rows[640..790].iter().enumerate() {
-                    on_curve(p, TAU * i as f32 / 150. + orbit.trace_phase());
-                }
+                check_trails(&rows[640..790], &bodies, n, rx, ry, arc, span);
                 for p in &rows[640..end] {
                     if p[2] > 0. {
                         inside(p[0], p[1], p[6]);
@@ -596,10 +658,26 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
                     assert!(wave.iter().any(|p| p[2] > 0.), "dark wave at {frame}");
                     waves += 1;
                     for (i, p) in wave.iter().enumerate() {
-                        on_curve(p, TAU * i as f32 / 480.);
+                        let u = i as f32 / 480.;
+                        let a = arc + span * (u - 0.5);
+                        on_curve(
+                            p,
+                            if span == TAU {
+                                a - 0.22 * (2. * a).sin()
+                            } else {
+                                a
+                            },
+                        );
+                        if span < TAU && i == 0 {
+                            assert_eq!(p[2], 0.);
+                            assert!(wave[2][2] > 0. && wave[2][2] < wave[36][2]);
+                        }
                         inside(p[0], p[1], p[6] + p[4].hypot(p[5]));
-                        let prev = wave[(i + 479) % 480];
-                        let next = wave[(i + 1) % 480];
+                        // The ends of an open arc have only one neighbour. Use the adjacent triple there.
+                        let j = if span == TAU { i } else { i.clamp(1, 478) };
+                        let p = wave[j];
+                        let prev = wave[(j + 479) % 480];
+                        let next = wave[(j + 1) % 480];
                         assert_ne!(p[1], next[1], "flat wave at {frame}/{i}");
                         let (dx, dy) = (p[0] - prev[0], p[1] - prev[1]);
                         let (ex, ey) = (next[0] - p[0], next[1] - p[1]);
@@ -624,6 +702,10 @@ fn peek_one_pixel_sweeps_glide_in_both_directions() {
     let vectors = Json::parse(include_bytes!("../../../desktop/peek_vectors.json")).unwrap();
     let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
     for (x, y, dx, dy, crescent) in [
+        (640, 232, 0, 1, false),
+        (338, 400, 1, 0, false),
+        (640, 533, 0, 1, false),
+        (100, 232, 0, 1, false),
         (640, 180, 0, 1, false),
         (640, 203, 0, 1, false),
         (640, 559, 0, 1, false),
@@ -662,10 +744,7 @@ fn peek_one_pixel_sweeps_glide_in_both_directions() {
                         cmd.push_str(&format!(r#","{name}":{n}"#));
                     }
                 }
-                cmd.push_str(&format!(
-                    r#","crescent_flip":{}}}"#,
-                    goal["crescent_flip"].flag().unwrap()
-                ));
+                cmd.push('}');
                 h.command(cmd.as_bytes()).unwrap();
             };
             send_fit(&mut h, at(index(0)));
@@ -706,20 +785,14 @@ fn peek_one_pixel_sweeps_glide_in_both_directions() {
             }
             let goal = at(index(10));
             let fit = h.gpu.time.orbit.fit();
-            let prefix = if crescent { "crescent_" } else { "" };
-            for (name, value) in [("ox", fit.x), ("oy", fit.y), ("scale", fit.scale)] {
-                assert!(
-                    (goal[&format!("{prefix}{name}")].number().unwrap() - value as f32).abs()
-                        < 0.001
-                );
+            for (name, value) in [("arc", fit.arc), ("span", fit.span), ("scale", fit.scale)] {
+                let delta = goal[name].number().unwrap() - value as f32;
+                assert!(delta.sin().atan2(delta.cos()).abs() < 0.001);
             }
-            let flip = crescent && goal["crescent_flip"].flag().unwrap();
-            assert!((fit.sign - if flip { -1. } else { 1. }).abs() < 0.001);
-            let ry = if crescent || fit.y.abs() > 1. {
-                62. * fit.scale
-            } else {
-                130.
-            };
+            assert_eq!((fit.x, fit.y, fit.sign), (0., 0., 1.));
+            let side = (86. + 66. * fit.scale) / (250. * fit.scale);
+            let ry = (48. + 66. * fit.scale + goal["fy"].number().unwrap().abs() as f64)
+                / (1. - side * side).sqrt();
             assert!((h.gpu.time.orbit.bodies()[SYSTEMS - 2][2] as f64 - ry).abs() < 0.001);
             assert!(peak < 18., "peak {peak} at {x},{y} reverse={reverse}");
         }
@@ -894,7 +967,27 @@ fn offscreen_abi() {
         assert_eq!(frame(1.4, 0).0["planets"].list().unwrap().len(), 9);
         assert!(command(r#"{"cmd":"close"}"#));
         assert_eq!(frame(0.8, 768).0["closing"].flag(), Some(true));
-        assert_eq!((*h).gpu.time.orbit.bodies()[SYSTEMS - 2][3], 5.);
+        let g = &(*h).gpu;
+        let folded = read(g, &g.rows);
+        let trails = &bytemuck::cast_slice::<_, [f32; 12]>(&folded)[640..790];
+        let bodies = g.time.orbit.bodies();
+        check_trails(
+            trails,
+            &bodies,
+            10,
+            250.,
+            g.time.orbit.curve()[1] as f32,
+            0.,
+            std::f32::consts::TAU,
+        );
+        for i in 0..10 {
+            let light = trails[i][2];
+            if i == 3 {
+                assert_eq!(light, 0.);
+            } else {
+                assert!(light > 0. && light < (0.55 * g.time.open().powi(2)).powf(2.2));
+            }
+        }
         assert_eq!(rook_engine_hit_test(h, 0., 0.), -1);
         assert!(frame(1.2, 0).0["planets"].list().unwrap().is_empty());
         assert!(command(r#"{"cmd":"diagram"}"#));
@@ -1139,10 +1232,17 @@ fn msl_shader_translation() {
 fn mid_flight_roster_churn_has_no_teleports() {
     use std::f64::consts::TAU;
     let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
-    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    for span in [TAU, std::f64::consts::PI, std::f64::consts::FRAC_PI_2] {
+        let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+        churn(&mut h, span);
+    }
+}
+
+fn churn(h: &mut EngineHandle, span: f64) {
+    use std::f64::consts::TAU;
     let mut max_delta_px = 0.0f32;
     let mut previous = HashMap::<String, (f32, f32)>::new();
-    let mut revision = 0;
+    let mut revision = h.revision.unwrap_or(0);
     for (n, frames) in [(1, 40), (2, 6), (3, 17), (16, 36), (5, 21), (2, 240)] {
         revision += 1;
         let mut ids = (0..n).collect::<Vec<_>>();
@@ -1161,7 +1261,7 @@ fn mid_flight_roster_churn_has_no_teleports() {
                 seats.insert(*i, o.angle(j));
             }
         }
-        h.command(format!(r#"{{"cmd":"snapshot","revision":{revision},"threads":[{threads}],"orrery":{{"want_open":true}}}}"#).as_bytes()).unwrap();
+        h.command(format!(r#"{{"cmd":"snapshot","revision":{revision},"orbit_fit":{{"span":{span}}},"threads":[{threads}],"orrery":{{"want_open":true}}}}"#).as_bytes()).unwrap();
         let o = &h.gpu.time.orbit;
         for (slot, id) in ids.iter().enumerate() {
             let angle = o.angle(slot);
@@ -1201,7 +1301,7 @@ fn mid_flight_roster_churn_has_no_teleports() {
             previous = current;
         }
     }
-    println!("Peak single-frame displacement: {max_delta_px:.4} px");
+    println!("Arc {span:.3}, peak single-frame displacement: {max_delta_px:.4} px");
     assert!(
         max_delta_px < 18.0,
         "maximum displacement {max_delta_px} px"
@@ -1215,6 +1315,145 @@ fn mid_flight_roster_churn_has_no_teleports() {
     for i in 0..3 {
         assert_eq!(h.gpu.time.orbit.angle(i), TAU * i as f64 / 3.);
     }
+}
+
+#[test]
+fn track_free_orbits_and_panel_header() {
+    use std::f32::consts::{PI, TAU};
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut revision = 0;
+    let mut scene = |h: &mut EngineHandle, mode: &str, fit: &str, threads: &str| {
+        revision += 1;
+        h.command(
+            format!(
+                r#"{{"cmd":"snapshot","revision":{revision},"mode":"{mode}","orbit_fit":{fit},
+            "threads":[{threads}],"orrery":{{"want_open":true}}}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    };
+    let roster = r#"{"id":"a","moons":[0.2]},{"id":"b"}"#;
+    for (mode, fit, span) in [
+        ("overlay", "{}", TAU),
+        ("peek", r#"{"span":3.141592653589793}"#, PI),
+        ("companion", "{}", TAU),
+    ] {
+        scene(&mut h, mode, fit, roster);
+        assert!(h.tick(1., None, 1., 0., 0.));
+        let o = &h.gpu.time.orbit;
+        let [rx, ry] = o.curve().map(|x| x as f32);
+        assert_eq!(o.fit().span as f32, span);
+        let bodies = o.bodies();
+        let data = read(&h.gpu, &h.gpu.rows);
+        let trails = &bytemuck::cast_slice::<_, [f32; 12]>(&data)[640..790];
+        check_trails(trails, &bodies, 2, rx, ry, 0., span);
+        for i in 0..2 {
+            let wake: Vec<_> = trails[i..].iter().step_by(2).map(|p| p[2]).collect();
+            assert!(wake[0] > 0.01 && wake.windows(2).all(|w| w[0] > w[1]));
+        }
+        if span < TAU {
+            let before = bodies[SYSTEMS][8];
+            assert!(before > 0.);
+            assert!(h.tick(5., None, 1., 0., 0.));
+            let reversed = h.gpu.time.orbit.bodies();
+            assert!(reversed[SYSTEMS][8] < 0.);
+            assert!(
+                ((reversed[SYSTEMS + 1][3] - reversed[SYSTEMS][3]).abs() - PI / 2.).abs() < 1e-5
+            );
+            let data = read(&h.gpu, &h.gpu.rows);
+            check_trails(
+                &bytemuck::cast_slice::<_, [f32; 12]>(&data)[640..790],
+                &reversed,
+                2,
+                rx,
+                ry,
+                0.,
+                span,
+            );
+        }
+        h.command(
+            format!(
+                r#"{{"cmd":"effect","event_id":{},"effect":"send","thread_id":"a"}}"#,
+                h.gpu.time.tick
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(h.tick(0.25, None, 1., 0., 0.));
+        let end = bodies[SYSTEMS + 1][1] as usize;
+        let data = read(&h.gpu, &h.gpu.rows);
+        assert!(
+            bytemuck::cast_slice::<_, [f32; 12]>(&data)[end..end + 72]
+                .iter()
+                .any(|p| p[2] > 0.5 && p[6] == 1.12)
+        );
+        h.command(
+            format!(
+                r#"{{"cmd":"effect","event_id":{},"effect":"launch","thread_id":"b"}}"#,
+                h.gpu.time.tick
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let birth = h.gpu.time.orbit.bodies()[SYSTEMS + 1][5];
+        assert!(birth < 0.);
+        assert!(h.tick(-birth, None, 1., 0., 0.));
+        assert!(h.gpu.time.orbit.wave().is_some());
+        let data = read(&h.gpu, &h.gpu.rows);
+        let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
+        let wave = &rows[end..end + 480];
+        assert!(wave[240][2] > 0.5);
+        assert!(rows[641..790].iter().step_by(2).all(|p| p[2] == 0.));
+        if span < TAU {
+            assert_eq!(wave[0][2], 0.);
+            assert!(wave[2][2] > 0. && wave[2][2] < wave[36][2]);
+            assert!(wave[479][2] > 0. && wave[479][2] < wave[444][2]);
+        } else {
+            assert!(wave[0][2] > 0.1 && wave[479][2] > 0.1);
+        }
+        scene(&mut h, mode, fit, "");
+        assert!(h.tick(DT, None, 1., 0., 0.));
+        let data = read(&h.gpu, &h.gpu.rows);
+        assert!(
+            bytemuck::cast_slice::<_, [f32; 12]>(&data)[640..790]
+                .iter()
+                .all(|p| p[2] == 0.)
+        );
+        h.command(br#"{"cmd":"close"}"#).unwrap();
+        assert!(h.tick(2.1, None, 1., 0., 0.));
+    }
+    scene(&mut h, "companion", "{}", roster);
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    let [x, y, ..] = h.gpu.time.orbit.bodies()[0];
+    assert_eq!(h.hit(x, y), 0);
+    scene(&mut h, "panel", "{}", roster);
+    h.command(br#"{"cmd":"effect","event_id":99999,"effect":"launch","thread_id":"a"}"#)
+        .unwrap();
+    h.command(br#"{"cmd":"roster","planets":[{"id":"a"}]}"#).unwrap();
+    h.command(br#"{"cmd":"open"}"#).unwrap();
+    assert!(h.command(br#"{"cmd":"bang","index":0}"#).is_none());
+    let mut pixels = vec![0; 740 * 480 * 4];
+    for dt in [0., 0.8] {
+        assert!(h.pixels(dt, 740, 480, 1., 370., 240., &mut pixels));
+        let l = Json::parse(h.layout().as_bytes()).unwrap();
+        assert_eq!(l["form"].text(), Some("loop"));
+        assert_eq!(l["open"].number(), Some(0.));
+        assert!(l["planets"].list().unwrap().is_empty());
+        assert_eq!(h.hit(x, y), -1);
+        assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(pixels.chunks_exact(4).enumerate().all(
+            |(i, p)| p[3] == 0 || (i % 740).abs_diff(370) < 105 && (i / 740).abs_diff(240) < 75
+        ));
+    }
+    h.command(br#"{"cmd":"snapshot","revision":100,"mode":"panel","voice":{"state":"listening"},"threads":[{"id":"a"}],"orrery":{"want_open":true}}"#).unwrap();
+    assert!(h.tick(0.5, None, 1., 0., 0.));
+    assert_eq!(h.gpu.presence.name, "helix");
+    assert_eq!(h.gpu.time.open(), 0.);
+    h.command(br#"{"cmd":"effect","event_id":100000,"effect":"shimmer","kind":"containment_break"}"#)
+        .unwrap();
+    assert!(h.gpu.effects_uniform().slots.iter().any(|s| s.kind != 0));
 }
 
 #[test]

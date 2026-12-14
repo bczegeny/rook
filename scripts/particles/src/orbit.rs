@@ -4,14 +4,13 @@ use crate::json::{Json, quote};
 
 pub const PLANETS: usize = 16;
 pub const MOONS: usize = 6;
-// Body storage holds the planets, moon slots, orbit dimensions, trace seats and grain ranges.
+// Body storage holds the planets, moon slots, orbit dimensions and grain ranges.
 pub const SYSTEMS: usize = PLANETS * (1 + MOONS) + 2;
 pub const THROWS: usize = SYSTEMS + PLANETS;
 pub type Seed = [f32; 16];
 
-fn scale(count: f64) -> (f64, f64) {
-    let k = ((count - 3.) / 9.).clamp(0., 1.);
-    (1. - 0.3 * k, 1. + 0.16 * k)
+fn scale(count: f64) -> f64 {
+    1. - 0.3 * ((count - 3.) / 9.).clamp(0., 1.)
 }
 pub fn peel(progress: f64, lag: f64) -> f64 {
     let start = 0.10 + 0.34 * lag;
@@ -24,26 +23,14 @@ pub fn swirl(progress: f64, lag: f64) -> (f64, f64) {
 const EDGE: f64 = 346.;
 const MIN_SCALE: f64 = 0.8;
 const REACH: f64 = 1.95;
-const SYSTEM_WIDTH: f64 = 2.67;
 const SYSTEM_HEIGHT: f64 = 1.92;
 const NAME_GAP: f64 = 8.0;
 const NAME_ROW: f64 = 14.0 + 8.0;
 const NAME_SPACE: f64 = 24.0;
 const MOON_ORBIT: f64 = 2.35;
 const MOON_ASPECT: f64 = 0.68;
-const CRESCENT_ARC: f64 = 1.5;
-const EDGE_U: f64 = 0.035;
-
-fn arc_u(theta: f64) -> f64 {
-    (theta + PI).rem_euclid(TAU) / TAU
-}
-
-fn whole(crescent: bool, theta: f64) -> f64 {
-    if !crescent {
-        return 1.0;
-    }
-    let u = arc_u(theta);
-    smooth(u / EDGE_U) * smooth((1.0 - u) / EDGE_U)
+fn signed(angle: f64) -> f64 {
+    (angle + PI).rem_euclid(TAU) - PI
 }
 
 #[derive(Clone, Copy, Default)]
@@ -61,18 +48,37 @@ pub(crate) struct Fit {
     pub scale: f64,
     pub sign: f64,
     pub peek: f64,
+    pub arc: f64,
+    pub span: f64,
+    pub left: f64,
+    pub right: f64,
+    pub cy: f64,
+    rx: f64,
     ry: f64,
 }
 
 impl Fit {
-    const IDENTITY: Self = Self {
-        x: 0.,
-        y: 0.,
-        scale: 1.,
-        sign: 1.,
-        peek: 0.,
-        ry: 0.,
-    };
+    fn round(scale: f64, fy: f64, span: f64) -> Self {
+        let side = (86. + 66. * scale) / (250. * scale);
+        Self {
+            x: 0.,
+            y: 0.,
+            scale,
+            sign: 1.,
+            peek: 0.,
+            arc: 0.,
+            span,
+            left: -EDGE * scale,
+            right: EDGE * scale,
+            cy: 0.,
+            rx: 250. * scale,
+            ry: (48. + 66. * scale + fy.abs()) / (1. - side * side).sqrt(),
+        }
+    }
+
+    pub fn rotation(self) -> f64 {
+        smooth((self.span - PI) / PI)
+    }
 
     fn parse(cmd: &Json, crescent: bool) -> Option<Self> {
         let number = |key: &str, default| match cmd[key] {
@@ -80,6 +86,22 @@ impl Fit {
             Json::Num(n) if (n as f32).is_finite() => Some(n),
             _ => None,
         };
+        if cmd["ox"] == Json::Null && cmd["oy"] == Json::Null && cmd["crescent_oy"] == Json::Null {
+            let scale = number("scale", 1.)?;
+            let span = number("span", TAU)?;
+            let mut fit = Self::round(scale, number("fy", 0.)?, span);
+            fit.peek = 1.;
+            fit.arc = signed(number("arc", 0.)?);
+            fit.left = number("left", fit.left)?;
+            fit.right = number("right", fit.right)?;
+            return ((MIN_SCALE..=1.).contains(&scale)
+                && span > 0.
+                && span <= TAU
+                && fit.left <= 0.
+                && fit.right >= 0.)
+                .then_some(fit);
+        }
+        // Older orbit_fit_v2 hosts still supply two explicit offsets.
         let (x, y, scale) = if crescent {
             ("crescent_ox", "crescent_oy", "crescent_scale")
         } else {
@@ -93,7 +115,13 @@ impl Fit {
         Some(Self {
             x: number(x, 0.)?,
             y,
+            cy: if crescent { 20. * sign * scale } else { 0. },
             scale,
+            arc: 0.,
+            span: if crescent { PI } else { TAU },
+            rx: if crescent { 272. } else { 250. } * scale,
+            left: number(x, 0.)? - EDGE * scale,
+            right: number(x, 0.)? + EDGE * scale,
             sign,
             peek: 1.,
             ry: if !crescent && y == 0. {
@@ -104,28 +132,11 @@ impl Fit {
         })
     }
 
-    // The GPU receives these same radii and center offset. Peek reserves a fixed width for every roster.
-    fn curve(self, spread: f64, crescent: bool) -> [f64; 3] {
-        let (rx, ry, cy) = if crescent {
-            (272., 62., 20.)
-        } else {
-            (250., 66., 24.)
-        };
-        let legacy = 1. - self.peek;
-        [
-            rx * (self.scale + legacy * (spread - 1.)),
-            self.ry + legacy * ry * (0.6 + 0.4 * spread * spread),
-            if crescent {
-                cy * self.scale * self.sign
-            } else {
-                cy * legacy
-            },
-        ]
-    }
-
-    pub fn seat(self, sine: f64, depth: f64, spread: f64, crescent: bool) -> (f64, f64) {
-        let [rx, ry, cy] = self.curve(spread, crescent);
-        (self.x + rx * sine, self.y + cy + ry * self.sign * depth)
+    pub fn seat(self, sine: f64, depth: f64) -> (f64, f64) {
+        (
+            self.x + self.rx * sine,
+            self.y + self.cy + self.ry * self.sign * depth,
+        )
     }
 
     fn name_top(self, place: Place) -> f64 {
@@ -135,7 +146,7 @@ impl Fit {
 
     // Exact critically damped step. Changing the target preserves the current position and velocity.
     fn advance(&mut self, velocity: &mut Self, target: Self, dt: f64) {
-        const OMEGA: f64 = 6.;
+        const OMEGA: f64 = 12.;
         let decay = (-OMEGA * dt).exp();
         let spring = |x: &mut f64, v: &mut f64, goal: f64| {
             let d = *x - goal;
@@ -151,6 +162,13 @@ impl Fit {
         spring(&mut self.y, &mut velocity.y, target.y);
         spring(&mut self.scale, &mut velocity.scale, target.scale);
         spring(&mut self.sign, &mut velocity.sign, target.sign);
+        spring(&mut self.cy, &mut velocity.cy, target.cy);
+        spring(&mut self.rx, &mut velocity.rx, target.rx);
+        spring(&mut self.span, &mut velocity.span, target.span);
+        let arc = self.arc + signed(target.arc - self.arc);
+        spring(&mut self.arc, &mut velocity.arc, arc);
+        spring(&mut self.left, &mut velocity.left, target.left);
+        spring(&mut self.right, &mut velocity.right, target.right);
         spring(&mut self.ry, &mut velocity.ry, target.ry);
         spring(&mut self.peek, &mut velocity.peek, target.peek);
     }
@@ -298,6 +316,9 @@ impl ThreadSpec {
 // Each planet owns its seat spring. A roster change transfers it by ID, including its velocity.
 struct Planet {
     seat: Spring,
+    angle: Spring,
+    slot: f64,
+    spin: f64,
     phase: f64,
     rhythm: f64,
     size: f64,
@@ -313,7 +334,6 @@ struct Planet {
     event: [f32; 4],
     name_half: f64,
     behind: f64,
-    low: f64,
     lift: f64,
     place: Place,
 }
@@ -332,10 +352,13 @@ impl Planet {
             moon1,
             name_half,
             behind,
-            low,
+            _,
         ] = seed.map(f64::from);
         Self {
             seat: Spring::settled(seat),
+            angle: Spring::default(),
+            slot: 0.,
+            spin: 0.,
             phase,
             rhythm,
             size,
@@ -351,36 +374,21 @@ impl Planet {
             event: [-1., 2., -1., 0.],
             name_half,
             behind,
-            low,
             lift: 0.0,
             place: Place::default(),
         }
     }
 
-    fn place(&mut self, trace_phase: f64, (shrink, spread): (f64, f64), crescent: bool, fit: Fit) {
-        let raw = self.seat.value + trace_phase;
-        let th = if crescent {
-            ((2.0 * arc_u(raw) - 1.0) * CRESCENT_ARC.sin()).asin()
-        } else {
-            raw - 0.22 * (2.0 * raw).sin()
-        };
-        let (sin, depth) = th.sin_cos();
+    fn place(&mut self, shrink: f64, fit: Fit) {
+        let (sin, depth) = self.angle.value.sin_cos();
         let radius = 15.0 * shrink * (1.0 + 0.16 * depth) * self.size * (1.0 + 0.16 * self.lift);
-        let (mut x, mut y) = fit.seat(sin, depth, spread, crescent);
-        if fit.peek < 1. {
-            let side = (EDGE - SYSTEM_WIDTH * radius).max(0.0);
-            let top = if crescent { -67. } else { -120. };
-            let foot = 303.0 - 24.0 - self.low - NAME_GAP - 14.0;
-            x += (1. - fit.peek) * (soft_limit(x, -side, side) - x);
-            y += (1. - fit.peek) * (soft_limit(y, top + 24.0 + REACH * radius, foot) - y);
-        }
+        let (x, y) = fit.seat(sin, depth);
         self.place = Place {
             x,
             y,
             depth,
             radius: radius * fit.scale,
         };
-        self.low = SYSTEM_HEIGHT * radius;
     }
 }
 
@@ -392,7 +400,7 @@ pub struct Orbit {
     pub(crate) crescent: bool,
     planets: Vec<Planet>,
     population: Spring,
-    seats: Option<Vec<f64>>,
+    sway: f64,
     name_spans: Vec<[f64; 2]>,
     trace_phase: f64,
     hover: Option<usize>,
@@ -413,7 +421,12 @@ impl Orbit {
                 p
             })
             .collect();
-        Self::from_planets(planets, 0., false, [Fit::IDENTITY; 2])
+        Self::from_planets(
+            planets,
+            0.,
+            false,
+            [Fit::round(1., 0., TAU), Fit::round(1., 0., PI)],
+        )
     }
 
     fn from_planets(planets: Vec<Planet>, phase: f64, crescent: bool, fits: [Fit; 2]) -> Self {
@@ -423,7 +436,7 @@ impl Orbit {
             targets: fits,
             velocities: [Fit::default(); 2],
             crescent,
-            seats: None,
+            sway: 0.,
             name_spans: Vec::new(),
             population: Spring::settled(planets.len() as f64),
             planets,
@@ -447,7 +460,7 @@ impl Orbit {
                 .iter()
                 .all(|(k, _)| k == "cmd" || k == "optional")
             {
-                [Fit::IDENTITY; 2]
+                [Fit::round(1., 0., TAU), Fit::round(1., 0., PI)]
             } else {
                 [Fit::parse(cmd, false)?, Fit::parse(cmd, true)?]
             },
@@ -460,7 +473,16 @@ impl Orbit {
     }
 
     pub(crate) fn apply_fit(&mut self, fits: [Fit; 2], open: bool) {
+        let previous = self.targets[self.crescent as usize];
         self.targets = fits;
+        if open && previous.span == TAU && fits[self.crescent as usize].span < TAU {
+            self.slots();
+        } else if open && previous.span < TAU && fits[self.crescent as usize].span == TAU {
+            for p in &mut self.planets {
+                let raw = p.seat.value + self.trace_phase;
+                p.angle.target = raw - 0.22 * (2. * raw).sin();
+            }
+        }
         if !open {
             self.snap_fit();
         }
@@ -490,14 +512,54 @@ impl Orbit {
         self.place();
     }
 
+    // Freeze the circular order when the window trims or the roster changes.
+    // A seat crossing the back of the ellipse must never swap the two end slots.
+    fn slots(&mut self) {
+        let arc = self.targets[self.crescent as usize].arc;
+        let mut order: Vec<_> = (0..self.len()).collect();
+        order.sort_by(|&a, &b| {
+            let relative = |i: usize| signed(self.planets[i].seat.value + self.trace_phase - arc);
+            relative(a).total_cmp(&relative(b))
+        });
+        for (rank, i) in order.into_iter().enumerate() {
+            self.planets[i].slot = (rank as f64 + 0.5) / self.len() as f64 - 0.5;
+        }
+    }
+
     fn place(&mut self) {
-        let size = scale(self.population.value);
+        self.slots();
+        self.advance_planets(0.);
+    }
+
+    fn advance_planets(&mut self, dt: f64) {
         let fit = self.fit();
+        let partial = self.targets[self.crescent as usize].span < TAU;
+        let sway = 0.25 * (TAU * self.sway / 16.).sin() / self.len().max(1) as f64;
+        let size = scale(self.population.value);
         for p in &mut self.planets {
-            p.place(self.trace_phase, size, self.crescent, fit);
-            if fit.peek > 0. {
-                p.behind = 0.;
+            let raw = p.seat.value + self.trace_phase;
+            let target = if partial {
+                fit.arc + fit.span * (p.slot + sway)
+            } else {
+                raw - 0.22 * (2. * raw).sin()
+            };
+            let old = p.angle.value;
+            if dt == 0. {
+                p.angle = Spring::settled(target);
+            } else {
+                // Full-ring motion follows the seat exactly while any residual window offset decays.
+                if !partial {
+                    p.angle.value += signed(target - p.angle.target);
+                }
+                p.angle.target = p.angle.value + signed(target - p.angle.value);
+                p.angle.step(dt);
             }
+            p.spin = if dt > 0. {
+                signed(p.angle.value - old) / dt
+            } else {
+                0.
+            };
+            p.place(size, fit);
         }
         self.name_spans = place_names(&self.planets, fit);
     }
@@ -541,7 +603,6 @@ impl Orbit {
             if let Some(old) = self.planets.iter().find(|q| q.id == p.id) {
                 if open {
                     p.seat = old.seat;
-                    p.low = old.low;
                 }
                 p.phase = old.phase;
                 if !old.landed || p.landed || old.event[2] < 0. {
@@ -556,13 +617,29 @@ impl Orbit {
         if open {
             next.population = self.population;
             next.population.target = next.len() as f64;
+            let same_ids = self.len() == next.len() && next.planets.iter().all(|p| self.index(&p.id).is_some());
             next.rebalance(self, values);
+            next.sway = self.sway;
+            next.targets = self.targets;
             next.place();
+            for p in &mut next.planets {
+                if let Some(old) = self.planets.iter().find(|q| q.id == p.id) {
+                    if same_ids {
+                        p.slot = old.slot;
+                    }
+                    p.angle = old.angle;
+                    p.spin = old.spin;
+                    p.place(
+                        scale(next.population.value),
+                        next.fits[next.crescent as usize],
+                    );
+                }
+            }
+            next.name_spans = place_names(&next.planets, next.fit());
         }
         next.y = self.y;
         next.targets = self.targets;
         next.velocities = self.velocities;
-        next.seats = self.seats.clone();
         next.hover_k = self.hover_k;
         next.hover_a = self.hover_a;
         next
@@ -611,9 +688,9 @@ impl Orbit {
         }
     }
 
-    pub(crate) fn curve(&self) -> [f64; 3] {
-        self.fit()
-            .curve(scale(self.population.value).1, self.crescent)
+    pub(crate) fn curve(&self) -> [f64; 2] {
+        let fit = self.fit();
+        [fit.rx, fit.ry]
     }
 
     #[cfg(test)]
@@ -672,28 +749,6 @@ impl Orbit {
             .find(|age| (-0.30..0.57).contains(age))
     }
 
-    pub(crate) fn streams(&mut self, closing: bool) {
-        if !closing {
-            self.seats = None;
-            return;
-        }
-        self.seats.get_or_insert_with(|| {
-            let mut a = self
-                .planets
-                .iter()
-                .filter(|p| p.event[2] < 0.)
-                .map(|p| p.seat.value.rem_euclid(TAU))
-                .collect::<Vec<_>>();
-            a.sort_by(f64::total_cmp);
-            a.dedup();
-            if a.len() > 5 {
-                (0..5).map(|i| a[i * a.len() / 5]).collect()
-            } else {
-                a
-            }
-        });
-    }
-
     pub fn step(&mut self, dt: f32, hover: Option<usize>, closing: f32) {
         let dt = f64::from(dt).clamp(0.0, 0.1);
         for i in 0..2 {
@@ -703,17 +758,13 @@ impl Orbit {
         let hovered = f64::from(u8::from(self.hover.is_some()));
         self.hover_k += (hovered - self.hover_k) * (1.0 - (-dt / 0.3).exp());
         self.hover_a = ramp(self.hover_a, hovered, dt / 0.25);
-        self.trace_phase +=
-            0.09 * (1.0 - self.hover_k) * dt * (1.0 + 9.0 * smooth(f64::from(closing) / 0.14));
-
-        // Python fits names against the last drawn positions before advancing the planets.
-        let fit = self.fit();
-        if fit.peek == 0. {
-            self.name_spans = place_names(&self.planets, fit);
+        let pace = dt * (1. - self.hover_k);
+        self.sway += pace;
+        if self.targets[self.crescent as usize].span == TAU {
+            self.trace_phase += 0.09 * pace * (1. + 9. * smooth(f64::from(closing) / 0.14));
         }
         let lift_ease = 1.0 - (-dt / 0.22).exp();
         self.population.step(dt);
-        let size = scale(self.population.value);
         for (index, planet) in self.planets.iter_mut().enumerate() {
             let lift = f64::from(u8::from(self.hover == Some(index)));
             planet.lift += (lift - planet.lift) * lift_ease;
@@ -725,31 +776,15 @@ impl Orbit {
             }
             planet.seat.step(dt);
             planet.phase += dt * planet.rhythm;
-            planet.place(self.trace_phase, size, self.crescent, fit);
-
-            let Place {
-                x,
-                y,
-                depth,
-                radius,
-            } = planet.place;
-            let r = REACH * radius;
-            let behind = !self.crescent && depth < 0.0 && x.abs() < 70.0 + r && y.abs() < 32.0 + r;
-            planet.behind = ramp(planet.behind, f64::from(u8::from(behind)), dt / 0.5);
         }
-        if fit.peek > 0. {
-            self.name_spans = place_names(&self.planets, fit);
-        }
+        self.advance_planets(dt);
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let mut nearest = None;
         let mut best = f64::INFINITY;
         for (index, planet) in self.planets.iter().enumerate() {
-            if planet.event[2] >= 0.
-                || planet.event[1] < 0.
-                || whole(self.crescent, planet.seat.value + self.trace_phase) < 0.05
-            {
+            if planet.event[2] >= 0. || planet.event[1] < 0. {
                 continue;
             }
             let place = planet.place;
@@ -766,19 +801,9 @@ impl Orbit {
 
     pub fn bodies(&self) -> Vec<[f32; 12]> {
         let mut bodies = vec![[0.0; 12]; THROWS];
-        let seats = self.seats.as_deref().unwrap_or_default();
         let lane = self.fit();
-        let [rx, ry, cy] = self.curve();
-        bodies[SYSTEMS - 2][..4].copy_from_slice(&[
-            self.len() as f32,
-            rx as f32,
-            ry as f32,
-            seats.len() as f32,
-        ]);
-        for (j, &seat) in seats.iter().enumerate() {
-            bodies[SYSTEMS - 1][j] = seat as f32;
-        }
-        bodies[SYSTEMS - 2][7] = cy as f32;
+        let [rx, ry] = self.curve();
+        bodies[SYSTEMS - 2][..3].copy_from_slice(&[self.len() as f32, rx as f32, ry as f32]);
         let moon_open = (1.0 - MOON_ASPECT * MOON_ASPECT).sqrt();
         for (index, planet) in self.planets.iter().enumerate() {
             let Place {
@@ -788,21 +813,22 @@ impl Orbit {
                 radius,
             } = planet.place;
             let y = y + f64::from(self.y);
-            let raw = planet.seat.value + self.trace_phase;
-            let edge = whole(self.crescent, raw);
-            bodies[SYSTEMS + index][..3].copy_from_slice(&[
+            let u = 0.5 + signed(planet.angle.value - lane.arc) / lane.span;
+            bodies[SYSTEMS + index][..4].copy_from_slice(&[
                 planet.range[0] as f32,
                 planet.range[1] as f32,
-                arc_u(raw) as f32,
+                u as f32,
+                signed(planet.angle.value) as f32,
             ]);
             bodies[SYSTEMS + index][4..8].copy_from_slice(&planet.event);
+            bodies[SYSTEMS + index][8] = planet.spin as f32;
             let pointed = self.hover == Some(index);
             let dim = if pointed {
                 1.0
             } else {
                 1.0 - 0.45 * self.hover_k
             };
-            let light = (1.0 - 0.85 * smooth(planet.behind)) * dim * edge;
+            let light = (1.0 - 0.85 * smooth(planet.behind)) * dim;
             let spin = TAU * planet.phase / planet.lap;
             let grain_rad = 1.12 * (1.15 + 0.12 * depth);
             let [left, right] = self.name_spans[index];
@@ -814,7 +840,7 @@ impl Orbit {
             } else {
                 0.90 * dim * smooth((depth + 0.25) / 0.4)
             };
-            let mut alpha = (0.70 + 0.3 * (0.5 + 0.5 * depth)) * name_light * edge;
+            let mut alpha = (0.70 + 0.3 * (0.5 + 0.5 * depth)) * name_light;
             if alpha <= 0.01 || (!pointed && fit < 32.0 && fit < 2.0 * planet.name_half - 0.5) {
                 alpha = 0.0;
             }
@@ -883,10 +909,10 @@ impl Orbit {
         let progress = if closing { 1. - open as f64 } else { 0. };
         let k = 1. - peel(progress, 0.);
         let anchor = f64::from(offset + fold_y) + k * f64::from(self.y - fold_y);
-        let (sin, cos) = swirl(progress, 0.).1.sin_cos();
+        let (sin, cos) = (swirl(progress, 0.).1 * self.fit().rotation()).sin_cos();
         let aspect = rows[SYSTEMS - 2][1] as f64 / rows[SYSTEMS - 2][2] as f64;
         let fit = self.fit();
-        let cy = fit.y + f64::from(rows[SYSTEMS - 2][7]);
+        let cy = fit.y + fit.cy;
         let mut comma = "";
         for (i, p) in self.planets.iter().enumerate() {
             let mut alpha = rows[i][10] as f64 * smooth((open as f64 - 0.7) / 0.3);
@@ -921,7 +947,7 @@ impl Orbit {
 }
 
 fn place_names(planets: &[Planet], fit: Fit) -> Vec<[f64; 2]> {
-    let (left, right) = (fit.x - EDGE * fit.scale, fit.x + EDGE * fit.scale);
+    let (left, right) = (fit.left, fit.right);
     let tops = planets
         .iter()
         .map(|planet| fit.name_top(planet.place))
@@ -1019,18 +1045,4 @@ fn ramp(value: f64, target: f64, delta: f64) -> f64 {
 fn smooth(value: f64) -> f64 {
     let k = value.clamp(0.0, 1.0);
     k * k * (3.0 - 2.0 * k)
-}
-
-fn soft_limit(mut value: f64, lo: f64, hi: f64) -> f64 {
-    const WIDTH: f64 = 16.0;
-    if lo >= hi {
-        return (lo + hi) / 2.0;
-    }
-    if value > hi - WIDTH {
-        value = hi - WIDTH * (-(value - hi + WIDTH) / WIDTH).exp();
-    }
-    if value < lo + WIDTH {
-        value = lo + WIDTH * ((value - lo - WIDTH) / WIDTH).exp();
-    }
-    value
 }

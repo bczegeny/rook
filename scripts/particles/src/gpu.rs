@@ -669,7 +669,6 @@ impl Engine {
             self.presence.form_y = self.form_y;
         }
         let carry = self.carry_step(steps, out.is_some());
-        self.time.orbit.streams(self.time.closing);
         let show_diagram = self.presence.name == "render";
         let busy = self.time.open() > 0. && !show_diagram;
         let wide = busy || self.presence.wide() || self.still != u32::MAX;
@@ -803,20 +802,12 @@ impl Engine {
             version: 3,
         };
         let o = &self.time.orbit;
-        let [rx, ry, curve_y] = o.curve();
+        let [rx, ry] = o.curve();
         let orbit = OrbitUniform {
-            center: [fit.x as f32, o.y + (fit.y + curve_y) as f32],
+            center: [fit.x as f32, o.y + (fit.y + fit.cy) as f32],
             radii: [rx as f32, ry as f32],
-            arc_start: if o.crescent {
-                -1.5
-            } else {
-                -std::f32::consts::PI
-            },
-            arc_span: if o.crescent {
-                3.
-            } else {
-                std::f32::consts::TAU
-            },
+            arc_start: (fit.arc - fit.span / 2.) as f32,
+            arc_span: fit.span as f32,
             open: self.time.open(),
             closing: self.time.closing as u8 as f32,
             fit_origin: [fit.x as f32, o.y + fit.y as f32],

@@ -9,7 +9,6 @@ struct Body { place: vec4f, motion: vec4f, label: vec4f }
 const TAU = 6.28318530718;
 // Body slots match orbit.rs. Each planet owns six consecutive moon slots.
 const ORBIT = 112u;
-const SEATS = 113u;
 const SYSTEMS = 114u;
 const THROWS = 130u;
 fn rotate(p: vec2f, a: f32) -> vec2f {
@@ -110,10 +109,6 @@ fn swirl(progress: f32, lag: f32) -> vec2f {
     return vec2f(q, 7.0*q*(0.4+0.6*q));
 }
 
-fn arc_u(theta: f32) -> f32 {
-    return fract((theta + 3.14159265) / TAU);
-}
-
 fn orbit_center() -> vec2f {
     return lane.center;
 }
@@ -124,84 +119,56 @@ fn orbit_tangent(delta: vec2f) -> vec2f {
     return vec2f(delta.y * aspect, -delta.x / aspect);
 }
 
-fn orbit(a: f32) -> vec3f {
-    let crescent = lane.crescent > 0.0;
-    let th = select(a - 0.22 * sin(2.0 * a), asin(mix(sin(lane.arc_start), sin(lane.arc_start + lane.arc_span), arc_u(a))), crescent);
+fn orbit_at(th: f32) -> vec3f {
     let depth = cos(th);
     let xy = orbit_center() + lane.radii * vec2f(sin(th), lane.sign * depth);
     return vec3f(xy, depth);
 }
 
-fn trace(s: Seed) -> Particle {
-    let a = TAU*s.id.z/150.0;
-    let angle = a + lane.trace_phase;
-    let pt = orbit(angle);
-    let crescent = lane.crescent > 0.0;
-    let progress = 1.0 - lane.open;
-    var xy = pt.xy;
-    if !crescent && lane.closing == 0.0 {
-        xy = mix(pt.xy, lane.fit_origin, 0.75*progress*progress*progress*(1.0-lane.peek));
+fn rotation() -> f32 {
+    return smoothstep(0.5 * TAU, TAU, lane.arc_span);
+}
+
+fn orbit(u: f32) -> vec3f {
+    let th = lane.arc_start + lane.arc_span * u;
+    return orbit_at(th - rotation() * 0.22 * sin(2.0 * th));
+}
+
+fn window_fade(u: f32) -> f32 {
+    return mix(smoothstep(0.0, 0.075, min(u, 1.0 - u)), 1.0, rotation());
+}
+
+const TRAIL_SECONDS = 2.5;
+const TRAIL_MAX = 0.35;
+fn trail(s: Seed) -> Particle {
+    let n = lane.planet_count;
+    let k = u32(s.id.z);
+    if n == 0u || k / n >= 150u / n { return Particle(); }
+    let i = k % n;
+    let m = 150u / n;
+    let b = bodies[i];
+    let rec = bodies[SYSTEMS + i];
+    let th = rec.place.w;
+    let spin = rec.label.x;
+    let f = (f32(k / n) + 0.5) / f32(m);
+    let reach = clamp(spin * TRAIL_SECONDS, -TRAIL_MAX, TRAIL_MAX);
+    // Start the tail at the edge of the planet's moons.
+    let speed = max(length(orbit_at(th + 0.01).xy - orbit_at(th).xy) / 0.01, 1.0);
+    let back = th - sign(reach) * 2.2 * b.place.z / speed - reach * f;
+    let pt = orbit_at(back);
+    let along = normalize(orbit_at(back + 0.01).xy - pt.xy);
+    let hash = fract(f32(k) * 0.618034 + 0.17);
+    let xy = pt.xy + vec2f(-along.y, along.x) * (hash - 0.5) * (2.0 + 5.0 * f);
+    var v = 0.55 * pow(1.0 - f, 1.6) * smoothstep(0.0, 0.08, abs(reach)) * min(b.place.w, 1.0);
+    let center = lane.arc_start + 0.5 * lane.arc_span;
+    let delta = atan2(sin(back - center), cos(back - center));
+    v *= window_fade(0.5 + delta / lane.arc_span);
+    let event = rec.motion;
+    if event.x >= 0.0 {
+        v *= bang_formed(event.y) * (1.0 - smoothstep(0.0, 0.5, event.z));
     }
-    var v = 0.30 * (0.55 + 0.45 * (0.5 + 0.5 * pt.z));
-    if !crescent && lane.closing == 0.0 {
-        v *= smoothstep(0.3, 1.0, lane.open);  // The line fades in as the opening wave settles onto it.
-    }
-    if crescent {
-        let u = arc_u(angle);
-        v *= smoothstep(0.0, 0.035, u) * smoothstep(0.0, 0.035, 1.0 - u);
-        if lane.open < 1.0 {
-            if lane.crescent < 1.5 {
-                let drawn = 0.56 * (1.0 - progress * progress * progress);
-                let d = abs(u - 0.5);
-                let lead = (drawn - d) / 0.025;
-                v *= smoothstep(0.0, 0.05, drawn - d) * (1.0 + 2.5 * exp(-0.5 * lead * lead));
-            } else {
-                v *= lane.open;
-            }
-        }
-    }
-    for (var i = 0; i < i32(lane.planet_count); i++) {
-        let b = bodies[i];
-        let r = b.place.z * 1.95 * 1.25;
-        v *= smoothstep(r, 1.6*r, distance(xy,b.place.xy));
-        if abs(xy.y - b.label.y - 7.0) < 12.0 {
-            v *= smoothstep(4.0,10.0,abs(xy.x - b.place.x) - b.label.w);
-        }
-    }
-    v = pow(v, 2.2);
-    if lane.closing > 0.0 {
-        let gather = smoothstep(0.06,0.56,progress);
-        let n = u32(bodies[ORBIT].place.w);
-        if n == 0u {
-            v *= lane.open;
-        } else {
-            var seats = array<f32,5>(bodies[SEATS].place.x,bodies[SEATS].place.y,
-                bodies[SEATS].place.z,bodies[SEATS].place.w,bodies[SEATS].motion.x);
-            var arc = 0u;
-            while arc<n && seats[arc]<a { arc++; }
-            var end = seats[0]+TAU;
-            var start = seats[n-1u]-TAU;
-            if arc<n { end=seats[arc]; }
-            if arc>0u { start=seats[arc-1u]; }
-            let span = end-start;
-            let sweep = min(TAU/5.0,0.65*span);
-            let lag = min(1.0,(end-a)/sweep);
-            let u = peel(progress,lag);
-            let t = u - 1.65*u*u*(1.0-u)*lag;
-            let th = angle + min(end-a,(a-start)*sweep/(span-sweep))*gather;
-            let fold_y = select(icon.rest_y,icon.form_y,icon.mode.y > 0.0);
-            let point = orbit(th);
-            let delta = point.xy - orbit_center();
-            let turn = swirl(progress,lag).y;
-            let rim_pt = orbit_center() + delta*cos(turn) + orbit_tangent(delta)*sin(turn);
-            xy = mix(rim_pt,vec2f(0,fold_y),t);
-            let rim = 1.0-smoothstep(0.15,0.55,progress);
-            let glow = 0.55*gather;
-            let trail = glow*smoothstep(0.0,0.35,1.0-lag);
-            v = ((v+0.12*glow)*rim+trail)*smoothstep(0.0,0.59,1.0-t);
-        }
-    }
-    return Particle(vec4f(xy,v,0.45*pt.z),vec4f(0,0,1.064,0.5),vec4f(1,1,1,0));
+    v *= lane.open * select(1.0, lane.open, lane.closing > 0.0);
+    return Particle(vec4f(xy, pow(v, 2.2), 0.45 * pt.z), vec4f(0, 0, 1.064, 0.5), vec4f(1, 1, 1, 0));
 }
 
 fn lit(p: vec3f) -> f32 {
@@ -302,15 +269,15 @@ fn comet(i: u32, slot: u32) -> Particle {
 }
 
 fn wave(i: u32, j: u32) -> Particle {
-    let a = TAU*f32(j)/480.0;
+    let a = f32(j)/480.0;
     let p = orbit(a);
     let k = lane.open;
     let u = max(0.0,1.0-k/0.55);
     let spread = 1.0 - 0.75*u*u*u*(1.0-lane.peek);
-    let velocity = (5.0+10.0*spread)*normalize(orbit(a+0.02).xy-p.xy);
+    let velocity = (5.0+10.0*spread)*normalize(orbit_tangent(p.xy - lane.center));
     // In Peek the light and streaks change while the wave stays on the fitted ellipse.
     var v = 1.4*0.8*smoothstep(0.0,0.2,k)*(1.0-smoothstep(0.5,1.0,k));
-    v *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*f32(j%2u));
+    v *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*f32(j%2u))*window_fade(a);
     if ((i-640u)*2654435761u)%100u < 12u { v *= 0.5; }
     return Particle(vec4f(mix(lane.fit_origin,p.xy,spread),v,0.45*p.z),vec4f(velocity,1.12,0.6),vec4f(1,2,1,0));
 }
@@ -336,7 +303,7 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
     let s = seeds[i];
 
     if s.id.x == 0.0 { rows[i] = Particle(); return; }
-    if s.id.x == 1.0 { rows[i] = trace(s); return; }
+    if s.id.x == 1.0 { rows[i] = trail(s); return; }
     let b = bodies[u32(s.id.y)];
     var p = world(s,b);
     rows[i] = transition(s,b,p);
