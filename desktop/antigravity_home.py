@@ -197,6 +197,7 @@ T3_QUEUE_ACTIONS = ("list", "read")
 # its tools by name. check() compares them with the @mcp.tool functions in each server's source.
 EAGER_TOOLS = {"render": ("show_diagram", "clear_scene"),
                **{name: tools for name, (_, tools) in _ACTIVE_OPTIONAL_SERVERS.items()}}
+SLIDE_TOOLS = ("show_slide", "clear_scene")  # The render tools in place of EAGER_TOOLS["render"], with --slides.
 SERVER_SOURCES = {"render": "desktop/render_tool.py",
                   **{name: src for name, (src, _) in _ACTIVE_OPTIONAL_SERVERS.items()}}
 # T3 tools that start or feed thread work. A refused one is told the route Rook follows; any other refused T3 tool,
@@ -1454,7 +1455,8 @@ def check():
         assert not allowed_tool("call_mcp_tool", {"ServerName": "wow", "ToolName": "find_npc"}) and not allowed_tool("mcp_wow_x")
     for server, source in SERVER_SOURCES.items():  # Each server's tools, all of them eager.
         defined = re.findall(r"@mcp\.tool\b.*?\n\s*(?:async\s+)?def (\w+)", (ROOT / source).read_text(), re.S)
-        assert sorted(defined) == sorted(EAGER_TOOLS[server]), (server, defined)
+        assert sorted(defined) == sorted({*EAGER_TOOLS[server], *(SLIDE_TOOLS if server == "render" else ())}), (
+            server, defined)
     # The hook's list of denied T3 tools must be rook.py's.
     import ast
     source = re.search(r"^T3_DENIED = (\(.*\))$", (ROOT / "desktop/rook.py").read_text(), re.M)[1]

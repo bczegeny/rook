@@ -128,6 +128,25 @@ THEME_MIME: dict[str, str] = {
 }
 # The stage's own files, the same module the desktop's stage host loads, from the repo's stage folder. A fixed list.
 STAGE_DIR = Path(__file__).resolve().parent.parent / "stage"
+# The Excalidraw slide viewer's page (draw/, desktop/draw.py), for the local viewer window only: loopback, and the page,
+# its events and its ack need the board's token in the query string. Its other files are the repo's own.
+DRAW_DIR = Path(__file__).resolve().parent.parent / "draw"
+DRAW_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".txt": "text/plain; charset=utf-8",
+}
+# Excalidraw draws on canvases, sets inline styles and loads its fonts from the page's own folder.
+DRAW_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 STAGE_FILES: dict[str, tuple[str, str]] = {
     "/stage/stage.js": ("stage.js", "text/javascript; charset=utf-8"),
     "/stage/stage.css": ("stage.css", "text/css; charset=utf-8"),
@@ -782,8 +801,11 @@ class Server:
         tls_port: int | None = None,
         ssl_context: Any = None,
         tls_bundle: Any = None,
+        draw: Any = None,
+        draw_dir: str | Path = DRAW_DIR,
     ) -> None:
         self.session = session
+        self.draw, self.draw_dir = draw, Path(draw_dir)  # The slide viewer's board (draw.Board), or None.
         self.store = store
         self.on_unknown_host = on_unknown_host  # Told of a refused Host, such as a tailnet name that came up late.
         self.on_paired = on_paired  # Told when a device pairs, so the overlay can drop the pairing code.
@@ -1464,6 +1486,9 @@ class Server:
         presence_headers = request.headers.get("x-rook-presence-token", [])
         authenticated = bool(loopback and self.local_token and len(presence_headers) == 1
                              and secrets.compare_digest(presence_headers[0].strip(), self.local_token))
+        if self.draw is not None and request.path.startswith("/draw/"):
+            await self._handle_draw(request, loopback, reader, writer)
+            return
         token = self._extract_cookie(request)
         local_presence = bool(
             token and self.local_token and loopback
@@ -1575,6 +1600,65 @@ class Server:
         except OSError as exc:
             raise _HttpError(503, "That app file is missing.") from exc
         await self._send_bytes(writer, 200, body, content_type, headers=extra_headers)
+
+    async def _handle_draw(self, request: _Request, loopback: bool, reader: asyncio.StreamReader,
+                           writer: asyncio.StreamWriter) -> None:
+        """The slide viewer's page and files, its event stream, and its ack that a slide is painted."""
+        board = self.draw
+        name = request.path.removeprefix("/draw/") or "index.html"
+        given = parse_qs(request.query).get("token", [])
+        if not (loopback and (name not in ("index.html", "events", "ack") or len(given) == 1
+                              and secrets.compare_digest(given[0], board.token))):
+            raise _HttpError(403, "Only Rook's own viewer window can read this.")
+        if name == "ack":
+            if request.method != "POST":
+                raise _HttpError(405, "Use POST to say a slide is painted.", headers=(("Allow", "POST"),))
+            n = (await self._parse_json_post(request, reader)).get("n")
+            if not isinstance(n, int) or isinstance(n, bool):
+                raise _HttpError(400, "Name the painted slide's number as n.")
+            board.ack(n)
+            await self._send_json(writer, 200, {"ok": True})
+            return
+        if request.method != "GET":
+            raise _HttpError(405, "Use GET here.", headers=(("Allow", "GET"),))
+        if name == "events":
+            await self._handle_draw_events(reader, writer)
+            return
+        root = self.draw_dir.resolve()
+        candidate = (root / name).resolve()
+        content_type = DRAW_TYPES.get(candidate.suffix.lower())
+        if (not content_type or any(part.startswith(".") for part in name.split("/"))
+                or not candidate.is_relative_to(root) or not candidate.is_file()):
+            raise _HttpError(404, "There is nothing at that address.")
+        try:
+            body = await asyncio.to_thread(candidate.read_bytes)
+        except OSError as exc:
+            raise _HttpError(503, "That viewer file is missing.") from exc
+        await self._send_bytes(writer, 200, body, content_type, csp=DRAW_CSP)
+
+    async def _handle_draw_events(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Server-sent events for the viewer page: the board as it is, then each command as Rook sends it."""
+        board = self.draw
+        if len(board.listeners) >= self.max_device_streams:
+            raise _HttpError(429, "The viewer has too many open streams.")
+        queue = board.listen()
+        gone = asyncio.ensure_future(reader.read(1))  # The page closed its end.
+        try:
+            await self._write_sse_headers(writer)
+            while not gone.done():
+                get = asyncio.ensure_future(queue.get())
+                await asyncio.wait({get, gone}, timeout=self.keepalive_seconds, return_when=asyncio.FIRST_COMPLETED)
+                if get.done():
+                    await self._write_chunk(writer, b"data: " + json.dumps(get.result()).encode() + b"\n\n")
+                else:
+                    get.cancel()
+                    if not gone.done():
+                        await self._write_chunk(writer, b": keepalive\n\n")
+        except (ConnectionError, BrokenPipeError, TimeoutError, asyncio.TimeoutError, OSError):
+            return
+        finally:
+            board.listeners.discard(queue)
+            gone.cancel()
 
     async def _handle_theme_static(self, route: str, writer: asyncio.StreamWriter) -> None:
         match = THEME_FILE_RE.fullmatch(route)
@@ -2149,11 +2233,12 @@ class Server:
         except (OSError, asyncio.CancelledError):
             return
 
-    def _base_headers(self, content_type: str, extra: Iterable[tuple[str, str]] = ()) -> list[tuple[str, str]]:
+    def _base_headers(self, content_type: str, extra: Iterable[tuple[str, str]] = (),
+                      csp: str = CSP) -> list[tuple[str, str]]:
         headers = [
             ("Content-Type", content_type),
             ("Cache-Control", "no-store"),
-            ("Content-Security-Policy", CSP),
+            ("Content-Security-Policy", csp),
             ("Permissions-Policy", PERMISSIONS_POLICY),
             ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
@@ -2178,9 +2263,10 @@ class Server:
         body: bytes,
         content_type: str,
         headers: Iterable[tuple[str, str]] = (),
+        csp: str = CSP,
     ) -> None:
         phrase = STATUS_PHRASES.get(status, "Error")
-        all_headers = self._base_headers(content_type, (("Content-Length", str(len(body))), *headers))
+        all_headers = self._base_headers(content_type, (("Content-Length", str(len(body))), *headers), csp)
         head = (f"HTTP/1.1 {status} {phrase}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in all_headers) + "\r\n").encode(
             "ascii"
         )
@@ -3449,6 +3535,51 @@ async def _run_check() -> str:
                 else:
                     raise AssertionError(refused)
             server.local_token = None
+
+            # 12b. The slide viewer: its page, events and ack need the board's token, its files stay inside its
+            # folder, and a new event stream gets the board as it is, then each command.
+            import draw
+            board, acked = draw.Board(), []
+            board.on_ack = acked.append
+            drawn = Path(scratch) / "draw"
+            (drawn / "vendor").mkdir(parents=True)
+            (drawn / "index.html").write_text("<!doctype html>")
+            (drawn / "vendor" / "x.js").write_text("1")
+            (Path(scratch) / "secret.js").write_text("secret")
+            (drawn / "vendor" / "out.js").symlink_to(Path(scratch) / "secret.js")
+            server.draw, server.draw_dir = board, drawn
+            board.send({"op": "slide", "n": 1, "title": "T", "elements": [{"id": "a"}]})
+            board.send({"op": "show", "n": 1})
+            for path, want in (("/draw/", {403}), ("/draw/?token=wrong", {403}), (f"/draw/?token={board.token}x", {403}),
+                               ("/draw/events", {403}), ("/draw/vendor/out.js", {404}), ("/draw/../secret.js", {400, 404}),
+                               ("/draw/vendor/%2e%2e/%2e%2e/secret.js", {400, 404}), (f"/draw/?token={board.token}", {200}),
+                               ("/draw/vendor/x.js", {200})):
+                status, hdrs, body = await _raw_request(port, f"GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+                assert status in want, (path, status, body)
+                assert status != 200 or hdrs["content-security-policy"] == [DRAW_CSP], hdrs
+            for path, want in (("/draw/ack", 403), (f"/draw/ack?token={board.token}", 200)):
+                status, _, body = await _raw_request(port, (
+                    f"POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                    'Content-Type: application/json\r\nContent-Length: 8\r\n\r\n{"n": 1}').encode())
+                assert status == want, (path, status, body)
+            assert acked == [1], acked
+            status, d_reader, d_writer = await _open_sse(port, "none", f"/draw/events?token={board.token}")
+            assert status == 200, status
+            frames: list[dict] = []
+            while len(frames) < 4:
+                frame = await _read_sse_frame(d_reader)
+                if frame.startswith("data: "):
+                    frames.append(json.loads(frame[6:]))
+                    if len(frames) == 3:
+                        board.send({"op": "light", "n": 1, "ids": ["a"]})
+            assert [f["op"] for f in frames] == ["reset", "slide", "show", "light"], frames
+            d_writer.close()
+            for _ in range(100):
+                if not board.listeners:
+                    break
+                await asyncio.sleep(0.01)
+            assert not board.listeners, "a closed page stops listening"
+            server.draw = None
 
             # 13. Missing database file returns 503 cleanly.
             db_path.unlink()

@@ -3,7 +3,8 @@
 # dependencies = ["mcp>=2"]
 # ///
 """Rook's render tool over MCP: Rook's agent shows a diagram in the swarm, lights its nodes, or clears it. Each call goes
-to the running Rook over its socket, and Rook passes it to the overlay."""
+to the running Rook over its socket, and Rook passes it to the overlay. With --slides, which Rook passes when its
+Excalidraw slide viewer can show, show_slide takes show_diagram's place."""
 
 import json
 from pathlib import Path
@@ -29,6 +30,7 @@ class RenderServer(MCPServer):
 
 
 mcp = RenderServer("render")
+SLIDES = "--slides" in sys.argv
 
 
 def call(request):
@@ -45,15 +47,23 @@ def _call(request):
     return answer.get("error") or "The diagram did not show."
 
 
-@mcp.tool(structured_output=False)
-def show_diagram(graph: str, title: str = "", shapes: dict[str, str] | None = None) -> str:
-    """Show a diagram of how things connect, when you cannot start your answer with the {diagram} mark: outside
-    speech, or after a tool call. graph is the mark's graph, such as "browser > dns:globe > server* > page:file". Its
-    nodes light as your voice names them. shapes, as the mark's third section, draws a node that no icon fits:
-    {node name: SVG path}, such as {"rocket": "M0-10C4-6 4 2 3 6H-3C-4 2-4-6 0-10ZM-4 1-7 7H-3M4 1 7 7H3"}, on
-    viewBox -12 -12 24 24, centred on 0, y down. Draw one clear outline in a few strokes, with no fills or text, details
-    2 units apart and points within 10.5 of the centre."""
-    return call({"diagram": {"graph": graph, "title": title, **({"shapes": shapes} if shapes else {})}})
+if SLIDES:
+    @mcp.tool(structured_output=False)
+    def show_slide(title: str, elements: list[dict], slide: int = 1) -> str:
+        """Show an Excalidraw slide when you cannot put a {slide} mark in your spoken answer: outside speech, or
+        after a tool call. elements is the mark's JSON array. Slide 1 starts a new deck, and 2 or more adds the next
+        slide. Its shapes light as your voice names their labels."""
+        return call({"slide": {"title": title, "elements": elements, "slide": slide}})
+else:
+    @mcp.tool(structured_output=False)
+    def show_diagram(graph: str, title: str = "", shapes: dict[str, str] | None = None) -> str:
+        """Show a diagram of how things connect, when you cannot start your answer with the {diagram} mark: outside
+        speech, or after a tool call. graph is the mark's graph, such as "browser > dns:globe > server* > page:file". Its
+        nodes light as your voice names them. shapes, as the mark's third section, draws a node that no icon fits:
+        {node name: SVG path}, such as {"rocket": "M0-10C4-6 4 2 3 6H-3C-4 2-4-6 0-10ZM-4 1-7 7H-3M4 1 7 7H3"}, on
+        viewBox -12 -12 24 24, centred on 0, y down. Draw one clear outline in a few strokes, with no fills or text, details
+        2 units apart and points within 10.5 of the centre."""
+        return call({"diagram": {"graph": graph, "title": title, **({"shapes": shapes} if shapes else {})}})
 
 
 @mcp.tool(structured_output=False)

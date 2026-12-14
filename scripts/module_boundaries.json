@@ -65,6 +65,7 @@
       "desktop/render.py",
       "desktop/stencils.py",
       "desktop/constellation.py",
+      "desktop/draw.py",
       "desktop/filament.py"
     ],
     "phone": [
@@ -139,6 +140,12 @@
       "to": "desktop/constellation.py",
       "kind": "presence",
       "reason": "Companion parses the {diagram} mark's graph with constellation.parse, to stage it and light nodes by name (rook.py:72)."
+    },
+    {
+      "from": "desktop/rook.py",
+      "to": "desktop/draw.py",
+      "kind": "presence",
+      "reason": "Companion parses the {slide} mark with draw.find_slide, and keeps the slide viewer's draw.Board (rook.py:127)."
     },
     {
       "from": "desktop/rook.py",
