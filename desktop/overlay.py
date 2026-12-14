@@ -13905,6 +13905,8 @@ class Overlay(Gtk.Application):
                     if docked:
                         scene.flights.boxes = []
                         scene.flights.clear_hover()
+        if hasattr(self, "stop_btn"):
+            self._place_stop()
 
     def _rail_spot(self, monitor, elsewhere=False):
         """Docked: Rook's (monitor, left, top, lift, rest pad), its presence at the top left of the header, on
@@ -18823,7 +18825,7 @@ class Overlay(Gtk.Application):
 
         # While the viewer shows, the swarm is at its box, so the home spot takes no input; the viewer's window does.
         # Listening too: a click opens the answer panel mid-sentence, and the recording goes on.
-        working = not scene.home and scene.view is None
+        working = not scene.home and scene.view is None and not self._rail_pinned()
         loop = scene.home and scene.view is None
         stage = self.companion_stage
         if stage is not None and (area := origin(self.area)):
