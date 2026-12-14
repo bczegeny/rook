@@ -19,7 +19,6 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from uuid import uuid4

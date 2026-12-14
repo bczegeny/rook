@@ -321,9 +321,14 @@ def _transcode_bytes_to_m4a(data: bytes) -> bytes | None:
     """Transcode Ogg/WAV bytes to standard non-fragmented faststart M4A (`audio/mp4`) for iOS Safari."""
     import shutil
     import subprocess
-    import tempfile
 
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = None
+    try:
+        import desk
+        ffmpeg = desk.find_tool("ffmpeg")
+    except Exception:
+        ffmpeg = None
+    ffmpeg = ffmpeg or shutil.which("ffmpeg")
     if not ffmpeg or not data:
         return None
     with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as tf:
@@ -877,23 +882,31 @@ class Server:
             tls_bind = self.lan or "0.0.0.0"
             tls_hosts: list[str] | str = ["0.0.0.0", "::"] if tls_bind == "0.0.0.0" else tls_bind
             try:
-                self._tls_server = await asyncio.start_server(
-                    self._handle_connection,
-                    host=tls_hosts,
-                    port=self.tls_port,
-                    reuse_address=True,
-                    ssl=self.ssl_context,
-                )
+                try:
+                    self._tls_server = await asyncio.start_server(
+                        self._handle_connection,
+                        host=tls_hosts,
+                        port=self.tls_port,
+                        reuse_address=True,
+                        ssl=self.ssl_context,
+                    )
+                except OSError:
+                    if not isinstance(tls_hosts, list) or "::" not in tls_hosts:
+                        raise
+                    self._tls_server = await asyncio.start_server(
+                        self._handle_connection,
+                        host="0.0.0.0",
+                        port=self.tls_port,
+                        reuse_address=True,
+                        ssl=self.ssl_context,
+                    )
             except OSError:
-                if not isinstance(tls_hosts, list) or "::" not in tls_hosts:
-                    raise
-                self._tls_server = await asyncio.start_server(
-                    self._handle_connection,
-                    host="0.0.0.0",
-                    port=self.tls_port,
-                    reuse_address=True,
-                    ssl=self.ssl_context,
-                )
+                for listening in (self._lan_server, self._server):
+                    if listening is not None:
+                        listening.close()
+                        await listening.wait_closed()
+                self._server = self._lan_server = self._tls_server = None
+                raise
             if self._tls_server.sockets:
                 self.tls_port = self._tls_server.sockets[0].getsockname()[1]
         sockets = self._server.sockets
@@ -1074,7 +1087,16 @@ class Server:
         if len(hosts) != 1 or not hosts[0]:
             raise _HttpError(400, "Send exactly one Host header.")
         host = hosts[0].lower()
-        allowed = (({lan_host} | self._allowed_hosts) if (tls and lan_host) else ({lan_host} if lan_host else self._allowed_hosts))
+        if lan_host:
+            if tls:
+                allowed = {lan_host} | self._allowed_hosts
+            else:
+                # Allow mDNS `.local` hosts alongside the literal LAN IP for plain HTTP (e.g. `/cert`),
+                # while still rejecting loopback and tailnet Host headers on LAN connections.
+                local_mdns = {h for h in self._allowed_hosts if h.split(":", 1)[0].endswith(".local")}
+                allowed = {lan_host} | local_mdns
+        else:
+            allowed = self._allowed_hosts
         if host not in allowed:
             if self.on_unknown_host is not None:
                 try:
