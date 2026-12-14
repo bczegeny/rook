@@ -14,6 +14,14 @@ EngineHandle *rook_engine_new(const uint8_t *manifest_json, size_t manifest_len)
 void rook_engine_free(EngineHandle *handle);
 bool rook_engine_command(EngineHandle *handle, const uint8_t *cmd_json, size_t cmd_len);
 
+// Labels use premultiplied RGBA8. The scale gives bitmap pixels per logical pixel.
+bool rook_engine_set_label(EngineHandle *handle,
+    const uint8_t *thread_id, size_t thread_id_len,
+    const uint8_t *rgba, size_t rgba_len,
+    uint32_t width, uint32_t height, float logical_scale);
+bool rook_engine_clear_label(EngineHandle *handle,
+    const uint8_t *thread_id, size_t thread_id_len);
+
 // The image contains tightly packed premultiplied BGRA. Width zero advances only the simulation.
 // cx, cy and top use physical pixels. Scale gives physical pixels per logical pixel.
 // Pass NULL, 0, NULL to skip layout. A short buffer returns false and reports the required byte count.
@@ -21,6 +29,33 @@ bool rook_engine_command(EngineHandle *handle, const uint8_t *cmd_json, size_t c
 bool rook_engine_step_render_rgba(EngineHandle *handle, float dt_sec, uint32_t width, uint32_t height,
     float scale, float cx, float cy, uint8_t *out_rgba, size_t out_rgba_len,
     uint8_t *out_layout, size_t out_layout_cap, size_t *out_layout_len);
+// A ready frame includes its own dimensions and layout. During warmup only the current layout is available.
+bool rook_engine_step_render_async_rgba(EngineHandle *handle, float dt_sec,
+    uint32_t width, uint32_t height, float scale, float cx, float cy,
+    uint8_t *out_rgba, size_t out_rgba_len,
+    uint32_t *out_width, uint32_t *out_height, bool *out_ready,
+    uint8_t *out_layout, size_t out_layout_cap, size_t *out_layout_len);
+
+#ifdef __linux__
+typedef struct RookDmabufFrame {
+    int32_t fd;          // The caller closes this descriptor after import.
+    uint32_t slot;       // Release the slot when the consumer finishes.
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t offset;
+    uint32_t fourcc;     // DRM_FORMAT_ARGB8888, premultiplied BGRA8 on little-endian hosts.
+    uint32_t reserved;
+    uint64_t modifier;
+} RookDmabufFrame;
+
+bool rook_engine_step_render_dmabuf(EngineHandle *handle, float dt_sec,
+    uint32_t width, uint32_t height, float scale, float cx, float cy,
+    RookDmabufFrame *out_frame,
+    uint8_t *out_layout, size_t out_layout_cap, size_t *out_layout_len);
+void rook_engine_dmabuf_release(EngineHandle *handle, uint32_t slot);
+#endif
+
 bool rook_engine_layout(EngineHandle *handle, uint8_t *out_layout, size_t out_layout_cap, size_t *out_layout_len);
 int32_t rook_engine_hit_test(EngineHandle *handle, float x, float y);
 // The thread hit tests return the UTF-8 byte count, or zero on a miss or a legacy numeric ID.
@@ -32,6 +67,12 @@ size_t rook_engine_hit_test_thread(EngineHandle *handle, float x, float y, uint8
 typedef struct MetalEngine MetalEngine;
 MetalEngine *rook_metal_engine_new(void *layer, const uint8_t *manifest_json, size_t manifest_len);
 bool rook_metal_engine_command(MetalEngine *state, const uint8_t *cmd_json, size_t cmd_len);
+bool rook_metal_engine_set_label(MetalEngine *state,
+    const uint8_t *thread_id, size_t thread_id_len,
+    const uint8_t *rgba, size_t rgba_len,
+    uint32_t width, uint32_t height, float logical_scale);
+bool rook_metal_engine_clear_label(MetalEngine *state,
+    const uint8_t *thread_id, size_t thread_id_len);
 bool rook_metal_engine_tick(MetalEngine *state, float dt_sec, uint32_t width, uint32_t height,
     float scale, float top, uint8_t *out_layout, size_t out_layout_cap, size_t *out_layout_len);
 int32_t rook_metal_engine_hit_test(MetalEngine *state, float x, float y);
@@ -135,7 +176,7 @@ A rejected command returns false. Hosts can continue using the handle.
 The roster accepts 0 to 16 planets. Each needs a unique string or uint32 id.
 Omit seat for even spacing. Seats use radians. Moons accept up to six relative sizes.
 Family 0 is gold, 1 Codex, 2 Antigravity and 3 Claude. Kind selects a numeric grain template.
-Planet indices start at zero. The host draws labels within the reported spans.
+Planet indices start at zero. The engine centres uploaded labels within the reported spans.
 All Y commands default to zero. Layout offset_y includes orbit_y and the viewport shift.
 Coordinates use logical pixels relative to (cx,cy) or (width/2,top).
 The hit test returns -1 for a miss or during transitions.

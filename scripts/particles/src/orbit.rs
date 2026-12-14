@@ -392,6 +392,14 @@ impl Planet {
     }
 }
 
+pub(crate) struct LabelPlacement {
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub alpha: f64,
+    pub reveal: f64,
+}
+
 pub struct Orbit {
     pub(crate) y: f32,
     fits: [Fit; 2],
@@ -899,6 +907,47 @@ impl Orbit {
         bodies
     }
 
+    pub(crate) fn fold_transform(
+        &self,
+        open: f32,
+        closing: bool,
+        offset: f32,
+        fold_y: f32,
+    ) -> (f64, f64, f64) {
+        let progress = if closing { 1. - open as f64 } else { 0. };
+        let k = 1. - peel(progress, 0.);
+        let anchor = f64::from(offset + fold_y) + k * f64::from(self.y - fold_y);
+        (progress, k, anchor)
+    }
+
+    pub(crate) fn label(
+        &self,
+        i: usize,
+        light: f32,
+        open: f32,
+        k: f64,
+        anchor: f64,
+    ) -> Option<LabelPlacement> {
+        let p = &self.planets[i];
+        let mut reveal = smooth((open as f64 - 0.7) / 0.3);
+        let bang = p.event;
+        if bang[0] >= 0. {
+            if bang[2] >= 2. - 1e-5 {
+                return None;
+            }
+            reveal *=
+                smooth((bang[1] as f64 / 1.88 - 0.48) / 0.52) * (1. - smooth(bang[2] as f64 / 0.8));
+        }
+        let [left, right] = self.name_spans[i];
+        Some(LabelPlacement {
+            left: left * k,
+            right: right * k,
+            top: self.fit().name_top(p.place) * k + anchor,
+            alpha: light as f64 * reveal,
+            reveal,
+        })
+    }
+
     pub(crate) fn layout(
         &self,
         out: &mut String,
@@ -909,24 +958,23 @@ impl Orbit {
     ) {
         use std::fmt::Write;
         let rows = self.bodies();
-        let progress = if closing { 1. - open as f64 } else { 0. };
-        let k = 1. - peel(progress, 0.);
-        let anchor = f64::from(offset + fold_y) + k * f64::from(self.y - fold_y);
+        let (progress, k, anchor) = self.fold_transform(open, closing, offset, fold_y);
         let (sin, cos) = (swirl(progress, 0.).1 * self.fit().rotation()).sin_cos();
         let aspect = rows[SYSTEMS - 2][1] as f64 / rows[SYSTEMS - 2][2] as f64;
         let fit = self.fit();
         let cy = fit.y + fit.cy;
         let mut comma = "";
         for (i, p) in self.planets.iter().enumerate() {
-            let mut alpha = rows[i][10] as f64 * smooth((open as f64 - 0.7) / 0.3);
-            let bang = p.event;
-            if bang[0] >= 0. {
-                if bang[2] >= 2. - 1e-5 {
-                    continue;
-                }
-                alpha *= smooth((bang[1] as f64 / 1.88 - 0.48) / 0.52)
-                    * (1. - smooth(bang[2] as f64 / 0.8));
-            }
+            let Some(LabelPlacement {
+                left,
+                right,
+                top,
+                alpha,
+                ..
+            }) = self.label(i, rows[i][10], open, k, anchor)
+            else {
+                continue;
+            };
             let Place {
                 x,
                 y,
@@ -937,9 +985,8 @@ impl Orbit {
             let tx = dy * aspect;
             let px = k * (fit.x + dx * cos + tx * sin);
             let py = anchor + k * (cy + dy * cos - dx / aspect * sin);
-            let [left, right] = self.name_spans[i];
             write!(out,r#"{comma}{{"id":{},"index":{i},"x":{px:.4},"y":{py:.4},"depth":{depth:.4},"radius":{:.4},"label_left":{:.4},"label_right":{:.4},"label_top":{:.4},"label_alpha":{alpha:.4},"behind":{},"moons":{}}}"#,
-                p.id,radius*k,left*k,right*k,fit.name_top(p.place)*k+anchor,p.behind>0.5,p.moon_sizes.len()).unwrap();
+                p.id,radius*k,left,right,top,p.behind>0.5,p.moon_sizes.len()).unwrap();
             comma = ",";
         }
     }

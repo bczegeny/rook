@@ -1782,3 +1782,309 @@ fn effects_uniform_containment_break_shimmer_is_render_only() {
         lit.tick(DT, None, 1., 0., 0.);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dmabuf_and_async_ring_export() {
+    use crate::dmabuf::RookDmabufFrame;
+    use std::{
+        os::fd::{FromRawFd, OwnedFd},
+        time::Instant,
+    };
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut handle = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let h = &mut handle as *mut EngineHandle;
+    let mut pixels = vec![0; 256 * 208 * 4];
+    let mut layout = [0; 4096];
+    let mut len = 0;
+    let (mut w, mut height, mut ready) = (0, 0, false);
+    let start = Instant::now();
+    let mut calls = 0;
+    loop {
+        let width = if calls == 0 { 191 } else { 256 };
+        if calls == 1 {
+            handle.command(br#"{"cmd":"offset_y","value":3}"#).unwrap();
+        }
+        assert!(unsafe {
+            rook_engine_step_render_async_rgba(
+                h,
+                DT,
+                width,
+                128,
+                1.,
+                96.,
+                64.,
+                pixels.as_mut_ptr(),
+                pixels.len(),
+                &mut w,
+                &mut height,
+                &mut ready,
+                layout.as_mut_ptr(),
+                layout.len(),
+                &mut len,
+            )
+        });
+        calls += 1;
+        assert_eq!(handle.output.waits, 0);
+        if ready {
+            break;
+        }
+        assert_eq!((w, height), (0, 0));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::yield_now();
+    }
+    assert!(calls >= 2);
+    assert!(matches!(w, 191 | 256));
+    assert_eq!(height, 128);
+    assert!(
+        pixels[..(w * height * 4) as usize]
+            .chunks_exact(4)
+            .any(|p| p[2] > 0 && p[3] > 0)
+    );
+    let data = Json::parse(&layout[..len]).unwrap();
+    assert_eq!(data["offset_y"].number(), Some(if w == 191 { 0. } else { 3. }));
+    assert_eq!(handle.output_allocations(), 3);
+    let caps = data["capabilities"].list().unwrap();
+    for name in ["gpu_labels_v3", "async_ring_v3", "pooled_targets_v3"] {
+        assert!(caps.iter().any(|c| c.text() == Some(name)));
+    }
+    assert_eq!(
+        caps.iter().any(|c| c.text() == Some("dmabuf_v3")),
+        handle.dmabuf.is_some()
+    );
+    assert!(
+        handle.dmabuf.is_some(),
+        "the Vulkan export pool must initialize"
+    );
+    assert_eq!(size_of::<RookDmabufFrame>(), 40);
+    let export = |width| {
+        let mut f = RookDmabufFrame::default();
+        if !unsafe {
+            rook_engine_step_render_dmabuf(
+                h,
+                DT,
+                width,
+                128,
+                1.,
+                96.,
+                64.,
+                &mut f,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            )
+        } {
+            return None;
+        }
+        assert!(f.fd >= 0);
+        let _owned = unsafe { OwnedFd::from_raw_fd(f.fd) };
+        assert_eq!((f.width, f.height), (width, 128));
+        assert_eq!((f.fourcc, f.modifier, f.reserved), (0x34325241, 0, 0));
+        assert!(f.stride >= width * 4);
+        let size = (f.offset + f.stride * f.height) as usize;
+        unsafe {
+            let map = libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.fd,
+                0,
+            );
+            assert_ne!(map, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+            // Linux dma-buf.h requires DMA_BUF_IOCTL_SYNC around CPU reads.
+            let sync = libc::_IOW::<u64>(b'b' as u32, 0);
+            let read = 1u64;
+            let end = 1u64 << 2;
+            assert_eq!(libc::ioctl(f.fd, sync, &read), 0);
+            let bytes = slice::from_raw_parts(map.cast::<u8>(), size);
+            let lit = bytes[f.offset as usize..]
+                .chunks_exact(f.stride as usize)
+                .any(|row| {
+                    row[..width as usize * 4]
+                        .chunks_exact(4)
+                        .any(|p| p[2] > p[0] && p[3] > 0)
+                });
+            assert_eq!(libc::ioctl(f.fd, sync, &(read | end)), 0);
+            assert_eq!(libc::munmap(map, size), 0);
+            assert!(lit, "the exported BGRA image must contain gold grains");
+        }
+        Some(f.slot)
+    };
+    let slots = [
+        export(192).unwrap(),
+        export(192).unwrap(),
+        export(192).unwrap(),
+    ];
+    assert_eq!(slots, [0, 1, 2]);
+    let tick = handle.gpu.time.tick;
+    assert!(export(192).is_none());
+    assert_eq!(handle.gpu.time.tick, tick);
+    unsafe {
+        rook_engine_dmabuf_release(h, 1);
+    }
+    assert_eq!(export(192), Some(1));
+    unsafe {
+        rook_engine_dmabuf_release(h, 1);
+    }
+    assert_eq!(export(1025), Some(1));
+    for slot in slots {
+        unsafe {
+            rook_engine_dmabuf_release(h, slot);
+        }
+    }
+    assert_eq!(export(192), Some(0));
+    unsafe {
+        rook_engine_dmabuf_release(h, 0);
+    }
+}
+
+#[test]
+fn zero_allocation_transition_check() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let mut pixels = vec![0; 1536 * 768 * 4];
+    let mut frame = |h: &mut EngineHandle, w: u32, height: u32, dt| {
+        assert!(h.pixels(
+            dt,
+            w,
+            height,
+            1.,
+            w as f32 / 2.,
+            height as f32 / 2.,
+            &mut pixels[..(w * height * 4) as usize]
+        ));
+    };
+    frame(&mut h, 192, 128, DT);
+    let counts = |h: &EngineHandle| (h.gpu.raster.allocations(), h.output_allocations());
+    let warm = counts(&h);
+    assert_eq!(warm, (16, 2));
+    h.command(roster(3).as_bytes()).unwrap();
+    for (cmd, w, height, dt) in [
+        (r#"{"cmd":"state","state":"speaking"}"#, 256, 208, DT),
+        (r#"{"cmd":"open"}"#, 768, 448, 0.6),
+        (
+            r#"{"cmd":"snapshot","revision":1,"mode":"peek","threads":[{"id":"a"}],"orrery":{"want_open":true}}"#,
+            692,
+            720,
+            DT,
+        ),
+        (r#"{"cmd":"carry","x":17,"y":-4}"#, 769, 447, DT),
+        (r#"{"cmd":"close"}"#, 768, 448, 0.2),
+        (r#"{"cmd":"state","state":"rest"}"#, 192, 128, 2.),
+    ] {
+        h.command(cmd.as_bytes()).unwrap();
+        frame(&mut h, w, height, dt);
+        assert_eq!(counts(&h), warm, "{cmd}");
+    }
+    frame(&mut h, 1025, 721, DT);
+    let overflow = counts(&h);
+    assert_eq!(overflow, (warm.0 + 8, warm.1 + 2));
+    for (w, height) in [(192, 128), (1281, 639), (1536, 768)] {
+        frame(&mut h, w, height, DT);
+        assert_eq!(counts(&h), overflow);
+    }
+}
+
+#[test]
+fn gpu_planet_labels_render_and_repack() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let roster = br#"{"cmd":"roster","planets":[{"id":"a","name_half":16,"seat":0}]}"#;
+    h.command(roster).unwrap();
+    h.command(br#"{"cmd":"offset_y","value":5}"#).unwrap();
+    let set = |h: &mut EngineHandle, id: &[u8], pixels: &[u8], w, height, scale| unsafe {
+        rook_engine_set_label(
+            h,
+            id.as_ptr(),
+            id.len(),
+            pixels.as_ptr(),
+            pixels.len(),
+            w,
+            height,
+            scale,
+        )
+    };
+    let clear = |h: &mut EngineHandle, id: &[u8]| unsafe {
+        rook_engine_clear_label(h, id.as_ptr(), id.len())
+    };
+    let green = [0, 255, 0, 255].repeat(64 * 16);
+    let red = [255, 0, 0, 255].repeat(64 * 16);
+    for bad in [&[][..], &[255], &[b'a'; 801]] {
+        assert!(!set(&mut h, bad, &green, 64, 16, 2.));
+        assert!(!clear(&mut h, bad));
+    }
+    for scale in [f32::NAN, f32::INFINITY, -1., 0.] {
+        assert!(!set(&mut h, b"a", &green, 64, 16, scale));
+    }
+    assert!(!set(&mut h, b"a", &green[1..], 64, 16, 2.));
+    assert!(!set(&mut h, b"a", &[0; 513 * 4], 513, 1, 1.));
+    assert!(!set(&mut h, b"a", &[0; 129 * 4], 1, 129, 1.));
+    let draw = |h: &mut EngineHandle| {
+        let mut pixels = vec![0; 771 * 641 * 4];
+        assert!(h.pixels(0., 771, 641, 1.5, 384.25, 241.25, &mut pixels));
+        pixels
+    };
+    let closed = draw(&mut h);
+    assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+    assert!(draw(&mut h) == closed);
+    h.command(br#"{"cmd":"open"}"#).unwrap();
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    for theme in ["dark", "light"] {
+        h.command(format!(r#"{{"cmd":"theme","value":"{theme}"}}"#).as_bytes())
+            .unwrap();
+        assert!(clear(&mut h, b"a"));
+        let bare = draw(&mut h);
+        assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+        let full = draw(&mut h);
+        let layout = Json::parse(h.layout().as_bytes()).unwrap();
+        let planet = &layout["planets"].list().unwrap()[0];
+        let value = |key: &str| planet[key].number().unwrap();
+        let x = 384.25 + 1.5 * (value("label_left") + value("label_right")) * 0.5;
+        let y = 241.25 + 1.5 * value("label_top");
+        let alpha = value("label_alpha");
+        assert!(alpha > 0.7);
+        let mut hits = 0;
+        for (i, (a, b)) in full.chunks_exact(4).zip(bare.chunks_exact(4)).enumerate() {
+            let dx = (i % 771) as f32 + 0.5 - x;
+            let dy = (i / 771) as f32 + 0.5 - y;
+            if (-24.0..24.).contains(&dx) && (0.0..12.).contains(&dy) {
+                assert!((a[1] as f32 - (255. * alpha + b[1] as f32 * (1. - alpha))).abs() < 2.);
+                hits += 1;
+            } else {
+                assert_eq!(a, b, "unexpected label pixel at {dx},{dy}");
+            }
+        }
+        assert_eq!(hits, 48 * 12);
+        let large = [0, 0, 255, 255].repeat(512 * 128);
+        for i in 0..7 {
+            assert!(set(&mut h, &[b'b' + i], &large, 512, 128, 1.));
+        }
+        assert!(!set(&mut h, b"i", &large, 512, 128, 1.));
+        assert!(draw(&mut h) == full);
+        for i in [1, 3, 5] {
+            assert!(clear(&mut h, &[b'b' + i]));
+        }
+        assert!(set(&mut h, b"i", &large, 512, 128, 1.));
+        assert!(draw(&mut h) == full);
+        assert!(set(&mut h, b"a", &red, 64, 16, 2.));
+        let renamed = draw(&mut h);
+        let center = ((y as usize + 6) * 771 + x as usize) * 4;
+        assert!(renamed[center + 2] > 180 && renamed[center + 1] < 80);
+        assert!(clear(&mut h, b"a"));
+        assert!(draw(&mut h) == bare);
+        assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+        h.command(br#"{"cmd":"roster","planets":[{"id":"b","name_half":16}]}"#)
+            .unwrap();
+        h.command(roster).unwrap();
+        let rejoined = draw(&mut h);
+        assert!(clear(&mut h, b"a"));
+        assert!(draw(&mut h) == rejoined);
+        assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+        assert!(draw(&mut h) != rejoined);
+    }
+    h.command(br#"{"cmd":"snapshot","revision":1,"mode":"panel","threads":[{"id":"a","name_half":16}],"orrery":{"want_open":true}}"#).unwrap();
+    let panel = draw(&mut h);
+    assert!(set(&mut h, b"a", &green, 64, 16, 2.));
+    assert!(draw(&mut h) == panel);
+}

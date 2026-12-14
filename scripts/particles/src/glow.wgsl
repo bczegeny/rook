@@ -10,19 +10,31 @@ struct Quad {
 
 @vertex fn screen(@builtin(vertex_index) i: u32) -> Quad {
     let uv = vec2f(f32(i&1u),f32(i>>1u));
-    let sample_uv = mix(viewport.uv_bounds.xy, viewport.uv_bounds.zw, uv);
-    return Quad(vec4f(uv*vec2f(2,-2)+vec2f(-1,1),0,1),sample_uv,1);
+    return Quad(vec4f(uv*vec2f(2,-2)+vec2f(-1,1),0,1),uv,1);
 }
 
+// Each smaller pass rounds odd crops up to a whole texel.
+fn active_uv(size: vec2u) -> vec2f {
+    let pixels = round(viewport.uv_bounds.xy * viewport.backing);
+    return ceil(pixels / (viewport.backing / vec2f(size))) / vec2f(size);
+}
+fn bounded(uv: vec2f, size: vec2u) -> vec2f {
+    let half_pixel = 0.5 / vec2f(size);
+    return clamp(uv, half_pixel, active_uv(size) - half_pixel);
+}
 fn sample_at(uv: vec2f) -> vec3f {
-    return textureSampleLevel(source,linear_filter,uv,0).rgb;
+    return textureSampleLevel(source,linear_filter,bounded(uv,textureDimensions(source)),0).rgb;
+}
+fn sample_tap(uv: vec2f) -> vec3f {
+    let size = textureDimensions(tap);
+    return textureSampleLevel(tap,linear_filter,bounded(uv * active_uv(size),size),0).rgb;
 }
 const LUMA = vec3f(0.2126,0.7152,0.0722);
 
 @fragment fn down(q: Quad) -> @location(0) vec4f {
     let d = 1.0 / vec2f(textureDimensions(source));
     let e = vec2f(d.x,-d.y);
-    let uv = q.uv;
+    let uv = q.uv * active_uv(textureDimensions(source));
     var c = (4.0*sample_at(uv) + sample_at(uv-d) + sample_at(uv+d) + sample_at(uv-e) + sample_at(uv+e))*0.125;
     if textureDimensions(source).x == u32(viewport.backing.x) {
         let excess = max(0.0,dot(c,LUMA)-look.bloom.y);
@@ -36,10 +48,10 @@ const LUMA = vec3f(0.2126,0.7152,0.0722);
     let e = vec2f(d.x,-d.y);
     let x = vec2f(d.x*2.0,0);
     let y = vec2f(0,d.y*2.0);
-    let uv = q.uv;
+    let uv = q.uv * active_uv(textureDimensions(source));
     let c = sample_at(uv-x)+sample_at(uv+x)+sample_at(uv-y)+sample_at(uv+y)
         + 2.0*(sample_at(uv-d)+sample_at(uv+d)+sample_at(uv-e)+sample_at(uv+e));
-    return vec4f(mix(c/12.0,textureSample(tap,linear_filter,uv).rgb,0.28),1);
+    return vec4f(mix(c/12.0,sample_tap(q.uv),0.28),1);
 }
 
 fn cool(c: vec3f) -> f32 {
@@ -47,8 +59,8 @@ fn cool(c: vec3f) -> f32 {
 }
 
 @fragment fn resolve(q: Quad) -> @location(0) vec4f {
-    let pixel = floor(q.uv * vec2f(textureDimensions(source)));
-    let bloom = textureSample(tap,linear_filter,q.uv).rgb;
+    let pixel = floor(q.uv * viewport.rect.zw);
+    let bloom = sample_tap(q.uv);
     let hdr = textureLoad(source,vec2i(pixel),0);
     let rgb = hdr.rgb + look.bloom.x*bloom*mix(look.tint.rgb,vec3f(0.86),cool(bloom));
     let y = dot(rgb,LUMA);

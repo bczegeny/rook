@@ -42,6 +42,46 @@ unsafe extern "C" fn rook_metal_engine_command(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn rook_metal_engine_set_label(
+    state: *mut MetalEngine,
+    thread_id: *const u8,
+    thread_id_len: usize,
+    rgba: *const u8,
+    rgba_len: usize,
+    width: u32,
+    height: u32,
+    logical_scale: f32,
+) -> bool {
+    unsafe {
+        state.as_mut().is_some_and(|s| {
+            crate::engine::rook_engine_set_label(
+                &mut s.handle,
+                thread_id,
+                thread_id_len,
+                rgba,
+                rgba_len,
+                width,
+                height,
+                logical_scale,
+            )
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rook_metal_engine_clear_label(
+    state: *mut MetalEngine,
+    thread_id: *const u8,
+    thread_id_len: usize,
+) -> bool {
+    unsafe {
+        state.as_mut().is_some_and(|s| {
+            crate::engine::rook_engine_clear_label(&mut s.handle, thread_id, thread_id_len)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn rook_metal_engine_tick(
     state: *mut MetalEngine,
     dt: f32,

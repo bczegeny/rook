@@ -48,6 +48,11 @@ pub fn translate() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(names.len(), module.entry_points.len());
+        if source == crate::gpu::SHADER {
+            for name in ["planet_label", "label_ink"] {
+                assert!(module.entry_points.iter().any(|entry| entry.name == name));
+            }
+        }
         println!(
             "MSL translation, {} bytes, {}",
             code.len(),

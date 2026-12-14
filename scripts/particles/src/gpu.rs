@@ -140,7 +140,8 @@ pub struct Engine {
     goals: Buffer,
     braid: Buffer,
     arrival: (ComputePipeline, BindGroup),
-    raster: Raster,
+    pub(crate) raster: Raster,
+    pub(crate) atlas: crate::labels::Atlas,
     layer: diagram::Layer,
     compute: ComputePipeline,
     input: BindGroup,
@@ -182,11 +183,19 @@ impl Engine {
         } else {
             Features::empty()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+        let desc = DeviceDescriptor {
             required_features: features,
             ..Default::default()
-        }))
-        .unwrap();
+        };
+        let default_device = || pollster::block_on(adapter.request_device(&desc)).unwrap();
+        #[cfg(target_os = "linux")]
+        let (device, queue) = if !demo && surface.is_none() {
+            crate::dmabuf::open(&adapter, &desc).unwrap_or_else(default_device)
+        } else {
+            default_device()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (device, queue) = default_device();
         let config = surface.map(|(s, w, h)| {
             let mut cfg = s.get_default_config(&adapter, w, h).unwrap();
             let caps = s.get_capabilities(&adapter);
@@ -262,6 +271,7 @@ impl Engine {
             source: ShaderSource::Wgsl(SHADER.into()),
         });
         let raster = Raster::new(&device, &module, &viewport, &icon, &effects, &rows, &braid);
+        let atlas = crate::labels::Atlas::new(&device, &module, &viewport);
         let fold = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("Orrery return"),
             layout: None,
@@ -403,6 +413,7 @@ impl Engine {
             goals,
             braid,
             raster,
+            atlas,
             arrival: (arrive, arrival_group),
             filming: false,
             compute,
@@ -430,6 +441,7 @@ impl Engine {
         let grains = next.grains(&self.templates);
         self.count = grains.len() as u32;
         self.queue.write_buffer(&self.seeds, 0, cast_slice(&grains));
+        self.atlas.retain(&next);
         self.time.orbit = next;
     }
 
@@ -655,7 +667,7 @@ impl Engine {
         steps: u32,
         timing: Option<(&QuerySet, u32)>,
         origin: Option<[f32; 2]>,
-        readback: Option<&Buffer>,
+        offscreen: Option<([u32; 2], Option<&Buffer>)>,
     ) {
         if steps > 0 {
             if self
@@ -681,8 +693,9 @@ impl Engine {
         } else {
             (align(192.), align(112.), 56.)
         };
-        let (width, height) = match (origin, out) {
-            (Some(_), Some(view)) => (view.texture().width(), view.texture().height()),
+        let (width, height) = match (offscreen, origin, out) {
+            (Some(([w, h], _)), _, _) => (w, h),
+            (_, Some(_), Some(view)) => (view.texture().width(), view.texture().height()),
             _ => (width, height),
         };
         let center = origin.unwrap_or([(width / 2) as f32, (cy * scale).round()]);
@@ -709,8 +722,17 @@ impl Engine {
                 .write_buffer(&self.braid, 0, cast_slice(&p.strands));
         }
         let wave_age = self.time.orbit.wave();
+        let mut label_count = 0;
         if busy {
             let mut bodies = self.time.orbit.bodies();
+            if out.is_some() && self.scene_mode != crate::engine::SceneMode::Panel as u32 {
+                let fold_y = if p.name == "loop" {
+                    self.rest_y
+                } else {
+                    self.form_y
+                };
+                label_count = self.atlas.prepare(&self.queue, &self.time, &bodies, fold_y);
+            }
             let wave_grains = if wave_age.is_some() { WAVE } else { 0 };
             count = self.count + wave_grains;
             bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
@@ -749,12 +771,21 @@ impl Engine {
             );
         }
         let fit = self.time.orbit.fit();
+        let crop = (out.is_some() && steps <= 1).then(|| self.raster.resize(width, height));
+        let backing = crop.map_or([width as f32, height as f32], |c| {
+            [c.width as f32, c.height as f32]
+        });
         let viewport = ViewportUniform {
-            backing: [width as f32, height as f32],
+            backing,
             scale,
             elapsed: elapsed as f32,
             rect: [0., 0., width as f32, height as f32],
-            uv_bounds: [0., 0., 1., 1.],
+            uv_bounds: [
+                width as f32 / backing[0],
+                height as f32 / backing[1],
+                0.,
+                0.,
+            ],
             origin: center.map(|v| v / scale),
             theme: p.light as u8 as f32,
             reduced_motion: self.reduced_motion as u32,
@@ -864,8 +895,7 @@ impl Engine {
             return;
         }
         let out = out.unwrap();
-        self.raster.resize(width, height);
-        let c = self.raster.crop.as_ref().unwrap();
+        let c = self.raster.active();
         for i in (if p.light { 4 } else { 0 })..5 {
             let clear = if self.filming && i == 4 {
                 let [r, g, b] = if p.light {
@@ -916,6 +946,11 @@ impl Engine {
                 };
                 let y = (center.round() - (cy * scale).round()).max(0.);
                 pass.set_viewport(x as f32, y, width as f32, height as f32, 0., 1.);
+            } else {
+                let d = [1, 2, 4, 2, 1][i];
+                let (w, h) = (width.div_ceil(d), height.div_ceil(d));
+                pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
+                pass.set_scissor_rect(0, 0, w, h);
             }
             if i == 0 || p.light {
                 if p.light {
@@ -958,6 +993,9 @@ impl Engine {
                 pass.set_bind_group(0, &labels.1, &[]);
                 pass.draw(0..4, 0..10);
             }
+            if i == 4 && label_count > 0 {
+                self.atlas.draw(&mut pass, label_count);
+            }
             if i == 4 && show_diagram {
                 self.layer.draw(
                     &mut pass,
@@ -970,7 +1008,7 @@ impl Engine {
                 );
             }
         }
-        if let Some(buffer) = readback {
+        if let Some((_, Some(buffer))) = offscreen {
             encoder.copy_texture_to_buffer(
                 out.texture().as_image_copy(),
                 TexelCopyBufferInfo {
@@ -982,7 +1020,11 @@ impl Engine {
                         ..Default::default()
                     },
                 },
-                out.texture().size(),
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
             );
         }
         self.queue.submit([encoder.finish()]);

@@ -1,9 +1,12 @@
 mod card;
 mod diagram;
+#[cfg(target_os = "linux")]
+mod dmabuf;
 mod engine;
 mod genesis;
 pub mod gpu;
 mod json;
+mod labels;
 #[cfg(test)]
 mod metal;
 #[cfg(target_os = "macos")]

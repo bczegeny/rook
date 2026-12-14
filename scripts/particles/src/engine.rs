@@ -14,6 +14,10 @@ use std::{
     collections::{HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use wgpu::*;
@@ -34,6 +38,10 @@ fn point(v: &Json) -> Option<[f32; 2]> {
     Some([v["x"].number()?, v["y"].number()?])
 }
 
+fn valid_view(scale: f32, cx: f32, cy: f32) -> bool {
+    scale > 0. && scale <= 32. && cx.is_finite() && cy.is_finite()
+}
+
 fn viewport(value: &str) -> Option<Option<bool>> {
     match value {
         "compact" => Some(Some(false)),
@@ -44,7 +52,7 @@ fn viewport(value: &str) -> Option<Option<bool>> {
 }
 
 #[derive(Clone, Copy)]
-enum SceneMode {
+pub(crate) enum SceneMode {
     Overlay,
     Peek,
     Panel,
@@ -291,6 +299,96 @@ impl EffectEvent {
     }
 }
 
+#[derive(Default)]
+struct Output {
+    view: Option<TextureView>,
+    size: [u32; 2],
+    sync: Option<Buffer>,
+    staging: [Slot; 2],
+    serial: u64,
+    delivered: u64,
+    allocations: usize,
+    #[cfg(test)]
+    waits: usize,
+}
+
+#[derive(Default)]
+struct Slot {
+    buffer: Option<Buffer>,
+    ready: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    pending: Option<PendingFrame>,
+}
+
+struct PendingFrame {
+    serial: u64,
+    width: u32,
+    height: u32,
+    layout: String,
+}
+
+impl Output {
+    fn poll(&mut self, device: &Device, mode: PollType) -> bool {
+        #[cfg(test)]
+        if matches!(mode, PollType::Wait { .. }) {
+            self.waits += 1;
+        }
+        device.poll(mode).is_ok()
+    }
+
+    fn view(&mut self, device: &Device, width: u32, height: u32) -> TextureView {
+        if width > self.size[0] || height > self.size[1] {
+            self.size = grow(self.size.map(|n| n.max(1024)), width, height);
+            self.view = Some(
+                texture(
+                    device,
+                    self.size[0],
+                    self.size[1],
+                    OUTPUT,
+                    TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                )
+                .create_view(&Default::default()),
+            );
+            self.allocations += 1;
+        }
+        self.view.as_ref().unwrap().clone()
+    }
+
+    fn buffer(&mut self, device: &Device, slot: Option<usize>) -> Buffer {
+        let buffer = match slot {
+            None => &mut self.sync,
+            Some(i) => &mut self.staging[i].buffer,
+        };
+        let size = u64::from(self.size[0]) * u64::from(self.size[1]) * 4;
+        if buffer.as_ref().is_none_or(|b| b.size() < size) {
+            *buffer = Some(device.create_buffer(&BufferDescriptor {
+                label: Some("Rook readback"),
+                size,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            self.allocations += 1;
+        }
+        buffer.as_ref().unwrap().clone()
+    }
+}
+
+fn mapped_pixels(read: &Buffer, width: u32, height: u32, out: &mut [u8]) -> bool {
+    let row = width as usize * 4;
+    let stride = row.next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+    let Ok(data) = read.get_mapped_range(..stride as u64 * height as u64) else {
+        return false;
+    };
+    if row == stride {
+        out.copy_from_slice(&data);
+    } else {
+        for (dst, src) in out.chunks_exact_mut(row).zip(data.chunks_exact(stride)) {
+            dst.copy_from_slice(&src[..row]);
+        }
+    }
+    true
+}
+
 pub(crate) struct EngineHandle {
     pub gpu: Engine,
     revision: Option<u64>,
@@ -305,7 +403,9 @@ pub(crate) struct EngineHandle {
     wide: Option<bool>,
     turns: HashMap<String, usize>,
     mapped: Option<(String, usize)>,
-    output: Option<(TextureView, Buffer)>,
+    output: Output,
+    #[cfg(target_os = "linux")]
+    dmabuf: Option<crate::dmabuf::Pool>,
 }
 
 pub(crate) unsafe fn input<'a>(data: *const u8, len: usize) -> Option<&'a [u8]> {
@@ -333,6 +433,8 @@ impl EngineHandle {
         let mut gpu = Engine::create(instance, surface.map(|s| (s, 1, 1)), false, false, false);
         gpu.pack(pack);
         Some(Self {
+            #[cfg(target_os = "linux")]
+            dmabuf: crate::dmabuf::Pool::new(&gpu.device),
             gpu,
             revision: None,
             selection: None,
@@ -345,7 +447,7 @@ impl EngineHandle {
             wide: None,
             turns: HashMap::new(),
             mapped: None,
-            output: None,
+            output: Output::default(),
         })
     }
 
@@ -728,8 +830,16 @@ impl EngineHandle {
         let wide = self.wide.unwrap_or(self.visible() || p.wide());
         let hover = t.hover.map_or(-1, |n| n as i32);
         let fit = t.orbit.fit();
+        #[cfg(target_os = "linux")]
+        let dma = if self.dmabuf.is_some() {
+            r#","dmabuf_v3""#
+        } else {
+            ""
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dma = "";
         let mut out = format!(
-            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer"],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
+            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer","pooled_targets_v3","gpu_labels_v3","async_ring_v3"{dma}],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
             p.name,
             !wide,
             p.active() || self.visible(),
@@ -758,7 +868,10 @@ impl EngineHandle {
         if out.is_null() && len.is_null() {
             return cap == 0;
         }
-        let data = self.layout();
+        unsafe { Self::copy_layout(&self.layout(), out, cap, len) }
+    }
+
+    unsafe fn copy_layout(data: &str, out: *mut u8, cap: usize, len: *mut usize) -> bool {
         if !len.is_null() {
             unsafe { len.write_unaligned(data.len()) }
         }
@@ -780,14 +893,19 @@ impl EngineHandle {
         cx: f32,
         cy: f32,
     ) -> bool {
-        if !(0.0..=60.).contains(&dt)
-            || (out.is_some()
-                && (!scale.is_finite()
-                    || scale <= 0.
-                    || scale > 32.
-                    || !cx.is_finite()
-                    || !cy.is_finite()))
-        {
+        self.tick_frame(dt, out, scale, cx, cy, None)
+    }
+
+    fn tick_frame(
+        &mut self,
+        dt: f32,
+        out: Option<&TextureView>,
+        scale: f32,
+        cx: f32,
+        cy: f32,
+        offscreen: Option<([u32; 2], Option<&Buffer>)>,
+    ) -> bool {
+        if !(0.0..=60.).contains(&dt) || (out.is_some() && !valid_view(scale, cx, cy)) {
             return false;
         }
         self.fraction += f64::from(dt) * 60.;
@@ -813,18 +931,11 @@ impl EngineHandle {
                 1,
                 None,
                 origin,
-                self.output.as_ref().map(|(_, buffer)| buffer),
+                offscreen,
             );
         }
         if n == 0 && out.is_some() {
-            self.gpu.render(
-                out,
-                scale,
-                0,
-                None,
-                origin,
-                self.output.as_ref().map(|(_, buffer)| buffer),
-            )
+            self.gpu.render(out, scale, 0, None, origin, offscreen)
         }
         true
     }
@@ -839,63 +950,120 @@ impl EngineHandle {
         cy: f32,
         out: &mut [u8],
     ) -> bool {
-        let stride = (width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
-        let size = u64::from(stride) * u64::from(height);
-        if self
-            .output
-            .as_ref()
-            .is_none_or(|(v, _)| (v.texture().width(), v.texture().height()) != (width, height))
-        {
-            let device = &self.gpu.device;
-            self.output = Some((
-                texture(
-                    device,
-                    width,
-                    height,
-                    OUTPUT,
-                    TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                )
-                .create_view(&Default::default()),
-                device.create_buffer(&BufferDescriptor {
-                    label: None,
-                    size,
-                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }),
-            ));
-        }
-        let view = self.output.as_ref().unwrap().0.clone();
-        if !self.tick(dt, Some(&view), scale, cx, cy) {
+        let view = self.output.view(&self.gpu.device, width, height);
+        let read = self.output.buffer(&self.gpu.device, None);
+        if !self.tick_frame(
+            dt,
+            Some(&view),
+            scale,
+            cx,
+            cy,
+            Some(([width, height], Some(&read))),
+        ) {
             return false;
         }
-        let (_, read) = self.output.as_ref().unwrap();
         read.map_async(MapMode::Read, .., |_| {});
-        let ok = self
-            .gpu
-            .device
-            .poll(PollType::Wait {
+        let ok = self.output.poll(
+            &self.gpu.device,
+            PollType::Wait {
                 submission_index: None,
                 timeout: Some(Duration::from_secs(2)),
-            })
-            .is_ok();
-        let copied = ok
-            && if let Ok(data) = read.get_mapped_range(..) {
-                if stride == width * 4 {
-                    out.copy_from_slice(&data[..out.len()]);
-                } else {
-                    for (dst, src) in out
-                        .chunks_exact_mut(width as usize * 4)
-                        .zip(data.chunks_exact(stride as usize))
-                    {
-                        dst.copy_from_slice(&src[..dst.len()]);
-                    }
-                }
-                true
-            } else {
-                false
-            };
+            },
+        ) && mapped_pixels(&read, width, height, out);
         read.unmap();
-        copied
+        ok
+    }
+
+    #[cfg(test)]
+    fn output_allocations(&self) -> usize {
+        self.output.allocations
+    }
+
+    unsafe fn async_pixels(
+        &mut self,
+        dt: f32,
+        width: u32,
+        height: u32,
+        scale: f32,
+        cx: f32,
+        cy: f32,
+        pixels: *mut u8,
+        size: usize,
+    ) -> Option<Option<PendingFrame>> {
+        let output = &mut self.output;
+        if !output.poll(&self.gpu.device, PollType::Poll) {
+            return None;
+        }
+        let mut newest = None;
+        // Consume the newest completion first, so at most one frame crosses the CPU boundary.
+        let first = usize::from(
+            output.staging[1].pending.as_ref().map(|f| f.serial)
+                > output.staging[0].pending.as_ref().map(|f| f.serial),
+        );
+        for index in [first, 1 - first] {
+            let slot = &mut output.staging[index];
+            if !slot.ready.swap(false, Ordering::Acquire) {
+                continue;
+            }
+            let frame = slot.pending.take()?;
+            let read = slot.buffer.as_ref()?;
+            if slot.failed.load(Ordering::Relaxed) {
+                read.unmap();
+                return None;
+            }
+            let bytes = frame.width as usize * frame.height as usize * 4;
+            if frame.serial > output.delivered && bytes <= size {
+                let copied = mapped_pixels(read, frame.width, frame.height, unsafe {
+                    slice::from_raw_parts_mut(pixels, bytes)
+                });
+                read.unmap();
+                if !copied {
+                    return None;
+                }
+                output.delivered = frame.serial;
+                newest = Some(frame);
+            } else {
+                read.unmap();
+            }
+        }
+        let Some(index) = output
+            .staging
+            .iter()
+            .position(|slot| slot.pending.is_none())
+        else {
+            return Some(newest);
+        };
+        let view = output.view(&self.gpu.device, width, height);
+        let read = output.buffer(&self.gpu.device, Some(index));
+        if output.staging[1 - index].buffer.is_none() {
+            output.buffer(&self.gpu.device, Some(1 - index));
+        }
+        if !self.tick_frame(
+            dt,
+            Some(&view),
+            scale,
+            cx,
+            cy,
+            Some(([width, height], Some(&read))),
+        ) {
+            return None;
+        }
+        let layout = self.layout();
+        self.output.serial += 1;
+        let slot = &mut self.output.staging[index];
+        slot.pending = Some(PendingFrame {
+            serial: self.output.serial,
+            width,
+            height,
+            layout,
+        });
+        let ready = slot.ready.clone();
+        let failed = slot.failed.clone();
+        read.map_async(MapMode::Read, .., move |result| {
+            failed.store(result.is_err(), Ordering::Relaxed);
+            ready.store(true, Ordering::Release);
+        });
+        Some(newest)
     }
 }
 
@@ -973,6 +1141,59 @@ unsafe extern "C" fn rook_engine_layout(
     .unwrap_or(false)
 }
 
+unsafe fn label_id<'a>(id: *const u8, len: usize) -> Option<&'a str> {
+    if !(1..=800).contains(&len) {
+        return None;
+    }
+    std::str::from_utf8(unsafe { input(id, len)? }).ok()
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn rook_engine_set_label(
+    handle: *mut EngineHandle,
+    thread_id: *const u8,
+    thread_id_len: usize,
+    rgba: *const u8,
+    rgba_len: usize,
+    width: u32,
+    height: u32,
+    logical_scale: f32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let g = &mut handle.as_mut()?.gpu;
+        let id = label_id(thread_id, thread_id_len)?;
+        Some(g.atlas.set(
+            &g.queue,
+            id,
+            input(rgba, rgba_len)?,
+            [width, height],
+            logical_scale,
+        ))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn rook_engine_clear_label(
+    handle: *mut EngineHandle,
+    thread_id: *const u8,
+    thread_id_len: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        handle
+            .as_mut()?
+            .gpu
+            .atlas
+            .clear(label_id(thread_id, thread_id_len)?);
+        Some(())
+    }))
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rook_engine_step_render_rgba(
     h: *mut EngineHandle,
@@ -1009,6 +1230,113 @@ unsafe extern "C" fn rook_engine_step_render_rgba(
         ok && unsafe { h.write_layout(layout, cap, len) }
     }))
     .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rook_engine_step_render_async_rgba(
+    h: *mut EngineHandle,
+    dt: f32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    cx: f32,
+    cy: f32,
+    pixels: *mut u8,
+    size: usize,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_ready: *mut bool,
+    layout: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(h) = h.as_mut() else {
+            return false;
+        };
+        if out_width.is_null()
+            || out_height.is_null()
+            || out_ready.is_null()
+            || pixels.is_null()
+            || !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
+            || size == 0
+            || !(0.0..=60.).contains(&dt)
+            || !valid_view(scale, cx, cy)
+        {
+            return false;
+        }
+        out_ready.write(false);
+        out_width.write_unaligned(0);
+        out_height.write_unaligned(0);
+        match h.async_pixels(dt, width, height, scale, cx, cy, pixels, size) {
+            None => false,
+            Some(None) => h.write_layout(layout, cap, len),
+            Some(Some(frame)) => {
+                if !EngineHandle::copy_layout(&frame.layout, layout, cap, len) {
+                    return false;
+                }
+                out_width.write_unaligned(frame.width);
+                out_height.write_unaligned(frame.height);
+                out_ready.write(true);
+                true
+            }
+        }
+    }))
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rook_engine_step_render_dmabuf(
+    h: *mut EngineHandle,
+    dt: f32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    cx: f32,
+    cy: f32,
+    frame: *mut crate::dmabuf::RookDmabufFrame,
+    layout: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let h = h.as_mut()?;
+        if frame.is_null() || !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+            return None;
+        }
+        let index = h.dmabuf.as_mut()?.available(width, height)?;
+        let view = h.output.view(&h.gpu.device, width, height);
+        if !h.tick_frame(
+            dt,
+            Some(&view),
+            scale,
+            cx,
+            cy,
+            Some(([width, height], None)),
+        ) || !h.write_layout(layout, cap, len)
+        {
+            return None;
+        }
+        let image =
+            h.dmabuf
+                .as_mut()?
+                .export(index, &h.gpu.queue, view.texture(), width, height)?;
+        frame.write_unaligned(image);
+        Some(())
+    }))
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rook_engine_dmabuf_release(h: *mut EngineHandle, slot: u32) {
+    if let Some(pool) = unsafe { h.as_mut() }.and_then(|h| h.dmabuf.as_mut()) {
+        pool.release(slot);
+    }
 }
 
 #[cfg(test)]
