@@ -21256,7 +21256,7 @@ def _check_rust_engine():
             frames(36)
             p = engine.layout["planets"][0]
             assert p["moons"] == 1 and fl.spots and len(fl.boxes) == 4
-            assert all(pl["depth"] > 0 and pl["y"] > engine.layout["offset_y"] for pl in engine.layout["planets"])
+            assert all(pl["depth"] > 0 and pl["y"] > fl.y_anchor for pl in engine.layout["planets"])
             left, top, right, _ = fl.box(fl.spots[0])
             assert abs(left - p["label_left"]) < 0.01 and abs(right - p["label_right"]) < 0.01
             assert abs(top + fl.y_anchor - p["label_top"]) < 0.01
